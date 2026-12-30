@@ -344,7 +344,12 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	if err != nil {
 		h.logf("connector %s %s: %v", name, outwardwrite.WaitErrorVerb(notApplied, errors.Is(err, errAssistantOffline)), err)
 	}
-	waitRes, release := outwardwrite.ConnectorWaitResult(outwardwrite.ConnectorWaitInput{Name: name, OutcomeText: outcome.Text, Denied: op.Denied, Unanswered: op.Unanswered, Err: err, CallerErr: ctx.Err(), RefusedWithoutCard: outcome.RefusedWithoutCard, OutcomeNotApplied: outcome.NotApplied, CardRegistered: outcome.CardRegistered, CardRegistrationUnknown: outcome.CardRegistrationUnknown, Offline: errors.Is(err, errAssistantOffline), NotApplied: notApplied, UncertainResult: res})
+	waitRes, release := outwardwrite.ConnectorWaitResult(
+		name, outcome.Text, op.Denied, op.Unanswered,
+		err, ctx.Err(),
+		outcome.RefusedWithoutCard, outcome.NotApplied, outcome.CardRegistered, outcome.CardRegistrationUnknown,
+		errors.Is(err, errAssistantOffline), notApplied, res,
+	)
 	if release {
 		prep.Release()
 	} else {

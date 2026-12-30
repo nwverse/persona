@@ -202,23 +202,6 @@ func BuildAuditRow(
 	return row
 }
 
-// ConnectorWaitInput carries the resolved state of a connector prepared-approval wait.
-type ConnectorWaitInput struct {
-	Name                    string
-	OutcomeText             string
-	Denied                  string
-	Unanswered              string
-	Err                     error
-	CallerErr               error
-	RefusedWithoutCard      bool
-	OutcomeNotApplied       bool
-	CardRegistered          bool
-	CardRegistrationUnknown bool
-	Offline                 bool
-	NotApplied              bool
-	UncertainResult         *proto.ToolResult
-}
-
 // WaitErrorVerb distinguishes confirmed pre-execution failures from uncertain outcomes in logs.
 func WaitErrorVerb(notApplied, offline bool) string {
 	if notApplied || offline {
@@ -230,56 +213,61 @@ func WaitErrorVerb(notApplied, offline bool) string {
 // ConnectorWaitResult maps a connector prepared-approval wait that finished without a clean Apply
 // into the model-facing ToolResult and reports whether an open write-policy batch should be
 // released (confirmed no confirmation card was shown and nothing ran) rather than discarded.
-func ConnectorWaitResult(in ConnectorWaitInput) (proto.ToolResult, bool) {
-	trimmed := strings.TrimSpace(in.OutcomeText)
-	if in.UncertainResult != nil {
-		diag := cmp.Or(trimmed, fmt.Sprintf("%s: the execution outcome is uncertain (%v). Check the current state before retrying; do not assume it applied or that nothing changed.", in.Name, in.Err))
-		if len(in.UncertainResult.Content) > 0 {
-			if raw := strings.TrimSpace(in.UncertainResult.Content[0].Text); raw != "" && !strings.Contains(diag, raw) {
+func ConnectorWaitResult(
+	name, outcomeText, denied, unanswered string,
+	err, callerErr error,
+	refusedWithoutCard, outcomeNotApplied, cardRegistered, cardRegistrationUnknown, offline, notApplied bool,
+	uncertainResult *proto.ToolResult,
+) (proto.ToolResult, bool) {
+	trimmed := strings.TrimSpace(outcomeText)
+	if uncertainResult != nil {
+		diag := cmp.Or(trimmed, fmt.Sprintf("%s: the execution outcome is uncertain (%v). Check the current state before retrying; do not assume it applied or that nothing changed.", name, err))
+		if len(uncertainResult.Content) > 0 {
+			if raw := strings.TrimSpace(uncertainResult.Content[0].Text); raw != "" && !strings.Contains(diag, raw) {
 				diag += " (" + raw + ")"
 			}
 		}
-		if in.UncertainResult.ErrorKind != "" {
-			return proto.ErrorResult(in.UncertainResult.ErrorKind, diag, in.UncertainResult.RetryAfter), false
+		if uncertainResult.ErrorKind != "" {
+			return proto.ErrorResult(uncertainResult.ErrorKind, diag, uncertainResult.RetryAfter), false
 		}
 		return proto.TextResult(diag, true), false
 	}
-	if in.Err == nil && in.RefusedWithoutCard {
-		msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: confirmation request was refused. No confirmation card was shown.", in.Name))
+	if err == nil && refusedWithoutCard {
+		msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: confirmation request was refused. No confirmation card was shown.", name))
 		return proto.TextResult(msg, true), true
 	}
-	if in.Err == nil && in.OutcomeNotApplied {
-		msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: the approved change could not be applied.", in.Name))
+	if err == nil && outcomeNotApplied {
+		msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: the approved change could not be applied.", name))
 		return proto.TextResult(msg, true), false
 	}
-	if in.Err != nil {
-		if in.CallerErr != nil && errors.Is(in.Err, in.CallerErr) {
-			if in.CardRegistered {
+	if err != nil {
+		if callerErr != nil && errors.Is(err, callerErr) {
+			if cardRegistered {
 				return proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-					Outcome: proto.OutcomeWithdrawn, Nothing: in.Name + " did not run",
+					Outcome: proto.OutcomeWithdrawn, Nothing: name + " did not run",
 				}), 0), false
 			}
-			if in.CardRegistrationUnknown {
-				return proto.TextResult(fmt.Sprintf("%s did not run: request was cancelled while waiting for confirmation (%v).", in.Name, in.Err), true), false
+			if cardRegistrationUnknown {
+				return proto.TextResult(fmt.Sprintf("%s did not run: request was cancelled while waiting for confirmation (%v).", name, err), true), false
 			}
-			return proto.TextResult(fmt.Sprintf("%s did not run: request was cancelled before a confirmation card was shown (%v).", in.Name, in.Err), true), true
+			return proto.TextResult(fmt.Sprintf("%s did not run: request was cancelled before a confirmation card was shown (%v).", name, err), true), true
 		}
-		if in.NotApplied || in.Offline {
-			if !in.CardRegistered && !in.CardRegistrationUnknown {
-				msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: could not request confirmation (%v). No confirmation card was shown.", in.Name, in.Err))
-				if in.Offline {
+		if notApplied || offline {
+			if !cardRegistered && !cardRegistrationUnknown {
+				msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: could not request confirmation (%v). No confirmation card was shown.", name, err))
+				if offline {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0), true
 				}
 				return proto.TextResult(msg, true), true
 			}
-			msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: %v.", in.Name, in.Err))
+			msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: %v.", name, err))
 			return proto.TextResult(msg, true), false
 		}
-		msg := cmp.Or(trimmed, fmt.Sprintf("%s: the execution outcome is uncertain (%v). Check the current state before retrying; do not assume it applied or that nothing changed.", in.Name, in.Err))
+		msg := cmp.Or(trimmed, fmt.Sprintf("%s: the execution outcome is uncertain (%v). Check the current state before retrying; do not assume it applied or that nothing changed.", name, err))
 		return proto.TextResult(msg, true), false
 	}
-	if strings.HasPrefix(in.OutcomeText, in.Denied) {
-		return proto.ErrorResult(proto.ToolErrorDeclined, in.OutcomeText, 0), false
+	if strings.HasPrefix(outcomeText, denied) {
+		return proto.ErrorResult(proto.ToolErrorDeclined, outcomeText, 0), false
 	}
-	return proto.ErrorResult(proto.ToolErrorUnanswered, cmp.Or(in.OutcomeText, in.Unanswered), 0), false
+	return proto.ErrorResult(proto.ToolErrorUnanswered, cmp.Or(outcomeText, unanswered), 0), false
 }

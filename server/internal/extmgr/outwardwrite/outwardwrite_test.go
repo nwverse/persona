@@ -205,9 +205,21 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 	)
 	timeoutRes := proto.TextResult("context deadline exceeded", true)
 	rateLimitedRes := proto.ErrorResult(proto.ToolErrorRateLimited, "slow down", 12)
+	type waitCase struct {
+		outcomeText             string
+		err                     error
+		callerErr               error
+		refusedWithoutCard      bool
+		outcomeNotApplied       bool
+		cardRegistered          bool
+		cardRegistrationUnknown bool
+		offline                 bool
+		notApplied              bool
+		uncertainResult         *proto.ToolResult
+	}
 	for _, tc := range []struct {
 		name           string
-		in             outwardwrite.ConnectorWaitInput
+		in             waitCase
 		wantKind       string
 		wantRetryAfter int
 		wantRelease    bool
@@ -216,14 +228,14 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 	}{
 		{
 			name:        "pre_card_error_never_reports_unanswered",
-			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("the operation was not applied: owner confirmation is required"), NotApplied: true},
+			in:          waitCase{err: errors.New("the operation was not applied: owner confirmation is required"), notApplied: true},
 			wantRelease: true,
 			wantSubstrs: []string{"No confirmation card was shown."},
 			forbidSubs:  []string{"Nobody answered the confirmation card"},
 		},
 		{
 			name:        "assistant_offline_reports_unavailable",
-			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("assistant offline"), Offline: true, NotApplied: true},
+			in:          waitCase{err: errors.New("assistant offline"), offline: true, notApplied: true},
 			wantKind:    proto.ToolErrorUnavailable,
 			wantRelease: true,
 			wantSubstrs: []string{"No confirmation card was shown."},
@@ -231,28 +243,28 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 		},
 		{
 			name:        "approved_claim_not_applied_never_reports_unanswered_or_releases",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "The approved change was not started: durable approval is no longer claimable (cancelled). Nothing was applied.", OutcomeNotApplied: true, CardRegistered: true},
+			in:          waitCase{outcomeText: "The approved change was not started: durable approval is no longer claimable (cancelled). Nothing was applied.", outcomeNotApplied: true, cardRegistered: true},
 			wantRelease: false,
 			wantSubstrs: []string{"The approved change was not started"},
 			forbidSubs:  []string{"Nobody answered", "No confirmation card was shown."},
 		},
 		{
 			name:        "post_approval_not_applied_after_card_does_not_claim_no_card_or_release",
-			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("the operation was not applied: payload changed"), CardRegistered: true, NotApplied: true},
+			in:          waitCase{err: errors.New("the operation was not applied: payload changed"), cardRegistered: true, notApplied: true},
 			wantRelease: false,
 			wantSubstrs: []string{"did not run: the operation was not applied: payload changed."},
 			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
 		},
 		{
 			name:        "apply_timeout_uncertain_preserves_diagnostic_and_never_releases",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "The owner allowed the change, but its execution outcome is uncertain: context deadline exceeded. Check the current state before retrying; do not assume it applied or that nothing changed.", Err: context.DeadlineExceeded, CardRegistered: true, UncertainResult: &timeoutRes},
+			in:          waitCase{outcomeText: "The owner allowed the change, but its execution outcome is uncertain: context deadline exceeded. Check the current state before retrying; do not assume it applied or that nothing changed.", err: context.DeadlineExceeded, cardRegistered: true, uncertainResult: &timeoutRes},
 			wantRelease: false,
 			wantSubstrs: []string{"execution outcome is uncertain", "context deadline exceeded"},
 			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
 			name:           "apply_uncertain_preserves_structured_error_kind_and_retry_after",
-			in:             outwardwrite.ConnectorWaitInput{OutcomeText: "The owner allowed the change, but its execution outcome is uncertain.", Err: errors.New("rpc rate limit"), CardRegistered: true, UncertainResult: &rateLimitedRes},
+			in:             waitCase{outcomeText: "The owner allowed the change, but its execution outcome is uncertain.", err: errors.New("rpc rate limit"), cardRegistered: true, uncertainResult: &rateLimitedRes},
 			wantKind:       proto.ToolErrorRateLimited,
 			wantRetryAfter: 12,
 			wantRelease:    false,
@@ -261,63 +273,63 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 		},
 		{
 			name:        "post_approval_uncertain_preserves_outcome_text_and_never_releases",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "Approval execution status is uncertain (executing); check destination before retrying.", Err: errors.New("execution uncertain: durable approval state is executing"), CardRegistered: true},
+			in:          waitCase{outcomeText: "Approval execution status is uncertain (executing); check destination before retrying.", err: errors.New("execution uncertain: durable approval state is executing"), cardRegistered: true},
 			wantRelease: false,
 			wantSubstrs: []string{"Approval execution status is uncertain"},
 			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
 			name:        "unwrapped_error_without_outcome_text_reports_uncertain_and_never_releases",
-			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("execution uncertain: durable approval state is failed"), CardRegistered: true},
+			in:          waitCase{err: errors.New("execution uncertain: durable approval state is failed"), cardRegistered: true},
 			wantRelease: false,
 			wantSubstrs: []string{"execution outcome is uncertain"},
 			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
 			name:        "refused_without_card_burst_never_reports_unanswered",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "Card burst limit reached: confirmation request was refused.", RefusedWithoutCard: true},
+			in:          waitCase{outcomeText: "Card burst limit reached: confirmation request was refused.", refusedWithoutCard: true},
 			wantRelease: true,
 			wantSubstrs: []string{"Card burst limit reached"},
 			forbidSubs:  []string{"Nobody answered"},
 		},
 		{
 			name:        "caller_canceled_after_registration_reports_withdrawn_unanswered",
-			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled, CardRegistered: true},
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled, cardRegistered: true},
 			wantKind:    proto.ToolErrorUnanswered,
 			wantRelease: false,
 			wantSubstrs: []string{"withdrawn before anyone answered it"},
 		},
 		{
 			name:        "caller_canceled_before_registration_reports_cancelled_without_card",
-			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled},
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled},
 			wantRelease: true,
 			wantSubstrs: []string{"cancelled before a confirmation card was shown"},
 			forbidSubs:  []string{"withdrawn", "Nobody answered"},
 		},
 		{
 			name:        "legacy_ask_unknown_registration_cancel_never_claims_no_card_or_releases",
-			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled, CardRegistrationUnknown: true},
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled, cardRegistrationUnknown: true},
 			wantRelease: false,
 			wantSubstrs: []string{"cancelled while waiting for confirmation"},
 			forbidSubs:  []string{"No confirmation card was shown.", "withdrawn", "Nobody answered"},
 		},
 		{
 			name:        "legacy_ask_unknown_registration_error_never_claims_no_card_or_releases",
-			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("legacy ask failed"), NotApplied: true, CardRegistrationUnknown: true},
+			in:          waitCase{err: errors.New("legacy ask failed"), notApplied: true, cardRegistrationUnknown: true},
 			wantRelease: false,
 			wantSubstrs: []string{"did not run: legacy ask failed."},
 			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
 		},
 		{
 			name:        "owner_declined_preserved",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: denied + " Owner note: not now.", CardRegistered: true},
+			in:          waitCase{outcomeText: denied + " Owner note: not now.", cardRegistered: true},
 			wantKind:    proto.ToolErrorDeclined,
 			wantRelease: false,
 			wantSubstrs: []string{denied},
 		},
 		{
 			name:        "legitimate_unanswered_preserved",
-			in:          outwardwrite.ConnectorWaitInput{OutcomeText: unanswered, CardRegistered: true},
+			in:          waitCase{outcomeText: unanswered, cardRegistered: true},
 			wantKind:    proto.ToolErrorUnanswered,
 			wantRelease: false,
 			wantSubstrs: []string{"Nobody answered the confirmation card"},
@@ -325,8 +337,12 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in := tc.in
-			in.Name, in.Denied, in.Unanswered = tool, denied, unanswered
-			res, release := outwardwrite.ConnectorWaitResult(in)
+			res, release := outwardwrite.ConnectorWaitResult(
+				tool, in.outcomeText, denied, unanswered,
+				in.err, in.callerErr,
+				in.refusedWithoutCard, in.outcomeNotApplied, in.cardRegistered, in.cardRegistrationUnknown,
+				in.offline, in.notApplied, in.uncertainResult,
+			)
 			if !res.IsError || res.ErrorKind != tc.wantKind || res.RetryAfter != tc.wantRetryAfter || release != tc.wantRelease {
 				t.Fatalf("got (IsError=%v, Kind=%q, RetryAfter=%d, release=%v), want (true, %q, %d, %v)", res.IsError, res.ErrorKind, res.RetryAfter, release, tc.wantKind, tc.wantRetryAfter, tc.wantRelease)
 			}
