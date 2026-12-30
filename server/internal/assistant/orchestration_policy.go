@@ -667,18 +667,9 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 	}
 	now := time.Now()
 	prefix := []string{fmt.Sprintf("PRs merged in the past hour: %d", s.mergedPRsSince(now.Add(-time.Hour), now))}
-	prefix = append(prefix, s.launcherGroupUsageLines(ctx, now)...)
+	prefix = append(prefix, autonomy.FetchLauncherGroupUsageFromStore(ctx, now, s.store(), s.admissionSettings(ctx).LauncherGroups)...)
 	prefix = append(prefix, s.patrolWorkQueueLines(ctx, now)...)
 	return autonomy.FormatScheduledWorkQueueWithPrefix(prefix, active, queued, resLines, scheduledWorkQueueMaxRunes)
-}
-
-func (s *Service) launcherGroupUsageLines(ctx context.Context, now time.Time) []string {
-	admGroups := s.admissionSettings(ctx).LauncherGroups
-	groups := make([]autonomy.LauncherUsageGroup, len(admGroups))
-	for i, g := range admGroups {
-		groups[i] = autonomy.NewLauncherUsageGroup(g.Name, g.Launchers)
-	}
-	return autonomy.FetchLauncherGroupUsageFromStore(ctx, now, s.store(), groups)
 }
 
 func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []string {

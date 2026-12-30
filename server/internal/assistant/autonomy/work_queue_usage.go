@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -116,12 +117,16 @@ type UsageDirSpanStore interface {
 	UsageDirSpans(context.Context, []time.Time, bool, []string) ([]db.UsageDirSpan, error)
 }
 
-// FetchLauncherGroupUsageFromStore converts configured groups and UsageDirSpanStore rows into
-// work-queue launcher-group usage lines via FetchLauncherGroupUsage.
-func FetchLauncherGroupUsageFromStore(ctx context.Context, now time.Time, store any, groups []LauncherUsageGroup) []string {
+// FetchLauncherGroupUsageFromStore converts configured admission launcher groups and UsageDirSpanStore
+// rows into work-queue launcher-group usage lines via FetchLauncherGroupUsage.
+func FetchLauncherGroupUsageFromStore(ctx context.Context, now time.Time, store any, admGroups []assistantwire.LauncherGroup) []string {
 	us, ok := store.(UsageDirSpanStore)
 	if !ok {
 		return nil
+	}
+	groups := make([]LauncherUsageGroup, len(admGroups))
+	for i, g := range admGroups {
+		groups[i] = NewLauncherUsageGroup(g.Name, g.Launchers)
 	}
 	return FetchLauncherGroupUsage(ctx, now, groups, func(rctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]LauncherUsageRow, error) {
 		spans, err := us.UsageDirSpans(rctx, bounds, detail, dirs)
