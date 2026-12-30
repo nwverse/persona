@@ -248,10 +248,8 @@ func (s *Service) openTaskSupervises(ctx context.Context, ix proto.Interaction) 
 	}
 }
 
-// routable: ix is a card a supervisor can decide on or pass up. Unparsed
-func routable(ix proto.Interaction) bool {
-	return cardpolicy.Routable(ix, asksForInput(ix))
-}
+// routable: ix is a card a supervisor can decide on or pass up.
+func routable(ix proto.Interaction) bool { return cardpolicy.Routable(ix, asksForInput(ix)) }
 
 // supervisorConversation identifies supervising sessions. Their ordinary internal
 func (s *Service) supervisorConversation(ctx context.Context, session string) bool {
@@ -394,9 +392,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 }
 
 // ownerAuthLinkQuestion reports whether ix asks the owner to open an external login / OAuth / SSO authorization URL.
-func ownerAuthLinkQuestion(ix proto.Interaction) bool {
-	return cardpolicy.OwnerAuthLinkQuestion(ix)
-}
+func ownerAuthLinkQuestion(ix proto.Interaction) bool { return cardpolicy.OwnerAuthLinkQuestion(ix) }
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
 func (s *Service) routeAsk(ix proto.Interaction) bool {
@@ -417,20 +413,22 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 		return false
 	}
 	forget := func() {}
-	if !routable(ix) { // the same statement again after its supervisor had it: the owner's, not another wake (claimDelegate)
+	if ix.ToolName == workCardTool {
 		lookup, done := context.WithTimeout(context.Background(), 3*time.Second)
-		if s.escalatedByID(lookup, ix.ID) { // announced again after a restart: the owner's still, on the app only
-			done()
+		escalated := s.escalatedByID(lookup, ix.ID)
+		var fresh bool
+		if !escalated && !routable(ix) {
+			forget, fresh = s.claimDelegate(lookup, ix)
+		}
+		done()
+		if escalated { // announced again after a restart: the owner's still, on the app only
 			s.tellApps(ix)
 			return true
 		}
-		f, fresh := s.claimDelegate(lookup, ix)
-		done()
-		if !fresh {
+		if !routable(ix) && !fresh {
 			s.repeatToOwner(ix)
 			return true
 		}
-		forget = f
 	}
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
@@ -570,13 +568,13 @@ func (s *Service) askTick(now time.Time) {
 		s.ringAsks(todo, ids, nil, escalation{})
 	}
 	if len(due.Exhausted) > 0 {
+		// Rule work cards only the user can unblock escalate once supervisor reminders run out; ordinary parked cards stay parked.
 		ruleToUser := map[string][]string{}
 		for _, c := range due.Exhausted {
 			if cardpolicy.RuleUserWorkCardFor(c.Ix, s.canonical(c.Ix.MachineID), func(m, sid string) (string, proto.WorkState, bool) {
 				e, ok := s.workEntry([2]string{m, sid})
 				return e.InteractionID, e.Work, ok
 			}) {
-				s.workEvent(c.Ix.MachineID, c.Ix.SessionID, "ask_rule_escalated", map[string]any{"id": c.Ix.ID, "todo": c.Todo, "kind": c.Ix.Kind})
 				ruleToUser[c.Todo] = append(ruleToUser[c.Todo], c.Ix.ID)
 			}
 		}
@@ -588,7 +586,9 @@ func (s *Service) askTick(now time.Time) {
 			cancel()
 			for todo, ids := range ruleToUser {
 				s.logf("asks %v of task %s: supervisor reminders ran out on rule work card, to the user", ids, todo)
-				s.ringAsks(todo, ids, nil, esc)
+				for _, ix := range s.ringAsks(todo, ids, nil, esc) {
+					s.workEvent(ix.MachineID, ix.SessionID, "ask_rule_escalated", map[string]any{"id": ix.ID, "todo": todo, "kind": ix.Kind})
+				}
 			}
 		}
 	}

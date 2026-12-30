@@ -214,9 +214,10 @@ var ruleUserWorkHeaders = []string{
 }
 
 // RuleUserWorkCard reports whether ix is a manager-raised rule work card that only the user can unblock
-// (wake cap reached, usage limit after automatic continues, or an unrecoverable model stop). When hasWork is
-// true, work is the card's matching SessionWork entry and decides authoritatively (excluding closeout statement
-// cards). Without a matching work entry, localized rule headers identify the card.
+// (wake cap reached, usage limit after automatic continues or without a reset time, invalid-argument stop,
+// model fallback unavailable, or non-transient model error). When hasWork is true, work is the card's matching
+// SessionWork entry and decides authoritatively (excluding closeout statement cards). Without a matching work
+// entry, localized rule headers identify the card.
 func RuleUserWorkCard(ix proto.Interaction, hasWork bool, work proto.WorkState) bool {
 	if !MayBeRuleUserWorkCard(ix) {
 		return false

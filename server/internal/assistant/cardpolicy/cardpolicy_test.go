@@ -184,11 +184,16 @@ func TestRuleUserWorkCard(t *testing.T) {
 		want    bool
 	}{
 		{name: "work entry rule wait user", ix: workIx(""), hasWork: true, work: ruleWork, want: true},
+		{name: "work entry model fallback unavailable", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_model")), hasWork: true, work: ruleWork, want: true},
+		{name: "work entry model error zh", ix: workIx(i18n.T(i18n.ZhHans, "assistant-agents_work.header_model")), hasWork: true, work: ruleWork, want: true},
 		{name: "work entry closeout excluded", ix: workIx(""), hasWork: true, work: closeoutWork, want: false},
+		{name: "work entry closeout with model header still excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_model")), hasWork: true, work: closeoutWork, want: false},
+		{name: "work entry non-wait-user excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), hasWork: true, work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, By: "rule"}, want: false},
 		{name: "work entry model excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), hasWork: true, work: modelWork, want: false},
 		{name: "no work header_wakes en", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), want: true},
 		{name: "no work header_limit zh", ix: workIx(i18n.T(i18n.ZhHans, "assistant-agents_work.header_limit")), want: true},
 		{name: "no work header_model ja", ix: workIx(i18n.T(i18n.Ja, "assistant-agents_work.header_model")), want: true},
+		{name: "no work header_auth excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_auth")), want: false},
 		{name: "no work empty header excluded", ix: workIx(""), want: false},
 		{name: "private work card excluded", ix: proto.Interaction{ID: "w", Private: true, Kind: proto.IxQuestion, ToolName: assistantwire.WorkCardTool, Questions: []proto.Question{{Header: i18n.T(i18n.En, "assistant-agents_work.header_limit")}}}, hasWork: true, work: ruleWork, want: false},
 		{name: "ordinary question excluded", ix: proto.Interaction{ID: "q", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Questions: []proto.Question{{Header: i18n.T(i18n.En, "assistant-agents_work.header_limit")}}}, hasWork: true, work: ruleWork, want: false},

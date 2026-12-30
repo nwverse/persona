@@ -40,6 +40,7 @@ func (b *Book) ReleaseToUser(ids []string, d *proto.Delegate, esc Escalation, fi
 			out.MaybeTold[id] = true
 		}
 		c.unrouteLocked()
+		c.told = true
 		if esc.level != "" {
 			c.ix.PushLevel = esc.level
 		}
