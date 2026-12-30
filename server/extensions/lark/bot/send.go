@@ -153,7 +153,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		return wire.ChannelSendResult{}, err
 	}
 
-	doc, rev, found, err := s.loadReceipt(ctx, key)
+	doc, found, err := s.loadReceipt(ctx, key)
 	if err != nil {
 		return wire.ChannelSendResult{}, err
 	}
@@ -186,10 +186,9 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 			Ref: p.Ref, Fingerprint: fp, State: segSending, Segments: segs, At: s.cfg.now(),
 			CardText: storedCardText(p), Pair: who.Pair, Generation: who.Generation,
 		}
-		if err := s.putReceipt(ctx, key, 0, doc); err != nil {
+		if err := s.saveReceipt(ctx, key, doc, ""); err != nil {
 			return wire.ChannelSendResult{}, err
 		}
-		rev = 1 // the claim is revision 1
 	}
 
 	primaryID := ""
@@ -209,11 +208,7 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 	persist := func() error {
 		doc.Segments = segs
 		doc.At = s.cfg.now()
-		if err := s.putReceipt(ctx, key, rev, doc); err != nil {
-			return err
-		}
-		rev++
-		return nil
+		return s.saveReceipt(ctx, key, doc, "")
 	}
 
 	// Phase 1: upload every media segment before sending the first message, so a later upload failure
@@ -301,10 +296,8 @@ func (s *Service) sendOnce(ctx context.Context, p wire.ChannelSendParams, key st
 		if primaryID == "" {
 			// Receipt and reverse index commit together so a crash cannot leave edit without a kind.
 			doc.MessageID = mid
-			if err := s.commitReceiptAndIndex(ctx, key, rev, doc, mid); err != nil {
+			if err := s.saveReceipt(ctx, key, doc, mid); err != nil {
 				s.cfg.logf("lark bot: record receipt with index: %v", err)
-			} else {
-				rev++
 			}
 			primaryID = mid
 		} else if err := persist(); err != nil {

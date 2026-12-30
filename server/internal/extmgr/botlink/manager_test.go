@@ -33,10 +33,10 @@ import (
 // These tests run the real manager on a real database. Only the open platform is made up: clients that note what they
 // send, and connections that can be told not to end.
 
-const (
-	botCapability  = "example.bot"
-	botSettingsKey = "bots.feishu"
-)
+var botDeclaration = botport.ChannelHold("feishu", 1)
+var botCapability = botDeclaration.Capability
+
+const botSettingsKey = "bots.feishu"
 
 // platform is what the manager's clients and connections do. The provider is process-wide, so tests reset it.
 type platform struct {
@@ -77,7 +77,6 @@ func init() {
 				return nil, nil
 			}, nil
 		},
-		BotSuccessor: capabilitywire.SuccessorDecl{Capability: botCapability, Point: "channel", ExtensionID: "example", ContributionID: "feishu"},
 	})
 }
 
@@ -277,7 +276,7 @@ func (s *outageStore) handTo(t testing.TB, owner capabilitywire.Owner) {
 	}
 	id := capabilitywire.SuccessorID("")
 	if owner == capabilitywire.OwnerExtension {
-		id = "example"
+		id = botDeclaration.Tenure.Extension
 	}
 	if _, err := s.ChangeCapabilityOwner(ctx, botCapability, held, owner, id, func(pgx.Tx) error { return nil }); err != nil {
 		t.Fatal(err)
