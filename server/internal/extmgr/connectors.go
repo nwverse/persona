@@ -160,9 +160,9 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
 	class := connectorApprovalDecisionClass(name, args)
-	privacyReview, privacyChecked, screenedText := false, false, ""
+	privacyReview, privacyChecked, screenedText, argsText := false, false, "", ""
 	screenPrivacy := func(ctx context.Context, text string) bool {
-		if text == "" || (privacyChecked && text == screenedText) {
+		if text == "" || h.opts.Assistant == nil || (privacyChecked && text == screenedText) {
 			return text != "" && privacyReview
 		}
 		privacyChecked, screenedText = true, text
@@ -178,11 +178,11 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		privacyReview = !res.Clear
 		return privacyReview
 	}
-	argsText := ""
 	if class == proto.DecisionOutward {
-		if argsText = connectorPrivacyText(args); argsText != "" {
-			ctx = connector.WithOutboundPrivacy(ctx, func(ctx context.Context) bool { return screenPrivacy(ctx, argsText) })
-		}
+		argsText = connectorPrivacyText(args)
+		ctx = connector.WithOutboundPreviewCheck(ctx, func(ctx context.Context, preview *proto.ApprovalMessagePreview) bool {
+			return screenPrivacy(ctx, outwardwrite.ConnectorPrivacyText(argsText, preview))
+		})
 	}
 	if err := sandboxmedia.VerifyCleanup(h.userLang(), args); err != nil {
 		return proto.TextResult(err.Error(), true)
@@ -207,7 +207,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		}
 		summary = string(change.ObjectRef) + " · " + string(change.ApprovalSummary) + "\n\n" + summary
 	}
-	if class == proto.DecisionOutward && !privacyReview && !confirmEach && !files && !workspace && h.opts.Assistant != nil {
+	if class == proto.DecisionOutward && !privacyReview && !confirmEach && !files && !workspace {
 		screenPrivacy(ctx, outwardwrite.ConnectorPrivacyText(argsText, preview))
 	}
 	if privacyReview {
