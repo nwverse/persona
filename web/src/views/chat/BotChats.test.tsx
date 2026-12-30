@@ -128,6 +128,23 @@ describe("BotChatsDialog", () => {
     expect([posts().length, location.pathname]).toEqual([2, "/s/m1/s9"]);
   });
 
+  it.each([
+    [502, "bot_chat_unavailable", "bot-chats.why_unavailable", true],
+    [404, "bot_chat_unsupported", "bot-chats.why_unsupported", true],
+    [403, "forbidden", "bot-chats.why_forbidden", true],
+    [500, "internal", "bot-chats.why_refused", true],
+    [409, "bot_chat_conflict", "bot-chats.why_refused", false],
+  ])("says a %i %s in its own words, never the server's", async (status, code, why, open) => {
+    const raw = "agents: the bot's computer did not do it; try again with the same clientId";
+    on = (path, method) => (path.endsWith("/chats") && method === "POST" ? answer({ error: raw, code }, status) : undefined);
+    await show({ id: `bot_orca-${status}:endpoint` }); // a bot of its own: the page remembers what is unconfirmed
+    await press(t("bot-chats.new"));
+    const said = dialog()!.querySelector("[role=alert]")!.textContent!;
+    expect(said).toBe(t(open ? "bot-chats.unconfirmed" : "bot-chats.new_failed", { reason: t(why) }));
+    expect(dialog()!.textContent).not.toMatch(/clientId|agents:|HTTP|bot_chat/);
+    expect(button(t(open ? "bot-chats.try_again" : "bot-chats.new"))).toBeTruthy();
+  });
+
   it("reads the list again when the hub cannot tell, and starts another only on a new press", async () => {
     on = (path, method) => (path.endsWith("/chats") && method === "POST" ? answer({ error: "unresolved", code: "bot_chat_unresolved" }, 409) : undefined);
     await show();

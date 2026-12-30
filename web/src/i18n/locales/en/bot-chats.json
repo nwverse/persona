@@ -27,5 +27,9 @@
   "moved_go": "Go to the new chat",
   "new_failed": "The new chat couldn’t be started: {reason}",
   "unresolved": "The Persona server can’t tell whether the new chat was started. If it’s in the list above, open it there. New chat starts another one.",
-  "not_listed": "Not ready yet"
+  "not_listed": "Not ready yet",
+  "why_forbidden": "This device can’t open or start a bot’s chats.",
+  "why_unavailable": "The bot’s computer hasn’t confirmed it.",
+  "why_unsupported": "The bot’s computer can’t do this right now.",
+  "why_refused": "The Persona server didn’t accept the request."
 }

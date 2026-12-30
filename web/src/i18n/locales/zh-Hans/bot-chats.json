@@ -27,5 +27,9 @@
   "moved_go": "去新聊天",
   "new_failed": "新聊天未能创建：{reason}",
   "unresolved": "Persona 服务器无法确定新聊天是否已创建。如果它已在上面的列表中，请直接打开；「新建聊天」会另建一个。",
-  "not_listed": "尚未就绪"
+  "not_listed": "尚未就绪",
+  "why_forbidden": "这台设备不能打开或新建机器人的聊天。",
+  "why_unavailable": "机器人所在的电脑尚未确认。",
+  "why_unsupported": "机器人所在的电脑现在无法完成此操作。",
+  "why_refused": "Persona 服务器没有接受这次请求。"
 }

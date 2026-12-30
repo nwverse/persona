@@ -45,9 +45,9 @@ export interface OpenedBotChat {
 /** The answer was for another bot or chat, or for an earlier sign-in: nothing opens. */
 export class BotChatMismatch extends Error {}
 
-/** How long starting or opening a chat may take before its outcome counts as unknown. The hub gives the computer 65
- *  seconds, so its own word on what became of it comes first. */
-const WRITE_TIMEOUT_MS = 75_000;
+/** How long starting or opening a chat may take before its outcome counts as unknown. The hub itself takes up to 85
+ *  seconds for a start (20 to read the bot's chats, then 65 for the computer), so its own word on it comes first. */
+const WRITE_TIMEOUT_MS = 100_000;
 
 /** What to ask the hub with for this row's bot; undefined on an older hub, or while its computer cannot list chats. */
 export function botChatTarget(row: Pick<AgentSession, "id" | "bot"> | undefined): BotChatTarget | undefined {

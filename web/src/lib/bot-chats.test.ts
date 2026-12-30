@@ -116,6 +116,29 @@ describe("starting a chat", () => {
     expect(new Set(ids()).size).toBe(2);
   });
 
+  it("waits for the hub's own answer, then gives up with the id kept", async () => {
+    vi.useFakeTimers();
+    try {
+      const target = lib.botChatTarget(row())!;
+      vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+        sent.push({ url, body: JSON.parse(String(init!.body)) });
+        return new Promise((_, no) => init!.signal!.addEventListener("abort", () => no(new DOMException("aborted", "AbortError"))));
+      });
+      let ended: unknown;
+      void lib.createBotChat(target).catch((e: unknown) => { ended = e; });
+      await vi.advanceTimersByTimeAsync(85_000); // the longest the hub takes
+      expect(ended).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(ended).toBeInstanceOf(Error);
+      expect(lib.unconfirmedBotChat(target)).toBe(true);
+      void lib.createBotChat(target).catch(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(new Set(ids()).size).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps each bot's unconfirmed chat its own, on each computer", async () => {
     const one = lib.botChatTarget(row())!, two = lib.botChatTarget(row({ machineId: "m2" }))!;
     respond = () => answer({ error: "x" }, 502);

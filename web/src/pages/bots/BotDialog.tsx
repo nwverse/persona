@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent, typ
 import { t } from "../../i18n";
 import { onAgentsChanged } from "../../lib/agent-more";
 import type { AgentSession, BotWaiting } from "../../lib/agents";
-import { credentialOwner, errorText, isAbort } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, isAbort } from "../../lib/api";
 import { BotChatMismatch, botChatTarget, botTargetKey, createBotChat, fetchBotChats, groupBotChats, openBotChat, unconfirmedBotChat, unresolvedBotChat, type BotChat, type BotChats, type OpenedBotChat } from "../../lib/bot-chats";
 import { botApp, botChatRoute } from "../../lib/bot-rows";
 import { href, navigate, onLinkClick } from "../../lib/router";
@@ -25,7 +25,18 @@ const held = new Map<string, BotChats>();
 const SETTLE_MS = 3_000;
 const SETTLE_TRIES = 10;
 
-const reasonOf = (e: unknown) => (e instanceof BotChatMismatch ? t("bot-chats.wrong_answer") : errorText(e));
+/** The refusals `errorText` has plain words of its own for: this server or the bot's computer cannot be reached. */
+const WORDED = new Set(["assistant_offline", "node_unreachable", "timeout"]);
+
+/** Why it did not work, in this page's words: what the hub writes for programs (its codes, a request's id) is not shown. */
+function reasonOf(e: unknown): string {
+  if (e instanceof BotChatMismatch) return t("bot-chats.wrong_answer");
+  if (!(e instanceof ApiError) || WORDED.has(e.code ?? "")) return errorText(e);
+  if (e.status === 403) return t("bot-chats.why_forbidden");
+  if (e.code === "bot_chat_unavailable") return t("bot-chats.why_unavailable");
+  if (e.code === "bot_chat_unsupported") return t("bot-chats.why_unsupported");
+  return t("bot-chats.why_refused");
+}
 
 export function BotChatsDialog({ open, onClose, row, sid }: { open: boolean; onClose: () => void; row: AgentSession; sid: string }) {
   const target = useMemo(() => botChatTarget(row), [row]);
