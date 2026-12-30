@@ -454,8 +454,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		ModulesOff: modulesOff,
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
-		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
-		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
 	// Bind document delivery before exposing the service to requests or reconnects.
 	svc.initSpaceDocs(ctx)
 	_ = stopLossCtrl(svc)
@@ -499,8 +498,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
 		OnSendFact:   svc.approvalDurable().NotifySentRow,
-		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
-		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		DRQuarantine: bh.drQuarantined,
+		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
 	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {

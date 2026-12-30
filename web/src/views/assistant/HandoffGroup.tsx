@@ -1,4 +1,3 @@
-import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Collapsible summary card and consecutive-run batching for multi-task hand-offs (#17766).
 // Loaded with task feed entries, keeping the grouping and its copy off the cold first screen.
 import { Fragment, memo, useContext, useEffect, useId, useMemo, useState } from "react";
@@ -6,8 +5,13 @@ import { feedItemManager, field, hasDeferredPlanTasks, itemPlan, plannedTaskItem
 import { failedToStart, interruption, isCancelled, isSupersededFailedStart, todoStatus, type Todo, type TodoAgent } from "../../lib/todos";
 import { supersededFailedStarts, supersededFailedStartTargets, workTitleKey, type SupersededTarget } from "../../lib/todo-triage";
 import { stateOf } from "../../lib/format";
+import { sessionAgent, markId } from "../../lib/agent-kind";
+import { executionMachineId, machineWithHub } from "../../lib/mesh";
+import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
+import type { CodingAgentAvatarSession } from "../../lib/coding-agent-avatar";
 import { stateCount } from "../../lib/state-labels";
 import { conversationManager, defaultManager, routedConversationManager } from "../../lib/manager-choice";
+import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 import { taskPlacementWait } from "../../lib/start-retry";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
 import type { MissingTodoSync } from "../../lib/handoff-todo-sync";
@@ -65,7 +69,7 @@ export function handoffAgents(agents: TodoAgent[], since?: string, fallback = tr
 }
 
 type HandoffPlan = Pick<Handoff, "key" | "title" | "preset" | "presetDisplayName" | "manager" | "agentKind" | "launcher" |
-  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue"> & {
+  "placementWait" | "quotaNote" | "waitingPrerequisites" | "waitingPrerequisiteLine" | "waitingPrerequisiteTitles" | "startingFromQueue" | "plannedMachine" | "plannedCwd"> & {
   error?: string;
   todoId?: string;
   todoWriteSeq?: number;
@@ -96,13 +100,14 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
   // carried on out of this conversation, with no Agent of its own: the card stands for the task, as its newest Agent
   const shown = own.length === 0 && successor && successor !== "here" ? handoffAgents(linked) : own;
   const { preset, presetDisplayName, manager, agentKind, launcher } = planned ?? {};
+  const placement = planned?.plannedMachine ? { plannedMachine: planned.plannedMachine, plannedCwd: planned.plannedCwd } : {};
   const placedAgent = !todo || todo.agents === undefined ? planned?.placedAgent : undefined;
   const superseded = successor && (own.length > 0 || placedAgent) ? true : undefined;
   if (todo && shown.length > 0) {
     return shown.map((a) => ({
       key: `${a.machine_id}/${a.session_id}`, title: todo.title, wake, mid: a.machine_id, sid: a.session_id,
       agentTitle: a.title, todo: todo.id, quotaNote: planned?.quotaNote, superseded,
-      preset, presetDisplayName, manager, agentKind: a.agent || agentKind, launcher,
+      preset, presetDisplayName, manager, agentKind: a.agent || agentKind, launcher, ...placement,
     }));
   }
   // an earlier plan with no Agent of its own: the later plan's card in this conversation stands for the task
@@ -137,7 +142,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
       todo: todo?.id ?? planned.todoId,
       quotaNote: planned.quotaNote,
       superseded,
-      preset, presetDisplayName, manager, agentKind, launcher,
+      preset, presetDisplayName, manager, agentKind, launcher, ...placement,
     }];
   }
   const firstSeenElapsed = planned?.firstSeenAt ? Date.now() - planned.firstSeenAt : 0;
@@ -165,7 +170,7 @@ export function taskHandoffs(todo: Todo | undefined, planned: HandoffPlan | unde
     title: todo?.title ?? planned?.title ?? "",
     wake: wake === "started" ? "created" : wake,
     todo: todo?.id,
-    preset, presetDisplayName, manager, agentKind, launcher,
+    preset, presetDisplayName, manager, agentKind, launcher, ...placement,
     failure: failure || undefined,
     ended: ended || undefined,
     checking: checking || undefined,
@@ -500,12 +505,33 @@ function HandoffGroup({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
 }
 
 function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: string }) {
-  const rpgIcons = useRpgRoleIcons();
-  const groupRole = useStore((s) => {
-    if (!rpgIcons) return undefined;
-    const roles = handoffs.map((h) => rpgIcons.sessionRpgRole(h.mid && h.sid ? sessionIn(s, h.mid, h.sid) : undefined));
-    return roles.includes("orc") ? "orc" : roles.includes("goblin") ? "goblin" : "skeleton";
+  const machines = useStore((s) => s.machines);
+  const groupView = useStore((s) => {
+    const seen = new Map<string, { key: string; session: Record<string, unknown>; machineId?: string }>();
+    const machineIds = new Set<string>();
+    for (const h of handoffs) {
+      const session = h.mid && h.sid ? sessionIn(s, h.mid, h.sid) : undefined;
+      const linked = h.todo ? s.todos.find((t) => t.id === h.todo)?.agents?.find((a) => a.machine_id === h.mid && a.session_id === h.sid) : undefined;
+      const machineId = (session ? executionMachineId(session) : "") || h.mid || linked?.machine_id || h.plannedMachine || "";
+      if (machineId) machineIds.add(machineId);
+      if (!session && !h.agentKind && !h.launcher) continue;
+      const target = session ?? { agent: h.agentKind ?? "", launcher: h.launcher };
+      const { agent, label } = sessionAgent(target);
+      const key = markId(agent, label) || label || agent;
+      if (!seen.has(key)) seen.set(key, {
+        key, machineId: machineId || undefined,
+        session: session ? {
+          agent: session.agent, agent_label: session.agent_label, launcher: session.launcher, model: session.model,
+          source_kind: session.source_kind, source_instance_id: session.source_instance_id, host: session.host,
+          space_kind: session.space_kind, pane_id: session.pane_id, agent_surface: session.agent_surface,
+        } : { agent: h.agentKind ?? "", launcher: h.launcher },
+      });
+    }
+    return JSON.stringify({ avatars: [...seen.values()].slice(0, 3), machines: [...machineIds] });
   });
+  const view = JSON.parse(groupView) as { avatars: { key: string; session: Record<string, unknown>; machineId?: string }[]; machines: string[] };
+  const deviceRange = view.machines.length === 1 ? machineWithHub(view.machines[0]!, machines)
+    : view.machines.length > 1 ? t("assistant-tasks.multi_handoff_devices", { count: view.machines.length }) : "";
   const groupState = useContext(HandoffGroupStateContext);
   const [expanded, setExpanded] = useState(() => groupState?.get(groupKey) ?? false);
   const listId = useId();
@@ -540,12 +566,30 @@ function DispatchGroup({ handoffs, groupKey }: { handoffs: Handoff[]; groupKey: 
         onClick={toggle}
         className="group flex min-h-11 w-full min-w-0 items-center gap-2.5 px-3.5 py-2 text-left transition-colors hover:bg-hover focus-visible:outline-none focus-visible:bg-hover"
       >
-        {rpgIcons && groupRole ? <rpgIcons.RpgRoleIcon role={groupRole} size={22} /> : <Icon name="cornerDownRight" size={14} stroke={2} className="shrink-0 text-ink-2" />}
+        {view.avatars.length > 0 ? (
+          <span data-handoff-group-avatars className="flex shrink-0 items-center -space-x-1.5">
+            {view.avatars.map((a) => (
+              <span key={a.key} className="relative inline-flex rounded-full bg-surface ring-2 ring-surface">
+                <CodingAgentAvatar session={a.session as unknown as CodingAgentAvatarSession} size={20} ring="surface" decorative showEngineBadge={false} machine={a.machineId ? machines.find((m) => m.id === a.machineId) : undefined} />
+              </span>
+            ))}
+          </span>
+        ) : (
+          <Icon name="cornerDownRight" size={14} stroke={2} className="shrink-0 text-ink-2" />
+        )}
         <span className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
-          <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink tabular-nums">
-            {dispatchedCount > 0
-              ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
-              : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="min-w-0 truncate text-meta leading-5 font-medium text-ink tabular-nums">
+              {dispatchedCount > 0
+                ? t("assistant-tasks.multi_handoff_title", { count: dispatchedCount })
+                : t("assistant-tasks.multi_handoff_covered", { count: handoffs.length })}
+            </span>
+            {deviceRange && (
+              <span data-handoff-group-devices title={deviceRange} className="inline-flex min-w-0 shrink items-center gap-1 text-label text-ink-3">
+                <Icon name="monitor" size={12} stroke={2} className="shrink-0" />
+                <span className="min-w-0 truncate">{deviceRange}</span>
+              </span>
+            )}
           </span>
           {/* tabular figures: a proportional 1 is half a 2's width, so "1 个" read as unspaced beside "2 个" */}
           {showSummary && (
@@ -617,6 +661,7 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
         || undefined;
       return [{
         key: `${plan.id}/${i}`,
+        planTaskIndex: i,
         title: task.title,
         wake: task.continues ? "continuation" : "created",
         covered: true,
@@ -628,6 +673,7 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
     if (task.skipped) {
       return [{
         key: `${plan.id}/${i}`,
+        planTaskIndex: i,
         title: task.title,
         wake: task.continues ? "continuation" : "created",
         covered: true,
@@ -654,6 +700,8 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
       todoWriteSeq: task.todo_write_seq,
       placedAgent,
       ...legacyRefetch(state, id),
+      plannedMachine: task.machine,
+      plannedCwd: task.cwd,
       preset: task.resolved ? task.resolved.preset : task.dispatch?.tier || task.tier,
       presetDisplayName: task.resolved?.preset_display_name,
       manager,
@@ -665,7 +713,8 @@ export function planHandoffs(plan: TaskPlan, plans: Record<string, TaskPlan>, st
       waitingPrerequisiteLine: prereq.line,
       waitingPrerequisiteTitles: prereq.tooltip,
       startingFromQueue,
-    }, task.continues ? "continuation" : "started", plans, todoSync(state), since);
+    }, task.continues ? "continuation" : "started", plans, todoSync(state), since)
+      .map((h) => ({ ...h, planTaskIndex: i }));
   });
 }
 
@@ -693,15 +742,52 @@ function HandoffCards({ handoffs, groupKey, carriedOver }: { handoffs: Handoff[]
   );
 }
 
-function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items: readonly FeedItem[]; plans: Record<string, TaskPlan> }) {
-  const carriedOver = Boolean(items[0] && isMainHandover(items[0]));
-  const handoffs = useStoreRows((s) => {
+/** Bind each old startup notice to the matching source row immediately before or after it. A row can yield several
+ *  Agent cards; the notice belongs to that row and is shown once on the first card of the matching plan task. */
+function attachAdjacentRouteNotices(items: readonly FeedItem[], handoffs: readonly Handoff[]): { notes: Map<Handoff, string>; consumed: Set<string> } {
+  const byItem = new Map<string, Handoff[]>();
+  for (const handoff of handoffs) {
+    if (!handoff.sourceItem) continue;
+    const list = byItem.get(handoff.sourceItem) ?? [];
+    list.push(handoff);
+    byItem.set(handoff.sourceItem, list);
+  }
+  const notes = new Map<Handoff, string>();
+  const consumed = new Set<string>();
+  for (let i = 0; i < items.length; i++) {
+    const notice = items[i]!;
+    if (notice.kind !== "notice" || !notice.ref || !isLegacyCodexRouteFeed(notice)) continue;
+    for (const j of [i - 1, i + 1]) {
+      const row = items[j] ? byItem.get(items[j]!.id) : undefined;
+      const target = row?.find((h) => h.todo === notice.ref);
+      if (!target) continue;
+      const planTaskIndex = target.planTaskIndex;
+      const card = planTaskIndex === undefined ? target : row!.find((h) => h.planTaskIndex === planTaskIndex);
+      if (!card || notes.has(card)) continue;
+      notes.set(card, t("assistant-tasks.codex_effort_terminal"));
+      consumed.add(notice.id);
+      break;
+    }
+  }
+  return { notes, consumed };
+}
+
+function FeedHandoffsBatch({ groupKey, items, plans, renderOther }: {
+  groupKey: string;
+  items: readonly FeedItem[];
+  plans: Record<string, TaskPlan>;
+  renderOther?: (item: FeedItem) => React.ReactNode;
+}) {
+  const firstHandover = items.find((item) => isMainHandover(item));
+  const carriedOver = Boolean(firstHandover);
+  const handoffs = useStoreRows((s): Handoff[] => {
     const seen = new Set<string>();
     const out: Handoff[] = [];
     const lookup = carriedOver ? taskSessionLookup(s) : undefined;
     const supersededTargets = carriedOver ? undefined : supersededFailedStartTargets(s.todos, Date.now());
     for (const item of items) {
       if (carriedOver) {
+        if (item.kind !== "task") continue;
         const id = item.ref;
         if (!id || seen.has(id)) continue;
         seen.add(id);
@@ -716,7 +802,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
             legacyElapsedMs: legacyElapsed(legacy.firstSeenAt, item.at),
           },
         }) === "gone";
-        out.push({
+        out.push({ sourceItem: item.id,
           key: id, todo: todo?.id, title: todo?.title ?? "", wake: "active",
           taskStatus: todo && todoStatus(todo, lookup), ended: !todo && legacy.deleted, checking: checking || undefined,
           missingTodoId: todo ? undefined : id, todoWriteSeq: item.todo_write_seq,
@@ -729,7 +815,7 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         for (const h of planHandoffs(plan, plans, s, item.at, supersededTargets)) {
           const key = seen.has(h.key) ? `${item.id}:${h.key}` : h.key;
           seen.add(key);
-          out.push(key === h.key ? h : { ...h, key });
+          out.push({ ...(key === h.key ? h : { ...h, key }), sourceItem: item.id });
         }
       } else if (item.kind === "task" && item.ref) {
         if (plannedTaskItem(item, plans)) continue;
@@ -754,15 +840,38 @@ function FeedHandoffsBatch({ groupKey, items, plans }: { groupKey: string; items
         }, wake, plans, todoSync(s), item.at, TASK_LINE_SLACK_MS)) {
           const key = seen.has(h.key) ? `${item.id}:${h.key}` : h.key;
           seen.add(key);
-          out.push(key === h.key ? h : { ...h, key });
+          out.push({ ...(key === h.key ? h : { ...h, key }), sourceItem: item.id });
         }
       }
     }
     return out;
   });
-  const first = items[0];
-  const key = carriedOver && first ? `handover:${first.conversation}:${first.at}` : groupKey;
-  return <HandoffCards handoffs={handoffs} groupKey={key} carriedOver={carriedOver} />;
+  const { notes: routeNotes, consumed: consumedRouteNotices } = attachAdjacentRouteNotices(items, handoffs);
+  const key = carriedOver && firstHandover ? `handover:${firstHandover.conversation}:${firstHandover.at}` : groupKey;
+  const output: React.ReactNode[] = [];
+  let batch: Handoff[] = [];
+  let batchStart = 0;
+  const flush = (end: number) => {
+    if (batch.length === 0) return;
+    output.push(<HandoffCards key={`${key}:${items[batchStart]?.id ?? end}`} handoffs={batch} groupKey={key} carriedOver={carriedOver} />);
+    batch = [];
+  };
+  for (const [index, item] of items.entries()) {
+    const owned = handoffs.filter((h) => h.sourceItem === item.id);
+    if (owned.length > 0) {
+      if (batch.length === 0) batchStart = index;
+      batch.push(...owned.map((h) => {
+        const routeNote = routeNotes.get(h);
+        return routeNote ? { ...h, routeNote } : h;
+      }));
+      continue;
+    }
+    if (item.kind === "notice" && consumedRouteNotices.has(item.id)) continue;
+    flush(index);
+    output.push(<Fragment key={item.id}>{renderOther?.(item)}</Fragment>);
+  }
+  flush(items.length);
+  return <>{output}</>;
 }
 
 /** Renders a contiguous run of `plan` / `task` feed items, splitting around any non-started plan (open or dismissed)
@@ -778,14 +887,17 @@ export const HandoffFeedRun = memo(function HandoffFeedRun({
   const segments = useMemo(() => {
     const out: ({ kind: "other"; item: FeedItem } | { kind: "handoffs"; key: string; items: FeedItem[] })[] = [];
     let batch: FeedItem[] = [];
+    let batchHandover: boolean | undefined;
     const flush = () => {
       if (batch.length > 0) {
         out.push({ kind: "handoffs", key: batch[0]!.id, items: batch });
         batch = [];
+        batchHandover = undefined;
       }
     };
     for (const item of items) {
-      if (batch.length && isMainHandover(batch[0]!) !== isMainHandover(item)) flush();
+      const handover = item.kind === "task" || item.kind === "plan" ? isMainHandover(item) : undefined;
+      if (handover !== undefined && batchHandover !== undefined && batchHandover !== handover) flush();
       if (item.kind === "plan") {
         const shown = (item.ref ? plans[item.ref] : undefined) ?? itemPlan(item);
         if (!shown) continue;
@@ -794,8 +906,12 @@ export const HandoffFeedRun = memo(function HandoffFeedRun({
           out.push({ kind: "other", item });
         } else {
           batch.push(item);
+          batchHandover = handover;
         }
       } else if (item.kind === "task") {
+        batch.push(item);
+        batchHandover = handover;
+      } else if (item.kind === "notice" && isLegacyCodexRouteFeed(item)) {
         batch.push(item);
       }
     }
@@ -808,7 +924,7 @@ export const HandoffFeedRun = memo(function HandoffFeedRun({
       {segments.map((seg) =>
         seg.kind === "other"
           ? <Fragment key={seg.item.id}>{renderOther?.(seg.item)}</Fragment>
-          : <FeedHandoffsBatch key={seg.key} groupKey={seg.key} items={seg.items} plans={plans} />,
+          : <FeedHandoffsBatch key={seg.key} groupKey={seg.key} items={seg.items} plans={plans} renderOther={renderOther} />,
       )}
     </>
   );

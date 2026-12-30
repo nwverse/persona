@@ -4,6 +4,7 @@ import PersonaModuleAPI
 import SwiftUI
 import UIKit
 import PersonaWire
+import PersonaExtensionWire
 #if os(iOS) && canImport(PersonaNavigationSchedules)
 import PersonaNavigationSchedules
 #endif
@@ -187,7 +188,7 @@ extension AssistantSidebar {
         let nav = SidebarNavigationController.shared
         return SidebarNavigationCatalog.showsEntry(
             key,
-            omitting: nav.snapshot.sidebarOmitted,
+            omitting: nav.effectiveSidebarOmitted(features: envModel.hubFeatures),
             enabling: nav.effectiveSidebarEnabled(features: envModel.hubFeatures),
             healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: sidebarExtensionPlaces),
             arrangement: nav.confirmedArrangement,
@@ -299,7 +300,8 @@ extension AssistantSidebar {
             ForEach(places.filter { $0 != .more && showsEntry(ShellTabBar.id($0)) }, id: \.self) { item in
                 if item == .assistant, let tree = envModel.sidebarConversationTree,
                    let node = tree.secretary(envModel.assistantMain?.sessionID) {
-                    mainItem(all, tree: tree, node: node, selected: inFront(item, shell: shell)) {
+                    let selected = inFront(item, shell: shell) && current != nil && current == envModel.assistantMain
+                    mainItem(all, tree: tree, node: node, selected: selected) {
                         pickAssistantPlace(shell)
                     }
                 } else {

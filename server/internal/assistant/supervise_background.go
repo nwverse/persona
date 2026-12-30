@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -154,8 +155,8 @@ func (s *Service) legacyBackgroundNotice(ctx context.Context, self, todoID strin
 }
 
 // legacyBackgroundTold is the record of the old background notices, saved with the queue that holds them.
-func (s *Service) legacyBackgroundTold() relay.Outbox[relayMsg, bool] {
-	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground })
+func (s *Service) legacyBackgroundTold(candidate ...*relayState) relay.Outbox[relayMsg, bool] {
+	return relayOutbox(s, func(st *relayState) *map[string]bool { return &st.LegacyBackground }, candidate...)
 }
 
 // noMainOriginFallback identifies only the new delivery fallback that must not become closeout evidence. conversation
@@ -298,6 +299,10 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 	if relayReady {
 		r.replacingRefs().AddLocked(old)
 		for _, m := range r.st.Queue[old] {
+			if m.Tool == superviseTool && m.Signals != "" && isRelayHeadPinned(m) {
+				signals, _ := decodeDigestSignals(m.Signals)
+				lost = supervisequeue.Excluding(lost, signals, signalIdentity)
+			}
 			if m.Card != "" {
 				cardIDs = append(cardIDs, m.Card)
 			}
@@ -382,6 +387,11 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 					if deferHead && idx == 0 {
 						continue
 					}
+					if msg.Tool == superviseTool && msg.Signals != "" && isRelayHeadPinned(msg) {
+						ordinaryKept = append(ordinaryKept, msg)
+						retained = append(retained, msg)
+						continue
+					}
 					if msg.Tool == superviseTool && len(lost) > 0 {
 						if to == "" {
 							retained = append(retained, msg)
@@ -406,7 +416,7 @@ func (s *Service) backgroundLostWithOpts(ctx context.Context, old, to, web strin
 						if deferHead && idx == 0 {
 							continue
 						}
-						if msg.Tool == superviseTool && len(lost) > 0 {
+						if msg.Tool == superviseTool && (len(lost) > 0 || msg.Signals != "" && isRelayHeadPinned(msg)) {
 							continue
 						}
 						if opts.cardsOnly && msg.Card == "" && msg.Tool != superviseTool {
@@ -714,11 +724,11 @@ func (s *Service) startBackground(ctx context.Context) (string, error) {
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 100*time.Second)
 	defer cancel()
 	sctx = context.WithValue(sctx, supervisionStartup{}, supervisionrole.RoleBackground())
-	c, err := s.startConversation(sctx, startParams{Text: prompts.RenderSupervisorStart(prompts.SupervisorStart{Owner: s.owner(ctx)}), Purpose: models.PurposeSupervise, Origin: OriginTask, Source: &proto.MessageSource{Kind: proto.SourceSupervision}})
+	c, err := s.startConversation(sctx, startParams{Text: prompts.RenderSupervisorStart(prompts.SupervisorStart{Owner: s.owner(ctx)}), Purpose: models.PurposeSupervise, Origin: conversationhistory.OriginTask, Source: &proto.MessageSource{Kind: proto.SourceSupervision}})
 	if err != nil {
 		return "", err
 	}
-	s.holdPushes(sctx, c.SessionID)
+	s.holdPushesForLease(sctx, c.SessionID, supervisionHold{Machine: c.MachineID, receipt: supervisequeue.Legacy(c.SessionID)})
 	now := time.Now().UTC()
 	s.availStartedBy(c.MachineID, c.SessionID, proto.SourceSupervision, now) // its first round, as every later one (availability.go)
 	if _, err := s.updateSettings(sctx, func(v *Settings) error {

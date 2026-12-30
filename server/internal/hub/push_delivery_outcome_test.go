@@ -76,7 +76,7 @@ func newOutcomeTestEnv(t *testing.T, apnsHandler http.Handler, deadAPNs bool) *o
 	h.store = store
 	p := newPusher(t.TempDir(), store, t.Logf)
 	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
+	p.revoked = h.devtok.devices.Revoked
 	p.hubID = h.hubID
 	p.retryWaits = nil
 	h.push = p
@@ -679,7 +679,7 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 	p := newPusher(t.TempDir(), hubDB, t.Logf)
 	t.Cleanup(p.sends.Wait)
 	p.quiesce = &h.quiesce
-	p.revoked = h.isDeviceRevoked
+	p.revoked = h.devtok.devices.Revoked
 	p.hubID = h.hubID
 	p.onZeroAccepted = h.pushZeroAccepted
 	p.retryWaits = nil
@@ -704,7 +704,7 @@ func ownerAskedPushHub(t *testing.T, device, token, session string) (*Hub, *http
 		return []proto.Session{{SessionID: session, Cwd: convDir, Title: "Main", UpdatedAt: time.Now().UTC()}}
 	})
 	n.known[session] = true
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Timezone: "UTC"}); err != nil {
+	if err := store.PutSetting(ctx, "assistant", assistant.Settings{MachineID: "server", Main: session, Zone: zoneNamed("UTC")}); err != nil {
 		t.Fatal(err)
 	}
 	dialAssistant(t, h, srv.URL, false)

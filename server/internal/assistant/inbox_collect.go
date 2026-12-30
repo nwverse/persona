@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -28,28 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// larkRequestAccount sets a Feishu item's OLAccount for the lark.account the hub runs with now.
-func (b *inboxBook) larkRequestAccount(it *record.InboxItem) {
-	if it.Lark == nil {
-		return
-	}
-	it.Lark.OLAccount = 0
-	if a := larkItemAccount(it); a != b.larkDefault() {
-		it.Lark.OLAccount = a
-	}
-}
-
 // larkDefault is the lark.account the hub runs with now.
 func (b *inboxBook) larkDefault() int { return max(int(b.larkAccount.Load()), 1) }
-
-// larkItemAccount is the gateway account a Feishu item came from; zero in rows from before accounts were recorded
-// is account 1.
-func larkItemAccount(it *record.InboxItem) int {
-	if it.Lark == nil {
-		return 0
-	}
-	return max(it.Lark.AccountID, 1)
-}
 
 // InboxCollected is inbox.collected: what one collection of the hub read. It applies what changed; the items a
 // plugin's connector starts enter the list once triaged (admitInbox, in the background): until then nothing lists,
@@ -366,13 +347,7 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 		Items []record.InboxItem `json:"items"`
 	}
 	out := result{Items: []record.InboxItem{}}
-	for _, it := range s.inbox.sources.Copies(func(it *record.InboxItem) bool {
-		if it.Source != "larkcli" || it.Connector == nil {
-			return false
-		}
-		_, ok := wanted[inboxview.LarkReplayMessage(base, it.Connector.Thread, it.Last)]
-		return ok
-	}) {
+	for _, it := range s.inbox.sources.Replayed(base, wanted) {
 		listed := it.Listed()
 		listed.Context = it.Context
 		out.Items = append(out.Items, listed)
@@ -387,7 +362,7 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 // publishReviewConflict supplements missing forge notifications, without a second
 // poller or delivery path. Each URL/head has its own durable receipt; recovery or
 // another task observing the same head never creates another notification.
-func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status TodoPRStatus) error {
+func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status stages.TodoPRStatus) error {
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
 	}

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
@@ -23,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/links/linksadapt"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -46,14 +49,6 @@ func chainLine(e record.InboxChainEntry, loc *time.Location) string {
 	return inboxreconcile.FormatChainLine(e.At, e.Text, e.Detail, loc)
 }
 
-func inboxItemCooldownRemaining(b *inboxBook, it *record.InboxItem, cfg InboxAgentConfig, now time.Time) time.Duration {
-	return b.activeChats.Remaining(it.ChatKey(), inboxautoagent.EffectiveActiveChatCooldown(cfg), now)
-}
-func inboxItemDebounceEnabled(b *inboxBook, it *record.InboxItem, cfg InboxAgentConfig, now time.Time) bool {
-	return it != nil && inboxautoagent.ChatDebounceDuration(it.Kind, it.Lark != nil, it.Lark != nil && it.Lark.IsGroup,
-		it.Group != nil, it.Mail != nil, it.Doc != nil, it.Moment != nil, inboxItemCooldownRemaining(b, it, cfg, now), cfg) > 0
-}
-
 // escalate hands the manager its work, under b.mu: a newly triaged Needs you event (recent) gets a processing
 // conversation (queued); new content of an event that has one — being handled, or triaged Needs you again — is sent into
 // that conversation. It returns the items it moved, settled (inbox/ledger/rollback.go).
@@ -71,26 +66,24 @@ func (b *inboxBook) escalateWithPolicyAndDebounce(since, now time.Time, policy r
 	if len(only) > 0 {
 		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
 	}
-	return b.Escalate(since, now, policy, rawPolicy, cfg, func(it *record.InboxItem) time.Duration { return inboxItemCooldownRemaining(b, it, cfg, now) }, among)
+	return b.Escalate(since, now, policy, rawPolicy, cfg, &b.activeChats, among)
 }
 
 // conversationsByEvent are the processing conversations by the event they were started for (their origin's ref),
 // the newest live (non-deleted) one of each.
 func (s *Service) conversationsByEvent(ctx context.Context) map[string]SessionRef {
-	b := &s.origins
-	b.mu.Lock()
-	if !s.originsLocked(ctx) {
-		b.mu.Unlock()
+	opened, read := s.origins().Where(ctx, func(o origins.Origin) bool { return o.Is(conversationhistory.OriginInbox) && o.Ref() != "" })
+	if !read {
 		return nil
 	}
 	type candidate struct {
 		ref, machine, sid string
 		at                time.Time
 	}
-	cands := inboxreconcile.CollectMapEntries(b.m, func(sid string, o *convOrigin) (candidate, bool) {
-		return candidate{ref: o.Ref, machine: o.MachineID, sid: sid, at: o.At}, o.Origin == OriginInbox && o.Ref != ""
-	})
-	b.mu.Unlock()
+	cands := make([]candidate, 0, len(opened))
+	for sid, o := range opened {
+		cands = append(cands, candidate{ref: o.Ref(), machine: o.Machine(), sid: sid, at: o.Since()})
+	}
 	deletedRows, delErr := s.deletedConversationsSnapshot(ctx)
 	deletedIDs := inboxreconcile.MapKeySet(deletedRows, func(r deletedConversation) string { return r.ID })
 	return inboxreconcile.SelectNewestLiveOrigins(cands,
@@ -119,7 +112,7 @@ func (s *Service) deliverPending(ctx context.Context) {
 	cfg := s.inboxConfig(ctx).Agent
 	now := time.Now()
 	clearInboxDebouncesForCfg(ctx, s, cfg, now)
-	for _, it := range b.OwedNotes(now, func(it *record.InboxItem) bool { return inboxItemDebounceEnabled(b, it, cfg, now) }) {
+	for _, it := range b.OwedNotes(now, cfg, &b.activeChats) {
 		s.deliverNotes(ctx, it)
 	}
 }
@@ -176,7 +169,7 @@ func (s *Service) deliverNotes(ctx context.Context, it *record.InboxItem) {
 	now := time.Now()
 	// Forgotten (drop) while this was on its way: nothing goes, and the lock this may have put back goes again. One of an
 	// item kept under the id since is another's, and stays.
-	d, err := b.NextDelivery(ctx, it, fullCfg.Agent, fullCfg.ReplyPolicy, func(it *record.InboxItem) bool { return inboxItemDebounceEnabled(b, it, fullCfg.Agent, now) },
+	d, err := b.NextDelivery(ctx, it, fullCfg.Agent, fullCfg.ReplyPolicy, &b.activeChats,
 		func() { b.telling.CompareAndDelete(it.ID, mu) }, now)
 	if err != nil || d == nil {
 		return
@@ -352,14 +345,8 @@ func inboxTodoStandalone(t Todo) bool {
 }
 
 func inboxOriginMatchesItem(ctx context.Context, s *Service, originSession, itemID, procSession string) bool {
-	b := &s.origins
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.originsLocked(ctx) {
-		return false
-	}
-	o := b.m[originSession]
-	return o != nil && o.Origin == OriginInbox && (o.Ref == itemID || (o.Ref == "" && procSession != "" && originSession == procSession))
+	o, _ := s.origins().Of(ctx, originSession)
+	return o.Is(conversationhistory.OriginInbox) && (o.Ref() == itemID || (o.Ref() == "" && procSession != "" && originSession == procSession))
 }
 
 func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
@@ -389,8 +376,8 @@ func inboxTodoHasUnmergedPR(ctx context.Context, s *Service, t Todo) bool {
 	if t.PRStatus != nil {
 		primaryURL, primaryState = t.PRStatus.URL, t.PRStatus.State
 	}
-	observed := inboxcontext.CollectPRStateInputs(t.PRStatus != nil, primaryURL, primaryState, t.OtherPRs, func(pr TodoPRStatus) (string, string) { return pr.URL, pr.State })
-	return inboxcontext.HasUnmergedPR(t.Delivery != nil && t.Delivery.waitsForOwner(), delivery, merged, append([]string{t.PRURL}, t.PRs...), observed, normalizePRKey)
+	observed := inboxcontext.CollectPRStateInputs(t.PRStatus != nil, primaryURL, primaryState, t.OtherPRs, func(pr stages.TodoPRStatus) (string, string) { return pr.URL, pr.State })
+	return inboxcontext.HasUnmergedPR(t.Delivery != nil && t.Delivery.WaitsForOwner(), delivery, merged, append([]string{t.PRURL}, t.PRs...), observed, normalizePRKey)
 }
 
 // richContextSnapshotLocked captures an immutable InboxItem snapshot under b.mu for first-turn AI twin enrichment.

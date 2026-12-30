@@ -53,6 +53,8 @@ type Record struct {
 	// LegacyDataOwner is durable proof that this installed row continues a real persisted built-in installation.
 	// Unlike BuiltinPredecessor it is never set for a handoff from an in-memory shell without a stored predecessor.
 	LegacyDataOwner bool `json:"-"`
+	// PredatesOwnerProof preserves a pre-migration default for this installation only.
+	PredatesOwnerProof bool `json:"-"`
 	// DeleteSecrets removes these sealed rows in the same transaction as the record write.
 	DeleteSecrets []string `json:"-"`
 	// PutSecrets seals and saves these names in the same transaction as a first installation insert.
@@ -420,20 +422,27 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	if r.extensions[m.ID] != nil {
 		return fmt.Errorf("plugin %q: duplicate id", m.ID)
 	}
-	var disabled []string
 	if standard {
 		if err := r.conflictsBuiltin(m); err != nil {
 			return err
 		}
-		disabled = m.StartsOff(nil, nil)
 	}
-	raw, _ := json.Marshal(m)
+	row := builtinRecord(m, standard)
+	row.Enabled = enabled
 	mutation := r.settingsWriteLocked(m.ID)
-	r.extensions[m.ID] = &Extension{Record: Record{ID: m.ID, Source: SourceBuiltin, Version: m.Version, Manifest: raw,
-		standardBuiltin: standard, DisabledContributions: disabled, Granted: m.Permissions, GrantedDigest: Digest(m), Enabled: enabled},
-		Manifest: m.Without(disabled), Full: m, Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
+	r.extensions[m.ID] = &Extension{Record: row, Manifest: m.Without(row.DisabledContributions), Full: m,
+		Schema: schema, Dir: dir, L10n: translations, builtinDefaultEnabled: enabled}
 	mutation.finishLocked()
 	return nil
+}
+
+func builtinRecord(m *Manifest, standard bool) Record {
+	row := Record{ID: m.ID, Source: SourceBuiltin, standardBuiltin: standard}
+	if standard {
+		row.DisabledContributions = m.StartsOff(nil, nil)
+	}
+	row.adoptBuiltinManifest(m)
+	return row
 }
 
 // AddBuiltinTranslated is AddBuiltin for a manifest written in English, with its text in the other languages (a
@@ -677,6 +686,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 // Keep the compiled program and its grants separate from the owner's choices.
 func (r *Registry) loadBuiltinSettings(p *Extension, row Record) {
 	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	p.Record.PredatesOwnerProof = row.PredatesOwnerProof
 	if held := r.keptOff[row.ID]; held != nil {
 		held.row, p.Record.Enabled = row.Enabled, false
 	}
@@ -1002,6 +1012,8 @@ func (row Record) freshBuiltinShell() bool {
 // pinBaseline makes the store write conditional on the slot still holding the row this plan was validated against.
 // Origin is pinned even when empty, so a concurrent provenance change cannot be overwritten by a stale preview.
 func (r *Record) pinBaseline(saved Record) {
+	// Updates leave the migration-only column untouched, including a rollback to the compiled program.
+	r.PredatesOwnerProof = saved.PredatesOwnerProof
 	r.ExpectedID, r.ExpectedVersion = saved.ID, saved.Version
 	r.ExpectedSource = saved.Source
 	r.ExpectedUpdatedAt = saved.UpdatedAt

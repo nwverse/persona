@@ -85,7 +85,9 @@ struct PersonaApp: App {
                     if case .todo? = model.linkSheet { model.returnToStartIfHidden(.todos) }
                 }
                 #endif
-                .task(id: model.fleetLook) { LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces } }
+                .task(id: model.fleetLook) {
+                    await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
+                }
                 .onOpenURL { url in
                     SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
                     // A widget, the lock screen or a link brought the person in: the conversation they open reads the
@@ -156,7 +158,9 @@ struct PersonaApp: App {
                 // Tier 1 (always immediate): registry, live sockets, Live Activity, clipboard offer, and core refresh.
                 model.retryRegistry() // launched in the background before the first unlock: the pairing reads now
                 model.resumeLinks()
-                LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces }
+                Task {
+                    await LiveActivityController.shared.lookAsync(model.fleetLook, persona: model.persona, personas: model.personas)
+                }
                 #if os(iOS)
                 ClipboardOfferWatcher.shared.returned(model) // copied something elsewhere: offer to send it to a computer
                 #endif
@@ -590,7 +594,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         RecordingDayCatchUp.register()
         #endif
         #if os(iOS)
-        MeetingReplay.shared.clearEnded() // a replayed meeting tape (#10589) left from the last run leaves the recordings
+        RecordingLibrary.shared.whenLoaded { MeetingReplay.shared.clearEnded() } // a replayed meeting tape (#10589) left from the last run leaves the recordings
         #endif
         #if DEBUG
         RecordingSamples.showMeetingIfAsked() // `-showMeetingSample recording|paused|interrupted|minutes|pending|overview`
@@ -912,36 +916,48 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     )
                     return
                 }
-                #if os(iOS)
-                // A meeting's minutes (#3862 phase 6): the meeting's thread when its recording is on this phone; else, and
-                // from a hub that doesn't name it, the session the push names, as before.
-                if let recording = MeetingTalk.threadToOpen(pushedRecording, interaction: ixID, action: action,
-                                                            onPhone: { RecordingLibrary.shared.entry($0) != nil }) {
-                    MeetingRecorder.openMeeting(recording)
+                let finishNotification: @MainActor () -> Void = {
+                    #if os(iOS)
+                    // A meeting's minutes (#3862 phase 6): the meeting's thread when its recording is on this phone; else, and
+                    // from a hub that doesn't name it, the session the push names, as before.
+                    if let recording = MeetingTalk.threadToOpen(pushedRecording, interaction: ixID, action: action,
+                                                                onPhone: { RecordingLibrary.shared.entry($0) != nil }) {
+                        MeetingRecorder.openMeeting(recording)
+                        done()
+                        return
+                    }
+                    #endif
+                    // A push that names its page (#19126): the module that claims it opens it, else the app's own page
+                    // (#44786); else, and from a hub that doesn't name one, the session the push names, as before.
+                    if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
+                       let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
+                       AppModel.shared.openPushLink(pushedLink, modules: Modules.registry.handle) {
+                        done()
+                        return
+                    }
+                    // No interaction: a turn finished ("Done"), opened at its answer like from the list.
+                    if action != UNNotificationDismissActionIdentifier, let ref {
+                        let model = AppModel.shared
+                        SDKOperations.switchInput("link")
+                        model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
+                    }
+                    #if os(iOS)
+                    if let workspaceRoute {
+                        WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
+                    }
+                    #endif
                     done()
+                }
+                #if os(iOS)
+                if pushedRecording != nil, !RecordingLibrary.shared.isLoaded {
+                    Task { @MainActor in
+                        await RecordingLibrary.shared.waitForLoad()
+                        finishNotification()
+                    }
                     return
                 }
                 #endif
-                // A push that names its page (#19126): the module that claims it opens it, else the app's own page
-                // (#44786); else, and from a hub that doesn't name one, the session the push names, as before.
-                if let pushedLink, ixID == nil, action != UNNotificationDismissActionIdentifier,
-                   let origin = waterOrigin.group(AppModel.shared), origin == AppModel.shared.hub?.group,
-                   AppModel.shared.openPushLink(pushedLink, modules: Modules.registry.handle) {
-                    done()
-                    return
-                }
-                // No interaction: a turn finished ("Done"), opened at its answer like from the list.
-                if action != UNNotificationDismissActionIdentifier, let ref {
-                    let model = AppModel.shared
-                    SDKOperations.switchInput("link")
-                    model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
-                }
-                #if os(iOS)
-                if let workspaceRoute {
-                    WorkspaceStore.shared.openNotification(workspaceRoute, origin: waterOrigin, model: AppModel.shared)
-                }
-                #endif
-                done()
+                finishNotification()
             }
         }
     }

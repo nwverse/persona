@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -907,7 +908,8 @@ func (c *Component) ModelPickRefusal(ctx context.Context, machine, name string, 
 			return c.ownServiceErr(ctx, lang, l, machine)
 		}
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
 	}
@@ -969,7 +971,8 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
 		return nil
 	}
-	d, hasDev := c.host.Device(ctx, machine)
+	liveCtx, _ := devicelist.LiveContext(ctx)
+	d, hasDev := c.host.Device(liveCtx, machine)
 	if hasDev && !d.Online {
 		return nil // never claim launcher_missing while the node is offline or reconnecting
 	}
@@ -1581,7 +1584,7 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, p
 // missing explicit launchers to structured model_not_offered / launcher_missing rpc.Errors.
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
-		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindOther}
+		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindTerminalReview, ErrKindOther}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {

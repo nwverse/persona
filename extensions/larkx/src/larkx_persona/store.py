@@ -17,17 +17,22 @@ CREATE TABLE IF NOT EXISTS messages (
   type TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', at REAL NOT NULL DEFAULT 0,
   root TEXT NOT NULL DEFAULT '', parent TEXT NOT NULL DEFAULT '', at_me INTEGER NOT NULL DEFAULT 0,
   media TEXT NOT NULL DEFAULT '[]', mentions TEXT NOT NULL DEFAULT '[]', markdown TEXT NOT NULL DEFAULT '',
-  in_topic INTEGER NOT NULL DEFAULT 0);
+  parts TEXT NOT NULL DEFAULT '[]', in_topic INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NOT IN ('', '0');
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT, account TEXT, owner TEXT);
+CREATE TABLE IF NOT EXISTS pending_reactions (
+  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
 CREATE TABLE IF NOT EXISTS guest_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
-  created_at REAL NOT NULL DEFAULT 0);
+  created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS guest_pace (
+  account TEXT NOT NULL, chat TEXT NOT NULL, topic TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  updated_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (account, chat, topic));
 CREATE TABLE IF NOT EXISTS trusted_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
-  trigger TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0);
+  trigger TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS command_threads (
   command_group TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, created_at REAL NOT NULL,
@@ -127,6 +132,9 @@ class Store:
         # Older messages have no verified safe Markdown representation and keep their original plain-text display.
         if "markdown" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN markdown TEXT NOT NULL DEFAULT ''")
+        # Older messages carry no structured Persona Message parts and keep their plain-text display.
+        if "parts" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN parts TEXT NOT NULL DEFAULT '[]'")
         # Older messages have no explicit thread-membership signal; treat them as non-topic unless normalized with one.
         if "in_topic" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN in_topic INTEGER NOT NULL DEFAULT 0")
@@ -140,6 +148,19 @@ class Store:
             self._db.execute("ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0")
         if "deleted" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        # Set only while guest answers are paced (guest_pace.py): held = a draft of this request went to the owner,
+        # yielded = the owner took the conversation over after the request was handed to the hub.
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(guest_requests)")}
+        for col in ("held", "yielded"):
+            if col not in columns:
+                self._db.execute("ALTER TABLE guest_requests ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % col)
+        if "account" not in columns:
+            self._db.execute("ALTER TABLE guest_requests ADD COLUMN account TEXT NOT NULL DEFAULT ''")
+            self._backfill_guest_request_accounts()
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(trusted_requests)")}
+        if "account" not in columns:
+            self._db.execute("ALTER TABLE trusted_requests ADD COLUMN account TEXT NOT NULL DEFAULT ''")
+            self._backfill_trusted_request_accounts()
         # Older chats have no verified mute or feed state. Keep their existing inbox behavior until a refresh succeeds.
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(chats)")}
         if "mute" not in columns:
@@ -161,6 +182,61 @@ class Store:
         # 0.1 named a direct chat it saw only through the user's own messages 私聊 ("direct chat") for good.
         self._db.execute("UPDATE chats SET name = '' WHERE kind = 'dm' AND name = '私聊'")
         self._db.commit()
+
+    def _backfill_guest_request_accounts(self):
+        """Backfill legacy guest_requests rows only when guest_pace holds an unambiguous per-row owner."""
+        owners = {}
+        for row in self._db.execute("SELECT account, chat, state FROM guest_pace WHERE account != ''"):
+            acct, chat = str(row["account"] or ""), str(row["chat"] or "")
+            if not acct or not chat:
+                continue
+            try:
+                state = json.loads(row["state"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            visitors = state.get("visitors") if isinstance(state, dict) else None
+            if not isinstance(visitors, dict):
+                continue
+            for sender, visitor in visitors.items():
+                if not isinstance(visitor, dict):
+                    continue
+                req_ids = set()
+                for key in ("asked", "drafts"):
+                    mapping = visitor.get(key)
+                    if isinstance(mapping, dict):
+                        req_ids.update(str(i) for i in mapping if i)
+                seen = visitor.get("seen")
+                if isinstance(seen, list):
+                    req_ids.update(str(i) for i in seen if i)
+                for req_id in req_ids:
+                    owners.setdefault((req_id, chat, str(sender)), set()).add(acct)
+        for (req_id, chat, sender), accounts in owners.items():
+            if len(accounts) == 1:
+                owner = next(iter(accounts))
+                self._db.execute(
+                    "UPDATE guest_requests SET account = ? WHERE id = ? AND chat = ? AND sender = ? AND account = ''",
+                    (owner, req_id, chat, sender),
+                )
+
+    def _backfill_trusted_request_accounts(self):
+        """Backfill legacy trusted_requests rows only when per-request durable state proves one unambiguous owner."""
+        pending = [r["id"] for r in self._db.execute("SELECT id FROM trusted_requests WHERE account = ''")]
+        for req_id in pending:
+            accounts = set()
+            for r in self._db.execute(
+                "SELECT DISTINCT account FROM pending_reactions WHERE request = ? AND account != ''", (req_id,)
+            ):
+                accounts.add(str(r["account"]))
+            for r in self._db.execute(
+                "SELECT DISTINCT account FROM sends WHERE key = ? AND account IS NOT NULL AND account != ''",
+                ("command-ack:" + str(req_id),),
+            ):
+                accounts.add(str(r["account"]))
+            if len(accounts) == 1:
+                owner = next(iter(accounts))
+                self._db.execute(
+                    "UPDATE trusted_requests SET account = ? WHERE id = ? AND account = ''", (owner, req_id),
+                )
 
     def close(self):
         with self._lock:
@@ -187,13 +263,14 @@ class Store:
         deleted = 1 if m.get("deleted") else 0
         inserted = self._do(
             "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
-            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, in_topic, history_only)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
             m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
             1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
             recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
             json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
+            json.dumps(m.get("parts") or [], ensure_ascii=False),
             1 if m.get("in_topic") else 0, int(history_only)) > 0
         if not inserted and (recalled or deleted):
             self._do("UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?) WHERE id = ?",
@@ -207,7 +284,8 @@ class Store:
         self._do("UPDATE messages SET deleted = 1 WHERE id = ?", str(msg_id))
 
     def update_message_text(self, msg_id, text):
-        self._do("UPDATE messages SET text = ? WHERE id = ?", str(text), str(msg_id))
+        # Edited text no longer matches parsed POST parts or its Markdown rendering; rebuild from text.
+        self._do("UPDATE messages SET text = ?, markdown = '', parts = '[]' WHERE id = ?", str(text), str(msg_id))
 
     def repair_card(self, m, previous):
         self._do("UPDATE messages SET text=? WHERE chat=? AND id=? AND position=? AND type='CARD' AND text=?",
@@ -469,8 +547,10 @@ class Store:
                 cur = self._db.execute("DELETE FROM messages WHERE at < ? AND (history_only = 1 OR seq <= ?)", (before_at, upto_seq))
             gone = cur.rowcount
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
+            self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
+            self._db.execute("DELETE FROM guest_pace WHERE updated_at < ?", (before_at,))
             self._db.execute("DELETE FROM meta WHERE key GLOB 'route:*' AND substr(key, 7) NOT IN (SELECT id FROM messages)")
             self._db.commit()
             if gone > 0:
@@ -545,12 +625,28 @@ class Store:
         """True when key was taken for a send, whatever that send ended with."""
         return self._one("SELECT 1 FROM sends WHERE key = ? AND (account IS NULL OR owner IS NOT NULL)", key) is not None
 
-    def register_guest_request(self, msg_id, chat, sender, created_at):
+    def defer_reaction(self, account, request, receipt):
+        """Retries and split replies share one receipt for this account and request."""
+        with self._lock, self._db:
+            self._db.execute("INSERT OR IGNORE INTO pending_reactions VALUES (?, ?, ?)", (account, request, receipt))
+            return self._db.execute("SELECT receipt FROM pending_reactions WHERE account = ? AND request = ?",
+                                    (account, request)).fetchone()["receipt"]
+
+    def pending_reaction(self, account, receipt):
+        """An absent row is settled. Hide the request when its account is signed out."""
+        return self._one("SELECT CASE WHEN account = ? THEN request END AS request "
+                         "FROM pending_reactions WHERE receipt = ?", account, receipt)
+
+    def clear_reaction(self, account, request):
+        self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
+
+    def register_guest_request(self, msg_id, chat, sender, created_at, account=""):
         """Records a request handed to the hub. The row is durable so a later answer can be checked after a restart."""
         self._do(
-            "INSERT INTO guest_requests (id, chat, sender, claimed, created_at) VALUES (?, ?, ?, 0, ?)"
-            " ON CONFLICT (id) DO UPDATE SET chat = excluded.chat, sender = excluded.sender",
-            msg_id, chat, sender, created_at)
+            "INSERT INTO guest_requests (id, chat, sender, claimed, created_at, account) VALUES (?, ?, ?, 0, ?, ?)"
+            " ON CONFLICT (id) DO UPDATE SET chat = excluded.chat, sender = excluded.sender,"
+            " account = CASE WHEN guest_requests.account = '' THEN excluded.account ELSE guest_requests.account END",
+            msg_id, chat, sender, created_at, str(account or ""))
 
     def guest_request(self, msg_id):
         return self._one("SELECT * FROM guest_requests WHERE id = ?", msg_id)
@@ -567,13 +663,55 @@ class Store:
         """Marks that an answer was sent; delivery idempotency itself stays in the sends table keyed by ref."""
         self._do("UPDATE guest_requests SET claimed = 1 WHERE id = ?", msg_id)
 
-    def register_trusted_request(self, msg_id, chat, sender, scope, trigger, created_at):
+    def mark_guest_held(self, msg_id):
+        """A draft for this request waits for the owner: an answer sent for it later is one the owner approved."""
+        self._do("UPDATE guest_requests SET held = 1 WHERE id = ?", msg_id)
+
+    def mark_guest_yielded(self, msg_id):
+        """The owner took the conversation over: an answer still being written for this request is not sent."""
+        self._do("UPDATE guest_requests SET yielded = 1 WHERE id = ?", msg_id)
+
+    def guest_pace(self, account):
+        return self._all("SELECT * FROM guest_pace WHERE account = ? ORDER BY updated_at", account)
+
+    def save_guest_pace(self, account, chat, topic, state, now):
+        """Keeps one conversation's pacing state, or forgets it when state is None."""
+        if state is None:
+            self._do("DELETE FROM guest_pace WHERE account = ? AND chat = ? AND topic = ?", account, chat, topic)
+            return
+        self._do("INSERT INTO guest_pace (account, chat, topic, state, updated_at) VALUES (?, ?, ?, ?, ?)"
+                 " ON CONFLICT (account, chat, topic) DO UPDATE SET state = excluded.state,"
+                 " updated_at = excluded.updated_at",
+                 account, chat, topic, json.dumps(state, ensure_ascii=False), now)
+
+    def clear_guest_pace(self, keep_account=""):
+        self._do("DELETE FROM guest_pace WHERE account != ?", keep_account)
+
+    def own_messages_since(self, chat, at):
+        """The signed-in user's own messages of chat sent at or after at, oldest first; AI answers are among them."""
+        rows = self._all("SELECT * FROM messages WHERE chat = ? AND mine = 1 AND type != 'SYSTEM' AND at >= ?"
+                         " ORDER BY at ASC, seq ASC", chat, float(at or 0))
+        return [_message(r) for r in rows]
+
+    def own_messages(self, chat, limit):
+        """The signed-in user's own newest messages of chat, newest first; AI answers are among them."""
+        return [_message(r) for r in self._all("SELECT * FROM messages WHERE chat = ? AND mine = 1 AND type != 'SYSTEM'"
+                                               " ORDER BY at DESC, seq DESC LIMIT ?", chat, limit)]
+
+    def send_result(self, key):
+        """What the send taken under key ended with ("" while unresolved), or None when there was none."""
+        row = self._one("SELECT result FROM sends WHERE key = ?", key)
+        return None if row is None else row["result"] or ""
+
+    def register_trusted_request(self, msg_id, chat, sender, scope, trigger, created_at, account=""):
         """Records a trusted-sender full /agent request handed to the hub so channel.send can verify it across restarts."""
         self._do(
-            "INSERT INTO trusted_requests (id, chat, sender, scope, trigger, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO trusted_requests (id, chat, sender, scope, trigger, created_at, account)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (id) DO UPDATE SET chat = excluded.chat, sender = excluded.sender,"
-            " scope = excluded.scope, trigger = excluded.trigger",
-            msg_id, chat, sender, scope, trigger, created_at)
+            " scope = excluded.scope, trigger = excluded.trigger,"
+            " account = CASE WHEN trusted_requests.account = '' THEN excluded.account ELSE trusted_requests.account END",
+            msg_id, chat, sender, scope, trigger, created_at, str(account or ""))
 
     def trusted_request(self, msg_id):
         return self._one("SELECT * FROM trusted_requests WHERE id = ?", msg_id)
@@ -598,6 +736,11 @@ def _message(row):
     row = dict(row)
     row["media"] = json.loads(row.get("media") or "[]")
     row["mentions"] = json.loads(row.get("mentions") or "[]")
+    try:
+        parts = json.loads(row.get("parts") or "[]")
+    except (TypeError, ValueError):
+        parts = []
+    row["parts"] = parts if isinstance(parts, list) else []
     row["mine"] = bool(row.get("mine"))
     row["at_me"] = bool(row.get("at_me"))
     row["at_all"] = bool(row.get("at_all"))

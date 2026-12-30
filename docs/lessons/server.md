@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Keep selector values in the read-only proof (#49366)
+
+Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
+arguments for those checks and resolve environment selectors from the effective working directory too. A bare selector
+can be a symlink into protected state even if it contains no slash.
+
 ## Compare the individual execution import paths (#49082)
 
 The same architecture test can already fail on the base when a new dependency crosses the execution boundary.
@@ -284,6 +290,13 @@ context error. The ref stayed, its commit was gone, and every `git fetch` (`bad 
   to keep the caller fast should stop work before the commit point, not in the middle of it.
 - A `reference-transaction` hook that waits in `prepared` (lock held) or `committed` (ref written) puts a test exactly
   at either point without sleeping.
+
+## Check both ends of a compatibility move (#34278)
+
+A saved setting can round-trip correctly while the retirement guard still points to the old file.
+Scan that file explicitly even after its last target moves out. A consumer search can miss it, making
+a surviving declaration look like zero matches. Follow the [retirement checks](../protocol/rolling-upgrade-compatibility.md#retirement-checks)
+and verify the new selector still fails when its target disappears.
 
 ## Test what a rollback writer leaves behind (#31852)
 
@@ -4370,8 +4383,8 @@ container, and the one live handle (`runnerRecords`) is now a concrete `resident
 
 Some handover state is still a package global on purpose. `node.AdoptOrReclaimRunners` and `node.ArmRunnerHandover` run
 from `nodecmd` before any `Node` or `Resident` exists, so the eight process-scope tables (`runnerSlots`, `runnerInputs`,
-`runnerHandover`, `runnerRecords`, `handoverHerdr`, `liveAssistants`, `liveCompanions`, `codexLedgers`) remain root
-singletons. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
+`runnerHandover`, `runnerRecords`, `handoverHerdr`, `live`, `liveCompanions`, `codexLedgers`) remain package
+singletons, the first two and `live` in `node/assistant` beside the `Runner` and `Process` they belong to and the others in the root. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
 Resident/Node and keep only genuinely process-scope, pre-construction tables as globals." Never add a second binding or a
 parallel state machine for the same table; the hot-upgrade handover has exactly one authority per row.
 

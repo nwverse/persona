@@ -107,7 +107,7 @@ type InboxItem struct {
 	FolderBy string `json:"folder_by,omitempty"`
 
 	// The event's part (inbox_events.go, inbox_handling.go): its section (listed only), urgent (someone waits, a
-	// deadline is near), the manager's recap, the processing conversation, the one current suggestion, the handling chain
+	// deadline is near, harm to the owner's own is under way or close), the manager's recap, the processing conversation, the one current suggestion, the handling chain
 	// and the items related to it across atoms.
 	Status             string                       `json:"status,omitempty"`
 	Urgent             bool                         `json:"urgent,omitempty"`
@@ -250,6 +250,26 @@ func ConversationOf(it *InboxItem) *wire.MessagingConversationRef {
 		ref.Account = strconv.Itoa(it.Lark.OLAccount)
 	}
 	return ref
+}
+
+// LarkAccount is the gateway account a Feishu item came from, 0 for any other. Zero in rows from before accounts were
+// recorded is account 1.
+func (it *InboxItem) LarkAccount() int {
+	if it.Lark == nil {
+		return 0
+	}
+	return max(it.Lark.AccountID, 1)
+}
+
+// AskedWith tells the item which account the hub asks with unless told otherwise: its own is named only when it is another.
+func (it *InboxItem) AskedWith(account int) {
+	if it.Lark == nil {
+		return
+	}
+	it.Lark.OLAccount = 0
+	if a := it.LarkAccount(); a != account {
+		it.Lark.OLAccount = a
+	}
 }
 
 // ShownMailBodyTruncated is mail_body_truncated as GET /api/v1/inbox/{id} carries it beside the context: whether the

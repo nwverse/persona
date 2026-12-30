@@ -66,7 +66,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -170,6 +169,9 @@ type Node struct {
 	// long its screen must stay the same, and how long a startup question may stay on screen, in place of
 	// shellSettleWait, shellQuietFor and shellQuestionWait (tests; shellsettle.go).
 	shellSettle, shellQuiet, shellAsk time.Duration
+	// controlWait, startupWait: when set, how long a Claude Code process has for a control request and for its start before
+	// the first one (tests; agentexec.ProcessStart).
+	controlWait, startupWait time.Duration
 	// shellSettled: the fixture's shell is already ready (tests whose herdr call traces have no settle reads).
 	// A real node always watches the new tab's shell (shellsettle.go).
 	shellSettled bool
@@ -263,7 +265,6 @@ type Node struct {
 	// claudeStartDir: the CLAUDE_CONFIG_DIR plain `claude` is started with (hub.json machines[].claude_start_dir,
 	// managed.go); "" leaves claude to its default.
 	claudeStartDir atomic.Pointer[string]
-	fsw            fsWatcher // the folders the web panels have open (fswatch.go)
 
 	mu      sync.Mutex
 	titleMu sync.Mutex // orders the custom-title lines renames write (rename.go retitle)
@@ -311,59 +312,58 @@ type Node struct {
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
 	panes     panes.PaneBook          // which session runs in which pane and what the hosts said; it has its own lock
-	processes assistant.Processes[*assistantProc]
+	processes nodeassistant.Table
 	// assistantState is the single handle for assistant-Chat fields that no root
 	// white-box test pins by a bare Node selector; see assistantState.
 	assistantState assistantState
 	exitErrors     map[string]assistantExitError // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	// session id -> last manager-attested categories (categories_env.go)
-	spare *assistantProc // warm process waiting for the next new conversation
 
-	lastList         string                     // serialized last sessions.changed payload
-	sessionProbeList []proto.Session            // immutable visible rows, for stop vetoes only while incomplete
-	sessionProbeAt   time.Time                  // zero until a complete inventory replaces all rows
-	searchMu         sync.Mutex                 // one sessions.search scan per node at a time (sessions_search.go)
-	searchActive     *searchSlot                // the scan a new call cancels and replaces
-	gateClosedSince  time.Time                  // when sessionListingPending was armed on this connection
-	gateDropLogAt    time.Time                  // last rate-limited closed-gate drop log
-	gateDropCount    int                        // suppressed publishes since last closed-gate log
-	gateLoggedDrop   bool                       // whether a closed-gate drop was logged on this connection
-	sent             nodekit.SentList           // the last sessions.changed as written, not written twice (sessions_sent.go)
-	listRows         atomic.Int32               // rows the last sessionList gathered before its keep pass: the next one's size
-	lastRevs         map[string]int64           // session id -> rev as last pushed (sessions.changed or sessions.revs)
-	metas            map[string]quickMeta       // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
-	orcaHeads        orcaWorkerHeads            // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
-	goneDirs         map[string]time.Time       // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
-	bgScans          map[string]*bgScan         // transcript path -> incremental background-task scan
-	panePIDs         map[string]panePID         // pane -> its claude pid (machines without herdr's claude integration)
-	processSessions  map[string]string          // pane -> session its claude process last named (panes_bind.go)
-	codexPanePIDs    map[string]codexPanePID    // pane -> its running codex pid (codex_terminal_modes.go)
-	paneSeen         map[string]time.Time       // claude pane without a host session id -> first seen (zero: there when node started)
-	modes            map[string]sessionModes    // session id -> mode / effort set from the app (modes.go)
-	heldSends        heldSendLog                // messages outside Claudes held, by session (heldsend.go)
-	heldScans        heldScanCache              // memoized transcript-take verdicts for held records (held_scan_cache.go)
-	terms            map[string]*termStream     // session id -> its terminal streaming to the hub (terminal.go)
-	termOutput       localTermOutput            // local read-only sockets attached to a Hub watch
-	fulls            map[string]*fullClient     // client id -> a full herdr client running for the web (fullclient.go)
-	focus            focusState                 // focus sync for the full views (focus.go)
-	suggests         map[string]*suggestState   // session id -> Claude's suggested next message (suggestion.go)
-	boxDrafts        inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
-	checkpoints      checkpointTracker          // per-turn working-tree snapshots (checkpoint.go)
-	driving          map[string]bool            // session id -> Persona is working its TUI (a picker it opened is not "blocked")
-	blockedAt        map[string]time.Time       // session id -> when host status first became blocked without clearing
-	dialogs          paneDialogs                // pane -> the dialog its last screen read showed (dialogstatus.go)
-	pluginAsks       pluginAsks                 // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
-	allowed          allowWatches               // session -> its pane, followed after an allow (allowwatch.go)
-	firstWait        sync.WaitGroup             // first messages being checked (firstprompt.go)
-	engLists         sync.WaitGroup             // new engines' session lists being built in the background (useEngine)
-	resumeWait       sync.WaitGroup             // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
-	lostFirst        lostPrompts                // session id -> why its first message did not go in (firstprompt.go)
-	workSent         workSent                   // Cursor / agy pane -> when a message last went in (worksent.go)
-	agyQueues        agy.QueueBook              // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
-	events           *herdrEvents               // herdr's event stream (herdrevents.go)
-	hostSig          map[string]*watcherSignals // change signals of the registered watcher hosts, by host kind (herdrevents.go)
-	cdirs            *claudeDirs                // Claude Code config directories in use (claudedirs.go)
-	cfiles           claudeFiles                // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
+	lastList         string                             // serialized last sessions.changed payload
+	sessionProbeList []proto.Session                    // immutable visible rows, for stop vetoes only while incomplete
+	sessionProbeAt   time.Time                          // zero until a complete inventory replaces all rows
+	searchMu         sync.Mutex                         // one sessions.search scan per node at a time (sessions_search.go)
+	searchActive     *searchSlot                        // the scan a new call cancels and replaces
+	gateClosedSince  time.Time                          // when sessionListingPending was armed on this connection
+	gateDropLogAt    time.Time                          // last rate-limited closed-gate drop log
+	gateDropCount    int                                // suppressed publishes since last closed-gate log
+	gateLoggedDrop   bool                               // whether a closed-gate drop was logged on this connection
+	sent             nodekit.SentList                   // the last sessions.changed as written, not written twice (sessions_sent.go)
+	listRows         atomic.Int32                       // rows the last sessionList gathered before its keep pass: the next one's size
+	lastRevs         map[string]int64                   // session id -> rev as last pushed (sessions.changed or sessions.revs)
+	metas            map[string]quickMeta               // transcript path -> cached meta; deleted ones leave it (meta_prune.go)
+	orcaHeads        orcaWorkerHeads                    // transcripts that open with Orca's dispatch preamble (orcaworkers.go)
+	goneDirs         map[string]time.Time               // cwd -> newest mtime of a deleted transcript pruned from metas (dirsByUse)
+	bgScans          map[string]*bgScan                 // transcript path -> incremental background-task scan
+	panePIDs         map[string]panePID                 // pane -> its claude pid (machines without herdr's claude integration)
+	processSessions  map[string]string                  // pane -> session its claude process last named (panes_bind.go)
+	codexPanePIDs    map[string]codexPanePID            // pane -> its running codex pid (codex_terminal_modes.go)
+	paneSeen         map[string]time.Time               // claude pane without a host session id -> first seen (zero: there when node started)
+	modes            map[string]sessionModes            // session id -> mode / effort set from the app (modes.go)
+	heldSends        heldSendLog                        // messages outside Claudes held, by session (heldsend.go)
+	heldScans        heldScanCache                      // memoized transcript-take verdicts for held records (held_scan_cache.go)
+	terms            map[string]*termStream             // session id -> its terminal streaming to the hub (terminal.go)
+	termOutput       localTermOutput                    // local read-only sockets attached to a Hub watch
+	fulls            map[string]*fullClient             // client id -> a full herdr client running for the web (fullclient.go)
+	focus            focusState                         // focus sync for the full views (focus.go)
+	suggests         nodeassistant.NativeSuggestionBook // terminal and native engine next-message suggestions (suggestion.go)
+	boxDrafts        inputbox.DraftMemory               // pane -> the draft the box probe last found there (boxprobe.go)
+	checkpoints      checkpointTracker                  // per-turn working-tree snapshots (checkpoint.go)
+	driving          map[string]bool                    // session id -> Persona is working its TUI (a picker it opened is not "blocked")
+	blockedAt        map[string]time.Time               // session id -> when host status first became blocked without clearing
+	dialogs          paneDialogs                        // pane -> the dialog its last screen read showed (dialogstatus.go)
+	pluginAsks       pluginAsks                         // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
+	allowed          allowWatches                       // session -> its pane, followed after an allow (allowwatch.go)
+	firstWait        sync.WaitGroup                     // first messages being checked (firstprompt.go)
+	engLists         sync.WaitGroup                     // new engines' session lists being built in the background (useEngine)
+	resumeWait       sync.WaitGroup                     // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
+	lostFirst        lostPrompts                        // session id -> why its first message did not go in (firstprompt.go)
+	workSent         workSent                           // Cursor / agy pane -> when a message last went in (worksent.go)
+	agyQueues        agy.QueueBook                      // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
+	events           *herdrEvents                       // herdr's event stream (herdrevents.go)
+	hostSig          map[string]*watcherSignals         // change signals of the registered watcher hosts, by host kind (herdrevents.go)
+	cdirs            *claudeDirs                        // Claude Code config directories in use (claudedirs.go)
+	cfiles           claudeFiles                        // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
 	agySnapshots     *lru[string, *agyPaneSnapshot]
 	agySnapshotBytes int64
 	agyReadLocks     [32]sync.Mutex // per-conversation striped lock for agyRead (agypane.go), decoupled from pushLock
@@ -409,24 +409,26 @@ type Node struct {
 	// (stop_provenance.go).
 	uncertainResumes resumeStarts
 	// freshForks: branches nothing has started yet, which a message may start (stopped.go); a stopped agent may not.
-	freshForks     map[string]bool
-	starts         startLog // sessions starting in the background (starting.go)
-	uploadsOnce    sync.Once
-	uploads        *filelocal.Uploads // files arriving from the phone (machineops/local)
-	fileOps        fileOperations     // copy / zip progress polled by the phone and web (fileoperation.go)
-	archiveStreams archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
-	sysOnce        sync.Once          // system: read once (metrics.go)
-	sys            proto.System
-	health         machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
+	freshForks        map[string]bool
+	starts            startLog // sessions starting in the background (starting.go)
+	uploadsOnce       sync.Once
+	uploads           *filelocal.Uploads // files arriving from the phone (machineops/local)
+	machineFilesOnce  sync.Once
+	machineFiles      *filelocal.Files // file operations and knowledge (machineops/local)
+	machineEditorOnce sync.Once
+	machineEditor     *filelocal.Editor  // rename/move/trash/restore owner (machineops/local)
+	machineMaker      *filelocal.Maker   // mkdir/write/zip/copy/chmod owner (machineops/local)
+	archiveStreams    archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
+	sysOnce           sync.Once          // system: read once (metrics.go)
+	sys               proto.System
+	health            machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
-	machineFileUploadMaxBytes    int64                 // test override (0 = proto.MachineFileUploadMaxBytes)
-	machineFileWriteBeforeVerify func()                // test hook invoked before pre-rename re-verification
-	machineFilePreviewAfterRead  func()                // test hook invoked after preview read before post-read stat verification
-	copyBeforeTreeHook           func()                // test hook invoked in copyOne before copyTree
-	copyEng                      *filelocal.CopyEngine // pinned-root copy engine (filecopy_shell.go), made by New
-	zipEng                       *filelocal.ZipEngine  // zip archive engine (zip_shell.go), made by New
+	machineFileUploadMaxBytes    int64  // test override (0 = proto.MachineFileUploadMaxBytes)
+	machineFileWriteBeforeVerify func() // test hook invoked before pre-rename re-verification
+	machineFilePreviewAfterRead  func() // test hook invoked after preview read before post-read stat verification
+	copyBeforeTreeHook           func() // test hook invoked in copyOne before copyTree
 
 	// droppedResume: herdr servers (ServerID) found too old to keep a resume command, each warned about once
 	// (herdrresume.go warnDroppedResume).
@@ -624,10 +626,10 @@ type Node struct {
 // a bare n.<field> selector. Lock discipline is unchanged (n.mu or the field's
 // own mutex); test-pinned assistant fields stay on Node.
 type assistantState struct {
-	cacheWarm            *assistantCachePool                                 // warm launcher cache pool (assistant_cache_keepalive.go)
+	cacheWarm            *nodeassistant.WarmPool                             // warm launcher cache pool (assistant_cache_keepalive.go)
 	skillImports         assistantskills.Importer                            // native skill-directory importer
 	compactDoneSnapshots map[string]compactDoneSnapshot                      // Compaction=Done rows for conversations with no live process or transcript (#24951), guarded by mu
-	assistantCategories  map[string]sessionCategoriesState                   // session id -> last manager-attested categories
+	assistantCategories  map[string]agentexec.CategoriesState                // session id -> last manager-attested categories
 	roundForks           map[string]string                                   // forked supervision round id -> base supervisor id
 	recovery             *assistantrecovery.Registry[*assistantTurnRecovery] // bounded model-failure table, shared by generations/keeper
 	recoveryClosed       bool                                                // the ending Node halted recovery attempts
@@ -922,7 +924,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.preview.Close()
 	defer n.endScreenLinks()
 	defer n.streams.CloseAll()
-	defer n.mfUps.abortAll()
+	defer n.mfUps.reg.AbortAll()
 	defer n.archiveStreams.closeAll()
 	defer n.closeFulls() // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer func() {
@@ -958,8 +960,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	// Existing runners can call their gate before the first new session starts.
 	// Bind once here so an old callback cannot switch a resident proxy back.
 	defer n.gates().cur.Bind(n).Release()
-	n.fsw.start(ctx, func(c fsChanged) { _ = n.peer.Notify(methodFsChanged, c) })
-	defer n.fsw.close()
+	n.filesService().WatchStart(ctx, func(c any) { _ = n.peer.Notify(methodFsChanged, c) })
+	defer n.filesService().WatchClose()
 	if local != nil {
 		n.runtimeHost = local.runtime
 		n.runtimes = local.runtime.reg
@@ -971,7 +973,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.watchEngineReports(ctx) // orcaengine.go
 	n.codices.report = func(cfg proto.CodexConfig) { _ = n.peer.Notify("codex.inventory", cfg) }
 	go n.runCodex(ctx)
-	var adopted []*assistantProc
+	var adopted []*nodeassistant.Process
 	if n.keeper() != nil { // before the state loads: a conversation taken over has lost no background task
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.keeper().adopt(n)
@@ -1033,7 +1035,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 // startState loads the session state for this connection and, on a resident node's, replays what its standby took
 // (spool_replay.go): the replay waits for the state, and local dispatch for the replay. A first try that
 // fails is tried again on this connection (reloadState).
-func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
+func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process) {
 	n.stateReady, n.stateMissed = make(chan struct{}), make(chan struct{})
 	// Before anything lists or takes a hook: nothing is written or cached on a guess about a session not loaded yet.
 	n.state.beginLoad()
@@ -1656,7 +1658,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			At: time.Now(), Policy: p.IdleCompaction, Source: source,
 		}
 		ctx = context.WithValue(ctx, idleCompactionInputKey{}, input)
-		n.noteIdleCompactionInput(p.SessionID, input)
+		n.state.noteIdleCompactionInput(p.SessionID, input.At, input.Policy, input.Source == nil)
 	}
 	if method == proto.MethodSessionContextDetail {
 		return n.sessionContextDetail(ctx, p.SessionID)
@@ -2199,6 +2201,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// WorktreeBuildCache opts into reusing warm Cargo target/ build caches across Git worktrees (#26264);
 			// nil leaves the current setting unchanged.
 			WorktreeBuildCache *bool `json:"worktree_build_cache"`
+			// NextSuggestions controls native cache-reusing next-message predictions (Claude --prompt-suggestions,
+			// Codex thread/sample; #49310). nil leaves the current setting unchanged (on by default).
+			NextSuggestions *bool `json:"next_suggestions"`
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (modules/engines-extra/botmuxhost/owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
@@ -2276,7 +2281,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil && !providersPresent &&
-			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && c.NextSuggestions == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.CodexDirsBlocked != nil {
@@ -2371,6 +2376,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if !*c.WorktreeBuildCache {
 				go n.localWorkspace().SweepWorktreeCaches(context.Background(), time.Now())
 			}
+		}
+		if c.NextSuggestions != nil {
+			n.suggests.SetEnabled(*c.NextSuggestions, n)
 		}
 		if c.PersonaStartedSessionsOnly != nil || c.MachineID != "" {
 			on := c.PersonaStartedSessionsOnly != nil && *c.PersonaStartedSessionsOnly
@@ -3570,43 +3578,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		list, err := n.getClaudeSettings(i18n.Resolve(a.Locale))
 		return map[string]any{"settings": list}, err
-	case methodFileRename, methodFileMove, methodFileTrash, methodFileRestore:
-		return n.fileEditCall(method, params)
-	case methodFileMkdir, methodFileWrite, methodFileZip, methodFileCopy, methodFileChmod, methodFileOperation: // new folders, text files, zips, copies, permissions and their progress (filemake.go, filecopy.go)
-		return n.fileMake(ctx, method, params)
 	case "health.reports.list", "health.reports.delete":
 		return n.healthReportsCall(method, params)
-	case methodFileChunk:
-		var chunk proto.FileChunkRequest
-		if err := json.Unmarshal(params, &chunk); err != nil {
-			return nil, err
-		}
-		return n.readFileChunk(chunk)
 	case methodGitBlob:
 		var b proto.GitBlobRequest
 		if err := json.Unmarshal(params, &b); err != nil {
 			return nil, err
 		}
 		return n.gitBlob(ctx, b)
-	case methodFileConvert:
-		var c proto.FileConvertRequest
-		if err := json.Unmarshal(params, &c); err != nil {
-			return nil, err
-		}
-		return n.convertFile(ctx, c)
-	case methodFileThumb:
-		var t proto.FileThumbRequest
-		if err := json.Unmarshal(params, &t); err != nil {
-			return nil, err
-		}
-		return n.fileThumb(ctx, t)
-	case methodFileRead:
-		var in fileReadParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		fc, err := n.readFile(in.Path, in.Cwd, in.Offset, in.Stream)
-		return fc, readMissing(err)
 	case "port.dial":
 		return n.portDial(ctx, params)
 	case "screen.dial", "screen.phone": // the screen-share module's per-node methods (screenport.ScreenMethod)
@@ -3619,12 +3598,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return previewlocal.Start(ctx, params, panePrefix, n.previewTerminal, n.refreshPreview)
 	case methodPreviewOpen: // a headless browser tab on a port of this computer, on a stream (preview.go)
 		return n.preview.Open(ctx, params, n.streams, n.logf)
-	case methodFsStat: // detail: the Info sheet (files_info.go)
-		var in fsStatParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return map[string]any{"stats": n.statPaths(in.Paths, in.Cwd, in.Detail)}, nil
 	case "space.rename":
 		name, err := n.renameSpace(ctx, p.WorkspaceID, p.Name)
 		if err != nil {
@@ -3652,37 +3625,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return ok(n.syncTodoTokens(ctx, in.Tokens))
-	case methodFsList, methodFsTaskList:
-		var in fsListParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		list := n.listDir
-		if method == methodFsTaskList {
-			list = n.listTaskDir
-		}
-		res, err := list(in.Path, in.Cwd)
-		return res, readMissing(err)
-	case methodFsFind: // every file under cwd, for the web palette's file search (files_find.go)
-		var in fsFindParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return n.findFiles(ctx, in.Cwd, in.Limit)
-	case devicewire.KnowledgeSearch:
-		var in devicewire.KnowledgeSearchRequest
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		return n.searchKnowledge(ctx, in)
-	case devicewire.KnowledgeRead:
-		var in devicewire.KnowledgeReadRequest
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, err
-		}
-		return n.readKnowledge(in)
-	case methodFsWatch: // the folders and Git directories the web panels have open (fswatch.go)
-		return n.fsWatch(params)
 	case methodGitStatus:
 		var in gitStatusParams
 		if err := json.Unmarshal(params, &in); err != nil {
@@ -3961,21 +3903,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			Enabled *bool `json:"cache_keepalive_enabled"`
 		}
 		if err := json.Unmarshal(params, &policy); err == nil && policy.Enabled != nil {
-			n.cacheWarmPool().setCacheWarmEnabled(*policy.Enabled)
+			n.cacheWarmPool().SetEnabled(*policy.Enabled)
 		}
 		n.forgetCacheWarm(p.SessionID)
 		return ok(nil)
 	case "session.close":
 		n.forgetCacheWarm(p.SessionID)
 		var closeParams struct {
-			Force bool `json:"force"`
-			// TerminalToken: the user confirmed closing what a refusal said the stopped Agent's terminal holds now
-			// (its close_token, close_occupant.go, #22965).
-			TerminalToken string `json:"terminal_token"`
+			Force         bool   `json:"force"`
+			TerminalToken string `json:"terminal_token"` // confirmed close_token for close_occupant.go (#22965)
 		}
 		_ = json.Unmarshal(params, &closeParams)
 		if closeParams.Force {
-			if n.isAssistantSession(p.SessionID) || n.runtimeAssistant(p.SessionID) || !n.waitsOnUser(ctx, p.SessionID) {
+			if n.isAssistantSession(p.SessionID) || n.runtimeAssistant(p.SessionID) || !n.forceCloseAllowed(ctx, p.SessionID, params) {
 				return nil, refusal("agent_busy", "the Agent is no longer waiting for confirmation", nil)
 			}
 		}
@@ -4103,11 +4043,11 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 // its record or its transcript at path says it (assistantHome over the quick meta), else latest, its transcript's
 // latest directory. Not where the model's last `cd` left the shell (#2368).
 func (n *Node) assistantCwd(id, path, latest string) string {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	if p != nil && p.cwd != "" {
-		return p.cwd
+	ref, registered := n.Assistants().Current(id)
+	if registered {
+		if idn, _ := n.Assistants().Read(ref); idn.Cwd != "" {
+			return idn.Cwd
+		}
 	}
 	cwd := latest
 	if fi, err := os.Stat(path); err == nil {
@@ -4281,14 +4221,12 @@ func (n *Node) stopLossProtected(id string) bool {
 	return n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.waitsForInput(id) || n.ccPlugins.hasActivePermission(id)
 }
 func (n *Node) interruptStopLossMatches() []string {
-	n.mu.Lock()
 	var active [][2]string
-	for _, p := range n.processes.Keys() {
-		if p != nil && p.id != "" {
-			active = append(active, [2]string{p.id, p.launcher})
+	for _, idn := range n.Assistants().Provisional() {
+		if idn.ID != "" {
+			active = append(active, [2]string{string(idn.ID), idn.Launcher})
 		}
 	}
-	n.mu.Unlock()
 	var rtSessions []proto.Session
 	if n.runtimes != nil {
 		rtSessions = n.runtimes.appendSessions(nil)
