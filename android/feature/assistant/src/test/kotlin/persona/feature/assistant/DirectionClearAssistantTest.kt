@@ -213,14 +213,14 @@ class DirectionClearAssistantTest {
             ),
         )
         override val outbox = MutableStateFlow(emptyList<OutboxMessage>())
-        var switchState: ConversationSwitchState? = ConversationSwitchState(enabled = true, epoch = 4, directionClear = true)
+        var switchState: ConversationSwitchState = ConversationSwitchState(enabled = true, epoch = 4, directionClear = true)
         val clearAnswers = ArrayDeque<DirectionClearAnswer>()
         val clearRequests = mutableListOf<DirectionClearRequest>()
         var refreshes = 0
         var directionClear: DirectionChatClear? = null
         var mainClear: persona.feature.chat.MainChatClear? = null
 
-        override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState? = switchState
+        override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState = switchState
 
         override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest): DirectionClearAnswer {
             clearRequests += request

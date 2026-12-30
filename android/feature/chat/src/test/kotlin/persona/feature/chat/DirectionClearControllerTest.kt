@@ -44,11 +44,11 @@ class DirectionClearControllerTest {
 
     private class FakeManagement : AssistantManagement {
         val requests = mutableListOf<DirectionClearRequest>()
-        val probeQueue = ArrayDeque<() -> ConversationSwitchState?>()
+        val probeQueue = ArrayDeque<() -> ConversationSwitchState>()
         val clearQueue = ArrayDeque<() -> DirectionClearAnswer>()
-        var defaultState: ConversationSwitchState? = ConversationSwitchState(enabled = true, epoch = 3, directionClear = true)
+        var defaultState: ConversationSwitchState = ConversationSwitchState(enabled = true, epoch = 3, directionClear = true)
 
-        override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState? =
+        override suspend fun conversationSwitchState(session: SessionKey): ConversationSwitchState =
             if (probeQueue.isEmpty()) defaultState else probeQueue.removeFirst().invoke()
 
         override suspend fun clearDirection(session: SessionKey, request: DirectionClearRequest): DirectionClearAnswer {

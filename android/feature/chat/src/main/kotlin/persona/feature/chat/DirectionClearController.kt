@@ -198,9 +198,9 @@ class DirectionClearController(
                     epoch
                 } else {
                     val probed = api.conversationSwitchState(session)
-                    directionClear = probed?.directionClear == true
-                    epoch = probed?.epoch ?: 0L
-                    probeSettled = probed != null
+                    directionClear = probed.directionClear
+                    epoch = probed.epoch
+                    probeSettled = true
                     if (directionClear && epoch > 0L) epoch else 0L
                 }
                 if (activeEpoch <= 0L) {
@@ -331,11 +331,9 @@ class DirectionClearController(
             try {
                 val state = api.conversationSwitchState(session)
                 if (targetKey != expectedKey) return@launch
-                if (state != null) {
-                    directionClear = state.directionClear
-                    epoch = state.epoch
-                    probeSettled = true
-                }
+                directionClear = state.directionClear
+                epoch = state.epoch
+                probeSettled = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -499,7 +497,7 @@ class DirectionClearController(
         val expectedKey = targetKey
         try {
             val probed = api.conversationSwitchState(session)
-            if (targetKey == expectedKey && probed != null) {
+            if (targetKey == expectedKey) {
                 directionClear = probed.directionClear
                 epoch = probed.epoch
                 probeSettled = true
@@ -526,7 +524,7 @@ class DirectionClearController(
         val expectedKey = targetKey
         try {
             val probed = api.conversationSwitchState(session)
-            if (targetKey == expectedKey && probed != null) {
+            if (targetKey == expectedKey) {
                 directionClear = probed.directionClear
                 epoch = probed.epoch
                 probeSettled = true
