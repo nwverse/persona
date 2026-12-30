@@ -58,8 +58,15 @@ func (l *Linker) OncePerMention(picked []Forward, known bool, task func(item str
 	} else if !known {
 		return slices.DeleteFunc(slices.Clone(picked), func(f Forward) bool { return mentions[f.snap.ID] })
 	}
+	status := func(it *record.InboxItem, to string) string {
+		if mark := it.TodoForward; mark != nil && mark.TodoID == to && mark.Last == it.Last {
+			return mark.Status
+		}
+		return ""
+	}
 	went := func(it *record.InboxItem, to string) bool {
-		return tried(it.ID, to, it.Last) || it.TodoForward != nil && it.TodoForward.TodoID == to && it.TodoForward.Last == it.Last
+		s := status(it, to)
+		return tried(it.ID, to, it.Last) || s != "" && s != "failed"
 	}
 	l.book.Step(func(b *ledger.Step) {
 		b.Kept(func(it *record.InboxItem) {
@@ -88,9 +95,12 @@ func (l *Linker) OncePerMention(picked []Forward, known bool, task func(item str
 		if !mentions[twin.ID] || task(twin.ID) != to {
 			return false
 		}
-		// Neither went yet. An open row reaches the Agent, a muted one its supervisor alone; then the companion's goes.
+		// Prefer a refused row for retry only while it is still eligible.
+		// Otherwise prefer an open row over a muted one, then the companion.
 		first := !cli
-		if it.Open() != twin.Open() {
+		if mine, theirs := status(it, to) == "failed", status(twin, to) == "failed"; mine != theirs {
+			first = mine
+		} else if it.Open() != twin.Open() {
 			first = it.Open()
 		}
 		return !first && allowed(twin.ID)

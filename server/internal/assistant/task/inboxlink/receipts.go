@@ -135,7 +135,7 @@ func (r *Receipts[T]) Tried(key, last string) bool {
 	}
 	for _, of := range []map[string]T{r.kept, r.pending} {
 		if rec, ok := of[key]; ok {
-			if _, at, _, _, _ := rec.Receipt(); at == "" || at == last {
+			if _, at, settled, unsure, _ := rec.Receipt(); (settled || unsure) && (at == "" || at == last) {
 				return true
 			}
 		}

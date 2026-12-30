@@ -3,6 +3,7 @@ package inboxlink
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 // Forwards only picks items another person wrote: the owner's name, mail account and self tag, and an explicit sender
@@ -217,11 +219,14 @@ func TestMentionCopiesPerRecipient(t *testing.T) {
 	idx := NewForwardIndex()
 	idx.Add(NewForwardTask("a").WithDelivery(a, nil), nil, nil)
 	idx.Add(NewForwardTask("b").WithDelivery(b, nil), nil, nil)
-	for _, mode := range []string{"together", "late copy", "unread", "blocked companion", "in flight", "uncertain"} {
+	for _, mode := range []string{"together", "late copy", "unread", "blocked companion", "refused then blocked", "stored refusal", "in flight", "uncertain"} {
 		t.Run(mode, func(t *testing.T) {
 			cli, other := forwardMentionPair()
 			for _, it := range []*record.InboxItem{cli, other} {
 				it.Body, it.Connector.URL, it.Connector.OpenURL = "", a, b
+			}
+			if mode == "refused then blocked" {
+				other.TodoForward = &record.InboxTodoForward{TodoID: "a", Last: other.Last, Status: "failed"}
 			}
 			book := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
 			book.Publish(cli.ID, cli)
@@ -230,6 +235,15 @@ func TestMentionCopiesPerRecipient(t *testing.T) {
 			}
 			ctx, store := t.Context(), &intentStore{failGet: mode == "unread"}
 			var receipts ForwardLedger
+			if mode == "stored refusal" {
+				key := ForwardKey(other.ID, "a")
+				if err := store.PutSetting(ctx, ReceiptsKey, map[string]ForwardRecord{
+					key: {InboxItemID: "larkx", TodoID: "a", Last: other.Last, Status: "failed"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blocked := mode == "blocked companion" || mode == "refused then blocked" || mode == "stored refusal"
 			if mode == "in flight" || mode == "uncertain" {
 				if ok, _, err := receipts.Claim(ctx, store, cli.ID, "a", cli.Last); !ok || err != nil {
 					t.Fatal("claim", err)
@@ -250,7 +264,7 @@ func TestMentionCopiesPerRecipient(t *testing.T) {
 				ForwardPerTask(NewLinker(book), "", &receipts, err == nil, func(s Subject) []ForwardMatch {
 					return idx.Recipients(s, nil)
 				}, ForwardMatch.TaskID, func(f Forward, m ForwardMatch) bool {
-					return mode != "blocked companion" || m.TaskID() != "a" || f.Item().ID != other.ID
+					return !blocked || m.TaskID() != "a" || f.Item().ID != other.ID
 				}, func(f Forward, m ForwardMatch) {
 					it, task := f.Item(), m.TaskID()
 					ok, retry, err := receipts.Claim(ctx, store, it.ID, task, it.Last, "a", "b")
@@ -300,11 +314,156 @@ func TestMentionCopiesPerRecipient(t *testing.T) {
 			switch mode {
 			case "late copy":
 				check("a:larkcli", "b:larkcli")
-			case "blocked companion", "uncertain":
+			case "blocked companion", "refused then blocked", "stored refusal", "uncertain":
 				check("a:larkcli", "b:larkx")
 			default:
 				check("a:larkx", "b:larkx")
 			}
 		})
 	}
+}
+
+// The model counts logical deliveries, without selecting a connector or
+// consulting receipts. Only the simulated receiver knows if a lost reply
+// followed acceptance. All transient faults clear before the last scans.
+func TestMentionDeliveryProperty(t *testing.T) {
+	ctx := t.Context()
+	rapid.Check(t, func(t *rapid.T) {
+		tasks := []string{"a", "b", "c"}[:rapid.IntRange(1, 3).Draw(t, "tasks")]
+		store := &intentStore{}
+		var receipts ForwardLedger
+		versions := rapid.IntRange(1, 3).Draw(t, "versions")
+		for version := range versions {
+			cli, other := forwardMentionPair()
+			rows := []*record.InboxItem{cli, other}
+			if rapid.Bool().Draw(t, "companion first") {
+				slices.Reverse(rows)
+			}
+			rows = rows[:rapid.IntRange(1, 2).Draw(t, "rows")]
+			book := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
+			// Each bit names a task. Matching and permission are independent.
+			mask := rapid.IntRange(0, 1<<len(tasks)-1)
+			matches, permitted := map[string]int{}, map[string]int{}
+			for _, it := range rows {
+				it.Last += strconv.Itoa(version)
+				if rapid.Bool().Draw(t, "muted") {
+					it.Done(it.UpdatedAt, "read")
+					it.Chain = []record.InboxChainEntry{{Kind: record.ChainDone, At: it.UpdatedAt, By: ledger.DoneByMuted}}
+				}
+				matches[it.ID] = mask.Draw(t, "matched")
+				permitted[it.ID] = mask.Draw(t, "permitted")
+			}
+			outcomes := make([]string, len(tasks))
+			for i := range tasks {
+				outcomes[i] = rapid.SampledFrom([]string{"accepted", "refused", "lost reply", "timeout"}).Draw(t, "first result")
+			}
+			var tried, attempted [3]bool
+			var want, got [3]int
+			var pending [3]wireids.ClientMsgID
+			accepted := map[wireids.ClientMsgID]bool{}
+			visible := 0
+			scan := func(unread, restart bool) {
+				if restart || unread {
+					receipts = ForwardLedger{}
+				}
+				store.failGet = unread
+				if err := receipts.Load(ctx, store); (err != nil) != unread {
+					t.Fatal("unexpected ledger read", err)
+				}
+				for i := range tasks {
+					if unread || visible&(1<<i) == 0 || want[i] != 0 {
+						continue
+					}
+					if tried[i] || outcomes[i] == "accepted" || outcomes[i] == "lost reply" {
+						want[i] = 1
+					}
+					tried[i] = true
+				}
+				ForwardPerTask(NewLinker(book), "", &receipts, !unread, func(s Subject) []int {
+					var ids []int
+					for i := range tasks {
+						if matches[s.ID()]&(1<<i) != 0 {
+							ids = append(ids, i)
+						}
+					}
+					return ids
+				}, func(i int) string { return tasks[i] }, func(f Forward, i int) bool {
+					return permitted[f.Item().ID]&(1<<i) != 0
+				}, func(f Forward, i int) {
+					if unread {
+						t.Fatal("attempted a mention before reading receipts")
+					}
+					it, task := f.Item(), tasks[i]
+					if permitted[it.ID]&(1<<i) == 0 {
+						return // the dispatch check rejects an ineligible row
+					}
+					ok, retry, err := receipts.Claim(ctx, store, it.ID, task, it.Last, tasks...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !ok {
+						return
+					}
+					id := wireids.ClientMsgID(it.ID + "/" + task + "/" + it.Last)
+					if pending[i] != "" && (retry == nil || retry.ClientMsgID != pending[i] || id != pending[i]) {
+						t.Fatal("uncertain send changed identity")
+					}
+					r := ForwardRecord{InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(task), Last: it.Last, Status: "forwarded", ClientMsgID: id, MachineID: "node", SessionID: "worker"}
+					result := "accepted"
+					if !attempted[i] {
+						result, attempted[i] = outcomes[i], true
+					}
+					if result == "refused" {
+						receipts.Release(ForwardKey(it.ID, task))
+						f.it.TodoForward = &record.InboxTodoForward{TodoID: task, Last: it.Last, Status: "failed"}
+						return
+					}
+					if result != "timeout" && !accepted[id] {
+						accepted[id] = true
+						got[i]++
+					}
+					pending[i] = ""
+					if result == "timeout" || result == "lost reply" {
+						r.Status, pending[i] = "uncertain", id
+					}
+					if err := receipts.Finish(ctx, store, r, true); err != nil {
+						t.Fatal(err)
+					}
+				})
+				if attempted != tried {
+					t.Fatalf("version %d: attempted %v, want %v", version, attempted, tried)
+				}
+				if got != want {
+					t.Fatalf("version %d: received %v, want %v", version, got, want)
+				}
+			}
+			for j, it := range rows {
+				// A refused row may lose permission before its copy arrives.
+				if j == 1 && rapid.Bool().Draw(t, "withdraw after refusal") {
+					for i := range tasks {
+						if tried[i] && outcomes[i] == "refused" {
+							permitted[rows[0].ID] &^= 1 << i
+							visible &^= 1 << i
+						}
+					}
+				}
+				book.Publish(it.ID, it)
+				visible |= matches[it.ID] & permitted[it.ID]
+				if j == 0 && len(rows) == 2 && rapid.Bool().Draw(t, "arrive together") {
+					continue
+				}
+				if rapid.Bool().Draw(t, "read outage") {
+					scan(true, true)
+				}
+				scan(false, rapid.Bool().Draw(t, "restart"))
+			}
+			scan(false, true)
+			scan(false, false)
+			for i := range tasks {
+				if pending[i] != "" {
+					t.Fatalf("task %s never resolved its retry", tasks[i])
+				}
+			}
+		}
+	})
 }
