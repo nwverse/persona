@@ -4149,6 +4149,7 @@ private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Bool
     var menu by remember { mutableStateOf(false) }
     val status = main?.conversationStatus()
     val pending = activity?.pending ?: main?.pendingInteractions ?: 0
+    val deferred = activity?.canWait ?: 0
     val title = stringResource(if (activity == null) R.string.assistant_main_conversation else R.string.assistant_main_chat)
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -4160,13 +4161,18 @@ private fun MainConversationRow(main: Session?, selected: Boolean, hasMain: Bool
                 subtitle = if (main == null && !hasMain) stringResource(R.string.assistant_start_main) else null,
                 subtitleMark = said,
                 leadingIcon = PersonaIcons.home, leading = activity?.let { { MainSidebarAvatar(it.running) } }, chevron = false,
-                trailing = if (main == null && disclosure == null && pending == 0) null else ({
+                trailing = if (main == null && disclosure == null && pending == 0 && deferred == 0) null else ({
                     Row(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
                         if (pending > 0) {
                             val label = activity?.pendingLabel()
                             JBadge(pending, if (label == null) Modifier else Modifier.clearAndSetSemantics { contentDescription = label })
                         } else if (status != null && ((status == Status.Working && activity == null) || status == Status.NeedsYou || status == Status.Unread)) {
                             StatusLabel(status)
+                        }
+                        if (deferred > 0) {
+                            activity?.deferredLabel()?.let { label ->
+                                Text(label, style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3, maxLines = 1)
+                            }
                         }
                         if (!compact) disclosure?.invoke()
                         if (main != null) JIconButton(PhIcons.DotsThree, stringResource(R.string.assistant_conversation_actions), { menu = true })

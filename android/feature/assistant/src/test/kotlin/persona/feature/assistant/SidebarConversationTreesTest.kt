@@ -1,9 +1,12 @@
 package persona.feature.assistant
 
+import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -16,8 +19,10 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -70,6 +75,83 @@ class SidebarConversationTreesTest {
         assertEquals(MainSidebarActivity(running = true, needsYou = 3, stuck = 2, review = 2, userCheck = 1), activity)
         assertEquals(8, activity.pending)
         assertEquals(3, mainSidebarActivity(chat("main", pending = 3), main.key, secretary, emptyList(), emptyList()).needsYou)
+    }
+
+    @Test fun conversationCountsLabelShowsDeferredNeutrallyWithoutJoiningNeedsYou() {
+        val resources = ApplicationProvider.getApplicationContext<Context>().resources
+        assertEquals("2 deferred",
+            conversationCountsLabel(Direction("only-deferred", counts = DirectionCounts(canWait = 2)), resources))
+        assertEquals("1 need you · 2 deferred",
+            conversationCountsLabel(Direction("mixed", counts = DirectionCounts(needsYou = 1, canWait = 2)), resources))
+        assertEquals("1 to verify · 2 deferred",
+            conversationCountsLabel(Direction("verify", counts = DirectionCounts(review = 1, userCheck = 1, canWait = 2)), resources))
+        assertNull(conversationCountsLabel(Direction("quiet"), resources))
+        assertNull(conversationCountsLabel(null, resources))
+    }
+
+    @Test fun mainSidebarActivityKeepsDeferredOutOfPending() {
+        val deferredOnly = Direction("main", secretary = true, counts = DirectionCounts(canWait = 2))
+        val only = mainSidebarActivity(main, main.key, deferredOnly, emptyList(), emptyList())
+        assertEquals(0, only.pending)
+        assertEquals(2, only.canWait)
+        assertEquals(MainSidebarActivity(running = false, needsYou = 0, stuck = 0, review = 0, userCheck = 0, canWait = 2), only)
+
+        val mixed = Direction("main", secretary = true, counts = DirectionCounts(needsYou = 1, canWait = 2))
+        val both = mainSidebarActivity(main, main.key, mixed, emptyList(), emptyList())
+        assertEquals(1, both.pending)
+        assertEquals(2, both.canWait)
+        assertEquals(MainSidebarActivity(running = false, needsYou = 1, stuck = 0, review = 0, userCheck = 0, canWait = 2), both)
+    }
+
+    @Test fun mainSidebarPendingLabelShowsDeferredOnlyAndMixedCounts() {
+        val only = MainSidebarActivity(running = false, needsYou = 0, stuck = 0, review = 0, userCheck = 0, canWait = 2)
+        val both = MainSidebarActivity(running = false, needsYou = 1, stuck = 0, review = 0, userCheck = 0, canWait = 2)
+        compose.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                Column {
+                    Text(only.pendingLabel())
+                    Text(both.pendingLabel())
+                }
+            }
+        }
+        compose.onNodeWithText("2 deferred").assertExists()
+        compose.onNodeWithText("1 need you · 2 deferred").assertExists()
+    }
+
+    @Test fun drawerMainRowShowsDeferredCountNeutrallyEvenWhenPendingIsZero() {
+        val secretary = Direction("main", secretary = true, counts = DirectionCounts(canWait = 2))
+        val tree = DirectionTree(directions = listOf(secretary), conversationHomes = true)
+        compose.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                AssistantDrawer(
+                    query = "", onQuery = {},
+                    groups = ConversationGroups(main = main, tree = tree, conversationTreeEnabled = true),
+                    active = null, hasMain = true, onEnd = null, onMain = {}, onOpen = {},
+                    onInfo = {}, onNew = {}, onSettings = {}, onInbox = {}, onCopy = {},
+                    onOpenTodo = {}, onOpenAgent = {},
+                )
+            }
+        }
+        compose.onNodeWithText("2 deferred", useUnmergedTree = true).assertExists()
+        compose.onNodeWithContentDescription("2 deferred", useUnmergedTree = true).assertDoesNotExist()
+    }
+
+    @Test fun drawerMainRowShowsMixedNeedsYouAndDeferredWithoutAddingThem() {
+        val secretary = Direction("main", secretary = true, counts = DirectionCounts(needsYou = 1, canWait = 2))
+        val tree = DirectionTree(directions = listOf(secretary), conversationHomes = true)
+        compose.setContent {
+            PersonaTheme(darkTheme = false, reduceMotion = true) {
+                AssistantDrawer(
+                    query = "", onQuery = {},
+                    groups = ConversationGroups(main = main, tree = tree, conversationTreeEnabled = true),
+                    active = null, hasMain = true, onEnd = null, onMain = {}, onOpen = {},
+                    onInfo = {}, onNew = {}, onSettings = {}, onInbox = {}, onCopy = {},
+                    onOpenTodo = {}, onOpenAgent = {},
+                )
+            }
+        }
+        compose.onNodeWithContentDescription("1 need you · 2 deferred", useUnmergedTree = true).assertExists()
+        compose.onNodeWithText("2 deferred", useUnmergedTree = true).assertExists()
     }
 
     @Test fun runningConversationStaysInRecentOnlyWhileOptedInAndPreservesOrder() {

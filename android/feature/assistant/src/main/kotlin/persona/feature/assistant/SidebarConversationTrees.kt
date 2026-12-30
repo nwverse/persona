@@ -10,6 +10,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import persona.core.contracts.CoreText
 import persona.core.contracts.Direction
 import persona.core.contracts.DirectionTaskState
 import persona.core.contracts.Interaction
@@ -23,6 +24,8 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.SpinnerTokens
 import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
+import persona.core.designsystem.resolve
+import persona.core.designsystem.text
 
 @Composable
 internal fun sidebarConversationTreeEnabled(): Boolean =
@@ -44,7 +47,8 @@ internal fun Direction.needsYouWithLooseRequests(): Int {
  * `directionHint` and Apple `SidebarConversationTaskPresentation.countsWithLooseRequests`: counts `counts.needsYou`
  * plus any loose filed session in `needs_you` (deduplicating only agents already listed under tasks, never excluding
  * pinned sessions so every client reports the same count for the same server projection), plus optional owner
- * verification (`user_check`) when present. Returns null when nothing needs attention.
+ * verification (`user_check`) when present. Deferred owner decisions (`can_wait`) are listed neutrally and never
+ * join the Needs You count (U8). Returns null when nothing needs attention.
  */
 internal fun conversationCountsLabel(
     direction: Direction?,
@@ -53,9 +57,11 @@ internal fun conversationCountsLabel(
     if (direction == null) return null
     val needsYou = direction.needsYouWithLooseRequests()
     val userCheck = direction.counts.userCheck.coerceIn(0, direction.counts.review)
+    val deferred = direction.counts.canWait
     val parts = listOfNotNull(
         needsYou.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_leader_needs_you, it) },
         userCheck.takeIf { it > 0 }?.let { resources.getString(R.string.assistant_sidebar_tree_verify_count, it) },
+        deferred.takeIf { it > 0 }?.let { CoreText.of(CoreText.Key.DirectionCountDeferred, it).resolve(resources) },
     )
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
@@ -66,6 +72,8 @@ internal data class MainSidebarActivity(
     val stuck: Int,
     val review: Int,
     val userCheck: Int,
+    /** Deferred owner decisions (Can wait): listed neutrally, never part of the urgent [pending] total (U8). */
+    val canWait: Int = 0,
 ) {
     val pending: Int get() = needsYou + stuck + review + userCheck
 
@@ -75,7 +83,13 @@ internal data class MainSidebarActivity(
         stuck.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_stuck_count, it) },
         review.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_review_count, it) },
         userCheck.takeIf { it > 0 }?.let { stringResource(R.string.assistant_sidebar_tree_verify_count, it) },
+        deferredLabel(),
     ).joinToString(" · ")
+
+    /** Neutral deferred count for the main row; null when none. Never part of [pending]. */
+    @Composable
+    fun deferredLabel(): String? =
+        canWait.takeIf { it > 0 }?.let { CoreText.of(CoreText.Key.DirectionCountDeferred, it).text() }
 }
 
 /** Count each confirmed task once. A scalar from an older feed has no identities to join against the tree. */
@@ -119,6 +133,7 @@ internal fun mainSidebarActivity(
         stuck = counts?.stuck ?: 0,
         review = review - verify,
         userCheck = verify,
+        canWait = counts?.canWait ?: 0,
     )
 }
 
