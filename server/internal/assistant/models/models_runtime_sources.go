@@ -63,14 +63,15 @@ func (c *Component) runtimeModelSources(ctx context.Context, machine string) ([]
 	host := AgentStartHost(d, "")
 	var native, agent []assistantwire.ConfiguredLauncher
 	var agentErr error
+	var agentComplete bool
 	var wg sync.WaitGroup
 	if host != "" {
-		wg.Go(func() { agent, _, _, agentErr = c.runtimePickerLaunchers(ctx, d, host, false) })
+		wg.Go(func() { agent, _, agentComplete, agentErr = c.runtimePickerLaunchers(ctx, d, host, false) })
 	}
-	native, _, _, nativeErr := c.runtimePickerLaunchers(ctx, d, "", false)
+	native, _, nativeComplete, nativeErr := c.runtimePickerLaunchers(ctx, d, "", false)
 	wg.Wait()
 	if host == "" {
-		agent, agentErr = native, nativeErr
+		agent, agentComplete, agentErr = native, nativeComplete, nativeErr
 	}
 	if nativeErr != nil && agentErr != nil {
 		return nil, nativeErr
@@ -104,15 +105,15 @@ func (c *Component) runtimeModelSources(ctx context.Context, machine string) ([]
 	}
 	nativeUsable := usableNames(native)
 	for _, l := range native {
-		assistant := nativeUsable[l.Name] && slices.ContainsFunc(fit, func(f assistantwire.ConfiguredLauncher) bool { return f == l })
-		add(l, assistant, false, nativeUsable[l.Name] && modelRunLauncherSupported(l.Launcher))
+		assistant := nativeComplete && nativeUsable[l.Name] && slices.ContainsFunc(fit, func(f assistantwire.ConfiguredLauncher) bool { return f == l })
+		add(l, assistant, false, nativeComplete && nativeUsable[l.Name] && modelRunLauncherSupported(l.Launcher))
 	}
 	agentUsable := nativeUsable
 	if host != "" {
 		agentUsable = usableNames(agent)
 	}
 	for _, l := range agent {
-		add(l, false, agentUsable[l.Name], false)
+		add(l, false, agentComplete && agentUsable[l.Name], false)
 	}
 	return out, nil
 }
@@ -219,6 +220,9 @@ func (c *Component) agentNewRuntimeProviders(ctx context.Context, machine string
 	unrestricted := map[string]bool{}
 	var order []string
 	for i, read := range rows {
+		if !read.complete {
+			continue
+		}
 		for _, l := range read.all {
 			id := LauncherProvider(l.Name)
 			key := identity{compat.Source(l.Source), cmp.Or(l.AgentType, l.Agent)}

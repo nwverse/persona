@@ -309,7 +309,7 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
       include_background: includeBackground, include_overrides: options.includeOverrides,
       include_tiers: !runtimeSource && options.includeTiers,
       tiers_mode: !runtimeSource && options.includeTiers ? (options.replaceBalancedTiers ? "all" : "keep_balanced") : undefined,
-      clear_routine_overrides: options.clearRoutines, follow_defaults: options.followDefaults,
+      clear_routine_overrides: options.clearRoutines, follow_defaults: !runtimeSource && options.followDefaults,
       dry_run: dry, expected_revision: rev,
     });
 
@@ -662,7 +662,9 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
           </>
         )}
         {check("clearRoutines", t("settings-modelconfiguration.switch_all_clear_routines"))}
-        {check("followDefaults", t("settings-modelconfiguration.switch_all_follow"), t("settings-modelconfiguration.switch_all_follow_hint"))}
+        {!isBalanced && runtimeSource
+          ? <p className="py-1 text-submeta text-ink-3">{t("settings-modelconfiguration.switch_all_runtime_no_follow")}</p>
+          : check("followDefaults", t("settings-modelconfiguration.switch_all_follow"), t("settings-modelconfiguration.switch_all_follow_hint"))}
       </div>
       {across && <AcrossAgents value={across} busy={acrossBusy} onChange={(on) => void saveAcross(on)} />}
       {pins?.leads && (
@@ -671,7 +673,7 @@ export function ModelSwitchAllCard({ manager, revision, onChanged }: { manager?:
       )}
       {error && <p role="alert" className="mt-2 text-meta text-red">{error}</p>}
       {preview && <PreviewList result={preview} replacesBalanced={previewReplacesBalanced} />}
-      <WillSkip directions={counts.directions} conversations={options.followDefaults ? counts.conversations : 0} />
+      <WillSkip directions={counts.directions} conversations={options.followDefaults && (isBalanced || !runtimeSource) ? counts.conversations : 0} />
       <div className="mt-3 flex flex-wrap justify-end gap-2">
         <Button tone="secondary" size="sm" testId="switch-all-preview" disabled={!canPreview || busy !== ""} busy={busy === "preview"} onClick={() => void runPreview()}>
           {t("settings-modelconfiguration.switch_all_preview")}

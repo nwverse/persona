@@ -28,6 +28,8 @@ type ModelPatch struct {
 	// Runtime is accepted and ignored, whatever its value: an older app still sends the main chat's "cli" or
 	// "agentsdk", and every assistant conversation runs on Claude Code's CLI.
 	Runtime json.RawMessage `json:"runtime"`
+	// RuntimeMachine is an optional exact catalog reader for a runtime-only Agent model edit. Never saved.
+	RuntimeMachine json.RawMessage `json:"runtime_machine"`
 	// ConfigDir: the main chat's profile for new conversations (#4633), private (stored as none) or legacy.
 	ConfigDir json.RawMessage `json:"config_dir"`
 	// Orchestrator: Planner & Executor role overrides when Model is an Antigravity Orchestrator model.
@@ -705,6 +707,10 @@ func (s *Component) mainRoleTarget(ctx context.Context, machine, provider string
 	return machine, sid
 }
 
+type agentRuntimeReaderKey struct{}
+
+var errAgentRuntimeReaderChanged = errors.New("the Agent model catalog's computer changed; reload and select the model again")
+
 func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assistantwire.ModelBinding, providers []ModelProvider) error {
 	if err := checkExternalPurpose(b); err != nil {
 		return err
@@ -727,11 +733,16 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 			break
 		}
 	}
+	wantRuntimeReader, _ := ctx.Value(agentRuntimeReaderKey{}).(string)
+	if wantRuntimeReader != "" && (p.ID != "agent.new" || b.Model == "" || provider != nil) {
+		return errAgentRuntimeReaderChanged
+	}
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
 	}
 	// Runtime Agent defaults must match the live start picker, not an old discovery snapshot.
 	runtimeAgentDefault := false
+	var runtimeReader string
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
 		name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
@@ -805,9 +816,13 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		if p.ID == "agent.new" && provider == nil {
 			if provider = s.agentNewRuntimeProvider(ctx, b.Provider); provider != nil {
 				runtimeAgentDefault = true
-				if b.Model != "" && s.runtimeAgentModelMachine(ctx, *provider) == "" {
-					return i18n.Err("assistant-models.err_provider_missing")
-				}
+				runtimeReader = s.runtimeAgentModelMachine(ctx, *provider)
+			}
+			if wantRuntimeReader != "" && runtimeReader != wantRuntimeReader {
+				return errAgentRuntimeReaderChanged
+			}
+			if provider != nil && b.Model != "" && runtimeReader == "" {
+				return i18n.Err("assistant-models.err_provider_missing")
 			}
 		}
 		if provider == nil {
@@ -921,7 +936,7 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 		if (b.Model != "" || roles != nil) && !s.desktopAppProvider(ctx, b.Provider) && (provider == nil || provider.Kind != proto.KindFallback) {
 			machine := ""
 			if runtimeAgentDefault {
-				machine = s.runtimeAgentModelMachine(ctx, *provider)
+				machine = runtimeReader
 			} else if p.MachineID == "" {
 				// Like the model picker, unbound purposes use an online candidate;
 				// with none available, saving leaves the model unverified.

@@ -265,6 +265,7 @@
   "err_switch_all_provider": "这个模型来源在当前 Manager 上不可用。",
   "err_switch_runtime_catalog": "未能从所属电脑读取这个运行时的模型目录。",
   "err_switch_runtime_model": "这个运行时已不再列出所选模型或思考档位，请重新选择。",
+  "err_switch_runtime_follow": "此运行时切换只更改默认设置。请保留现有对话并重新预览。",
   "switch_skip_runtime_agent": "无法在新 Agent 的电脑上唯一确定这个运行时来源。",
   "switch_skip_runtime_agent_model": "新 Agent 使用的运行时未列出所选模型或思考档位。",
   "switch_skip_runtime_isolation": "此操作不能将运行时用于未满足隔离要求的访客任务。",

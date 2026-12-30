@@ -492,7 +492,8 @@ samples live in `schema/wire/model-switch-all.schema.json` and
   for the advertised model IDs and thinking levels on the Assistant computer. Without opt-in, the existing source list
   is unchanged. A `single_source_only` row cannot join balanced pools or change Agent presets. To apply a runtime-only
   switch, echo the `runtime_preview` token from the dry run; HTTP 409 means another preview is needed, including when
-  the live plan changes with no settings edit. This never grants background invocation or changes pinned settings.
+  the live plan changes with no settings edit. Runtime-only switches reject `follow_defaults: true`; existing
+  conversations keep their model choices. This never grants background invocation or changes pinned settings.
 - `POST /api/v1/model-config/switch-all` takes `provider`, an optional `model` and `effort`, optional `sources`
   (2–3 distinct `{provider, model?, effort?}` entries with at least two launcher or managed sources for a balanced
   pool), `include_background` (off by default; clients omit it unless the Manager advertises `background_opt_in: true`

@@ -139,11 +139,12 @@ describe("Switch all models on the Everyday models card (#30020)", () => {
     await pick("switch-all-source", runtime.provider);
     expect(calls.filter((call) => call.url.includes("&provider=launcher.fixture-runtime"))).toHaveLength(1);
     expect(q("switch-all-includeTiers")).toBeNull();
+    expect(q("switch-all-followDefaults")).toBeNull();
     await pick("switch-all-model", "exact-model");
     await pick("switch-all-effort", "high");
     await click("switch-all-preview");
     expect(calls.find((call) => call.url.endsWith("/switch-all"))?.body).toMatchObject({
-      provider: runtime.provider, model: "exact-model", effort: "high", include_tiers: false, dry_run: true,
+      provider: runtime.provider, model: "exact-model", effort: "high", include_tiers: false, follow_defaults: false, dry_run: true,
     });
     await click("switch-all-apply");
     expect(calls.filter((call) => call.url.endsWith("/switch-all")).at(-1)?.body).toMatchObject({

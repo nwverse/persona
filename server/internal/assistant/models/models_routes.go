@@ -503,6 +503,9 @@ func (c *Component) ModelConfigRoutes() {
 						// Give clients a lookup machine without changing the global purpose binding.
 						if reader := c.runtimeAgentModelMachine(ctx, v); reader != "" {
 							v.Machines = []string{reader}
+							if !slices.ContainsFunc(providers, func(existing ModelProvider) bool { return existing.ID == v.ID }) {
+								v.RuntimeMachine = reader
+							}
 							pickerProviders = append(pickerProviders, v)
 						}
 					}
@@ -633,6 +636,14 @@ func (c *Component) ModelConfigRoutes() {
 			apierr.Write(w, 400, err)
 			return
 		}
+		if in.RuntimeMachine != nil {
+			var reader string
+			if id != "agent.new" || in.Model == nil || b.Model == "" || json.Unmarshal(in.RuntimeMachine, &reader) != nil || strings.TrimSpace(reader) == "" {
+				apierr.Write(w, 400, i18n.Err("assistant-models.err_field_invalid"))
+				return
+			}
+			ctx = context.WithValue(ctx, agentRuntimeReaderKey{}, reader)
+		}
 		var candidates *CandidateSetting
 		if in.Candidates != nil {
 			if candidates, err = c.patchCandidates(ctx, p, in.Candidates); err != nil {
@@ -755,6 +766,10 @@ func (c *Component) refuseModelEdit(ctx context.Context, w http.ResponseWriter, 
 		}
 	case b != (assistantwire.ModelBinding{}):
 		if err = c.ValidateModel(ctx, p, effective, providers); err != nil {
+			if errors.Is(err, errAgentRuntimeReaderChanged) {
+				apierr.Write(w, http.StatusConflict, err)
+				return assistantwire.ModelBinding{}, true
+			}
 			if errors.Is(err, errOrchestratorOverride) {
 				apierr.WriteCode(w, http.StatusBadRequest, proto.CodeOrchestratorOverrideUnsupported, err)
 				return assistantwire.ModelBinding{}, true

@@ -265,6 +265,7 @@
   "err_switch_all_provider": "このモデルの提供元はこの Manager では使えません。",
   "err_switch_runtime_catalog": "コンピューターからランタイムのモデル一覧を取得できませんでした。",
   "err_switch_runtime_model": "このランタイムに選択したモデルまたは思考レベルがありません。選び直してください。",
+  "err_switch_runtime_follow": "このランタイムの切り替えは既定値だけに適用されます。既存の会話をそのままにして、再度プレビューしてください。",
   "switch_skip_runtime_agent": "新しい Agent のコンピューターでこのランタイムを一意に特定できません。",
   "switch_skip_runtime_agent_model": "新しい Agent のランタイムに選択したモデルまたは思考レベルがありません。",
   "switch_skip_runtime_isolation": "必要な分離が確認できないゲストの作業には、この操作でランタイムを設定できません。",

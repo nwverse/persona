@@ -165,6 +165,9 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 			machine := c.host.Settings(liveCtx).machineID
 			listed, _ := c.runtimeModelSources(liveCtx, machine)
 			if source, ok := switchRuntimeSources(machine, listed, plan.inputs.providers)[in.Provider]; ok {
+				if in.FollowDefaults {
+					return out, nil, &overrideIncompatible{"", assistantwire.ModelResetReasonConnectionIncompatible, i18n.Err("assistant-models.err_switch_runtime_follow")}
+				}
 				if !in.DryRun && in.RuntimePreview == "" {
 					return out, nil, ErrModelConflict
 				}
@@ -228,7 +231,7 @@ func (c *Component) switchAll(ctx context.Context, in assistantwire.ModelSwitchA
 		out.Revision = projected.OverridesRevision
 	}
 	var follow []assistantwire.ModelConversationPick
-	if !in.TiersOnly && in.FollowDefaults {
+	if targets[0].runtime == nil && !in.TiersOnly && in.FollowDefaults {
 		follow = sw.planFollow(pinned)
 	}
 	if targets[0].runtime != nil {

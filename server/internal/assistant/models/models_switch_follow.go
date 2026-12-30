@@ -98,17 +98,6 @@ func (s *switchAllPlan) planFollow(pinned map[string]bool) []assistantwire.Model
 			continue
 		}
 		curLauncher := strings.TrimPrefix(pick.Current.Provider, "launcher.")
-		if len(s.targets) > 0 && s.targets[0].runtime != nil {
-			target := s.targets[0]
-			machine, sid := string(pick.MachineID), string(pick.SessionID)
-			_, _, purpose := c.switchAllConversation(s.plan.next.ctx, machine, sid)
-			if b, err := s.plan.next.resolve(purpose, nil); err == nil && b.Provider == target.provider.ID {
-				if proto.IsExternalLauncher(curLauncher) || visitorsPurpose(purpose) || c.host.LogicalExecutionMachine(s.plan.next.ctx, machine, sid) != target.provider.Machines[0] {
-					s.skip(assistantwire.ModelSwitchTargetKindConversation, sid, pick.Title, assistantwire.ModelSwitchSkipCodeIncompatible, Mc(s.lang, "reset_launcher_out_of_scope"))
-					continue
-				}
-			}
-		}
 		if pick.OtherEngine && (!s.plan.next.c.followAcrossAgents(s.plan.live.ctx) || proto.IsExternalLauncher(curLauncher)) {
 			s.skip(assistantwire.ModelSwitchTargetKindConversation, string(pick.SessionID), pick.Title, assistantwire.ModelSwitchSkipCodeKeepsItsAgent, "")
 			continue

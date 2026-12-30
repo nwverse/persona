@@ -248,6 +248,44 @@ func TestAgentDefaultRuntimeRequiresCompleteFleetInventory(t *testing.T) {
 	}
 }
 
+func TestAgentDefaultRuntimeReaderPrecondition(t *testing.T) {
+	s, f := purposeRuntimeFixture(t)
+	initial := getPurposeRuntimeDetail(t, f, "agent.new", "full")
+	if !slices.ContainsFunc(initial.Providers, func(p ModelProvider) bool {
+		return p.ID == purposeRuntimeProvider && p.RuntimeMachine == "server"
+	}) {
+		t.Fatalf("agent.new did not advertise the server reader: %+v", initial.Providers)
+	}
+	before := modelRecordOf(t, s, "agent.new")
+	markPurposeRuntimeMachineOffline(f) // other-box still offers DSH, but must not stand in for server
+	patch := fmt.Sprintf(`{"revision":%d,"provider":%q,"model":"fixture/coding","runtime_machine":"server"}`, before.Revision, purposeRuntimeProvider)
+	w := purposeRuntimeRequest(f, http.MethodPatch, "/purposes/agent.new", "full", patch)
+	if w.Code != http.StatusConflict || !reflect.DeepEqual(modelRecordOf(t, s, "agent.new"), before) {
+		t.Fatalf("stale reader should conflict before writing: %d %s", w.Code, w.Body)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if slices.ContainsFunc(f.calls, func(call assistantwire.DeviceCall) bool {
+		return call.Method == assistantwire.DeviceLaunchersModelCheck
+	}) {
+		t.Fatal("stale reader reached a model check")
+	}
+}
+
+func TestMachineRuntimeSourcesRequireCompleteLane(t *testing.T) {
+	s, f := purposeRuntimeFixture(t)
+	for _, partial := range []bool{true, false} {
+		f.answerNode(assistantwire.DeviceLaunchersList, func(string, json.RawMessage) (any, error) {
+			return LauncherListing{Partial: partial, Launchers: []proto.Launcher{{Name: "dsh", Source: "dsh", Agent: "dsh", Assistant: true}}}, nil
+		})
+		s.InvalidateLauncherListCache("server")
+		sources, err := s.runtimeModelSources(t.Context(), "server")
+		if err != nil || len(sources) != 1 || sources[0].Assistant == partial || sources[0].AgentStart == partial {
+			t.Fatalf("partial=%v: expected one descriptive row, selectable only when complete; got %+v, %v", partial, sources, err)
+		}
+	}
+}
+
 func TestAssistantPurposeRuntimeModelCatalog(t *testing.T) {
 	_, f := purposeRuntimeFixture(t)
 	want := []proto.AgentModel{

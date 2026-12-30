@@ -34,7 +34,10 @@ export function purposeLauncherCatalog(providerId: string, purpose?: Pick<ModelP
   const modelPurpose = "agent.new" as const;
   if (!runtimeModelProvider(provider)) return { providerId, machine, purpose: modelPurpose };
   const eligible = provider?.machines ?? [];
-  const target = machine ? (eligible.includes(machine) ? machine : undefined) : eligible.length === 1 ? eligible[0] : undefined;
+  const reader = provider?.runtime_machine;
+  const target = reader
+    ? (!machine || machine === reader ? reader : undefined)
+    : machine ? (eligible.includes(machine) ? machine : undefined) : eligible.length === 1 ? eligible[0] : undefined;
   return { providerId: target ? providerId : "", machine: target, purpose: modelPurpose };
 }
 

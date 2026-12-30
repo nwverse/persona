@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -273,11 +274,45 @@ func TestSwitchRuntimeNewAgentUsesStartHostPermissionModes(t *testing.T) {
 			})
 			r.h.answerNode(assistantwire.DeviceLaunchersModels, fixtureSwitchRuntimeModelRPC)
 			r.binding("agent.new", assistantwire.ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModePlan})
+			// Keep the AI twin on its own supported launcher so this fixture tests the Agent host's
+			// permission modes, not the intentionally separate retained-inheritor guard.
+			r.binding(PurposeAgent, assistantwire.ModelBinding{Provider: "launcher.claude", Model: "inbox-before"})
 			req := assistantwire.ModelSwitchAllRequest{Provider: switchRuntimeProviderID, Model: "exact-model", DryRun: true, ExpectedRevision: r.catalog().OverridesRevision}
 			preview := r.switchResult(r.switchAll(req))
-			if _, planned := switchChange(preview, assistantwire.ModelSwitchTargetKindDefault, "agent.new"); planned != allow {
+			change, planned := switchChange(preview, assistantwire.ModelSwitchTargetKindDefault, "agent.new")
+			if planned != allow || planned && (change.After.Provider != switchRuntimeProviderID || change.After.Model != req.Model) {
 				t.Fatalf("Agent switch must check start-host permission, not native permission: %+v", preview)
 			}
+			if !allow {
+				skip, ok := switchSkip(preview, assistantwire.ModelSwitchTargetKindDefault, "agent.new")
+				if !ok || skip.Code != assistantwire.ModelSwitchSkipCodeIncompatible {
+					t.Fatalf("Agent switch must report the ineligible start-host permission: %+v", preview.Skipped)
+				}
+			}
 		})
+	}
+}
+
+func TestSwitchRuntimeDoesNotChangeExistingConversationPicks(t *testing.T) {
+	r := newOverrideRig(t)
+	r.launchers("server", fixtureSwitchRuntime())
+	r.h.answerNode(assistantwire.DeviceLaunchersModels, fixtureSwitchRuntimeModelRPC)
+	picks := map[string]ModelPick{"session-1": {MachineID: "server", Launcher: "claude", Model: "claude-mine", At: time.Unix(10, 0).UTC()}}
+	r.put(ModelPicksKey, picks)
+	r.binding("agent.new", assistantwire.ModelBinding{Provider: "launcher.claude", Model: "before"})
+	req := assistantwire.ModelSwitchAllRequest{Provider: switchRuntimeProviderID, Model: "exact-model", DryRun: true, ExpectedRevision: r.catalog().OverridesRevision}
+	preview := r.switchResult(r.switchAll(req))
+	req.FollowDefaults = true
+	requireOverrideStatus(t, r.switchAll(req), http.StatusUnprocessableEntity, "connection_incompatible")
+	req.DryRun, req.RuntimePreview = false, preview.RuntimePreview
+	requireOverrideStatus(t, r.switchAll(req), http.StatusUnprocessableEntity, "connection_incompatible")
+	req.FollowDefaults = false
+	apply := r.switchResult(r.switchAll(req))
+	if !apply.Applied || len(preview.Conversations) != 0 || len(apply.Conversations) != 0 {
+		t.Fatalf("switch must only change defaults: preview %+v; applied %+v", preview, apply)
+	}
+	var stored map[string]ModelPick
+	if _, err := r.db.Setting(t.Context(), ModelPicksKey, &stored); err != nil || !reflect.DeepEqual(stored, picks) || r.c.FollowsDefaults(t.Context(), "server", "session-1") {
+		t.Fatalf("switch changed existing conversation picks: %+v, %v", stored, err)
 	}
 }
