@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // WriteInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
@@ -19,7 +20,7 @@ import (
 func (p *Process) WriteInput(in agentexec.ProcessInput) error {
 	in.Queued, in.At = false, time.Now()
 	in.ID, in.Turn = in.Turn.MessageID(agentutil.NewUUID())
-	in.DeliveryID = cmp.Or(in.DeliveryID, string(in.ID))
+	in.DeliveryID = cmp.Or(in.DeliveryID, wireids.ClientMsgID(in.ID))
 	if in.BeforeWrite != nil {
 		if err := in.BeforeWrite(); err != nil {
 			return err

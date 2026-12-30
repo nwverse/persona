@@ -89,8 +89,8 @@ type EndedTurn struct {
 // ProcessInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type ProcessInput struct {
-	DeliveryID string    // Stable across fresh CLI lifecycle IDs.
-	HubAt      time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
+	DeliveryID wireids.ClientMsgID // Stable across fresh CLI lifecycle IDs.
+	HubAt      time.Time           // Original hub receipt, unchanged across process starts and queue rewrites.
 	ID         MessageID
 	Text       string
 	Images     []proto.Image

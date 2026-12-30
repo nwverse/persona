@@ -48,19 +48,27 @@ func UrgentAccepted(err error) bool {
 	return errors.As(err, &accepted)
 }
 
+// UrgentRefused is err unless the urgent message went in: then only the moved ones are in doubt, and their reports say so.
+func UrgentRefused(err error) error {
+	if UrgentAccepted(err) {
+		return nil
+	}
+	return err
+}
+
 func (c *queueChange) settle(accepted bool, failures ...error) error {
 	cause := errors.Join(failures...)
 	var ids []string
 	for _, item := range c.items {
 		if c.pending[item.ID] {
-			ids = append(ids, item.DeliveryID)
+			ids = append(ids, string(item.DeliveryID))
 		}
 	}
 	if err := c.finish(ids); err != nil {
 		cause = errors.Join(cause, err)
 		ids = nil
 		for _, item := range c.items {
-			ids = append(ids, item.DeliveryID)
+			ids = append(ids, string(item.DeliveryID))
 		}
 	}
 	if cause == nil {

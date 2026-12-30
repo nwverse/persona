@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestClaudeQueueEditDuringReport(t *testing.T) {
@@ -24,7 +25,7 @@ func TestClaudeQueueEditDuringReport(t *testing.T) {
 	q.path = tuisubmit.QueuePath(base)
 	stage := func(id string) {
 		t.Helper()
-		c, err := stageChange(t.Context(), q.path, []agentexec.ProcessInput{{ID: agentexec.MessageID(id), DeliveryID: id, Text: id}})
+		c, err := stageChange(t.Context(), q.path, []agentexec.ProcessInput{{ID: agentexec.MessageID(id), DeliveryID: wireids.ClientMsgID(id), Text: id}})
 		if err != nil {
 			t.Fatal(err)
 		}

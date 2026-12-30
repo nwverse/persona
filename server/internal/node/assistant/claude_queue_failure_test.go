@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // failedQueue is a CLI whose pipe can break: from the rewrite of failAt on, or for that one only.
@@ -26,7 +27,7 @@ type failedQueue struct {
 func failureQueue(ids ...string) *failedQueue {
 	var items []agentexec.ProcessInput
 	for _, id := range ids {
-		items = append(items, agentexec.ProcessInput{Text: id, DeliveryID: id, Content: tagged(id)})
+		items = append(items, agentexec.ProcessInput{Text: id, DeliveryID: wireids.ClientMsgID(id), Content: tagged(id)})
 	}
 	return failureQueueOf(items...)
 }

@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -128,21 +127,8 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 	if p.StartedWith().Agent == "codex" {
 		return n.assistantCodexSendNow(ctx, p)
 	}
-	if len(p.Queued()) == 0 {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	raw, err := p.ControlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
-	if err != nil {
-		return err
-	}
-	var a struct {
-		SendNow string `json:"send_now"`
-	}
-	_ = json.Unmarshal(raw, &a)
-	if a.SendNow == "nothing_waiting" {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	return nil
+	_, err = p.SendWaitingNow(ctx)
+	return err
 }
 
 // writeUrgentInput writes an urgent message ahead of any normal queued inputs on a busy headless
@@ -152,8 +138,9 @@ func (n *Node) writeUrgentInput(ctx context.Context, p *nodeassistant.Process, i
 	requeued, err := p.WriteUrgent(ctx, in, tuisubmit.QueuePath(n.tuiInputPath(p.ID())))
 	if requeued {
 		n.notifySessions()
+		n.scheduleTUIInputReports(p.ID()) // what the move may have lost
 	}
-	return err
+	return nodeassistant.UrgentRefused(err)
 }
 
 // interruptSendNowBestEffort asks Claude Code's control channel to deliver waiting urgent input
