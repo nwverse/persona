@@ -23,5 +23,9 @@
   "open_failed": "无法在 {machine} 上打开链接。",
   "remembered": "已记住此链接规则。",
   "conflict": "链接路由设置已在别处更改，已重新加载最新版本。",
-  "save_failed": "无法保存链接路由设置。"
+  "save_failed": "无法保存链接路由设置。",
+  "open_in_app": "在那台电脑的应用内浏览器打开",
+  "open_in_app_hint": "在 {machine} 上由 Persona 管理的浏览器中显示页面。",
+  "open_in_app_unavailable": "请更新 {machine} 上的 Persona 以使用应用内浏览器。",
+  "node_offline": "{machine} 当前离线。请先让它重新上线再试。"
 }

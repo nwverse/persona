@@ -2,6 +2,7 @@
 // bridge is for opening a validated URL on the local desktop shell.
 import { api, ApiError, enc } from "./api";
 import { getState } from "./store";
+import { openPanel } from "./panel";
 import { toast } from "../ui/atoms";
 import { t } from "../i18n";
 import { linkRoutingBrowserID, linkRoutingProfileID, linkRoutingRequestID, type BrowserInfo, type BrowsersListReply, type OpenURLRequest } from "./link-routing-wire";
@@ -57,6 +58,34 @@ function errorMessage(error: unknown, name: string): string {
     }
   }
   return t("link-routing.open_failed", { machine: name });
+}
+
+export interface InAppOpenArgs {
+  /** Target machine whose Persona-managed browser renders the page. */
+  machineId: string;
+  /** Source machine and session whose chat receives element comments (never attached to the target machine id). */
+  sourceMachineId?: string;
+  sourceSessionId?: string;
+  url: string;
+  allowPrivateNetwork?: boolean;
+}
+
+/** Open a link in the governed PreviewPanel's remote URL mode on the target machine's Persona-managed browser. */
+export function openLinkInAppBrowser(args: InAppOpenArgs): void {
+  // A session id belongs to one machine. Only carry it with its source machine; never pair sourceSessionId with the
+  // target machineId, which would build an unknown mid/sid comment key.
+  const sourceMid = args.sourceMachineId;
+  const sourceSid = sourceMid ? args.sourceSessionId : undefined;
+  openPanel({
+    kind: "preview",
+    mid: args.machineId,
+    sid: "",
+    cwd: "",
+    url: args.url,
+    ...(args.allowPrivateNetwork ? { allowPrivateNetwork: true } : {}),
+    ...(sourceMid ? { sourceMid } : {}),
+    ...(sourceSid ? { sourceSid } : {}),
+  });
 }
 
 /** Config-write failures run after the app has booted; keeping these strings out of the first-screen catalog. */

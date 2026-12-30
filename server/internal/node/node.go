@@ -510,7 +510,7 @@ type Node struct {
 	// ports: the agents' listening ports (machineops.PortScanner); streams: forwarded connections to them.
 	ports   machineops.PortScanner
 	streams *streams.Mux
-	preview previewlocal.Host
+	preview previewlocal.Hosts
 
 	// paneClaudes owns the grace clock for claudes whose environment names an engine pane.
 	paneClaudes claude.PaneGraceBook
@@ -2992,7 +2992,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return previewlocal.Servers(ctx, params)
 	case methodPreviewStart: // run one of them in a new terminal tab, after the user confirmed its command
 		return previewlocal.Start(ctx, params, panePrefix, n.previewTerminal, n.refreshPreview)
-	case methodPreviewOpen: // a headless browser tab on a port of this computer, on a stream (preview.go)
+	case methodPreviewOpen: // a headless browser tab on a dev-server port or a remote URL, on a stream (preview.go)
 		return n.preview.Open(ctx, params, n.streams, n.logf)
 	case "space.rename":
 		name, err := n.renameSpace(ctx, p.WorkspaceID, p.Name)

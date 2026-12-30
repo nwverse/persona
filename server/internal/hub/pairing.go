@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -300,7 +301,7 @@ func (h *Hub) appPairLANCandidate(seen map[string]bool) string {
 
 // macOS publishes LocalHostName over Bonjour. A bare OS hostname does not imply an mDNS record.
 func localPairMDNSHost(ctx context.Context) string {
-	return httpauth.LocalPairMDNSHost(ctx, isValidDNSLabel)
+	return httpauth.LocalPairMDNSHost(ctx, previeworigin.ValidDNSLabel)
 }
 
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members

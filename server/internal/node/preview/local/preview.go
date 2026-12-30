@@ -160,6 +160,13 @@ type previewTab struct {
 	picking  bool
 	lastPage string
 
+	// remote and allowPrivate select the Persona-managed remote URL browser's navigation policy instead of the
+	// local dev-server preview's loopback-only policy (preview_remote.go). proxyAuth answers the loopback policy
+	// proxy's Basic challenge for this tab through CDP, never from the command line.
+	remote       bool
+	allowPrivate bool
+	proxyAuth    remoteProxyAuth
+
 	featPNG            bool
 	frameGen           uint64
 	stillTimer         *time.Timer
@@ -296,8 +303,13 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 	}{b.name}, nil
 }
 
-// newTab opens a page in the browser and sets it up; it shows nothing until run navigates it.
+// newTab opens a page in the browser and sets it up; it shows nothing until run navigates it. A remote URL tab
+// (handleAuth) also enables Fetch auth challenges so it can answer the loopback proxy's Basic challenge.
 func (b *previewBrowser) newTab(ctx context.Context, vp previewViewport) (*previewTab, error) {
+	return b.newTabWith(ctx, vp, false)
+}
+
+func (b *previewBrowser) newTabWith(ctx context.Context, vp previewViewport, handleAuth bool) (*previewTab, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var created struct {
@@ -333,6 +345,13 @@ func (b *previewBrowser) newTab(ctx context.Context, vp previewViewport) (*previ
 			} `json:"frame"`
 		} `json:"frameTree"`
 	}
+	// The top frame's navigations are checked (top-level only; the page's own requests go as they would). A remote
+	// URL tab also handles auth challenges so its Fetch.authRequired events can answer the policy proxy's Basic
+	// challenge without putting the credential on the browser's command line.
+	fetchParams := map[string]any{"patterns": []map[string]any{{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}}}
+	if handleAuth {
+		fetchParams["handleAuthRequests"] = true
+	}
 	steps := []struct {
 		method string
 		params any
@@ -346,8 +365,7 @@ func (b *previewBrowser) newTab(ctx context.Context, vp previewViewport) (*previ
 		{"Runtime.addBinding", map[string]any{"name": previewTitleBinding}, nil},
 		{"Page.addScriptToEvaluateOnNewDocument", map[string]any{"source": previewTitleJS}, nil},
 		{"Page.setInterceptFileChooserDialog", map[string]any{"enabled": true}, nil},
-		// The top frame's navigations are checked (top-level only; the page's own requests go as they would).
-		{"Fetch.enable", map[string]any{"patterns": []map[string]any{{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}}}, nil},
+		{"Fetch.enable", fetchParams, nil},
 	}
 	for _, s := range steps {
 		if err := b.cdp.call(ctx, t.session, s.method, s.params, s.out); err != nil {

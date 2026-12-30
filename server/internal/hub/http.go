@@ -178,13 +178,16 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
 				fn(w, r, httpauth.MachineAdapter(m.call, m.announces))
 			})
-		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, func(r *http.Request, mid, action string, raw []byte) {
-			h.machineAudit(r.Context(), mid, action, trustActor(principalOf(r.Context())), raw)
-		}, callErr))
+		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, h.auditRequest, callErr))
 	})
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
+}
+
+// auditRequest records a security-sensitive machine action as the actor behind the request's credential.
+func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
+	h.machineAudit(r.Context(), id, action, trustActor(principalOf(r.Context())), raw)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
