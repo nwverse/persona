@@ -343,6 +343,13 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
 		resp.Body.Close()
+		// A refusing status settles a join even when the body is unusable or has no
+		// Feishu code.
+		refused := op == "bot_join_meeting" && refusedStatus(resp.StatusCode)
+		refusal := &APIError{Op: op, Code: resp.StatusCode, Msg: "HTTP " + http.StatusText(resp.StatusCode)}
+		if refused && (readErr != nil || len(raw) > responseLimit) {
+			return refusal
+		}
 		if readErr != nil {
 			return redactFeishuError(readErr, c.appSecret, tok)
 		}
@@ -360,9 +367,8 @@ func (c *Client) callWithToken(ctx context.Context, explicitToken, op, method, p
 			Bot  json.RawMessage `json:"bot"`
 		}
 		err = json.Unmarshal(raw, &env)
-		if op == "bot_join_meeting" && refusedStatus(resp.StatusCode) && (err != nil || env.Code == 0) {
-			// A gateway can refuse without the usual JSON code. The bot did not join.
-			return &APIError{Op: op, Code: resp.StatusCode, Msg: "HTTP " + http.StatusText(resp.StatusCode)}
+		if refused && (err != nil || env.Code == 0) {
+			return refusal
 		}
 		if err != nil {
 			return fmt.Errorf("feishu %s: HTTP %d: %w", op, resp.StatusCode, err)

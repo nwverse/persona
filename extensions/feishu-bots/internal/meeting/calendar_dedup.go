@@ -174,7 +174,7 @@ func (m *Manager) autoJoinDecisionLocked(occ calendarOccurrence) (why string, sp
 	switch {
 	case !attended:
 		return "", 0
-	case isDefinitiveEndReason(hist.EndReason):
+	case hist.EndConfirmed || isDefinitiveEndReason(hist.EndReason):
 		// Mirror it so history eviction cannot reopen the instance.
 		_ = m.updateAutoJoinRecordLocked(occ, func(l *store.AutoJoinRecord) {
 			l.DefinitiveEnd = true
@@ -326,7 +326,7 @@ func isInterruptedEndReason(reason string) bool {
 // isDefinitiveEndReason reports whether an ended record reflects an explicit
 // leave or a polled end that auto-join must not reverse. Push reasons are not
 // proof: before end confirmation existed, one unverified push wrote them. New
-// versions save a confirmed end in the ledger regardless of its first signal.
+// versions mark a confirmed end with MeetingRecord.EndConfirmed instead.
 func isDefinitiveEndReason(reason string) bool {
 	r := strings.ToLower(strings.TrimSpace(reason))
 	switch r {

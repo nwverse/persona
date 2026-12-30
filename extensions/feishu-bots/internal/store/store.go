@@ -424,14 +424,17 @@ type MeetingRecord struct {
 	Topic           string    `json:"topic,omitempty"`
 	Status          string    `json:"status"` // joining | active | ended | failed
 	EndReason       string    `json:"end_reason,omitempty"`
-	JoinedAt        time.Time `json:"joined_at,omitzero"`
-	EndedAt         time.Time `json:"ended_at,omitzero"`
-	LastActivityAt  time.Time `json:"last_activity_at,omitzero"`
-	LinesCount      int       `json:"lines_count,omitempty"`
-	PollPageToken   string    `json:"poll_page_token,omitempty"`
-	SummaryChatID   string    `json:"summary_chat_id,omitempty"`
-	Summary         string    `json:"summary,omitempty"`
-	Error           string    `json:"error,omitempty"`
+	// EndConfirmed is set when the live watcher finalized the session. EndReason
+	// keeps the first signal, which may be a push that old versions never verified.
+	EndConfirmed   bool      `json:"end_confirmed,omitempty"`
+	JoinedAt       time.Time `json:"joined_at,omitzero"`
+	EndedAt        time.Time `json:"ended_at,omitzero"`
+	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
+	LinesCount     int       `json:"lines_count,omitempty"`
+	PollPageToken  string    `json:"poll_page_token,omitempty"`
+	SummaryChatID  string    `json:"summary_chat_id,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	Error          string    `json:"error,omitempty"`
 }
 
 var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)

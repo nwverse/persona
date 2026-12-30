@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
@@ -280,4 +281,86 @@ func TestCalendarUnrecordedOutcomeBlocksConcurrentReserve(t *testing.T) {
 	}
 	p.m.releaseAutoJoin(occ)
 	reserve("")
+}
+
+// A manual session has no ledger entry, so its history row must show that
+// polling confirmed an end first announced by a push.
+func TestCalendarManualJoinConfirmedPushEndStaysEnded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover bool
+		end     func(*probe)
+		reason  string
+	}{
+		{"meeting_ended", false, func(p *probe) { p.m.OnMeetingEnded("9876543210") }, "event:vc.bot.meeting_ended_v1"},
+		{"meeting_ended_after_recovery", true, func(p *probe) { p.m.OnMeetingEnded("9876543210") }, "event:vc.bot.meeting_ended_v1"},
+		{"activity_ended", false, func(p *probe) {
+			p.m.OnMeetingActivity("a", "", "", feishu.MeetingActivityEvent{MeetingID: "9876543210", IsEnded: true})
+		}, "event:vc.bot.meeting_activity_v1:ended"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := setupProbe(t)
+			if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "manual"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.recover {
+				p.boot()
+				p.check(p.recover(), 1)
+			}
+			p.ended.Store(true)
+			tc.end(p)
+			p.idle()
+			p.reason(tc.reason)
+			if p.polls.Load() < 2 {
+				t.Fatalf("end was not confirmed by polling: polls=%d", p.polls.Load())
+			}
+			p.ended.Store(false)
+			for range 3 {
+				p.boot()
+				p.check(p.recover(), 0)
+				p.check(p.scan(), 0)
+			}
+			p.check(int(p.count.Load()), 1)
+			// The next occurrence with the same number is still joined.
+			p.at = p.at.Add(7 * 24 * time.Hour)
+			p.check(p.scan(), 1)
+		})
+	}
+}
+
+type brokenBody struct{ io.Reader }
+
+func (brokenBody) Close() error { return nil }
+
+// The refusal is known from the status line even if the body never completes.
+// Without a refusing status, a broken body still leaves the outcome unknown.
+func TestCalendarRefusalWithBrokenBody(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		partial string
+		refused bool
+	}{{429, "", true}, {429, `{"code":`, true}, {403, "<html>", true}, {200, `{"code":`, false}, {503, "", false}} {
+		t.Run(fmt.Sprintf("%d %s", tc.status, tc.partial), func(t *testing.T) {
+			p := setupProbe(t)
+			var calls atomic.Int32
+			p.c.WithHTTP(&http.Client{Transport: joinTransport(func(r *http.Request) (*http.Response, error) {
+				if !strings.HasSuffix(r.URL.Path, "/join") || calls.Add(1) > 4 {
+					return http.DefaultTransport.RoundTrip(r)
+				}
+				body := io.MultiReader(strings.NewReader(tc.partial), iotest.ErrReader(io.ErrUnexpectedEOF))
+				return &http.Response{StatusCode: tc.status, Body: brokenBody{body}}, nil
+			})})
+			for range 4 {
+				p.check(p.scan(), 0)
+			}
+			p.boot()
+			if tc.refused {
+				p.check(int(calls.Load()), 4)
+				p.check(p.scan(), 1)
+			} else {
+				p.check(int(calls.Load()), 2)
+				p.check(p.scan(), 0)
+			}
+		})
+	}
 }

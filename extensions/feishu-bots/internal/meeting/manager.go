@@ -3215,6 +3215,7 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 	lines := formatTranscriptLines(sess.transcript)
 	rec := sess.record
 	rec.EndReason = effectiveReason
+	rec.EndConfirmed = true
 	botOpenID := sess.botOpenID
 	participants := sess.participants.clone()
 	for _, e := range sess.transcript {
