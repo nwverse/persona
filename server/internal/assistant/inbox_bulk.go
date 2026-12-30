@@ -67,8 +67,6 @@ const (
 	bulkTask    = "task"
 )
 
-func doneByAction(action string) string { return inboxreconcile.DoneByAction(action) }
-
 type inboxBulkFilter = inboxreconcile.BulkFilter
 
 // setInboxDoneBulk files (done) or brings back (!done) the targets in one go: setInboxBulk without a filter.
@@ -394,7 +392,7 @@ func (h inboxReconcileHost) Apply(ctx context.Context, req inboxreconcile.Parsed
 		return assistantwire.InboxReconcileResult{}, ledger.ErrNotPersisted
 	}
 	if stage.Tell() {
-		h.s.tellSoon(ctx, stage.Item())
+		h.s.tellSoon(ctx, stage.Ref())
 	}
 	if undo {
 		return inboxreconcile.UndoResult(req, true, stage.Version()), nil

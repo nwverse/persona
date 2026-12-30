@@ -7,12 +7,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
-	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 )
 
 // Forward is an item on its way to a task, as it was when it was picked.
 type Forward struct {
-	it   *record.InboxItem
+	ref  ledger.Ref
 	snap record.InboxItem
 }
 
@@ -35,7 +34,7 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
 				return
 			}
-			out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
+			out = append(out, Forward{ref: b.Ref(it), snap: it.SourceCopy()})
 		})
 	})
 	return out
@@ -44,8 +43,8 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 // Stands says whether the item is still what was picked. A muted one goes only to a task that waits for it.
 func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 	l.book.Step(func(b *ledger.Step) {
-		it := f.it
-		ok = b.Item(f.snap.ID) == it && it.Last == f.snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
+		it := b.Of(f.ref)
+		ok = it != nil && b.Item(f.snap.ID) == it && it.Last == f.snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
 			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
@@ -56,8 +55,8 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 // while the forward record itself is retried.
 func (l *Linker) Reached(f Forward, todoID string) {
 	l.book.Step(func(b *ledger.Step) {
-		it := f.it
-		if b.Item(f.snap.ID) == it && it.Last == f.snap.Last && it.Agent != nil && it.Agent.TodoID == todoID {
+		it := b.Of(f.ref)
+		if it != nil && b.Item(f.snap.ID) == it && it.Last == f.snap.Last && it.Agent != nil && it.Agent.TodoID == todoID {
 			it.Agent.SignalUpTo(it.Count, it.Last)
 		}
 	})
@@ -67,8 +66,8 @@ func (l *Linker) Reached(f Forward, todoID string) {
 // It returns nil when the item is gone, or failed again as before.
 func (l *Linker) Forwarded(f Forward, to record.InboxTodoForward, committed, exact, failed bool) (w *ledger.Write) {
 	l.book.Step(func(b *ledger.Step) {
-		it := f.it
-		if b.Item(f.snap.ID) != it {
+		it := b.Of(f.ref)
+		if it == nil || b.Item(f.snap.ID) != it {
 			return
 		}
 		if was := it.TodoForward; !committed && was != nil && was.TodoID == to.TodoID && was.Status == to.Status && was.Reason == to.Reason && was.Last == to.Last {
