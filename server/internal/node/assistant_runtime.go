@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -306,7 +307,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	ctxGuestTools := nodekit.GuestToolsFrom(ctx)
-	guestTools := canonicalGuestTools(ctxGuestTools)
+	guestTools := runtimereg.CanonicalTools(ctxGuestTools)
 	guestKind := strings.TrimSpace(nodekit.GuestKindFrom(ctx))
 	infoGuest, infoRoom, infoKind, infoTools, _ := n.guestSessionInfo(id, rawCwd)
 	isRoom := infoRoom || (guestKind == "" && n.roomCwd(rawCwd))
@@ -528,7 +529,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	turn := agentexec.SendRequest{Assistant: true}
 	if newRO {
 		if isAgy {
-			if err := n.applyAgySession(ctx, h, "", launcher, &turn, true, false); err != nil {
+			if err := h.runs().limitTurn(ctx, n, h, "", launcher, &turn, true, false); err != nil {
 				return "", err
 			}
 			if len(turn.ReadonlySandbox) == 0 {
@@ -587,7 +588,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 			runtimeextras.PutTurnLimits(startParams, agentexec.SendRequest{EnforceReadonly: turn.EnforceReadonly, ReadonlySandbox: turn.ReadonlySandbox})
 		}
-		var pendingOrigin *pendingOriginStart
+		var pendingOrigin *runtimereg.PendingToken[*runtimeConn]
 		if (origin == originInbox || useGuestPolicy) && n.state != nil {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				releaseEnv()
@@ -602,7 +603,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			startParams["origin_token"] = originToken
 			startParams["inbox_policy"] = *inboxPolicy
 		}
-		var pendingGuest *pendingGuestStart
+		var pendingGuest *runtimereg.PendingToken[*runtimeConn]
 		if useGuestPolicy {
 			roomID := ""
 			if isGuest {
@@ -640,7 +641,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				if isGuest {
 					revokeKind = guestKind
 				}
-				n.abortUnattestedGuest(ctx, h, pendingGuest, revokeKind)
+				nodeassistant.W122GuestAbortUnattestedGuest(w122GuestDeps{n: n}, n.state, ctx, h, pendingGuest, revokeKind)
 			}
 			return "", n.localizeSupervisionRefusal(ctx, runtimeextras.NormalizeAgyPreExecError(isAgy, err, cmp.Or(launcher, agyAgent)))
 		}
@@ -671,7 +672,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if isGuest {
 				revokeKind = guestKind
 			}
-			if err := n.verifyAttestedGuestStart(ctx, h, pendingGuest, *s, revokeKind); err != nil {
+			if err := nodeassistant.W122GuestVerifyAttestedGuestStart(w122GuestDeps{n: n}, n.state, ctx, h, pendingGuest, *s, revokeKind); err != nil {
 				releaseEnv()
 				return "", err
 			}
@@ -769,7 +770,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if roEnforce {
 		if isAgy {
-			if err := n.applyAgySession(ctx, h, id, cmp.Or(roState.Launcher, launcher), &turn, true, false); err != nil {
+			if err := h.runs().limitTurn(ctx, n, h, id, cmp.Or(roState.Launcher, launcher), &turn, true, false); err != nil {
 				return "", err
 			}
 		} else {
@@ -928,7 +929,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		turn.Supervision = &system
 	}
 	turn.WakeOnSend, _ = ctx.Value(a2aIdleKey{}).(bool)
-	var resumePendingOrigin *pendingOriginStart
+	var resumePendingOrigin *runtimereg.PendingToken[*runtimeConn]
 	if origin == originInbox && !noOwnerData {
 		turn.Origin = new(originInbox)
 		if inboxPolicy != nil {
@@ -955,7 +956,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.runtimes.revokeOriginStartsForSession(h, id)
 		turn.Origin, turn.RestartWorker = new(""), true
 	}
-	var resumePendingGuest *pendingGuestStart
+	var resumePendingGuest *runtimereg.PendingToken[*runtimeConn]
 	if useGuestPolicy {
 		// Always issue a fresh one-time guest_token on guest session.send so a respawned worker must
 		// synchronously re-attest its PID before loading or running a turn.
@@ -1090,7 +1091,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				resumePendingGuest = nil
 			}
 			if isGuest {
-				n.state.revokeGuest(id, guestKind)
+				n.state.RevokeGuest(id, guestKind, "")
 			}
 			n.closeUnattestedRuntimeSession(ctx, h, id)
 			return "", escErr
@@ -1144,7 +1145,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			releaseEnv()
 			n.closeUnattestedRuntimeSession(ctx, h, sid)
 			if n.state != nil {
-				n.state.delete(sid)
+				n.state.abandonStart(sid)
 			}
 		}) {
 			h.writeSandboxed.Delete(id)
