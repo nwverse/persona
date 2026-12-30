@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/keyqueue"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -235,7 +236,7 @@ type Node struct {
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
 	startOps sessionexec.StartOps
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
-	workspaceStarts sessionexec.Queue
+	workspaceStarts keyqueue.Queue
 
 	hosts          *host.Registry // the terminal hosts, by kind (hosts.go): the one of the machine's engine
 	eng            engineState    // which engine, and its change stream (engine.go)
@@ -382,7 +383,7 @@ type Node struct {
 	codexHooks       map[string]codexHookState          // session -> last observation, under mu
 	codexHookPanes   map[string]string                  // pane -> observed Codex session, under mu
 
-	foregroundStall foregroundStallWatch
+	foregroundStall panes.ForegroundStallWatch
 
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
 	codexDaemonRestart func(context.Context, string) error
