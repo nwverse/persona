@@ -9,6 +9,12 @@
   removing such a check, list what only it stopped: the program had a copy
   that left Tell messages undelivered, and the older HTTP entries had none.
 
+- An error code does not make the message fit for people (#49966). Reporting
+  every failure as a view that cannot be drawn hid a refused write for a
+  whole release, but `invalid` also carries server paths and parser errors.
+  Only `permission_denied` and `unavailable` are shown; write those two for
+  people. Everything else goes to `detail`. Log the code, never the text.
+
 - `omitempty` drops an empty map, and the reader may take a missing one for
   something else (#49966). With all of Health's features off, the hub sent no
   `active`, which programs read as a hub that does not say, so everything was

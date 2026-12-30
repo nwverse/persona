@@ -4664,6 +4664,8 @@ slots strip all `open` actions.
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
   if its connector does not currently belong to this extension (not registered), 404 `unsupported`; if the extension errors or the View cannot be drawn, 502 `plugin_failed`.
+  The message of an SDK error (`ext.Error`, `ExtError`) with the code `permission_denied` or `unavailable` is shown to people as it is: `error` and `user_message` are that message, so write it for them, in the reader's language and without internals.
+  For every other code (`invalid`, `internal`, your own…), and for an error without one, `error` only says that the request failed and `detail` has the text: a code alone does not make a message fit to show. To explain a refused input to people, return a View or a `toast`. A View that cannot be drawn says so.
 
 For a custom navigation silhouette, bundle `assets/nav-icon.png` as a regular file in the package's `assets` directory.
 The PNG must be square, 32–1024 pixels per side and at most 256 KiB. At least one pixel must be transparent or translucent,
