@@ -193,12 +193,12 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 		}
 		v := t.Supervision
 		active := v != nil && (v.state(t) == "" || v.state(t) == reviewRework) && v.Waits == nil
-		e := taskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
+		e := prompts.TaskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
 		e.Prompt = prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: in.Sender,
 			Preview: in.Preview, URL: in.URL, Count: in.Count, Event: e.ID})
 		_, err = s.sendTaskInput(ctx, t, e.Prompt, true, &e, false, nil)
 		if err != nil {
-			_ = s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
+			_ = s.updateTaskInboxEvents(ctx, func(events map[string]prompts.TaskInboxEvent) bool {
 				if cur, ok := events[e.ID]; ok && !cur.Retried {
 					delete(events, e.ID) // the unchanged supervisor fallback owns failed initial delivery
 					return true

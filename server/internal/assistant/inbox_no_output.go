@@ -9,30 +9,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// A transport receipt is not an acknowledgement. Keep the source and one retry in
-// the existing turn ledger until the exact dispatched prompt gets visible output.
-type taskInboxEvent struct {
-	ID      string                 `json:"id"`
-	Key     string                 `json:"key"`
-	Todo    string                 `json:"todo"`
-	Machine string                 `json:"machine"`
-	Session string                 `json:"session"`
-	Prompt  string                 `json:"prompt"`
-	Inbox   prompts.SuperviseInbox `json:"inbox"`
-	Retried bool                   `json:"retried,omitempty"`
-	Turn    string                 `json:"turn,omitempty"`
-	Failure string                 `json:"failure,omitempty"`
-	RetryAt time.Time              `json:"retry_at,omitzero"`
-}
-
+// The receipt keeps the source and one retry in the turn ledger until the exact prompt gets visible output.
 const inboxRetryUnconfirmed = "External event unhandled: the no-output turn's automatic redelivery has no confirmed outcome."
 
-func (s *Service) updateTaskInboxEvents(ctx context.Context, change func(map[string]taskInboxEvent) bool) error {
+func (s *Service) updateTaskInboxEvents(ctx context.Context, change func(map[string]prompts.TaskInboxEvent) bool) error {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -42,7 +28,7 @@ func (s *Service) updateTaskInboxEvents(ctx context.Context, change func(map[str
 	before := b.doc.InboxEvents
 	b.doc.InboxEvents = maps.Clone(before)
 	if b.doc.InboxEvents == nil {
-		b.doc.InboxEvents = map[string]taskInboxEvent{}
+		b.doc.InboxEvents = map[string]prompts.TaskInboxEvent{}
 	}
 	if !change(b.doc.InboxEvents) {
 		b.doc.InboxEvents = before
@@ -55,8 +41,8 @@ func (s *Service) updateTaskInboxEvents(ctx context.Context, change func(map[str
 	return nil
 }
 
-func (s *Service) recordTaskInboxEvent(ctx context.Context, e taskInboxEvent) (duplicate bool, err error) {
-	err = s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
+func (s *Service) recordTaskInboxEvent(ctx context.Context, e prompts.TaskInboxEvent) (duplicate bool, err error) {
+	err = s.updateTaskInboxEvents(ctx, func(events map[string]prompts.TaskInboxEvent) bool {
 		if _, ok := events[e.ID]; ok && !e.Retried {
 			duplicate = true
 			return false
@@ -82,7 +68,7 @@ func (s *Service) taskInboxRecipient(ctx context.Context, todo, machine, session
 	return false
 }
 
-func inboxUnhandledSignal(e taskInboxEvent) superviseSignal {
+func inboxUnhandledSignal(e prompts.TaskInboxEvent) superviseSignal {
 	in := e.Inbox
 	in.ToAgent = "unhandled"
 	return superviseSignal{Todo: e.Todo, Kind: sigInbox, Key: e.ID, Machine: e.Machine, Session: e.Session,
@@ -105,7 +91,7 @@ func (s *Service) taskInboxUnhandled(ctx context.Context, id string) bool {
 func (s *Service) recoverTaskInboxEvents(ctx context.Context) {
 	b := &s.tasks.turns
 	b.mu.Lock()
-	var pending []taskInboxEvent
+	var pending []prompts.TaskInboxEvent
 	if s.turnsLocked(ctx) {
 		for _, e := range b.doc.InboxEvents {
 			if e.Failure != "" && (e.Failure != inboxRetryUnconfirmed || time.Since(e.RetryAt) >= 5*time.Minute) {
@@ -115,7 +101,7 @@ func (s *Service) recoverTaskInboxEvents(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	for _, e := range pending {
-		s.signal(inboxUnhandledSignal(e))
+		s.raiseInboxEventFailure(ctx, e)
 	}
 }
 
@@ -158,9 +144,9 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Ses
 	if turn == "" {
 		turn = fmt.Sprintf("rev:%d@%s", last.Rev, last.UpdatedAt.UTC().Format(time.RFC3339Nano))
 	}
-	var retry, failed, sources []taskInboxEvent
+	var retry, failed, sources []prompts.TaskInboxEvent
 	matched := false
-	err := s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
+	err := s.updateTaskInboxEvents(ctx, func(events map[string]prompts.TaskInboxEvent) bool {
 		changed := false
 		for id, e := range events {
 			if e.Todo != t.ID || e.Machine != last.MachineID || e.Session != last.SessionID ||
@@ -219,7 +205,7 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Ses
 		default:
 			_, sendErr = s.sendTaskInput(ctx, current, e.Prompt, true, &e, false, nil)
 		}
-		if err := s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
+		if err := s.updateTaskInboxEvents(ctx, func(events map[string]prompts.TaskInboxEvent) bool {
 			cur, exists := events[e.ID]
 			if !exists || cur.Turn != e.Turn {
 				return false // its retry already ended while the send was in flight
@@ -236,7 +222,30 @@ func (s *Service) taskInboxTurnEnded(ctx context.Context, t Todo, last proto.Ses
 		}
 	}
 	for _, e := range failed {
-		s.signal(inboxUnhandledSignal(e))
+		s.raiseInboxEventFailure(ctx, e)
 	}
 	return matched
+}
+
+// raiseInboxEventFailure retires read-only PR events without waking the supervisor; blocking events escalate (#draft-pr-noise).
+func (s *Service) raiseInboxEventFailure(ctx context.Context, e prompts.TaskInboxEvent) {
+	t, ok := s.todoNow(e.Todo)
+	if !ok {
+		s.signal(inboxUnhandledSignal(e))
+		return
+	}
+	wait, _ := inboxForwardWait(t)
+	if !s.inboxLinks().FailedEventRetire(e.Inbox.Item, s.inboxLinks().KindOf(e.Inbox.Item), e.Inbox.URL, e.Inbox.PRs,
+		needsUserWakeEligible(t), func(u string) bool { return inboxlink.PRStatusUrgent(prFacts(t, u)) }, wait) {
+		s.signal(inboxUnhandledSignal(e))
+		return
+	}
+	err := s.updateTaskInboxEvents(ctx, func(m map[string]prompts.TaskInboxEvent) bool {
+		_, exists := m[e.ID]
+		delete(m, e.ID)
+		return exists
+	})
+	if err != nil {
+		s.logf("task %s: retire read-only inbox event: %v", t.ID, err)
+	}
 }

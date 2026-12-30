@@ -56,8 +56,11 @@ const (
 	inboxForwardFailure   = "todo_forward_failed"
 )
 
-func isTerminalTodoForwardStatus(status string) bool {
-	return inboxlink.Terminal(status)
+func (s *Service) fallbackOrKeepVisible(ctx context.Context, it *record.InboxItem, t Todo, u, envelope, reason string, wait bool, check func() bool, pending *inboxTodoForwardRecord) todoForwardDelivery {
+	if !inboxlink.ForwardWakesSupervisor(it.Kind, u, needsUserWakeEligible(t), wait, inboxlink.PRStatusUrgent(prFacts(t, u))) {
+		return todoForwardDelivery{status: inboxlink.StatusVisible, commitLedger: true, reason: "read-only PR activity stays in the Inbox"}
+	}
+	return s.fallbackInboxForwardToSupervisor(ctx, it, t, u, envelope, reason, check, pending)
 }
 
 type inboxTodoForwardRecord = inboxlink.ForwardRecord
@@ -453,7 +456,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	envelope := formatInboxTodoForwardEnvelope(&snap, curTodo, m.canonicalURL, m.matchKind)
 	prs, _ := inboxlink.PRs(&snap)
-	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending, check)
+	res := s.deliverInboxForwardToTodo(ctx, &snap, curTodo, m.canonicalURL, envelope, pending, m.wait, check)
 	withdraw := func() {
 		if pending == nil && undo != nil && !res.uncertain {
 			if err := undo(ctx); err != nil {
@@ -529,8 +532,8 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 
 	// Append audit entry on the to-do for traceability. A coalesced fallback was already announced by the
-	// PR-status channel, so it adds no second feed row (#34981).
-	if (res.commitLedger || w != nil) && !res.coalesced {
+	// PR-status channel, so it adds no second feed row (#34981); visible read-only items wake no supervisor.
+	if (res.commitLedger || w != nil) && !res.coalesced && res.status != inboxlink.StatusVisible {
 		conv := cmp.Or(supervisorOf(curTodo), curTodo.Origin)
 		if _, err := s.appendFeedAt(ctx, conv, feedRouted, curTodo.ID, rec.Audit(snap.Sender, routedFromAssistant), now); err != nil {
 			s.logf("task %s: todo forward audit feed: %v", curTodo.ID, err)
@@ -605,7 +608,7 @@ func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo, eligible 
 // deliverInboxForwardToTodo sends, queues, or resumes the bound Agent, falling back to the supervising conversation on definite unavailability.
 // When a previous attempt returned an ambiguous (sendUnknown) outcome, pending carries its target and client_msg_id so
 // retries go exclusively through the node's idempotent send/resume path without emitting a duplicate supervisor fallback.
-func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope string, pending *inboxTodoForwardRecord, checks ...func() bool) todoForwardDelivery {
+func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope string, pending *inboxTodoForwardRecord, wait bool, checks ...func() bool) todoForwardDelivery {
 	// Dispatch cannot rely on a display snapshot, even within one request.
 	ctx = devicelist.Live(withoutRequestDeviceMemo(ctx))
 	check := func() bool { return len(checks) == 0 || checks[0]() }
@@ -634,6 +637,9 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 
 	// An event is evidence for the supervisor to verify, not authorization to restart a parked worker.
 	if it.NowKey() == NowDoneMuted || t.Supervision != nil && t.Supervision.parking() != nil {
+		if !inboxlink.ForwardWakesSupervisor(it.Kind, canonicalURL, needsUserWakeEligible(t), wait, inboxlink.PRStatusUrgent(prFacts(t, canonicalURL))) {
+			return todoForwardDelivery{status: inboxlink.StatusVisible, commitLedger: true, reason: "read-only PR activity stays in the Inbox while parked"}
+		}
 		var delivery todoForwardDelivery
 		if !s.prFeedback.announceDelivered(s.inboxPRObservation(t, canonicalURL), func() bool {
 			delivery = s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, reviewParked, check, nil)
@@ -646,11 +652,11 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 
 	resolved := s.resolveLatestBoundAgent(ctx, t)
 	if !resolved.found {
-		return s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, resolved.reason, check, nil)
+		return s.fallbackOrKeepVisible(ctx, it, t, canonicalURL, envelope, resolved.reason, wait, check, nil)
 	}
 	c := resolved.session
 	if c.Status == proto.StatusOffline || c.ReadOnlyReason == "stopped" {
-		return s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, "the bound Agent is stopped", check, nil)
+		return s.fallbackOrKeepVisible(ctx, it, t, canonicalURL, envelope, "the bound Agent is stopped", wait, check, nil)
 	}
 
 	working := c.Status == proto.StatusWorking || c.State == proto.StateWorking
@@ -676,7 +682,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 		if s.inbox.forwards.Intent(ctx, s.store(), intent, false) != nil {
 			return todoForwardDelivery{}
 		}
-		return s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, clip(oneLine(err.Error()), 240), check, nil)
+		return s.fallbackOrKeepVisible(ctx, it, t, canonicalURL, envelope, clip(oneLine(err.Error()), 240), wait, check, nil)
 	}
 	status := TodoForwardSent
 	if working {

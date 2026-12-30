@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -278,12 +279,12 @@ func receiptID(todo string, e taskTurn) string {
 // taskTurnsDoc is the ledger as it is kept: the turns by todo, and since when it is kept (a turn that ended before
 // was handled, or not, by a manager that kept none: it is not taken up again).
 type taskTurnsDoc struct {
-	Since            time.Time                 `json:"since"`
-	Turns            map[string]taskTurn       `json:"turns"`
-	InboxEvents      map[string]taskInboxEvent `json:"inbox_events,omitempty"`
-	CloseDeclines    map[string]time.Time      `json:"close_declines,omitempty"`
-	ResumedRecovered map[string]time.Time      `json:"resumed_recovered,omitempty"`
-	UnconfirmedStart map[string]string         `json:"unconfirmed_start,omitempty"`
+	Since            time.Time                         `json:"since"`
+	Turns            map[string]taskTurn               `json:"turns"`
+	InboxEvents      map[string]prompts.TaskInboxEvent `json:"inbox_events,omitempty"`
+	CloseDeclines    map[string]time.Time              `json:"close_declines,omitempty"`
+	ResumedRecovered map[string]time.Time              `json:"resumed_recovered,omitempty"`
+	UnconfirmedStart map[string]string                 `json:"unconfirmed_start,omitempty"`
 	// RoundsClosed is, by open task, when a judgment last closed its round (turnJudged, roundClosed): kept with the
 	// judgment, it outlives the turn, a restart and a round record that cannot be read (roundLink).
 	RoundsClosed map[string]time.Time `json:"rounds_closed,omitempty"`
@@ -615,7 +616,7 @@ func (s *Service) pruneTurns(ctx context.Context) {
 		}
 		taskapp.DeleteMatching(b.looked, func(k turnRecoveryKey, _ turnLook) bool { return dropRec(k) })
 		taskapp.DeleteMatching(b.retry, func(k turnRecoveryKey, _ turnRetry) bool { return dropRec(k) })
-		taskapp.DeleteMatching(b.doc.InboxEvents, func(_ string, e taskInboxEvent) bool { return e.Todo == id })
+		taskapp.DeleteMatching(b.doc.InboxEvents, func(_ string, e prompts.TaskInboxEvent) bool { return e.Todo == id })
 	}
 	s.saveTurnsLocked(ctx)
 	b.mu.Unlock()

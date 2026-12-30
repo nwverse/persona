@@ -2083,7 +2083,7 @@ func (s *Service) sendToTaskAs(ctx context.Context, t Todo, text string, wait bo
 	return s.sendTaskInput(ctx, t, text, wait, nil, false, nil)
 }
 
-func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait bool, event *taskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
+func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait bool, event *prompts.TaskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
 	agents := s.taskAgents(ctx, t)
 	if len(agents) == 0 {
 		return "", errors.New("the task has no agent")
@@ -2130,7 +2130,7 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	return s.sendTaskInputTo(ctx, t, c, text, wait, event, rework, beforeSend)
 }
 
-func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
+func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *prompts.TaskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
 	if _, ok, err := s.deviceWithErr(ctx, c.MachineID); err != nil || !ok {
 		return "", cmp.Or(err, errors.New("its machine is offline"))
 	}
