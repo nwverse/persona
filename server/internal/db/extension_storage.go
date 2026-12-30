@@ -570,6 +570,15 @@ func (d *DB) restoreSpaceTx(ctx context.Context, tx pgx.Tx, scope extension.Stor
 		}
 		return nil
 	}
+	if scope.Review != nil {
+		offer, err := d.reconnectOffer(ctx, tx, *scope.Review, initial)
+		if err != nil {
+			return err
+		}
+		if err := scope.CheckStorageOffer(offer, source, requestID); err != nil {
+			return err
+		}
+	}
 	var current extension.Record
 	if err := tx.QueryRow(ctx, `SELECT origin,market_key,package_digest,version FROM plugins WHERE id=$1`, scope.Plugin).
 		Scan(&current.Origin, &current.MarketKey, &current.PackageDigest, &current.Version); err != nil {
@@ -578,18 +587,12 @@ func (d *DB) restoreSpaceTx(ctx context.Context, tx pgx.Tx, scope extension.Stor
 	if (!legacyRetention || scope.RestoreClaim != nil) && !current.AcceptsData(provider, version) {
 		return extension.ErrStorageScope
 	}
-	var occupied, pristine bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1),
-		NOT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1 AND state <> $2::jsonb)
-		AND NOT EXISTS(SELECT 1 FROM extension_secrets WHERE plugin=$1)
-		AND NOT EXISTS(SELECT 1 FROM extension_retained_secrets WHERE space_id=$3 AND plugin<>$1)
-		AND NOT EXISTS(SELECT 1 FROM extension_record_heads h JOIN extension_storage_spaces s ON s.id=h.space_id WHERE s.plugin=$1)
-		AND NOT EXISTS(SELECT 1 FROM extension_record_batches b JOIN extension_storage_spaces s ON s.id=b.space_id
-			WHERE s.plugin=$1 AND b.state='staging' AND b.expires_at > $4)`, scope.Plugin, []byte(initial), source, d.recordNow()).Scan(&occupied, &pristine); err != nil {
+	occupied, pristine, err := d.restoreTarget(ctx, tx, scope.Plugin, initial, source)
+	if err != nil {
 		return err
 	}
 	if !pristine {
-		if scope.RestoreClaim != nil {
+		if scope.RestoreClaim != nil || scope.Review != nil {
 			return extension.ErrStorageOccupied
 		}
 		return extension.ErrStorageScope
@@ -623,6 +626,20 @@ func (d *DB) restoreSpaceTx(ctx context.Context, tx pgx.Tx, scope extension.Stor
 		return err
 	}
 	return checkStorageBudget(ctx, tx)
+}
+
+// restoreTarget is shared with the read-only detail. A zero record count
+// alone cannot prove the installation is unused.
+func (d *DB) restoreTarget(ctx context.Context, q recordUsageQuerier, plugin string, initial json.RawMessage, source string) (bool, bool, error) {
+	var occupied, pristine bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1),
+		NOT EXISTS(SELECT 1 FROM extension_storage_spaces WHERE plugin=$1 AND state <> $2::jsonb)
+		AND NOT EXISTS(SELECT 1 FROM extension_secrets WHERE plugin=$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_retained_secrets WHERE space_id=$3 AND plugin<>$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_record_heads h JOIN extension_storage_spaces s ON s.id=h.space_id WHERE s.plugin=$1)
+		AND NOT EXISTS(SELECT 1 FROM extension_record_batches b JOIN extension_storage_spaces s ON s.id=b.space_id
+			WHERE s.plugin=$1 AND b.state='staging' AND b.expires_at > $4)`, plugin, []byte(initial), source, d.recordNow()).Scan(&occupied, &pristine)
+	return occupied, pristine, err
 }
 
 // guardClaimedStorage protects the selected space, including a pristine active
@@ -837,6 +854,9 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 		if err := putExtension(ctx, tx, row); err != nil {
 			return false, err
 		}
+	}
+	if err := d.reconnectPlan(ctx, tx, ordered); err != nil {
+		return false, err
 	}
 	return found || len(spaceIDs) != 0 || sources.RowsAffected() != 0, extensionCommitResult(tx.Commit(ctx))
 }
