@@ -73,6 +73,14 @@ jobs:
             "$swift_bin/plutil" -help >/dev/null
             echo "$swift_bin" >> "$GITHUB_PATH"
           fi
+      - name: Ensure bubblewrap sandbox tool is installed
+        shell: bash
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bwrap --version
       - name: Install workflow validator
         shell: bash
         run: |
