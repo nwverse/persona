@@ -526,6 +526,7 @@ type linkedCandidate struct {
 	docCandidate
 	resource string
 	entries  []string
+	verified bool
 	metaErr  error // non-fatal, non-scope batch error from drive/v1/metas/batch_query
 }
 
@@ -535,6 +536,24 @@ type driveDocMeta struct {
 	url     string
 	ownerID string
 	edited  int64
+}
+
+// targetSite checks the object behind a shortcut or wiki alias before any content request.
+// The alias host and the title returned by node resolution cannot establish ownership.
+func (r *run) targetSite(ctx context.Context, typ, token, source string) (bool, error) {
+	if token == "" || (!docType(typ) && typ != "minutes") || !r.sites.Allows(source) {
+		return false, nil
+	}
+	target := linkedCandidate{docCandidate: docCandidate{objToken: token, objType: typ, url: source}}
+	metas, failed, err := r.batchDocMeta(ctx, []linkedCandidate{target}, []int{0})
+	if err != nil {
+		if fatal(err) {
+			return false, err
+		}
+		return false, nil
+	}
+	_, rejected := failed[token]
+	return !rejected && r.sites.Allows(metas[token].url), nil
 }
 
 // batchDocMeta queries POST /open-apis/drive/v1/metas/batch_query in chunks of metaBatchMost.
@@ -589,6 +608,10 @@ func (r *run) batchDocMeta(ctx context.Context, direct []linkedCandidate, indice
 		}
 		for _, m := range data.Metas {
 			if m.DocToken == "" {
+				continue
+			}
+			if _, duplicate := metas[m.DocToken]; duplicate {
+				failed[m.DocToken] = 0
 				continue
 			}
 			metas[m.DocToken] = driveDocMeta{

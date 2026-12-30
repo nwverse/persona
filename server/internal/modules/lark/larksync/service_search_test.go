@@ -121,6 +121,7 @@ func TestDocsStandardRejectsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 
 	// Second run 5 minutes later: doxDenied stays in links_queue backoff and is not re-fetched; already-indexed items are skipped.
 	t.Setenv("PERSONA_LARKSYNC_SITES", fmt.Sprintf(`{%q:["personal.example.test"]}`, key))
+	firstRequests, firstStubs := requests.calls.Load(), w.host.stubCount
 	deniedCalls := f.Count("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx")
 	clk.Advance(5 * time.Minute)
 	w.clock = clk.Now()
@@ -130,7 +131,13 @@ func TestDocsStandardRejectsExternalKBDocWikiAndMinuteLinks(t *testing.T) {
 	if len(w.store.outbox)+len(w.store.index) != 0 || w.store.cursors[key][larksyncwire.PendingLinksCursor] != "{}" {
 		t.Fatal("blocked links were retried or persisted")
 	}
-	t.Logf("replayed %d queued links with %d stubs, requests=0 outbox=0 index=0", len(pending), len(w.host.bodylessKB))
+	secondStubs := w.host.stubCount - firstStubs
+	batches := f.Count("/open-apis/drive/v1/metas/batch_query")
+	nodes := f.Count("/open-apis/wiki/v2/spaces/get_node")
+	if firstStubs != len(w.host.bodylessKB) || secondStubs != firstStubs || batches != 0 || nodes != 0 {
+		t.Fatalf("external stubs=%d/%d batch_query=%d get_node=%d", firstStubs, secondStubs, batches, nodes)
+	}
+	t.Logf("queued=%d stubs=%d/%d requests=%d/%d batch_query=%d get_node=%d outbox=%d index=%d", len(pending), firstStubs, secondStubs, firstRequests, requests.calls.Load()-firstRequests, batches, nodes, len(w.store.outbox), len(w.store.index))
 	if got := f.Count("/open-apis/docx/v1/documents/dox000000000010xxxxxxxxxxxx"); got != deniedCalls || got != 0 {
 		t.Errorf("forbidden external link was retried during backoff: calls %d -> %d", deniedCalls, got)
 	}

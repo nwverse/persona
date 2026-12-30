@@ -2,12 +2,21 @@ package syncread
 
 import (
 	"encoding/json"
+	"log"
 	"net/url"
 	"os"
 	"strings"
 
+	"github.com/nwverse/persona/server/extensions/lark/internal/wire"
 	"github.com/nwverse/persona/server/extensions/lark/syncalgo"
 )
+
+type SiteConfig = wire.SiteConfig
+
+func denySites(reason string) Sites {
+	log.Printf("event=sync_sites_disabled reason=%s", reason)
+	return Sites{}
+}
 
 // Sites is the local document site policy for one binding. Its zero value permits no links.
 type Sites struct {
@@ -17,16 +26,26 @@ type Sites struct {
 // BindingSites reads exact host names keyed by the stable account binding. The API endpoint,
 // message text and search results cannot establish tenant ownership.
 func BindingSites(b Binding) Sites {
+	cfg := b.SiteConfig
+	if cfg == nil {
+		cfg = &SiteConfig{Sites: os.Getenv("PERSONA_LARKSYNC_SITES"), DenyHosts: os.Getenv("PERSONA_LARKSYNC_DENY_HOSTS")}
+	}
+	if cfg.Sites == "" {
+		return denySites("missing_sites")
+	}
 	var sites map[string][]string
-	if b.Key == "" || b.AccountID == "" || json.Unmarshal([]byte(os.Getenv("PERSONA_LARKSYNC_SITES")), &sites) != nil {
-		return Sites{}
+	if json.Unmarshal([]byte(cfg.Sites), &sites) != nil || sites == nil {
+		return denySites("invalid_sites")
+	}
+	if b.Key == "" || b.AccountID == "" || len(sites[b.Key]) == 0 {
+		return denySites("missing_binding")
 	}
 	var denied []string
-	if raw := os.Getenv("PERSONA_LARKSYNC_DENY_HOSTS"); raw != "" {
+	if raw := cfg.DenyHosts; raw != "" {
 		for _, suffix := range strings.Split(raw, ",") {
 			host := siteHost(strings.TrimPrefix(strings.TrimSpace(suffix), "."))
 			if host == "" {
-				return Sites{}
+				return denySites("invalid_deny_hosts")
 			}
 			denied = append(denied, host)
 		}
@@ -36,7 +55,7 @@ nextHost:
 	for _, name := range sites[b.Key] {
 		host := siteHost(name)
 		if host == "" {
-			return Sites{}
+			return denySites("invalid_site")
 		}
 		for _, suffix := range denied {
 			if host == suffix || strings.HasSuffix(host, "."+suffix) {
@@ -44,6 +63,9 @@ nextHost:
 			}
 		}
 		allowed.hosts = append(allowed.hosts, host)
+	}
+	if len(allowed.hosts) == 0 {
+		return denySites("all_sites_denied")
 	}
 	return allowed
 }

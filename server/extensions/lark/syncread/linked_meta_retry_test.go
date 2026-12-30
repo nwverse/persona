@@ -46,6 +46,7 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 			return
 		}
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
+			personalMeta("doxMeta503pass01xxxxxxxxxxx", "docx"),
 			map[string]any{
 				"doc_token":          "boxMeta503file01",
 				"doc_type":           "file",
@@ -76,6 +77,7 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 	}})
 
 	// Run 1: batch_query returns transient 503.
+	// This previous fallback must now stay closed until the canonical host is verified.
 	// - docx has its own metadata endpoint and should still succeed in Run 1.
 	// - file and slides cannot be classified/recorded without Drive metadata, so they must stay queued
 	//   as failed (retryable) rather than being misclassified as non-text or dropped as empty stubs.
@@ -83,8 +85,8 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d, ok := docByKey(res1.Docs, wire.KeyDoc+"doxMeta503pass01xxxxxxxxxxx"); !ok || d.Body != "docx body ok" {
-		t.Fatalf("run 1 docx = %+v, want docx body ok", d)
+	if len(res1.Docs) != 0 || f.Count("/open-apis/docx/v1/documents/doxMeta503pass01xxxxxxxxxxx") != 0 {
+		t.Fatal("an unverified target reached the document reader")
 	}
 	if d, ok := docByKey(res1.Docs, wire.KeyDoc+"boxMeta503file01"); ok {
 		t.Fatalf("run 1 prematurely emitted file doc during transient batch_query 503: %+v", d)
@@ -97,7 +99,7 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 	for _, it := range q1.Items {
 		byTok1[it.Token] = it
 	}
-	for _, tok := range []string{"boxMeta503file01", "sldMeta503deck01"} {
+	for _, tok := range []string{"boxMeta503file01", "sldMeta503deck01", "doxMeta503pass01xxxxxxxxxxx"} {
 		it, ok := byTok1[tok]
 		if !ok || it.Status != linkStatusFailed {
 			t.Fatalf("run 1 queue[%s] = %+v (present=%v), want status=%s", tok, it, ok, linkStatusFailed)
@@ -116,6 +118,9 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 	}
 	if len(res2.Errors) != 0 {
 		t.Fatalf("run 2 errors = %+v", res2.Errors)
+	}
+	if d, ok := docByKey(res2.Docs, wire.KeyDoc+"doxMeta503pass01xxxxxxxxxxx"); !ok || d.Body != "docx body ok" {
+		t.Fatalf("verified docx did not recover: %+v", d)
 	}
 	fileDoc, ok := docByKey(res2.Docs, wire.KeyDoc+"boxMeta503file01")
 	if !ok || fileDoc.Title != "release-notes.md" || fileDoc.Body != "" || fileDoc.Note != fileDisabled {

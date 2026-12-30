@@ -1439,7 +1439,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		linkedMetaRan.Store(true)
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": syncreadtest.Secs(tSlow1)},
+			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": syncreadtest.Secs(tSlow1), "url": "https://personal.example.test/file/boxSlow100000000"},
 		}})
 	})
 

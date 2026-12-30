@@ -52,10 +52,11 @@ type Tokens interface {
 
 // Sync is the extension's one sync.
 type Sync struct {
-	tokens Tokens
-	now    func() time.Time
-	host   Host
-	store  *syncstore.Store
+	SiteConfig *syncread.SiteConfig // set once at initialization, before starting the scheduler
+	tokens     Tokens
+	now        func() time.Time
+	host       Host
+	store      *syncstore.Store
 
 	mu        sync.Mutex
 	readers   map[string]*syncread.Syncer // by account: its rate limits are its own
@@ -165,6 +166,7 @@ func (s *Sync) run(ctx context.Context, a syncstore.Account, run syncstore.Run, 
 		return err
 	}
 	b := binding(a)
+	b.SiteConfig = s.SiteConfig
 	b.Mode, b.Budget = mode, syncrun.FullBudget
 	if mode == syncread.ModeIM {
 		b.Budget = syncrun.IMBudget

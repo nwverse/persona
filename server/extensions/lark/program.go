@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/extensions/lark/syncjob"
+	"github.com/nwverse/persona/server/extensions/lark/syncread"
 )
 
 const statusPage = "status"
@@ -38,6 +39,7 @@ func program(tokens *tokenSource) ext.Program {
 		if err := tokens.start(ctx, init, hub); err != nil {
 			return nil, err
 		}
+		sync.SiteConfig = siteConfig(init)
 		sync.Use(hub)
 		go sync.Loop(ctx)
 		return nil, nil
@@ -48,6 +50,16 @@ func program(tokens *tokenSource) ext.Program {
 			}}}}, nil
 		}},
 	}}
+}
+
+// A clean extension environment has no access to the built-in reader's site variables.
+func siteConfig(init *ext.Init) *syncread.SiteConfig {
+	var cfg syncread.SiteConfig
+	if err := init.Config(&cfg); err != nil {
+		// Discard partially decoded fields, including a missing deny list.
+		return &syncread.SiteConfig{}
+	}
+	return &cfg
 }
 
 // Run serves the program as a subcommand of the binaries that bundle it.

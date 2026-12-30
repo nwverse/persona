@@ -465,10 +465,14 @@ func TestPendingLinkedDocsForbiddenAndScopeMissingAutoRetryOnRecovery(t *testing
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		if !allowMetaScope.Load() {
-			syncreadtest.WriteCode(w, http.StatusBadRequest, 99991672, "missing drive metadata scope")
+			syncreadtest.WriteData(w, map[string]any{
+				"metas":       []any{personalMeta("dox000000000003xxxxxxxxxxxx", "docx"), personalMeta("dox000000000039xxxxxxxxxxxx", "docx"), personalMeta("sht000000000005xxxxxxx", "sheets")},
+				"failed_list": []any{map[string]any{"token": "boxMetaScope1000", "code": 99991672}},
+			})
 			return
 		}
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
+			personalMeta("dox000000000003xxxxxxxxxxxx", "docx"), personalMeta("doxFromWik1", "docx"),
 			map[string]any{"doc_token": "boxMetaScope1000", "doc_type": "file", "title": "notes.md", "latest_modify_time": syncreadtest.Secs(syncreadtest.Now), "url": "https://my.feishu.cn/file/boxMetaScope1000"},
 			map[string]any{"doc_token": "sht000000000005xxxxxxx", "doc_type": "sheet", "title": "Metrics", "latest_modify_time": "0", "url": "https://my.feishu.cn/sheets/sht000000000005xxxxxxx"},
 		}})

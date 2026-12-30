@@ -145,6 +145,7 @@ func newSearchPlatform(t *testing.T, clk *syncreadtest.Clock) *searchPlatform {
 			syncreadtest.WriteData(w, map[string]any{"res_units": []any{}})
 		}
 	})
+	p.Data(metaPath, map[string]any{"metas": []any{personalMeta("doxW", "docx")}})
 	p.Data("/open-apis/wiki/v2/spaces/get_node", map[string]any{"node": map[string]any{"node_token": "wik000000000018xxxxxxxxxxxx", "obj_token": "doxW", "obj_type": "docx", "title": "Shared wiki page", "obj_edit_time": syncreadtest.Secs(syncreadtest.Now.Add(-300 * 24 * time.Hour))}})
 	syncreadtest.DocxDoc(p.Open, "dox000000000048xxxxxxxxxxxx", 2, "shared body")
 	syncreadtest.DocxDoc(p.Open, "dox000000000025xxxxxxxxxxxx", 3, "linked body")

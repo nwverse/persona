@@ -156,10 +156,13 @@ func (r *run) driveFile(ctx context.Context, w *driveWalk, f apiFile, mod int64)
 	typ, token := f.Type, f.Token
 	if typ == "shortcut" {
 		typ, token = f.ShortcutInfo.TargetType, f.ShortcutInfo.TargetToken
+		if ok, err := r.targetSite(ctx, typ, token, f.URL); !ok {
+			return err
+		}
 	}
 	r.learnWebHost(f.URL)
 	if kind, t, _ := r.sites.link(f.URL); kind == "minutes" || typ == "minutes" {
-		if t == "" {
+		if t == "" || f.Type == "shortcut" {
 			t = token
 		}
 		r.leads = append(r.leads, minuteLead{token: t, url: f.URL, resource: w.resource, entry: w.entry})

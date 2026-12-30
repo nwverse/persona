@@ -462,3 +462,16 @@ func TestSyncFetchesAttachments(t *testing.T) {
 		t.Fatal("fetched for an account that is not there")
 	}
 }
+
+func TestSyncUsesConfiguredBindingInCleanEnvironment(t *testing.T) {
+	w := newSyncWorld(t)
+	t.Setenv("PERSONA_LARKSYNC_SITES", "")
+	w.sync.SiteConfig = &syncread.SiteConfig{Sites: `{"primary~a":["personal.example.test"]}`}
+	w.setUp(w.account())
+	w.docs(1, "one", "docA")
+	w.refresh("tok")
+	w.tick()
+	if !slices.Equal(w.taken, []string{"docA@1"}) {
+		t.Fatalf("configured document was not read: %v", w.taken)
+	}
+}

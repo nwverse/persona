@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -126,6 +127,10 @@ func TestDisabledTransfersDoNotRetry(t *testing.T) {
 	b := Binding{Key: "primary", AccountID: "owner"}
 	var transfers, metadata atomic.Int32
 	s := NewSyncer(&http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == metaPath {
+			body := `{"code":0,"data":{"metas":[{"doc_token":"file000000000001","url":"https://personal.example.test/file/file000000000001"}]}}`
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
 		if req.URL.Path != "/open-apis/minutes/v1/minutes/meeting000000001" {
 			transfers.Add(1)
 			return nil, fmt.Errorf("unexpected transfer %s", req.URL.Path)
@@ -175,7 +180,7 @@ func TestPersonalIMAndOnlineDocument(t *testing.T) {
 		textMsg("om_one", "oc_one", testOwner, "https://personal.example.test/docx/"+tok+" https://other.example.test/wiki/"+tok, clk.Now().Add(-time.Minute)),
 	}})
 	emptySearch(f)
-	f.Data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{}})
+	f.Data(metaPath, map[string]any{"metas": []any{personalMeta(tok, "docx")}})
 	syncreadtest.DocxDoc(f, tok, 7, "personal notes")
 	res, err := s.Run(t.Context(), b, staticToken("test"), nil, newMemIndex())
 	if err != nil || len(res.Errors) != 0 || len(res.Messages) != 1 || res.Cursors["im:oc_one"] == "" || len(res.Docs) != 1 || res.Docs[0].Body != "personal notes" {
@@ -190,5 +195,116 @@ func TestPersonalIMAndOnlineDocument(t *testing.T) {
 	res, err = s.Run(t.Context(), b, staticToken("test"), nil, newMemIndex())
 	if err != nil || len(res.Errors) != 0 || len(res.Messages) != 1 || res.Cursors["im:oc_one"] == "" || len(res.Docs) != 0 || res.Cursors[wire.ResDrive] != "" {
 		t.Fatalf("chat polling without a configured site: %+v %v", res, err)
+	}
+}
+
+const metaPath = "/open-apis/drive/v1/metas/batch_query"
+
+func personalMeta(token, path string) map[string]any {
+	return map[string]any{"doc_token": token, "url": "https://personal.example.test/" + path + "/" + token}
+}
+
+func TestCanonicalTargetRequiredBeforeContent(t *testing.T) {
+	const target = "abcdefghijklmnopqrstuvwxyz1"
+	const node = "abcdefghijklmnopqrstuvwxyz2"
+	const site = "https://personal.example.test/"
+	const wiki = "/open-apis/wiki/v2/spaces/get_node"
+	for _, tc := range []struct {
+		name string
+		data string
+	}{
+		{"foreign", `{"metas":[{"doc_token":"` + target + `","url":"https://corp.example.test/docx/` + target + `"}]}`},
+		{"empty URL", `{"metas":[{"doc_token":"` + target + `","url":""}]}`},
+		{"missing target", `{"metas":[]}`},
+		{"failed target", `{"failed_list":[{"token":"` + target + `","code":1061004}]}`},
+		{"missing scope", ""},
+	} {
+		for _, source := range []string{"direct", "wiki", "search", "shortcut"} {
+			t.Run(tc.name+"/"+source, func(t *testing.T) {
+				clk := syncreadtest.NewClock()
+				s := newTestSyncer(t, clk)
+				var lookups, resolutions, reads atomic.Int32
+				s.http = &http.Client{Transport: transport(func(req *http.Request) (*http.Response, error) {
+					var body string
+					switch req.URL.Path {
+					case wiki:
+						resolutions.Add(1)
+						body = `{"code":0,"data":{"node":{"obj_type":"docx","obj_token":"` + target + `","title":"Full title","obj_edit_time":"1700000000"}}}`
+					case metaPath:
+						lookups.Add(1)
+						raw, _ := io.ReadAll(req.Body)
+						if !strings.Contains(string(raw), target) || !strings.Contains(string(raw), `"with_url":true`) {
+							t.Error("metadata must request the resolved target and URL")
+						}
+						body = `{"code":0,"data":` + tc.data + `}`
+						if tc.data == "" {
+							body = `{"code":99991672,"msg":"missing metadata scope"}`
+						}
+					default:
+						reads.Add(1)
+						return nil, fmt.Errorf("unexpected content request")
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				b := Binding{Key: "primary~a1", AccountID: "owner"}
+				idx := newMemIndex()
+				ctx := t.Context()
+				r := newRun(s.Syncer, b, staticToken("test"), nil, idx, clk.Now().Add(time.Minute))
+				var err error
+				switch source {
+				case "search":
+					err = r.searchWikiHit(ctx, node, site+"wiki/"+node, "Full title", nil)
+				case "shortcut":
+					file := apiFile{Type: "shortcut", Token: node, URL: site + "file/" + node}
+					file.ShortcutInfo.TargetToken, file.ShortcutInfo.TargetType = target, "docx"
+					err = r.driveFile(ctx, &driveWalk{}, file, 1700000000)
+				default:
+					item := pendingLink{Token: target, ObjType: "docx", URL: site + "docx/" + target, Title: "Full title", Edited: 1700000000}
+					if source == "wiki" {
+						item = pendingLink{Token: node, ObjType: "wiki", URL: site + "wiki/" + node}
+					}
+					raw, encodeErr := queueForBinding(b, "", []pendingLink{item})
+					if encodeErr != nil {
+						t.Fatal(encodeErr)
+					}
+					r.cursors = map[string]string{PendingLinksCursor: raw}
+					err = r.readLinkedDocs(ctx)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := r.finish(ctx)
+				if err != nil || lookups.Load() != 1 || reads.Load() != 0 || len(res.Docs)+len(idx.recs)+len(r.leads) != 0 {
+					t.Fatalf("metadata=%d content=%d docs=%d index=%d err=%v", lookups.Load(), reads.Load(), len(res.Docs), len(idx.recs), err)
+				}
+				if (source == "search" || source == "wiki") && resolutions.Load() != 1 {
+					t.Fatal("wiki was not resolved exactly once")
+				}
+			})
+		}
+	}
+}
+
+func TestSiteConfigurationDiagnosticsOmitInputs(t *testing.T) {
+	var buf strings.Builder
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	b := Binding{Key: "private-binding", AccountID: "private-owner"}
+	for _, tc := range []struct{ sites, deny, reason string }{
+		{"", "", "missing_sites"},
+		{"invalid.example.test", "", "invalid_sites"},
+		{`{"other":["other.example.test"]}`, "", "missing_binding"},
+		{`{"private-binding":["personal.example.test"]}`, "invalid.example.test/path", "invalid_deny_hosts"},
+	} {
+		buf.Reset()
+		t.Setenv("PERSONA_LARKSYNC_SITES", tc.sites)
+		t.Setenv("PERSONA_LARKSYNC_DENY_HOSTS", tc.deny)
+		got := BindingSites(b)
+		out := buf.String()
+		if len(got.hosts) != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(out, "event=sync_sites_disabled reason="+tc.reason) ||
+			strings.Contains(out, "example.test") || strings.Contains(out, "private-") {
+			t.Fatal("missing, repeated or unsanitized policy diagnostic")
+		}
 	}
 }

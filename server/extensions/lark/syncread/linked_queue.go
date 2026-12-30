@@ -511,6 +511,13 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 				r.wakeScopeType("wiki")
 			}
 			if node.objType == "minutes" && node.objToken != "" {
+				if ok, err := r.targetSite(ctx, node.objType, node.objToken, it.URL); !ok {
+					r.removePendingLink(it.Token)
+					if err != nil {
+						return err
+					}
+					continue
+				}
 				r.leads = append(r.leads, minuteLead{token: node.objToken, url: it.URL, resource: linkRes, entry: wire.EntryMessage})
 				r.removePendingLink(it.Token)
 				continue
@@ -551,14 +558,10 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 		}
 
 		// Step 2: batch-query Drive metadata for direct candidates in this chunk that still need title / edit time.
-		var needMeta []int
-		for i, c := range direct {
-			if st := r.docs[wire.KeyDoc+c.objToken]; st != nil && st.fetched {
-				continue // already read in readDrive / readWiki this run
-			}
-			if c.title == "" || c.edited == 0 {
-				needMeta = append(needMeta, i)
-			}
+		// This check also covers complete titles and documents already read in readDrive / readWiki this run.
+		needMeta := make([]int, len(direct))
+		for i := range direct {
+			needMeta[i] = i
 		}
 		if len(needMeta) > 0 && scopeBlocked["meta"] == nil {
 			metas, failed, err := r.batchDocMeta(ctx, direct, needMeta)
@@ -584,11 +587,14 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			}
 			for _, i := range needMeta {
 				tok := direct[i].objToken
-				if m, ok := metas[tok]; ok {
-					if m.url != "" && !r.sites.Allows(m.url) {
+				if code, rejected := failed[tok]; rejected {
+					direct[i].metaFailCode = code
+				} else if m, ok := metas[tok]; ok && err == nil {
+					if !r.sites.Allows(m.url) {
 						r.removePendingLink(tok)
 						continue
 					}
+					direct[i].verified = true
 					if direct[i].title == "" {
 						direct[i].title = m.title
 					}
@@ -626,8 +632,6 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 							r.pendingLinksDirty = true
 						}
 					}
-				} else if code, ok := failed[tok]; ok {
-					direct[i].metaFailCode = code
 				} else if metaBatchErr != nil {
 					direct[i].metaErr = metaBatchErr
 				}
@@ -644,34 +648,29 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 				r.partial = true
 				return nil
 			}
+			if !c.verified {
+				// Never write even an unreadable stub without a verified canonical host.
+				switch {
+				case scopeBlocked["meta"] != nil:
+					r.markPendingFailure(c.objToken, linkStatusScopeMissing, unreadableReason(scopeBlocked["meta"]), 0)
+				case c.metaErr != nil:
+					r.fail("links:"+c.objToken, c.metaErr)
+					r.markPendingFailure(c.objToken, linkStatusFailed, unreadableReason(c.metaErr), transientLinkRetryWait)
+				case scopeCodes[c.metaFailCode]:
+					r.markPendingFailure(c.objToken, linkStatusScopeMissing, "missing metadata scope", 0)
+				case isPermissionCode(c.metaFailCode):
+					reason := fmt.Sprintf("unreadable: drive metadata failed (code %d)", c.metaFailCode)
+					r.markPendingFailure(c.objToken, linkStatusForbidden, reason, 0)
+				default:
+					r.removePendingLink(c.objToken)
+				}
+				continue
+			}
 			if serr := scopeBlocked[c.objType]; serr != nil {
 				reason := unreadableReason(serr)
 				r.recordUnreadableEntries(c.resource, c.entries, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
 				r.markPendingFailure(c.objToken, linkStatusScopeMissing, reason, 0)
 				continue
-			}
-			if needsMetaBeforeRead(c.objType, c.title) {
-				if serr := scopeBlocked["meta"]; serr != nil {
-					reason := unreadableReason(serr)
-					r.recordUnreadableEntries(c.resource, c.entries, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
-					r.markPendingFailure(c.objToken, linkStatusScopeMissing, reason, 0)
-					continue
-				}
-				if c.metaErr != nil {
-					r.fail("links:"+c.objToken, c.metaErr)
-					r.markPendingFailure(c.objToken, linkStatusFailed, unreadableReason(c.metaErr), transientLinkRetryWait)
-					continue
-				}
-				if c.objType == "file" && c.metaFailCode != 0 {
-					reason := fmt.Sprintf("unreadable: drive metadata failed (code %d)", c.metaFailCode)
-					r.recordUnreadableEntries(c.resource, c.entries, c.objToken, c.objType, c.alias, c.url, reason, c.signals...)
-					if isPermissionCode(c.metaFailCode) {
-						r.markPendingFailure(c.objToken, linkStatusForbidden, reason, 0)
-					} else {
-						r.removePendingLink(c.objToken)
-					}
-					continue
-				}
 			}
 			primaryEntry := wire.EntryMessage
 			if len(c.entries) > 0 {

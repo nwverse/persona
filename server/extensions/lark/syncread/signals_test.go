@@ -100,6 +100,7 @@ func TestDocSignalsByDiscoverySource(t *testing.T) {
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, r *http.Request) {
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
+			personalMeta("doxWikiViewed", "docx"), personalMeta("doxWikiOwned", "docx"),
 			map[string]any{"doc_token": "dox000000000028xxxxxxxxxxxx", "doc_type": "docx", "title": "Linked Other", "owner_id": otherOwner, "latest_modify_time": syncreadtest.Secs(edited), "url": "https://tenant.feishu.cn/docx/dox000000000028xxxxxxxxxxxx"},
 			map[string]any{"doc_token": "dox000000000027xxxxxxxxxxxx", "doc_type": "docx", "title": "Linked Mine", "owner_id": testOwner, "latest_modify_time": syncreadtest.Secs(edited), "url": "https://tenant.feishu.cn/docx/dox000000000027xxxxxxxxxxxx"},
 		}})
@@ -216,7 +217,10 @@ func TestDocSignalsSingleRunMultiPhaseUnionAndScopeDeferral(t *testing.T) {
 		"valueRange": map[string]any{"values": [][]any{{"A"}, {"1"}}},
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
-		syncreadtest.WriteData(w, map[string]any{"metas": []any{}})
+		syncreadtest.WriteData(w, map[string]any{"metas": []any{
+			personalMeta("dox000000000012xxxxxxxxxxxx", "docx"), personalMeta("dox000000000044xxxxxxxxxxxx", "docx"),
+			personalMeta("sht000000000008xxxxxxx", "sheets"),
+		}})
 	})
 	for _, tok := range []string{"dox000000000013xxxxxxxxxxxx", "dox000000000012xxxxxxxxxxxx", "dox000000000044xxxxxxxxxxxx", "dox000000000043xxxxxxxxxxxx"} {
 		syncreadtest.DocxDoc(f, tok, 3, "body "+tok)
@@ -348,6 +352,7 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
+			personalMeta("sht000000000003xxxxxxx", "sheets"),
 			map[string]any{
 				"doc_token": "sht000000000008xxxxxxx", "doc_type": "sheet", "title": "sht000000000008xxxxxxx",
 				"owner_id": otherOwner, "latest_modify_time": syncreadtest.Secs(edited2),

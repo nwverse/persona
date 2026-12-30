@@ -160,6 +160,9 @@ type docPlatform struct {
 func newDocPlatform(t *testing.T, clk *syncreadtest.Clock) *docPlatform {
 	p := &docPlatform{Open: syncreadtest.NewOpen(t, clk)}
 	p.rev.Store(1)
+	p.Data(metaPath, map[string]any{"metas": []any{
+		personalMeta("bscB", "base"), personalMeta("sht000000000004xxxxxxx", "sheets"), personalMeta("sht000000000007xxxxxxx", "sheets"),
+	}})
 	edited := syncreadtest.Secs(syncreadtest.Now.Add(-10 * time.Minute))
 	p.Handle("/open-apis/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -606,6 +609,7 @@ func TestLinkedCloudDocsInMessages(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		all := map[string]map[string]any{
+			"doxWiki1":                    personalMeta("doxWiki1", "docx"),
 			"dox000000000050xxxxxxxxxxxx": {"doc_token": "dox000000000050xxxxxxxxxxxx", "doc_type": "docx", "title": "Shared Report", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000050xxxxxxxxxxxx"},
 			"dox000000000008xxxxxxxxxxxx": {"doc_token": "dox000000000008xxxxxxxxxxxx", "doc_type": "docx", "title": "Card Doc", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000008xxxxxxxxxxxx"},
 			"boxMd10000000000":            {"doc_token": "boxMd10000000000", "doc_type": "file", "title": "summary.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxMd10000000000"},
@@ -770,9 +774,7 @@ func TestLinkedCloudDocsUnreadableRecordedWithoutBlocking(t *testing.T) {
 				map[string]any{"doc_token": "boxNoExport00000", "doc_type": "file", "title": "secret.md", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxNoExport00000"},
 				map[string]any{"doc_token": "boxHuge000000000", "doc_type": "file", "title": "huge.txt", "latest_modify_time": edited, "url": "https://my.feishu.cn/file/boxHuge000000000"},
 				map[string]any{"doc_token": "dox000000000039xxxxxxxxxxxx", "doc_type": "docx", "title": "Readable Doc", "latest_modify_time": edited, "url": "https://my.feishu.cn/docx/dox000000000039xxxxxxxxxxxx"},
-			},
-			"failed_list": []any{
-				map[string]any{"token": "dox000000000003xxxxxxxxxxxx", "code": 1061004},
+				personalMeta("dox000000000003xxxxxxxxxxxx", "docx"),
 			},
 		})
 	})
@@ -866,8 +868,8 @@ func TestLinkedCloudDocsDownloadDisabledAndScopeIsolation(t *testing.T) {
 	emptySearch(f)
 	syncreadtest.EmptyDocs(f)
 	f.Data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{
-		map[string]any{"doc_token": "sht000000000005xxxxxxx", "doc_type": "sheet", "title": "Sheet", "latest_modify_time": edited},
-		map[string]any{"doc_token": "boxRetry10000000", "doc_type": "file", "title": "memo.md", "latest_modify_time": edited},
+		map[string]any{"doc_token": "sht000000000005xxxxxxx", "doc_type": "sheet", "title": "Sheet", "latest_modify_time": edited, "url": "https://personal.example.test/sheets/sht000000000005xxxxxxx"},
+		map[string]any{"doc_token": "boxRetry10000000", "doc_type": "file", "title": "memo.md", "latest_modify_time": edited, "url": "https://personal.example.test/file/boxRetry10000000"},
 	}})
 	f.Handle("/open-apis/sheets/v3/spreadsheets/sht000000000005xxxxxxx/sheets/query", func(w http.ResponseWriter, _ *http.Request) {
 		syncreadtest.WriteCode(w, http.StatusBadRequest, 99991672, "missing sheets scope")
@@ -1224,6 +1226,10 @@ func TestReadWikiSkipsTeamSpacesAcrossPagesAndKeepsExplicitLinks(t *testing.T) {
 			t.Errorf("unexpected get_node token = %q", tok)
 		}
 	})
+	f.Data(metaPath, map[string]any{"metas": []any{
+		personalMeta("doxPubLinked", "docx"), personalMeta("doxPrivLinked", "docx"),
+		personalMeta("doxTeamEdited", "docx"), personalMeta("doxTeamCreated", "docx"),
+	}})
 	registerDocx("doxPubLinked", "Linked Public Wiki Page", "linked public wiki body")
 	registerDocx("doxPrivLinked", "Linked Private Wiki Page", "linked private wiki body")
 	registerDocx("doxTeamEdited", "Owner Edited Team Wiki Doc", "owner edited team wiki body")

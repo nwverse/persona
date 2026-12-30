@@ -452,9 +452,10 @@ func (r *run) searchWikiHit(ctx context.Context, node, u, title string, signals 
 		}
 		r.wikiNodes[node] = info
 	}
+	if ok, err := r.targetSite(ctx, info.objType, info.objToken, u); !ok {
+		return err
+	}
 	switch {
-	case info.objToken == "":
-		return nil
 	case info.objType == "minutes":
 		r.leads = append(r.leads, minuteLead{token: info.objToken, url: u, resource: resource, entry: entry})
 		return nil
