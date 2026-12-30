@@ -2682,9 +2682,7 @@ function changeInteraction(id: string, ix: Interaction | null) {
   const old = ix && interactionByID(id);
   if (old && JSON.stringify(old) === JSON.stringify(ix)) return;
   const interactions = state.interactions.filter((i) => i.id !== id);
-  // a bot's card that asks the same comes again when its chat has another name (#50482): it keeps its place
-  const asks = (x: Interaction) => JSON.stringify([x.created_at, x.answer_delivery, x.questions]);
-  if (ix) interactions.splice(old && ix.bot && asks(old) === asks(ix) ? state.interactions.indexOf(old) : interactions.length, 0, ix);
+  if (ix) interactions.push(ix);
   else dropElicitationDraft(id); // over here or elsewhere: what was typed into it goes with it
   if (!ix && interactions.length === state.interactions.length) return;
   set({ interactions });

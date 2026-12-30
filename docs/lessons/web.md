@@ -2826,5 +2826,7 @@ without it and went on starting Agents in a bot's own folder. Search for every c
 input to it, and test each form.
 
 In the same way a made-up row inside a real list has to lose every action of the real row: hiding its buttons left the
-right click. And a card that is told again is replaced in the store: one that asks the same has to keep its place there,
-or the one under the reader's hand moves.
+right click. And the store puts a card that comes again behind the others: where cards are answered, one that asks the
+same has to be drawn where it was, or the one under the reader's hand is swapped for another. The same rule in the store
+weighed about 100 B on the first screen, in the card stack nothing. Two builds of equal code can differ by as much, as
+brotli splits its blocks elsewhere: compare more than one build before you trim for bytes.

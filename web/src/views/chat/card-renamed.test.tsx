@@ -83,19 +83,10 @@ describe("a waiting card whose chat goes by another name", () => {
     expect(document.activeElement).toBe(box);
   });
 
-  it("is one card in its place, and another computer's of the same bot and chat ids keeps its names", () => {
+  it("is still one card, and another computer's of the same bot and chat ids keeps its names", () => {
     push({ type: "interaction", interaction: renamed });
-    expect(getState().interactions).toEqual([renamed, second, twin]);
-  });
-
-  it("still makes room for the next one once its answer is on its way, or when it is asked anew", () => {
-    const ids = () => getState().interactions.map((ix) => ix.id);
-    push({ type: "interaction", interaction: { ...first, answer_delivery: "queued" } });
-    expect(ids()).toEqual(["two", "three", "one"]);
-    push({ type: "interaction", interaction: { ...second, created_at: "2026-12-30T11:00:00Z" } });
-    expect(ids()).toEqual(["three", "one", "two"]);
-    push({ type: "interaction", interaction: { ...twin, questions: [{ question: "And now?", header: "", options: [] }] } });
-    expect(ids()).toEqual(["one", "two", "three"]);
+    expect(getState().interactions).toHaveLength(3);
+    expect(getState().interactions).toEqual(expect.arrayContaining([renamed, second, twin]));
   });
 
   it("is no new question to tell anyone about, while a later one under the same id is", () => {

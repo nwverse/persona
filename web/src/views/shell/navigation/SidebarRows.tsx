@@ -3,7 +3,7 @@ import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // agents. Imports only SidebarParts among the sidebar's files.
 import { lazy, Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
-import { agentRoute, agentRowOpen, noRoute, readySources, setPersonalAgentsFilteredIds, setPersonalAgentsQuery, takeDraftAlong } from "../../../lib/agent-bot";
+import { agentRoute, agentRowOpen, botSourcesReady, noRoute, setPersonalAgentsFilteredIds, setPersonalAgentsQuery, takeDraftAlong } from "../../../lib/agent-bot";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
 import { arrangeSessions, botWaits, isDefaultView, refreshAgentSessions, removeSection, togglePin, totalUnread, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../../lib/agents";
 import { composing } from "../../../lib/send-history";
@@ -1445,14 +1445,14 @@ const PersonalAgentMenu = lazy(() => import("../../PersonalAgentMenu"));
 const personalIdentity = (s: AgentSession) => s.id;
 export const PersonalAgents = memo(function PersonalAgents(props: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
   const pageable = useStore((s) => s.features.includes(SESSIONS_LIST_FEATURE));
-  const { sessions, loaded: answered, sources: listed } = useAgentList();
-  const sources = readySources(listed); // one source that is not set up hides only itself (#50239)
-  const chunk = usePagedListChunk(pageable && answered && Boolean(sources?.length));
+  const { sessions, loaded: answered, sources } = useAgentList();
+  const ready = botSourcesReady(sources);
+  const chunk = usePagedListChunk(pageable && answered && ready);
   const bots = sessions.some((s) => s.bot), parts = useBotParts(bots);
   const bounded = pageable && chunk === "in";
   const loaded = answered && !(pageable && chunk === "coming") && !(bots && parts === "coming"); // the section comes with its rows
   // Keep the subscription mounted while hidden so setup changes can reveal the section without a reload.
-  if (!loaded || !sources?.length || sources.some((s) => !s.enabled || ["missing", "disabled", "no_accounts"].includes(s.setup ?? "") || s.accounts?.length === 0)) return null;
+  if (!loaded || !ready) return null;
   return bounded ? <BoundedPersonalAgents {...props} /> : <LegacyPersonalAgents {...props} />;
 });
 
