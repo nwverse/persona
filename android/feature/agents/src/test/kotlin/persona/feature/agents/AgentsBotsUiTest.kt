@@ -20,7 +20,6 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -52,6 +51,7 @@ import persona.core.contracts.QuestionOption
 import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
+import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.BotQuestion
 import persona.core.contracts.api.InteractionCenter
@@ -259,6 +259,57 @@ class AgentsBotsUiTest {
         // It ends meanwhile: the sheet stays for a look, with what the hub last put on the card.
         cards.value = emptyList()
         assertEquals(0, count("Helper · Trip"))
+    }
+
+    /**
+     * The name in a question's line is the bot's row's to give and to take back (#50636), as the hub sends it: the list has a name
+     * for the chat throughout, and so has the bot of the same ids on another computer.
+     */
+    @Test fun aQuestionsLineHasTheNameTheBotsRowGivesItNowAndNoOther() {
+        fun row(machine: String, ask: String, title: String) = """{"id":"bot_a:endpoint","title":"Helper","bot":{"botId":"b-1","machineId":"$machine","sessionId":"home",
+            "status":"needs_you","needsYou":1,"waiting":[{"id":"i1","sessionId":"side","ask":"$ask"$title}]}}"""
+        fun send(title: String) { service.bots.value = AgentBot.decodeList("""{"sessions":[${row("laptop", "Which color?", title)},${row("box", "Which size?", ""","chatTitle":"Trip"""")}]}""") }
+        val side = SessionBot("b-1", "Helper")
+        val chat = Session("laptop", "side", title = "Trip", status = "blocked", state = "needs_you", bot = side)
+        val card = Interaction("q1", machineId = "laptop", sessionId = "side", sessionTitle = "Trip", kind = "question", agent = "claude", questions = listOf(Question("Which color?")), bot = side)
+        val cards = MutableStateFlow(emptyList<Interaction>())
+        val given = ""","chatTitle":"Trip""""
+        send(given)
+        show(sessions = object : SessionsRepository {
+            override val sessions = MutableStateFlow(listOf(chat, chat.copy(machineId = "box")))
+            override val machines = MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true), Machine("box", "Studio", online = true)))
+            override suspend fun refresh() = Unit
+        }, interactions = object : InteractionCenter {
+            override val pending = cards
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+        })
+        fun counted() = rule.onNodeWithTag("agents-status-1").fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
+        fun line(what: String, place: String) {
+            rule.waitForIdle()
+            for ((spoken, machine) in listOf("Helper, Which color?, $place" to "laptop", "Helper, Which size?, Asked in “Trip”" to "box")) {
+                assertEquals("$what: $spoken", 1, rule.onAllNodes(hasContentDescription(spoken)).fetchSemanticsNodes().size)
+                rule.onNodeWithContentDescription(spoken).performClick()
+                assertEquals("$what: the chat that asked", ChatRoute(machine, "side", ConversationKind.Agent), opened.last())
+            }
+        }
+        line("given", "Asked in “Trip”")
+        val before = counted()
+        for (gone in listOf("", ""","chatTitle":""""", ""","chatTitle":" """", ""","chatTitle":null""")) {
+            send(gone)
+            line("no card, row sent with <$gone>", "Asked in another chat")
+            assertEquals(before, counted())
+        }
+        send(given); line("given again", "Asked in “Trip”")
+        send(""","chatTitle":"Colors""""); line("called something else", "Asked in “Colors”")
+        // Its card has a name while the row has none: the card's is the card's.
+        cards.value = listOf(card)
+        send(""); line("a card with a name", "Asked in another chat")
+        val asking = counted()
+        send(given); line("both named", "Asked in “Trip”")
+        // A hub that keeps the card's back and does not yet do so in the row.
+        cards.value = listOf(card.copy(sessionTitle = null)); line("a card without a name", "Asked in another chat")
+        assertEquals(asking, counted())
     }
 
     @Test fun likeNamedBotsSayWhichComputerTheyAreOn() {

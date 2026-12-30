@@ -618,8 +618,10 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
   chat the lists name can have a card without a title, or with a general word for one ("Persona", "Claude Code"), which is dropped
   where the card is read. The card then says the bot's name alone: no screen takes the session's title, the picker's or an earlier card's in
   its place. `Interaction.named` and `botCardName` in `core:domain` are that rule for Needs you, the Inbox, the blank page, the request
-  form, the assistant's trays, the capsule and the headset's overview. The line of a question under its bot follows the card that
-  waits in its chat as well, and takes the name the bot's row has for it only without one; notifications and shortcuts show the hub's card as it is.
+  form, the assistant's trays, the capsule and the headset's overview. The line of a question under its bot has the name
+  the bot's present row gives the chat (`waiting[].chatTitle`), or says "Asked in another chat": the hub takes that name back by the
+  same policy, and no session, picker, card or earlier row stands in for it. A card without a title takes it away too, for a hub that does
+  not do so in the row yet. Notifications and shortcuts show the hub's card as it is.
   Other agents' cards are named as before.
 - **A card that comes again**: the hub sends a waiting card again when what it is called changes. It is replaced where it stands (the
   same id and `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts. An open sheet

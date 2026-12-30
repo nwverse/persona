@@ -161,7 +161,8 @@ internal fun rememberAnswerNotes(model: AgentsViewModel, sessions: List<Session>
 /**
  * The section's heading and, while it is open, a row for each bot with the questions it waits on. Whether a question's chat is
  * closed its own row in [sessions] says, and the question's mark, which follows it, only for a chat that is not listed. What the
- * chat is called, its own waiting card in [cards] says, and the bot's row only for a question without one.
+ * chat is called, only the bot's present row says (#50636). A waiting card of the chat in [cards] that has no title takes the
+ * name away as well, since an older hub leaves it in the row; one that has a title gives none.
  */
 internal fun LazyListScope.agentsBotsItems(
     section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?,
@@ -192,10 +193,9 @@ internal fun LazyListScope.agentsBotsItems(
             val chat = bot.chatOf(question)
             val session = sessions.firstOrNull { it.key == chat }
             val closed = session?.let { !it.isLive } ?: question.closed
-            val card = cards.firstOrNull { it.sessionKey == chat }?.named(session)
-            val title = if (card == null) question.chatTitle else card.sessionTitle.takeUnless { card.bot?.untitled == true || isGenericTitle(it) }
+            val unnamed = cards.any { card -> card.sessionKey == chat && card.named(session).let { it.bot?.untitled == true || isGenericTitle(it.sessionTitle) } }
             // The main chat is lit as its bot's own row, a question's other chat as the question's.
-            BotQuestionRow(bot, question.copy(chatTitle = title), closed, computer(bot), GroupPosition(first = false, last = end),
+            BotQuestionRow(bot, if (unnamed) question.copy(chatTitle = null) else question, closed, computer(bot), GroupPosition(first = false, last = end),
                 selected = chat != null && chat != bot.chat && isSessionSelected(detail, chat),
                 onOpen = if (chat == null) null else ({ onQuestion(bot, question) }), modifier = below(end))
         }
