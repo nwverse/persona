@@ -332,7 +332,6 @@ func waitPickCall(t *testing.T, rec *pickRecorder, match func(pickNodeCall) bool
 		t.Fatalf("matching node call not recorded: %+v", rec.snapshot())
 	}
 	return found
-	return pickNodeCall{}
 }
 
 func pickExactID(id string) func(pickNodeCall) bool {

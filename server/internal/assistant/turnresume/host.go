@@ -12,8 +12,6 @@ import (
 )
 
 // Ledger is the durable turn execution store. *db.DB implements it.
-var _ Ledger = (*db.DB)(nil)
-
 type Ledger interface {
 	RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
 	RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
@@ -31,6 +29,8 @@ type Ledger interface {
 	TurnResumeCheckByToken(context.Context, string, string, string, string) (bool, error)
 	FinishTurnExecution(context.Context, string, string, string, string, string, string) (bool, error)
 }
+
+var _ Ledger = (*db.DB)(nil)
 
 // LogicalStore is the logical-conversation subset the recovery reads.
 type LogicalStore interface {

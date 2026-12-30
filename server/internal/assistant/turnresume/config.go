@@ -59,11 +59,9 @@ func completeTurnConfig(config db.TurnExecutionConfig, active logwire.Segment) d
 	if config.Launcher == "" && config.Model == nil && config.Effort == nil {
 		config.Launcher = active.Launcher
 		if active.Model != "" {
-			if config.Model == nil {
-				model := active.Model
-				config.Model = &model
-			}
-			if config.Effort == nil && active.Effort != "" {
+			model := active.Model
+			config.Model = &model
+			if active.Effort != "" {
 				effort := active.Effort
 				config.Effort = &effort
 			}
