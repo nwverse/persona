@@ -780,14 +780,10 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		phase := 0
 		forge := githubCheckRunsForge(t, head, `[]`, platformtest.TruncatedChecks(&phase))
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		phase = 1
 		st2, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if st1.FailingCheck.Digest != "truncated" || st2.FailingCheck.Digest != "truncated" {
 			t.Fatalf("truncated digests = %q / %q, want truncated", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
@@ -1075,9 +1071,7 @@ func prRoleTasks(t *testing.T, sessions ...proto.Session) (*Service, *fakeHub, *
 	ids := map[string]string{}
 	for _, c := range sessions {
 		task, err := s.createTodo(t.Context(), "The "+c.SessionID+" task", "Work alongside the upstream PR.", "conv1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		s.superviseTodo(t.Context(), task.ID, "conv1", []string{"The work is done."}, 0)
 		mustDo(t, s.linkTodoAgent(t.Context(), task.ID, "box", c.SessionID, c.SessionID, "/code/app", "claude"))
 		ids[c.SessionID] = task.ID
@@ -1092,9 +1086,7 @@ func setPRRole(t *testing.T, s *Service, store *repositorystore.Store, id, role,
 	if err = cmp.Or(err, readErr); err == nil {
 		_, err = s.setTodoRepositoryLinks(t.Context(), id, set.Repositories[0].RepoID, repository.LinksInput{ExpectedRevision: &set.Revision, Links: []repository.LinkInput{{URL: url, Role: role}}})
 	}
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 }
 
 // forwardInboxNow runs a forwarding pass once any the Inbox started in the background has finished, and keeps others out.
@@ -1338,9 +1330,7 @@ func TestPRInboxEventsLeaveATaskThatRemovedThePR(t *testing.T) {
 				} else if err == nil {
 					_, err = s.setTodoRepositoryLinks(ctx, ids["former"], set.Repositories[0].RepoID, in)
 				}
-				if err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, err)
 			}
 			if demote {
 				relink(repository.LinkInput{URL: pr, Role: repository.LinkRoleReference})
@@ -1960,9 +1950,7 @@ func TestPRFeedbackIssueCommentConcurrentAndRestartDedupAcrossHeads(t *testing.T
 	source.mu.Unlock()
 	var observed prFeedback
 	status, err := forge.readPRStatus(ctx, "example/app", 12, &observed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
 	mustDo(t, s.applyPRStatus(ctx, task, status))
 	before := len(sentToAgent(f))
@@ -2037,9 +2025,7 @@ func TestPRFeedbackConcurrentAndRestartDedup(t *testing.T) {
 	source.mu.Unlock()
 	var observed prFeedback
 	status, err := forge.readPRStatus(t.Context(), "example/app", 12, &observed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	status.URL, status.CheckedAt = task.PRURL, now.Add(deployRecheck)
 	mustDo(t, s.applyPRStatus(t.Context(), task, status))
 	key := prFeedbackKey(task.ID, strings.ToUpper(task.PRURL)+"/?view=all")
@@ -2180,6 +2166,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			if mode != "direct" {
 				turnInboxTodoForwardOn(t, s)
 			}
+			turnInboxSignalsOn(t, s)
 			mustDo(t, s.inboxReady(ctx))
 			// Collection starts background passes that forward too. Hold them: a case runs every pass itself.
 			s.inbox.handing.Lock()
@@ -2304,6 +2291,10 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				}
 			}
 			check(1, want)
+			s.linkInboxTaskURLs(ctx)
+			if got := pendingKinds(s, task.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigInbox) }) {
+				t.Fatalf("the supervisor hears of the item too: %v", got)
+			}
 			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped" || mode == "missedRecoveryStopped") {
 				t.Fatalf("fallback=%v", ok)
 			}
@@ -2349,6 +2340,64 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				observe(task)
 				observe(task)
 				check(2, 2)
+			}
+		})
+	}
+}
+
+// While the task waits on the owner, its supervisor hears of a CI failure once: from the PR's status, not from the item
+// that status filed or a notification of it, and also when the Inbox tells no one or could not be written at first.
+func TestNeedsUserCIFailureWakesSupervisorOnce(t *testing.T) {
+	for _, mode := range []string{"both", "firstLook", "notified", "signalsOff", "forwardOff", "writeFails"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, st := t.Context(), &ciHandoffStore{inboxMemStore: newInboxMemStore()}
+			s, f, task := newBoundPRTask(t, st, prWorker("worker-ci"))
+			s.stopSuperviseTimers()
+			setSettings(t, s, func(v *Settings) {
+				forward, signals := mode != "forwardOff", mode != "signalsOff"
+				v.InboxTodoForward, v.InboxSignals = &forward, &signals
+			})
+			mustDo(t, s.inboxReady(ctx))
+			s.inbox.handing.Lock()
+			defer s.inbox.handing.Unlock()
+			s.inbox.forwarding.Lock()
+			defer s.inbox.forwarding.Unlock()
+			p := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC(), FailingCheck: stages.PrFailingCheck{Name: "unit", Branch: "feature"}}
+			look := func(checks string) error {
+				p.Checks, p.CheckedAt = checks, p.CheckedAt.Add(time.Second)
+				s.deploy.forge = &statusForge{status: p}
+				defer s.linkInboxTaskURLs(ctx)
+				return s.applyPRStatus(ctx, todoNow(s, task.ID), p)
+			}
+			if mode != "firstLook" {
+				mustDo(t, look("pending"))
+			}
+			reviewTask(t, s, task.ID, rolloutDecision())
+			if mode == "writeFails" {
+				inboxWriteFails(st.inboxMemStore, true)
+				if look("failure") == nil {
+					t.Fatal("the lost write went unnoticed")
+				}
+				inboxWriteFails(st.inboxMemStore, false)
+				mustDo(t, s.replayPRStatusClaims(ctx))
+			}
+			for i, checks := range []string{"failure", "success", "failure", "new commit"} {
+				if checks == "new commit" {
+					p.HeadOID, checks = "two", "failure"
+				}
+				mustDo(t, look(checks))
+				if mode == "notified" && checks == "failure" {
+					mustDo(t, s.InboxCollected(ctx, platformtest.CINotification("github", p.URL, p.CheckedAt)))
+					s.linkInboxTaskURLs(ctx)
+					s.forwardInboxToTodos(ctx)
+				}
+				mustDo(t, look(checks))
+				told := slices.DeleteFunc(pendingKinds(s, task.ID), func(k string) bool {
+					return !strings.HasPrefix(k, sigNeedsUserExternalInfo) || strings.Contains(k, ":checks:success")
+				})
+				if want := []int{1, 1, 2, 3}[i]; len(told) != want || len(sentToAgent(f)) != 0 {
+					t.Fatalf("step %d: told %d times, want %d, Agent %d: %v", i, len(told), want, len(sentToAgent(f)), told)
+				}
 			}
 		})
 	}

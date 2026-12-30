@@ -99,6 +99,48 @@ func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered tim
 	})
 }
 
+// TellActivity tells a task's supervisor of a stretch of failures once, whatever checks join it and whichever pass or
+// restart finishes the telling. seen: the task observed the failure before there was a record of it.
+func (o Outbox) TellActivity(ctx context.Context, key string, at, recovered time.Time, seen bool, tell func(since time.Time) error) error {
+	type telling struct {
+		Since time.Time
+		Done  bool
+	}
+	over := func(v telling) bool { return v.Since.IsZero() || recovered.After(v.Since) && at.After(recovered) }
+	var v telling
+	if _, err := o.settings.Setting(ctx, key, &v); err != nil || !over(v) && (v.Done || at.Before(v.Since)) {
+		return err
+	}
+	update := func(change func(*telling)) error {
+		raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
+			var cur telling
+			if len(raw) > 0 {
+				if err := json.Unmarshal(raw, &cur); err != nil {
+					return nil, err
+				}
+			}
+			change(&cur)
+			return json.Marshal(cur)
+		})
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(raw, &v)
+	}
+	if err := update(func(cur *telling) {
+		if over(*cur) {
+			*cur = telling{Since: at, Done: seen && cur.Since.IsZero()}
+		}
+	}); err != nil || v.Done {
+		return err
+	}
+	since := v.Since
+	if err := tell(since); err != nil {
+		return err
+	}
+	return update(func(cur *telling) { cur.Done = cur.Done || cur.Since.Equal(since) })
+}
+
 // ResolveActivity remembers recovery seen only during dispatch, including
 // outbox replay. A delayed verification cannot resolve a newer observation.
 func (o Outbox) ResolveActivity(ctx context.Context, key string, at time.Time) error {

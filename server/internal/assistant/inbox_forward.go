@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -959,11 +960,8 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	var recovered time.Time
-	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
-		recovered = previous.CheckedAt
-	}
-	if recovered, err = box.RecoveredActivity(ctx, ciRecoveryKey(p), recovered, p.CheckedAt); err != nil {
+	recovered, err := ciRecoveredAt(ctx, box, p, previous)
+	if err != nil {
 		return err
 	}
 	parked := parkedPREvent(held, p)
@@ -1011,6 +1009,13 @@ func (s *Service) leaveInboxFailure(ctx context.Context, p stages.TodoPRStatus) 
 		}
 	}
 	return s.settleInboxFailure(ctx, p, "")
+}
+
+func ciRecoveredAt(ctx context.Context, box todoruntime.Outbox, p stages.TodoPRStatus, previous *stages.TodoPRStatus) (at time.Time, err error) {
+	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
+		at = previous.CheckedAt
+	}
+	return box.RecoveredActivity(ctx, ciRecoveryKey(p), at, p.CheckedAt)
 }
 
 func ciRecoveryKey(p stages.TodoPRStatus) string {

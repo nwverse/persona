@@ -120,9 +120,7 @@ func TestApplyPRStatusRefreshesOnlyMatchingLinkTitle(t *testing.T) {
 	ctx := t.Context()
 	issue := "https://github.com/example/app/issues/12"
 	before, _, err := st.ImportTodoRepositoryLinks(ctx, todo.ID, []string{todo.PRURL, issue}, "explicit")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	status := stages.TodoPRStatus{URL: todo.PRURL, State: "open", CheckedAt: time.Now().UTC()}
 	long := strings.Repeat("界", 342)
 	for _, tc := range []struct {
@@ -139,9 +137,7 @@ func TestApplyPRStatusRefreshesOnlyMatchingLinkTitle(t *testing.T) {
 		status.CheckedAt = status.CheckedAt.Add(time.Second)
 		mustDo(t, s.applyPRStatus(ctx, todo, status))
 		got, err := st.TodoRepositories(ctx, todo.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		links := got.Repositories[0].Links
 		if got.Revision != before.Revision+tc.bumps || len(links) != 2 || links[0].Title != tc.saved || links[1].Title != "" {
 			t.Fatalf("revision %d, links %+v", got.Revision, links)
@@ -598,9 +594,7 @@ func TestPRStatusConflictResolvedWhileSupervisorBusyIsNotDelivered(t *testing.T)
 			supervisor.Status = "idle"
 			f.setSessions("server", supervisor)
 			sessions, err := s.sessions(ctx, "server")
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			s.drainRelays("server", sessions)
 			if existing {
 				waitFor(t, "the unrelated relay to drain", func() bool { return len(f.notices()) == want })
@@ -888,9 +882,7 @@ func prStatusClaimCount(t *testing.T, st Store) int {
 	claims, err := st.(interface {
 		SettingsPrefix(context.Context, string) (map[string]json.RawMessage, error)
 	}).SettingsPrefix(context.Background(), prStatusClaimPrefix)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return len(claims)
 }
 
@@ -1101,9 +1093,7 @@ func TestMergedPRsAreCountedByTheirMergeTime(t *testing.T) {
 		t.Fatalf("unexpected mergedPRsSince counts")
 	}
 	other, err := s.createTodo(ctx, "Follow the reminder fix", "Uses the same PR.", "conv1", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	s.todos.mu.Lock()
 	s.todos.todos[other.ID].PRStatus = &stages.TodoPRStatus{URL: second + "/files", State: "merged", MergedAt: &mergedDay3, CheckedAt: day3}
 	s.todos.todos[other.ID].OtherPRs = []stages.TodoPRStatus{{URL: old, State: "merged", CheckedAt: day3}}

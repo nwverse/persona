@@ -29,7 +29,7 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
-			if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+			if filedCI(it) {
 				return // the PR status claim that filed it delivers it
 			}
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
@@ -39,6 +39,22 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 		})
 	})
 	return out
+}
+
+func filedCI(it *record.InboxItem) bool {
+	return it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:")
+}
+
+// ClaimedCI reports whether the PR status claim tells of the item: it filed it, or the item notifies of a failure on a
+// pull request the claim follows for the task (own, by url).
+func (l *Linker) ClaimedCI(it *record.InboxItem, own func(url string) bool) (claimed bool) {
+	l.book.Step(func(*ledger.Step) {
+		if claimed = filedCI(it); !claimed && it.Kind == "ci_failed" {
+			prs, _ := PRs(it)
+			claimed = len(prs) == 1 && own(prs[0])
+		}
+	})
+	return claimed
 }
 
 // Stands says whether the item is still what was picked. A muted one goes only to a task that waits for it.
