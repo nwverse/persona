@@ -53,7 +53,7 @@ func TestMergeSuggestionMatchesDispositionWriteForSixRuleStates(t *testing.T) {
 		{"hard", ledger.StatusHard, false, true, ""},
 		{"routed-demoted", ledger.StatusDemoted, false, false, "must be active or hard before merge"},
 		{"retired", ledger.StatusRetired, false, false, "not processed"},
-		{"user-edited", ledger.StatusActive, true, false, "personally edited"},
+		{"user-edited", ledger.StatusProposed, true, false, "personally edited"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rule := dispRule("rule-"+tc.name, tc.status)
@@ -80,6 +80,63 @@ func TestMergeSuggestionMatchesDispositionWriteForSixRuleStates(t *testing.T) {
 				t.Fatalf("list suggestion was rejected by decide: %v", err)
 			}
 		})
+	}
+
+	for _, action := range []string{"harden", "catalog"} {
+		t.Run("unlinked-new-"+action, func(t *testing.T) {
+			e := dispEntry("entry-unlinked-new-"+action, "2026-12-29")
+			e.MapSuggestion = &entry.LedgerMapSuggestion{Action: "new", Day: "2026-12-29"}
+			a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e})
+			item := r4List(t, a)[e.ID]
+			if item.Suggestion == nil || item.Suggestion["action"] != "new" || item.Suggestion["rule_id"] != nil {
+				t.Fatalf("suggestion=%#v, want new without rule_id", item.Suggestion)
+			}
+			if _, err := callDecide(a, dispositionDecision{
+				Action: action, CorrectionIDs: []string{e.ID}, Text: "Synthetic new requirement",
+			}); err != nil {
+				t.Fatalf("unlinked new suggestion rejected by %s: %v", action, err)
+			}
+		})
+	}
+}
+
+func TestFreshNewSuggestionForRetiredLinkedRuleIsNotExecutable(t *testing.T) {
+	rule := dispRule("rule-retired-new", ledger.StatusRetired)
+	e := dispEntry("entry-retired-new", "2026-12-29")
+	e.LedgerRef = rule.ID
+	e.MapSuggestion = &entry.LedgerMapSuggestion{Action: "new", Day: "2026-12-29"}
+	a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, rule)
+	item := r4List(t, a)[e.ID]
+	if item.Suggestion != nil || !strings.Contains(item.SuggestionReason, "already belongs to rule") {
+		t.Fatalf("suggestion=%#v reason=%q, want no suggestion with linked-rule reason", item.Suggestion, item.SuggestionReason)
+	}
+}
+
+func TestUndoRejectsNonDispositionRetirementOperation(t *testing.T) {
+	rule := dispRule("rule-page-retire", ledger.StatusActive)
+	a, _ := newDispositionApp(t, nil, rule)
+	h := a.ledgerHolder()
+	var opID string
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		op, ok := ls.RetireRuleOperation(rule.ID, "ledger_retire", "2026-12-29", "synthetic page retirement")
+		if !ok {
+			return false, nil
+		}
+		opID = op.ID
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if opID == "" {
+		t.Fatal("missing retirement operation id")
+	}
+	before := h.Snapshot().Clone()
+	if err := callUndo(a, opID); err == nil || !strings.Contains(err.Error(), "disposition operation not found") {
+		t.Fatalf("undo non-disposition op error=%v, want not found", err)
+	}
+	after := h.Snapshot()
+	if len(after.RetirementOps) != len(before.RetirementOps) || after.Rules[rule.ID].Status != ledger.StatusRetired {
+		t.Fatal("rejected undo changed the ledger")
 	}
 }
 

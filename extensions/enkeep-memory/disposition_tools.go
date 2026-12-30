@@ -159,6 +159,9 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 		// observations alike; it is not proof that the line is not a requirement.
 		return nil, "daily mapping skipped this entry; skip is not a judgment that it is not a requirement"
 	case "new":
+		if err := checkNewCorrectionRule(ls, e); err != nil {
+			return nil, err.Error()
+		}
 		out := map[string]any{"action": "new", "day": sug.Day}
 		if scope := strings.TrimSpace(sug.Scope); scope != "" && scope != "global" {
 			out["scope"] = scope
@@ -288,11 +291,11 @@ func dispositionNamedRule(ls *ledger.State, id string) (*ledger.LedgerRule, erro
 }
 
 func dispositionRuleWritable(r *ledger.LedgerRule, action string) error {
-	if r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
-		return fmt.Errorf("rule %s is %s; it must be active or hard before %s; use catalog or harden first", r.ID, r.Status, action)
-	}
 	if r.UserEdited {
 		return fmt.Errorf("rule %s was personally edited by the user", r.ID)
+	}
+	if r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
+		return fmt.Errorf("rule %s is %s; it must be active or hard before %s; use catalog or harden first", r.ID, r.Status, action)
 	}
 	return nil
 }
@@ -303,6 +306,16 @@ func dispositionMergeTarget(ls *ledger.State, id string) error {
 		return err
 	}
 	return dispositionRuleWritable(r, "merge")
+}
+
+func checkNewCorrectionRule(ls *ledger.State, e *entry.Entry) error {
+	if e.LedgerRef != "" {
+		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
+	}
+	if r := ruleForCorrection(ls, e); r != nil {
+		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, r.ID)
+	}
+	return nil
 }
 
 func (a *app) undrainedCorrectionEvent(st *store.State, ids []string) error {
@@ -388,11 +401,8 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 				}
 				for _, cid := range d.CorrectionIDs {
 					e := st.Entries[correctionEntryID(cid)]
-					if e.LedgerRef != "" {
-						return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
-					}
-					if r := ruleForCorrection(ls, e); r != nil {
-						return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, r.ID)
+					if err := checkNewCorrectionRule(ls, e); err != nil {
+						return err
 					}
 				}
 			}
