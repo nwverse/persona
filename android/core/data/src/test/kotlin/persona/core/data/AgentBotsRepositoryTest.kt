@@ -45,7 +45,9 @@ class AgentBotsRepositoryTest {
 
     private class Api(@Volatile var answer: suspend () -> List<AgentBot>) : AgentBotsApi {
         val reads = AtomicInteger()
+        @Volatile var pinned: suspend () -> Set<String> = { emptySet() }
         override suspend fun read(): List<AgentBot> { reads.incrementAndGet(); return answer() }
+        override suspend fun pins() = pinned()
     }
 
     private val idle = AgentBot(id = "bot_a:endpoint", name = "Research bot", machineId = "studio", sessionId = "chat")
@@ -115,6 +117,21 @@ class AgentBotsRepositoryTest {
         api.answer = { emptyList() }
         connection.events.emit(AgentsChangedEvent)
         repository.awaitBots(emptyList())
+    }
+
+    @Test fun aPinThatCannotBeReadKeepsTheOrderAsItWas() = scoped { scope ->
+        val connection = Connection()
+        val api = Api { listOf(idle) }.apply { pinned = { setOf(idle.id, "lark:one") } }
+        val repository = AgentBotsRepository(api, connection, scope, gapMillis = 0)
+        scope.launch { repository.follow() }
+        repository.awaitBots(listOf(idle.copy(pinned = true)))
+        api.pinned = { throw IOException("offline") }
+        api.answer = { listOf(asking) }
+        connection.events.emit(AgentsChangedEvent)
+        repository.awaitBots(listOf(asking.copy(pinned = true)))
+        api.pinned = { emptySet() }
+        connection.events.emit(AgentsChangedEvent)
+        repository.awaitBots(listOf(asking))
     }
 
     @Test fun aPageThatIsGoneAsksForNothingMore() = scoped { scope ->

@@ -1734,6 +1734,7 @@ private fun ChatPageTopBar(
         paused = swarmBoardFilter != null,
         refreshKey = session?.agentState,
     )
+    val bot = rememberChatBot(session, chrome.bots.takeIf { inputs.showTopBar }, ctx.pageSources.sessionList.value)
     Column(Modifier.onSizeChanged { flags.topBarHeight.intValue = it.height }) {
         val header: @Composable () -> Unit = {
             Column {
@@ -1775,7 +1776,11 @@ private fun ChatPageTopBar(
                     swarmProbe = swarmProbe,
                     swarmBoardOpen = swarmBoardFilter != null,
                     onOpenSwarmBoard = if (chrome.swarmBoard != null && session != null) ({ filter -> swarmBoardFilter = filter }) else null,
+                    bot = bot, bots = chrome.bots,
                 )
+                bot?.replacedBy?.let { home ->
+                    BotHomeReplacedNotice(session?.botName.orEmpty()) { chrome.bots?.onOpen?.invoke(home, false) }
+                }
                 if (tabs && session != null && onOpenSibling != null) {
                     ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)
                 } else activityPill?.let { ChatActivityRow(it) }

@@ -10,6 +10,7 @@ import persona.core.contracts.toolDisplayName
 import android.content.res.Resources
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import persona.core.designsystem.LocalizedFormats
+import persona.core.designsystem.chatLabel
 import persona.core.designsystem.resolve
 import persona.feature.chat.isCommandInputPermission
 import kotlinx.coroutines.flow.*
@@ -118,6 +119,13 @@ internal fun Interaction.cardTitle(res: Resources): String {
         else -> res.getString(R.string.agents_card_other)
     }
 }
+
+/** The chat a card is from: a bot's by [chatLabel], since the card's title names the bot; any other by its title. */
+internal fun Interaction.chatTitle(res: Resources): String? = bot?.takeIf { it.name.isNotBlank() }?.let { it.chatLabel(sessionTitle, res).orEmpty() } ?: sessionTitle
+
+/** [chatTitle] where nothing beside it names the bot: "Helper · Main chat". */
+internal fun Interaction.chatPath(res: Resources): String? =
+    listOfNotNull(bot?.name?.takeIf(String::isNotBlank), chatTitle(res)?.takeIf(String::isNotBlank)).joinToString(" \u00B7 ").takeIf(String::isNotEmpty)
 
 /** Preserve the full supplied summary; use type-specific content when older hubs omit it. */
 internal fun Interaction.cardSummary(res: Resources): String = when (kind) {

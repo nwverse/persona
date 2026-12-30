@@ -59,7 +59,12 @@ class AgentBotsRepository(
     }
 
     private suspend fun read() {
-        val listed = api.read()
+        val read = api.read()
+        // Pins only order the rows: one that cannot be read keeps the order as it was, and never the rows themselves.
+        val known = state.value.filter(AgentBot::pinned).mapTo(HashSet(), AgentBot::id)
+        var pins: Set<String> = known
+        if (read.isNotEmpty()) quietly { pins = api.pins() }
+        val listed = read.map { it.copy(pinned = it.id in pins) }
         if (listed == state.value) return
         state.value = listed
         snapshots.save(SNAPSHOT_KEY, listed)

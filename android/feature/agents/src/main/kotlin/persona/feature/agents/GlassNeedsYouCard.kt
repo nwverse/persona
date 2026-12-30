@@ -145,7 +145,7 @@ internal fun GlassNeedsYouCardRow(
     val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
     val enabled = online && !effectiveReadOnly && approvable && !expired && !request.answerLocked && !RequestDeliveries.locks(delivery)
     val question = request.quickQuestion()
-    val place = if (showsPlace) glassPlaceLine(request.sessionTitle, machine) else ""
+    val place = if (showsPlace) glassPlaceLine(request.chatTitle(res), machine) else ""
     val permissionText = if (request.kind == "permission") request.permissionSummary().text.text() else ""
     val askLine = glassRequestAskLine(request, res, permissionText)
     val answer: (AnswerAction) -> Unit = { onAnswer(request, it, AnswerDraft(), false) }

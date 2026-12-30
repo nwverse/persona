@@ -63,7 +63,7 @@ internal fun RequestCard(
         else -> null
     }
     DecisionCard(
-        kind = request.decisionKind, headline = request.cardTitle(res), title = request.sessionTitle ?: stringResource(R.string.agents_request_session),
+        kind = request.decisionKind, headline = request.cardTitle(res), title = request.chatTitle(res)?.takeIf(String::isNotBlank) ?: stringResource(R.string.agents_request_session),
         modifier = Modifier.padding(bottom = 12.dp.dense), source = source.takeIf { it.isNotBlank() },
         expires = if (readOnly) stringResource(R.string.agents_request_handled) else countdown(request.expiresAt, now),
         summary = request.oneLineCardSummary(res), onOpen = onOpen,
@@ -193,7 +193,7 @@ internal fun RequestsDialog(
             }
             itemsIndexed(shown, key = { _, request -> request.id }) { index, request ->
                 JGroupItem(GroupPosition.of(index, shown.size)) {
-                    JRow(request.cardTitle(agentResources()), subtitle = request.sessionTitle ?: stringResource(R.string.agents_request_session), leadingIcon = request.decisionKind.icon,
+                    JRow(request.cardTitle(agentResources()), subtitle = request.chatTitle(agentResources())?.takeIf(String::isNotBlank) ?: stringResource(R.string.agents_request_session), leadingIcon = request.decisionKind.icon,
                         value = if (showHistory) stringResource(R.string.agents_request_handled) else countdown(request.expiresAt, now), onClick = { onOpen(request) })
                     names[request.machineId]?.let { Text(it, Modifier.padding(horizontal = 14.dp.dense, vertical = 4.dp.dense), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink3) }
                     if (request.answerDeliveryState == null) delivery[request.id]?.let { RequestDeliveryStatus(it) }
@@ -232,7 +232,7 @@ internal fun RequestDetail(
                 onVisibilityChanged = { linkVisible = it }, manager = request.manager) { inset ->
                 Column(Modifier.fillMaxSize().padding(bottom = inset).imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp.dense)) {
                     val headline = if (request.isCommandInputPermission) request.cardTitle(agentResources()) else request.headline.text()
-                    JRow(headline, subtitle = request.sessionTitle, leadingIcon = request.decisionKind.icon)
+                    JRow(headline, subtitle = request.chatPath(agentResources()), leadingIcon = request.decisionKind.icon)
                     // The editor below announces "Sending" itself; announcing it here too would say it twice.
                     if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it, live = false) }
                     if (!online && !readOnly && !request.isSupervisorHeld && !request.isTerminalOnly) Text(stringResource(R.string.agents_request_offline), style = PersonaTheme.type.caption, color = PersonaTheme.palette.cautionText)

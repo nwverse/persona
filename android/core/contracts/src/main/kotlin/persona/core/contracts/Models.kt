@@ -1962,6 +1962,8 @@ data class Interaction(
      * and never sent on the wire. Keeps a degraded channel-only outward card fail-closed without a preview payload.
      */
     @kotlinx.serialization.Transient val degradedPreviewChannel: String? = null,
+    /** The bot whose chat asks, as `Session.bot`; on the card since its session may be outside the listed page. */
+    @SerialName("bot") val bot: SessionBot? = null,
 ) {
     /** True when this card is an independent review card (`persona_session_review`). */
     val isSessionReview: Boolean get() = kind == "question" && toolName == SESSION_REVIEW_TOOL
@@ -2007,9 +2009,10 @@ data class Interaction(
      * The agent's name on a card not from Claude Code ("Codex", "a compatible CLI", "DSH", a Paseo provider's "Grok");
      * null for Claude's, and for one that names only Paseo, its engine (a node before #8142 labels every card of Paseo's
      * other providers so): that card reads as one whose agent can't be named (#8143). [fromOtherAgent] says whose card it is.
+     * A bot asks by its own name, whichever agent it runs.
      */
     val agentDisplayName: String?
-        get() = when (agent) {
+        get() = bot?.name?.trim()?.takeIf(String::isNotEmpty) ?: when (agent) {
             "codex" -> "Codex"
             "traex", "traecli", "trae-cli" -> TraeCliDisplayName
             null, "", "claude" -> null

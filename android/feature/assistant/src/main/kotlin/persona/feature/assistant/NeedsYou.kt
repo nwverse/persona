@@ -137,7 +137,7 @@ fun needsYouBySession(rows: List<NeedsYouRow>, sessions: List<Session>, messages
         val card = row.cards.firstOrNull()
         val session = bySession[row.key]
         NeedsYouLine.Agent(row.key, card?.id.orEmpty(), card?.kind ?: "screen", card?.toolName,
-            who = agentName(card?.sessionTitle?.takeIf { card.foldedUnder.isNullOrBlank() }, card?.cwd, session),
+            who = card?.botName(session) ?: agentName(card?.sessionTitle?.takeIf { card.foldedUnder.isNullOrBlank() }, card?.cwd, session),
             what = card?.let {
                 oneLine(
                     if (it.kind == "question" && it.answerInApp != null) it.firstQuestionPrompt() ?: it.headline.shown
@@ -170,7 +170,15 @@ private fun inboxLines(messages: List<NeedsYouMessage>): List<NeedsYouLine> {
 }
 
 /** The conversation's name as the lists show it: its title, else its folder, else blank (the row then reads "Agent", [needsYouWho]). */
-private fun agentName(request: Interaction, session: Session?): String = agentName(request.sessionTitle, request.cwd, session)
+private fun agentName(request: Interaction, session: Session?): String =
+    request.botName(session) ?: agentName(request.sessionTitle, request.cwd, session)
+
+/** A bot's card by the bot, with the chat it asks in unless that is its main one; null for any other card. */
+private fun Interaction.botName(session: Session?): String? {
+    val bot = (bot ?: session?.takeIf { it.key == sessionKey }?.bot)?.takeIf { it.name.isNotBlank() } ?: return null
+    val chat = (sessionTitle ?: session?.takeIf { it.key == sessionKey }?.title)?.trim()?.takeIf { it.isNotEmpty() && it != bot.name && !bot.home }
+    return listOfNotNull(bot.name, chat).joinToString(" · ")
+}
 
 private fun agentName(title: String?, cwd: String?, session: Session?): String =
     title?.trim()?.takeIf { it.isNotEmpty() && it != "Claude Code" }

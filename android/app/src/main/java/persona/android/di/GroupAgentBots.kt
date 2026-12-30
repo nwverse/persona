@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBots
+import persona.core.contracts.api.BotChat
+import persona.core.contracts.api.BotChats
+import persona.core.contracts.api.BotTarget
 
 /**
  * One hub's bots with their computers in the merged lists' ids, so a tap reaches the right hub's chat. The bot's own id
@@ -19,6 +22,20 @@ internal fun AgentBots.inGroup(names: GroupNames): AgentBots {
         override val bots = source.bots.map { list -> list.map { it.copy(machineId = names.machineId(it.machineId)) } }
         override val restored = source.restored
         override suspend fun follow() = source.follow()
+    }
+}
+
+/** The hub's side takes its own computers' ids; what it opens is a chat of the merged lists. */
+internal fun BotChats.inGroup(names: GroupNames): BotChats {
+    if (names.plain) return this
+    val source = this
+    fun raw(target: BotTarget) = target.copy(machineId = names.rawMachine(target.machineId))
+    return object : BotChats {
+        override suspend fun list(target: BotTarget) = source.list(raw(target)).copy(target = target)
+        override suspend fun open(target: BotTarget, chat: BotChat) = names.key(source.open(raw(target), chat))
+        override suspend fun create(target: BotTarget) = names.key(source.create(raw(target)))
+        override suspend fun earlier(target: BotTarget) = source.earlier(raw(target))
+        override suspend fun accepted(target: BotTarget) = source.accepted(raw(target))
     }
 }
 
