@@ -84,7 +84,6 @@ test('retry reads complete pages and skips unchanged snapshots', async () => {
   await plugin.sync()
   await plugin.sync()
   assert.deepEqual(writes, [transcript([first, reply])])
-  assert.throws(() => transcript([{ ...first, truncated: true }]))
   assert.throws(() => transcript([{ ...reply, role: 'system' }]))
 })
 
@@ -160,4 +159,17 @@ test('scoped memory acknowledges only the bound dataset and owner', async () => 
   for (const patch of [{ dataset_id: 'other' }, { project: 'other' }, { scope: 'worker' }, { visibility: 'shared' }]) {
     assert.deepEqual((await plugin.memory('entries', { ...request, ...patch })).entries, [])
   }
+})
+
+test('a truncated reply preserves available text and adjacent turns', async () => {
+  const { plugin, hub, writes } = fixture()
+  const call = hub.call
+  hub.call = async (method, p) => {
+    const page = await call(method, p)
+    if (p.after_seq === 1) page.messages = [{ ...reply, truncated: true }, { ...first, seq: 4, text: 'continue' }]
+    return page
+  }
+  await plugin.sync()
+  assert.deepEqual(writes[0].trim().split('\n').map(line => JSON.parse(line).message.content),
+    [first.text, reply.text, 'continue'])
 })

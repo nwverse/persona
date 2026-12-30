@@ -19,8 +19,8 @@ export function mask(text) {
 }
 
 export function transcript(messages, prepare = text => text) {
-  return messages.map(({ role, text, at, truncated }) => {
-    if (truncated || !['user', 'assistant'].includes(role)) throw Error('Incomplete conversation')
+  return messages.map(({ role, text, at }) => {
+    if (!['user', 'assistant'].includes(role)) throw Error('Invalid message role')
     return JSON.stringify({ type: role, timestamp: at, message: { role, content: prepare(text) } })
   }).join('\n') + '\n'
 }
