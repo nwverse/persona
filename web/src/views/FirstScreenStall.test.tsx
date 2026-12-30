@@ -83,7 +83,7 @@ afterEach(() => {
 });
 
 describe("first-screen stall retry", () => {
-  it("turns the connection pill into a manual reload action only after 15 seconds", () => {
+  it("turns the connection pill into a manual reload action only after 15 seconds", async () => {
     act(() => {
       root.render(<Harness navigationKey="/persona" />);
     });
@@ -92,6 +92,7 @@ describe("first-screen stall retry", () => {
     act(() => { vi.advanceTimersByTime(14_999); });
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
     act(() => { vi.advanceTimersByTime(1); });
+    await act(async () => { await Promise.resolve(); });
 
     const retry = host.querySelector("[data-first-screen-stall]");
     expect(retry?.getAttribute("data-phase")).toBe("ws_not_open");

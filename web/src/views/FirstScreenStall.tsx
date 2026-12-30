@@ -16,7 +16,6 @@ import {
   subscribeFirstScreenStall,
   type FirstScreenPhase,
 } from "../lib/first-screen-watchdog";
-import { sharedDiagnosticReportQueue } from "../lib/diagnostic-report-queue";
 
 function subscribeSocket(listener: () => void): () => void {
   const offHello = onAppSocket(() => listener());
@@ -63,10 +62,12 @@ export function useFirstScreenWatchdog({
     visible: typeof document === "undefined" || document.visibilityState === "visible",
     onStall: (phase, id) => {
       publishFirstScreenStall({ navigationID: id, phase });
-      sharedDiagnosticReportQueue().enqueue(
-        { reason: "first_screen_stall", phase, nav_id: id },
-        `first_screen_stall:${id}`,
-      );
+      void import("../lib/diagnostic-report-queue").then((m) => {
+        m.sharedDiagnosticReportQueue().enqueue(
+          { reason: "first_screen_stall", phase, nav_id: id },
+          `first_screen_stall:${id}`,
+        );
+      });
     },
   }));
 
