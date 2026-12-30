@@ -10,8 +10,6 @@ import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
 import {
   firstScreenStallSnapshot,
-  noteFirstScreenContent,
-  setFirstScreenNavigation,
   subscribeFirstScreenStall,
 } from "./lib/first-screen-watchdog";
 import { PerAssistant } from "./views/PerAssistant";
@@ -570,7 +568,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);
   const pageHref = href(route);
-  setFirstScreenNavigation(pageHref, loaded);
   const firstScreenStall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
   useEffect(() => {
     void import("./views/FirstScreenStall").then((m) => m.startFirstScreenController());
@@ -1189,8 +1186,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             <ConnectionPill />
           </div>
         </Collapse>
-        <div className="relative min-h-0 flex-1">
-          <PageBoundary page={pageHref}><Suspense fallback={<PageLoading />}><div key={pageHref} ref={(node) => { if (node) noteFirstScreenContent(pageHref); }} className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
+        <div className="relative min-h-0 flex-1" data-first-screen-route={pageHref} data-critical-ready={loaded}>
+          <PageBoundary page={pageHref}><Suspense fallback={<PageLoading />}><div key={pageHref} data-first-screen-content="" className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}

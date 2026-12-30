@@ -24,25 +24,6 @@ export interface FirstScreenStallState {
   phase: FirstScreenPhase;
 }
 
-/** Updated by the Shell render and content ref; the async controller polls this small bridge. */
-export const firstScreenInput = {
-  navigationKey: "",
-  committedKey: "",
-  criticalDataReady: false,
-};
-
-export function setFirstScreenNavigation(navigationKey: string, criticalDataReady: boolean): void {
-  if (firstScreenInput.navigationKey !== navigationKey) {
-    firstScreenInput.navigationKey = navigationKey;
-    firstScreenInput.committedKey = "";
-  }
-  firstScreenInput.criticalDataReady = criticalDataReady;
-}
-
-export function noteFirstScreenContent(navigationKey: string): void {
-  firstScreenInput.committedKey = navigationKey;
-}
-
 let currentStall: FirstScreenStallState | null = null;
 const stallListeners = new Set<() => void>();
 

@@ -1,7 +1,6 @@
 import { appSocketReady, isOpen } from "../lib/store";
 import {
   clearFirstScreenStall,
-  firstScreenInput,
   publishFirstScreenStall,
 } from "../lib/first-screen-watchdog";
 import { FirstScreenWatchdog, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
@@ -12,11 +11,12 @@ let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
 
 function sync(): void {
-  const input = firstScreenInput;
-  if (navigationKey !== input.navigationKey) {
+  const host = document.querySelector<HTMLElement>("[data-first-screen-route]");
+  const routeKey = host?.dataset.firstScreenRoute ?? "";
+  if (navigationKey !== routeKey) {
     watchdog?.dispose();
     clearFirstScreenStall();
-    navigationKey = input.navigationKey;
+    navigationKey = routeKey;
     watchdog = new FirstScreenWatchdog({
       navigationId: newAnonymousNavigationID(),
       visible: document.visibilityState === "visible",
@@ -33,10 +33,10 @@ function sync(): void {
   }
   watchdog?.setVisible(document.visibilityState === "visible");
   watchdog?.update({
-    routeReady: input.committedKey === input.navigationKey && input.navigationKey !== "",
+    routeReady: Boolean(host?.querySelector("[data-first-screen-content]")),
     socketOpen: isOpen(),
     helloReceived: appSocketReady(),
-    criticalDataReady: input.criticalDataReady,
+    criticalDataReady: host?.dataset.criticalReady === "true",
   });
 }
 
