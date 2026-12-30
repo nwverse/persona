@@ -142,7 +142,7 @@ func TestUsageAnswerGivesNoPrivateNamesAway(t *testing.T) {
 		direct: &DirectUsageSource{extension: "example-usage", contribution: "team_pool", name: "Team usage"}}}
 	d.usageGW.state[direct] = &gatewayState{okAt: now, samples: []proto.UsageAccount{sample("acct-direct", 10, true)}}
 	d.usageGW.state["src-1"] = &gatewayState{okAt: now, samples: []proto.UsageAccount{sample("acct-1", 20, false)}, inventory: []proto.GatewayAccount{
-		{AccountID: "acct-1", Provider: "claude", Status: "active", Schedulable: true, ModelAvailability: models("gateway.example.com/claude-opus-5-6", "opus", "claude-opus-5-6", direct, "me@example.com", "192.0.2.7:8080", "2001:db8::7", "gateway:8080")},
+		{AccountID: "acct-1", Provider: "claude", Status: "active", Schedulable: true, ModelAvailability: models("gateway.example.com/claude-opus-5-6", "opus", "claude-opus-5-6", direct, "me@example.com", "192.0.2.7:8080", "192.0.2.7:7", "2001:db8::7", "[2001:db8::7]:7", "gateway:8080")},
 		{AccountID: "acct-2", Provider: "claude", Status: "active", Schedulable: true, ModelAvailability: models("192.0.2.7:8080", "https://gateway.example.com/claude-opus-5-6")},
 	}}
 	d.usageGW.mu.Unlock()

@@ -53,10 +53,13 @@ func PublicModelName(name string) string {
 	return name
 }
 
-// isNetworkAddress reports whether name is an IP address or a host with a port. A port has at least two digits here: a
-// model's version ends in one ("claude-v2:1").
+// isNetworkAddress reports whether name is an IP address, with any port or none, or a host with a port. A host's port has
+// at least two digits here: a model's version ends in one ("claude-v2:1").
 func isNetworkAddress(name string) bool {
 	if _, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
+		return true
+	}
+	if _, err := netip.ParseAddrPort(name); err == nil {
 		return true
 	}
 	_, port, err := net.SplitHostPort(name)
