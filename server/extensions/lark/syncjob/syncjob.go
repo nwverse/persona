@@ -52,7 +52,7 @@ type Tokens interface {
 
 // Sync is the extension's one sync.
 type Sync struct {
-	SiteConfig *syncread.SiteConfig // set once at initialization, before starting the scheduler
+	siteConfig *syncread.SiteConfig // set once at initialization, before starting the scheduler
 	tokens     Tokens
 	now        func() time.Time
 	host       Host
@@ -66,6 +66,10 @@ type Sync struct {
 func New(tokens Tokens, now func() time.Time) *Sync {
 	return &Sync{tokens: tokens, now: now, readers: map[string]*syncread.Syncer{}}
 }
+
+// ConfigureSites copies the extension settings before the scheduler starts.
+// An empty configuration disables document access even if the process inherits site variables.
+func (s *Sync) ConfigureSites(cfg syncread.SiteConfig) { s.siteConfig = &cfg }
 
 // Use is called once, before anything else.
 func (s *Sync) Use(host Host) { s.host, s.store = host, syncstore.New(host, s.now) }
@@ -166,7 +170,7 @@ func (s *Sync) run(ctx context.Context, a syncstore.Account, run syncstore.Run, 
 		return err
 	}
 	b := binding(a)
-	b.SiteConfig = s.SiteConfig
+	b.SiteConfig = s.siteConfig
 	b.Mode, b.Budget = mode, syncrun.FullBudget
 	if mode == syncread.ModeIM {
 		b.Budget = syncrun.IMBudget

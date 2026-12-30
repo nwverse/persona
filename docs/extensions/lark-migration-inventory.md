@@ -389,7 +389,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L03 | extensions/lark/syncstore/copy.go | Size.Cursor, Size.Index, Size.Row, Size.Seq, Size.Fits | Measure a sync before it is copied. |
 | B-L03 | extensions/lark/syncstore/copy.go | Digest.Cursor, Digest.Index, Digest.Row, Digest.Seq, Digest.Holds, Digest.String | Tell whether two stores hold the same. |
 | B-L03 | extensions/lark/syncstore/copy.go | Store.Fill, filler.Cursor, filler.Index, filler.Row, filler.Seq, Store.Read, Store.SetAccounts | Take in a whole sync, give it back, and set the accounts to read. |
-| B-L03 | extensions/lark/syncjob/syncjob.go | New, Sync.Use, Sync.Loop, Sync.Tick, Sync.Handler | Run the due accounts, push documents and answer the knowledge base. |
+| B-L03 | extensions/lark/syncjob/syncjob.go | New, Sync.Use, Sync.ConfigureSites, Sync.Loop, Sync.Tick, Sync.Handler | Run the due accounts, push documents and answer the knowledge base. |
 | B-L03 | extensions/lark/syncstore/syncstoretest/syncstoretest.go | New, Records.StorageRequest, Records.RecordsGet, Records.RecordsScan, Records.RecordsCommit, Records.Put | Used by tests only. |
 | B-L03 | larksync/service_store.go | runStore.Cursors, runStore.Index, runStore.OutboxAfter, runStore.Commit | Give a run its binding's part of the hub's tables. |
 | B-L03 | extensions/lark/syncstore/syncstore.go | New, Store.For, account.Cursors, account.Index, account.OutboxAfter, account.Commit, Store.OutboxAfter, Store.Page, Store.Forget, Store.Prune | One store per process, and each account's part of it. A run over the commit limits goes through a journal. |

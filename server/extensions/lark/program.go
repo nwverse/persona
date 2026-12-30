@@ -39,8 +39,8 @@ func program(tokens *tokenSource) ext.Program {
 		if err := tokens.start(ctx, init, hub); err != nil {
 			return nil, err
 		}
-		sync.SiteConfig = siteConfig(init)
 		sync.Use(hub)
+		sync.ConfigureSites(*siteConfig(init))
 		go sync.Loop(ctx)
 		return nil, nil
 	}, Namespaces: map[string]ext.Handler{tokensNamespace: tokens.handler(), ext.ConnectorNamespace: sync.Handler()}, UI: map[string]ext.Page{
