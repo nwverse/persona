@@ -7,7 +7,6 @@ import {
 } from "react";
 import { appSocketReady, isOpen, onAppSocket, onAppSocketOpen } from "../lib/store";
 import {
-  FirstScreenWatchdog,
   clearFirstScreenStall,
   firstScreenPhase,
   firstScreenStallSnapshot,
@@ -16,6 +15,7 @@ import {
   subscribeFirstScreenStall,
   type FirstScreenPhase,
 } from "../lib/first-screen-watchdog";
+import type { FirstScreenWatchdog } from "../lib/first-screen-watchdog-engine";
 
 function subscribeSocket(listener: () => void): () => void {
   const offHello = onAppSocket(() => listener());
@@ -57,43 +57,60 @@ export function useFirstScreenWatchdog({
     if (node) setCommittedNavigation(navigationID);
   }, [navigationID]);
 
-  const [watchdog] = useState(() => new FirstScreenWatchdog({
-    navigationId: navigationID,
-    visible: typeof document === "undefined" || document.visibilityState === "visible",
-    onStall: (phase, id) => {
-      publishFirstScreenStall({ navigationID: id, phase });
-      void import("../lib/diagnostic-report-queue").then((m) => {
-        m.sharedDiagnosticReportQueue().enqueue(
-          { reason: "first_screen_stall", phase, nav_id: id },
-          `first_screen_stall:${id}`,
-        );
-      });
-    },
-  }));
+  const watchdogRef = useRef<FirstScreenWatchdog | null>(null);
+  const latestReadiness = useRef({ navigationID, routeReady: false, socketOpen: false, helloReceived: false, criticalDataReady });
+  const previousNavigation = useRef(navigationID);
 
   const socket = useSyncExternalStore(subscribeSocket, socketSnapshot, socketSnapshot);
   const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
   const socketOpen = socket.startsWith("open:");
   const helloReceived = socket.endsWith(":hello");
   const routeReady = committedNavigation === navigationID;
+  const readiness = { navigationID, routeReady, socketOpen, helloReceived, criticalDataReady };
+  latestReadiness.current = readiness;
 
   useLayoutEffect(() => {
-    const onVisibility = () => watchdog.setVisible(document.visibilityState === "visible");
-    watchdog.setVisible(document.visibilityState === "visible");
-    document.addEventListener("visibilitychange", onVisibility);
+    let live = true;
+    void import("../lib/first-screen-watchdog-engine").then(({ FirstScreenWatchdog: Engine }) => {
+      if (!live) return;
+      const watchdog = new Engine({
+        navigationId: latestReadiness.current.navigationID,
+        visible: document.visibilityState === "visible",
+        onStall: (phase, id) => {
+          publishFirstScreenStall({ navigationID: id, phase });
+          void import("../lib/diagnostic-report-queue").then((m) => {
+            m.sharedDiagnosticReportQueue().enqueue(
+              { reason: "first_screen_stall", phase, nav_id: id },
+              `first_screen_stall:${id}`,
+            );
+          });
+        },
+      });
+      watchdogRef.current = watchdog;
+      watchdog.update(latestReadiness.current);
+    });
     return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      watchdog.setVisible(false);
+      live = false;
+      watchdogRef.current?.setVisible(false);
+      watchdogRef.current = null;
     };
-  }, [watchdog]);
+  }, []);
 
   useLayoutEffect(() => {
-    clearFirstScreenStall();
-    watchdog.setNavigation(navigationID);
-    const readiness = { routeReady, socketOpen, helloReceived, criticalDataReady };
-    watchdog.update(readiness);
-    if (firstScreenPhase(readiness) === null) clearFirstScreenStall(navigationID);
-  }, [watchdog, navigationID, routeReady, socketOpen, helloReceived, criticalDataReady]);
+    const onVisibility = () => watchdogRef.current?.setVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (previousNavigation.current !== navigationID) {
+      previousNavigation.current = navigationID;
+      clearFirstScreenStall();
+    }
+    watchdogRef.current?.setNavigation(navigationID);
+    watchdogRef.current?.update({ routeReady, socketOpen, helloReceived, criticalDataReady });
+    if (firstScreenPhase({ routeReady, socketOpen, helloReceived, criticalDataReady }) === null) clearFirstScreenStall(navigationID);
+  }, [navigationID, routeReady, socketOpen, helloReceived, criticalDataReady]);
 
   return {
     navigationID,
