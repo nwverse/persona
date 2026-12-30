@@ -45,8 +45,14 @@ export function adapter(config, hub, data, open = official) {
 
   async function memory(method, p) {
     const entries = []
+    const page = { entries, tagged: true, has_more: false }
+    if (p.contract_version != null) {
+      if (p.contract_version !== 2 || p.dataset_id !== trial) return page
+      Object.assign(page, { contract_version: 2, dataset_id: trial })
+      if (p.scope !== 'owner' || p.visibility !== 'private' || p.project !== project) return page
+    }
     if (method === 'entries' && p.contribution === 'hindsight-memory' && !p.after && p.caller_scene === 'owner_leader' &&
-        !p.space && !p.all_shared_projects && p.projects?.length === 1 && p.projects[0] === project && await allowed()) {
+        (!p.space || p.space === 'main') && !p.all_shared_projects && p.projects?.length === 1 && p.projects[0] === project && await allowed()) {
       const api = await engine()
       const text = await api.context(p.query)
       if (text) entries.push({
@@ -54,7 +60,7 @@ export function adapter(config, hub, data, open = official) {
         standing: !p.query, status: 'active', where: { mode: 'limited', places: [{ kind: 'task', id: conversation }] },
       })
     }
-    return { entries, tagged: true, has_more: false }
+    return page
   }
 
   async function tool(method, p) {

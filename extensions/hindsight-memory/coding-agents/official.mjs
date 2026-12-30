@@ -38,7 +38,7 @@ export async function official({ data, endpoint, project, conversation, trial, m
   const tags = ['project:' + hash(project)]
   await mkdir(cwd, { recursive: true, mode: 0o700 })
   await writeFile(env.HINDSIGHT_CONFIG, JSON.stringify({
-    serverMode: 'self-hosted', apiUrl: endpoint, bankId, retainTags: tags, recallTags: tags,
+    serverMode: 'self-hosted', apiUrl: endpoint, bankId, retainTags: tags,
     sessionContext: model ? ['mental_model:' + model] : [], autoInject: 'recall', autoInjectEveryTurns: 1,
     recallOptions: { types: ['world', 'experience', 'observation'] },
     manageBankConfig: false, sessionsApi: false, gitIngest: 'none', autoSeed: false,

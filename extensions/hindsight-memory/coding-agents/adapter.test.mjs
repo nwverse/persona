@@ -124,3 +124,18 @@ test('offline official hook leaves only masked input and reports failure', async
   const saved = await readFile(join(cwd, file), 'utf8')
   assert.ok(saved.includes('[key]') && !saved.includes('example'))
 })
+
+test('scoped memory acknowledges only the bound dataset and owner', async () => {
+  const { plugin } = fixture()
+  const request = {
+    ...query, contract_version: 2, dataset_id: config.trial, scope: 'owner', space: 'main',
+    visibility: 'private', project: 'work', query: 'why',
+  }
+  const page = await plugin.memory('entries', request)
+  assert.equal(page.contract_version, 2)
+  assert.equal(page.dataset_id, config.trial)
+  assert.equal(page.entries[0].text, 'why')
+  for (const patch of [{ dataset_id: 'other' }, { project: 'other' }, { scope: 'worker' }, { visibility: 'shared' }]) {
+    assert.deepEqual((await plugin.memory('entries', { ...request, ...patch })).entries, [])
+  }
+})

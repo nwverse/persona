@@ -16,6 +16,9 @@ and its single-owner leader conversation. Set `since` to the RFC 3339 start of t
 authorized history. Use a fresh trial and directory if the authorization changes.
 The bank name is `persona-trial-<trial>-<project digest>`. The project digest is
 the first 24 hexadecimal characters of the SHA-256 hash of the UTF-8 slug.
+Keep each bank exclusive to its authorized project. Reads cover all sources in
+that bank, including separately retained rule documents. For a primary engine,
+use the trial ID as the dataset and allow scoped query sharing.
 The optional `model` names an existing mental model for official session context.
 
 - Every minute, check the bound conversation including archived history. On change,
