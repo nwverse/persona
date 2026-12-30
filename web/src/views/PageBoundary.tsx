@@ -41,7 +41,7 @@ export class PageBoundary extends Component<{
     const chunk = isChunkError(error);
     return (
       <div className="flex h-full min-h-0 flex-col">
-        {(error || stalled) && (
+        {(this.state.error || this.props.stalledPhase) && (
           <div
             role={error ? "alert" : "status"}
             data-first-screen-stall={stalled ? "" : undefined}
