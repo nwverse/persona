@@ -237,6 +237,8 @@ func startBenchEnv(b *testing.B, runningCodex bool) (context.Context, *rpc.Peer,
 	}
 	// Wait until daemon threads (if any) are loaded and associated at least once.
 	deadline := time.Now().Add(10 * time.Second)
+	pollTick := time.NewTicker(25 * time.Millisecond)
+	defer pollTick.Stop()
 	for {
 		var listRes struct {
 			Sessions []proto.Session `json:"sessions"`
@@ -259,7 +261,7 @@ func startBenchEnv(b *testing.B, runningCodex bool) (context.Context, *rpc.Peer,
 		if time.Now().After(deadline) {
 			b.Fatalf("timed out waiting for %d associated Codex sessions, got %d", len(threads), associated)
 		}
-		time.Sleep(25 * time.Millisecond)
+		<-pollTick.C
 	}
 	return ctx, hub, bh, home, wsDirs
 }

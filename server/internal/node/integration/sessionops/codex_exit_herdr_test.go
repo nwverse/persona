@@ -984,9 +984,19 @@ func TestCodexExitReleasePhonePlanSurvivesTurnCompletedAndReleasesOnSettle(t *te
 		t.Fatal("phone plan confirmation card did not reach interaction.create")
 	}
 
-	// Drive sessions.list past the exit-release retry window while the phone plan card is still pending:
+	// Wait across the exit-release retry window while the phone plan card is still pending:
 	// exit cleanup MUST NOT dismiss the phone plan or unsubscribe the thread prematurely.
-	time.Sleep(350 * time.Millisecond)
+	// Drain any earlier unsubscribe notifications first, then select on srv.unsubCh vs a bounded timer.
+	for len(srv.unsubCh) > 0 {
+		<-srv.unsubCh
+	}
+	holdTimer := time.NewTimer(350 * time.Millisecond)
+	defer holdTimer.Stop()
+	select {
+	case <-srv.unsubCh:
+		t.Fatal("thread unsubscribed while post-exit phone plan was still pending")
+	case <-holdTimer.C:
+	}
 	n.must("sessions.list", map[string]any{})
 	if dismissed := len(n.events("interaction.dismiss")); dismissed != 0 {
 		t.Fatalf("pending post-exit phone plan was dismissed prematurely (%d dismiss events)", dismissed)
