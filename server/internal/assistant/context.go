@@ -84,7 +84,6 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	leaderDirect := !background && !direct && s.leaderDirectOn(ctx, p.SessionID)
 	snapshot := ""
 	var revision int64
-	var injectedMemories []proto.TurnMemoryInjection
 	cleanRound := s.schedule().CleanRoundSession(p.SessionID)
 	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
@@ -113,7 +112,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
 		contextbudget.Step(ctx, "memory")
-		snapshot = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown, &injectedMemories)
+		snapshot = s.longContext(ctx, p, snapshot, dedup, direct || leaderDirect, !background && mainKnown)
 	}
 	s.beginRecallTurn(ctx, p, dedup)
 	contextbudget.Step(ctx, "directions")
@@ -162,9 +161,6 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
-	if assistantsettings.BoolOn(s.settings(ctx).MemoryTurnDisplay) {
-		res.MemoryInjections = memoryapp.ProjectTurnMemoryInjections(injectedMemories)
-	}
 	return res
 }
 

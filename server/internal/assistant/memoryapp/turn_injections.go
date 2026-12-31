@@ -20,8 +20,6 @@ import (
 
 const (
 	turnMemorySummaryMaxRunes = 220
-	turnMemoryMatchBefore     = 15 * time.Second
-	turnMemoryMatchAfter      = 3 * time.Minute
 	sessionMethodItems        = "session.items"
 	sessionMethodItem         = "session.item"
 )
@@ -152,13 +150,6 @@ func sanitizeRecordTurnMemoryInjections(items proto.TurnMemoryInjections) proto.
 	return out
 }
 
-// ProjectTurnMemoryInjections filters turn memory entries down to items backed by
-// reliable provenance for UI display. Legacy content summaries and source-only
-// records lack verifiable provenance and are hidden without affecting chat text.
-func ProjectTurnMemoryInjections(proto.TurnMemoryInjections) proto.TurnMemoryInjections {
-	return nil
-}
-
 // TurnQueryHash produces a deterministic normalized digest of a user's turn text
 // so historical transcripts from older nodes (without client_msg_id) can still match
 // their recorded turn memory injections without persisting raw user text.
@@ -247,19 +238,6 @@ func ProjectSessionReadTurnMemory(ctx context.Context, store any, enabled func(c
 	return overlayTurnMemoryList(ctx, store, on && !req.UserInputs && !strict, convID, respRaw)
 }
 
-// OverlayTurnMemoryInjections strips any upstream-attached turn memory capsules
-// and projects eligible persisted records onto a session.items response.
-// Disabling memory_turn_display never bypasses stripping of legacy summaries.
-func OverlayTurnMemoryInjections(ctx context.Context, store any, enabled bool, conversationID string, reqRaw, respRaw json.RawMessage) json.RawMessage {
-	if len(respRaw) == 0 {
-		return respRaw
-	}
-	var req sessionItemsReq
-	_ = json.Unmarshal(reqRaw, &req)
-	canProject := enabled && conversationID != "" && req.SessionID != "" && !req.UserInputs && !req.Strict && !req.StrictRead
-	return overlayTurnMemoryList(ctx, store, canProject, conversationID, respRaw)
-}
-
 func stripItemsListMemoryInjections(respRaw json.RawMessage) (map[string]json.RawMessage, []json.RawMessage, bool, bool) {
 	var doc map[string]json.RawMessage
 	if json.Unmarshal(respRaw, &doc) != nil || doc == nil {
@@ -290,47 +268,15 @@ func stripItemsListMemoryInjections(respRaw json.RawMessage) (map[string]json.Ra
 	return doc, rawList, itemsStripped, turnOriginStripped
 }
 
-func overlaySingleTurnMemoryItem(ctx context.Context, store any, canProject bool, conversationID string, respRaw json.RawMessage) json.RawMessage {
+func overlaySingleTurnMemoryItem(_ context.Context, _ any, canProject bool, _ string, respRaw json.RawMessage) json.RawMessage {
 	if !canProject && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
 		return respRaw
 	}
 	strippedRaw, _ := proto.StripItemMemoryInjectionsJSON(respRaw)
-	if !canProject || conversationID == "" {
-		return strippedRaw
-	}
-	st, ok := store.(TurnMemoryStore)
-	if !ok || st == nil {
-		return strippedRaw
-	}
-	var item proto.Item
-	if json.Unmarshal(strippedRaw, &item) != nil || !eligibleTurnMemoryItem(item) {
-		return strippedRaw
-	}
-	records, err := st.ListTurnMemoryInjections(ctx, conversationID, 200)
-	if err != nil || len(records) == 0 {
-		return strippedRaw
-	}
-	one := []proto.Item{item}
-	if !ApplyTurnMemoryRecords(one, records) || len(one[0].MemoryInjections) == 0 {
-		return strippedRaw
-	}
-	var obj map[string]json.RawMessage
-	if json.Unmarshal(strippedRaw, &obj) != nil || obj == nil {
-		return strippedRaw
-	}
-	enc, err := json.Marshal(one[0].MemoryInjections)
-	if err != nil {
-		return strippedRaw
-	}
-	obj["memory_injections"] = enc
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return strippedRaw
-	}
-	return out
+	return strippedRaw
 }
 
-func overlayTurnMemoryList(ctx context.Context, store any, canProject bool, conversationID string, respRaw json.RawMessage) json.RawMessage {
+func overlayTurnMemoryList(_ context.Context, _ any, canProject bool, _ string, respRaw json.RawMessage) json.RawMessage {
 	if !canProject && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
 		return respRaw
 	}
@@ -355,128 +301,5 @@ func overlayTurnMemoryList(ctx context.Context, store any, canProject bool, conv
 		}
 		return out
 	}
-	if len(rawList) == 0 || !canProject || conversationID == "" {
-		return finish(itemsStripped)
-	}
-	st, ok := store.(TurnMemoryStore)
-	if !ok || st == nil {
-		return finish(itemsStripped)
-	}
-	items := make([]proto.Item, len(rawList))
-	hasEligibleUser := false
-	for i, elem := range rawList {
-		if json.Unmarshal(elem, &items[i]) == nil && eligibleTurnMemoryItem(items[i]) {
-			hasEligibleUser = true
-		}
-	}
-	if !hasEligibleUser {
-		return finish(itemsStripped)
-	}
-	records, err := st.ListTurnMemoryInjections(ctx, conversationID, 200)
-	if err != nil || len(records) == 0 {
-		return finish(itemsStripped)
-	}
-	if !ApplyTurnMemoryRecords(items, records) {
-		return finish(itemsStripped)
-	}
-	projected := false
-	for i, it := range items {
-		if len(it.MemoryInjections) == 0 {
-			continue
-		}
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(rawList[i], &obj) != nil || obj == nil {
-			continue
-		}
-		enc, err := json.Marshal(it.MemoryInjections)
-		if err != nil {
-			continue
-		}
-		obj["memory_injections"] = enc
-		if elem, err := json.Marshal(obj); err == nil {
-			rawList[i] = elem
-			projected = true
-		}
-	}
-	return finish(itemsStripped || projected)
-}
-
-func eligibleTurnMemoryItem(it proto.Item) bool {
-	return it.Role == "user" && it.Kind == proto.KindText && !it.Withdrawn && it.Injected == nil && it.Source == nil && len(it.MemoryInjections) == 0
-}
-
-// ApplyTurnMemoryRecords strips any pre-attached memory capsules from items and
-// matches only provenance-backed recorded turn injections onto eligible user items.
-// Legacy records without reliable provenance are hidden without mutating records or text.
-func ApplyTurnMemoryRecords(items []proto.Item, records []proto.TurnMemoryRecord) bool {
-	if len(items) == 0 {
-		return false
-	}
-	changed := false
-	for i := range items {
-		if len(items[i].MemoryInjections) > 0 {
-			items[i].MemoryInjections = nil
-			changed = true
-		}
-	}
-	if len(records) == 0 {
-		return changed
-	}
-	projected := make([]proto.TurnMemoryInjections, len(records))
-	used := make([]bool, len(records))
-	byClient := make(map[string]int, len(records))
-	hasProjectable := false
-	for i, r := range records {
-		p := ProjectTurnMemoryInjections(r.Items)
-		if len(p) == 0 {
-			continue
-		}
-		projected[i] = p
-		hasProjectable = true
-		if r.ClientMsgID != "" {
-			byClient[r.ClientMsgID.String()] = i
-		}
-	}
-	if !hasProjectable {
-		return changed
-	}
-	// Pass 1: exact ClientMsgID match (preferred, immune to duplicate wording).
-	for i := range items {
-		if !eligibleTurnMemoryItem(items[i]) || items[i].ClientMsgID == "" {
-			continue
-		}
-		idx, ok := byClient[items[i].ClientMsgID]
-		if !ok || used[idx] {
-			continue
-		}
-		items[i].MemoryInjections = projected[idx]
-		used[idx] = true
-		changed = true
-	}
-	// Pass 2: fallback match by normalized query hash + delivery timestamp window.
-	for i := range items {
-		if !eligibleTurnMemoryItem(items[i]) {
-			continue
-		}
-		h := TurnQueryHash(items[i].Text)
-		if h == "" {
-			continue
-		}
-		for idx, r := range records {
-			if used[idx] || len(projected[idx]) == 0 || r.QueryHash == "" || r.QueryHash != h {
-				continue
-			}
-			if !items[i].TS.IsZero() && !r.DeliveredAt.IsZero() {
-				delta := items[i].TS.Sub(r.DeliveredAt)
-				if delta < -turnMemoryMatchBefore || delta > turnMemoryMatchAfter {
-					continue
-				}
-			}
-			items[i].MemoryInjections = projected[idx]
-			used[idx] = true
-			changed = true
-			break
-		}
-	}
-	return changed
+	return finish(itemsStripped)
 }

@@ -122,6 +122,13 @@ func TestClassifyInjectionSourceNeutralExtensionLabel(t *testing.T) {
 	}
 }
 
+// overlayTurnMemoryInjections is the test-only equivalent of the retired
+// OverlayTurnMemoryInjections wrapper: it drives the production session read
+// projection with a fixed conversation resolution.
+func overlayTurnMemoryInjections(ctx context.Context, st *fakeTurnMemoryStore, enabled bool, conversationID string, reqRaw, respRaw json.RawMessage) json.RawMessage {
+	return ProjectSessionReadTurnMemory(ctx, st, func(context.Context) bool { return enabled }, func(context.Context, string) string { return conversationID }, sessionMethodItems, reqRaw, respRaw)
+}
+
 func TestOverlayTurnMemoryInjectionsToggleAndMatching(t *testing.T) {
 	ctx := context.Background()
 	st := &fakeTurnMemoryStore{}
@@ -161,7 +168,7 @@ func TestOverlayTurnMemoryInjectionsToggleAndMatching(t *testing.T) {
 	})
 
 	// Disabled switch on clean payload: zero DB reads and exact passthrough.
-	disabledClean := OverlayTurnMemoryInjections(ctx, st, false, "conv-root", reqRaw, cleanRespRaw)
+	disabledClean := overlayTurnMemoryInjections(ctx, st, false, "conv-root", reqRaw, cleanRespRaw)
 	if st.listCalls != 0 || string(disabledClean) != string(cleanRespRaw) {
 		t.Fatalf("disabled clean overlay read DB (%d) or mutated payload", st.listCalls)
 	}
@@ -175,7 +182,7 @@ func TestOverlayTurnMemoryInjectionsToggleAndMatching(t *testing.T) {
 		},
 		"history": "h1",
 	})
-	disabledStripped := OverlayTurnMemoryInjections(ctx, st, false, "conv-root", reqRaw, dirtyRespRaw)
+	disabledStripped := overlayTurnMemoryInjections(ctx, st, false, "conv-root", reqRaw, dirtyRespRaw)
 	if st.listCalls != 0 {
 		t.Fatalf("disabled dirty overlay read DB (%d), want 0", st.listCalls)
 	}
@@ -198,8 +205,13 @@ func TestOverlayTurnMemoryInjectionsToggleAndMatching(t *testing.T) {
 		t.Fatalf("stripping altered conversation text: %+v", doc.Items)
 	}
 
-	// Enabled switch: strips upstream capsules first and hides legacy records without reliable provenance (no backfill).
-	enabledOut := OverlayTurnMemoryInjections(ctx, st, true, "conv-root", reqRaw, dirtyRespRaw)
+	// Enabled switch: stripping runs unconditionally, but the historical lookup and
+	// backfill were removed; the read path must never query the store.
+	st.listCalls = 0
+	enabledOut := overlayTurnMemoryInjections(ctx, st, true, "conv-root", reqRaw, dirtyRespRaw)
+	if st.listCalls != 0 {
+		t.Fatalf("enabled overlay queried the store %d times, want 0", st.listCalls)
+	}
 	doc = struct {
 		Items   []proto.Item `json:"items"`
 		History string       `json:"history"`
@@ -369,26 +381,18 @@ func TestProjectSessionReadTurnMemoryAcrossSingleListWindowArchivedAndDirect(t *
 		if !enabled && (resolveCalls != 0 || st.listCalls != 0) {
 			t.Fatalf("disabled read path hit resolver (%d) or DB (%d)", resolveCalls, st.listCalls)
 		}
+		if enabled && st.listCalls != 0 {
+			t.Fatalf("enabled read path queried DB %d times, want 0", st.listCalls)
+		}
 	}
 
-	// Live display projection must never expose summaries or unprovenanced rows.
-	if got := ProjectTurnMemoryInjections(legacyItems); len(got) != 0 {
-		t.Fatalf("ProjectTurnMemoryInjections leaked legacy summary: %+v", got)
-	}
-	if got := ProjectTurnMemoryInjections(proto.TurnMemoryInjections{{Source: proto.MemoryInjectionSourceLocalKB}}); len(got) != 0 {
-		t.Fatalf("ProjectTurnMemoryInjections exposed unprovenanced row: %+v", got)
-	}
-
-	// Direct ApplyTurnMemoryRecords strips pre-attached capsules and hides legacy DB rows.
-	directItems := []proto.Item{{ID: "u1#0", Seq: 1, TS: now, Role: "user", Kind: proto.KindText, ClientMsgID: "c1", Text: "check deploy checklist", MemoryInjections: legacyItems}}
-	if !ApplyTurnMemoryRecords(directItems, st.records) {
-		t.Fatal("ApplyTurnMemoryRecords did not report stripping pre-attached capsule")
-	}
-	if len(directItems[0].MemoryInjections) != 0 || directItems[0].Text != "check deploy checklist" {
-		t.Fatalf("ApplyTurnMemoryRecords leaked capsule or altered text: %+v", directItems[0])
+	// The retired historical backfill never projected anything; the production read
+	// path strips upstream capsules and must not query the store even when enabled.
+	if st.listCalls != 0 {
+		t.Fatalf("read path queried store %d times, want 0", st.listCalls)
 	}
 	if st.records[0].Items[0].Summary != legacySummary {
-		t.Fatalf("ApplyTurnMemoryRecords mutated legacy store record: %+v", st.records[0])
+		t.Fatalf("read path mutated legacy store record: %+v", st.records[0])
 	}
 }
 
@@ -737,11 +741,6 @@ func TestTurnMemoryRecordAndLiveProjectionRapid(t *testing.T) {
 			}
 		}
 
-		// Live display projection must never carry content summaries, raw text, or paths.
-		if live := ProjectTurnMemoryInjections(injected); len(live) != 0 {
-			rt.Fatalf("ProjectTurnMemoryInjections emitted items without reliable provenance: %+v", live)
-		}
-
 		// Persisting even polluted caller-supplied items strips summaries and closes source labels.
 		polluted := make(proto.TurnMemoryInjections, len(injected))
 		for i, item := range injected {
@@ -769,4 +768,11 @@ func TestTurnMemoryRecordAndLiveProjectionRapid(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Test-only wrapper around MainFactsWithInjections. Production callers render
+// via kbtools.Component.MainFacts, which owns the same projection.
+func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
+	section, sent, _ := MainFactsWithInjections(entries, lang, dedup, norm)
+	return section, sent
 }

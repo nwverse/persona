@@ -797,7 +797,7 @@ func TestMainFactsOwnerOnlyDelivery(t *testing.T) {
 	}
 	h.outward = false
 	facts := c.MainFacts(owner, query)
-	section, sent := memoryapp.MainFacts(facts, "", memrecall.NewTurnDedup(), strings.ToLower)
+	section, sent, _ := memoryapp.MainFactsWithInjections(facts, "", memrecall.NewTurnDedup(), strings.ToLower)
 	if len(sent) != 1 || !strings.Contains(section, text) {
 		t.Fatal("owner turn omitted its private fact")
 	}

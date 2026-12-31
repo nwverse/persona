@@ -17,7 +17,6 @@ const (
 	EnvRepeatMemoryCooldown     = "PERSONA_MEMORYLAB_TURN_FATIGUE"
 	envStyleRegressionGate      = "PERSONA_MEMORYLAB_REGRESSION_GATE"
 	envBudgetFairness           = "PERSONA_MEMORYLAB_BUDGET_V2"
-	envCacheGuard               = "PERSONA_MEMORYLAB_CACHE_GUARD"
 	envRegressionPromptVersion  = "PERSONA_MEMORYLAB_REGRESSION_PROMPT_VERSION"
 	envRegressionModelVersion   = "PERSONA_MEMORYLAB_REGRESSION_MODEL_VERSION"
 )
@@ -82,9 +81,6 @@ func (e LegacyEnv) Settings() assistantwire.MemoryQualitySettings {
 		BudgetFairness:           e.BudgetFairness(),
 	}
 }
-
-// CacheGuard is environment-only and has no saved switch.
-func (e LegacyEnv) CacheGuard() bool { return e.exact(envCacheGuard) }
 
 // RegressionVersions identifies the replay environment independently of the gate.
 func (e LegacyEnv) RegressionVersions() (assistantwire.MemoryDreamRegressionPromptVersion, assistantwire.MemoryDreamRegressionModelVersion) {

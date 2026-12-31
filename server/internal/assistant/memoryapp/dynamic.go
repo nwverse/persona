@@ -319,13 +319,6 @@ func FactLine(text string) string {
 	return strings.ReplaceAll(textfmt.OneLine(text), "<", "&lt;")
 }
 
-// MainFacts renders only policy-selected facts, in provider order. Charge
-// the actual prompt including the heading and skip oversized lines whole.
-func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
-	section, sent, _ := MainFactsWithInjections(entries, lang, dedup, norm)
-	return section, sent
-}
-
 // WithoutSnapshotFacts compares only rendered evidence, not undisclosed project records.
 func WithoutSnapshotFacts(snapshot string, entries []Entry, norm func(string) string) []Entry {
 	if snapshot == "" {

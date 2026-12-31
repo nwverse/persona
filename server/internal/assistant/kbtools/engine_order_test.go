@@ -84,7 +84,7 @@ func TestOwnerRecallCurrentWordsAndOrder(t *testing.T) {
 				return enginePage("Zulu", "Alpha", "Foxtrot")(p, personal)
 			}))
 			got := c.MainFacts(ctx, q)
-			section, sent := memoryapp.MainFacts(got, "en", memrecall.NewTurnDedup(), strings.ToLower)
+			section, sent, _ := memoryapp.MainFactsWithInjections(got, "en", memrecall.NewTurnDedup(), strings.ToLower)
 			if calls != 1 || len(sent) != 3 || strings.Index(section, "Zulu") < 0 || strings.Index(section, "Zulu") >= strings.Index(section, "Alpha") || strings.Index(section, "Alpha") >= strings.Index(section, "Foxtrot") {
 				t.Fatalf("calls=%d sent=%v", calls, sent)
 			}

@@ -395,7 +395,7 @@ func TestNodeAnswerContextClientMsgIDForwarding(t *testing.T) {
 	}
 	overlay := func(enabled bool, items []proto.Item) []proto.Item {
 		respRaw, _ := json.Marshal(map[string]any{"items": items})
-		out := memoryapp.OverlayTurnMemoryInjections(ctx, memStore, enabled, "qa-main", json.RawMessage(`{"session_id":"qa-main"}`), respRaw)
+		out := memoryapp.ProjectSessionReadTurnMemory(ctx, memStore, func(context.Context) bool { return enabled }, func(context.Context, string) string { return "qa-main" }, "session.items", json.RawMessage(`{"session_id":"qa-main"}`), respRaw)
 		var doc struct {
 			Items []proto.Item `json:"items"`
 		}

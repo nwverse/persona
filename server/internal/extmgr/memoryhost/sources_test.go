@@ -12,8 +12,21 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// readMemoryPages follows a contribution's cursors without dimension
+// diagnostics; production reads use readMemoryQuery directly.
+func readMemoryPages(ctx context.Context, proc Caller, contribution string, b MemoryReadBounds) ([]wire.MemoryEntriesResult, error) {
+	return readMemoryQuery(ctx, proc, &wire.MemoryEntriesParams{Contribution: contribution}, b, nil)
+}
+
+// memoryPageOf decodes a raw page without dimension counters; the production
+// path uses memoryPageOfCollect.
+func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, error) {
+	return memoryrpc.DecodePage(raw, most, nil)
+}
 
 type testRuntime struct {
 	id      string

@@ -806,3 +806,15 @@ func TestProjectWorkerQueryRanking(t *testing.T) {
 		t.Errorf("unexpected ranked results: %d", len(rows))
 	}
 }
+
+// Test-only wrappers around the worker handoff read. Production callers use
+// prepareHandoff with their own handoff trace; these exist for tests that only
+// need the returned rows.
+func (c *Component) HandoffFacts(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) []proto.AssistantEntry {
+	rows, _ := c.PrepareHandoff(ctx, query, project, lang, authorize)
+	return rows
+}
+
+func (c *Component) PrepareHandoff(ctx context.Context, query, project, lang string, authorize func(context.Context) bool) ([]proto.AssistantEntry, func(context.Context) bool) {
+	return c.prepareHandoff(ctx, query, project, lang, authorize, BeginWorkerHandoff())
+}

@@ -101,17 +101,13 @@ func TestLegacyEnvSettings(t *testing.T) {
 
 func TestLegacyEnvironmentOnlyValues(t *testing.T) {
 	values := map[string]string{
-		EnvMemoryLab: "1", envCacheGuard: "1",
+		EnvMemoryLab:               "1",
 		envRegressionPromptVersion: " prompt-v1 ", envRegressionModelVersion: "\tmodel-v2\n",
 	}
 	getenv := func(key string) string { return values[key] }
 	env := ParseLegacyEnv(getenv)
-	if !env.CacheGuard() || env.Settings() != (assistantwire.MemoryQualitySettings{}) {
-		t.Fatal("cache guard should be independent of the settings document")
-	}
-	values[envCacheGuard] = " 1 "
-	if ParseLegacyEnv(getenv).CacheGuard() {
-		t.Fatal("cache guard accepted a padded digit")
+	if env.Settings() != (assistantwire.MemoryQualitySettings{}) {
+		t.Fatalf("settings should stay empty without saved values: %+v", env.Settings())
 	}
 	delete(values, EnvMemoryLab)
 	prompt, model := ParseLegacyEnv(getenv).RegressionVersions()

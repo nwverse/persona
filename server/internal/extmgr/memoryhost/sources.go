@@ -717,20 +717,6 @@ func (c fencedMemoryCaller) Call(ctx context.Context, method string, params, out
 	return c.Caller.Call(ctx, method, params, out)
 }
 
-// readMemoryPages follows the contribution's existing opaque cursors until the source ends. A failed page, repeated
-// cursor or exhausted resource budget fails the whole read: never return a partial result.
-// readMemoryPages follows the contribution's cursors without collecting
-// dimension diagnostics (tests and callers that do not log them).
-func readMemoryPages(ctx context.Context, proc Caller, contribution string, b MemoryReadBounds) ([]wire.MemoryEntriesResult, error) {
-	return readMemoryPagesCollect(ctx, proc, contribution, b, nil)
-}
-
-// readMemoryPagesCollect is readMemoryPages plus aggregate JSON dimension
-// counters when drops is non-nil.
-func readMemoryPagesCollect(ctx context.Context, proc Caller, contribution string, b MemoryReadBounds, drops *map[string]int) ([]wire.MemoryEntriesResult, error) {
-	return readMemoryQuery(ctx, proc, &wire.MemoryEntriesParams{Contribution: contribution}, b, drops)
-}
-
 func readMemoryQuery(ctx context.Context, proc Caller, p *wire.MemoryEntriesParams, b MemoryReadBounds, drops *map[string]int) ([]wire.MemoryEntriesResult, error) {
 	pages, _, err := readMemoryQueryCounted(ctx, proc, p, b, drops)
 	return pages, err
@@ -799,14 +785,7 @@ func memoryPage(ctx context.Context, proc Caller, params wire.MemoryEntriesParam
 	return page, len(raw), err
 }
 
-// memoryPageOf is raw as a page: refused whole when it is over most bytes or its own fields (entries as an array of at
-// most 500, tagged, has_more, after of at most 512 characters, standing_bytes of at least 0) do not hold to the schema. An entry that is not an
-// entry object is dropped alone; memoryExtensionBatchOf (the assistant's) checks the rest of each entry's rules.
-func memoryPageOf(raw json.RawMessage, most int) (wire.MemoryEntriesResult, error) {
-	return memoryrpc.DecodePage(raw, most, nil)
-}
-
-// memoryPageOfCollect is memoryPageOf plus aggregate counters for applicability
+// memoryPageOfCollect decodes a raw page with aggregate counters for applicability
 // blocks whose JSON shape cannot decode. The blocks are first taken as raw
 // messages, so one wrong-typed dimension never fails the entry's outer decode.
 func memoryPageOfCollect(raw json.RawMessage, most int, drops *map[string]int) (wire.MemoryEntriesResult, error) {
