@@ -10,20 +10,19 @@ import (
 	"testing"
 	"time"
 
-	recordingext "github.com/nwverse/persona/server/extensions/recording"
-	recordingsessionport "github.com/nwverse/persona/server/extensions/recording/sessionport"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
 // newSessionPortHarness builds the ONE resident meeting-session service and the Core adapter bound to the
 // domain-neutral session port. The composition root asserts this exact structural binding in recording.go; the test
 // drives it through the extension-facing interface to prove the manager hot path reads the same in-process book.
-func newSessionPortHarness(t *testing.T) (recordingsessionport.Port, *meetingsessionapp.Service) {
+func newSessionPortHarness(t *testing.T) (recordingwire.SessionPort, *meetingsessionapp.Service) {
 	t.Helper()
 	base := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
 	svc := meetingsessionapp.NewService(nil, meetingsessionapp.WithNow(func() time.Time { return base }))
 	adapter := meetingsessionapp.NewPortAdapter(svc, func() []string { return []string{"room-default"} })
-	var port recordingsessionport.Port = adapter
+	var port recordingwire.SessionPort = adapter
 	return port, svc
 }
 
@@ -167,7 +166,7 @@ func TestRecordingSessionPortIsLocalWhileExtensionRunsAsStdioProcess(t *testing.
 			Command map[string]string `json:"command"`
 		} `json:"runtime"`
 	}
-	if err := json.Unmarshal(recordingext.Manifest, &manifest); err != nil {
+	if err := json.Unmarshal(retiredRecordingManifest, &manifest); err != nil {
 		t.Fatalf("extension manifest is not JSON: %v", err)
 	}
 	if manifest.Runtime.RPC != "stdio" {
