@@ -323,6 +323,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     const target = resolvedRoute?.anchor;
     const box = scroller.current;
     if (!target || !box || listed || integrationUnavailable) return;
+    if (routeCategory === "interface-layout" && target.startsWith("uil-")) return;
     const find = () => {
       const page = streamActive ? box.querySelector(`[data-settings-v2-stream-section="${routeCategory}"]`) : box;
       return page?.querySelector<HTMLElement>(
@@ -564,8 +565,12 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     ? (shownAssistant.features as FeatureDecision[])
     : null;
   const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, shownFeatures, hasDirectionDecisionsWait, { hubFeatures }),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, shownFeatures, hasDirectionDecisionsWait, hubFeatures],
+    () =>
+      searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, shownFeatures, hasDirectionDecisionsWait, {
+        hubFeatures,
+        manager: shownManager,
+      }),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, shownFeatures, hasDirectionDecisionsWait, hubFeatures, shownManager],
   );
 
   // When "Modified only" or Settings search is active on an explicit ?manager= that differs from the global
@@ -767,6 +772,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     <CategoryContent
       category={cat}
       sub={isCurrentRoute ? sub : null}
+      anchor={isCurrentRoute ? resolvedRoute?.anchor : undefined}
       isRecoverySubpage={isCurrentRoute ? isRecoverySubpage : false}
       isAdmissionSubpage={isCurrentRoute ? isAdmissionSubpage : false}
       modelsPage={isCurrentRoute ? modelsPage : "connections"}
