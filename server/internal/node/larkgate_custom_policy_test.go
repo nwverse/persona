@@ -266,7 +266,8 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 				{Name: "confirm-kube-apply", Executable: "kubectl", Regex: `\b(apply|delete|patch)\b`, Action: proto.CommandGateActionConfirm, Reason: "Cluster change needs confirmation."},
 			},
 		}
-		n, fh, _, work := newBypassScriptPolicyTestNode(t, policy, proto.ModeBypass, false)
+		n, fh, _, work := newMainWriteBoundaryNode(t, "")
+		n.editPolicy(func(c *proto.AssistantLark) { c.Policy = policy })
 		fh.answer = answerYes
 
 		// 1. Direct & const-var force push and bare/path-qualified rm -f denied with 0 cards even in Full access.
@@ -328,18 +329,16 @@ func TestCustomRulesPriorityAndSecurityRedlines(t *testing.T) {
 			}
 		}
 
-		// 5. Custom confirm raises a phone card even in Full access.
-		resConfirm := autoApproveCheck(t, n, work, `kubectl apply -f prod.yaml`)
-		cards := fh.interactions()
-		if resConfirm.decision != "allow" || len(cards) != 8 {
-			t.Fatalf("custom confirm under full access: decision=%q cards=%d, want allow after 8th card",
-				resConfirm.decision, len(cards))
+		// 5. Custom confirm marks its card for the owner even in Full access, also when the write boundary raises the card.
+		for i, boundary := range []proto.AssistantWriteMode{"", proto.AssistantWriteConfirm} {
+			n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary.Mode = boundary })
+			res, cards := autoApproveCheck(t, n, work, `kubectl apply -f prod.yaml`), fh.interactions()
+			if res.decision != "allow" || len(cards) != 8+i || !cards[7+i].OperatorConfirm || len(cards[7+i].AlwaysKeys)+len(cards[7+i].FamilyKeys) != 0 {
+				t.Fatalf("custom confirm, boundary %q: decision=%q cards=%+v, want allow after the owner's card %d", boundary, res.decision, cards[7:], 8+i)
+			}
 		}
-		if !strings.Contains(cards[7].Summary, "[confirm-kube-apply]") || !strings.Contains(cards[7].Summary, "Cluster change needs confirmation.") {
-			t.Fatalf("confirm card summary missing rule label/reason: %q", cards[7].Summary)
-		}
-		if len(cards[7].AlwaysKeys) != 0 {
-			t.Fatalf("custom confirm card must not attach AlwaysKeys: %v", cards[7].AlwaysKeys)
+		if res, cards := autoApproveCheck(t, n, work, `git push --force origin main`), fh.interactions(); res.reasonCode != "custom_rule_denied" || len(cards) != 9 || !strings.Contains(cards[7].Summary, "[confirm-kube-apply] Cluster change needs confirmation.") {
+			t.Fatalf("deny rule under the boundary, or the confirm card's rule label: %+v %+v", res, cards[7:])
 		}
 
 		// 6. Single-executable deny rule (`executable: "git"`) conservatively raises a confirm card on `"$GIT" push --force` under Full access.

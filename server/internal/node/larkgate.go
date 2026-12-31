@@ -86,7 +86,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 	// directory. Keep the actual execution directory separately for the
 	// manager's exact-call continuation fingerprint.
 	ix.ExecutionCwd = cwd
-	ix.OutwardWrite = false
+	ix.OutwardWrite, ix.OperatorConfirm = false, false
 	ix.MessagePreview = nil // only the node's own parse of this command may fill it
 	snapshot := n.policySnapshot(ctx)
 	cfg := snapshot.Config()
@@ -283,13 +283,14 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		}
 	}
 	if writeRestricted {
-		if verdict, ok := evalCustomRule(); ok && verdict.Action() == proto.CommandGateActionDeny {
+		verdict, ok := evalCustomRule()
+		if ok && verdict.Action() == proto.CommandGateActionDeny {
 			return larkCheckOutcome{decision: "deny", reason: cmdrules.FormatDenyReason(i18n.From(ctx), verdict.Rule()), reasonCode: "custom_rule_denied"}, nil
 		}
 		if len(v.Calls) > 0 || len(v.Unread) > 0 || v.CliWrite || v.Unknown {
 			writeBoundary = writeBoundary.AsDenied()
 		}
-		res, _, err := n.resolveWriteBoundary(ctx, ix, writeBoundary)
+		res, _, err := n.resolveWriteBoundary(ctx, verdict.MarkCard(ix), writeBoundary)
 		if res.Allow != nil && *res.Allow {
 			return larkCheckOutcome{decision: "allow", reason: res.Message}, err
 		}
@@ -519,8 +520,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 // approval (respecting the editable_text guard so edited sends only mint their rewritten grant).
 func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapshot, cfg proto.AssistantLark, session string, ix proto.Interaction, v larkgate.LarkVerdict, command, analysisCommand string, g proto.CommandGate, write, knownGateWrite, confirmWrites bool, rule proto.CommandGateRule) (larkCheckOutcome, error) {
 	lang := i18n.From(ctx)
-	ix.Kind = proto.IxPermission
-	ix.AlwaysKeys = nil
+	ix = cmdrules.ConfirmCard(ix)
 	title := larkgate.WholeCommandTitle(cfg.Gates, v, analysisCommand, g, write)
 	if title == "" && len(v.Calls) > 0 {
 		title = larkgate.CallTitle(cfg.Gates, v.Calls[0])

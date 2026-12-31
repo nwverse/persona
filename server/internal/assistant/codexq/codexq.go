@@ -42,7 +42,21 @@ func ParseSyncPayload(params json.RawMessage) (proto.CodexInteractions, bool) {
 func StripNodeOwnedFields(ix proto.Interaction) proto.Interaction {
 	ix.AnswerState = proto.AnswerDelivery{}
 	ix.LintReport, ix.DraftSHA256 = nil, ""
+	ix.OperatorConfirm = false // a card read off a Codex client never came through the node's command gate
 	return StripCardFields(ix)
+}
+
+// StripNodeCard is StripCardFields for a card a node's gate asks for. Only autonomous mode answers in the owner's
+// place, so only there does an operator's confirm rule reserve the card for the owner; the other modes keep their own
+// reviewer routes. A reserved card carries no grant keys: a remembered "Always allow" would answer it unasked.
+// autonomous is called only for a card with the mark.
+func StripNodeCard(ix proto.Interaction, autonomous func() bool) proto.Interaction {
+	ix = StripCardFields(ix)
+	ix.OperatorConfirm = ix.OperatorConfirm && autonomous()
+	if ix.OperatorConfirm {
+		ix.AlwaysKeys, ix.FamilyKeys = nil, nil
+	}
+	return ix
 }
 
 // StripCardFields discards policy and display metadata before a card is routed.
@@ -58,6 +72,7 @@ func StripCardFields(ix proto.Interaction) proto.Interaction {
 	ix.NoHandBack = false
 	ix.RequiresReview = false
 	ix.OutwardWrite = ix.OutwardWrite && ix.Kind == proto.IxPermission
+	ix.OperatorConfirm = ix.OperatorConfirm && ix.Kind == proto.IxPermission
 	if ix.Kind != proto.IxPermission {
 		ix.GatedCommand, ix.MessagePreview = nil, nil
 	}

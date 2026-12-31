@@ -30,7 +30,7 @@ func HardOwnerOnlyDirect(ix proto.Interaction, screenReason string) bool {
 		SecretOrForm(ix) || OwnerAuthLinkQuestion(ix) || OrcaOwnerItemCard(ix) {
 		return true
 	}
-	if ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.OutwardWrite ||
+	if ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.OutwardWrite || ix.OperatorConfirm ||
 		(ix.Reversible != nil && !*ix.Reversible) {
 		return true
 	}

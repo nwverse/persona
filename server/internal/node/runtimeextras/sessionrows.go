@@ -667,7 +667,7 @@ func SanitizeAskInteraction(ix proto.Interaction, isAssistantSession bool, sessi
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview, ix.RequiresReview = nil, false, false, nil, false
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
-	ix.PlanSelfEntered = false
+	ix.PlanSelfEntered, ix.OperatorConfirm = false, false
 	ix.ContextView = nil
 	ix = ix.WithoutQuestionBodies()
 	if isAssistantSession {

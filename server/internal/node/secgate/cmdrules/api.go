@@ -70,6 +70,23 @@ func (v Verdict) Action() proto.CommandGateAction { return v.action }
 // Conservative reports the conservative confirm escalation.
 func (v Verdict) Conservative() bool { return v.conservative }
 
+// MarkCard returns ix as a ConfirmCard when the verdict asks for confirmation, and unchanged otherwise. A gate whose
+// own card also covers the command raises that card through it, so the rule still reaches the owner.
+func (v Verdict) MarkCard(ix proto.Interaction) proto.Interaction {
+	if v.action != proto.CommandGateActionConfirm {
+		return ix
+	}
+	return ConfirmCard(ix)
+}
+
+// ConfirmCard returns ix as the permission card of a confirm rule. The rule asks every time, so the card carries no
+// key a remembered grant could answer.
+func ConfirmCard(ix proto.Interaction) proto.Interaction {
+	ix.Kind, ix.OperatorConfirm = proto.IxPermission, true
+	ix.AlwaysKeys, ix.FamilyKeys = nil, nil
+	return ix
+}
+
 // Match evaluates the compiled rule matrix against req and returns the first effective
 // verdict under the non-shadowing / fail-closed precedence documented in the package
 // charter. The boolean reports whether any rule matched.

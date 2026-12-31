@@ -80,7 +80,7 @@ func rapidStructuralHardOracle(ix proto.Interaction) bool {
 	if rapidSecretOrFormOracle(ix) || rapidAuthLinkOracle(ix) || rapidOrcaOwnerItemOracle(ix) {
 		return true
 	}
-	if ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.OutwardWrite || (ix.Reversible != nil && !*ix.Reversible) {
+	if ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.OutwardWrite || ix.OperatorConfirm || (ix.Reversible != nil && !*ix.Reversible) {
 		return true
 	}
 	return rapidIsHardClass(ix.DecisionClass)
@@ -178,15 +178,16 @@ func rapidDrawHardCard(rt *rapid.T) rapidHardCard {
 			proto.SecretHandoffTool, proto.SecretRunTool, "Bash", "Write", "web_publish", "agent_send",
 			"ask_user", "persona_settings", "device_control", "records_delete", "computer_run", "Skill", "",
 		}[rapid.IntRange(0, 11).Draw(rt, "tool")],
-		Secret:        rapid.Bool().Draw(rt, "secret"),
-		Private:       rapid.Bool().Draw(rt, "private"),
-		OutwardWrite:  rapid.Bool().Draw(rt, "outward_write"),
-		OwnerProposal: rapid.Bool().Draw(rt, "owner_proposal"),
-		Summary:       []string{"", "Which branch?", "Approve settings change"}[rapid.IntRange(0, 2).Draw(rt, "summary")],
-		Reason:        []string{"", "keeps the work moving"}[rapid.IntRange(0, 1).Draw(rt, "reason")],
-		ToolTitle:     []string{"", "Run command"}[rapid.IntRange(0, 1).Draw(rt, "title")],
-		Plan:          []string{"", "Run unit tests."}[rapid.IntRange(0, 1).Draw(rt, "plan")],
-		Screen:        []string{"", "raw terminal text"}[rapid.IntRange(0, 1).Draw(rt, "screen_text")],
+		Secret:          rapid.Bool().Draw(rt, "secret"),
+		Private:         rapid.Bool().Draw(rt, "private"),
+		OutwardWrite:    rapid.Bool().Draw(rt, "outward_write"),
+		OwnerProposal:   rapid.Bool().Draw(rt, "owner_proposal"),
+		OperatorConfirm: rapid.Bool().Draw(rt, "operator_confirm"),
+		Summary:         []string{"", "Which branch?", "Approve settings change"}[rapid.IntRange(0, 2).Draw(rt, "summary")],
+		Reason:          []string{"", "keeps the work moving"}[rapid.IntRange(0, 1).Draw(rt, "reason")],
+		ToolTitle:       []string{"", "Run command"}[rapid.IntRange(0, 1).Draw(rt, "title")],
+		Plan:            []string{"", "Run unit tests."}[rapid.IntRange(0, 1).Draw(rt, "plan")],
+		Screen:          []string{"", "raw terminal text"}[rapid.IntRange(0, 1).Draw(rt, "screen_text")],
 	}
 	if rapid.Bool().Draw(rt, "approval_batch") {
 		ix.ApprovalBatchID = "batch_1"

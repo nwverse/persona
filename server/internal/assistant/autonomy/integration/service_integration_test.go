@@ -276,7 +276,15 @@ type autonomyMemStore struct {
 	failSetting atomic.Bool
 	hookMu      sync.Mutex
 	onSetting   func(key string) error
+	// familiesAllowed stands for an owner who once answered "Always allow" for every command family.
+	familiesAllowed atomic.Bool
 }
+
+func (st *autonomyMemStore) CommandFamiliesAllowed(context.Context, []string) (bool, error) {
+	return st.familiesAllowed.Load(), nil
+}
+
+func (*autonomyMemStore) AllowCommandFamilies(context.Context, string, []string) error { return nil }
 
 func (st *autonomyMemStore) ClaimSend(_ context.Context, id, _, _ string) (string, error) {
 	st.casMu.Lock()

@@ -669,8 +669,8 @@ func changesOf(d ReconcileOutcome) []reconcileChange {
 
 func TestStripNodeOwnedFieldsDropsReadOnlyProof(t *testing.T) {
 	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ReadOnlyCommand: true, RequiresReview: true, LoopPathsVerified: true, WorkspaceWriteVerified: true, ReadPathsVerified: true, ExternalReadVerified: true, ReadPathsUnconfirmed: true,
-		PlanSelfEntered: true, DecisionClass: proto.DecisionOwnerKnows, ToolInput: json.RawMessage(`{"command":"rm -rf build"}`)}
-	if got := StripNodeOwnedFields(ix); got.LoopPathsVerified || got.WorkspaceWriteVerified || got.ReadPathsVerified || got.ExternalReadVerified || got.ReadPathsUnconfirmed || got.ReadOnlyCommand || got.RequiresReview || got.PlanSelfEntered || got.DecisionClass != "" {
+		PlanSelfEntered: true, OperatorConfirm: true, DecisionClass: proto.DecisionOwnerKnows, ToolInput: json.RawMessage(`{"command":"rm -rf build"}`)}
+	if got := StripNodeOwnedFields(ix); got.LoopPathsVerified || got.WorkspaceWriteVerified || got.ReadPathsVerified || got.ExternalReadVerified || got.ReadPathsUnconfirmed || got.ReadOnlyCommand || got.RequiresReview || got.PlanSelfEntered || got.OperatorConfirm || got.DecisionClass != "" {
 		t.Fatalf("a node's read-only claim survived: %+v", got)
 	}
 }
@@ -718,6 +718,32 @@ func TestAnswerLocalDismissOnOfflineOrGoneSessionSucceeds(t *testing.T) {
 			}
 			if tc.r.Dismiss && h.dismissed != 1 {
 				t.Fatalf("OnDismiss called %d times, want 1", h.dismissed)
+			}
+		})
+	}
+}
+
+func TestStripNodeCardReservesAConfirmRulesCardOnlyUnderAutonomous(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		kind               string
+		marked, autonomous bool
+		asked, reserved    bool
+	}{
+		{"marked under autonomous", proto.IxPermission, true, true, true, true},
+		{"marked in another mode", proto.IxPermission, true, false, true, false},
+		{"unmarked", proto.IxPermission, false, true, false, false},
+		{"marked on a plan", proto.IxPlan, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked := false
+			got := StripNodeCard(proto.Interaction{Kind: tc.kind, OperatorConfirm: tc.marked, RequiresReview: true,
+				AlwaysKeys: []string{"tool:Bash"}, FamilyKeys: []string{"lark-cli:base"}}, func() bool { asked = true; return tc.autonomous })
+			if got.OperatorConfirm != tc.reserved || asked != tc.asked || got.RequiresReview {
+				t.Fatalf("reserved=%v asked=%v card=%+v", got.OperatorConfirm, asked, got)
+			}
+			if kept := len(got.AlwaysKeys) == 1 && len(got.FamilyKeys) == 1; kept == tc.reserved {
+				t.Fatalf("grant keys kept=%v on a card with reserved=%v", kept, tc.reserved)
 			}
 		})
 	}

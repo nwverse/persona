@@ -597,6 +597,10 @@ type Interaction struct {
 	// true only for a known write, never for a GET/HEAD or an unknown command. It
 	// does not authorize execution; the ordinary approval path remains the gate.
 	WriteOperation bool `json:"write_operation,omitempty"`
+	// OperatorConfirm marks a card the node command gate raised because an assistant.command_gate.rules entry asks for
+	// confirmation. Under autonomous orchestration only the owner may answer such a card. Only the node command gate
+	// sets it; values from runtimes and extensions are discarded, and the manager drops it outside autonomous mode.
+	OperatorConfirm bool `json:"operator_confirm,omitempty"`
 	// ExecutionCwd is where this command actually runs, which can differ from the conversation's display directory
 	// (Cwd). The node sets it for a detachable command; the manager requires it and includes it in the exact-call grant.
 	ExecutionCwd string `json:"execution_cwd,omitempty"`

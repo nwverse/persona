@@ -338,7 +338,7 @@ func (s *Service) nodeInteraction(ctx context.Context, ix proto.Interaction) (pr
 	// them on a card or reuse them in another approval flow.
 	loop, write, read, externalRead := dispatchcap.NativeClaims(ix)
 	planSelfEntered := ix.Kind == proto.IxPlan && ix.PlanSelfEntered
-	ix = codexq.StripCardFields(ix)
+	ix = codexq.StripNodeCard(ix, func() bool { return s.autonomousOrchestration(ctx) })
 	outboundvoice.ScrubIngress(&ix)
 	if approvaldurable.ReservedCard(ix) {
 		return proto.Resolution{}, errReservedCard
@@ -1521,7 +1521,7 @@ func (s *Service) OwnCard(ctx context.Context, ix proto.Interaction) proto.Inter
 	priorReview := ix.RequiresReview
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
-	ix.PlanSelfEntered = false
+	ix.PlanSelfEntered, ix.OperatorConfirm = false, false
 	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, priorReview && ix.IsOutwardCard() // only a node's shell card carries the manager's read-only proof
 	ix.EnforceMessagePreviewReviewFloor()
 	if ix.Kind != proto.IxPermission {

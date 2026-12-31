@@ -161,7 +161,7 @@ func W122BoundaryResolve(d W122BoundaryResolveDeps, ctx context.Context, ix prot
 		return refused, true, nil
 	}
 	ix.Kind, ix.Summary = proto.IxPermission, i18n.T(i18n.From(ctx), "node-write-boundary.confirm")
-	ix.AlwaysKeys, ix.AlwaysLabel, ix.EditableText, ix.WriteOperation = nil, "", "", true
+	ix.AlwaysKeys, ix.FamilyKeys, ix.AlwaysLabel, ix.EditableText, ix.WriteOperation = nil, nil, "", "", true
 	if resp, ok, err := d.W122BoundaryAsk(ctx, ix); err != nil || !ok || resp.Allow == nil || !*resp.Allow {
 		return refused, true, err
 	}

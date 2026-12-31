@@ -544,6 +544,7 @@ func evaluatePersonaSettingsCard(ix proto.Interaction, tainted, keepsTier bool, 
 //   - Privacy-space cross-boundary confirmation (privacyConfirmOutbound, asked as EvaluatePreparedCard asks it)
 //   - Extension writes whose action name touches credentials or opens a physical lock (credentialOrLockWrite)
 //   - Sensitive settings keys, scheduled scripts, and orchestration_policy self-escalation to autonomous
+//   - Commands an operator's command_gate rule asks to confirm (OperatorConfirm)
 //
 // A gated command that sends as the owner is held too, unless the owner turned settings.OutboundUserConfirmKey off and
 // the command is one message the card shows in full (isPreviewedUserMessageSend).
@@ -569,6 +570,9 @@ func EvaluateAgentCard(
 	}
 	if hasAuthLink || HasAuthLink(ix) {
 		return denyGate("login_or_auth_link_protected")
+	}
+	if ix.OperatorConfirm {
+		return denyGate("operator_confirm_rule_owner_approval_required")
 	}
 	if privacyConfirmOutbound() {
 		return denyGate("privacy_space_outbound_protected")

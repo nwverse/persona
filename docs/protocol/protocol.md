@@ -1994,6 +1994,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "no_expiry":true,              // with resumable+owner_proposal: remain pending across the former deadline and restart
  "detachable":true,            // node → manager, assistant command gates only: release the initial hook after 75s and continue with a one-time exact-call grant; ignored elsewhere
  "write_operation":true,       // node → manager, command-gate display routing only: a known write, never GET/HEAD or unknown; it grants no execution permission
+ "operator_confirm":true,      // node → manager, command gate only: an operator rule (assistant.command_gate.rules) asks to confirm this command; under autonomous orchestration only the owner answers it, and the manager drops it in other modes
  "execution_cwd":"/absolute/work/dir", // node → manager, required beside detachable: where this command actually runs; included in the exact-call grant, unlike display-only cwd
  "tool_title":"iPhone control", // manager → clients: its own tool's name for people, in the user's language; see "Always allow" below
  "tool_name_title":"Report to supervisor", // manager → clients: the tool alone, beside a tool_title that also says what the call does; see "Always allow" below

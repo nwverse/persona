@@ -30,6 +30,7 @@ func TestHardOwnerOnlyDirectMatrix(t *testing.T) {
 		{"approval_batch", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ApprovalBatchID: "batch_1"}, "", true},
 		{"outward_write", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", OutwardWrite: true}, "", true},
 		{"irreversible_flag", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Reversible: &no}, "", true},
+		{"operator_confirm_rule", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", OperatorConfirm: true}, "", true},
 		{"decision_money", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionMoney}, "", true},
 		{"decision_irreversible", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionIrreversible}, "", true},
 		{"decision_in_person", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionInPerson}, "", true},

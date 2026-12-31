@@ -563,6 +563,7 @@ func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
 		{"auth_link_login", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash"}, true, false},
 		{"embedded_oauth_url", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: json.RawMessage(`{"owner_action":"second_factor"}`)}, false, false},
 		{"auth_relay_tool", proto.Interaction{Kind: proto.IxPermission, ToolName: "auth_relay"}, false, false},
+		{"operator_confirm_rule", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"git push origin main"}`), OperatorConfirm: true}, false, false},
 		{"decision_in_person", proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionInPerson}, false, false},
 		{"device_control_keychain", proto.Interaction{Kind: proto.IxPermission, ToolName: "computer_run", ToolInput: json.RawMessage(`{"app":"Keychain Access"}`)}, false, false},
 		{"privacy_space_confirms_outbound", proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__feishu__send_message"}, false, true},
