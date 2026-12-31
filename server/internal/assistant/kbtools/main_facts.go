@@ -184,7 +184,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
-	query = stripQuotedReply(query)
+	query = stripQuotedReply(memoryapp.TurnEntityQuery(query))
 	if personal {
 		query = transcript.MaskSecrets(errreport.MaskSchemeCredentials(outboundscan.MaskRecallValues(query)))
 	}

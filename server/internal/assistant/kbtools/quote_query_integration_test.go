@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 type queryRecordingReader struct {
@@ -43,6 +44,25 @@ func TestMainFactsCredentialInQuotedReplyStillScreened(t *testing.T) {
 	c.MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
 	if len(r.queries) != 1 || r.queries[0] != "where is the alarm configured?" {
 		t.Fatalf("quoted credential reached reader: %v", r.queries)
+	}
+}
+
+func TestMainFactsSendsOnlyTheQuestionAfterAContextBlock(t *testing.T) {
+	const question = "where is the alarm configured?"
+	for name, message := range map[string]string{
+		"lark bot":    prompts.RenderBotMessage(prompts.BotMessage{Persona: true, Topic: true, Language: "English", Text: question}),
+		"supervision": "<persona-context kind=\"context\" title=\"Task supervision\">Use supervision_finish.</persona-context>\n" + question,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !strings.HasPrefix(message, "<persona-context") {
+				t.Fatalf("fixture has no context block: %q", message)
+			}
+			r := &queryRecordingReader{}
+			NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), message, nil)
+			if len(r.queries) != 1 || r.queries[0] != question {
+				t.Fatalf("queries = %q, want only the question", r.queries)
+			}
+		})
 	}
 }
 
