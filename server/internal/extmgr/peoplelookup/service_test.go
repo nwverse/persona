@@ -31,6 +31,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 	}
 
 	var alphaCalls, betaCalls, cardCalls atomic.Int32
+	entered := make(chan struct{})
 	gate := make(chan struct{})
 	var gateOnce sync.Once
 
@@ -103,6 +104,7 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 						if method == methodResolve {
 							n := alphaCalls.Add(1)
 							if n == 1 {
+								close(entered)
 								<-gate
 							}
 							p := params.(wire.PeopleLookupResolveParams)
@@ -178,7 +180,22 @@ func TestServiceStateResolveCacheCoalesceAndCard(t *testing.T) {
 			_ = json.Unmarshal(rw.Body.Bytes(), &results[idx])
 		}(i)
 	}
-	time.Sleep(15 * time.Millisecond)
+	<-entered
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		svc.mu.Lock()
+		n := len(svc.inflight)
+		svc.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("timed out waiting for inflight entry")
+		default:
+		}
+	}
 	gateOnce.Do(func() { close(gate) })
 	wg.Wait()
 
