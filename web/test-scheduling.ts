@@ -80,7 +80,7 @@ const SHARD_ONE_NODE_OVERHEAD_MS = 10_000;
 // (~81s single-file floor) or ChatView.send-outcome.test.tsx (~61s) in one pass receives a pre-loaded bias in
 // the opposite pass so it gets a tiny complementary slice instead of adding ~45-52s on top of an ~89s pass.
 const CROSS_PASS_ILP_BIAS_MS = 280_000;
-const CROSS_PASS_SEND_BIAS_MS = 180_000;
+const CROSS_PASS_SEND_BIAS_MS = 240_000;
 
 /**
  * Deterministic LPT (Longest Processing Time first) disjoint partition into `count` shards.
