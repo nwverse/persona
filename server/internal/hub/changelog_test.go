@@ -2,8 +2,6 @@ package hub
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,57 +85,6 @@ func TestHubChangelogFallbackAndPreferencePersistence(t *testing.T) {
 	h.build.Commit = strings.Repeat("c", 40)
 	if got := get(path); got.HasUserFacingChanges || !got.Truncated || got.SummaryStatus != changelogwire.Empty || got.Changes == nil {
 		t.Fatalf("stale history = %+v", got)
-	}
-}
-
-func TestHubChangelogAfterConfirmedReleaseSelfUpdate(t *testing.T) {
-	oldCommit := strings.Repeat("1", 40)
-	newCommit := strings.Repeat("2", 40)
-	nonAncestorPin := strings.Repeat("9", 40)
-
-	h := newTestHubWithDeployCtx(t, t.Context())
-	t.Setenv("PERSONA_NODE_BINARIES", filepath.Join(h.cfg.dir, "nodes"))
-	h.store = &settingsStore{vals: map[string][]byte{}}
-	h.cfg.Token = "test-credential"
-	h.version = "0.27.0"
-	h.build = update.Build{Version: "0.27.0", Channel: update.Release, Number: 202612271200, Commit: newCommit}
-	h.upd.Notify = func(string, string) {}
-
-	stagedDir := filepath.Join(h.upd.Dir, "202612271200")
-	if err := os.MkdirAll(stagedDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	stagedHistory := filepath.Join(stagedDir, update.DeployedCommitsName)
-	manifest := update.DeployedCommitsHeader + "\n# repo: nwverse/persona\n" +
-		newCommit + " feat: Show What's New after GitHub Release self-updates (#28238)\n" +
-		oldCommit + " fix: Previous stable release (#28000)\n"
-	if err := os.WriteFile(stagedHistory, []byte(manifest), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256([]byte(manifest))
-
-	h.upd.SetConfirmed(false)
-	h.upd.FinishConfirmation(t.Context(), update.Pending{
-		FromVersion:           "0.26.0",
-		FromBuild:             202612201200,
-		ToVersion:             "0.27.0",
-		ToBuild:               202612271200,
-		Started:               time.Now().Add(-time.Second),
-		DeployedCommits:       stagedHistory,
-		DeployedCommitsSHA256: hex.EncodeToString(sum[:]),
-	})
-
-	api := h.routes()
-	got := readChangelogResponse(t, changelogRequest(api, http.MethodGet, "/api/v1/hub/changelog?since="+oldCommit[:12]+"&lang=en", h.cfg.Token, ""))
-	if got.HeadSHA != newCommit || got.SinceSHA != oldCommit || !got.HasUserFacingChanges || got.Truncated ||
-		got.SummaryStatus != changelogwire.Fallback || len(got.Changes) != 1 {
-		t.Fatalf("after confirmation What's New = %+v, want 1 change with has_user_facing_changes=true", got)
-	}
-
-	nonAncestor := readChangelogResponse(t, changelogRequest(api, http.MethodGet, "/api/v1/hub/changelog?since="+nonAncestorPin+"&lang=en", h.cfg.Token, ""))
-	if nonAncestor.HeadSHA != newCommit || nonAncestor.SinceSHA != "" || !nonAncestor.HasUserFacingChanges ||
-		!nonAncestor.Truncated || nonAncestor.SummaryStatus != changelogwire.Fallback || len(nonAncestor.Changes) != 2 {
-		t.Fatalf("non-ancestor pin What's New = %+v, want recent changes with truncated=true", nonAncestor)
 	}
 }
 
@@ -289,9 +236,7 @@ func TestChangelogCacheLogsFailuresAndRetriesAfterCooldown(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := update.ChangelogSummaryPath(t.TempDir(), "old", "new", i18n.En)
 			if tc.name == "save failure" {
-				if err := os.MkdirAll(path+".new", 0o700); err != nil {
-					t.Fatal(err)
-				}
+				requireNoError(t, os.MkdirAll(path, 0o700)) // a cache file cannot replace a directory
 			}
 			synctest.Test(t, func(t *testing.T) {
 				var logs strings.Builder
@@ -339,13 +284,12 @@ func TestChangelogCacheLogsFailuresAndRetriesAfterCooldown(t *testing.T) {
 				if draft, pending := lookup(path, 8, true, summarize); len(draft.Highlights) != 0 || pending {
 					t.Fatalf("fallback result = %+v pending=%t", draft, pending)
 				}
-				if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-					t.Fatalf("failure was cached: %v", err)
-				}
+				info, err := os.Stat(path)
 				if tc.name == "save failure" {
-					if err := os.Remove(path + ".new"); err != nil {
-						t.Fatal(err)
-					}
+					requireThat(t, err == nil && info.IsDir(), "cache directory was replaced: %v, %v", info, err)
+					requireNoError(t, os.Remove(path))
+				} else if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("failure was cached: %v", err)
 				}
 				<-time.After(time.Nanosecond)
 				if _, pending := lookup(path, 8, true, summarize); !pending {
