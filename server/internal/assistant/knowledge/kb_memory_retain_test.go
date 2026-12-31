@@ -482,7 +482,7 @@ func TestMemoryRetainRepliedStatusDay(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
 	now := time.Now().UTC().Truncate(24 * time.Hour).Add(time.Hour)
 	const report = "Post-deploy health check revision 123abc456 failures=12"
-	msgs := []kb.SourceMessage{{ID: "one", Text: report, SenderName: "Example", At: now}, {ID: "two", Text: "thanks", Mine: true, At: now.Add(time.Minute)}}
+	msgs := []kb.SourceMessage{{ID: "one", Text: report, SenderName: "Example", At: now}, {ID: "two", Text: "Keep the previous schedule", Mine: true, At: now.Add(time.Minute)}}
 	if n, err := e.Ingest(t.Context(), kbSentSource{}, kb.SourceChat{ID: "notices", Kind: "dm"}, msgs); n != 2 || err != nil {
 		t.Fatal(n, err)
 	}
@@ -493,8 +493,8 @@ func TestMemoryRetainRepliedStatusDay(t *testing.T) {
 	if _, err := consumeRetainTest(t, c, e, store, p.consumer, now); err != nil {
 		t.Fatal(err)
 	}
-	if all := strings.Join(sent, " "); strings.Contains(all, report) || !strings.Contains(all, "Review revision") {
-		t.Fatal("incorrect status filtering")
+	if all := strings.Join(sent, " "); !strings.Contains(all, report) || !strings.Contains(all, "Keep the previous schedule") || !strings.Contains(all, "Review revision") {
+		t.Fatal("missing mixed day or ordinary message")
 	}
 }
 
