@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -53,7 +54,7 @@ func orgSnapshotFromTreeCase(t *testing.T, fixture testkit.OrgTreeFixture, index
 			todo.DirectionID = taskFixture.DirectionID
 			todo.CreatedAt, todo.UpdatedAt = input.GeneratedAt, input.GeneratedAt
 			if taskFixture.ReviewState != "" {
-				todo.Supervision.Reviews = []TaskReview{{At: input.GeneratedAt.Add(-10 * time.Minute), Verdict: reviewRework}}
+				todo.Supervision.Reviews = []TaskReview{{At: input.GeneratedAt.Add(-10 * time.Minute), Verdict: todobook.ReviewRework}}
 			}
 			for _, agent := range taskFixture.Agents {
 				todo.Agents = append(todo.Agents, TodoAgent{MachineID: agent.Machine, SessionID: agent.Session,
@@ -89,7 +90,7 @@ func orgSnapshotFromTreeCase(t *testing.T, fixture testkit.OrgTreeFixture, index
 	}
 	for machine, list := range lists {
 		e.f.setSessions(machine, list...)
-		e.s.fleetKeepPrevious(machine, list)
+		keepRows(e.s, machine, list)
 	}
 	for _, interaction := range input.Interactions {
 		e.f.hubCards = append(e.f.hubCards, proto.Interaction{ID: interaction.ID, MachineID: interaction.Machine,

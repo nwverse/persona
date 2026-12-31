@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
@@ -10,14 +11,16 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// WriteInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
+// writeInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
 // remembered before it is written: Claude Code says it queued it within a millisecond (measured on 2.1.322), and the
 // reader drops a lifecycle line of an id it does not know. A message whose write failed is forgotten again.
-func (p *Process) WriteInput(in agentexec.ProcessInput) error {
+func (p *Process) writeInput(in agentexec.ProcessInput) error {
 	in.Queued, in.At = false, time.Now()
 	in.ID, in.Turn = in.Turn.MessageID(agentutil.NewUUID())
+	in.DeliveryID = cmp.Or(in.DeliveryID, wireids.ClientMsgID(in.ID))
 	if in.BeforeWrite != nil {
 		if err := in.BeforeWrite(); err != nil {
 			return err
@@ -32,7 +35,7 @@ func (p *Process) WriteInput(in agentexec.ProcessInput) error {
 			message["hub_input_at"] = in.HubAt
 		}
 		owned, _ := json.Marshal(message)
-		if err := tuisubmit.AcceptInput(p.start.InputJournal, owned); err == nil {
+		if err := tuisubmit.AcceptBridgeInput(p.start.InputJournal, owned, p.start.InputLaunch); err == nil {
 			line = owned
 		} // else it goes in untracked, and its receipt stays unconfirmed
 	}
@@ -156,22 +159,16 @@ func (p *Process) BridgeWaits(waiting []string, withdrawn string) (back string) 
 // CancelQueued drops a waiting message from claude's queue: false when it was not waiting any more.
 func (p *Process) CancelQueued(ctx context.Context, id string) (bool, error) {
 	raw, err := p.ControlAnswer(ctx, map[string]any{"subtype": "cancel_async_message", "message_uuid": id})
-	if err != nil {
-		return false, err
-	}
-	var a struct {
-		Cancelled bool `json:"cancelled"`
-	}
-	_ = json.Unmarshal(raw, &a)
-	if a.Cancelled {
+	cancelled, err := CancellationResult(raw, err)
+	if cancelled {
 		p.CommandLifecycle(id, "cancelled") // its own line follows; the list should not show it meanwhile
 	}
-	return a.Cancelled, nil
+	return cancelled, err
 }
 
-// WriteQueuedAgain writes a cancelled message again, at the end of the queue. The turn may have ended meanwhile: it
+// writeQueuedAgain writes a cancelled message again, at the end of the queue. The turn may have ended meanwhile: it
 // then starts the next one, as any message to an idle conversation does.
-func (p *Process) WriteQueuedAgain(w agentexec.ProcessInput) error {
+func (p *Process) writeQueuedAgain(w agentexec.ProcessInput) error {
 	p.mu.Lock()
 	wasBusy := p.busy
 	p.busy = true
@@ -180,7 +177,7 @@ func (p *Process) WriteQueuedAgain(w agentexec.ProcessInput) error {
 	}
 	p.lastActive = time.Now()
 	p.mu.Unlock()
-	if err := p.WriteInput(w); err != nil {
+	if err := p.writeInput(w); err != nil {
 		p.mu.Lock()
 		if !wasBusy {
 			p.busy = false

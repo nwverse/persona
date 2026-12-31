@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"cmp"
 	"context"
 	"encoding/json"
@@ -143,7 +145,8 @@ func (r runtimeNavigation) nav() runtimeextras.RuntimeNavigation {
 	return runtimeextras.NewRuntimeNavigation(
 		r.read, r.validate,
 		func(sid string, items []proto.Item, allow func() bool) []proto.Item {
-			return r.node.echoes.tagIfOwned(cmp.Or(r.scopeKey, sid), r.serial, r.gen, echoInRuntime, items, allow)
+			allowed := allow == nil || allow()
+			return r.node.echoes.TagIfOwned(cmp.Or(r.scopeKey, sid), r.serial, r.gen, transcriptindex.EchoInRuntime, items, allowed)
 		},
 		func(sid string, items []proto.Item, allow func() bool) {
 			r.node.toolViews.attachWithUsesOwnedIf(cmp.Or(r.scopeKey, sid), r.serial, r.gen, items, false, nil, allow)
@@ -162,10 +165,6 @@ func (r runtimeNavigation) InputPreviews(ctx context.Context, p proto.InputPrevi
 func (r runtimeNavigation) ItemsWindow(ctx context.Context, p proto.ItemsWindowRequest) (proto.ItemsWindow, error) {
 	return r.nav().ItemsWindow(ctx, p)
 }
-
-// runtimeReadGate aliases runtimereg.ReadGate so node.go keeps its field type
-// while the scheduling gate and backfill predicates live in agentexec/runtimereg.
-type runtimeReadGate = runtimereg.ReadGate
 
 func (n *Node) enterRuntimeForeground(h *runtimeConn) func() {
 	var releaseGlobal, releaseLocal func()
@@ -210,9 +209,4 @@ func (n *Node) aliasesOf(id, t string, earlier []string, listed func(string) boo
 		line = n.runtimes.forkLineCache().Line(p, n.ownTranscriptPath, validID)
 	}
 	return runtimereg.AliasesOf(id, t, earlier, listed, line)
-}
-
-// forkedFrom is the session the transcript at path was forked from.
-func forkedFrom(path string) (parent string, whole bool) {
-	return runtimereg.ForkedFrom(path, validID)
 }

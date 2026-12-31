@@ -489,6 +489,9 @@ func doExtRead[T any](
 				return nil, flight.err
 			}
 			out, runErr := run(ctx, grant)
+			if method == assistantwire.MethodKBSearch && ctx.Err() != nil {
+				out, runErr = nil, searchContextError(ctx.Err())
+			}
 			if revoked() {
 				completed = true
 				flight.err = kbRPCError(memorypurge.ErrRevoked)

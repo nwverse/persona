@@ -27,7 +27,7 @@ func (admitHost) Claim(string) string                      { return "" }
 func admitSorter(t *testing.T) (*Sorter, *ledger.Book) {
 	t.Helper()
 	b := ledger.New(admitCore{}, nil, nil, nil, nil, nil, nil)
-	desk := source.NewDesk(b, admitHost{})
+	desk := source.NewDesk(b, admitHost{}, nil)
 	return NewSorter(b, desk, &triagepace.Book{}), b
 }
 
@@ -36,9 +36,15 @@ func admitItem(id, last string) *record.InboxItem {
 		UpdatedAt: time.Now(), Mail: &record.InboxMail{AccountID: "acc1"}}
 }
 
+func admitRef(b *ledger.Book, it *record.InboxItem) ledger.Ref {
+	var r ledger.Ref
+	b.Step(func(st *ledger.Step) { r = st.Ref(it) })
+	return r
+}
+
 func admit(s *Sorter, b *ledger.Book, it *record.InboxItem) Admission {
 	round := b.BeginRound(false)
-	a := s.Admit(round, []*record.InboxItem{it}, []Verdict{{}}, source.EntityStates{})
+	a := s.Admit(round, []ledger.Ref{admitRef(b, it)}, []Verdict{{}}, source.EntityStates{})
 	b.EndRound()
 	return a
 }
@@ -86,7 +92,7 @@ func TestSortDoesNotOverwriteAUserFiledItem(t *testing.T) {
 	if _, err := b.StageDone(filed.ID, true, false, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	s.Sort(filed, "a", v, time.Now())
+	s.Sort(admitRef(b, filed), "a", v, time.Now())
 	if filed.DoneBy != "user" {
 		t.Fatalf("user filing overwritten by sort: DoneBy=%q", filed.DoneBy)
 	}
@@ -94,7 +100,7 @@ func TestSortDoesNotOverwriteAUserFiledItem(t *testing.T) {
 	read := admitItem("mail:2", "a")
 	read.Read, read.Tier = true, record.TierFYI
 	b.Publish(read.ID, read)
-	s.Sort(read, "a", v, time.Now())
+	s.Sort(admitRef(b, read), "a", v, time.Now())
 	if read.DoneBy != "read" {
 		t.Fatalf("an open read item should be settled as read, DoneBy=%q", read.DoneBy)
 	}

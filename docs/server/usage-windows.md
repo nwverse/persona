@@ -13,7 +13,7 @@ Persona obtains quota windows through local agent output, without making authent
 | --- | --- | --- |
 | Codex app-server | In a bounded background poll, the node asks the official local Codex app-server for `account/rateLimits/read`. Codex makes the authenticated usage read and can return `accountId` with the same snapshot. Persona sends only a digest of a personal account ID to the usage manager | Preferred |
 | Codex rollout | `token_count` events in `~/.codex/sessions/…/rollout-*.jsonl` carry `rate_limits`: `primary` / `secondary` with `used_percent`, `window_minutes`, `resets_at` (seconds), plus `plan_type`, `limit_id`. The node reads the tail (512 KB) of the most recent few rollouts and takes the last event whose `limit_id` is `codex` (or unset). This sample identifies its reporting source only | Fallback |
-| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`readAssistant`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
+| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`AssistantLine`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
 | Claude Code CLI (`get_usage` / `/usage`, #12412) | In a bounded background poll (`usagewindows_claude.go`), the node invokes each local Claude Code config directory through the computer's built-in `claude` launcher in the login shell (matching shell functions, aliases, and PATH wrappers), reading subscription windows via the stream-json `get_usage` control request (falling back to `claude -p /usage --output-format json --verbose` when `get_usage` is unsupported or returns no windows). No login credentials are read and no model request is started; the probe ends its claude by closing its input, so Claude Code removes its own `sessions/<pid>.json`, and kills it only when it has not exited within 5 seconds (an immediate kill left one behind per probe, #19447). That claude is started with a private 0600 `--settings` file carrying the sign-in keys of that directory's own `settings.json` (`env`, the login keys and the model, never the file's hooks, plugins, permissions or status line) and hooks off, so a launcher that keeps its gateway, proxy, certificates or credential there is probed with them instead of falling back to the default credential store (#25907). After the first poll, each directory is re-read only after Claude Code activity since the last probe finished (the probe's own writes are not activity) or a window reset (at most once every 5 minutes); a directory that answered no windows is re-read at most every 30 minutes even while it is active, since activity there cannot make a probe that cannot sign in succeed (#25907). Complements the stream source for computers without active Persona conversations and also supplies plan names (enriched from the directory's non-secret `.claude.json` `oauthAccount` tier metadata when available, #26051) and per-model windows | Preferred (complements stream) |
 | Claude Code status line | Claude Code puts `rate_limits` (`five_hour` / `seven_day`, each with `used_percentage`, `resets_at`) in the **JSON input of the status line command** (see its changelog), and writes it to neither the transcript nor any other file. A wrapper dropping it into `~/.persona/usage/claude*.json` still works and wins over the CLI probe when fresh (within 15 minutes) | Optional override |
 | Local usage snapshot | A local collector writes one account per file under the node's `usage/sources/` directory. The node reads quota windows or a prepaid balance from the file. See [Local usage snapshots](#local-usage-snapshots) | Optional |
@@ -44,7 +44,7 @@ A computer can be signed in to several Antigravity accounts: agy's own sign-in a
 (docs/integrations/runtimes.md "Multiple Antigravity CLI accounts"). The node reads every enabled, signed-in profile on
 its own schedule, whether or not an agent works on it, so each account appears as its own row with its own 5h and 7d
 windows. The companion's after-turn quota read skips profiles, so the node also reads a profile one minute after it was
-used: a turn of one of its sessions that the node saw end, or a model request on it (`server/internal/node/usagewindows_agy_afteruse.go`).
+used: a turn of one of its sessions that the node saw end, or a model request on it (`server/internal/node/agentexec/usagequota/orchestrator/windows_afteruse.go`).
 Uses within that minute share one read; the read never runs during a polling round, during the account's 30-minute
 error backoff, or less than two minutes after the account's last read, and it sets the account's next scheduled read as
 a polling round does. A busy account is therefore read at most every two minutes, an idle one exactly as before. On the way out, after same-account rows are folded and each row's launchers are known, the hub sets `use` on
@@ -178,7 +178,7 @@ passes them to the manager on the node RPC only (`UsageNodeAccount.persona_accou
 
 ## Collection and merging
 
-- **node** (`server/internal/node/usagewindows.go`, `usagewindows_codex.go`, `usagewindows_claude.go`, `usagewindows_claudestream.go`, `usagewindows_cursor.go`): refreshes every 5 minutes (the first time 20 seconds after connecting to the hub, so the hub's `node.configure` delivers the switch first).
+- **node** (`server/internal/node/agentexec/usagequota/orchestrator/windows.go`, `windows_codex.go`, `windows_claude.go`, `windows_stream.go`, `../cursor.go`): refreshes every 5 minutes (the first time 20 seconds after connecting to the hub, so the hub's `node.configure` delivers the switch first).
   Each source keeps its last sample even when it goes quiet. This includes a Codex home, a Claude config directory, a `claude*.json` drop, a local usage snapshot, a local runtime ID, or the Claude conversations of one launcher and config directory choice. Samples expire after 3 days.
   The node saves these samples in `usage/windows.json` under its state directory and restores them after a restart within 3 days of sampling (turning off usage windows on the hub deletes the file).
   Windows whose `resets_at` has passed are dropped (those numbers belong to the previous period);
@@ -195,6 +195,8 @@ passes them to the manager on the node RPC only (`UsageNodeAccount.persona_accou
   - **Codex**: samples with the same upstream personal account ID form one row, with the newest sample's windows and the names of the computers that reported it. Without a personal account ID, each source gets its own row with its source label. A shared workspace ID does not identify a member's allowance. A reset time describes a window and plays no part in Codex account grouping.
   - **Antigravity** (#13964, #14585) uses the provider ID `antigravity` for both the companion's `agy` and external sources. The manager first pairs local and external rows by model scope, window length and exact reset second. Each side must match exactly one row on the other side within that scope.
     A local window without a reset can then fill a missing duration or combine with an external window that also lacks a reset. This requires a known scope whose comparable timed windows agree. A full window keeps its 100% remaining and has no countdown. Gemini and Claude/GPT match independently. Ambiguous seats and conflicting windows stay separate. The display keeps external row identity and window metadata, prefers fresh readings, and uses the external value on a tie. The gateway poll cache keeps its original windows.
+    An untouched scope has every window at 0% without a reset, so it has nothing to match by. It follows its local row's timed windows instead. The local row needs at least one window with a future reset, and all such windows must fold into one external row that no other local row matches. The scope must have a name, and both rows must report it as untouched, with each window length once. The external row must have every local length and may have more. The scope folds as a whole or stays on the local row. Inside a matched scope, a conflicting window without a reset stays on the local row and does not hold the untouched scope back.
+    An external row stays separate from a computer's account when it names a different email, also in the public label that another hub's usage answer carries. An email that only a local collector reported counts too, but the shared answer never shows it. A row from another hub also stays separate when its row ID cannot belong to the computer's account. The ID counts only if this computer reported an account key and the other hub's row lists no `sources`, because a gateway may otherwise have given the ID. An older computer behind the other hub may report no key or name. Its row then stays separate even for the same account.
     This folding is for display only (`DisplayUsageAccounts`): the usage answer and the assistant's live snapshot share it, while scheduling (`Devices.UsageAccounts`, `CapacitySnapshot`) reads the unfolded rows (#44062).
   - **Local usage snapshots**: the machine and file ID identify the row, so it stays stable across quota resets.
   - **Other providers**: local samples carrying a matching hashed `account_key` merge directly; unkeyed samples for one provider can merge when their shared plan windows match within 60 seconds (covering sub-second or cross-second jitter between CLI and stream collectors) without conflicting identities or ambiguous named seats. Each window length takes the newest sample with that window.
@@ -226,7 +228,7 @@ A window from a usage extension may also carry the gateway's protection line:
 {"label": "7d", "window_minutes": 10080, "used_percent": 55.0, "resets_at": "2026-11-27T09:00:00Z", "protect_percent": 99.0}
 ```
 
-A separate Codex reading from a local rollout file carries `"reading_source": "rollout"`. When it is stale, Web Usage keeps its machine, sample time and quota values available as source details and excludes it from the account count and reset timeline. Existing matches between local readings and extension accounts retain their merged account row. Older nodes and managers omit the field. A live team seat may also lack a personal account key, so a missing key alone does not identify a file reading.
+A separate Codex reading from a local rollout file carries `"reading_source": "rollout"`. When it is stale, Web Usage keeps its machine, sample time and quota values available as source details and excludes it from the account count and reset timeline. A stale rollout superseded by one unambiguous newer verified account with matching plan windows on the same machine is omitted; any additional unidentified local Codex source on that machine, regardless of freshness or `reading_source`, prevents suppression. Readings from other machines and ambiguous accounts or homes remain available. Existing matches between local readings and extension accounts retain their merged account row. Older nodes and managers omit the field. A live team seat may also lack a personal account key, so a missing key alone does not identify a file reading.
 
 `local` says the numbers were read on one of the computers. `machines` names those computers (their names in hub.json now, #1907), and `sources` names the account-pool gateways that reported it (below).
 
@@ -260,7 +262,7 @@ A gateway whose answer fits none of the three adapters is read by an extension t
 {"id": "src-3a4b5c6d", "name": "Pool", "type": "extension", "extension": "example-usage", "launcher": "pool"}
 ```
 
-It is written in `manager.json` (the admin page lists it and can rename, switch and remove it, not create it). Its rows are shown as the extension sent them and are never merged with the computers' accounts. Besides the usual fields a window may carry `group`, `title` and `note`, and `protect_percent` (below), and an account `headline` and `notice` (plain text in the user's language): windows next to each other with the same `group` belong together, an account with a `notice` and no window says why there is nothing to draw. All are optional; without them a client draws the flat windows as before.
+It is written in `manager.json` (the admin page lists it and can rename, switch and remove it, not create it). Its rows are never merged with each other or with another gateway's rows, and keep the order and window details that the extension sent. They keep their name too, unless it is an email address and the plan is known from the row or from the computer's reading below. The title then names the plan (`Claude Max`), and the email becomes the `account_label` if the row has none. A computer's reading of the same account can fold into such a row. It adds the computer's name and, when fresher, its percentages. Antigravity rows fold this way for display only (see **Antigravity** above). Besides the usual fields a window may carry `group`, `title` and `note`, and `protect_percent` (below), and an account `headline` and `notice` (plain text in the user's language): windows next to each other with the same `group` belong together, an account with a `notice` and no window says why there is nothing to draw. All are optional; without them a client draws the flat windows as before.
 
 `protect_percent` (0 to 100, #13173) is the used percentage at which the gateway stops sending work to that account for that window (its quota protection line). It can differ per account and per window, so an extension sends the value that applies to each window it lists. A number outside 0 to 100, or one that is not a number, is dropped (never clamped into a value); a window without it simply has no line. The hub carries it unchanged in `GET /api/v1/usage/windows` as `protect_percent` on the window, only for rows an extension sent; windows read by the computers or by the built-in gateway adapters never have it. Clients draw a marker on the window's bar at that percentage and ignore the field when it is absent.
 
@@ -340,7 +342,7 @@ The manager shows gateway accounts alongside each computer's samples using "Coll
   account of the same provider. All active windows must agree on model, duration and reset, including a timed plan window.
   The row keeps the computer's ID and launchers, lists both sources and uses the gateway title and freshest usable reading.
   A tie keeps the computer's reading. Failed, ambiguous, partial or conflicting matches stay separate, as do two stale readings.
-  Older feeds can omit the label and forwarding metadata. Antigravity keeps its existing per-scope reconciliation.
+  Older feeds can omit the label and forwarding metadata. Antigravity keeps its per-scope reconciliation, where the label and row ID can only keep two accounts apart.
 - For other providers, two different accounts in the same gateway stay separate even when their reset times match.
 - A merged account takes the newest sample's numbers and lists its sources: the computers that read it, by name (`machines`), and the gateway's name; the line under the popover title reads "MacBook · Relay"; with only one source, just that one. Never a word like "this computer": the clients run on phones and other computers, where it would point at the wrong device (#1907). Against an older hub that only sends `local`, every client says "Computer" (zh-Hans 电脑, ja コンピューター) instead.
 - When a gateway's **read fails, its last answer is kept and marked out of date**, so accounts do not disappear; dropped after 3 days. `problem` says why, from the source's error code, and the popover words it (the admin page's "Usage sources" gives the exact reason):
@@ -380,6 +382,51 @@ The same read round (above) keeps a list on the side, stored in the manager's me
 - `listed` is the number of distinct account ids read this round (an account appearing on two pages counts once), matching the number of this source's entries in `accounts`.
 - At most 2000 accounts; when the limit is hit, the gateway returns a page cursor already used, or a page after the first fails, `complete` is `false` (a failure on the first page fails the whole round).
 - The sidebar samples (`GET /api/v1/usage/windows`) are as before: disabled accounts and those with no drawable window are still not listed, and length-less kinds like `kiro_bonus` are still not drawn.
+
+### Seats of an account pool
+
+A client that shows one session's quota has to know whose quota it is and what its gateway can still use. The manager
+says both, so no client works them out from launcher names, addresses or percentages (#50088). All of it comes from
+what was last read: no request asks a gateway, and nothing is stored. Every field is optional and absent from an older
+manager.
+
+- **Whose quota**: each launcher of `GET /api/v1/machines/{mid}/launchers`, and an `unavailable` one that is unhealthy, carries
+  `quota_route`, resolved by the binding dispatch reads headroom with (`GatewayPoolFor`). `source` is the token of
+  the usage source that reads its gateway, `provider` whose accounts serve it (`auto`: the launcher's own), and
+  `model_pools` the models counted under another name there (`""`: under a name that is not sent out). `local: true` means the accounts the computer is signed in
+  to. `{}` means neither: a provider's paid API, or a gateway that no source reads, or that several could be.
+- **Which seats**: a gateway account in `GET /api/v1/usage/windows` carries `seats` `[{source, state?, recovers_at?, models?}]`, one for
+  each source it was read from (a merged account can have several). `state` projects the gateway's account list above
+  with dispatch's rules: `available`, `cooling` (back on its own, at `recovers_at` when known), `paused` (it does not
+  schedule it, whatever is left), `disabled` (taken out of the pool) or `unknown` (the list or the account's numbers
+  are out of date). `models` `[{names, state, recovers_at?}]` is the answer per model, by its ID and its
+  public aliases; a model that is under none of the names is not known to be offered. A source without an account list sends no `state`: its windows are quota readings only.
+- **Seats without a reading**: `unread_seats` `[{provider, source, state, …}]` next to `accounts` lists the Claude, Codex and
+  Antigravity seats that have no row there, so that a pool's total is right. They carry neither a name nor an account
+  ID. Disabled seats and hidden providers are left out.
+- **What stays inside**: `source` is `proto.PublicUsageSource`, one stable token for a source on both answers. The ID
+  behind it never leaves, because that of a source an extension contributes is made of the extension's and the
+  contribution's IDs. The names of models and model pools go through `proto.PublicModelName`: a host in front of a
+  model is cut off, and an address (a URL, an IP, a host with a port), a path, an email or an internal ID is not sent.
+- **Which models**: an Antigravity window carries `model_scope`, `gemini` or `claude/gpt`, also where the source names
+  the group only in the window's group or in the account's name.
+
+The web's quota ring in the message box draws from these (`web/src/lib/composer-quota-target.ts`):
+
+- **Whose first, then how old.** The account is settled over all of them, old readings included: one the hub bound to
+  the launcher on this computer is never replaced by another that happens to be fresher, and one read only on another
+  computer is never taken. Then the windows of the session's model are picked, and only what is left is judged by age.
+- **Available** takes both the gateway's yes and quota above the protection reserve. With a roster, the model must be in
+  it under its ID or a public alias, whatever else the seat has.
+- **The total** counts every seat but the disabled ones. An out-of-date one is not available. One without a reading is
+  when the gateway says so, but the average leaves it out. Where a source sends no `state`, the average is of what is
+  left and is called that, because nothing says what can be scheduled.
+- **A resting seat is back** at the latest known end of its holds: its cooldown, the model's own and each window that is
+  used up. If any of them gives no time, that is only the earliest it can be. If none does, the time is unknown.
+- **`hide_stale_windows`** holds in a pool as it does for one account: an out-of-date seat keeps its name, its age and the
+  gateway's word on it (a cooling or paused one shows both), but its windows and the resets they gave are gone.
+
+Without a certain match it draws nothing.
 
 ### Generic format (`type: "generic"`)
 

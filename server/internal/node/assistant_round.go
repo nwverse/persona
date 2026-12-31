@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,11 +28,11 @@ import (
 // state, so it is compacted when idle again (stopSettled; a fresh round stops the process the same way). Replacing one
 // still working (a turn, one Claude Code started, background tasks, a compaction, a message it queued or has not
 // reported on yet) would lose that work, so there is no second queue at the node: a round's process reports itself
-// working until it settled (assistantSessions), and the manager keeps its supervision messages in its persisted relay
+// working until it settled (assistantSessionsIn), and the manager keeps its supervision messages in its persisted relay
 // queue meanwhile. A message that needs every tool and comes anyway (the owner's, a relay racing the row) while the
 // process runs a turn waits for that turn, up to roundTurnWait (30 s), inside its send and holding the conversation's
 // locks, then goes into a plain resume with every tool (awaitRoundTurn); a Stop meanwhile ends the round at once and the
-// message goes in once that process exited (stopAwaited). Past the wait, with only background tasks running, or as Claude Code begins a turn of
+// message goes in once that process exited (the stop path's awaiter step). Past the wait, with only background tasks running, or as Claude Code begins a turn of
 // its own after the wait looked, the message goes into the working process as Claude Code queues it (the owner's
 // preempting a background round, as assistant/owner_preempt.go says) and runs once on the round's tools; the process is
 // then marked to retire and is let go once it settled (roundSettled), so the next message starts a process with every
@@ -41,9 +40,9 @@ import (
 //
 // --resume-session-at is a print-mode flag Claude Code does not document. It is used only where it was measured: Claude
 // Code (not Codex, an agent runtime or a guest), roundMinClaude or later, an idle
-// process with no background tasks, and an anchor found on the transcript's latest chain (roundAnchor). Anything else
+// process with no background tasks, and an anchor found on the transcript's latest chain (nodeassistant.ParseRoundAnchor). Anything else
 // sends as before and says why in the answer (context "kept"); a round whose process does not start is sent once more
-// as before. A round's process has started when it prints its init (readAssistant): one that refuses the anchor prints
+// as before. A round's process has started when it prints its init (AssistantLine): one that refuses the anchor prints
 // only a result with no turn and exits 1.
 
 // The answer's context: the round started from the first turn (fresh), or went in as before (kept), and why.
@@ -109,7 +108,7 @@ func (r *roundResult) set(context, why string) {
 }
 
 // keptBusy: the round goes in as before because the conversation's process works (roundWhyBusy), so it joins that
-// process (assistantSend).
+// process (admitAssistant).
 func (r *roundResult) keptBusy() bool {
 	if r == nil {
 		return false
@@ -163,7 +162,7 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 	}
 	version := ""
 	if p != nil && p.Alive() {
-		subagentBusy := p.StartedWith().Agent == "claude" && n.hasRunningSubagent(id)
+		subagentBusy := n.subagentUnder(p)
 		working, other, running := p.RoundFit()
 		if other {
 			return kept(nodeassistant.W123RoundWhyUnsupported)
@@ -204,18 +203,18 @@ func settleFor() time.Duration { return cmp.Or(time.Duration(assistantSettle.Loa
 // stopSettled stops p, the conversation's process, once it settled, waiting up to assistantSettle for it; the caller
 // holds the conversation's assistantLife lock, so no send starts a turn meanwhile. The last look and removal from
 // the process directory are taken under n.mu and p.mu, which the reader takes to mark a turn Claude Code starts on its own
-// (readAssistant), and both locks are released before p.stop() runs. True when p is stopped or had exited; false,
+// (AssistantLine), and both locks are released before p.stop() runs. True when p is stopped or had exited; false,
 // with p left running, when it works by then, printed all along, is no longer the conversation's process, or ctx ended.
 func (n *Node) stopSettled(ctx context.Context, p *nodeassistant.Process) bool {
 	deadline := time.Now().Add(settleFor())
 	for {
-		subagentActive := p.StartedWith().Agent == "claude" && p.Alive() && n.hasRunningSubagent(p.ID())
+		subagentActive := p.Alive() && n.subagentUnder(p)
 		n.mu.Lock()
-		held := subagentActive || n.hookFlights.active(p.ID()) || n.recoveryReg().Lookup(p.ID()) != nil
+		held := subagentActive || n.hookFlights.active(p.ID()) || n.recoveries().Of(p.ID()) != nil
 		look, current := n.processes.LetGoAndTake(p, held, settleFor())
 		if look.Stop && current {
-			keepLaunch(&n.policy, p)
-			n.retireAuthority(true, p, false) // p released: n->k, not p->k (#33387)
+			p.KeepLaunch(&n.policy)
+			n.seat().Forget(p, false) // p released: n->k, not p->k (#33387)
 		}
 		n.mu.Unlock()
 		if look.Stop && look.Alive {
@@ -247,11 +246,11 @@ func (n *Node) lookSettled(p *nodeassistant.Process, wait time.Duration) {
 }
 
 // roundSettled looks at p, a round's process, until it settled: then its row goes to the manager as no longer working
-// (assistantSessions), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
-// conversation's next message starts a process with every tool (assistantSend). Under the conversation's assistantLife
+// (assistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
+// conversation's next message starts a process with every tool (admitAssistant). Under the conversation's assistantLife
 // lock, as a send replaces a process; stopSettled looks again.
 func (n *Node) roundSettled(p *nodeassistant.Process) {
-	subagentActive := p.StartedWith().Agent == "claude" && p.Alive() && n.hasRunningSubagent(p.ID())
+	subagentActive := p.Alive() && n.subagentUnder(p)
 	again, terminalsOnly, retire, gone, wait := p.SettledNow(subagentActive, settleFor())
 	if gone {
 		return
@@ -290,18 +289,18 @@ func (n *Node) letRetiredGo(p *nodeassistant.Process) {
 // roundTurnWait bounds how long a message that needs every tool waits for a round's process to end its turn
 // (awaitRoundTurn) before it joins that process on the round's tools, as it did without the wait. The node's RPC carries
 // no deadline: the hub waits 90 s for an app's message to a working row (hub/send.go sendWait) and the manager's drain
-// 90 s (assistant/conversations.go drainRelays); after the wait come the settle second and the start (assistantStartWait),
+// 90 s (assistant/conversations.go drainRelays); after the wait come the settle second and the start (nodeassistant.StartWait),
 // and a message sent right behind this one waits for all of it on the typing lock. A variable so tests can shorten it.
 var roundTurnWait = 30 * time.Second
 
 // awaitRoundTurn: a message that needs every tool came for p, a round's process: wait while p runs a turn (busy, a
 // compaction, a message Claude Code holds), up to roundTurnWait, so the message goes into a plain resume with every tool
-// once p settled (assistantSend, stopSettled) rather than into p on the round's tools. The caller holds the
+// once p settled (admitAssistant, stopSettled) rather than into p on the round's tools. The caller holds the
 // conversation's typing and assistantLife locks: messages sent after it wait behind it, in their order, and nothing
 // starts a turn in p meanwhile. Not for background tasks alone (they may run for hours), nor once an earlier message
 // went into p (retire): this one joins it behind that one. A recovery of p's turn that begins meanwhile is cancelled,
-// as the message would have cancelled it had it come a moment later (assistantSend); a Stop ends p at once
-// (assistantInterrupt), and the message goes in once p exited. A wait says in one log line how it ended and how long it
+// as the message would have cancelled it had it come a moment later (admitAssistant); a Stop ends p at once
+// (the assistant interrupt owner), and the message goes in once p exited. A wait says in one log line how it ended and how long it
 // took.
 func (n *Node) awaitRoundTurn(ctx context.Context, p *nodeassistant.Process) {
 	start := time.Now()
@@ -321,7 +320,7 @@ func (n *Node) awaitRoundTurn(ctx context.Context, p *nodeassistant.Process) {
 	defer tick.Stop()
 	for {
 		n.mu.Lock()
-		current, recovering := n.processes.Session(p.ID()) == p, n.recoveryReg().Lookup(p.ID()) != nil
+		current, recovering := n.processes.Session(p.ID()) == p, n.recoveries().Of(p.ID()) != nil
 		n.mu.Unlock()
 		if recovering {
 			n.cancelAssistantRecovery(p.ID())
@@ -340,58 +339,6 @@ func (n *Node) awaitRoundTurn(ctx context.Context, p *nodeassistant.Process) {
 	}
 }
 
-// stopAwaited marks the round as stopping under the process lock so awaitRoundTurn waits for its exit.
-// It releases the lock before calling stop, which takes the same lock to read the exit snapshot.
-// If no message is waiting, false leaves the request to the normal Stop path.
-func (n *Node) stopAwaited(id string) bool {
-	p := n.localSessionProc(id)
-	return p != nil && p.StopForAwaiter()
-}
-
-// roundTranscript is what roundAnchor read in a transcript: the anchor ("" for none), the Claude Code version that wrote
-// its last line, and its size.
-type roundTranscript struct {
-	anchor, version string
-	size            int64
-}
-
-// roundLine is what roundAnchor reads of a line. The JSON DTO stays in the
-// node package for the white-box tests that unmarshal transcript lines; the
-// classification and ancestor walk live in node/assistant.
-type roundLine struct {
-	Type      string  `json:"type"`
-	UUID      string  `json:"uuid"`
-	Parent    *string `json:"parentUuid"`
-	Sidechain bool    `json:"isSidechain"`
-	Meta      bool    `json:"isMeta"`
-	Summary   bool    `json:"isCompactSummary"`
-	Version   string  `json:"version"`
-	Message   *struct {
-		StopReason string          `json:"stop_reason"`
-		Content    json.RawMessage `json:"content"`
-	} `json:"message"`
-}
-
-// prompt says the line is a message someone wrote to the conversation: a user line that is no tool result, meta line
-// or compaction summary.
-func (l roundLine) prompt() bool {
-	var content json.RawMessage
-	if l.Message != nil {
-		content = l.Message.Content
-	}
-	return nodeassistant.RoundLinePrompt(l.Type, l.Sidechain, l.Meta, l.Summary, l.Message != nil, content)
-}
-
-// roundAnchor finds where a round resumes in the transcript at path; the pure
-// parser and ancestor walk are in node/assistant.
-func roundAnchor(path string) (roundTranscript, error) {
-	parsed, err := nodeassistant.ParseRoundAnchor(path)
-	if err != nil {
-		return roundTranscript{}, err
-	}
-	return roundTranscript{anchor: parsed.Anchor(), version: parsed.Version(), size: parsed.Size()}, nil
-}
-
 // noteRoundFork records that a background supervision round for baseID produced a forked Claude session id forkID.
 // The forked branch inherits the base session's assistant state so hooks and MCP calls retain assistant identity,
 // and stays hidden from the ordinary Agents list.
@@ -408,35 +355,15 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 	p := n.processes.Session(baseID)
 	n.mu.Unlock()
 	if n.state != nil {
-		cur, hasCur := n.state.get(forkID)
-		if !hasCur || cur.RoundForkOf != baseID {
-			st, _ := n.state.get(baseID)
-			if p != nil && st.Cwd == "" {
-				st.Cwd = p.StartedWith().Cwd
+		cur, hasCur := n.state.Get(forkID)
+		if !hasCur || cur.RoundForkOf() != baseID {
+			st, _ := n.state.Get(baseID)
+			from := st.ForkSource()
+			if p != nil {
+				from.Cwd = cmp.Or(from.Cwd, p.StartedWith().Cwd)
+				from.Launcher = cmp.Or(from.Launcher, p.StartedWith().Launcher)
 			}
-			if p != nil && st.Launcher == "" {
-				st.Launcher = p.StartedWith().Launcher
-			}
-			n.state.put(forkID, sessionState{
-				Launcher:                st.Launcher,
-				Cwd:                     st.Cwd,
-				Model:                   st.Model,
-				ModelFingerprint:        st.ModelFingerprint,
-				ModelEffort:             st.ModelEffort,
-				Origin:                  st.Origin,
-				OriginKnown:             st.OriginKnown,
-				ConfigDir:               st.ConfigDir,
-				SupervisionInstructions: st.SupervisionInstructions,
-				SupervisionRole:         st.SupervisionRole,
-				StyleInstructions:       st.StyleInstructions,
-				Opening:                 st.Opening.Clone(),
-				FollowsSetting:          st.FollowsSetting,
-				AppMode:                 st.AppMode,
-				AppModeExplicit:         st.AppModeExplicit,
-				AppEffort:               st.AppEffort,
-				StartedAt:               time.Now().UTC(),
-				RoundForkOf:             baseID,
-			})
+			n.state.ForkRound(forkID, baseID, from, st.Opening(), time.Now().UTC())
 		}
 	}
 	if !already {
@@ -457,8 +384,8 @@ func (n *Node) roundForkParent(id string) string {
 		return base
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.RoundForkOf != "" {
-			return st.RoundForkOf
+		if st, ok := n.state.Get(id); ok && st.RoundForkOf() != "" {
+			return st.RoundForkOf()
 		}
 	}
 	return ""

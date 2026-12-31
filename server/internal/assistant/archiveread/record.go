@@ -17,7 +17,7 @@ type Record = record
 // format and must stay byte-compatible with older stores; wrote is the in-memory archive write stamp and never
 // serialized.
 type record struct {
-	Session       proto.Session `json:"session"`
+	Session       storedSession `json:"session"`
 	Archived      bool          `json:"archived"`
 	ReadOnlyCodex bool          `json:"read_only_codex,omitempty"`
 	ChangedAt     time.Time     `json:"changed_at"`
@@ -117,6 +117,9 @@ func ArchiveBusy(s proto.Session) bool {
 	}
 	return false
 }
+
+// OfBot reports whether the record says that its session is a bot's chat.
+func (r record) OfBot() bool { return r.Session.Hierarchy != nil && r.Session.Hierarchy.Bot != nil }
 
 // SplitTail splits keys by their records' Archived flag, preserving key order: restored first, archived second.
 func SplitTail(records map[string]Record, keys []string) (restored, archived []string) {

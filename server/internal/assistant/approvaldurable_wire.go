@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -411,7 +412,7 @@ func resolvePortFor(s *Service) resolvePort { return resolvePort{Base: s, s: s} 
 
 func (p resolvePort) Cards() *cardbook.Book { return &p.s.fleet.cards }
 
-func (p resolvePort) SessionList() cardbook.Sessions { return cardSessions{p.s} }
+func (p resolvePort) SessionList() cardbook.Sessions { return &p.s.fleet.list }
 
 func (p resolvePort) Windows() cardbook.Windows { return p.s.approvalWindows() }
 
@@ -675,12 +676,12 @@ func (f compositeFacts) SameMachine(a, b string) bool {
 
 func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
 	cur, ok := f.s.todoNow(todoID)
-	if !ok || cur.Cancelled() || cur.Supervision.state(cur) == reviewCancelled {
+	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
 		return false, false, false, false, false
 	}
 	for _, ag := range cur.Agents {
 		if ag.SessionID == session && (ag.MachineID == machine || f.sameMachine.SameMachine(machine, ag.MachineID)) {
-			return true, false, false, true, ag.active()
+			return true, false, false, true, ag.Active()
 		}
 	}
 	return true, false, false, false, true
@@ -713,7 +714,7 @@ var (
 // question, a non-final Clarifying outcome while the card stays pending.
 func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
 	if approvaldurable.ReservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
-		return approvalops.Outcome{}, cardbook.ErrCannotAsk
+		return approvalops.Outcome{}, fmt.Errorf("%w: %w", approvalops.ErrNotApplied, cardbook.ErrCannotAsk)
 	}
 	if out, planned, err := ownercard.ApplyPlanCard(ctx, ix, op); planned {
 		return out, err
@@ -725,22 +726,12 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if out, ok, err := s.tryAutonomousPreparedCard(ctx, &ix, &op); ok {
 		return out, err
 	}
-	state := cardbook.NewPrepared(ctx, op, !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID))
-	_, err := s.waitInteractionPrepared(ctx, s.OwnCard(ctx, ix), state)
+	var registered atomic.Bool
+	waitCtx := approvaldurable.WithOnRegistered(ctx, func() { registered.Store(true) })
+	state := cardbook.NewPrepared(waitCtx, op, !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID))
+	_, err := s.waitInteractionPrepared(waitCtx, s.OwnCard(ctx, ix), state)
 	outcome, _, waiting, resultErr := state.Result(&s.fleet.cards)
-	if errors.Is(err, errApprovalClarifying) {
-		if waiting {
-			return approvalops.Outcome{Clarifying: true, Text: approvalops.WaitingText}, nil
-		}
-		return approvalops.Outcome{Clarifying: true, Text: approvalops.ClarifyingText}, nil
-	}
-	if err == nil {
-		err = resultErr
-	}
-	if err != nil {
-		return approvalops.Outcome{}, err
-	}
-	return outcome, nil
+	return approvaldurable.FinalizeWaitOutcome(outcome, err, resultErr, waiting, registered.Load(), ctx.Err())
 }
 
 func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, session string) bool {
@@ -748,11 +739,7 @@ func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, sessio
 		return false
 	}
 	if err := s.conversationAvailable(ctx, machine, session); err == nil {
-		var listed bool
-		s.fleet.mu.Lock()
-		_, listed = s.fleet.prev[machine][session]
-		s.fleet.mu.Unlock()
-		if !listed {
+		if !s.fleet.list.Previous(machine).Listed(session) {
 			if _, ok := s.session(ctx, machine, session); !ok {
 				return false
 			}
@@ -1190,7 +1177,7 @@ func (s *Service) retireInlineApprovalResult(ctx context.Context, to, id string,
 	if a.ID != "" {
 		s.approvals.RetireResult(journalPort(s), ctx, a)
 	}
-	relay.Drop(ctx, &s.relays.mu, relayQueues{s}, to, func(m relayMsg) bool {
+	relay.Drop(ctx, &s.relays.mu, relayQueues{s}, &s.relays.tries, to, func(m relayMsg) bool {
 		return approvaldurable.IsConsumedInline(approvalResultFrom, id, m.From, m.Continuation, m.ContinuationDigest, m.At, matchesContinuation)
 	})
 }

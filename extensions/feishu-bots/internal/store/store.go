@@ -40,6 +40,11 @@ const (
 	DefaultMeetingQACooldownSec = 10
 	MaxMeetingQACooldownSec     = 3600
 
+	MaxMeetingRoles            = 8
+	MaxMeetingRoleQueueSize    = 256
+	MaxMeetingRoleIntervalMs   = 60000
+	MaxMeetingEgressIntervalMs = 60000
+
 	RegStatusPending   = "pending"
 	RegStatusCompleted = "completed"
 	RegStatusExpired   = "expired"
@@ -102,7 +107,30 @@ type MeetingConfig struct {
 	Model         string   `json:"model,omitempty"`
 	Effort        string   `json:"effort,omitempty"`
 	AckReaction   string   `json:"ack_reaction,omitempty"`
+
+	// Multi-role meeting bus configuration. Empty Roles preserves the single
+	// physical-bot behavior exactly (zero configuration change).
+	Roles            []MeetingRoleConfig `json:"roles,omitempty"`
+	EgressIntervalMs int                 `json:"egress_interval_ms,omitempty"`
 }
+
+// MeetingRoleConfig declares one logical role agent sharing the single physical
+// placeholder bot in a meeting. Roles receive filtered inbound events through the
+// per-meeting event bus and publish outbound messages/cards/summaries only through
+// the unified egress arbiter (single physical bot, lease generation fenced).
+type MeetingRoleConfig struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name,omitempty"`
+	DisplayName     string   `json:"display_name,omitempty"`
+	SignaturePrefix string   `json:"signature_prefix,omitempty"`
+	EventTypes      []string `json:"event_types,omitempty"`
+	WakeKeywords    []string `json:"wake_keywords,omitempty"`
+	Priority        int      `json:"priority,omitempty"`
+	MinIntervalMs   int      `json:"min_interval_ms,omitempty"`
+	QueueSize       int      `json:"queue_size,omitempty"`
+}
+
+var meetingRoleIDRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // HasCalendarAuth reports whether any calendar user token or refresh token is stored.
 func (m MeetingConfig) HasCalendarAuth() bool {
@@ -139,6 +167,60 @@ func (m *MeetingConfig) Validate() error {
 	m.Launcher = strings.TrimSpace(m.Launcher)
 	m.Model = strings.TrimSpace(m.Model)
 	m.Effort = strings.ToLower(strings.TrimSpace(m.Effort))
+	if m.EgressIntervalMs < 0 || m.EgressIntervalMs > MaxMeetingEgressIntervalMs {
+		return fmt.Errorf("invalid meeting_egress_interval_ms %d: want 0..%d", m.EgressIntervalMs, MaxMeetingEgressIntervalMs)
+	}
+	if len(m.Roles) > MaxMeetingRoles {
+		return fmt.Errorf("meeting_roles exceeds %d roles", MaxMeetingRoles)
+	}
+	seenRoles := make(map[string]bool, len(m.Roles))
+	for i := range m.Roles {
+		role := &m.Roles[i]
+		role.ID = strings.ToLower(strings.TrimSpace(role.ID))
+		role.Name = strings.TrimSpace(role.Name)
+		role.DisplayName = strings.TrimSpace(role.DisplayName)
+		role.SignaturePrefix = strings.TrimSpace(role.SignaturePrefix)
+		role.EventTypes = cleanStringList(role.EventTypes)
+		role.WakeKeywords = cleanStringList(role.WakeKeywords)
+		if !meetingRoleIDRe.MatchString(role.ID) {
+			return fmt.Errorf("invalid meeting role id %q: want ^[a-z0-9][a-z0-9_-]{0,31}$", role.ID)
+		}
+		if seenRoles[role.ID] {
+			return fmt.Errorf("duplicate meeting role id %q", role.ID)
+		}
+		seenRoles[role.ID] = true
+		for _, field := range []struct {
+			name  string
+			value string
+			limit int
+		}{
+			{"name", role.Name, 64},
+			{"display_name", role.DisplayName, 64},
+			{"signature_prefix", role.SignaturePrefix, 64},
+		} {
+			if utf8.RuneCountInString(field.value) > field.limit || hasControlChar(field.value) {
+				return fmt.Errorf("invalid meeting role %s for %q", field.name, role.ID)
+			}
+		}
+		if role.Priority < 0 || role.Priority > 3 {
+			return fmt.Errorf("invalid meeting role priority %d for %q: want 0..3", role.Priority, role.ID)
+		}
+		if role.MinIntervalMs < 0 || role.MinIntervalMs > MaxMeetingRoleIntervalMs {
+			return fmt.Errorf("invalid meeting role min_interval_ms %d for %q: want 0..%d", role.MinIntervalMs, role.ID, MaxMeetingRoleIntervalMs)
+		}
+		if role.QueueSize < 0 || role.QueueSize > MaxMeetingRoleQueueSize {
+			return fmt.Errorf("invalid meeting role queue_size %d for %q: want 0..%d", role.QueueSize, role.ID, MaxMeetingRoleQueueSize)
+		}
+		for i, ev := range role.EventTypes {
+			normalized := strings.ToLower(strings.TrimSpace(ev))
+			switch normalized {
+			case "*", "caption", "transcript", "participant", "share", "message", "manual_control":
+			default:
+				return fmt.Errorf("invalid meeting role event type %q for %q", ev, role.ID)
+			}
+			role.EventTypes[i] = normalized
+		}
+	}
 
 	if m.QACooldownSec < 0 || m.QACooldownSec > MaxMeetingQACooldownSec {
 		return fmt.Errorf("invalid meeting_qa_cooldown_sec %d: want 0..%d", m.QACooldownSec, MaxMeetingQACooldownSec)
@@ -410,13 +492,22 @@ type PendingPermit struct {
 
 // MeetingRecord tracks one bot meeting attendance attempt / session.
 type MeetingRecord struct {
-	ID             string    `json:"id"`
-	BotID          string    `json:"bot_id"`
-	MeetingID      string    `json:"meeting_id,omitempty"`
-	MeetingNo      string    `json:"meeting_no,omitempty"`
-	Topic          string    `json:"topic,omitempty"`
-	Status         string    `json:"status"` // joining | active | ended | failed
-	EndReason      string    `json:"end_reason,omitempty"`
+	ID        string `json:"id"`
+	BotID     string `json:"bot_id"`
+	MeetingID string `json:"meeting_id,omitempty"`
+	MeetingNo string `json:"meeting_no,omitempty"`
+	// CalendarMatched distinguishes a manual join matched to a calendar slot
+	// from an automatic attempt. Older automatic rows omit this field.
+	CalendarMatched bool      `json:"calendar_matched,omitempty"`
+	CalendarEventID string    `json:"calendar_event_id,omitempty"`
+	CalendarStartAt time.Time `json:"calendar_start_at,omitzero"`
+	Topic           string    `json:"topic,omitempty"`
+	Status          string    `json:"status"` // joining | active | ended | failed
+	EndReason       string    `json:"end_reason,omitempty"`
+	// EndConfirmed is set only when polling confirmed that the meeting ended, not
+	// when the bot left by itself. EndReason keeps the first signal, which may be
+	// a push that old versions never verified.
+	EndConfirmed   bool      `json:"end_confirmed,omitempty"`
 	JoinedAt       time.Time `json:"joined_at,omitzero"`
 	EndedAt        time.Time `json:"ended_at,omitzero"`
 	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
@@ -428,6 +519,40 @@ type MeetingRecord struct {
 }
 
 var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
+
+// AutoJoinRecord is a compact, restart-durable ledger of automatic calendar
+// join attempts for one calendar instance. It is intentionally stored outside
+// MeetingRecord (which is capped at 100 and evicts old finished meetings) so
+// restart dedup, the attempt budget and the user-leave intent survive history
+// eviction. Manual joins never create one.
+type AutoJoinRecord struct {
+	// Key is bot_id + "|" + instance identity + "|" + Unix start time.
+	Key string `json:"key"`
+	// BotID is the joining bot.
+	BotID string `json:"bot_id"`
+	// EventID is the calendar instance event_id (may be empty).
+	EventID string `json:"event_id,omitempty"`
+	// MeetingNo is the 9-digit Feishu meeting number.
+	MeetingNo string `json:"meeting_no,omitempty"`
+	// StartAt is the calendar instance start time (UTC). When EventID is empty it
+	// is part of the identity so repeated empty-id instances are not collapsed.
+	StartAt time.Time `json:"start_at,omitzero"`
+	// Attempts counts requests whose outcome is unknown or succeeded. An
+	// explicitly rejected request (e.g. 121014 not started) is not counted.
+	Attempts int `json:"attempts,omitempty"`
+	// Left marks an explicit user leave for this
+	// instance. Auto-join must not undo it until the instance is rescheduled.
+	Left bool `json:"left,omitempty"`
+	// DefinitiveEnd marks a committed finalization or explicit leave.
+	// An unconfirmed push never sets this field.
+	DefinitiveEnd bool `json:"definitive_end,omitempty"`
+	// LastStatus mirrors the latest join outcome for diagnostics:
+	// pending | unknown | active | ended | left | failed. "active" means only that
+	// the last join succeeded, not that the bot is still in the meeting.
+	LastStatus string `json:"last_status,omitempty"`
+	// UpdatedAt drives time-based pruning.
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
 
 // Public returns a copy of MeetingRecord safe for external MCP/HTTP/UI listing
 // (omitting internal poll cursors and stripping any page_token embedded in error URLs).
@@ -640,6 +765,7 @@ type stateFile struct {
 	PendingPermits       map[string]PendingPermit       `json:"pending_permits,omitempty"`
 	SeenChats            map[string]map[string]bool     `json:"seen_chats,omitempty"`
 	Meetings             []MeetingRecord                `json:"meetings,omitempty"`
+	AutoJoinRecords      map[string]AutoJoinRecord      `json:"auto_join_records,omitempty"`
 	ExternalEvents       map[string]time.Time           `json:"external_meeting_events,omitempty"`
 	PendingRegistrations map[string]PendingRegistration `json:"pending_registrations,omitempty"`
 	PendingCalendarAuths map[string]PendingCalendarAuth `json:"pending_calendar_auths,omitempty"`
@@ -724,6 +850,9 @@ func ensureMaps(st *stateFile) {
 	if st.ExternalEvents == nil {
 		st.ExternalEvents = map[string]time.Time{}
 	}
+	if st.AutoJoinRecords == nil {
+		st.AutoJoinRecords = map[string]AutoJoinRecord{}
+	}
 	if st.PendingRegistrations == nil {
 		st.PendingRegistrations = map[string]PendingRegistration{}
 	}
@@ -789,6 +918,18 @@ func cloneBotConfig(b BotConfig) BotConfig {
 	}
 	if b.Meeting.WakeKeywords != nil {
 		cp.Meeting.WakeKeywords = append([]string(nil), b.Meeting.WakeKeywords...)
+	}
+	if b.Meeting.Roles != nil {
+		cp.Meeting.Roles = make([]MeetingRoleConfig, len(b.Meeting.Roles))
+		copy(cp.Meeting.Roles, b.Meeting.Roles)
+		for i := range cp.Meeting.Roles {
+			if b.Meeting.Roles[i].EventTypes != nil {
+				cp.Meeting.Roles[i].EventTypes = append([]string(nil), b.Meeting.Roles[i].EventTypes...)
+			}
+			if b.Meeting.Roles[i].WakeKeywords != nil {
+				cp.Meeting.Roles[i].WakeKeywords = append([]string(nil), b.Meeting.Roles[i].WakeKeywords...)
+			}
+		}
 	}
 	return cp
 }
@@ -1855,6 +1996,99 @@ func (s *Store) RecordExternalMeetingEvent(key string, now time.Time, retention 
 		return err
 	}
 	return nil
+}
+
+// AutoJoinRecordRetention is how long a compact auto-join ledger entry is kept.
+const AutoJoinRecordRetention = 7 * 24 * time.Hour
+
+// AutoJoinRecordMaxEntries bounds the ledger regardless of MeetingRecord eviction.
+const AutoJoinRecordMaxEntries = 500
+
+// UpsertAutoJoinRecord inserts or replaces one auto-join ledger entry and
+// persists state atomically. The caller owns the key identity; this method only
+// prunes by UpdatedAt and enforces the entry cap.
+func (s *Store) UpsertAutoJoinRecord(rec AutoJoinRecord) error {
+	rec.Key = strings.TrimSpace(rec.Key)
+	if rec.Key == "" {
+		return errors.New("store: auto-join record key is required")
+	}
+	if rec.BotID == "" {
+		return errors.New("store: auto-join record bot_id is required")
+	}
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	} else {
+		rec.UpdatedAt = rec.UpdatedAt.UTC()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.AutoJoinRecords == nil {
+		s.data.AutoJoinRecords = map[string]AutoJoinRecord{}
+	}
+	// Keep a snapshot so a failed atomic write does not leave the in-memory
+	// ledger ahead of the durable state (the caller must not retry a join
+	// based on a record that was never persisted).
+	snapshot := make(map[string]AutoJoinRecord, len(s.data.AutoJoinRecords))
+	for k, v := range s.data.AutoJoinRecords {
+		snapshot[k] = v
+	}
+	s.data.AutoJoinRecords[rec.Key] = rec
+	cutoff := rec.UpdatedAt.Add(-AutoJoinRecordRetention)
+	for k, existing := range s.data.AutoJoinRecords {
+		if existing.UpdatedAt.Before(cutoff) {
+			delete(s.data.AutoJoinRecords, k)
+		}
+	}
+	if len(s.data.AutoJoinRecords) > AutoJoinRecordMaxEntries {
+		type kv struct {
+			k string
+			t time.Time
+		}
+		all := make([]kv, 0, len(s.data.AutoJoinRecords))
+		for k, v := range s.data.AutoJoinRecords {
+			all = append(all, kv{k: k, t: v.UpdatedAt})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].t.Equal(all[j].t) {
+				return all[i].k < all[j].k
+			}
+			return all[i].t.Before(all[j].t)
+		})
+		for _, item := range all[:len(all)-AutoJoinRecordMaxEntries] {
+			delete(s.data.AutoJoinRecords, item.k)
+		}
+	}
+	if err := s.saveLocked(); err != nil {
+		s.data.AutoJoinRecords = snapshot
+		return err
+	}
+	return nil
+}
+
+// GetAutoJoinRecord returns one ledger entry.
+func (s *Store) GetAutoJoinRecord(key string) (AutoJoinRecord, bool) {
+	key = strings.TrimSpace(key)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.data.AutoJoinRecords[key]
+	return rec, ok
+}
+
+// ListAutoJoinRecords returns all ledger entries (callers filter per bot).
+func (s *Store) ListAutoJoinRecords() []AutoJoinRecord {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]AutoJoinRecord, 0, len(s.data.AutoJoinRecords))
+	for _, rec := range s.data.AutoJoinRecords {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UpdatedAt.Equal(out[j].UpdatedAt) {
+			return out[i].Key < out[j].Key
+		}
+		return out[i].UpdatedAt.Before(out[j].UpdatedAt)
+	})
+	return out
 }
 
 // SaveRegistration persists a PendingRegistration keyed by bot_id.

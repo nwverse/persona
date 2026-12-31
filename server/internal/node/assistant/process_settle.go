@@ -15,8 +15,8 @@ import (
 // still wait in the pipe behind a turn's result, or Claude Code may not have read it). A turn's result clears busy
 // before the queued message's turn starts (assistant_queue.go), and a new process would never get that message; once
 // Claude Code says it started, the turn is busy (commandLifecycle), as is a turn Claude Code starts on its own from its
-// init (readAssistant). A round goes in as before then (superviseRound), and so does a message that needs every tool
-// (assistantSend).
+// init (AssistantLine). A round goes in as before then (superviseRound), and so does a message that needs every tool
+// (admitAssistant).
 func (p *Process) workingLocked() bool { return len(p.tasks) > 0 || p.workingBesidesLocked() }
 
 // workingBesidesLocked is workingLocked but for background tasks.
@@ -74,7 +74,7 @@ func (p *Process) holdsLocked(w agentexec.ProcessInput) bool {
 }
 
 // settledLocked: p is not working and printed nothing for settle (p.mu held). A round's process reports itself working
-// until then (assistantSessions), so the manager keeps supervision messages for it in its relay queue
+// until then (assistantSessionsIn), so the manager keeps supervision messages for it in its relay queue
 // (assistant/conversations.go drainRelays) until it settled.
 func (p *Process) settledLocked(settle time.Duration) bool {
 	return !p.workingLocked() && p.Quiet() >= settle
@@ -83,8 +83,8 @@ func (p *Process) settledLocked(settle time.Duration) bool {
 // Printed restarts p's quiet interval when it prints a line or the node sends a turn.
 func (p *Process) Printed() { p.lastOut.Store(int64(time.Since(p.start.Born))) }
 
-// LineRead notes that the reader is done with a line and back at the pipe (readAssistant): the quiet counts from now.
-func (p *Process) LineRead() {
+// lineRead notes that the reader is done with a line and back at the pipe (Read): the quiet counts from now.
+func (p *Process) lineRead() {
 	p.Printed()
 	p.reading.Add(-1)
 }

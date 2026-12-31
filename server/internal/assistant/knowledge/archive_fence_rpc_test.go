@@ -321,20 +321,27 @@ func TestPropertyKBRPCArchiveFenceIsolation(t *testing.T) {
 		sensDayBlocked     int
 	)
 
-	rapid.Check(t, func(rt *rapid.T) {
+	check := func(rt *rapid.T, anchors []string) {
 		iter++
 		activeFence = nil
 
 		fencedSources := make(map[string]bool)
 		var fence []kb.ArchiveExclusion
 		for _, src := range sources {
-			if rapid.Bool().Draw(rt, "fence_"+src) {
+			fenced := rapid.Bool().Draw(rt, "fence_"+src)
+			if len(anchors) != 0 && (src == anchors[0] || src == anchors[1]) {
+				fenced = src == anchors[0]
+			}
+			if fenced {
 				fencedSources[src] = true
 				fence = append(fence, kb.ExcludeArchive(src, nil))
 			}
 		}
 
 		reader := rapid.SampledFrom(readers).Draw(rt, "reader")
+		if len(anchors) != 0 {
+			reader = "plain-ext"
+		}
 		var grant DocGrant
 		if reader != "" {
 			grant = f.grants[reader]
@@ -348,6 +355,9 @@ func TestPropertyKBRPCArchiveFenceIsolation(t *testing.T) {
 
 		// Seed chats for this iteration and remove their directories on return to bound disk footprint.
 		numChats := rapid.IntRange(2, 4).Draw(rt, "num_chats")
+		if len(anchors) != 0 {
+			numChats = max(numChats, 3)
+		}
 		type chatSpec struct {
 			id         string
 			token      string
@@ -358,6 +368,12 @@ func TestPropertyKBRPCArchiveFenceIsolation(t *testing.T) {
 		for i := range numChats {
 			src := rapid.SampledFrom(sources).Draw(rt, fmt.Sprintf("chat_%d_src", i))
 			cat := rapid.SampledFrom(categories).Draw(rt, fmt.Sprintf("chat_%d_cat", i))
+			if len(anchors) != 0 && i < 3 {
+				src, cat = anchors[min(i, 1)], ""
+				if i == 2 {
+					cat = "finance"
+				}
+			}
 			id := fmt.Sprintf("%s:p-%d-%d", src, iter, i)
 			tok := fmt.Sprintf("day-tok-%d-%d-%s", iter, i, src)
 			c := &kb.Chat{ID: id, Name: "Chat " + id, Kind: "dm", Source: src, Connector: src, LastAt: at}
@@ -412,13 +428,23 @@ func TestPropertyKBRPCArchiveFenceIsolation(t *testing.T) {
 				At:        at,
 				Seen:      at,
 			}
+			covered := len(anchors) != 0 && i < 3
+			if covered {
+				it.Sensitive, it.Category = i == 2, ""
+			}
 			var isFenced bool
 			if linkChat {
-				linked := chats[rapid.IntRange(0, len(chats)-1).Draw(rt, fmt.Sprintf("doc_%d_chat", i))]
-				it.Where = linked.id
-				isFenced = linked.fenced
+				idx := rapid.IntRange(0, len(chats)-1).Draw(rt, fmt.Sprintf("doc_%d_chat", i))
+				if covered {
+					idx = min(i, 1)
+				}
+				it.Where = chats[idx].id
+				isFenced = chats[idx].fenced
 			} else {
 				src := rapid.SampledFrom(sources).Draw(rt, fmt.Sprintf("doc_%d_src", i))
+				if covered {
+					src = anchors[min(i, 1)]
+				}
 				it.Source = src
 				isFenced = fencedSources[src]
 			}
@@ -534,6 +560,11 @@ func TestPropertyKBRPCArchiveFenceIsolation(t *testing.T) {
 				}
 			}
 		}
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		check(rt, nil)
+		// Alongside arbitrary grants and fences, cover every visibility outcome in each trial.
+		check(rt, rapid.Permutation(sources).Draw(rt, "coverage_sources")[:2])
 	})
 
 	minHits := 20

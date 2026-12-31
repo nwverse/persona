@@ -52,7 +52,7 @@ func (s *Service) hiddenByDirectory(machine string, sess proto.Session) bool {
 	if err != nil || len(patterns) == 0 {
 		return false
 	}
-	m, _ := s.fleetMachine(machine)
+	m, _ := s.fleetMachineByID(machine, false)
 	if fleetIsAssistant(m, sess) {
 		return false
 	}
@@ -80,7 +80,7 @@ func (s *Service) workspaceDirHidden(ctx context.Context, machine string) func(s
 	if err != nil || len(patterns) == 0 {
 		return nil
 	}
-	m, _ := s.fleetMachine(canon)
+	m, _ := s.fleetMachineByID(canon, false)
 	if home == "" {
 		home = m.Home
 	}
@@ -102,13 +102,10 @@ func (s *Service) directorySessionSupervised(machine, sid string) bool {
 		return true
 	}
 	if loaded {
-		s.inOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
+		s.logicalHistory().InOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
 	}
-	key := [2]string{s.canonical(machine), sid}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[key]]
-	return t != nil && t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != ""
+	supervised, _ := s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
+	return supervised
 }
 
 // hiddenDirSetting is persona_settings agents.hidden_dirs, the same get / add / remove as
@@ -152,7 +149,7 @@ func (s *Service) changeHiddenAgentDirs(ctx context.Context, action string, v js
 	if err != nil {
 		return nil, err
 	}
-	m, ok := s.fleetMachine(strings.TrimSpace(in.Machine()))
+	m, ok := s.fleetMachineByID(strings.TrimSpace(in.Machine()), false)
 	if !ok {
 		return nil, fmt.Errorf("no machine %q", in.Machine())
 	}

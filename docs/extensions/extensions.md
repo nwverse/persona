@@ -204,7 +204,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `audience?`, `visible_text_fields?`, `external_data?`, `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 18) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget` / `side_panel` / `meetings_section`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `upload?` (only full pages and `side_panel`: `{accept, max_bytes, max_files?}`, the files its buttons may take from the user, see "Files from the user"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, the Meetings page, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 19) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget` / `side_panel` / `meetings_section`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `upload?` (only full pages and `side_panel`: `{accept, max_bytes, max_files?}`, the files its buttons may take from the user, see "Files from the user"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, the Meetings page, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im` / `mention`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -449,7 +449,7 @@ and the API returns the ordered `form.fields`). Entry lists are the explicitly g
 
 | Type | Allowed keywords | Form |
 | --- | --- | --- |
-| `string` | `title`, `description`, `section`, `default`, `enum` (with labels: `oneOf: [{"const", "title"}]`), `format` (`uri` / `email` / `hostname` / `machine` / `launcher` / `model` / `effort`), `x-os` (only with `machine`: a list of `darwin` / `linux` / `windows`), `x-launcher-field` and optional `x-machine-field` (only with `model`), `x-model-field` (only with `effort`), `pattern`, `minLength`, `maxLength` | Text field; with `enum`, a picker; with `format: machine`, `launcher`, `model`, or `effort`, a host-driven picker (below; older clients fall back to a plain text box for `model` and `effort`) |
+| `string` | `title`, `description`, `section`, `default`, `enum` (with labels: `oneOf: [{"const", "title"}]`), `format` (`uri` / `email` / `hostname` / `machine` / `launcher` / `model` / `effort` / `http-headers`), `x-os` (only with `machine`: a list of `darwin` / `linux` / `windows`), `x-launcher-field` and optional `x-machine-field` (only with `model`), `x-model-field` (only with `effort`), `pattern`, `minLength`, `maxLength` | Text field; with `enum`, a picker; with `format: machine`, `launcher`, `model`, or `effort`, a host-driven picker (below; older clients fall back to a plain text box for `model` and `effort`) |
 | `integer` | Descriptive keywords, `enum`, `minimum`, `maximum`, `x-step` (a positive JSON integer from 1 to 9007199254740991, only for `integer`) | Number field; the iOS and Android apps add a stepper, held to `minimum` / `maximum`. `x-step` sets how much each tap adds or subtracts (1 when absent); it does not restrict typed or saved values |
 | `number` | Descriptive keywords, `enum`, `minimum`, `maximum` | Number field |
 | `boolean` | Descriptive keywords | Toggle; with `x-confirm` (one sentence), turning it on first asks that sentence in the same dialog as a machine's toggle (below), titled with the field's title; Cancel leaves it off, Turn On sets it for Save; turning off doesn't ask |
@@ -475,6 +475,8 @@ is absent from the response. Entry secrets still require the `entry_lists=1` opt
 - **One** machine (`{"type": "string", "format": "machine", "x-os": [...]}`, #2385) is a picker on the apps' (iOS / Mac, Android: a choice sheet, #2448) and web's settings page: **Not set** first (the field's default or its empty meaning), then the machines of the systems `x-os` names, by name. It is saved with the rest of the form (Save). A value that names no machine is still shown, marked as not found, so it can be changed.
 
 **Launchers (`format: launcher`, #2385)**: the value is the name of one of the hub's launchers (what `POST /api/v1/assistant/conversations` takes as `launcher`). The hub checks only that it is a name (not empty, no surrounding spaces): a launcher lives on computers that may be offline. The App and web draw a picker of the hub's launchers (`GET /api/v1/launchers`, read once while the page is open, since it asks every machine), **Not set** first, hidden launchers left out, a display name that differs shown with the name. Until the list is in, or when it can't be read, the field is a text field. A value that names no launcher is still shown, marked. Android does the same with its choice sheet (#2448). Only a hub with this format installs a manifest that uses it: declare a matching `engines.persona`.
+
+**HTTP headers (`format: http-headers`)** use a text field. A blank value is allowed. Otherwise enter a JSON object. The hub trims header names and checks them without regard to case. It rejects `Cookie` and any name containing `key`, `token`, `secret` or `auth`. Declare credentials as secrets. Set `engines.persona` to a build that understands this format.
 
 **Models (`format: model`, #26266)**: the value is a model ID for a sibling launcher field (`proto.ValidModelID`). The schema must declare `x-launcher-field` naming a sibling `format: launcher` field in the same object or list item, and may declare `x-machine-field` naming a sibling `format: machine` field; the detail API emits them on `form.fields` as `launcher_field` and `machine_field`. Clients read the referenced launcher's catalog (`GET /api/v1/machines/{mid}/launchers/{name}/models` when the sibling machine field is set, otherwise `GET /api/v1/model-config/providers/launcher.{name}/models`), which carries `model_policy` (`fixed` or `passthrough`). Capable clients list models with display name and ID alongside **Use launcher default**: `fixed` channels restrict selection to listed models, while `passthrough` channels offer listed suggestions plus custom ID entry. Interactive launcher switches clear models and efforts that no longer apply once the new catalog is known; already-saved values that are not offered (or reference a missing launcher) remain intact with a warning. Clients that do not recognize `format: model` fall back to a plain text box.
 
@@ -687,8 +689,8 @@ async function vaultKey(hub: Hub): Promise<string> {
 ```
 
 Disabling stops access but keeps the encrypted keys. Uninstalling with `keep_data=true` detaches them with the
-retained storage space. Reinstalling starts empty: the owner must explicitly restore a compatible space **before**
-initializing new keys. Restore refuses to overwrite existing data or keys. Purging (`keep_data=false`) removes
+retained storage space. The owner can reconnect that space and its managed unlock keys in the installation
+confirmation, before the program can initialize new keys. Restore refuses to overwrite existing data or keys. Purging (`keep_data=false`) removes
 the installation's active and retained keys. Losing the only copy of a key makes data encrypted with it unreadable.
 
 ### Installation-owned business storage (#1187)
@@ -784,9 +786,19 @@ Retained-space size includes committed record bytes. Restore refuses a target wi
 
 #### Uninstall, retention and explicit owner restore
 
-Uninstall defaults to `keep_data=1` and atomically detaches business data before removing the installation and its credentials. Explicit `keep_data=0` deletes its active and retained business spaces and credentials. A full retention set fails uninstall before deleting either data or credentials. Disable/logout retain business records without making a revoked scope usable. Existing plugin/connector credential stores retain their own revocation behavior and are never restored from business data.
+Uninstall defaults to `keep_data=1` and atomically detaches business data before removing the installation and its credentials. Explicit `keep_data=0` deletes its active and retained business spaces and credentials unless a space is protected by an ownership claim. A full retention set fails uninstall before deleting either data or credentials. Disable/logout retain business records without making a revoked scope usable. Existing plugin/connector credential stores retain their own revocation behavior and are never restored from business data.
 
-A new same-ID installation gets an empty namespace. It cannot list or read retained data on its own. Only the authenticated owner principal, not a full/paired/answer-only device role, a forged owner header or an extension token, may call:
+**Reinstalling with saved records.** The manager checks the exact extension ID, storage slot, provider and version within the selected assistant. A preview for a local owner or signed-in administrator can include a `reconnect` offer with retirement times, byte counts, available row counts and a managed-key notice. Settings alone and unused initial spaces require no decision. Claimed Health records stay in the Health flow below. The program cannot discover retained copies.
+
+In **Extensions** under `/admin`, choose one saved copy or start with an empty private space. Nothing is preselected. Canceling leaves the installation unchanged. Starting empty leaves every retained copy and its keys detached. Compatible files and non-sensitive preferences can still carry over. Signing in, granting access, selecting devices and arranging new appointments or schedules are separate actions.
+
+An offer includes a `request_id` for each copy and an `empty_request_id`. For a preview with offers, send `storage_confirmation: {preview_id, choices}` in place of the top-level `preview_id`. Map each affected preview ID to exactly one offered request ID in `choices`. Keep the permission digest and ordered bundle references. A server unaware of this field cannot find a preview to commit. Ordinary installs use the original payload. A client without an owner choice receives `storage_choice_required` and directions to the admin console. Automatic retries cannot carry a decision across previews.
+
+The manager binds each choice to the package digest, preview, storage identity and retained generations. The database writes all installation rows in slot order, takes the storage budget lock, checks the choices again and restores selected spaces in the same transaction. A conflict rolls back the entire pack. The manager publishes and starts programs only after commit.
+
+For an already reinstalled extension, expand its row in the admin console. The signed-in session can submit the selected offer's `{source, request_id}` to `POST /api/v1/admin/extensions/{id}/reconnect`. The manager checks the offer against the current installation. An occupied target keeps both copies and offers no overwrite or merge.
+
+**Local owner storage API.** Only the authenticated local owner may call these endpoints. An admin session, full, paired or answer-only device, forged owner header or extension token cannot use them.
 
 - `GET /api/v1/extensions/{id}/-/storage/retained` lists opaque IDs, generations, retirement times and encoded byte counts even after uninstall. A settings-only item has ID `settings` and no retirement time. It cannot be restored as business storage.
 - `GET /api/v1/extensions/{id}/-/storage/records` lists the spaces that hold structured records as `{spaces: [{id, generation, retained, retired_at?, collections: [{name, records}]}]}`, the current installation's first. It and the two reads below work the same while the extension is on, switched off or uninstalled with its data kept. They start no program and change nothing.
@@ -794,6 +806,12 @@ A new same-ID installation gets an empty namespace. It cannot list or read retai
 - `GET /api/v1/extensions/{id}/-/storage/records/{space}/export[?collection=]` writes the whole space, or one collection, from one snapshot as NDJSON, one record a line. A read that fails midway aborts the response. An unknown space, or one of another extension, is 404.
 - `POST /api/v1/extensions/{id}/-/storage/purge` takes `{source, generation}` copied from one listed item's `id` and `generation`. The owner can permanently remove that retirement offline without reinstalling the package or enabling a built-in. Removal includes the space, its sealed keys, matching import backups and any still-retained settings and files. A compatible reinstall takes ownership of its settings and file directories. Purging an older space leaves those and any active storage alone.
 - `POST /api/v1/extensions/{id}/-/storage/restore` with `{source, request_id}`: explicitly bind that exact retained space to the new installation. A changed request or another extension/installation is refused. Actual new data is never overwritten; an untouched empty namespace may be replaced. A lost restore response can be replayed with the same identity and payload.
+
+**Claimed records.** The manager refuses to delete a space pinned by a takeover, even while detached. This applies to uninstall with data removal, purging one retained space and purging all retained data. There is no one-step permanent deletion of claimed records. A detail response with `keep_data_reason` explains why the uninstall dialog requires keeping data.
+
+After a Health reinstall, the owner can use **Reconnect records** in Settings. The `health-claim` status returns `reconnect` with the exact `{source, request_id}` for `POST /api/v1/extensions/{id}/-/health-claim/reconnect`, or a localized `reconnect_blocker` if the owner needs to act first. Like takeover, reconnect accepts a full device credential and excludes extension credentials. It can only reattach the verified provider to its own claimed space. Generic storage restoration, listing and purge still require the local master credential. The request identifies the reviewed installation and survives a lost response. An ordinary extension keeps its existing restore protocol.
+
+Both endpoints use the same restore handler. For a claim, the manager verifies the local official package and required grants. The database checks the original space and locked installation in the transaction that attaches the space and audits the new installation generation and package evidence. An additional authorized collection in the current package is allowed. The original authorization remains in the takeover evidence. For a space already attached by an earlier manager, only ownership needs a database update. Every successful restore restarts an enabled program so its background workers repeat their admission checks. The ownership state and epoch, data generation receipt, completed migration and record keys and sequences stay unchanged. An older manager that understands the claimed data generation can read that shape, but lacks these deletion safeguards. Upgrade before removing or restoring a package. An in-place package upgrade or rollback updates the evidence only after the same identity and package checks. Reinstalling alone never reconnects the records.
 
 A restored space can be retired again under the same ID. Pass the generation back unchanged. An active space or a mismatched generation returns a conflict. A repeat after removal returns `purged: false`. A failed transaction puts back staged files. If removal fails after commit, `cleanup_failed` identifies files left for manual cleanup.
 
@@ -891,7 +909,7 @@ Scopes cover what an extension calls with its token. The owner's own answers tha
   `TestVoiceProgramOnAnExtensionsToken` keeps what a token of those scopes gets: every one of the twelve, no conversation of a space, no private card, and a message that is not relayed as the owner's own input (`human`, `reply_input` in `docs/protocol/protocol.md`'s `assistant.send_params`), so it does not count for recovering a reply that went missing.
   This is the package's list, not the built-in's. The built-in in this tree (`server/internal/modules/voice`) runs on the hub's own token (or, on a relayed manager, its extension token of every scope) and calls three more kinds of route, which stay closed to every scope on purpose and which the package does without (#17851, #16264):
   `GET /api/v1/recordings/{id}/live` (the package tells a meeting's room by its session row, `origin` `meeting` and `origin_ref` the recording);
-  `GET /api/v1/channels` (the package names the built-in channels itself); and `POST /api/v1/machines/{mid}/files/mkdir` and `…/files/write`, a call's archive: package 1.3.0 ships the archive writer, but the whole `files` family stays closed to extension tokens until a create-only, `archive_dir`-bounded archive capability is opened; with the routes closed its archive writes are refused and dropped, and a built-in voice row with `archive_machine` set is not offered the handoff (`voiceStaysBuiltin`) until that capability opens (#41034). Its event socket `GET /api/v1/ws` opens to `agents.read`, projected as above (the package is told of changes by an extension event, `agent.changed`, instead). Its call reports (`PUT` / `DELETE /api/v1/assistant/live-calls/{id}`) run on `agents.control`, as the built-in's do on a relayed manager.
+  `GET /api/v1/channels` (the package names the built-in channels itself); and `POST /api/v1/machines/{mid}/files/mkdir` and `…/files/write`, a call's archive: package 1.3.0 ships the archive writer, but the whole `files` family stays closed to extension tokens until a create-only, `archive_dir`-bounded archive capability is opened; with the routes closed its archive writes are refused and dropped, and a built-in voice row with `archive_machine` set is not offered the handoff (`autohandoff.Voice`) until that capability opens (#41034). Its event socket `GET /api/v1/ws` opens to `agents.read`, projected as above (the package is told of changes by an extension event, `agent.changed`, instead). Its call reports (`PUT` / `DELETE /api/v1/assistant/live-calls/{id}`) run on `agents.control`, as the built-in's do on a relayed manager.
 - **Token**: starts with `pext_`. Each time the hub starts an extension's program it signs a new one (revoking the old one at the same time) and gives it via the env vars `PERSONA_HUB_URL` / `PERSONA_HUB_TOKEN` (old names `PERSONA_*` given too)
   and `initialize`'s `hub.url` / `hub.token` / `hub.scopes` (extensions running elsewhere get only `initialize`). In Go (`sdk/go/ext`), `ext.HubHTTPClient` (`ext.NewHubHTTPClient`, `ext.NewHubHTTPClientFromEnv`, `init.HubHTTPClient`, `hub.HTTPClient`) provides typed wrappers without automatic retries for `decisions.raise`, `notify`, `todos.read`/`todos.write` (including `external-run` and outcome decisions) and `leaders.read`/`leaders.write`. It is revoked when the extension is disabled, upgraded, reconfigured or uninstalled, or when the start it was signed for does not come up (its `initialize` refused or failed), and a new one is signed at the next start.
   Whenever the manager drops a token (revoked, or replaced by the next one) it tells the hub (`extensions.token_revoked`, the token's SHA-256), and the hub ends at once what that token has open over the relay streams to the manager, such as WebSockets and streams, as when a device is revoked. A request the hub forwards to the manager as a single bus call is not ended: one already under way completes. A request let in just before is ended as it starts. If telling the hub fails (a timeout, a dropped connection, a moment off the bus while the manager reconnects), the manager tries again a few times, for up to about a minute. A manager off the hub's bus cannot tell it, so when a manager's connection to the bus ends the hub ends, the same way, what all of its extensions' tokens have open; the token opens nothing new meanwhile, since the hub asks the manager whose a token is.
@@ -1888,6 +1906,21 @@ With `assistant.agent_memory_search` enabled, authenticated workers on live non-
 `kb_agent_search(scope="memory")`. Every source must still match a shared document and its content digest.
 Ordinary projects, topics, chat archives and private documents cannot grant access.
 
+For active worker searches only, a v2 primary may support `all_shared_projects: true` on `memory.entries`.
+The host sends it under `assistant.agent_memory_cross_project` with `scope: "worker"`, `visibility: "shared"`,
+the main space and no project or topic selectors. Include the flag in cursor validation and acknowledge it
+with `all_shared_projects: true` on every page, including empty answers. Return only explicitly shared,
+uncategorized records with complete source references. The host checks the dataset and all source grants.
+Advertise support by setting `all_shared_projects: true` on the contribution's `memory.entries` method
+in the `memory.entries.contract` initialization capability. Go providers using
+`WithScopedMemory(...)` include `all_shared_projects` in the matching embedded manifest
+`memory_sources` item’s optional `methods` list. Older hosts ignore unknown method tokens. Without this declaration, the host sends the original
+task-scoped request directly. Only an explicit `unsupported` RPC error on the first page permits a
+single task-scoped retry within the same deadline. An absent acknowledgement on an advertised read,
+a service error or a timeout fails the lookup. Ordinary reads ignore the new response field.
+The host allows this read 3 seconds, even when the binding's `timeout_ms` is shorter.
+Serve every page of one read from a single recall.
+
 The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
 `assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
 extension trust and all sensitive category grants before delivering a segment. The `memory.retain` request
@@ -1961,28 +1994,18 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
   is the hub's; an extension that pre-filters only hides entries the user's rules would have let through.
 - **Bounds**: 5 seconds per call and at most 1 MB per answer. The hub follows the existing cursors to the end, with
   no page or entry-count cutoff, and caches the complete source. A complete read is bounded by 2 minutes and 128 MiB
-  of answers; exceeding either limit or repeating a cursor fails the read, never caches a truncated prefix. Scene
+  of answers; exceeding either limit or repeating a cursor fails the read, no truncated prefix is used. Scene
   output budgets apply after relevance and visibility filtering. An entry that breaks a rule above (an unknown `status`
   included) is dropped alone, never repaired, and an id seen before is dropped too; the rest of the page is kept.
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
   `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
-  The manager logs the failure and commits the providers that answered, even if they returned no entries. A failed
-  provider cannot roll back another provider's corrections or withdrawals. Only when none answered can the previous
-  nonempty batch survive, for at most 15 minutes from the first such failure in the same configuration. The manager
-  never falls back to the extension's text.
+  The manager logs the failure and uses only providers that answered this read. It never substitutes an earlier batch.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
-- **How often**: `memory.changed` triggers a refresh, with a 15-minute fallback (`memoryExtensionFresh`) and a
-  refresh on day rollover. Any configuration change (install, upgrade, removal, a switch, settings) reads again
-  at the next assembly. If any provider failed, the next assembly can retry after 10 seconds
-  (`memoryExtensionRetry`), then 20 and at most 30 seconds until a complete read succeeds. One
-  read runs at a time, in the background: once the result is older than that, an assembly still uses it and the read
-  for the next one starts; only an assembly with no result of the current extensions (the first read, or right after
-  a change) waits, for at most 3 seconds (`memoryExtensionWait`), and goes without the extension's entries after that;
-  a read that ends after yet another change is followed by one of the current extensions within the same 3 seconds.
-  The standing context of an owner's message never waits (`CachedMemoryExtensionEntries`): it takes the result it has
-  for the current extensions, or none, and the read that starts serves the next message, so a message's context is
-  never held up by a memory source. Several memory extensions are merged: an untagged
+- **How often**: the manager reads standing entries on demand. An assembly may wait for the provider.
+  `memory.changed` is accepted for compatibility and does not cancel or schedule reads. An in-flight read
+  can return a snapshot taken before a concurrent withdrawal. The next read asks the provider again.
+  Several memory extensions are merged: an untagged
   one's entries are in no track (the strictest rule), a tagged one's keep theirs, and an id another one gave first is
   dropped.
 
@@ -2715,7 +2738,7 @@ Private extensions: clone the private repository on the hub machine and install 
 6. **Disable, uninstall or purge.** For people trying an extension, turning it off should be reversible and removing it should not cost them their work.
    - **Disable** withdraws navigation, pages, widgets, tools and prompt sections, stops the runtime, pauses schedules and sends computers a sync without the program. Configuration, permissions, secrets and data stay in place for re-enable. Offline computers stop on lease expiry and synchronize on reconnect.
    - **Uninstall** also removes the package, schedule rows, grants, secret bindings and computer installation. The manager keeps business files, backups, detached storage and plain preferences by default (`--keep-data`). Connection, formatted, confirmation and secret-bearing fields, including selected computers, are not restored. Computer-local program directories are not manager backups.
-   - **Reinstall** requires fresh install consent. Before reusing files and preferences, the manager checks the origin, verified signing key (or identical package bytes for unsigned packages) and a non-downgrade in the same major version (also the same minor for 0.x). It checks preferences against the new schema. A mismatch refuses the install without deleting the retained data. Detached storage additionally requires the explicit owner restore described above, with provider and version checked again.
+   - **Reinstall** requires fresh install consent. Before reusing files and preferences, the manager checks the origin, verified signing key (or identical package bytes for unsigned packages) and a non-downgrade in the same major version (also the same minor for 0.x). It checks preferences against the new schema. A mismatch refuses the install without deleting the retained data. Reconnecting a detached space requires a separate owner choice in the same confirmation. The manager checks its provider and version again.
    - **Purge** (`uninstall --purge`, `keep_data=0` or `keep_data=false`) deletes the manager's data directory, backups, storage spaces and preferences as part of uninstall. Only request it when the owner explicitly chooses deletion.
    Built-in ones and ones from manager.json can't be uninstalled.
    Servers that support cleanup warnings may return `{ok: true, warnings: [...]}`: the extension is uninstalled, but some files still need manual handling as indicated. The web marketplace and admin page keep the full result and refresh only after it is dismissed; the CLI keeps its success output and exit code and writes each warning to stderr. Old responses without warnings are handled as usual; cleanup warnings must not be treated as an uninstall failure and retried. The iOS / Mac market extension page (#4819) also counts it as uninstalled: an **Uninstalled** sheet lists every warning (selectable, so it can be copied) and closes only on **OK**, with no toast; for screenshots use `-tab settings -openMarketExtension <market>/<extension> -showRemovalWarnings YES`. Android shows the same result on both its catalog and installed-extension pages: the nonblank warnings stay in a sheet that closes only on **OK**, with no success toast; **Copy warnings** goes through the shared copy helper, and an empty result adds no dialog.
@@ -3017,7 +3040,7 @@ In the list, the status of a signed-out extension is followed by "· Not signed 
 Besides the whole extension's toggle, **each contribution** (`<extension point>/<id>`) can be turned off on its own: for example, keep an extension's connector but not its entry in the main navigation, or keep only a few vendors from a provider extension.
 
 - A contribution that is off has no effect, and the rest of the extension works as usual: the hub registers the manifest "minus the contributions that are off" (`Extension.Manifest`; the full manifest is `Extension.Full`),
-  so UI slots, provider presets, the assistant's skills and instructions, event subscriptions, App API, quota and personal Agent sources don't see it; the program gets only the enabled ones in `initialize`'s `active`
+  so UI slots, provider presets, the assistant's skills and instructions, event subscriptions, App API, quota and personal Agent sources don't see it; the program gets only the enabled ones in `initialize`'s `active` (`{}` when none is; a hub from before `active` leaves it out, and so does the `initialize` of a program on a computer: `Init.On` then says that everything is on)
   (one entry per extension point: `{"ui": ["usage"], "providers": ["fast"], …}`), and the extension doesn't have to do anything for contributions that are off. Changing a toggle restarts the extension (like a config change).
 - Ids that are off still belong to this extension: other extensions can't take them by installing; permissions, the permission summary and upgrade comparisons all use the full manifest, so turning off contributions doesn't make the extension "ask for fewer permissions".
 - A **connector**'s toggle is the connector's own toggle (already used by **Settings › Connectors**, the Inbox and the knowledge base); this is just another entry point to the same toggle. **Channels** bound to a connector follow that connector.
@@ -3056,8 +3079,8 @@ CLI: `personad extension contributions <id>` (list), `personad extension contrib
 
 **Exported extension points** `exports: {extension_points: [{id, version, description?, schema?}]}`: an extension opens its own extension points for other extensions to contribute to.
 
-- The contributor writes `contributes["<exporter id>.<extension point id>"]: [{id, …}]` and must list the exporter in `depends`; each item is an object with an `id` (`a-z0-9_-`, at most 64), globally unique within that extension point (like the hub's own extension points).
-- `schema` is the JSON Schema for each item (the config subset, and it must declare a string `id`): if an item doesn't match, or the exporter has no such extension point, the contributor is `needs_setup` with the reason stated.
+- The contributor writes `contributes["<exporter id>.<extension point id>"]: [{id, …}]`; each item is an object with an `id` (`a-z0-9_-`, at most 64), globally unique within that extension point (like the hub's own extension points). Listing the exporter in `depends` is optional: registering at its point is itself optional. Write `depends` only when the whole extension cannot run without the exporter. Without `depends`, an exporter that is not installed, is disabled or not ready, has no such point, or rejects an item against its schema does not block the contributor: the contributor starts normally and that registration is simply not delivered. The registration takes effect automatically when the exporter is installed, enabled or upgraded, and stops being delivered when it is disabled or uninstalled, without restarting the contributor; switching the exporter off does not ask `has_dependents` for an optional registration. With `depends`, those same conditions are hard-dependency problems and the contributor is `needs_setup`, exactly as before.
+- `schema` is the JSON Schema for each item (the config subset, and it must declare a string `id`): when the owner is in `depends`, an item that doesn't match or a missing extension point makes the contributor `needs_setup` with the reason stated; without `depends`, the offending registration is omitted from the exporter's `contributions_to_me` instead.
 - The exporter gets, in `initialize`'s `contributions_to_me`, all contributions to it from extensions that are enabled and whose dependency graph, config and secrets are all usable (`{<extension point id>: [{extension, item}]}`); while the exporter itself isn't ready, contributions aren't exposed either. Both initialization and change events use a stable registry snapshot, and changes in transitive dependencies trigger updates too. When things change later (install, upgrade, toggle, config / secrets, turning off a single item, uninstall), the hub sends the event
   `extension.contributions_changed {contributions_to_me}`. The hub doesn't relay calls between them: to call the other side, use each one's HTTP, or the hub API (scope `extensions.call:<id>`, see "Permissions").
 - Contributing to another extension's extension point adds a line "Provides content to other extensions" to the "It can" list shown before install. These contributions can be turned off individually like any other (`<exporter>.<extension point>/<id>`).
@@ -3082,6 +3105,8 @@ CLI: `personad extension contributions <id>` (list), `personad extension contrib
 - CLI: `personad extension install …` prints the dependencies needed, the ones installed together and the ones not found, and installs them together after confirmation; `disable <id> --cascade` (for a pack, its members too), `uninstall <id> [--cascade] [--members]`.
 
 **Compatibility**: these three fields are new. Older hubs (before #1854) read the manifest strictly: an extension that has them fails to install, and its marketplace entry is dropped with a warning. Extensions that use them put a hub build number that includes #1854 in `engines.persona`.
+
+**Optional registrations (#50555)**: registering at another extension's point without listing that extension in `depends` requires a hub build containing this change (`engines.persona` `>=202612301608`). Older hubs reject such a manifest with `contributes "<point>": contributes to <owner>, which is not in depends`. Extensions that must run without the owner should omit `depends` and declare that build; extensions that genuinely require the owner keep `depends`, which older hubs accept and which keeps the hard-dependency behavior on every hub.
 
 ### Command line
 
@@ -3117,7 +3142,7 @@ personad extension attach <id> remote:rpc=<socket>,http=<socket>   Reach an inst
 personad extension detach <id>                       Run the attached package's program on the hub machine again
 personad extension enable <id> | disable <id> [--cascade]   --cascade: also disable extensions that depend on it
 personad extension sandbox <id> on|off|default       Whether to run in the sandbox (default: off for trusted marketplaces, on otherwise), see "Sandbox"
-personad extension write-approval <id> [on|off]      Inspect or toggle skipping per-call approval cards for non-outward write tools (on: skip, off: ask each time; outward tools still ask)
+personad extension write-approval <id> [on|off]      Inspect or toggle skipping per-call approval cards for non-outward write tools (on: skip, off: ask each time; outward tools ignore this switch)
 personad extension auth <id> [login|logout]          The extension's sign-in: status; login shows a QR code / link / code in the terminal and waits until done, see "Sign-in (auth)"
 personad extension contributions <id>                Each contribution and its switch
 personad extension contribution <id> <point>/<cid> on|off   Turn a single contribution on or off (for a connector, this is the connector's switch)
@@ -3216,6 +3241,16 @@ sent only as `Authorization: Bearer` to the marketplace's own origin (for a GitH
 - The hub selects the highest semantic version that passes strict manifest validation and supports its build. It gives priority to versions that have a package for its platform. If no compatible version has a matching package, the highest compatible version is shown with the platform problem. Equal versions with equal platform support follow array order, with the top-level release considered last. Catalog display, install previews, bundle dependencies and automatic upgrades use the selected release.
 - If strict manifest parsing fails, the hub may extract bounded display metadata only from well-formed catalog JSON with a safe ID and version, and only when a valid `engines.persona` excludes the hub's positive build number. Compatible manifests, manifests without a range and development hubs (build zero) always require strict parsing. A malformed top-level manifest drops the entry; a strictly rejected alternative with matching ID and valid packages is skipped with a warning. When every valid release is blocked by the hub build, the highest version stays visible with a localized compatibility problem and has no installable package.
 - This is still `market_version: 1`. Earlier hubs ignore `releases` and use the top-level manifest and packages. Keep that version and its immutable archives compatible with the older hubs the marketplace supports. Include every alternative in the exact payload bytes covered by the existing signature.
+- For official publishers, the workflow reads the latest stable Hub build from the release's `latest.json`
+  once per run. Alongside the newest release it retains only the newest compatible package per Hub platform from
+  the signed predecessor, including both Windows architectures. The top-level release stays in place for older readers.
+  When the stable Hub catches up, the next publication removes redundant alternatives even if no package changed.
+- List explicitly withdrawn extension and version pairs in `WITHDRAWN` in `scripts/extensions/catalog.py` (#50430).
+  A failed update keeps only non-withdrawn signed releases. If the top-level release itself was withdrawn,
+  omit the deferred extension until a replacement can be published safely.
+  To recover an already lost alternative, pin its exact version and signed distribution commit in `RECOVER` (#51114).
+  The signer rechecks retained manifests, packages and translations against the signed source. Before signing, isolated
+  platform jobs download each changed or fallback package selected by the stable Hub and check its process handshake.
 - Broken entries (invalid manifest, no packages, invalid package address, the same id twice) are dropped with a warning and the rest work as usual; a whole index whose `market_version` is not 1 or that has no `name` is rejected.
 - **What a failed read says** (#5597): an address that answers with something other than a catalog is reported as not an extension marketplace, never as "`market_version` 0": a web page (a repository's file page), JSON without `market_version` (a GitHub API or raw link to another file; a proxy's or sign-in page's own answer, whose `message` / `error` text is quoted), with the next step (`github:owner/repo`, the catalog file's own address, or the hub machine's network). A `market_version` above 1 asks for a newer hub. HTTP refusals say not found, sign-in or token needed, or rate limited with when to try again. All of it comes from the hub's catalogs (`extension-market_read`) in English, Chinese and Japanese. A market keeps the error and warnings of its last read with its record, in the language they were written in, and the market list renders them in the owner's language each time (`i18n.MarketText`); text a hub before #5597 stored stays as written until the next read.
   Limits: 4 MB per index, 500 extensions, 32 marketplaces per hub.
@@ -3694,7 +3729,7 @@ These are SDK/manager lifecycle contracts, not new pages, permissions, source re
 
 ### Opt-in exact JSON integer request params (#1201)
 
-The TypeScript SDK keeps `Handler(method, params)` and its default `JSON.parse` / `Number` behavior. A namespace that needs the original request tokens explicitly wraps its handler with `withExactParams`. Only inbound namespace RPC requests get the third `ExactCall` argument; events get `undefined`. This does not change tool schemas, replies, outbound calls/events, state, HTTP response parsing, authorization, egress or resource gates.
+The TypeScript SDK keeps `Handler(method, params)` and its default `JSON.parse` / `Number` behavior. A namespace that needs the original request or notification tokens explicitly wraps its handler with `withExactParams`. Only inbound namespace RPC requests and notifications get the third `ExactCall` argument; unbranded handlers still receive two arguments. This does not change tool schemas, replies, outbound calls/events, state, HTTP response parsing, authorization, egress or resource gates.
 
 ```ts
 import { withExactParams, type Program } from "@persona/extension";
@@ -4011,7 +4046,7 @@ The [source handler contract](source-api-handlers.md) defines the separate typed
   | `socket_env?` | (#12904) The one of `env` holding the extension's unix socket on the manager's machine: the gate is **relayed**, so it works when the assistant runs on another computer than the hub. Needs `base_env` (the address the script calls when it is given one; the extension's `assistant.credentials` leaves it empty) and one `secret` (or an `auth` header saying how the token goes). The node's proxy gives the process its address in `base_env` and neither the socket nor the token, holds each call to `rules` as for any proxied gate, and sends it to the manager (`gate.relay`), which asks the extension for its credentials, dials the socket, puts the token on the call and returns the answer (bodies up to 8 MiB each way). The hub gives such a gate no `auth`, so a node from before keeps putting the socket and token into the process (it works only on the hub's machine, as before); the script should call `$<base_env>` when it is set and the socket otherwise |
 
   - **Credentials**: the hub only gives them to the node running the assistant (`assistant.lark`; the node normally asks at most once a minute, and asks again after an explicit invalidation) by calling the extension's `assistant.credentials {contribution}` → `{env}`; only names declared in `env` are kept, never written to disk or logs. For a relayed gate on a non-default assistant computer, the manager instead sends only the gate metadata with no `env` values or `auth`; `gate.relay` obtains the credentials and socket on the manager at call time.
-    **Credentials never enter the assistant's process** (#1317, `node/gateproxy.go`): the node starts a loopback-only proxy locally and gives each assistant process its own address (`http://127.0.0.1:<port>/<random string>`, invalid once the process ends),
+    **Credentials never enter the assistant's process** (#1317, `node/larkgate/gate_proxy.go`): the node starts a loopback-only proxy locally and gives each assistant process its own address (`http://127.0.0.1:<port>/<random string>`, invalid once the process ends),
     put into `base_env`; the variables used by `secret` and `auth` are not given, and the rest of `env` is given as usual. The command wrapper (`~/.persona/assistant-bin/<command>`, running the script in the skill directory) requests `$<base_env><path>` as usual;
     the proxy appends the path to the real API address, adds the credential per `auth`, forwards only the headers scripts commonly use (`Accept`, `Content-Type`, those in `headers`…; the request's own `Authorization` and `Cookie` are removed), and replaces `Origin` with the API's own.
     The proxy checks every actual request against the same `rules`, whether sent by the command, curl or a script: `allow` passes, `deny` rejects; `confirm` passes only the single call the gate just had confirmed on the phone (or covered by **Always Allow in Session**),
@@ -4113,14 +4148,14 @@ A tool with `"access": "write"` is listed for main-space assistant conversations
 There are no `connector_gate` rules, no guarded auto-confirm and no "Always allow" for these writes: by default, the owner sees a card on every single call. An extension can never declare itself auto-approved in its manifest. Instead, the owner may explicitly opt in per extension in Extension Settings (`PUT /api/v1/extensions/{id}/-/write-approval` with `{"skip": true|false}`, full-access devices only; reflected as `skip_write_approval` on `ExtensionView`/`ExtensionDetail` only when the extension declares eligible non-outward write tools), via `personad extension write-approval <id> [on|off]` on the hub machine, or in a conversation through `persona_settings` (`extension.<id>.skip_write_approval`, classified as `in_person` / `Tier3HardRedLine` so changing it always requires explicit owner confirmation on a card even in `autonomous` mode). While `skip_write_approval` is on for an extension:
 
 - Non-outward `mcp_tools` writes (`access: write` or `access: mixed` with `audience` other than `human_external`) run `mcp_tools.describe`, `recheckMCPWriteOffer` (exact revision and live runtime verification), payload-hash verification, one-shot `mcp_tools.do` with a fresh `mt_…` request id, and `observeMCPToolWrite` without showing an approval card.
-- Outward writes (`audience: "human_external"`) still require the owner's approval card every time; the per-extension switch never bypasses the outward owner-only gate.
+- Outward writes (`audience: "human_external"`) still require the owner's approval card by default; the per-extension `skip_write_approval` switch never bypasses the outward gate. Under global `assistant.orchestration_policy = "autonomous"`, turning off `assistant.outbound_user_confirm` (while `assistant.approval_inline_preview` is on) allows outward extension writes that satisfy all hard red lines to run autonomously with redacted autonomy audit and `sent_as_user` logging.
 - Changes to the switch are recorded in the extension audit log (`write_approval`). Uninstalling the extension clears its saved preference so reinstalling the same ID starts with approval required by default.
 
 The tool result's success/error flag is decided structurally from what the single Apply did — whether it reached `mcp_tools.do` and returned its text — never by matching the outcome prose, because the coordinator rewrites stale/not-applied and expiry text and a successful extension result is extension-controlled prose that could itself begin with the denial sentence. A denial, or a card that expires or goes unanswered, therefore returns an error result carrying the coordinator's wording and `mcp_tools.do` never runs (including when the expiry text is wrapped with the approval id). A stale proposal or an approval whose Apply never started is reported as nothing applied and asks for a fresh approval; any other failure or timeout of `do` is reported as an uncertain outcome ("check before retrying; do not assume it applied or that nothing changed") and is not retried, because the hub cannot know whether the program performed the write. An approved `do`'s text is returned verbatim as the non-error result even if it collides with the fixed denial wording.
 
 **Outward writes.** A write tool (or a mixed tool's write) whose manifest declares `"audience": "human_external"` sends text to people outside the owner's own space, and the hub holds every one to one rule read from the manifest, never from a tool's name:
 
-- The owner answers its card themselves, even under autonomous policy: the prepared operation is owner-only, so the autonomy gate never approves it without a card. An embedder without the prepared-card bridge asks through the plain card path, which also puts the card up for the owner instead of applying the autonomous policy, and refuses an answer that is not the owner's own.
+- By default, the owner answers its card themselves even under autonomous policy: the prepared operation is owner-only (`OwnerOnly: true`, `OutwardUserConfirmable: true`), and per-extension `skip_write_approval` never bypasses it. When the owner enables global `autonomous` orchestration, explicitly sets `assistant.outbound_user_confirm = false`, and keeps `assistant.approval_inline_preview` on, an outward extension write from a clean trusted internal caller that passes every hard boundary (no secret/form/private/in-person/auth-link, no privacy space, no voice-lint hard blocks, not a credential/lock tool name, non-empty non-truncated preview, no `@all`/everyone mentions) may run cardlessly, recording a redacted autonomous audit entry and a `sent_as_user` row marked `kind: "autonomous"`. An embedder without the prepared-card bridge enforces the same default owner-only gate and `outbound_user_confirm` / `approval_inline_preview` rules on the plain card path.
 - The card carries the text the write sends for the owner to edit: the first of the tool's `visible_text_fields` that is a top-level string in the call's arguments. An edited text replaces that argument in the one `mcp_tools.do`. A tool whose text sits only in nested or array paths gets no editable text; its card still shows the arguments.
 - When the tool also declares `"sensitivity": "outward"`, the assistant lints everything the write sends, the values of all its `visible_text_fields` (when it declares none, the visible-write fallback fields, each spelled as its `input_schema` spells it if a property differs from it only in letter case), with the owner's outbound voice gate (off, advisory or strict) before the card is shown, as it does for its own message sends. A strict hard block in any of them needs the owner's acknowledgement: an edit of the editable text that leaves a hard block in another field still needs it, and without it the write runs nothing.
 - The card detaches from the calling turn after 2 seconds (the turn ends and the owner's later answer arrives as its own message) and then stays pending like any card left unanswered at the end of its first wait, for 24 more hours.
@@ -4623,9 +4658,17 @@ using validated targets and in-app routes: it sends no message, changes no desti
 content to the extension, and Back returns to the page with its state. Navigating to `persona://terminal/<machine_id>`
 or `persona://ext-terminal/<ext_id>/<target_id>` **always requires explicit owner confirmation** on the client (even
 when the action omits `confirm`), and native terminal streams or credentials never pass through the extension. Every
-other `open` target (https, knowledge files, machine files) and the other assistant-only action fields (`reply`, `pop`,
+other `open` target (https, and machine files except beside a conversation) and the other assistant-only action fields (`reply`, `pop`,
 a page `push`) stay unavailable to extensions; cards (`overview_card`, `capsule_card`), `inbox_item`, and `*_section`
 slots strip all `open` actions.
+
+UI 19 also lets people follow a full page's `Action.open` to an existing conversation in the current Assistant
+(`persona://open/persona/<conversation-id>`) or a knowledge entry (`persona://open/kb/<kind>/<entry-id>`,
+also `persona://kb/<kind>/<entry-id>`). Use a single conversation ID other than `new`. Only entry IDs may
+contain slashes, written literally or as `%2F`. Encode once. Kinds follow `wire.KBKinds` (projects, topics,
+chats, people, docs, meetings, events and recordings). Neither form accepts a query or fragment.
+The hub validates structure only. The client handles unavailable destinations without notifying the extension.
+Below UI 19 the hub removes these buttons and clears these actions on rows. Session and to-do links are unchanged.
 
 ### Extension WebShell: `machines.exec` and `terminal_sessions` (#16741)
 
@@ -4662,6 +4705,8 @@ slots strip all `open` actions.
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
   if its connector does not currently belong to this extension (not registered), 404 `unsupported`; if the extension errors or the View cannot be drawn, 502 `plugin_failed`.
+  The message of an SDK error (`ext.Error`, `ExtError`) with the code `permission_denied` or `unavailable` is shown to people as it is: `error` and `user_message` are that message, so write it for them, in the reader's language and without internals.
+  For every other code (`invalid`, `internal`, your own…), and for an error without one, `error` only says that the request failed and `detail` has the text: a code alone does not make a message fit to show. To explain a refused input to people, return a View or a `toast`. A View that cannot be drawn says so.
 
 For a custom navigation silhouette, bundle `assets/nav-icon.png` as a regular file in the package's `assets` directory.
 The PNG must be square, 32–1024 pixels per side and at most 256 KiB. At least one pixel must be transparent or translucent,
@@ -4891,7 +4936,7 @@ In the manifest:
 ```
 
 - Only `nav_page` can name a `group` (#9071): `{"id": "workbench", "title": "工作台"}`, the id `^[a-z][a-z0-9-]{0,31}$` and the title 1–40 characters in the manifest's language, translated in `l10n/<language>.json` under `groups` (`{"groups": {"workbench": "Workbench"}}`). Pages of any extension naming the same id share the group (the first one listed names it). It is only where the page goes by default: the user can move any page to another group, rename, reorder or remove groups, and a removed group's pages go back to **Pages**. `GET …/-/ui` lists it as the place's `group`, its title in the request's language. A hub from before reads manifests strictly and refuses one with `group`; iOS and Android ignore the field until their own PRs.
-- Only `nav_page` can set `icon`, picked from the fixed set a row's icon uses (`NavIcon`, "Row icon / avatar / thumbnail" below): `extension` (default, old name `plugin`), `chart`, `gauge`, `list`, `bell`, `doc`, `calendar`, `money`, `person`, `chat`, `mail`, `link`, `folder`, `star`, `check`, `warning`, `clock`, `tag`, `search`, `settings`, the code-hosting names of UI version 4 (`branch`, `commit`, `code`, `pull_request`, `merge`, `file`) and the names UI version 6 adds; each client maps them to the icon with the same meaning in its own design system (the same one a row draws for the name),
+- Only `nav_page`, and a `side_panel` with `conversation`, can set `icon`, picked from the fixed set a row's icon uses (`NavIcon`, "Row icon / avatar / thumbnail" below): `extension` (default, old name `plugin`), `chart`, `gauge`, `list`, `bell`, `doc`, `calendar`, `money`, `person`, `chat`, `mail`, `link`, `folder`, `star`, `check`, `warning`, `clock`, `tag`, `search`, `settings`, the code-hosting names of UI version 4 (`branch`, `commit`, `code`, `pull_request`, `merge`, `file`) and the names UI version 6 adds; each client maps them to the icon with the same meaning in its own design system (the same one a row draws for the name),
   and draws unknown ones as `extension`. The web drew only the first eight, the code-hosting four and the UI version 6 names on a `nav_page` before #16281 (the rest as `extension`); iOS and Android drew the whole set.
 - Only `nav_page` can set `icon_color` (#10822): one of the named colors (`Color`, the same as a row's `icon_color`), for the page's icon in the sidebar. It is drawn only while the owner chose **Colored** in Settings › Appearance › **Sidebar icons** (off by default, `docs/design/DESIGN_SYSTEM.md` "Sidebar icon colors"); in **Monochrome**, and for a page without it, the icon stays the sidebar's neutral ink, and the open page's icon keeps the open row's ink either way. `GET …/-/ui` lists it as the place's `icon_color`. A hub from before reads manifests strictly and refuses one with `icon_color`; iOS and Android ignore the field until their own PRs (#10822 tracks them).
 - Only `overview_card` can set `opens`: the id of a `nav_page` or `plugin_page` of the same extension; without it the card is not tappable (buttons and rows inside the card still are).
@@ -4900,8 +4945,11 @@ In the manifest:
 
 **Placements not built** (evaluated, not opened for now; names reserved):
 
-- Chat toolbar actions (`session_action`): the chat page is the most used page and the one where opening speed matters most, and every chat opened would have to list the extensions' actions; the toolbar on phones is already full and buttons cannot wrap,
-  so they could only go into a menu, which is of little value; the actions act on an Agent's session, so an extension would need to read the session and drive the Agent to be useful, and those permissions (reading sessions, `agents.control`) do not exist yet.
+- Chat toolbar actions (`session_action`): an arbitrary button in a chat's toolbar that acts on the session. One narrow case is open, experimentally: a `side_panel` may be
+  opened from a conversation ("Opened from a conversation" below), which only shows a page. The three reasons the general slot stays closed, and how that case meets them: the chat
+  page is where opening speed matters most (the entry is drawn from the place list the web already holds, with no request, and the extension runs only once the panel is opened); the
+  toolbar is full on phones and cannot wrap (all of them share one entry, which the user places in the toolbar or ⋯ and which ships hidden); and an action needs to read the session (the conversation's id goes only to an
+  extension granted `assistant.read` or `agents.read`). Acting on a session from the toolbar is still not offered.
   To react to what Agents do, use "Events" (`agent.finished`, `agent.needs_you`) plus your own `nav_page` first.
 - An Agent detail section (`agent_section`): clients have no unified "Agent details" (on iOS it is the chat page's info panel, on the web the right-side panel), and it too would hand the session to the extension; it waits until there is a permission to read sessions.
 
@@ -4944,6 +4992,47 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
+| `conversation` | `side_panel` with `conversation`: the one shown beside it | `{kind, id, machine_id?}`, see "Opened from a conversation" below; left out when the extension may not read that kind |
+
+### Opened from a conversation
+
+Experimental: the field and what it carries may still change. A `side_panel` with `"conversation": true` is a page
+about the conversation beside it: the files made in it, notes on it, a summary. The web offers it in the
+header of a conversation and tells the extension which conversation is shown.
+
+```json
+"contributes": {"ui": [
+  {"id": "files", "title": "Files made", "placement": "side_panel", "icon": "doc", "conversation": true}
+]},
+"permissions": {"hub": ["assistant.read", "agents.read"]}
+```
+
+- **Where it is offered.** In Persona conversations when the extension is granted `assistant.read`, in Agent sessions
+  when it is granted `agents.read`. The hub works this out from the manifest and the grant and lists the kinds as the
+  place's `conversations` (`["assistant", "agent"]`) in `GET …/-/ui`, the list the web already loads for the sidebar:
+  drawing the entry sends no request and calls no extension. The entry is the placement
+  `core/conversation.extension-panels`: hidden as shipped, like every new optional entry, and turned on in Settings ›
+  Interface Layout, for the toolbar or ⋯, separately for wide and narrow headers. It carries the panel's title and icon; with several such
+  panels it stands for the open one, else the first the hub lists, and the others open from ⌘K. A conversation that is unlisted, or a Health one, does not offer it.
+- **What the extension is told.** `ui.render` and `ui.action` carry `conversation`: `{"kind": "assistant", "id": "…"}`
+  (the id `assistant.conversations` lists) or `{"kind": "agent", "id": "…", "machine_id": "…"}`. Only what names it:
+  title and messages are read through the granted scope as ever. The hub drops it for a kind the extension may not
+  read and for every other placement. An extension from before named scopes (`hub_api`, no `hub` list) reads both kinds.
+  With several assistants, a panel is told only the conversations of the one its extension belongs to: beside another's
+  it is drawn without `conversation`. It is absent too when no conversation has been shown, so draw something without it.
+- **Opening a file.** Beside a conversation, an action's `open` may also be a file on a computer:
+  `persona://file/<machine>/<path>`, each part percent-encoded. The app shows it in its own file viewer in the same
+  panel, with everything that viewer has (a web page in its sandbox with scripts off, PDF, Office, tables, the wide
+  view), and Back returns to the extension's page. The user reads it with their own access: nothing of the file goes to
+  the extension, and it needs no more permission. An older hub leaves such an action out, so set `engines.persona` to the
+  first build that has it. Everywhere else a file target stays unavailable to extensions.
+- **Moving between conversations.** The panel stays open and is drawn anew, without the state it had, for the
+  conversation now shown; an answer still on its way for the one before is dropped. A page without a conversation
+  leaves the panel as it was. While the server or its assistant is out of reach the panel keeps what it shows and
+  asks again by itself; it says so when that takes longer than about 15 seconds.
+- **Consent and older hubs.** The install preview says the extension learns which conversation is open, and an upgrade that adds
+  the field, or such a panel under a new `id`, asks again and says so. A hub from before reads manifests strictly and refuses the field: set `engines.persona` to the
+  first build that has it. Clients that do not draw `side_panel` ignore it.
 
 ### Side panel pages
 
@@ -4968,7 +5057,7 @@ is a declarative View drawn exactly like a `nav_page` (the same components, `ui.
   goes on the panel's own stack, with the view's own Back, and never moves the browser's history. A push naming another
   of the extension's pages must name a full page (`nav_page`, `extension_page`); no push, `opens` or `fallback_ui`
   can name a `side_panel` (`push_not_page`), since it is the user's to open.
-- **What it cannot have.** `icon`, `icon_color`, `group`, `opens`, `fallback_ui` and `web_bundle` are a full page's or a
+- **What it cannot have.** `icon` (unless it opens from a conversation, below), `icon_color`, `group`, `opens`, `fallback_ui` and `web_bundle` are a full page's or a
   card's fields; a side panel with one fails the manifest check.
 - **Remembering.** The web keeps the panel's last state in this browser, as it keeps a `nav_page`'s, so the page opens
   where the user left it after a reload; the extension keeps whatever must survive elsewhere (a book's reading position)
@@ -5157,7 +5246,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). Version 18 adds [local forms, copy and sheet navigation](#ui-version-18-local-forms-copy-and-sheet-navigation). The hub reports version 18 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). Version 18 adds [local forms, copy and sheet navigation](#ui-version-18-local-forms-copy-and-sheet-navigation). Version 19 adds full-page links to knowledge entries and Assistant conversations. The hub reports version 19 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 
@@ -6518,6 +6607,7 @@ What extensions with only a manifest and a few files, no program, can do (model 
   then pass through each client's own checks such as `StyleSpecTests` (real backgrounds, every style); failing themes are likewise hidden. Disabling the extension or contribution resets users of that theme to the default.
 - **Quick prompts**: clients list them in input quick prompts / slash menus (single-line truncated titles); selection puts `text` in the input, without sending it.
 - **Triage templates**: when editing a source's **Triage Rules** in Settings, available templates add **Fill from Template**; selection fills `text` (confirm before replacing).
+- **When the iPhone reads them** (#41159): one copy per hub for every input field, read again when the app comes back to the front, when an install, upgrade or uninstall ends (`extension_operation`, or this phone's poll of one it started; on a hub without operation events, when this phone's own one settles; found ended by the hello: the in-app tunnel is checked again after it), when the phone itself changes an extension (a switch, a contribution switch, its settings or a secret), when the hub's default manager moves (the copies read without a manager named were the old default's), and otherwise once it is 10 minutes old (`ExtensionDeclarations`). The extension list the in-app tunnel and voice share is kept 2 minutes and dropped the same way, and when voice is told to ask again. The hub pushes no switch, so a switch made on another device reaches the phone at the latest 10 minutes later.
 
 ### Static theme Design Tokens
 
@@ -6652,7 +6742,7 @@ once on connection, again on rule changes, followed by another session-list fetc
   This field is its only switch: contribution lists show `via: "config"`, `can_disable: false`, and switching individually returns 409. Without `when`, rules follow the extension switch and can also be turned off individually in the contribution list. Disable or uninstall the extension and its rules disappear.
 - **Never removed**: assistant sessions, reserved sessions (main chat), forked sessions and Agents in hosts (herdr panes, runtime). Rules inspect only transcripts / rollouts found on disk.
 - **Cost**: the node reads each file's beginning (at most 512 KB, stopping after the first message), caching results per file; Claude sessions are filtered before the "latest 80" cutoff, so platform sessions do not crowd out your own.
-- Code: `server/internal/extension/agentfilters.go` (extension point and validation), `server/internal/extmgr/agent_filters.go` (distribution), `server/internal/node/agentfilters.go` (marker reading and filtering), `server/internal/proto/agentfilters.go` (rules and matching).
+- Code: `server/internal/extension/agentfilters.go` (extension point and validation), `server/internal/extmgr/agent_filters.go` (distribution), `server/internal/node/transcriptindex/marks.go` (marker reading and caching), `server/internal/node/resident/sessionlist/filters.go` (`Book.Filtered`, filtering), `server/internal/proto/agentfilters.go` (rules and matching).
 
 ## In-App tunnels
 
@@ -6933,7 +7023,7 @@ Use the official SDK for extensions ("Writing extensions: SDK, templates and com
 ```
 
 - **Tiers**: `L0` normal (run at your own pace), `L1` elevated (stretch the gaps between background steps), `L2` high (yield, and ask again after `retry_after_ms`, `0` at `L0`). `reasons` is never null; its stable strings name the signals behind the tier, highest first: `db_fg_wait`, `db_fg_util`, `db_pool_saturated`, `db_lock_contention`, `fg_active`, `io_psi`, `cpu_psi`, `load`, `mem_soft_limit`; `sampler_unavailable` means the process that answered runs no sampler (always `L0`). Ignore a reason you do not know.
-- **Readings** (flat, next to the tier; the shapes are `server/internal/extension/hostpressure/pressurewire`): active foreground knowledge requests, the foreground database pool's waiters and utilization (0–1), its saturation and lock-refusal counts since the previous sample (#39183), Linux PSI (`/proc/pressure/io`, `/proc/pressure/cpu`) avg10 percentages, the 1-minute load average per CPU, and the manager's live Go heap, its soft memory limit and their ratio ([profiling.md](../operations/profiling.md), "Memory guard"). Zero means the machine or process does not expose that signal; `foreground_known` says whether the foreground and database readings were read. They are counts and ratios only, no user data.
+- **Readings** (flat, next to the tier; the shapes are `server/internal/extension/hostpressure/pressurewire`): active foreground knowledge requests, the foreground database pool's waiters and utilization (0–1), its saturation and lock-refusal counts since the previous sample (#39183), Linux PSI (the process's cgroup `/sys/fs/cgroup/io.pressure` and `cpu.pressure`, falling back to `/proc/pressure/io` and `/proc/pressure/cpu` when absent) avg10 percentages, the 1-minute load average per CPU, and the manager's live Go heap, its soft memory limit and their ratio ([profiling.md](../operations/profiling.md), "Memory guard"). Zero means the machine or process does not expose that signal; `foreground_known` says whether the foreground and database readings were read. They are counts and ratios only, no user data.
 - **Debounce**: each signal has an entry threshold and a lower hold threshold per tier, the same thresholds the knowledge-history import yields on. The tier rises after two consecutive samples (a foreground pool waiter raises `L2` at once), stays at least 10 seconds in `L1` and 15 in `L2`, and falls only after three consecutive lower samples. The built-in manager samples about once a second (`server/internal/extension/hostpressure`).
 - **No permission**: the extension host answers it itself, like `host.busy`, for every installed extension. It needs no scope in the manifest, and the answer is the same for everyone.
 - **Calling it and older hubs**: Go calls the typed wrapper `Hub.HostPressure(ctx)` (#39951):
@@ -6948,7 +7038,7 @@ Use the official SDK for extensions ("Writing extensions: SDK, templates and com
 ## Programs running on computers (`node` section, #1830)
 
 The hub stores only desired state: if an extension is enabled, configured, selects this computer in `node.machines`, and has a program for its OS, it should run there (`extmgr/extension_nodes.go`),
-and the node follows (`node/plugins.go`). Reconciliation runs on computer connection and extension install / switch / config change / upgrade / uninstall, as full reconciliation without queuing; offline computers reconcile when reconnecting.
+and the node follows (`node/localext/program/host.go`). Reconciliation runs on computer connection and extension install / switch / config change / upgrade / uninstall, as full reconciliation without queuing; offline computers reconcile when reconnecting.
 
 - **Package**: the hub makes a tar.gz for the computer's platform (`extension.NodePackage`: excludes other-platform and hub programs, fixed order, no timestamps or owners, byte-identical for the same package),
   using sha256 as digest; transfer only if the computer lacks it (`plugin.node.have`), in 32 KiB chunks (`plugin.node.put.begin/chunk/commit`), then the node verifies sha256, extracts and checks as at install.
@@ -6960,7 +7050,13 @@ and the node follows (`node/plugins.go`). Reconciliation runs on computer connec
   Env vars `PERSONA_EXTENSION_ID`, `PERSONA_EXTENSION_DIR`, `PERSONA_EXTENSION_DATA` (also `PERSONA_EXTENSION_SOCKET` with `http`), clean environment (like installed hub extensions).
   If identical to the running program (version, config, secrets), leave it alone; stop the old version before changing versions; if the new version fails to start within 30 seconds, stop it, restart the previous version and report the error to the hub.
 - **Reconcile**: `plugin.node.sync` carries all desired `{id, version, digest}` and ids of hub-installed extensions: stop unwanted programs and delete their packages; keep current and previous versions for wanted programs (rollback);
-  delete data too when uninstalled on the hub, preserve data when merely disabled on this computer.
+  preserve data when merely disabled on this computer, and when uninstalled with **Keep its data** (packages go, `data` stays). Delete data only once the owner removed it.
+  The hub reads what is installed and what is kept from Postgres in one statement at every sync, so a computer that was away needs no uninstall message. If that read fails, no sync is sent.
+  Every installation is bound on the computer (`plugin.node.identity`) before its program first runs, one under development too. `node_data_since` on the installation and on what is kept says which installation the data continues from:
+  itself when new, or the one whose data a compatible reinstall took back. Files bound to an earlier installation were removed by the owner, and the slot is emptied before the program starts.
+  Files whose installation cannot be told stay, the program does not start there, and the extension's page says so (`server/internal/extmgr/nodeslots`).
+  An extension under development uses what is kept under its ID. With nothing kept it is a new installation from its first load on: a reload keeps its files, stopping development removes them.
+  Before the read, programs that are uninstalled, off or not picked for the computer are sent `plugin.node.stop`, so they stop even when the read fails.
 - **Lease**: the hub renews every 10 minutes (`plugin.node.renew`, 30 minutes); after 30 minutes without renewal, the node stops `keep_running: "lease"` programs (`lease_expired`),
   restarting when the hub returns. The hub checks `plugin.node.status` after a gap in its lease records, including a manager restart.
   If the expiry notification was lost, the next successful check triggers the same reconciliation as a reconnect, using the current installation, settings and selected computers.
@@ -7684,18 +7780,14 @@ The form's upstream has no `tools` switch, so it is auto: it declares the functi
   Either key can be saved before its address (`PUT …/-/secrets/key` and `…/tts_key` take a value with no address), and with no address it is simply unused. Each key goes to its own endpoint as `Authorization: Bearer`: `key` to `url`, `tts_key` to the form's `tts_url`.
   The voice extension sets no `Registry.BoundSecrets` / `SecretNeeds` rule any more, so its config answers carry no `secrets_cleared`; those hooks hold only a direct usage source's key to its HTTPS address ("Usage extensions").
   Before #28946 a change of origin deleted the key and an empty address refused one with 400 `needs_url`, which lost a TTS key when `tts_url` was cleared for a while. A saved address change now takes the key with it; addresses change on the owner's settings page or through an assistant settings card the owner approves, which shows the address before and after.
-- **The official package** (#16264): the official market's `voice` package may take this extension's row over
-  (catalog upgrade on a build with the module, adoption of the row on one without it), with the same settings, keys and
-  default meeting transcription; its keys stay when its addresses change too. The package runs its own published program
-  (#40978; the `voice_standin` substitution is retired), but the offer is withheld for the cases the package cannot yet
-  take over. `addVoiceExtension` registers `AllowBuiltinHandoff` only for the default row with no manager.json entry,
-  so a manager.json entry the built-in took over is refused by `CanHandoffBuiltin` (its id and upstreams belong to
-  manager.json). A call archive computer (`archive_machine`) and a derived upstream from a quota gateway, Volcengine
-  Speech or DeepSeek Speech are held back by `voiceStaysBuiltin` until the bounded archive capability and the
-  derived-upstream delivery capability land. A plain direct-upstream form configuration still hands off to official
-  market 1.3.0; the derived upstream environment is not forwarded to the package and its archive file writes stay closed
-  until those capabilities open; details in `docs/assistant/voice.md` ("Migration and rollback").
-- **Model fallback**: if the selected model's upstream disappears (address cleared, manager.json changed), no error/disconnect: use default model and voice, then send nonfatal `error{code: "model_unavailable"}` after connecting.
+- **The official package** (#16264, #40978) runs its own published program. The hub keeps a file-managed or
+  archiving installation on the built-in. For a service supplied by a quota gateway, Volcengine Speech or
+  DeepSeek Speech, first save a direct service and test it. The marketplace lists the borrowed services before
+  the individual upgrade. The voice installation keeps its own encrypted keys. No other extension's credential
+  goes to the package. See [migration and rollback](../assistant/voice.md#58-migration-and-rollback).
+- **Model selection**. When moving away from a borrowed service, choose the direct service in Model settings before
+  switching. The manager checks this choice even if voice is off. The marketplace package refuses a stale explicit
+  selection with `model_unavailable` before opening an upstream. An empty selection uses the configured default.
 - **`GET /info`**: `{"protocol": 2, "features": ["target", "runs", "asks", "resume", "suspend", "speak", "speech_gate", "meeting", "hold", "dictation"], "setup"?: "…", "warnings"?: ["…"]}`, without keys or upstream list. `protocol` is the highest voice-frame version this extension speaks (2 since #3502; clients not sending `protocol: 2` in `start` still use protocol 1 from this section); `features` lists only implemented capabilities (`docs/assistant/voice.md` ("Version negotiation")).
 - **`POST /speak`** (#5004, feature `speak`): `{"text", "model"?, "voice"?, "lang"?}` read aloud in its own upstream session (no tools, instructions to say the text exactly as written); answers `200` `audio/pcm` with `X-Persona-Audio-Rate` and the reply's PCM16 as it comes, or, before any audio, `{"error", "code"}` with `400 bad_request`, `403 forbidden` (not a full device), `503 no_upstream`, `502 upstream_forbidden`, `503 upstream_unavailable`, `502 upstream_failed` or `504 no_audio`. The iPhone says meeting answers with it outside a call; details in `docs/assistant/voice.md` ("Reading a text aloud").
 - **Meeting calls** (#3862 phase 4, feature `meeting`): a protocol 2 `start` with `mode: "meeting"` and `recording_id`, bound to a recorded meeting's room, that hears only what the owner says while holding Talk (`talk` frames) and hands every question to the room; a room takes no other call (`meeting_room`). Details in `docs/assistant/voice.md` ("Meeting calls").

@@ -30,7 +30,7 @@ func (c *codexRemote) request(m agentexec.CodexMessage, second bool) {
 	unanswered := func(why string) {
 		c.n.logf("codex %s: %s %s left unanswered: %s", r.ThreadID, m.Method, m.ID, why)
 	}
-	key := codexRequestKey(json.RawMessage(m.ID))
+	key := codex.RequestKey(json.RawMessage(m.ID))
 	if key == "" || !readable {
 		unanswered("it cannot be read")
 		return
@@ -45,12 +45,14 @@ func (c *codexRemote) request(m agentexec.CodexMessage, second bool) {
 		return
 	}
 	paths := append([]string(nil), t.files[r.ItemID]...)
+	phoneAsk := !t.externalTurn && (t.personaTurn != "" || t.startingPersonaTurn || c.release.Reserved(r.ThreadID))
+	askExitEpoch := c.n.codices.exits.Epoch(t.publicID)
 	c.mu.Unlock()
 	c.n.mu.Lock()
 	machineID := c.n.machineID
 	c.n.mu.Unlock()
 	now := time.Now().UTC()
-	ix := proto.Interaction{ID: remoteInteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, json.RawMessage(m.ID)), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: now, ExpiresAt: now.Add(codexask.RemoteAskWait).UTC(), ToolUseID: r.ItemID,
+	ix := proto.Interaction{ID: codexdaemon.InteractionID(machineID, c.spec.ID, c.generation, r.ThreadID, json.RawMessage(m.ID)), SessionID: t.publicID, Cwd: firstNonEmpty(r.Cwd, t.cwd), SessionTitle: t.title, CreatedAt: now, ExpiresAt: now.Add(codexask.RemoteAskWait).UTC(), ToolUseID: r.ItemID,
 		Agent: "codex", Reason: strings.TrimSpace(r.Reason)}
 	if c.n.sessionBlocked(ix.SessionID, ix.Cwd) {
 		unanswered("its folder is blocked")
@@ -74,9 +76,11 @@ func (c *codexRemote) request(m agentexec.CodexMessage, second bool) {
 	response := plan.Respond()
 	commandOrFileApproval := plan.CommandOrFileApproval()
 	ctx, cancel := context.WithCancel(c.ctx)
-	ask := &remoteAsk{cancel: cancel, thread: r.ThreadID, interaction: ix.ID}
+	ask := &remoteAsk{cancel: cancel, thread: r.ThreadID, interaction: ix.ID, phoneTurn: phoneAsk, exitEpoch: askExitEpoch}
 	c.mu.Lock()
-	if !codexask.CanRegisterClaim(c.ready, c.finished[key], c.asks[key] != nil) {
+	tCur, stillLoaded := c.threads[r.ThreadID]
+	staleExited := !stillLoaded || !tCur.joined || (c.n.codices.exits.IsExited(tCur.publicID) && !phoneAsk)
+	if staleExited || !codexask.CanRegisterClaim(c.ready, c.finished[key], c.asks[key] != nil) {
 		c.mu.Unlock()
 		cancel()
 		return
@@ -168,11 +172,11 @@ func (c *codexRemote) approvalParentSession(t remoteThread) string {
 		if !codexhome.AssistantRolloutIn(src.home, src.path) || rolloutThreadID(src.home, src.path) != src.thread {
 			return ""
 		}
-		origin := readCodexOrigin(src.path)
-		if origin.guardian {
+		origin := readCodexOriginIn(src.path, nil)
+		if origin.Guardian() {
 			return ""
 		}
-		parent = origin.parent
+		parent = origin.Parent()
 	}
 	if !rolloutUUID(parent) || parent == t.id {
 		return ""
@@ -196,12 +200,17 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, paren
 func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *remotePlan) {
 	defer func() {
 		plan.cancel()
+		shouldRelease := false
 		c.mu.Lock()
 		if current := c.threads[t.id]; current.plan == plan {
 			current.plan = nil
 			c.threads[t.id] = current
+			shouldRelease = c.n.codices.exits.IsExited(t.publicID) && c.threadReleasableLocked(current)
 		}
 		c.mu.Unlock()
+		if shouldRelease {
+			c.enqueueBackgroundReleases([]string{t.publicID})
+		}
 	}()
 	if ctx.Err() != nil || c.n.sessionBlocked(t.publicID, t.cwd) {
 		return
@@ -218,7 +227,7 @@ func (c *codexRemote) confirmPlan(ctx context.Context, t remoteThread, plan *rem
 	ctx, done := context.WithTimeout(ctx, 20*time.Second)
 	defer done()
 	err := c.continuePlan(ctx, t, plan, res, afterMode)
-	if err == nil || errors.Is(err, errCodexPlanSuperseded) || errors.Is(err, context.Canceled) {
+	if err == nil || errors.Is(err, codexdaemon.ErrPlanSuperseded) || errors.Is(err, context.Canceled) {
 		return
 	}
 	c.n.logf("codex %s: continue plan: %v", t.publicID, err)
@@ -262,8 +271,6 @@ func (c *codexRemote) continuePlan(ctx context.Context, t remoteThread, plan *re
 	return nil
 }
 
-var errCodexPlanSuperseded = codexdaemon.ErrPlanSuperseded
-
 // The caller holds c.mu.
 func (c *codexRemote) planCurrent(t remoteThread, plan *remotePlan) bool {
 	return c.ready && t.joined && !t.provisional && t.plan == plan && t.ended == plan.turn &&
@@ -273,13 +280,13 @@ func (c *codexRemote) planCurrent(t remoteThread, plan *remotePlan) bool {
 func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remotePlan) (remoteThreadData, error) {
 	owner, _, err := c.n.codexOwner(t.publicID)
 	if err != nil || owner != c {
-		return remoteThreadData{}, errCodexPlanSuperseded
+		return remoteThreadData{}, codexdaemon.ErrPlanSuperseded
 	}
 	c.mu.Lock()
 	current := c.planCurrent(c.threads[t.id], plan)
 	c.mu.Unlock()
 	if !current || ctx.Err() != nil {
-		return remoteThreadData{}, errCodexPlanSuperseded
+		return remoteThreadData{}, codexdaemon.ErrPlanSuperseded
 	}
 	var reply struct{ Thread remoteThreadData }
 	params := map[string]any{"threadId": t.id, "includeTurns": true}
@@ -293,13 +300,13 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 		return remoteThreadData{}, err
 	}
 	d := reply.Thread
-	if d.ID != t.id || d.Status.Type != "idle" {
-		return remoteThreadData{}, errCodexPlanSuperseded
+	if d.ID != t.id || d.Status.Type() != "idle" {
+		return remoteThreadData{}, codexdaemon.ErrPlanSuperseded
 	}
 	var latestID, latestStatus string
 	if len(d.Turns) != 0 {
 		latest := d.Turns[len(d.Turns)-1]
-		latestID, latestStatus = latest.ID, latest.Status
+		latestID, latestStatus = latest.ID(), latest.Status()
 	} else if d.HistoryMode == "paginated" {
 		if latestID, latestStatus, err = codex.LatestTurn(ctx, c.wire.Call, t.id); err != nil {
 			return remoteThreadData{}, err
@@ -309,7 +316,7 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 	current = c.planCurrent(c.threads[t.id], plan)
 	c.mu.Unlock()
 	if !current || ctx.Err() != nil || latestID != plan.turn || latestStatus != "completed" {
-		return remoteThreadData{}, errCodexPlanSuperseded
+		return remoteThreadData{}, codexdaemon.ErrPlanSuperseded
 	}
 	return d, nil
 }

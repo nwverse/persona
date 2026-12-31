@@ -403,7 +403,7 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 		visibleChatRead   int
 	)
 
-	rapid.Check(t, func(rt *rapid.T) {
+	check := func(rt *rapid.T, anchors []string) {
 		totalChecks++
 		dir, err := os.MkdirTemp("", "kb-archive-fence-prop-*")
 		if err != nil {
@@ -422,7 +422,11 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 		fencedSources := make(map[string]bool)
 		var fence []ArchiveExclusion
 		for _, src := range sources {
-			if rapid.Bool().Draw(rt, "fence_"+src) {
+			fenced := rapid.Bool().Draw(rt, "fence_"+src)
+			if len(anchors) != 0 && (src == anchors[0] || src == anchors[1]) {
+				fenced = src == anchors[0]
+			}
+			if fenced {
 				fencedSources[src] = true
 				fence = append(fence, ExcludeArchive(src, nil))
 			}
@@ -439,6 +443,9 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 		chats := make([]chatSpec, 0, numChats)
 		for i := range numChats {
 			src := rapid.SampledFrom(sources).Draw(rt, fmt.Sprintf("chat_%d_src", i))
+			if i < len(anchors) {
+				src = anchors[i]
+			}
 			id := fmt.Sprintf("%s:chat-%d", src, i)
 			tok := fmt.Sprintf("chat-msg-tok-%d-%s", i, src)
 			c := &Chat{ID: id, Name: "Chat " + id, Kind: "dm", Source: src, Connector: src, LastAt: at}
@@ -454,6 +461,9 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 		// Draw sensitivity filter policy for batch documents.
 		allowAll := rapid.Bool().Draw(rt, "allow_all_sens")
 		allowedCat := rapid.SampledFrom(categories).Draw(rt, "allowed_cat")
+		if len(anchors) != 0 {
+			allowAll, allowedCat = false, ""
+		}
 		hideSens := func(sensitive bool, category string) bool {
 			if !DocSensitive(sensitive, category) {
 				return false
@@ -496,13 +506,23 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 				At:        at,
 				Seen:      at,
 			}
+			covered := len(anchors) != 0 && i < 3
+			if covered {
+				it.Sensitive, it.Category = i == 2, ""
+			}
 			var isFenced bool
 			if linkChat {
-				linked := chats[rapid.IntRange(0, len(chats)-1).Draw(rt, fmt.Sprintf("doc_%d_chat_idx", i))]
-				it.Where = linked.id
-				isFenced = linked.fenced
+				idx := rapid.IntRange(0, len(chats)-1).Draw(rt, fmt.Sprintf("doc_%d_chat_idx", i))
+				if covered {
+					idx = min(i, 1)
+				}
+				it.Where = chats[idx].id
+				isFenced = chats[idx].fenced
 			} else {
 				src := rapid.SampledFrom(sources).Draw(rt, fmt.Sprintf("doc_%d_src", i))
+				if covered {
+					src = anchors[min(i, 1)]
+				}
 				it.Source = src
 				isFenced = fencedSources[src]
 			}
@@ -595,6 +615,11 @@ func TestPropertyArchiveFenceBatchAndDayReads(t *testing.T) {
 				}
 			}
 		}
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		check(rt, nil)
+		// Keep the unrestricted draw, and also exercise every visibility outcome in each trial.
+		check(rt, rapid.Permutation(sources).Draw(rt, "coverage_sources")[:2])
 	})
 
 	minHits := 20

@@ -34,6 +34,8 @@ const (
 const tuiRecoveryWait = time.Second
 
 type tuiPendingInput struct {
+	Launch    string          `json:"launch,omitempty"`
+	Order     time.Time       `json:"order,omitzero"`
 	ID        string          `json:"id"`
 	Token     string          `json:"token"`
 	Line      json.RawMessage `json:"line,omitempty"`
@@ -59,6 +61,7 @@ const earlierKeep = 4
 // A bridge holds the session lock for its lifetime. Its child must also be
 // gone before a replacement can conclude that the transcript stopped growing.
 type InputJournal struct {
+	launch      string
 	mu          sync.Mutex
 	path        string
 	lock        *os.File
@@ -91,6 +94,12 @@ func OpenInputJournalContext(ctx context.Context, path string) (*InputJournal, e
 // PrepareInputJournal leaves the bridge holding the journal only when it can
 // safely track new inputs. The bridge can start without recovery on error.
 func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
+	return PrepareBridgeInputs(ctx, path, "", time.Time{})
+}
+
+// PrepareBridgeInputs leaves inputs addressed to this launch for stdin, including
+// when the interactive launch fails and print mode takes over.
+func PrepareBridgeInputs(ctx context.Context, path string, launch string, started time.Time) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
 	begun := time.Now()
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
@@ -99,13 +108,18 @@ func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]b
 		}
 		return nil, nil, nil, err
 	}
+	j.launch = launch
 	lines, outcomes, err := j.Recover(ctx)
+	j.launch = ""
 	if err != nil {
 		if ctx.Err() == nil {
 			err = errors.Join(err, PassInputs(path, begun))
 		}
 		_ = j.Close()
 		return nil, nil, nil, err
+	}
+	if launch == "" {
+		lines = SentBefore(lines, started)
 	}
 	return j, lines, outcomes, nil
 }
@@ -149,6 +163,10 @@ func (j *InputJournal) load() error {
 func (j *InputJournal) Quarantined() bool { return j.quarantined }
 
 func writeTUIInputFile(path string, data []byte) error {
+	return publishInputFile(path, data, os.Rename)
+}
+
+func publishInputFile(path string, data []byte, publish func(string, string) error) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, ".input-*")
 	if err != nil {
@@ -159,7 +177,7 @@ func writeTUIInputFile(path string, data []byte) error {
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
+	if err := publish(f.Name(), path); err != nil {
 		return err
 	}
 	return secretkey.SyncDir(dir)
@@ -221,6 +239,11 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 			return false, ErrInputStopped
 		}
 		return false, nil
+	}
+	if held, ok := readAccepted(j.path, in.ID); ok && held.Token == in.Token {
+		in.Order = held.Order
+	} else if i >= 0 && next[i].Token == in.Token {
+		in.Order = next[i].Order
 	}
 	fresh := i < 0 || j.sentAgain(next[i], in)
 	switch {
@@ -308,13 +331,13 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 			verdicts[i].read, verdicts[i].cancelled, verdicts[i].queued = in.inspect()
 		}
 		if in.Status == tuiInputRead || verdicts[i].read != "" {
-			if sent := in.readSent(); sent.After(lastRead) {
-				lastRead = sent
+			if order := in.readOrder(); order.After(lastRead) {
+				lastRead = order
 			}
 		}
 	}
 	// A message never goes in after a newer one that was read.
-	late := func(in tuiPendingInput) bool { return j.passed(in) || in.Sent.Before(lastRead) }
+	late := func(in tuiPendingInput) bool { return j.passed(in) || in.orderTime().Before(lastRead) }
 	var retry []tuiPendingInput
 	for i, in := range next {
 		if in.Status != "" {
@@ -337,6 +360,9 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 	}
 	var moved []tuiPendingInput
 	for _, in := range j.accepted() {
+		if j.launch != "" && in.Launch == j.launch {
+			continue
+		}
 		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
 		switch {
 		case i >= 0 && !j.sentAgain(next[i], in):
@@ -357,7 +383,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 			next = append(next, in)
 		}
 	}
-	slices.SortStableFunc(retry, func(a, b tuiPendingInput) int { return a.Sent.Compare(b.Sent) })
+	orderInputs(retry)
 	kept := unacknowledgedInputs(j.path, slices.Clone(next))
 	if changed || len(kept) != len(next) {
 		if err := j.save(next); err != nil {
@@ -385,7 +411,7 @@ func (in tuiPendingInput) after(prior tuiPendingInput) tuiPendingInput {
 	}
 	in.Earlier = slices.Clone(prior.Earlier)
 	if !prior.Waiting {
-		typed := tuiPendingInput{ID: prior.ID, Token: prior.Token, Sent: prior.Sent, Path: prior.Path, Offset: prior.Offset, Anchor: prior.Anchor}
+		typed := tuiPendingInput{ID: prior.ID, Token: prior.Token, Sent: prior.Sent, Order: prior.Order, Path: prior.Path, Offset: prior.Offset, Anchor: prior.Anchor}
 		in.Earlier = slices.Insert(in.Earlier, 0, typed)
 	}
 	in.Earlier = in.Earlier[:min(len(in.Earlier), earlierKeep)]
@@ -417,22 +443,22 @@ func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
 	return read, cancelled, queued
 }
 
-// readSent is when the newest attempt of the read in that has a model input row was sent. It is the last send when the
-// transcript does not tell, also of a newer attempt only.
-func (in tuiPendingInput) readSent() time.Time {
+// Use the recovery order of the newest attempt known to have been read.
+// If its transcript is unavailable, conservatively use the last attempt.
+func (in tuiPendingInput) readOrder() time.Time {
 	if len(in.Earlier) == 0 {
-		return in.Sent
+		return in.orderTime()
 	}
 	for _, attempt := range slices.Insert(slices.Clone(in.Earlier), 0, in) { // newest first
 		read, _, _, checked := attempt.inspectAttempt()
 		if read != "" {
-			return attempt.Sent
+			return attempt.orderTime()
 		}
 		if !checked && !attempt.Waiting { // it can have been read; one never typed cannot
 			break
 		}
 	}
-	return in.Sent
+	return in.orderTime()
 }
 
 type inputEvidence struct {

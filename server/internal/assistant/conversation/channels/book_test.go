@@ -70,11 +70,89 @@ func (h *host) went() []string {
 
 func admit(t *testing.T, b *Book, id, thread string) *Admission {
 	t.Helper()
-	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "")
+	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "", 0)
 	if err != nil || a == nil {
 		t.Fatalf("admit %s: %v, %v", id, a, err)
 	}
 	return a
+}
+
+func admitMessage(t *testing.T, b *Book, m channel.Message) *Admission {
+	t.Helper()
+	a, err := b.Admit(t.Context(), im, m, "", 0)
+	if err != nil || a == nil {
+		t.Fatalf("admit %s: %v, %v", m.ID, a, err)
+	}
+	return a
+}
+
+// pinPreparedTurn records the turn checkpoint the delivery would otherwise prepare after admission.
+func pinPreparedTurn(t *testing.T, b *Book, a *Admission, replyTo, chatID string) {
+	t.Helper()
+	ctx := t.Context()
+	row, err := a.store.ChannelAdmission(ctx, a.seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Delivery{store: a.store, sequence: a.seq, key: a.reservation.Key(), row: row}
+	turn, err := json.Marshal(prepared{Run: channel.Run{
+		ReplyTo: replyTo,
+		Ext:     map[string]string{"chat_id": chatID},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := a.reservation.Key()
+	r := channelpace.NewBinding(im, string(key.Topic()), key.Generation(), 1, 0)
+	if err := b.PinTurn(ctx, r, d, turn, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The first delivered message writes the root anchor. A topic opened on that message then inherits the root's
+// conversation instead of starting a second one.
+func TestTopicOpenedOnAnsweredMessageInheritsRootConversation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		kind    channel.ChatKind
+		chatID  string
+		rootID  string
+		rootThr string
+	}{
+		{name: "direct", kind: channel.ChatKindDirect, chatID: "dm", rootID: "dm-root", rootThr: "dm:dm-root"},
+		{name: "group", kind: channel.ChatKindGroup, chatID: "group", rootID: "group-root", rootThr: "group:group-root"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := &platformtest.ChannelStore{}
+			h := &host{ctx: ctx, store: st}
+			b := New(h, time.Now)
+			view := channel.View{ID: im, Kind: channel.KindIM, Capabilities: channel.Capabilities{Threads: true}}
+			mode := channel.ThreadModePerChatAndTopic
+			idleHours := 1
+			private, group := channel.PrivatePolicyPerChat(), channel.GroupPolicyHybrid()
+			if err := b.Update(ctx, view, NewChange(nil, nil).Threads(&mode, &idleHours).Policies(&private, &group, nil)); err != nil {
+				t.Fatal(err)
+			}
+
+			root := channel.Message{ID: tc.rootID, Text: "root", ChatID: tc.chatID, ChatKind: tc.kind, Thread: tc.rootThr}
+			rootAdmission := admitMessage(t, b, root)
+			pinPreparedTurn(t, b, rootAdmission, tc.rootID, tc.chatID)
+			rootAdmission.Deliver()
+
+			topic := channel.Message{
+				ID: "topic-reply", Text: "continue", ChatID: tc.chatID, ChatKind: tc.kind,
+				TopicID: tc.rootID, Thread: tc.chatID + ":" + tc.rootID,
+			}
+			topicAdmission := admitMessage(t, b, topic)
+			key := topicAdmission.reservation.Key()
+			ref := channelpace.NewBinding(im, string(key.Topic()), key.Generation(), 1, time.Hour)
+			_, session, ok := b.ThreadConversation(ref)
+			if !ok || session != "s-"+tc.rootThr {
+				t.Fatalf("topic binding = %q, ok=%v; want root session %q", session, ok, "s-"+tc.rootThr)
+			}
+		})
+	}
 }
 
 // Messages of one place wait for each other in the order they were taken, whichever delivery runs first; a thread waits
@@ -350,7 +428,7 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 		t.Helper()
 		b.Report() // reads the state
 		if err := b.SendPieces(t.Context(), work, call, im, channel.SendParams{Ref: ref, Text: "On it.", Kind: channel.OutAnswer, ReplyTo: ref},
-			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob) { return text, nil }, nil, nil); err != nil {
+			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob, []channel.Blob) { return text, nil, nil }, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -379,5 +457,34 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 	b.SettleWork(t.Context(), work, call)
 	if len(settled) != 1 {
 		t.Fatalf("an unbound channel was still told: %v", settled)
+	}
+}
+
+func TestReceiptDeadlineRetriesAreThrottledAndBounded(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	b := New(&host{ctx: t.Context(), store: &platformtest.ChannelStore{}}, func() time.Time { return now })
+	r := &channel.Run{ID: im + "_r1", Channel: im, MachineID: "box", SessionID: "s1", MsgIDs: []string{"m1"}, Started: now.Add(-channel.RunMost - time.Second), ReceiptPending: true}
+	b.st.Runs = []*channel.Run{r}
+	turn := b.turnOf(r)
+	if !turn.Watch() {
+		t.Fatal("expected watch")
+	}
+	if !turn.ReceiptDue(true, now) {
+		t.Fatal("first deadline look must run immediately")
+	}
+	if !turn.RetryReceiptDeadline(2) {
+		t.Fatal("first retry should be allowed")
+	}
+	if turn.ReceiptDue(true, now.Add(time.Second)) {
+		t.Fatal("deadline retry must be throttled by lookEvery")
+	}
+	if !turn.ReceiptDue(true, now.Add(lookEvery)) {
+		t.Fatal("deadline retry should run after lookEvery")
+	}
+	if !turn.RetryReceiptDeadline(2) {
+		t.Fatal("second retry should be allowed")
+	}
+	if turn.RetryReceiptDeadline(2) {
+		t.Fatal("retry budget must be exhausted after 2 attempts")
 	}
 }

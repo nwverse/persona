@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { resolveSettingsV2Route, type SettingsV2Route } from "../../lib/settings/compat-routes";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { MODULES } from "../../modules";
 import { requestedModelsPage } from "../settings/models-pages";
 import type { Tab } from "../settings/nav";
 import { SEARCH_INDEX, searchSettings, type SearchGroup } from "../settings/search";
+import { WORKBENCH_REGIONS } from "./interface-layout-catalog";
+import {
+  interfaceLayoutItemAnchor,
+  interfaceLayoutRegionAnchor,
+  resolveInterfaceLayoutAnchor,
+} from "./interface-layout-search";
 import { detectModifiedCategories, searchV2Settings, V2_EXTRA_SEARCH } from "./registry";
 
 // The rendered owners in CategoryContent and its pages, independent of the compatibility map.
@@ -14,7 +20,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "general" }, [
     "general-basics", "language", "account-language", "reply-motion", "starred-messages", "needs-you-auto-open",
     "main-chat-return-position", "start-page", "open-on", "settings-translation", "translate-allow", "translate-auto", "translate-model",
-    "translate-reply-display", "templates", "about-persona",
+    "translate-reply-display", "templates", "developing-persona", "about-persona",
   ]],
   ["general", { category: "appearance" }, ["recent-chats", "sidebar-usage", "sidebar-usage-alert", "usage", "sidebar-pages"]],
   ["general", { category: "agents" }, ["agent-preferences", "agent-open", "agent-default-view", "agent-details"]],
@@ -22,18 +28,18 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
-    "appearance", "theme", "surface-style", "theme-color", "reply-highlight", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
-    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
-    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side", "composer-quota-window",
+    "appearance", "theme", "tone", "surface-style", "glass-translucency", "theme-color", "reply-highlight", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
+    "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-conversation-tree", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
+    "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "message-reactions", "nav-rail-side", "interface-layout-entry", "preference-scope-toggle", "surface-host", "composer-quota-window",
   ]],
   ["persona", { category: "automation" }, [
-    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "quiet-tasks", "background-folded", "follow-up-behavior",
+    "inbox-twin", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "quiet-tasks", "background-folded", "main-background-to-notifications", "follow-up-behavior",
     // relay-replies was retired into the unified default background fold (#35466); old deep links still resolve via
     // compat-routes, but it is no longer a current searchable anchor.
     "recent-task-chats", "next-suggestions", "dashboards", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention",
     "reply-wake-default",
     "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
-    "supervision-digest", "delivery-gate", "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
+    "supervision-digest", "delivery-gate", "orchestration-policy", "usage-task-outcomes", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
     "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
     "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-transient-retry", "triage-reply-reminder",
     // Landing guards sit on their own line a few stable lines below the prompt/schedule line
@@ -44,11 +50,17 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "main-compact-window", "idle-auto-compact", "idle-release",
   ]],
   ["persona", { category: "safety" }, [
-    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "readonly-mode", "approval-mirror-main", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
+    "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing", "default-permissions", "assistant-write-boundary", "readonly-mode", "approval-mirror-main", "approval-inline-preview", "rule-suggestions", "owner-reply-approval", "standing-authorizations",
   ]],
-  ["persona", { category: "memory" }, ["knows", "memory-dreaming", "memory-turn-display", "standing-memory", "direction-notes", "task-lessons"]],
-  ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults"]],
-  ["persona", { category: "skills" }, ["skills"]],
+  ["persona", { category: "memory" }, [
+    "knows", "memory-dreaming", "memory-turn-display", "memory-quality",
+    "memory-quality-repeat-memory-cooldown", "memory-quality-preference-source-evidence", "memory-quality-task-outcome-evidence",
+    "memory-quality-style-regression-gate", "memory-quality-weighted-lexical-ranking", "memory-quality-unique-project-alias",
+    "memory-quality-budget-fairness", "memory-quality-quality-report",
+    "standing-memory", "direction-notes", "task-lessons",
+  ]],
+  ["persona", { category: "repositories" }, ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode"]],
+  ["persona", { category: "skills" }, ["skills", "cli-skills"]],
   ["persona", { category: "assistant" }, ["runs-on", "runs-on-machine", "runs-on-cwd"]],
   ["avatar", { category: "assistant" }, ["avatar"]],
   ["hub", { category: "hub" }, [
@@ -58,22 +70,22 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "settings-providers", "settings-model-config", "settings-voice-model", "settings-runtimes", "settings-model-groups", "model-profiles",
   ]],
   ["agents", { category: "agents" }, [
-    "workflow-board",
+    "workflow-board", "terminal-mode", "sidebar-agents-always-show", "sidebar-terminals", "sidebar-shell", "put-in-terminal",
     "settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "turn-changes-card",
     "botmux-display", "botmux-transcript-format", "agents-sort-by-activity", "herdr-tab-session-name",
     "agents-keep-seen-unread", "quiet-agent-introduced-unread", "quiet-background-unread", "quiet-routine-task-unread",
     "quiet-unread-origins", "quiet-unread-prefixes", "quiet-unread-settle-hours", "settings-herdr-sessions", "hide-dispatched-agents",
   ]],
   ["knowledge", { category: "knowledge" }, [
-    "knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
+    "knowledge-topics", "knowledge-map", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides",
   ]],
-  ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents"]],
+  ["messaging", { category: "notifications" }, ["messages-entry", "messages-sources", "messages-collab", "messages-agents", "messages-mix-coding"]],
   ["notifications", { category: "notifications" }, [
     "system", "notify-system", "notify-system-always", "notify-sound", "notify-urgent-computers", "notify-input",
     "done", "notify-quiet", "low-distraction", "attention-decay", "extension-alerts", "read-group",
   ]],
   ["shortcuts", { category: "shortcuts" }, [
-    "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
+    "shortcuts-all", "shortcuts-escape", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
     "labs", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
@@ -88,9 +100,8 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "configuration-sidebar-keep-place-keep_place",
     "configuration-kb-topic-tree-topic_tree",
     "configuration-terminal-local-output-local_output",
-    "health-main-chat-lab",
   ]],
-  ["devices", { category: "devices" }, ["devices", "browser-extension"]],
+  ["devices", { category: "devices" }, ["devices", "browser-extension", "device-local-appearance", "device-local-shortcuts", "device-local-scope"]],
   ["integrations", { category: "integrations" }, [
     "", "mirrors", "mail", "lark-display", "sent", "inbox-sources", "inbox-todo-forward", "integrations",
     "meetings", "meeting-companion", "meeting-reminders", "recordings", "voice-dictation",
@@ -149,6 +160,8 @@ describe("Settings v2 search destinations", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
       // AppearanceCustomization + AppearancePage (and its Show in sidebar & More group)
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance", "sidebar-visibility": "appearance",
+      "keep-panel-composer-open": "appearance",
+      "hide-reply-model-mismatch": "appearance",
       "interface-layout": "interface-layout",
       // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
       knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation", "admission-global": "automation", "admission-per-machine": "automation",
@@ -191,6 +204,14 @@ describe("Settings v2 search destinations", () => {
       expect(group, entry.anchor).toBeDefined();
       verifyResult(group!, { category: "models" });
       expect(requestedModelsPage("", `#${entry.anchor}`, null)).toBe(entry.modelsPage);
+    }
+  });
+
+  it("finds the Escape preference by key name", () => {
+    for (const key of ["Esc", "Escape"]) {
+      expect(searchV2Settings(key, false, true, false, null).items).toContainEqual(
+        expect.objectContaining({ category: "shortcuts", anchor: "shortcuts-escape" }),
+      );
     }
   });
 
@@ -237,5 +258,130 @@ describe("Settings v2 search destinations", () => {
       idle_auto_compact_tokens: 300_000,
       idle_release_minutes: 20,
     }, false).has("automation")).toBe(false);
+  });
+
+  it("indexes granular Interface Layout regions and controls with unique compat-routes-safe anchors across locales", async () => {
+    const anchors = new Set<string>();
+    for (const region of WORKBENCH_REGIONS) {
+      const regionAnchor = interfaceLayoutRegionAnchor(region.id);
+      expect(anchors.has(regionAnchor), region.id).toBe(false);
+      anchors.add(regionAnchor);
+      expect(resolveSettingsV2Route(new URL(`/settings?tab=interface-layout#${regionAnchor}`, "https://example.invalid"))).toEqual({
+        category: "interface-layout",
+        anchor: regionAnchor,
+      });
+      expect(resolveInterfaceLayoutAnchor(regionAnchor)).toEqual({ regionId: region.id });
+
+      for (const item of region.items) {
+        if (item.hostProtected) continue;
+        const itemAnchor = interfaceLayoutItemAnchor(item.id);
+        expect(anchors.has(itemAnchor), item.id).toBe(false);
+        anchors.add(itemAnchor);
+        expect(resolveSettingsV2Route(new URL(`/settings?tab=interface-layout#${itemAnchor}`, "https://example.invalid"))).toEqual({
+          category: "interface-layout",
+          anchor: itemAnchor,
+        });
+        expect(resolveInterfaceLayoutAnchor(itemAnchor)).toEqual({ regionId: region.id, itemId: item.id });
+      }
+    }
+
+    const originAnchor = interfaceLayoutItemAnchor("core/navigation.conversation-row-origin");
+    try {
+      for (const [lang, query] of [
+        ["zh-Hans", "行内来源标记"],
+        ["en", "Inline origin"],
+        ["en", "Row Origin Mark"],
+        ["en", "conversation-row-origin"],
+        ["ja", "行ソースマーク"],
+      ] as const) {
+        await initI18n(lang);
+        expect(searchV2Settings(query).items, `${lang}:${query}`).toContainEqual(
+          expect.objectContaining({
+            category: "interface-layout",
+            anchor: originAnchor,
+          }),
+        );
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
+  it("filters unavailable module controls and regions from Interface Layout search and aligns unified composer search", async () => {
+    const voiceCallAnchor = interfaceLayoutItemAnchor("module/voice/call");
+    const onlineMeetingsRegionAnchor = interfaceLayoutRegionAnchor("core/media.online-meetings");
+    const onlineMeetingsAnchor = interfaceLayoutItemAnchor("module/recording/online-meetings");
+    const healthStarterRegionAnchor = interfaceLayoutRegionAnchor("core/media.health-starter");
+    const healthPromptAnchor = interfaceLayoutItemAnchor("module/health/starter-prompts");
+
+    // When modules are disabled/unavailable, neither their controls nor regions whose entries are all gated off appear.
+    const gatedOff = searchV2Settings("module/voice/call", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/voice/") && !id.startsWith("module/recording/") && !id.startsWith("module/health/"),
+    });
+    expect(gatedOff.items.map((item) => item.anchor)).not.toContain(voiceCallAnchor);
+
+    const gatedOffMeetings = searchV2Settings("core/media.online-meetings", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/recording/"),
+    });
+    expect(gatedOffMeetings.items.map((item) => item.anchor)).not.toContain(onlineMeetingsRegionAnchor);
+    expect(gatedOffMeetings.items.map((item) => item.anchor)).not.toContain(onlineMeetingsAnchor);
+
+    const gatedOffHealth = searchV2Settings("core/media.health-starter", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: (id) => !id.startsWith("module/health/"),
+    });
+    expect(gatedOffHealth.items.map((item) => item.anchor)).not.toContain(healthStarterRegionAnchor);
+    expect(gatedOffHealth.items.map((item) => item.anchor)).not.toContain(healthPromptAnchor);
+
+    // When enabled, the module controls and regions appear normally.
+    const gatedOn = searchV2Settings("module/voice/call", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+    });
+    expect(gatedOn.items.map((item) => item.anchor)).toContain(voiceCallAnchor);
+
+    const gatedOnHealth = searchV2Settings("core/media.health-starter", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+    });
+    expect(gatedOnHealth.items.map((item) => item.anchor)).toContain(healthStarterRegionAnchor);
+
+    // In unified composer mode, status-bar and trailing-actions regions fold into core/composer.actions
+    // while preserving searchability for both technical IDs and localized source region names.
+    const unifiedActionsAnchor = interfaceLayoutRegionAnchor("core/composer.actions");
+    const statusBarRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/composer.status-bar")!;
+    const trailingActionsRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/composer.trailing-actions")!;
+
+    for (const query of [
+      "core/composer.status-bar",
+      "core/composer.trailing-actions",
+      t(statusBarRegion.titleKey),
+      t(trailingActionsRegion.titleKey),
+    ]) {
+      const hit = searchV2Settings(query, false, false, false, null, true, {
+        limit: Infinity,
+        isEntryAvailable: () => true,
+        unifiedComposer: true,
+      });
+      const anchors = hit.items.map((item) => item.anchor);
+      expect(anchors, query).toContain(unifiedActionsAnchor);
+      expect(anchors, query).not.toContain(interfaceLayoutRegionAnchor("core/composer.status-bar"));
+      expect(anchors, query).not.toContain(interfaceLayoutRegionAnchor("core/composer.trailing-actions"));
+    }
+
+    const unifiedQuotaSearch = searchV2Settings("core/composer.status-quota", false, false, false, null, true, {
+      limit: Infinity,
+      isEntryAvailable: () => true,
+      unifiedComposer: true,
+    });
+    expect(unifiedQuotaSearch.items).toContainEqual(
+      expect.objectContaining({
+        category: "interface-layout",
+        anchor: interfaceLayoutItemAnchor("core/composer.status-quota"),
+        subtitle: `${t("settings-v2.cat_interface_layout")} › ${t("settings-ui-layout.slot_composer_unified")}`,
+      }),
+    );
   });
 });

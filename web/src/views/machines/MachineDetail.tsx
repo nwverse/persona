@@ -40,7 +40,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel } from "../../lib/mesh";
 import { routeText } from "../../lib/hub-route";
@@ -83,6 +83,10 @@ import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
+import { WorkDirAdvancedSection } from "./WorkDirSetting";
+import { MACHINE_DETAIL_WORK_DIR, projectMachineDetailWorkDir } from "./machine-detail-placements";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../ui/media-query";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -326,6 +330,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // a hub that renames computers, and one of its own (a linked hub's is renamed there)
   const canRename = useStore((s) => s.features.includes(MACHINE_RENAME_FEATURE)) && m?.kind !== "hub" && ownHub;
   const [renaming, setRenaming] = useState(false);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const devicesPlacement = useMemo(
+    () => projectMachineDetailWorkDir(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const spatial = useSpatialActive();
 
   if (!m) {
@@ -601,6 +611,16 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             className="mx-4 mb-3.5"
           />
           <HostedManagersList managers={hostedManagers} nodeVersion={m.node_version} className="border-t border-line px-4 py-3" />
+          {devicesPlacement.showWorkDir && (
+            <WorkDirAdvancedSection
+              key={`work-dir-adv-${m.id}`}
+              data-ui-placement={MACHINE_DETAIL_WORK_DIR}
+              machineID={m.id}
+              machineName={m.name}
+              online={online}
+              manager={m.manager}
+            />
+          )}
         </section>
 
         <Suspense fallback={null}>
@@ -625,12 +645,15 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
                 const failing = launcherFailing(r);
-                const tone = r.state === "ok" ? "green" : failing ? "red" : r.state === "repairing" ? "orange" : undefined;
+                const modelLimited = launcherModelLimited(r);
+                const tone = r.state === "ok" ? "green" : failing ? "red" : (r.state === "repairing" || modelLimited) ? "orange" : undefined;
                 const badge = r.state === "ok"
                   ? t("machines-machinedetail.channel_ok")
                   : notLoggedIn
                     ? t("machines-machinedetail.channel_not_logged_in")
-                    : r.state === "repairing"
+                    : modelLimited
+                      ? t("machines-machinedetail.channel_model_limited")
+                      : r.state === "repairing"
                       ? t("machines-machinedetail.channel_repairing")
                       : t("machines-machinedetail.channel_failing");
                 return (
@@ -649,7 +672,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {notLoggedIn && (
                       <p className="text-submeta text-ink-3">{t("machines-machinedetail.channel_not_logged_in_hint")}</p>
                     )}
-                    {failing && r.error && (
+                    {(failing || modelLimited) && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
                     {(() => {
@@ -658,8 +681,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                       return (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {eps.map((ep) => (
-                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : launcherModelLimited(ep) ? "orange" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : launcherModelLimited(ep) ? t("machines-machinedetail.channel_model_limited") : t("machines-machinedetail.channel_failing")}
                             </Pill>
                           ))}
                         </div>

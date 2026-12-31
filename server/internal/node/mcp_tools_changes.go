@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
@@ -49,21 +50,18 @@ func (n *Node) localAssistantProc(id string) *nodeassistant.Process {
 // in its opening record, or offered when it has none yet, which then goes into the record. rt is the runtime running
 // it, nil for a process of this node's.
 func (n *Node) openingTools(id string, rt *runtimeConn, offered string) (list string, pinned bool) {
-	st, _ := n.state.get(id)
-	if st.Guest != nil || st.Visitor {
+	st, _ := n.state.Get(id)
+	if !mcpcatalog.KeepsOpeningList(st) {
 		return "", false
 	}
 	digest := ""
 	if rt != nil {
-		list, pinned = rt.toolLists.Offer(id, st.Opening, nil, st.AwaitingFirstMessage, offered)
+		list, pinned = rt.toolLists.Offer(id, st.Opening(), nil, st.AwaitingFirstMessage(), offered)
 	} else if p := n.localAssistantProc(id); p != nil {
-		list, digest, pinned = p.OfferTools(st.Opening, st.AwaitingFirstMessage, offered)
+		list, digest, pinned = p.OfferTools(st.Opening(), st.AwaitingFirstMessage(), offered)
 	}
-	if pinned && !st.AwaitingFirstMessage && st.Opening.LacksTools() {
-		n.state.update(id, func(cur *sessionState) (changed bool) {
-			cur.Opening, changed = cur.Opening.RecordTools(st.Opening, list, digest)
-			return changed
-		})
+	if mcpcatalog.RecordsOpeningList(st, pinned) {
+		n.state.SaveOpeningTools(id, st.Opening().Revision(), list, digest)
 	}
 	return list, pinned
 }

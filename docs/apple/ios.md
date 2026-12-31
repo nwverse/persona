@@ -139,16 +139,17 @@ knowledge-base project (`GET`/`PUT /api/v1/assistant/conversations/{id}/project`
 (deduplicated), without requiring a pinned chat to be promoted to a legacy direction first.
 
 One tree from the hub drives the sidebar, the To-dos page and the Agents page: `GET /api/v1/assistant/directions/tree`
-(`DirectionTree` in `apple/Shared/DirectionTree.swift`, `APIClient.directionsTree`, 404 → nil; with `?conversation_homes=1`
-while **Expand tasks & agents in sidebar** is on). It is the app's only copy:
+(`DirectionTree` in `apple/Shared/DirectionTree.swift`, `APIClient.directionsTree`, 404 → nil; iOS always requests the
+classic tree without `conversation_homes=1`, while `APIClient.directionsTree(conversationHomes:)` remains compatible
+for standalone macOS). It is the app's only copy:
 the sidebar's lead rows (#4331: their "N need you" and, #6626, their spinner from `running`), the directions' names and order come from it too. Each current leader
 conversation, or outside reporting direction with no Persona conversation (#8236), is a direction with the open to-dos it supervises, each with its one
 state (`needs_you` / `review` / `stuck` / `working`), its Agents and their sub-Agents; the secretary group (书记官, the main
-conversation's id) last; with `?conversation_homes=1`, `conversations` carries open to-dos and Agents owned by ordinary (non-direction) chats.
-**Expand tasks & agents in sidebar** (`SidebarConversationTreePrefs`, key `sidebar.conversationTree` on iOS)
-is **on by default** and can be turned off anytime in Settings › Appearance › Icons & Navigation (persisted locally on this device only, restoring the compact classic sidebar immediately). The app neither groups to-dos by supervisor nor works out their state: it draws the tree.
+conversation's id) last. On iOS (#50728), Main Chat and unpinned conversations stay compact single-row chat entries
+without inline task/Agent expansion (only pinned directions expand inline), and legacy `sidebar.conversationTree` values
+in `UserDefaults` are ignored. The app neither groups to-dos by supervisor nor works out their state: it draws the tree.
 
-- **Reading it**: `AppModel.refreshDirectionTree` into `AppModel.directionTree`, read on every hello of the hub and on the `{"type":"directions"}` event (`ServerEvent.directions`); an answer older than the last
+- **Reading it**: `AppModel.refreshDirectionTree` into `AppModel.directionTree`, read on every hello of the hub and on the `{"type":"directions"}` event (`ServerEvent.directions`; those two through `directionTreeChanged`: asks within a second of the last such read go as one read at the end of it, #41159); an answer older than the last
   one taken is dropped (a newer read that fails does not count, so it never throws away a good answer); a 404 leaves it
   nil, another failure keeps what was read. `refreshAssistant` reads it only while none is held, in its own task after
   the settings land (it runs on every page's appear; Couldn't Load Settings does not wait for the tree). Only the default manager's page reads it (the tree is the default
@@ -655,7 +656,7 @@ Chat page:
   - /loop (#2601, web #1600): Claude Agents only, not Codex, internal Codex fork or assistant (`LoopCommand.offered`), in / and + Shortcuts;
     prefixes existing input with `/loop ` (existing text becomes task, cursor after command to enter interval), never sends directly (other + shortcuts still send on tap). A `/loop` draft shows shared `LoopDraftNote`
     explaining "Repeat every 10 minutes: Check CI" / "Repeat at Claude's chosen pace: …", gray usage when task absent;
-    PersonaKit `LoopCommand` matches `web/src/lib/loop-command.ts`. Screenshot `-showLoopDraft "/loop 10m Check CI"`.
+    PersonaKit `LoopCommand` matches `web/src/lib/loop-command.ts` and `loop-hint.ts`. Screenshot `-showLoopDraft "/loop 10m Check CI"`.
   - Model: the session's launcher list, the rows New Agent offers for it (Default, the agent's models with their versions, the IDs typed before; `RunningModelLists`, #3754), an alias named by the version it stands for (Opus → Opus 5.5) so it reads apart from the versions beside it; the fixed `/model` aliases (Default / Opus / Sonnet / Haiku) only until the list is read or when it can't be. Selection sends `/model <id>`; absent for Codex, internal Codex fork and headless assistant.
     Assistant home uses launcher list (former model label moved here).
   - Dictation: `Dictation` (`SFSpeechRecognizer` in the language the owner speaks, "Dictation language" below, + `AVAudioEngine`), live recognized text appended to draft; tap again or send stops, and held it dictates while held (#9619). The shell composer's tapped mic opens the dictation bar instead ("Input motion" in the shell section). **Dictate to Persona** opens a new assistant conversation whose visible starter takes a one-shot request into this same mic path; failure keeps the new conversation, focuses the field and shows the usual message, and stopping or a root-layout replacement keeps the words as an unsent draft.
@@ -1009,7 +1010,8 @@ Inspired by dot and ChatGPT App (user-provided screenshots). Code in `Persona/Vi
   using the same state as the button. UIKit pan (`DrawerPan`) decides after roughly ten points, from **actual displacement since touch-down**; within 45° of horizontal belongs to the sidebar
   (`AssistantDrawer.takes`; thumb diagonals typically 30°–40°, vertical scrolling steeper); when closed only rightward motion counts. Previous pan translation / velocity logic
   read translation 0 at that moment and velocity estimated from the last two samples, misreading a 30° swipe as nearly vertical and yielding to the list: "swipes do nothing".
-  Horizontally scrollable content under the finger that is not at its left edge (wide code blocks, tables) gets priority; at its left edge, right-drag opens the sidebar. Every page scroll-view pan waits for the sidebar's decision
+  Horizontally scrollable content under the finger that is not at its left edge (wide code blocks, tables) gets priority; at its left edge, right-drag opens the sidebar.
+  In the open sidebar too, a strip with room that way (the Agents filters in the Sidebar layout) scrolls first, and at its end a left-drag closes the sidebar; on the page card beside it every drag is the sidebar's (`DrawerPan.Coordinator.openRefusal`, #50349). Every page scroll-view pan waits for the sidebar's decision
   (`shouldBeRequiredToFailBy`; it decides within the same few points where scrolling normally begins, so scrolling is not delayed); otherwise a 40° swipe's vertical component crosses the list threshold first,
   which steals it before the sidebar is asked (at the chat bottom it looks like no response); code blocks at their left edge also steal it for bounce. Pushed pages (profile, Knowledge, scheduled tasks) use system back gestures instead.
 - **Release** matches system back: above 300pt/s follow velocity direction, otherwise open past halfway (including 0.2-second momentum projection, `settlesOpen`); snap with a non-bouncing spring
@@ -1020,7 +1022,7 @@ Inspired by dot and ChatGPT App (user-provided screenshots). Code in `Persona/Vi
   final closing frame. Sidebar reaches the bottom screen edge where the faded tab bar was, with home-indicator clearance. Per-frame main-thread timings before / after are in `docs/operations/testing.md` ("Sidebar dragging").
 - Tests: `AssistantTopBarTests` (avatar menu / copying, left/right buttons, button and gesture opening, selecting a chat closes and switches, fixed top bar during long-chat scrolling, connection status; unit tests guard horizontally fixed, same-size, opaque sidebar across screen widths and drag progress, with closing / reopening following the same path).
   `DrawerSwipeTests` (mock `MOCK_DRAWER=1`): ±30° / ±40° swipes from screen center, over bubbles and after list flicking all open; left/right drags over code scroll it,
-  then right-drag after returning to the left edge opens the sidebar.
+  then right-drag after returning to the left edge opens the sidebar, and a left-drag on the page card over that code closes it; the open sidebar's filters scroll both ways and close it from their end.
   `-openAssistantSidebar YES` starts with sidebar open (screenshots); a fraction such as `0.5` holds halfway through dragging to inspect card corners and shadows.
 
 ## iPhone Duo (2026-10-30)
@@ -3243,7 +3245,7 @@ hub sends (`GET /api/v1/assistant`, the value in effect). Who it is for: people 
 | Starting tasks | Start What I Ask Right Away | `start_requested_tasks` (on) | switch |
 | | New Tasks Prefer | `task_workspace_preference` (`prefer-existing`) | menu: Existing / New Workspaces |
 | Task orchestration | Task Orchestration | `orchestration_policy` (`guided`) | menu: Guided (default), Full Autonomy |
-| | Shorter Assistant Instructions, Fewer Repeated Context, Shorter Task Worker Instructions | `prompt_runtime_slim`, `prompt_context_dedup`, `prompt_worker_slim` (effective values) | switch each; read-only while on under Full Autonomy |
+| | Shorter Assistant Instructions, Fewer Repeated Context, Shorter Task Worker Instructions | `prompt_runtime_slim`, `prompt_context_dedup`, `prompt_worker_slim` (independent values) | switch each; editable under every tier |
 | Follow-up | Main Chat Supervises Its Own Tasks | `main_supervises_own_tasks` (on) | switch |
 | | Follow Up Every Agent Persona Starts | `agent_tasks` (off) | switch |
 | Tidying up | Stop Idle Agents After | `idle_close_hours` (12; 0 never; at most 8760) | menu: Never, 1, 2, 4, 8, 12, 24, 48 hours, 1 week, Custom… |
@@ -3962,7 +3964,9 @@ group's. With one installed manager, or a hub without a roster, nothing below sh
   hub without the route or with no answer, and then the hub's on or off; a change shows at once, and a refusal puts it back and
   says why. `AssistantNotificationsStore.lowDistractionEnabled`, the copy the Inbox's History tab goes by, starts at the hub's
   default (on), starts over at it for another hub, keeps it through a read without an answer, and a `push_grading` event
-  without `enabled` reads the switch again instead of turning it off. Tests `LowDistractionSettingsTests`,
+  without `enabled` reads the switch again instead of turning it off. The store reads the switch only while it does not know it
+  (#41159): a new hub or manager, a new connection of the hub-level socket, an event without `enabled`, a pull to refresh; an
+  event with `enabled` makes it known, and its word stands over a load already under way, whatever that load was reading. Each notifications read used to ask again. Tests `LowDistractionSettingsTests`,
   `AssistantNotificationsTests`. `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
 - **Extension alerts** (#13402): the last section of Settings › Notifications, after push grading, is **Extension alerts**
   (`ExtensionAlertsModel` / `ExtensionAlertsSection.swift`): one switch per declared `notification_categories` item of every

@@ -39,7 +39,7 @@ func orDash(s string) string {
 // and fleet_events.go call it. The tools hold no state, so each call makes them on the Service, a Service a test builds
 // as a literal too.
 func (s *Service) toolKB(ctx context.Context, name string, args json.RawMessage) (string, error) {
-	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
+	return kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithCallerAuthority(kbToolsHost{s}), kbtools.WithTodoStoreIf(s.memoryApplicabilityOn(ctx), s.store())).Tool(ctx, name, args)
 }
 
 // kbToolsHost is the kb tools' Host: the Service it forwards to, held in a field (platform_host.go says why). It
@@ -356,7 +356,7 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 // that is the user's alone (userApproval) is refused for ask_escalate.
 func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.Interaction, allow *bool, reason string) (string, error) {
 	todo, routed := s.fleet.cards.AnswersFrom(ix.ID, self, s.isMain(ctx, self))
-	if routed && s.agentCardsToOwner(ctx) {
+	if routed && effectiveCardsToOwner(ctx, s) {
 		if dispatch := s.cardDispatch(ctx, ix); dispatch != "" && dispatch != ix.SessionID {
 			routed = false
 		}

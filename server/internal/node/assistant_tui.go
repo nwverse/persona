@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ import (
 // is visible: in the node's log and in the conversation's execution report (assistantExecution's mode and mode_note).
 //
 // Permission mode and effort are start flags in an interactive process: a change resumes the conversation in a new
-// process, as bypassPermissions always has (needsRestartForLocked, setAssistantModes). Guests, a meeting's room, a
+// process, as bypassPermissions always has (needsRestartForLocked, SettingsEdit). Guests, a meeting's room, a
 // supervision round (--resume-session-at is print-only), a warm spare and Codex keep what they run on.
 
 // Lines the bridge prints besides what claude -p prints: its interactive Claude Code is ready, or it gave up on it and
@@ -54,10 +55,10 @@ type tuiSpec struct {
 	Print        []string `json:"print"`
 	// SubmitConfirm is the manager's tui_submit_confirm value for the bridge;
 	// nil means the dual-evidence confirmation default (on), false rolls back.
-	SubmitConfirm *bool  `json:"submit_confirm,omitempty"`
-	InputJournal  string `json:"input_journal,omitempty"`
-	// Started tells the replays an earlier process left from the messages accepted for this one, which come on stdin.
-	Started time.Time `json:"started,omitzero"`
+	SubmitConfirm *bool     `json:"submit_confirm,omitempty"`
+	InputJournal  string    `json:"input_journal,omitempty"`
+	InputLaunch   string    `json:"input_launch,omitempty"`
+	Started       time.Time `json:"started,omitzero"`
 }
 
 // withStartModes are a start's flags with the permission mode and effort it starts in, for a process that takes no
@@ -106,11 +107,11 @@ func tuiWanted(execution modelExecution, guest, spare bool, round spawnRound, mo
 }
 
 // tuiStartModes are the permission mode and effort a conversation's interactive process starts in: what
-// syncAssistantModes would set by control request on a print-mode one.
+// Process.SyncSettings would set by control request on a print-mode one.
 func (n *Node) tuiStartModes(id, mode string, execution modelExecution) (string, string) {
 	_, effort := n.modesOf(id)
 	n.mu.Lock()
-	if n.modes[id].Effort == effortAuto {
+	if n.settings.Effort(id) == effortAuto {
 		effort = effortAuto
 	}
 	n.mu.Unlock()
@@ -154,8 +155,8 @@ type tuiHubTimeKey struct{}
 
 // Only a task's run (TaskExecution tells the last input's kind, the origin every one's) and the background supervisor
 // are Persona's as a whole. The owner writes in the other supervising roles, so there the sender decides.
-func (st sessionState) tuiInputManaged() bool {
-	return st.TaskID != "" || st.TaskExecution || st.Origin == "task" || st.SupervisionRole == assistantwire.SupervisionRoleBackground
+func tuiInputManaged(st record.View) bool {
+	return st.TaskID() != "" || st.TaskExecution() || st.Origin() == "task" || st.SupervisionRole() == assistantwire.SupervisionRoleBackground
 }
 
 func (n *Node) tuiOwnerInput(ctx context.Context, p *nodeassistant.Process, text string) string {
@@ -163,8 +164,8 @@ func (n *Node) tuiOwnerInput(ctx context.Context, p *nodeassistant.Process, text
 	if id == "" || p.StartedWith().Round || p.StartedWith().Guest || p.StartedWith().Visitor || p.Origin() == originInbox || strings.HasPrefix(strings.TrimSpace(text), "/") {
 		return ""
 	}
-	st, _ := n.state.get(p.ID())
-	if st.tuiInputManaged() {
+	st, _ := n.state.Get(p.ID())
+	if tuiInputManaged(st) {
 		return ""
 	}
 	return id
@@ -226,12 +227,12 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 	if ctx.Err() != nil || !tuisubmit.HasInputs(path) {
 		return
 	}
-	st, known := n.state.get(id)
-	if !known || st.SegmentRetired || st.Visitor || st.Origin == originInbox || st.tuiInputManaged() {
+	st, known := n.state.Get(id)
+	if !known || st.SegmentRetired() || st.Visitor() || st.Origin() == originInbox || tuiInputManaged(st) {
 		return
 	}
-	if st.StopCause.UserStopped() && st.StopCauseAt > 0 { // a stop that wrote no mark: at its own time, never now
-		_ = tuisubmit.StopInputs(path, time.Unix(0, st.StopCauseAt))
+	if st.StopCause().UserStopped() && st.StopCauseAt() > 0 { // a stop that wrote no mark: at its own time, never now
+		_ = tuisubmit.StopInputs(path, time.Unix(0, st.StopCauseAt()))
 	}
 	if !n.settleTUIInputs(ctx, id) {
 		return
@@ -257,7 +258,7 @@ func (n *Node) recoverTUIInputs(ctx context.Context, id string) {
 		n.failClosedUnattestedSessionCategories(id)
 	}
 	execution.OriginDecisionRequired = true
-	if _, err := n.assistantSend(ctx, id, "", launcher, "", nil, "", "", execution); err != nil {
+	if _, err := n.admitAssistant(ctx, assistantMessage{id: id, launcher: launcher}, execution); err != nil {
 		n.logf("assistant %s: could not restart Claude Code for pending input: %v", short(id), err)
 		return
 	}

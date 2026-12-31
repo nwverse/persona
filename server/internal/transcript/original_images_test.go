@@ -2,10 +2,13 @@ package transcript
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -345,4 +348,240 @@ func TestCodexRolloutMergesOriginalMetadataIntoSingleAttachedImagesBlock(t *test
 	if clean != "compare these" || count != 1 {
 		t.Fatalf("inputIndexBody = (%q, %d), want (%q, 1)", clean, count, "compare these")
 	}
+}
+
+func TestClaudeImageOnlyWithOriginalNotesKeepsTranscriptClean(t *testing.T) {
+	const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+	orig0 := "/example/.persona/uploads/2026-12-30/a1b2c3d4.png"
+
+	imageOnlyLine, err := json.Marshal(map[string]any{
+		"type":      "user",
+		"uuid":      "img-only-1",
+		"timestamp": "2026-12-30T10:00:00Z",
+		"message": map[string]any{
+			"role": "user",
+			"content": []map[string]any{
+				{"type": "image", "source": map[string]any{"type": "base64", "media_type": "image/png", "data": tinyPNG}},
+				{"type": "text", "text": "<attached_images>\noriginal[0]:" + orig0 + "\n</attached_images>"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	followUpLine, err := json.Marshal(map[string]any{
+		"type":      "user",
+		"uuid":      "text-2",
+		"timestamp": "2026-12-30T10:01:00Z",
+		"message": map[string]any{
+			"role":    "user",
+			"content": "please forward this",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var meta Meta
+	items := ParseLine(1, imageOnlyLine, &meta)
+	if meta.FirstUser != "" {
+		t.Fatalf("image-only original notes must not pollute Meta.FirstUser, got %q", meta.FirstUser)
+	}
+	var imgItems []proto.Item
+	var textItems []proto.Item
+	for _, it := range items {
+		switch it.Kind {
+		case proto.KindImage:
+			imgItems = append(imgItems, it)
+		case proto.KindText:
+			textItems = append(textItems, it)
+		}
+	}
+	if len(imgItems) != 1 || imgItems[0].Image == nil || imgItems[0].Image.OriginalPath != orig0 {
+		t.Fatalf("imgItems = %#v, want 1 image with OriginalPath=%q", imgItems, orig0)
+	}
+	if len(textItems) != 1 {
+		t.Fatalf("textItems = %#v, want 1 metadata text item", textItems)
+	}
+	// Navigation excerpt counts the inline image once and emits no stray preview text.
+	positions := UserInputPositions(items)
+	if len(positions) != 1 || positions[0].Preview != "" || positions[0].Attachments != 1 {
+		t.Fatalf("UserInputPositions = %+v, want 1 image-only entry with Preview=\"\" Attachments=1", positions)
+	}
+	// Subsequent real text sets Meta.FirstUser cleanly.
+	_ = ParseLine(2, followUpLine, &meta)
+	if meta.FirstUser != "please forward this" {
+		t.Fatalf("Meta.FirstUser = %q, want %q", meta.FirstUser, "please forward this")
+	}
+}
+
+func TestCodexRolloutImageOnlySameSavedAndOriginalPathDoesNotDoubleCount(t *testing.T) {
+	saved := "/example/.persona/uploads/2026-12-30/deadbeef.png"
+	line := `{"timestamp":"2026-12-30T10:00:00Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"m-img-only","content":[{"type":"text","text":"<attached_images>\noriginal[0]:` + saved + `\n</attached_images>"},{"type":"local_image","path":"` + saved + `"}]}}}`
+	var meta Meta
+	items := ParseLine(1, []byte(line), &meta)
+	if len(items) != 1 {
+		t.Fatalf("got %d items, want 1", len(items))
+	}
+	want := "<attached_images>\n" + saved + "\noriginal[0]:" + saved + "\n</attached_images>"
+	if items[0].Text != want {
+		t.Fatalf("codex item text = %q, want %q", items[0].Text, want)
+	}
+	clean, count := inputIndexBody(items[0].Text)
+	if clean != "" || count != 1 {
+		t.Fatalf("inputIndexBody = (%q, %d), want (\"\", 1)", clean, count)
+	}
+	positions := UserInputPositions(items)
+	if len(positions) != 1 || positions[0].Preview != "" || positions[0].Attachments != 1 {
+		t.Fatalf("UserInputPositions = %+v, want 1 image-only entry with Attachments=1", positions)
+	}
+}
+
+func TestIsOriginalImageNotesOnlyRegressionExamples(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{
+			name: "single valid original line",
+			in:   "<attached_images>\noriginal[0]:/example/.persona/uploads/2026-12-30/a.png\n</attached_images>",
+			want: true,
+		},
+		{
+			name: "multiple valid blocks with surrounding whitespace",
+			in:   " \n<attached_images>\noriginal[0]:/a.png\n\n</attached_images>\n\t\n<attached_images>\noriginal[1]:~/b.jpg\n</attached_images>\n ",
+			want: true,
+		},
+		{
+			name: "empty attached_images block",
+			in:   "<attached_images>\n\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "prose before metadata block",
+			in:   "look at this\n\n<attached_images>\noriginal[0]:/a.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "bare model path alongside original metadata",
+			in:   "<attached_images>\n/example/model.jpg\noriginal[0]:/example/full.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "path-prefixed line alongside original metadata",
+			in:   "<attached_images>\npath:/example/model.jpg\noriginal[0]:/example/full.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "malformed original line with relative path",
+			in:   "<attached_images>\noriginal[0]:relative/a.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "malformed original line with negative index",
+			in:   "<attached_images>\noriginal[-1]:/a.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "valid block plus second block containing bare path",
+			in:   "<attached_images>\noriginal[0]:/a.png\n</attached_images>\n<attached_images>\n/b.png\n</attached_images>",
+			want: false,
+		},
+		{
+			name: "unclosed attached_images tag",
+			in:   "<attached_images>\noriginal[0]:/a.png",
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isOriginalImageNotesOnly(tc.in); got != tc.want {
+				t.Fatalf("isOriginalImageNotesOnly(%q) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsOriginalImageNotesOnlyProperty(t *testing.T) {
+	wsGen := rapid.StringMatching(`[ \t\r\n]{0,4}`)
+	safePathGen := rapid.Custom(func(t *rapid.T) string {
+		prefix := rapid.SampledFrom([]string{"/", "~/"}).Draw(t, "prefix")
+		seg := rapid.StringMatching(`[A-Za-z0-9._-]{1,12}`).Draw(t, "seg")
+		ext := rapid.SampledFrom([]string{".png", ".jpg", ".webp"}).Draw(t, "ext")
+		return prefix + "uploads/" + seg + ext
+	})
+	validLineGen := rapid.Custom(func(t *rapid.T) string {
+		idx := rapid.IntRange(0, 15).Draw(t, "idx")
+		p := safePathGen.Draw(t, "path")
+		return fmt.Sprintf("original[%d]:%s", idx, p)
+	})
+	nonOriginalLineGen := rapid.OneOf(
+		safePathGen,
+		rapid.Map(safePathGen, func(p string) string { return "path:" + p }),
+		rapid.SampledFrom([]string{
+			"hello world",
+			"original[-1]:/a.png",
+			"original[0]:relative.png",
+			"original[0]:",
+			"original[abc]:/a.png",
+			"original[0]:/bad/\x00ctrl.png",
+		}),
+	)
+
+	rapid.Check(t, func(t *rapid.T) {
+		numBlocks := rapid.IntRange(1, 3).Draw(t, "numBlocks")
+		hasProse := rapid.Bool().Draw(t, "hasProse")
+		var b strings.Builder
+		if hasProse {
+			prose := rapid.StringMatching(`[A-Za-z0-9]{1,16}`).Draw(t, "prose")
+			b.WriteString(prose)
+			b.WriteString("\n")
+		} else {
+			b.WriteString(wsGen.Draw(t, "leadWS"))
+		}
+
+		allBlocksMetadataOnly := !hasProse
+		foundAnyOriginal := false
+		for i := range numBlocks {
+			if i > 0 {
+				if rapid.Bool().Draw(t, fmt.Sprintf("interProse_%d", i)) {
+					b.WriteString("between")
+					allBlocksMetadataOnly = false
+				} else {
+					b.WriteString(wsGen.Draw(t, fmt.Sprintf("interWS_%d", i)))
+				}
+			}
+			lineCount := rapid.IntRange(0, 4).Draw(t, fmt.Sprintf("lines_%d", i))
+			b.WriteString(attachedImagesOpen + "\n")
+			for j := range lineCount {
+				kind := rapid.IntRange(0, 3).Draw(t, fmt.Sprintf("kind_%d_%d", i, j))
+				switch kind {
+				case 0, 1:
+					b.WriteString(validLineGen.Draw(t, fmt.Sprintf("valid_%d_%d", i, j)))
+					b.WriteByte('\n')
+					foundAnyOriginal = true
+				case 2:
+					b.WriteString("   \n")
+				default:
+					b.WriteString(nonOriginalLineGen.Draw(t, fmt.Sprintf("nonOrig_%d_%d", i, j)))
+					b.WriteByte('\n')
+					allBlocksMetadataOnly = false
+				}
+			}
+			b.WriteString(attachedImagesClose)
+		}
+		if rapid.Bool().Draw(t, "tailProse") {
+			b.WriteString("\ntail")
+			allBlocksMetadataOnly = false
+		} else {
+			b.WriteString(wsGen.Draw(t, "tailWS"))
+		}
+
+		want := allBlocksMetadataOnly && foundAnyOriginal
+		got := isOriginalImageNotesOnly(b.String())
+		if got != want {
+			t.Fatalf("isOriginalImageNotesOnly(%q) = %v, want %v", b.String(), got, want)
+		}
+	})
 }

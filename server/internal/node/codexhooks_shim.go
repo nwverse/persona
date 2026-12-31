@@ -10,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -50,10 +52,10 @@ func (n *Node) ensureCodexHooks(homes []string) {
 		return nil
 	}
 	for _, home := range homes {
-		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) {
+		if n.codexDirBlockedIn(home, nil) || n.codexTemporaryHome(home) {
 			continue
 		}
-		codexHookHomes.probe(home, time.Now().Add(codexHomeScanWait), func() []string { return install(home) })
+		codexHookHomes.probe(home, time.Now().Add(codexhome.DefaultScanWait), func() []string { return install(home) })
 	}
 }
 
@@ -85,7 +87,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	report.Cwd = stripWinExtendedPath(report.Cwd)
 	home := canonicalCodexHome(firstNonEmpty(report.Home, codexHomeOf(path), n.codexHome()), n.home)
 	if home == "" || !filepath.IsAbs(path) || !strings.HasPrefix(filepath.Base(path), "rollout-") || !strings.EqualFold(rolloutID(path), thread) ||
-		!pathWithin(realPath(path), filepath.Join(home, "sessions")) {
+		!codexdesktop.PathWithin(realPath(path), filepath.Join(home, "sessions")) {
 		path = ""
 	} else if st, err := os.Stat(path); err == nil && !st.Mode().IsRegular() {
 		path = ""
@@ -96,11 +98,11 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	if identity.IsAssistantDir(report.Cwd) || !n.sessionScopeAllows(report.Cwd) {
 		return false
 	}
-	origin := readCodexOrigin(path)
-	if origin.guardian || origin.exec {
+	origin := readCodexOriginIn(path, nil)
+	if origin.Guardian() || origin.Exec() {
 		return false
 	}
-	subagent := report.AgentID != "" || event == codexhooks.EventSubagentStart || event == codexhooks.EventSubagentStop || origin.sub
+	subagent := report.AgentID != "" || event == codexhooks.EventSubagentStart || event == codexhooks.EventSubagentStop || origin.Sub()
 	id := n.registerCanonicalCodex(home, thread, path)
 	if id == "" {
 		return false
@@ -113,7 +115,7 @@ func (n *Node) handleCodexHook(req sockRequest) bool {
 	prior := n.codexHooks[id]
 	subagent = subagent || prior.subagent
 	report.TranscriptPath = path
-	if subagent && (thread != report.SessionID || origin.sub || prior.subagent) && !report.At.Before(prior.At) {
+	if subagent && (thread != report.SessionID || origin.Sub() || prior.subagent) && !report.At.Before(prior.At) {
 		// Codex can put the parent in session_id and the child in agent_id. Record the child without a pane.
 		n.codexHooks[id] = codexHookState{Report: report, subagent: true}
 	} else if !subagent && !report.At.Before(prior.At) {

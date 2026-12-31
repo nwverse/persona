@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 func TestCodexCompletedTurnDoesNotReviveAfterStartResponse(t *testing.T) {
@@ -15,7 +16,7 @@ func TestCodexCompletedTurnDoesNotReviveAfterStartResponse(t *testing.T) {
 	fh := withFakeHub(t, n)
 	p, c, f := newFakeCodexOn(t, n, t.TempDir(), agentexec.CodexLink{Thread: testThread}, func(s *procNow) { s.ID = testThread })
 	n.processes.Register(testThread, "", p)
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true})
 	// A real turn finished before Persona observed either its start response or started notification.
 	p.ReleaseTurn()
 	n.codexNotified(c, "turn/completed", json.RawMessage(`{"threadId":"`+testThread+`","turn":{"id":"turn-1","status":"completed"}}`))
@@ -31,10 +32,16 @@ func TestCodexCompletedTurnDoesNotReviveAfterStartResponse(t *testing.T) {
 	if busy || c.Turn() != "" {
 		t.Fatalf("late started revived a completed turn: busy=%v turn=%q", busy, c.Turn())
 	}
+	// The next turn ends before the answer to its start.
 	f.mu.Lock()
-	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1"}}
+	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-2"}}
 	f.mu.Unlock()
-	if err := n.deliverCodex(context.Background(), c, "", "next", nil); err != nil {
+	f.beforeAnswer(func(m agentexec.CodexMessage) {
+		if m.Method == "turn/start" {
+			_ = f.push(map[string]any{"method": "turn/completed", "params": map[string]any{"threadId": testThread, "turn": map[string]any{"id": "turn-2", "status": "completed"}}})
+		}
+	})
+	if err := askCodex(context.Background(), n, c, "", "next", nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := len(f.sent("turn/steer")); got != 0 {

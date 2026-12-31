@@ -80,8 +80,13 @@ For “Which model handled the most requests today?”, use `usage_top` with
 `{"range":"today","dim":"model","metric":"req","n":1}`. Choose `in`, `out`,
 `cache_read` or `cache_write` for one token component. The tool ranks the entire
 filtered breakdown by that count before limiting the list. Ties sort by name.
-An explicit `metric` is echoed in the reply. Omit it for the original total-token
-ranking and response. The change report ranks differences between periods instead.
+An explicit `metric` is echoed in the reply. Omit it to rank by total tokens.
+The change report ranks differences between periods instead.
+
+If the limit cuts through a tie, `omitted_ties` counts additional entries with
+the same value as the last row. For counts of 12, 7, 7 and 2, asking for two
+results returns 12 and 7 with `omitted_ties: 1`. The leader is still unique.
+Asking for three returns both rows with 7 and omits the field.
 
 For “Which three days had the most requests in the last 30 days?”, use
 `usage_top` with `{"range":"30d","dim":"day","metric":"req","n":3}`.
@@ -92,6 +97,25 @@ Each row includes `token_count` even when ranking by requests.
 `recorded_days` counts matching dates before the limit. A day with requests and
 zero tokens still qualifies. Dates with no matching records appear as zeros in
 the daily trend and are omitted from the ranking. Today can still be in progress.
+
+For “Which model used the most tokens on that day?”, take the date from the
+ranked day's `name`. For example, call `usage_summary` with
+`{"range":"date","date":"2026-11-11","group_by":"model"}`. For a short list
+of computers on that date, use `usage_top` with the same range and date and
+`"dim":"machine"`. Keep any filters. The date must be today or earlier in the
+reporting time zone. A result with `recorded_days: 0` means no matching records
+were found. History may be incomplete or the date may be outside retention.
+
+For “How many tokens did I use from March 7 through March 9, and which model led?”,
+call `usage_summary` once with
+`{"range":"custom","start_date":"2026-03-07","end_date":"2026-03-09","group_by":"model"}`.
+The total and ranking come from the same snapshot. The model with the largest single
+day can differ from the leader over the whole period. For a short list, use
+`usage_top` with the same dates, filters and `"dim":"model"`.
+
+Both dates count. Choose 1 to 31 calendar dates ending today or earlier in the reporting
+time zone. This keeps the longest report the size of a full month. Today may still change.
+The reply includes `recorded_days` and omits `before`, just like a single-date report.
 
 For “Which model used the most tokens last month?”, use
 `usage_summary` with `{"range":"last_month","group_by":"model"}`. For the top three computers
@@ -134,6 +158,12 @@ Ask “Which models account for the increase over the last seven complete days?�
 The Assistant calls `usage_changes` with `{"dim":"model"}`. It compares yesterday and the six days
 before it with the preceding seven calendar dates in the reporting time zone. Today is still in progress,
 so its records are excluded. Both inclusive ranges appear in the answer.
+
+For “Which model accounted for the spike on November 10?”, use the date from
+the day ranking. For example, `{"dim":"model","days":1,"end_date":"2026-11-10"}`
+compares November 10 with November 9. The model with the largest total can have
+no increase at all. The optional `end_date` is the last date of the recent
+period and must be before today in the reporting time zone.
 
 - Choose `model`, `machine` or `launcher` for `dim`. Set `days` to 1–90 for each period.
 - The default metric is `tokens`. To investigate a specific component, choose `in`, `out`,

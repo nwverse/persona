@@ -6,13 +6,44 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func processExecPath(pid int) (string, error) { return doctor.ProcessExecPath(pid) }
+
+func (n *Node) observeUpdateRetained(ctx context.Context, target nodeclient.UpdateInventoryTarget) (string, error) {
+	states, loading, err := n.state.Retained()
+	if err != nil {
+		return "", err
+	}
+	if loading {
+		return "", errors.New("retained session state is loading")
+	}
+	return doctor.ObserveRetainedInventory(ctx, target, states,
+		func(id, launcher string) bool {
+			_, codex := n.codexSource(id)
+			return codex || launcherAgentType(launcher) == "codex"
+		}, n.subagentDir)
+}
+
+func (n *Node) observeUpdateAssistant(ctx context.Context, p *nodeassistant.Process) ([]nodeclient.UpdateActivity, string, error) {
+	c := p.Codex()
+	if c == nil {
+		return nil, "", errors.New("live assistant lacks synchronous background inventory authority")
+	}
+	key := "owned:" + strconv.Itoa(p.PID())
+	reader := &codexRemote{spec: proto.CodexServer{ID: key}, generation: doctor.UpdateDigest([]any{p.PID(), p.StartedWith().Born}), wire: c, ready: true}
+	return doctor.ObserveAssistantInventory(ctx, key, c,
+		func() (bool, bool) {
+			busy, compacting, _, _ := p.Activity()
+			return busy, compacting
+		}, p.Alive, doctor.CodexThreadObserverFunc(reader.observeUpdateThreads))
+}
 
 func (n *Node) updateInventory(ctx context.Context, target nodeclient.UpdateInventoryTarget) (nodeclient.UpdateInventory, error) {
 	return n.collectUpdateInventory(ctx, target, func(ctx context.Context) ([]doctor.UpdateProcess, error) {
@@ -32,7 +63,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !doctor.ValidUpdateRevision(target.AuthorityRevision) {
 		return out, errors.New("explicit update inventory identity conflicts or is unavailable")
 	}
-	if n.sessionScope != nil || n.state == nil || n.stateReady == nil || n.state.isLoading() {
+	if n.sessionScope != nil || n.state == nil || n.stateReady == nil || n.state.IsLoading() {
 		return out, errors.New("complete node scope/state authority unavailable")
 	}
 	select {
@@ -70,7 +101,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		return out, errors.New("Codex source registry unavailable")
 	}
 	r.mu.Lock()
-	config := cloneCodexConfig(r.config)
+	config := codexhome.CloneConfig(r.config)
 	remotes := map[string]*codexRemote{}
 	for id, c := range r.remotes {
 		remotes[id] = c
@@ -163,7 +194,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	unchanged := n.machineID == machine && n.panes.View().Epoch() == epoch
 	n.mu.Unlock()
 	r.mu.Lock()
-	finalConfig := cloneCodexConfig(r.config)
+	finalConfig := codexhome.CloneConfig(r.config)
 	sameRemotes := len(remotes) == len(r.remotes)
 	for id, c := range remotes {
 		sameRemotes = sameRemotes && r.remotes[id] == c
@@ -190,7 +221,7 @@ func (n *Node) updateSourceCoverage(ctx context.Context, processes []nodeassista
 		if !ok || idn.PID == 0 || !idn.Alive {
 			return errors.New("assistant process identity is incomplete")
 		}
-		if idn.ForeignOwner {
+		if ownerOf(ref.Process(), n) != n {
 			return errors.New("resident assistant owner is changing")
 		}
 	}

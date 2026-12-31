@@ -58,7 +58,7 @@ func personaDir(home string) string { return filepath.Join(home, ".persona") }
 // waitReports waits until the resume report for pane has completed its per-pane turn. It follows the actual
 // asynchronous work rather than sleeping for a guessed amount of time before asserting that nothing was sent.
 func waitReports(n *Node, pane string) {
-	unlock := n.resumes.Lock(pane)
+	unlock := n.launches.Turn(pane)
 	unlock()
 }
 
@@ -175,7 +175,7 @@ type lockedLog struct {
 	b  bytes.Buffer
 }
 
-// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in launcherCache with agent)
+// fakeModelRunCLIHome creates a temporary HOME with a fake executable named bin (and registers it in the discovery cache with agent)
 // so model.run executes the script through the real login shell without touching host CLIs or user config.
 
 // freshOffline drops the cached scan of offline transcripts (20 s), so the next list sees the ones a test just wrote.

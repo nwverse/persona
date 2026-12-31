@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
+	"github.com/nwverse/persona/server/internal/hub/federation/ddns"
 	"github.com/nwverse/persona/server/internal/pushcrypto"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
@@ -70,7 +72,7 @@ func TestPrivateNetworkOnlyStartCheck(t *testing.T) {
 	cfg.Public.AdvertiseIPv6 = &on
 	cfg.Public.Advertise = append(cfg.Public.Advertise, "https://203.0.113.9:18662")
 	cfg.Public.LinkAdvertise = append(cfg.Public.LinkAdvertise, "https://203.0.113.10:18662")
-	cfg.Public.DDNS = &DDNSConfig{}
+	cfg.Public.DDNS = &ddns.Config{}
 	cfg.Security.AllowPublicPlaintext = true
 	cfg.Sharing = &SharingConfig{PublicOrigin: "https://share.example.com"}
 	cfg.Machines = append(cfg.Machines, MachineConfig{ID: "nat", Kind: "tailcat"}, MachineConfig{ID: "old", Kind: "ssh", TailcatAddr: "x"})
@@ -86,6 +88,19 @@ func TestPrivateNetworkOnlyStartCheck(t *testing.T) {
 	cfg.Security.PrivateNetworkOnly = false
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		t.Fatalf("switch off: %v", err)
+	}
+}
+
+func TestPrivateNetworkOnlyArtifactsOriginConflict(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.Security.PrivateNetworkOnly = true
+	cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
+	err := cfg.checkPrivateNetworkOnly()
+	if !errors.Is(err, errPrivateNetworkConflicts) {
+		t.Fatalf("err = %v, want errPrivateNetworkConflicts", err)
+	}
+	if !strings.Contains(err.Error(), "artifacts.public_origin") {
+		t.Fatalf("error does not name artifacts.public_origin: %v", err)
 	}
 }
 

@@ -757,8 +757,8 @@ describe("main conversation first-screen cache", () => {
     render();
     await answer({ items: saved().items, history: "v1", has_more: true, to_seq: 11 });
     push({ items: [], history: "v2" });
-    // A live push frame carries neither backlog nor has_more: it is a genuine new item, not a replay.
-    push({ items: [item("live-late", 5, "Live late item")], to_seq: 5 });
+    // A tagged same-history live push carries neither backlog nor has_more: it is a genuine new item, not a replay.
+    push({ items: [item("live-late", 5, "Live late item")], history: "v2", to_seq: 5 });
     await answer({ items: [item("new-history", 1, "New history")], history: "v2", has_more: false, to_seq: 1 });
     expect(ids()).toEqual(["new-history", "live-late"]);
   });
@@ -2371,4 +2371,22 @@ describe("Phase 2 fold_background=1, background fold lazy expansion, and continu
     expect(cachedStep8?.ownerAlertAttempt).toBe(true);
     expect(cachedStep8?.protectedSpan).toBeDefined();
   });
+});
+
+it.each([true, false])("isolates workspace reads and saves from the shared transcript cache (archive %s)", async (readOnly) => {
+  const { api } = await import("../../lib/api");
+  writeMemoryPage(scope, saved({ sessionID: "workspace", coveredSeq: 11 }));
+  expect(readMemoryPage(scope, "m", "workspace")).not.toBeNull();
+  const ephemeral = { draftKey: "ephemeral:one", request: api, signal: new AbortController().signal };
+  function PrivatePage() {
+    shown = useTranscript("m", "workspace", { ephemeral, readOnly, assistant: true });
+    return null;
+  }
+  act(() => root.render(<PrivatePage />));
+  expect(ids()).toEqual([]);
+  await answer({ items: [item("private", 1)], to_seq: 1, has_more: false });
+  expect(ids()).toEqual(["private"]);
+  act(() => root.render(null));
+  expect(readMemoryPage(scope, "m", "workspace")?.items.map((row) => row.id)).toEqual(["question", "answer"]);
+  expect(JSON.stringify(localStorage)).not.toContain("private");
 });

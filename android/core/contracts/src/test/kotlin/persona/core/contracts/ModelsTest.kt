@@ -528,6 +528,34 @@ class ModelsTest {
         assertTrue(legacy.serviceTiers.isEmpty())
     }
 
+    @Test fun theWordShownForAChatNobodyHasNamedIsNoTitle() {
+        fun row(title: String, bot: String, status: String = "idle") = JsonCodec.decodeFromString<Session>(
+            """{"machine_id":"laptop","session_id":"s1","title":"$title","status":"$status","cwd":"/home/me/bot-3","bot":{"id":"b-1","name":"Helper",$bot}}""")
+        for (word in listOf("Home", "Grok Chat", "")) {
+            assertEquals("New chat", row(word, """"home":false,"untitled":true""").displayTitle)
+            assertEquals("Earlier chat", row(word, """"home":false,"untitled":true""", "offline").displayTitle)
+        }
+        val unnamed = row("Grok Chat", """"untitled":true""")
+        assertEquals("no rename, search or export takes it for a name", "", unnamed.title)
+        assertEquals(unnamed, JsonCodec.decodeFromString<Session>(JsonCodec.encodeToString(unnamed)))
+        assertEquals("a name given here shows before the hub has it", "Paint", unnamed.copy(title = "Paint").displayTitle)
+        // Nobody compares titles: the owner's own Home, an older hub's, the open main chat's.
+        assertEquals("Home", row("Home", """"home":false""", "offline").displayTitle)
+        assertEquals("Grok Chat", row("Grok Chat", """"untitled":false""").displayTitle)
+        assertEquals("Helper", row("Helper", """"home":true,"untitled":true""").displayTitle)
+        fun card(bot: String) = JsonCodec.decodeFromString<Interaction>("""{"id":"q1","session_title":"Home","kind":"question","bot":{"id":"b-1","name":"Helper"$bot}}""").sessionTitle
+        assertEquals(listOf(null, "Home", "Home"), listOf(card(""","untitled":true"""), card(""), card(""","untitled":"yes"""")))
+    }
+
+    /** The hub's word for "no title" is none: every screen then says whose chat it is, and none of them has to know the words. */
+    @Test fun aBotsCardWithoutATitleOfItsOwnHasNone() {
+        fun title(sent: String?, bot: String? = """{"id":"b-1","name":"Helper"}""") = JsonCodec.decodeFromString<Interaction>(
+            """{"id":"q1","machine_id":"studio","session_id":"side"${sent?.let { ",\"session_title\":\"$it\"" }.orEmpty()}${bot?.let { ",\"bot\":$it" }.orEmpty()}}""").sessionTitle
+        for (none in listOf(null, "", " ", ".", "Persona", "persona", "Claude Code", " claude code ", "Assistant")) assertEquals("'$none'", null, title(none))
+        for (own in listOf("Colors", "Home", "Persona notes")) assertEquals(own, title(own))
+        assertEquals("another agent's card reads as before", "Claude Code", title("Claude Code", bot = null))
+    }
+
     @Test fun sessionBotDecodesRoundTripsAndTreatsUnknownOrMalformedAsNone() {
         val homeChat = JsonCodec.decodeFromString<Session>(
             """{"machine_id":"laptop","session_id":"s-home","title":"Review Bot","state":"working","bot":{"id":"bot-1","name":"Review Bot","home":true,"future":42}}""",

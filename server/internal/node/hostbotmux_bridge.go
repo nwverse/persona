@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/engineport"
@@ -132,7 +133,7 @@ func (n *Node) useBotmux(on, fallback bool) {
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
 	resolved := n.resolveCodexRows(nil)
 	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
-	n.outsideListGen.Add(1)
+	n.inventory.BumpGeneration(&n.outsideListGen)
 }
 
 // botmuxPending: botmux is installed and the hub has not said yet whether its sessions are listed. No list goes to
@@ -214,11 +215,11 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 			at           time.Time
 		}
 		best := map[string]hit{} // botmux id → its newest rollout
-		var pass *codexListPass
+		var pass *rolloutRound
 		var deadline time.Time
 		if kind == "codex" && n.codices != nil {
-			pass = newCodexListPass()
-			pass.index = &n.codices.index
+			pass = newListRound().rollouts
+			pass.readHomesOf(n)
 			deadline = time.Now().Add(n.codexHomeListBudget())
 		}
 		for _, home := range homes {
@@ -227,7 +228,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
-						failure.reason = codexHomeAbsent
+						failure.reason = codexhome.ReasonAbsent
 					}
 					pass.markHomeUnavailable(home, failure)
 					continue
@@ -388,7 +389,7 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		watched := n.watches[w.id] == w
+		watched := n.watchBook.ActiveValue(w.id) == w
 		n.mu.Unlock()
 		current, live := n.botmuxSessionID(w.id)
 		if !watched || w.ctx.Err() != nil || !live || current != bmxSID {

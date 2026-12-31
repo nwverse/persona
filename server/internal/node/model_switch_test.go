@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ import (
 // node/agentexec/modelswitch/model_screen_rules_test.go (W10-1b3).
 
 func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
-	n := &Node{modes: map[string]sessionModes{}}
+	n := &Node{}
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
 		t.Errorf("no pick: %q", got)
 	}
@@ -35,9 +36,9 @@ func TestShownModelHoldsThePickUntilTheTranscriptMovesOn(t *testing.T) {
 		t.Errorf("transcript moved on: %q", got)
 	}
 	n.mu.Lock()
-	m := n.modes["a"]
-	m.Model.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
-	n.modes["a"] = m
+	aged := n.settings.ModelPick("a")
+	aged.At = time.Now().Add(-2 * modelswitch.PendingModelTTL)
+	n.settings.SetModelPick("a", aged)
 	n.mu.Unlock()
 	if got := n.shownModel("a", "claude-sonnet-4"); got != "claude-sonnet-4" {
 		t.Errorf("expired pick: %q", got)
@@ -92,7 +93,7 @@ func TestHerdrSetModelMapsATierAliasOnAGatewayProvider(t *testing.T) {
 			n, f, _ := herdrNode(t)
 			n.setManaged([]proto.ManagedLauncher{tc.l})
 			seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/m", ""))
-			n.state.put(sidA, sessionState{Launcher: "gw", Cwd: "/tmp/m"})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "gw", Cwd: "/tmp/m"})
 			empty, emptyANSI := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
 			f.setScreens("w1:p1", empty, emptyANSI)
 			f.after(func(c herdrCall) {
@@ -212,11 +213,11 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 	if got := shownModelOf(t, n); got != "opus" {
 		t.Fatalf("shown once recorded: %q", got)
 	}
-	if got := n.ranExecution(sidA, sessionState{}).Model; got != "opus" {
+	if got := n.ranExecution(sidA, recordtest.View(t, sidA, recordtest.Row{}).LaunchRestore()).Model; got != "opus" {
 		t.Fatalf("the pick a later start goes on with: %q", got)
 	}
 	n.mu.Lock()
-	awaited := n.modes[sidA].Awaited
+	awaited := n.settings.AwaitedModel(sidA)
 	n.mu.Unlock()
 	if awaited != nil {
 		t.Fatal("still awaited after it was taken")
@@ -228,11 +229,9 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 			t.Fatal("confirmed with nothing to go by")
 		}
 		n.mu.Lock()
-		m := n.modes[sidA]
-		late := *m.Awaited
+		late := n.settings.AwaitedModel(sidA)
 		late.At = time.Now().Add(-2 * modelswitch.AwaitedModelTTL)
-		m.Awaited = &late
-		n.modes[sidA] = m
+		n.settings.SetAwaitedModel(sidA, late)
 		n.mu.Unlock()
 		record("opus")
 		if got := shownModelOf(t, n); got != "claude-sonnet-4" {
@@ -245,7 +244,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 			t.Fatal("confirmed with nothing to go by")
 		}
 		n.mu.Lock()
-		path := n.modes[sidA].Awaited.Path
+		path := n.settings.AwaitedModel(sidA).Path
 		n.mu.Unlock()
 		file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
 		if err != nil {
@@ -261,7 +260,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.modes[sidA].Awaited != nil {
+		if n.settings.AwaitedModel(sidA) != nil {
 			t.Fatal("still awaited past the bound")
 		}
 	})
@@ -283,7 +282,7 @@ func TestHerdrSetModelTakesALateSwitchFromTheTranscript(t *testing.T) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.modes[sidA].Awaited != nil {
+		if n.settings.AwaitedModel(sidA) != nil {
 			t.Fatal("a refused switch is awaited")
 		}
 	})

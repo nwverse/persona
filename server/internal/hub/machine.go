@@ -438,14 +438,14 @@ func (m *Machine) session(id string) (proto.Session, bool) {
 }
 
 func (m *Machine) setArchived(manager string, list []proto.Session) {
-	m.takeArchivedList(nil, manager, list, false)
+	m.takeArchivedList(nil, manager, assistantwire.FleetArchived{Sessions: list})
 }
 func (m *Machine) setArchivedList(manager string, list []proto.Session, incomplete bool) {
-	m.takeArchivedList(nil, manager, list, incomplete)
+	m.takeArchivedList(nil, manager, assistantwire.FleetArchived{Sessions: list, Incomplete: incomplete})
 }
-func (m *Machine) takeArchivedList(epoch *byte, manager string, list []proto.Session, incomplete bool) {
+func (m *Machine) takeArchivedList(epoch *byte, manager string, p assistantwire.FleetArchived) {
 	m.mu.Lock()
-	sessioncache.TakeArchived(&m.archived, &m.archivedAt, &m.archivedBy, &m.archivedList, epoch, manager, list, incomplete)
+	sessioncache.TakeArchived(&m.archived, &m.archivedAt, &m.archivedBy, &m.archivedList, epoch, manager, p)
 	m.mu.Unlock()
 }
 func (m *Machine) applyArchivedPatch(epoch *byte, manager string, p assistantwire.FleetArchivedPatch) (bool, bool) {
@@ -508,6 +508,7 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 }
 
 func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) []proto.Session {
+	list = sessioncache.NormalizeLegacyOrigins(list)
 	var newDeletions []string
 	for _, row := range list {
 		if row.IsDeleted() && !m.conversationDeleted(row.SessionID) {
@@ -529,13 +530,14 @@ func (m *Machine) setSessionListState(list []proto.Session, raws []string, incom
 		}
 	}
 	if incomplete {
-		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.sessions, m.archived, m.archivedAt)
+		list, raws, m.archived, m.archivedAt = sessioncache.MergeIncompleteMachineLists(list, raws, m.archivedList.Without(m.sessions), m.archived, m.archivedAt)
 		m.archivedList.Reset()
 	}
 	if len(m.deletedConversations) > 0 {
 		list = m.overlayDeletedLocked(list)
 		raws = nil // A delayed row's original bytes must not bypass the tombstone.
 	}
+	defer m.forgetChats(sessioncache.BotChatsGone(m.sessions, list)) // once m.mu is free
 	m.sessions, m.listedOnce = list, true
 	m.raws, m.rawsOf = sessioncache.RawsByID(list, raws), keptList{}
 	if m.raws != nil {
@@ -926,6 +928,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		if p.ToSeq != nil {
 			last = max(last, *p.ToSeq)
 		}
+		if p.CommittedToSeq != nil && *p.CommittedToSeq < last {
+			last = max(0, *p.CommittedToSeq)
+		}
 		m.mu.Lock()
 		reset := (p.FromSeq != nil && *p.FromSeq == 0) || (p.History != "" && p.History != m.lastHistory[p.SessionID])
 		if reset || last > m.lastSeq[p.SessionID] {
@@ -999,11 +1004,15 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		var p struct {
 			SessionID string `json:"session_id"`
 			Text      string `json:"text"`
+			ItemID    string `json:"item_id"`
 		}
 		if json.Unmarshal(params, &p) == nil {
+			if p.Text == "" {
+				p.ItemID = ""
+			}
 			m.hub.ttft.Delta(m.cfg.ID, p.SessionID, p.Text, time.Now())
-			m.hub.rememberLiveText(m.cfg.ID, p.SessionID, p.Text)
-			m.hub.toSubscribers(m.cfg.ID, p.SessionID, deltaPush{Type: "delta", MachineID: m.cfg.ID, SessionID: p.SessionID, Text: p.Text})
+			m.hub.rememberLiveTextItem(m.cfg.ID, p.SessionID, p.Text, p.ItemID)
+			m.hub.toSubscribers(m.cfg.ID, p.SessionID, deltaPush{ItemID: p.ItemID, Type: "delta", MachineID: m.cfg.ID, SessionID: p.SessionID, Text: p.Text})
 		}
 	case "codex.inventory":
 		if !m.codexInventoryHanded() {

@@ -27,8 +27,8 @@ def read(path):
 
 
 def live_scopes(path, text, scopes):
-    """The registered names the source still declares: those with a body the guard scans, and Swift settings
-    (`@StoredValue(key) private var name`), which have none, while a scanned region binds them as `$name`."""
+    """The registered names the source still declares: those with a body the guard scans, Swift settings
+    (`@StoredValue(key) private var name`) bound as `$name`, and binding references used inside a scanned region."""
     source = guard.Source(text, Path(path).suffix[1:])
     words, regions = source.words, list(guard.regions(path, source, scopes))
     stored = set()
@@ -37,8 +37,22 @@ def live_scopes(path, text, scopes):
             end = source.after(index + 1, '(')
             if words[end:end + 2] == ['private', 'var']:
                 stored.add(words[end + 2])
-    bound = {word[1:] for start, end, _ in regions for word in words[start:end] if word.startswith('$')}
-    return {scope for _, _, scope in regions} | stored & bound
+    region_words = {word for start, end, _ in regions for word in words[start:end]}
+    bound = {word[1:] for word in region_words if word.startswith('$')}
+    # SwiftUI settings-navigation bindings can name referenced enum cases, placement types, or view helpers
+    # directly inside a scanned region; @StoredValue properties still require a live `$name` binding above.
+    stored_names = set(stored)
+    for index, word in enumerate(words):
+        if word == 'StoredValue' and words[index - 1] == '@':
+            end = source.after(index + 1, '(')
+            if words[end:end + 2] == ['private', 'var']:
+                stored_names.add(words[end + 2])
+    binding_names = {
+        name for name in CATALOG.roles.get(path, {}).get('bindings', ())
+        if name not in stored_names and f'${name}' not in text
+    }
+    referenced_bindings = binding_names & region_words
+    return {scope for _, _, scope in regions} | (stored & bound) | referenced_bindings
 
 
 def toolbar(contents):
@@ -175,6 +189,195 @@ class NativeHosts(unittest.TestCase):
         covered = {path for path, scope, *_ in exact if scope != 'display'}
         self.assertEqual(set(sources) - covered, set())
 
+    def recorded_controls(self, path, text, scope, control):
+        """Return {(action, binding): count} recorded by the live guard for `control` in `scope`."""
+        host = f'{CATALOG.location(path, scope)} {scope}'
+        return {
+            (action, binding): count
+            for (p, surface, kind, action, binding), count in
+            guard.snapshot({path: text}, CATALOG, guard.Source, set()).items()
+            if p == path and surface == host and kind == control
+        }
+
+    def test_android_fold_and_agenda_controls_have_a_callback_that_can_run(self):
+        # The guard only records JSectionHeader and JRow when a click or long-click callback can run (#48819).
+        feature = 'android/feature/'
+        cases = (
+            (feature + 'agents/src/main/kotlin/persona/feature/agents/AgentHighlights.kt', 'HighlightHeading',
+             'JSectionHeader', 'if (interactive) ({ ranked.folds[tier] = !group.folded }) else null', ''),
+            (feature + 'assistant/src/main/kotlin/persona/feature/assistant/overview/OverviewTiles.kt', 'AgendaRow',
+             'JRow', 'open', 'open'),
+        )
+        for path, scope, control, value, expected_name in cases:
+            source = read(path)
+            self.assertEqual(
+                self.recorded_controls(path, source, scope, control),
+                {(expected_name, ''): 1},
+                f'{path}: {scope}: {control} exact snapshot entry',
+            )
+            click = f'onClick = {value}'
+            self.assertEqual(source.count(click), 1)
+            for dead in (
+                'null', '(null)', '{}', '({ })', '{ Unit }', '{ -> }', '{ -> Unit }', '{ -> ; Unit ; }',
+                '{ null }', '({ null })', '{ -> null }',
+                'if (enabled) null else null', 'if (enabled) ({}) else null',
+                'if (enabled) { null } else { null }',
+                'if (enabled) { log(); null } else null',
+                'if (enabled) {\n log()\n null\n} else null',
+                'if (enabled) null ?: null else null',
+                'if (enabled) null else if (open()) null else null',
+                'null ?: null',
+                'when (enabled) { true -> null; else -> null }',
+                'when (enabled) { true -> ({})\n else -> null }',
+                'when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> null\n else -> null }',
+                'when (x) { is State.A -> null\n is State.B -> null }',
+                'when (x) { is State.A -> { null }\n is State.B -> { null } }',
+                'when (x) { 1, 2 -> null\n 3, 4 -> null }',
+                'when { a -> null\n b && c -> null }',
+                'when (x) {\n 1 -> when (y)\n { 2 -> null; else -> null }\n else -> null\n}',
+            ):
+                with self.subTest(control=control, dead=dead):
+                    text = source.replace(click, f'onClick = {dead}')
+                    self.assertEqual(self.recorded_controls(path, text, scope, control), {})
+                    snap = guard.snapshot({path: text}, CATALOG, guard.Source, set())
+                    self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
+                    # Normal compare() permits pure removal/deadening (debt removal), while moved mode flags the loss.
+                    self.assertEqual(guard.compare({path: source}, {path: text}, CATALOG, set()), [])
+                    lost = guard.compare({path: source}, {path: text}, CATALOG, set(), moved=(path,))
+                    self.assertIn(f'migration loses {control}', '\n'.join(lost))
+                    added = guard.compare({path: text}, {path: source}, CATALOG, set())
+                    self.assertIn(f'1 new {control}', '\n'.join(added))
+            for live, expected_action in (
+                ('onToggle', 'onToggle'),
+                ('({ onToggle() })', 'onToggle'),
+                ('{ folded = !folded }', ''),
+                ('{ if (tryOpen()) Unit else Unit }', 'tryOpen'),
+                ('if (enabled) onToggle else null', 'onToggle'),
+                ('if (enabled) { onToggle } else { null }', 'onToggle'),
+                ('if (enabled) { log(); onToggle } else null', 'onToggle'),
+                ('if (enabled) {\n log()\n onToggle\n} else null', 'onToggle'),
+                ('if (enabled) null else ({ folded = !folded })', ''),
+                ('if (enabled) null else if (open()) { onToggle } else { null }', 'onToggle'),
+                ('if (enabled) optional ?: onToggle else ({ folded = !folded })', 'optional+onToggle'),
+                ('null ?: onToggle', 'onToggle'),
+                ('when (enabled) { true -> null; else -> onToggle }', 'onToggle'),
+                ('when (enabled) { true -> ({ folded = !folded })\n else -> null }', ''),
+                ('when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> open\n else -> null }', 'open'),
+                ('when (event.kind) { AgendaKind.Meeting -> open\n AgendaKind.Personal -> null\n else -> null }', 'open'),
+                ('when (x) { is A -> open\n is B -> close }', 'open+close'),
+                ('when (x) { 1, 2 -> open\n 3, 4 -> onOther }', 'open+onOther'),
+                ('when { a -> open\n b && c -> null }', 'open'),
+                ('when (x) { a -> null ?: onToggle\n else -> null }', 'onToggle'),
+                ('when (x) {\n 1 -> when (y)\n { 2 -> onToggle; else -> null }\n else -> null\n}', 'onToggle'),
+                ('/* comment */ { folded = !folded }', ''),
+            ):
+                with self.subTest(control=control, live=live):
+                    text = source.replace(click, f'onClick = {live}')
+                    self.assertEqual(
+                        self.recorded_controls(path, text, scope, control),
+                        {(expected_action, ''): 1},
+                    )
+            with self.subTest(control=control, dead='missing'):
+                missing = source.replace(click, 'enabled = true')
+                self.assertEqual(self.recorded_controls(path, missing, scope, control), {})
+                snap = guard.snapshot({path: missing}, CATALOG, guard.Source, set())
+                self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
+                self.assertEqual(guard.compare({path: source}, {path: missing}, CATALOG, set()), [])
+                lost = guard.compare({path: source}, {path: missing}, CATALOG, set(), moved=(path,))
+                self.assertIn(f'migration loses {control}', '\n'.join(lost))
+                added = guard.compare({path: missing}, {path: source}, CATALOG, set())
+                self.assertIn(f'1 new {control}', '\n'.join(added))
+                # A live control beside it is recorded independently; an unrelated one outside the scope is ignored.
+                other = f'{control}(title, onClick = onExtra)\n'
+                beside = missing.replace(f'    {control}(', f'    {other}    {control}(', 1)
+                self.assertEqual(self.recorded_controls(path, beside, scope, control), {('onExtra', ''): 1})
+                elsewhere = f'{missing}\n@Composable fun Extra() {{ {other} }}\n'
+                self.assertEqual(self.recorded_controls(path, elsewhere, scope, control), {})
+            with self.subTest(control=control, extra=True):
+                extra = source.replace(f'    {control}(', f'    JIconButton(icon, label, onExtra)\n    {control}(', 1)
+                self.blocked(path, source, extra, 'onExtra')
+
+    def test_jsectionheader_and_jrow_conditional_callback_identity(self):
+        # Equal-count substitutions must compare exact branch callback identities, never condition calls or `when`.
+        for expr, expected_after in (
+            ('(onToggle)', 'JRow onOther'),
+            ('if (enabled) onToggle else null', 'JRow onOther'),
+            ('if (enabled) { onToggle } else { null }', 'JRow onOther'),
+            ('if (enabled) { log(); onToggle } else null', 'JRow onOther'),
+            ('if (enabled) optional ?: onToggle else ({ folded = !folded })', 'JRow optional+onOther'),
+            ('if (canRun()) onToggle else null', 'JRow onOther'),
+            ('null ?: onToggle', 'JRow onOther'),
+            ('when (check()) { true -> onToggle; else -> null }', 'JRow onOther'),
+            ('when (check()) { true -> onToggle\n else -> null }', 'JRow onOther'),
+            ('when (event.kind) { AgendaKind.Meeting -> onToggle\n AgendaKind.Personal -> null }', 'JRow onOther'),
+            ('when (x) { 1, 2 -> onToggle\n 3, 4 -> onAlt }', 'JRow onOther+onAlt'),
+            ('when { a -> onToggle\n b && c -> null }', 'JRow onOther'),
+            ('when (x) { a -> onToggle\n close() -> null }', 'JRow onOther'),
+            ('when (x) {\n 1 -> when (y)\n { 2 -> onToggle; else -> null }\n else -> null\n}', 'JRow onOther'),
+        ):
+            with self.subTest(expr=expr):
+                before = app_bar(f'JRow(title, onClick = {expr})')
+                after = app_bar(f'JRow(title, onClick = {expr.replace("onToggle", "onOther")})')
+                self.blocked(SCREEN, before, after, expected_after)
+        # Condition calling an atomic helper must not mask the live branch target.
+        atomic_cond = app_bar('JSectionHeader(title, onClick = if (close()) onOther else null)')
+        self.blocked(SCREEN, app_bar(''), atomic_cond, 'JSectionHeader onOther')
+        # A click-executed lambda whose condition calls work must remain live even if both branches yield Unit.
+        click_cond = app_bar('JSectionHeader(title, onClick = { if (tryOpen()) Unit else Unit })')
+        self.blocked(SCREEN, app_bar(''), click_cond, '1 new JSectionHeader tryOpen')
+        # An anonymous live branch or a state-mutating + close() lambda must NOT be exempted as atomic.
+        mixed_anon = app_bar('JSectionHeader(title, onClick = if (enabled) ({ folded = !folded }) else close)')
+        self.blocked(SCREEN, app_bar(''), mixed_anon, '1 new JSectionHeader close')
+        mutating_close = app_bar(
+            'JSectionHeader(title, onClick = if (interactive) ({ ranked.folds[tier] = !group.folded; close() }) else ({ close() }))'
+        )
+        self.blocked(SCREEN, app_bar(''), mutating_close, '1 new JSectionHeader close')
+        # Purely atomic callbacks (direct reference or single atomic call lambda) stay exempted.
+        for pure_atomic in ('close', '{ close() }', 'if (enabled) ({ close() }) else close'):
+            with self.subTest(pure_atomic=pure_atomic):
+                snippet = app_bar(f'JSectionHeader(title, onClick = {pure_atomic})')
+                self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: snippet}), [])
+
+    def test_jsectionheader_and_jrow_positional_click_and_long_click_are_guarded(self):
+        # JSectionHeader(title, modifier, count, status, trailing, onClick)
+        # JRow(title, modifier, subtitle, leadingIcon, leading, value, trailing, onClick, onLongClick)
+        # JRow(modifier, trailing, onClick, onLongClick, ..., content)
+        for snippet, expected in (
+            ('JRow(Modifier, null, open) { Text(title) }', '1 new JRow open'),
+            ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow open'),
+            ('JRow(Modifier, null, open, onLong, null, false, true, false, Role.Button, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(rowModifier, null, onOpen, onLong, null, false, true, isSelected, rowRole, contentSlot)', '1 new JRow onOpen'),
+            ('JRow(rowModifier, null, onOpen, onLong, null, false, true, isSelected, rowRole, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(rowModifier, rowTrailing, onOpen, onLong, clickLabel, showChevron, isEnabled, isSelected, rowRole, contentSlot)', '1 new JRow onOpen'),
+            ('JRow(rowModifier, rowTrailing, onOpen, onLong, clickLabel, showChevron, isEnabled, isSelected, rowRole, contentSlot)', '1 new JRow onLongClick onLong'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, open)', '1 new JRow open'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, null, onLong)', '1 new JRow onLongClick onLong'),
+            ('JSectionHeader(title, Modifier, null, null, null, callback)', '1 new JSectionHeader callback'),
+            ('JRow(Modifier, onLongClick = open) { Text(title) }', '1 new JRow onLongClick open'),
+            ('JRow(Modifier, onClick = null, onLongClick = open) { Text(title) }', '1 new JRow onLongClick open'),
+            ('JRow(title, onClick = close, onLongClick = onOther)', '1 new JRow onLongClick onOther'),
+        ):
+            with self.subTest(snippet=snippet, expected=expected):
+                self.blocked(SCREEN, app_bar(''), app_bar(snippet), expected)
+        for dead in (
+            'JRow(Modifier, null, null) { Text(title) }',
+            'JRow(Modifier, null, null, null, null, false, true, false, Role.Button, contentSlot)',
+            'JRow(rowModifier, null, null, null, null, false, true, isSelected, rowRole, contentSlot)',
+            'JRow(Modifier, null, { -> Unit }, null) { Text(title) }',
+            'JRow(event.key, Modifier, null, null, null, null, null, null, { -> })',
+            'JSectionHeader(title, Modifier, null, null, null, if (flag) null else null)',
+        ):
+            with self.subTest(dead=dead):
+                self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: app_bar(dead)}), [])
+        # Real dual-callback JRow in AssistantScreen.kt must guard both onClick and onLongClick independently.
+        assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
+        raw = read(assistant)
+        dual = 'onClick = onOpen, onLongClick = openMenu'
+        self.assertEqual(raw.count(dual), 1)
+        self.blocked(assistant, raw, raw.replace(dual, 'onClick = onOpen, onLongClick = onOther'), '1 new JRow onLongClick onOther')
+        lost_long = guard.compare({assistant: raw}, {assistant: raw.replace(dual, 'onClick = onOpen, onLongClick = null')}, CATALOG, set(), moved=(assistant,))
+        self.assertIn('migration loses JRow onLongClick openMenu', '\n'.join(lost_long))
+
     def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
         path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'
         source = read(path)
@@ -187,7 +390,7 @@ class NativeHosts(unittest.TestCase):
         assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         cases = [
             (assistant, 'if (showDirectionMark) {', 'JIcon(extra, null)\nif (showDirectionMark) {', 'ConversationRow'),
-            (assistant, 'isLeader && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
+            (assistant, 'false && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
             (assistant, '.pinned(SecondaryAction.ConversationDirectionMark)', '', 'secondary placement'),
             (ETS + 'components/AssistantChatMarks.ets', 'this.showDirectionBadges && this.isDirection',
              'this.isDirection', 'showDirectionBadges'),
@@ -231,9 +434,9 @@ class NativeHosts(unittest.TestCase):
     def test_conversation_row_marks_use_the_host_and_condition_not_an_icon_name(self):
         android = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         for path, anchor, mark in (
-            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', '                if isMain {\n',
              'DirectionRowIndicator(tinted: selected)'),
-            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if let from {',
              'DirectionRowIndicator()'),
             (android, 'if (showDirectionMark) {', 'JIcon(extra, null)'),
             (ETS + 'components/AssistantChatMarks.ets', 'if (this.showDirectionBadges && this.isDirection)',

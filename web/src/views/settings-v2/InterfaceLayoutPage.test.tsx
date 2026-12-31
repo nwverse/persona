@@ -594,6 +594,7 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
       ["core/navigation.sidebar-agents-archives", "hidden"],
       ["core/navigation.sidebar-agents-mark-all-seen", "hidden"],
       ["core/navigation.sidebar-agents-snoozed", "hidden"],
+      ["core/navigation.sidebar-agents-hidden", "hidden"],
     ]);
     const sidebarFooterRegion = WORKBENCH_REGIONS.find((r) => r.id === "core/navigation.sidebar-footer")!;
     expect(sidebarFooterRegion.items.map((i) => [i.id, i.defaultVisibility])).toEqual([
@@ -2608,6 +2609,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The two opt-in roundtable actions and the result links in Messages (#18605) add three.
     // The per-chat context window presets and apply-global button (#41052) add two.
     // The question outline pinned above conversations (core/conversation.question-outline, #38708) adds one.
+    // Extension panels in a conversation's header (core/conversation.extension-panels) adds one.
     // Message reactions add one opt-in footer entry.
     // Unadopted core/usage.task-outcomes entries (7 existing and 9 review controls) ship hidden in WEB_UI_PLACEMENTS_RELEASED.
     // The Standard template (#44011) hides seventeen more on a wide window.
@@ -2616,7 +2618,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Per-turn referenced memories capsule (core/message.turn-memory, #45551) adds one opt-in hidden entry.
     // Decision custom reply image picker button (core/conversation.decision-reply-images, #45841) adds one opt-in hidden entry.
     // The Steps section of task detail (core/tasks.agent-steps, #49376) adds one opt-in hidden entry.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("87");
+    // A bot's other chats in the conversation header (core/conversation.bot-chats, #50239) starts hidden: 87 + 1 = 88.
+    // The opt-in direction to-do tree (core/navigation.conversation-direction-todo-tree, #45815) starts hidden: 88 + 1 = 89.
+    // The opt-in inline show-hidden-sessions toggle (core/navigation.sidebar-agents-hidden) starts hidden: 89 + 1 = 90.
+    // The opt-in per-computer work folder setting (core/devices.work-dir, #51147) starts hidden: 91 + 1 = 92.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("92");
     expect(host.querySelector('[data-vis-btn="core/agents.worktree-project-groups:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, decision reply images, Keep in Unread, Select, and Snooze are all opt-in.
@@ -2629,6 +2635,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-machine:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/navigation.conversation-create-direction:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-direction-todo-tree:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/composer.draft-preview:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.direction-handoff:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -2898,7 +2905,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(agentsPop).not.toBeNull();
     expect(agentsPop.dataset.popoverRegion).toBe("core/navigation.sidebar-agents");
-    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(10); // with the Snoozed section (#44352)
+    expect(agentsPop.querySelectorAll("[data-rpop-row]")).toHaveLength(11); // with Snoozed (#44352) and Show hidden sessions
 
     await act(async () => {
       agentsPop.querySelector<HTMLButtonElement>('[data-rpop-vis="core/navigation.sidebar-history:hidden"]')!.click();

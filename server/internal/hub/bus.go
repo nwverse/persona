@@ -190,6 +190,10 @@ type busConn struct {
 	// devicesHelloPending: number of in-flight managerHello calls on c that have accepted c into bus.current
 	// and are still preparing its initial devices config.
 	devicesHelloPending atomic.Int32
+	// helloReplyPending: number of in-flight managerHello calls on c whose reply has not been returned yet.
+	// While > 0, the manager's BusHub.request() is still blocked on waitHello, so reverse RPCs (such as
+	// extensions.hub_call for a cold look bundle) must not synchronously call back into c.
+	helloReplyPending atomic.Int32
 
 	// proofKey authenticates extension requests relayed by this connection.
 	proofKey string
@@ -501,8 +505,10 @@ func (h *Hub) managerHello(ctx context.Context, c *busConn, params json.RawMessa
 	helloPending := false
 	if c.ident.Role == bus.RoleManager {
 		c.devicesHelloPending.Add(1)
+		c.helloReplyPending.Add(1)
 		helloPending = true
 		defer func() {
+			c.helloReplyPending.Add(-1)
 			if helloPending {
 				c.devicesHelloPending.Add(-1)
 			}
@@ -1058,6 +1064,12 @@ func (h *Hub) busConnOf(id string) *busConn {
 	return c
 }
 
+// busHelloReplyPending reports whether identity id's current connection is still building its manager.hello reply.
+func (h *Hub) busHelloReplyPending(id string) bool {
+	c := h.busConnOf(id)
+	return c != nil && c.helloReplyPending.Load() > 0
+}
+
 // busRoster is who is connected now, by id.
 func (h *Hub) busRoster() []busPresence {
 	h.bus.mu.Lock()
@@ -1087,12 +1099,18 @@ func (h *Hub) defaultManagerFeaturesState() (id string, hello busPresence, onlin
 	if err != nil {
 		return "", busPresence{}, false, nil
 	}
+	hello, online, held = h.liveManagerHello(id)
+	return id, hello, online, held
+}
+
+// liveManagerHello is manager id's live hello, or the module flags held for it while it is away.
+func (h *Hub) liveManagerHello(id string) (hello busPresence, online bool, held []string) {
 	h.bus.mu.Lock()
 	defer h.bus.mu.Unlock()
 	if c := h.bus.current[id]; c != nil && !c.tokenRevoked.Load() {
-		return id, c.presence, true, nil
+		return c.presence, true, nil
 	}
-	return id, busPresence{}, false, h.bus.moduleHold.Active(id)
+	return busPresence{}, false, h.bus.moduleHold.Active(id)
 }
 
 // busManagersList returns the managers the hub has tokens for, and which of them are connected.

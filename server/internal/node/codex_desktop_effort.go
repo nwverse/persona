@@ -1,14 +1,23 @@
 package node
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,15 +28,6 @@ import (
 //
 // The levels offered are what the chat's model takes on the App's own codex (model/list), as for a thread on an
 // app-server (codex_effort.go); the phone's choice is shown until a turn starts after it, whose record then tells.
-
-// codexAppPick is the model and/or effort the phone set for a chat of the Codex App's next turn, and when.
-type codexAppPick struct {
-	model     string
-	modelAt   time.Time
-	effort    string
-	hasEffort bool
-	effortAt  time.Time
-}
 
 // codexAppModelsTTL: the App's model list is asked again after this long, in the background (the rows meanwhile offer
 // the list kept).
@@ -113,38 +113,111 @@ func (n *Node) codexAppEfforts(home, model string) []string {
 	return codexEffortLevels
 }
 
-// codexDesktopEffortRow lets the phone change the model and effort of a chat of the Codex App (setCodexDesktopSettings)
-// as on a thread of an app-server (codexEffortRow): capabilities.model, the levels its model takes, which the apps take
-// for effort without capabilities.modes (that would offer the permission mode too), and the model / effort its next turn
-// runs with — the phone's choice until a turn starts after it, else what the rollout's last turn ran with (m: its meta),
-// else what the App's database keeps for the chat (#6501).
-func (n *Node) codexDesktopEffortRow(s *proto.Session, src codexSource, m quickMeta) {
-	n.codexDesktopEffortRowIn(s, src, m, nil)
+func (n *Node) codexDesktopEffortRowIn(s *proto.Session, src codexSource, m quickMeta, pass *codexRound) {
+	if s.Capabilities != nil {
+		s.Capabilities.Model = proto.Bool(true)
+	}
+	app, p := pass.rolloutFacts().appThreads(src.home)[src.thread], n.codexAppPickOf(s.SessionID)
+	s.Model = cmp.Or(p.ModelSince(m.modelAt), s.Model, app.Model)
+	s.Efforts, s.Effort = n.codexAppEfforts(src.home, cmp.Or(s.Model, m.model)), ""
+	if len(s.Efforts) == 0 {
+		s.Efforts = nil
+		return
+	}
+	s.Effort = cmp.Or(m.effort, app.Effort)
+	if e, picked := p.EffortSince(m.effortAt); picked {
+		s.Effort = e
+	}
 }
 
-func (n *Node) codexDesktopEffortRowIn(s *proto.Session, src codexSource, m quickMeta, pass *codexListPass) {
-	n.cdxDriver().CodexDesktopEffortRowIn(s, toCdxSource(src), cdxQuickMeta(m), wrapCdxPass(pass))
-}
-
-func (n *Node) codexAppPickOf(id string) *codexAppPick {
+// codexAppPickOf is the phone's pick for the chat, zero without one.
+func (n *Node) codexAppPickOf(id string) modelpool.DesktopPick {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.modes[id].App; p != nil {
-		cp := *p
-		return &cp
-	}
-	return nil
+	pick, _ := n.settings.Desktop(id)
+	return pick
 }
 
 // codexDesktopModes is session.modes for a chat of the Codex App: its model and effort. Permission modes remain the
 // App's to change.
 func (n *Node) codexDesktopModes(ctx context.Context, id string, src codexSource, model, mode, effort string) error {
-	return n.cdxDriver().CodexDesktopModes(ctx, id, toCdxSource(src), model, mode, effort)
+	if mode != "" {
+		return fmt.Errorf("Codex 的会话在手机上只能改思考强度和模型，权限模式要在电脑上改")
+	}
+	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
+	if model == "" && effort == "" {
+		return nil
+	}
+	if _, _, err := n.codexOwner(id); err == nil {
+		return refusal("codex_read_only", "这个会话没有终端或启动器控制能力，请在原 app-server 中操作", nil)
+	} else if !errors.Is(err, errCodexNoOwner) {
+		return refusal("codex_read_only", err.Error(), nil)
+	}
+	var pending record.View
+	if n.state != nil {
+		if err := n.state.Loaded(ctx); err != nil {
+			return err
+		}
+		pending, _ = n.state.Get(id)
+	}
+	wanted := cmp.Or(effort, pending.DesktopPendingEffort())
+	if model != "" && effort == "" && pending.DesktopPendingEffort() != "" {
+		if meta, known := n.codexAppModelMeta(src.home, model); known && !slices.Contains(meta.Levels, pending.DesktopPendingEffort()) {
+			// Changing the model supersedes an initial effort that the new model cannot use, just as a normal model
+			// change reconciles the current effort. The UI may choose its new effort in a subsequent request.
+			wanted = codex.ReconcileEffort(effortsOf(meta))
+		}
+	}
+	// A partial change also resolves the rest of the original setup before acknowledging it. Otherwise the first
+	// message could replay older settings or reconcile its effort against a model the change never read back.
+	if err := n.setCodexDesktopSettings(ctx, id, src, cmp.Or(model, pending.DesktopPendingModel()), wanted); err != nil {
+		return err
+	}
+	if pending.DesktopPendingModel() != "" || pending.DesktopPendingEffort() != "" {
+		n.state.ConfirmDesktopPending(id, pending.DesktopPendingModel(), pending.DesktopPendingEffort())
+	}
+	return nil
 }
 
-// setCodexDesktopSettings sets the model and/or effort of the next turn of a chat of the Codex App, in the App window
-// that owns it (the App is asked to open it first, as for a message). It is set once the window reads it back; the
-// running turn, if any, goes on with its own.
+// setCodexDesktopSettings sets the model and/or effort of the next turn of a chat of the Codex App
+// (codexdesktop.Driver.SetSettings), and keeps what the window then has as the phone's choice.
 func (n *Node) setCodexDesktopSettings(ctx context.Context, id string, src codexSource, model, effort string) error {
-	return n.cdxDriver().SetCodexDesktopSettings(ctx, id, toCdxSource(src), model, effort)
+	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)
+	if model == "" && effort == "" {
+		return nil
+	}
+	if !codexdesktop.CodexDesktopBusAvailable(src.home) {
+		return codexdesktop.CodexDesktopUnavailable(ctx)
+	}
+	if model != "" && !proto.ValidModelID(model) {
+		return fmt.Errorf("invalid model %q", model)
+	}
+	m, app, prev := n.metaOf(id), codexAppThreads(src.home)[src.thread], n.codexAppPickOf(id)
+	curModel, curEffort, cleared := cmp.Or(prev.ModelSince(m.modelAt), m.model, app.Model), cmp.Or(m.effort, app.Effort), false
+	if e, picked := prev.EffortSince(m.effortAt); picked {
+		curEffort, cleared = e, e == ""
+	}
+	takesNone := false
+	if effort != "" {
+		levels := n.codexAppEfforts(src.home, cmp.Or(model, curModel))
+		if len(levels) == 0 {
+			return fmt.Errorf("这个会话的模型不支持设置思考强度")
+		}
+		if !slices.Contains(levels, effort) {
+			return fmt.Errorf("这个会话的模型不支持思考强度 %s（可选：%s）", effort, strings.Join(levels, " / "))
+		}
+	} else if meta, known := n.codexAppModelMeta(src.home, model); known {
+		if takesNone = len(meta.Levels) == 0; !takesNone && (cleared || curEffort != "" && !slices.Contains(meta.Levels, curEffort)) {
+			effort = codex.ReconcileEffort(effortsOf(meta))
+		}
+	}
+	read, err := n.cdxDriver().SetSettings(ctx, toCdxSource(src), model, effort)
+	if err != nil {
+		return err
+	}
+	n.mu.Lock()
+	n.settings.PickDesktop(id, model, cmp.Or(effort, read), takesNone, cleared, time.Now())
+	n.mu.Unlock()
+	n.notifyCodex()
+	return nil
 }

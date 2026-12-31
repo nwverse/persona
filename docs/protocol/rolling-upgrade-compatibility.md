@@ -172,6 +172,22 @@ read wins over that older response. Keep this compatibility path while older man
 
 The baseline `/api/v1/…` entry points, ordinary WebSocket `type` values and node/manager RPC methods are not renamed wholesale because of the product-name switch; new business capabilities still follow their own negotiation rules. The protocol version was not raised by this compatibility layer. Native identities such as registered Bundle IDs and system controls/Intents are recorded by the previous tracker's #6152 and the previous tracker's #6192; this checklist does not substitute server tests for their system-upgrade evidence.
 
+### First-party native control kernel (`persona_native`, PR1 + PR2)
+
+The first-party `Persona Input` control protocol is additive. The node protocol stays `Version = 2`, `MinVersion = 1`; the control contract is negotiated only through optional capabilities and optional status fields. The legacy pixel-scroll records (type 200) and the Phone Screen AX socket keep their existing bytes and Bundle ID/TCC identity; the new kernel uses a separate `--control` connection on the same private 0600 socket plus one-time token model.
+
+| Identifier | Old node | New node / hub behavior |
+| --- | --- | --- |
+| `persona_control_v1` | absent | Build-level capability announced by nodes that include the control kernel (same static negotiation style as `computer_inspect_v1`). The hub does not select `persona_native` from the cap alone: it additionally requires the latest `computer.status` to report `persona_control.available = true`. On macOS `available` reflects static node composition/assembly plus the presence of the Persona Input helper bundle (PR2); actual helper readiness is enforced per call (response correlation, `ok` refusal, transport failure and epoch reconnect). A missing assembly leaves `available` false; `auto` keeps `cua`/`lcu`, while an explicitly pinned `persona_native` fails closed. |
+| `persona_control_tree_v1` | absent | Available helper serves the trimmed AX semantic tree with stable refs, content `tree_revision` and added/removed/changed diffs. The hub routes `computer_state` to this tree; under `auto` it falls back to `computer.inspect` / legacy multi-hop reads on `unknown method` or a missing cap, while explicit `persona_native` fails closed. |
+| `persona_hid_arbiter_v1` | absent | Node enforces the single-writer lease, human-input preemption and safe key/button release when the helper is ready. Without the cap (or availability), the hub keeps external-driver backends and does not assume the 50 ms guarantee. |
+| `persona_batch_v1` | absent | PR2: the node validates and executes the typed bounded `proto.ControlBatch` DSL (`find`/`act`/`wait`/`assert`/`recover`, step/timeout caps, bound `approval_revision`/`lease_epoch`/`tree_revision`) and returns a deterministic per-step `ControlBatchReceipt`. Old nodes omit the cap and answer `unknown method`; `auto` keeps legacy paths and explicit `persona_native` fails closed. |
+| `computer.persona_control` status (`proto.Computer.persona_control`) | field omitted | Carries arbiter epochs/revision, `available`, cached hello-reported `accessibility` (`granted`/`missing`) and `diff_supported` (false in PR1 because Persona Input returns no frames). PR2 attaches it to `computer.status` results so `auto` can prefer the native kernel when available and status stays consistent across backends. Old clients ignore the optional field. |
+| `computer.call` backend `persona_native` | `unknown method` / old tool set | `persona_native` serves `tree` and `batch`; legacy `run_steps`/`run_script` stay on `cua`/`lcu`. Explicit `persona_native` is fail-closed: an unavailable helper, missing capability or unsupported tool returns an actionable error and never silently retries `cua`. `auto` prefers `persona_native` only for served tools when capable/available and falls back gracefully to `lcu`/`cua`; an announcing node that still answers `unknown method` under `auto` falls through to legacy reads. `open_lease` also carries optional `min_epoch`, ignored by older helpers, so a restarted helper realigns its epoch counter to the node's monotonic epoch. |
+| `computer.call` `batch` (`proto.PersonaControlRequest.batch` / `PersonaControlResult.batch`) | field ignored | PR2 additive typed DSL request/receipt fields. Both Go and Swift (`ControlProtocol.swift`) declare explicit snake_case `CodingKeys`; unknown fields stay ignored by older peers. |
+
+The control request/result fields (`proto.PersonaControlRequest`, `PersonaControlResult`) are all optional additions inside the existing `computer.call` JSON envelope; no existing field is renamed or removed. The helper result echoes the envelope `id` and `type=result`, so a node correlates every reply. Protected-app checks and the per-App approval gate remain hub-authoritative and are re-enforced on the node; approved secrets continue through the existing one-time fill ticket (with app/ref/count validation) and are never placed in model JSON or trace state.
+
 ### Local launchers (#4406)
 
 A managed launcher with `local: true` is the computer's own CLI: no gateway, no key (`docs/integrations/launchers.md` "This computer's CLI").
@@ -341,6 +357,18 @@ A working supervisor started with the legacy complete policy keeps that exact po
 
 A manager downgrade while a role-filtered supervisor is working is a deliberate compatibility limit, not a seamless policy switch. The older manager presents the legacy complete fingerprint, so the node keeps the running process and its policy unchanged and refuses that send as busy; existing supervision delivery retry waits for idle, while a direct follow-up can receive the busy response. Once idle, the older manager's complete policy can be accepted normally. The node's supervision-policy fingerprint and busy guard are not relaxed for this downgrade case.
 
+### Extension data kept on computers (#50017)
+
+`plugin.node.sync` gains the optional `retained`, and the `plugin.node.identity` reply the optional `owned_slots`. Neither announces a capability or raises a protocol floor. The manager binds every installation on nodes with `plugin.node.identity` (v0.10.1 on), where it bound only renamed ones before.
+
+| Pair | What happens |
+| --- | --- |
+| New manager and new node | Slots uninstalled with their data kept are in `installed` and in `retained`: packages go, `data` stays. |
+| New manager, older node | `data` stays because the slot is in `installed`. The node keeps the packages of a bound slot until it is updated. It does not say which slots have files, so an unbound slot is used by name, as before: if the computer missed both a removal and a new installation, that installation can read the removed files. |
+| Older manager, new node | An older manager lists only installed extensions, so its sync still deletes the data of an uninstalled one. Upgrade the manager to keep it. |
+| Installation made by an older manager | It has no `node_data_since`. Unbound files are taken as its own. Files bound to another installation stay, and the program is not started on them. |
+| Reinstall made by an older manager while the computer was away, then another by the new one | The data is counted from the older manager's reinstall, so files bound to an installation before that are emptied. |
+
 ### Assistant command-gate rules and invalidation (#18457)
 
 `assistant.gate_rules` is an optional manager-to-extension call. It adds no manifest or gate-file field and does not raise the node protocol floor. An older extension's `unknown_method` or `no_contribution` answer leaves its static gate unchanged. A new manager still sends the merged static and dynamic rules through the existing `assistant.lark` response, so an older node can consume them on its normal lazy refresh.
@@ -395,7 +423,7 @@ pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card fr
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
 sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
-(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools_shim.go`) — with safe fallback for
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/agentexec/codex/codexlivetools`) — with safe fallback for
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
@@ -1424,12 +1452,13 @@ main chat. The success reply carries an optional `still_running` (`TodoStillRunn
 
 ## Dedicated relay-later tables (`assistant_relay_later`, `assistant_relay_later_sends`, #22979)
 
-Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of the monolithic `settings` row (`assistant.relay`) into two additive manager tables (`assistant_relay_later` and `assistant_relay_later_sends`). The migration is expand-only and requires no client or wire change.
+Quiet relay queues (`Later`) and carry reservations (`LaterSends`) move out of the monolithic `settings` row (`assistant.relay`) into two additive manager tables (`assistant_relay_later` and `assistant_relay_later_sends`). It required no client or wire change.
 
 | Pair | Behavior |
 | --- | --- |
-| New manager upgrading an existing database | On first relay state load, any unconsumed `later` and `later_sends` entries still present in `settings['assistant.relay']` are imported idempotently (`ON CONFLICT DO NOTHING`) into the new tables before those legacy keys are cleared from `settings['assistant.relay']`. Empty or already-migrated databases perform no migration writes. |
-| Older manager reading a database after upgrade | `settings['assistant.relay']` remains a valid JSON object without `later` or `later_sends`; if an older manager briefly runs and writes new legacy entries back into `settings['assistant.relay']`, the next start of a newer manager re-imports them without loss. |
+| New manager, database last used by v0.10.1 or newer | Quiet messages are read from the two tables. What the setting itself still has under `later` or `later_sends` is not read, and is gone after the next save of the setting. |
+| New manager, database last used by a build from before the tables | The import of quiet messages from the setting is gone. No numbered release from before v0.10.1 had quiet messages; a development or preview build could have them only in the setting, for 7 days at most. Start any release from v0.10.1 on once before this one to keep them. |
+| Older manager from v0.10.1 on, reading a database after upgrade | It uses the same two tables. Their columns are unchanged. `legacy_key`, by which the import knew what it had written, is only not filled any more. |
 
 ## Conversation tray (`assistant_tray`, #25810)
 

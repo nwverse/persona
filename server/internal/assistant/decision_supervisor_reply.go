@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -84,16 +85,7 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 // supervisor conversation is never an active worker session, so ActiveTodoOf cannot find these;
 // the Supervision.Supervisor relationship is the reverse index.
 func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
-	s.todos.mu.RLock()
-	todos := make([]Todo, 0, len(s.todos.todos))
-	for _, t := range s.todos.todos {
-		if t.DoneAt != nil || t.Supervision == nil || t.Supervision.Supervisor != supervisorID ||
-			t.Supervision.State != reviewNeedsUser {
-			continue
-		}
-		todos = append(todos, *t)
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.decisionCandidates(supervisorID)
 	out := todos[:0]
 	for _, t := range todos {
 		a, ok := s.accept.Ask(t.ID)
@@ -110,6 +102,12 @@ func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
 		out = append(out, t)
 	}
 	return out
+}
+
+func (b *todoBook) decisionCandidates(supervisorID string) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DecisionCandidates(b.todos, supervisorID)
 }
 
 // supervisorOptionLabel matches a full option label only, never a lone letter. The Agent-chat
@@ -152,7 +150,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	defer turn.End()
 	defer s.endSupervisorSettle(key) // runs first: the entry goes under the action lock
 	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
+	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
 	// An active "Don't handle" hides this round: an option-shaped message in the supervisor
@@ -191,7 +189,7 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
+	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
 	// A hidden ("Don't handle") round stays hidden: free text must not pause or hand it back.
@@ -337,7 +335,7 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 	turn := s.accept.BeginTurn(id)
 	defer turn.End()
 	cur, ok := s.todoNow(id)
-	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != reviewNeedsUser {
+	if !ok || cur.DoneAt != nil || cur.Supervision == nil || cur.Supervision.State != todobook.ReviewNeedsUser {
 		return
 	}
 	// An active "Don't handle" hides this round: an option-shaped message in the supervisor

@@ -32,7 +32,7 @@ func TestInboxReplayRetainsEqualTimestampWithoutReplacingUnselectedMove(t *testi
 			h.Service.inbox.Hold()
 			h.Service.inbox.look().Items()[prior.ID] = prior
 			h.Service.inbox.Release()
-			if failed := h.Service.inbox.Save(ctx, []*record.InboxItem{prior}); len(failed) != 0 {
+			if failed := h.Service.inbox.Save(ctx, h.Service.inbox.inboxRefs([]*record.InboxItem{prior})); len(failed) != 0 {
 				t.Fatalf("could not save original item: %v", failed)
 			}
 			before, err := json.Marshal(prior)
@@ -42,7 +42,7 @@ func TestInboxReplayRetainsEqualTimestampWithoutReplacingUnselectedMove(t *testi
 			thing := replayWriteFailureThing(thread, "om_recovered", "mention", connector.TierAction)
 			thing.At, thing.Context = at, "Selected activity at the same source timestamp"
 			round := assistantwire.InboxRound{Replay: true,
-				Sources: []assistantwire.InboxSource{{ID: "larkcli", Name: "Recovered source", Things: []connector.InboxThing{thing}}},
+				Sources: []assistantwire.InboxSource{{ID: "larkcli", Trusted: true, Name: "Recovered source", Things: []connector.InboxThing{thing}}},
 			}
 			id := replayWriteFailureItemID(thing)
 			for attempt := 0; attempt < 2; attempt++ {
@@ -110,7 +110,7 @@ func TestInboxReplayClosedSelectionNeverHandsOffOrStartsAgent(t *testing.T) {
 			item.Suggestion = &record.InboxSuggestion{}
 			item.Agent = &record.InboxAgent{State: record.AgentQueued, Of: "om_previous"}
 			h.Service.inbox.Release()
-			if failed := h.Service.inbox.Save(ctx, []*record.InboxItem{item}); len(failed) != 0 {
+			if failed := h.Service.inbox.Save(ctx, h.Service.inbox.inboxRefs([]*record.InboxItem{item})); len(failed) != 0 {
 				t.Fatalf("could not save closed item: %v", failed)
 			}
 			before, err := json.Marshal(item)
@@ -131,7 +131,7 @@ func TestInboxReplayClosedSelectionNeverHandsOffOrStartsAgent(t *testing.T) {
 			})
 			h.Service.inbox.handing.Lock()
 			h.Service.inbox.handing.Unlock()
-			h.Service.forwardLarkMentions(ctx, item.ID, readyID)
+			h.Service.forwardBotMentions(ctx, item.ID, readyID)
 			h.Service.inbox.Hold()
 			after, err := json.Marshal(item)
 			h.Service.inbox.Release()

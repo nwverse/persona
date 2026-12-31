@@ -107,7 +107,7 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScopeLegacySche
 	h.Service.inbox.look().Items()[member.ID] = member
 	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.Merge([]*record.InboxItem{old, newer}, time.Now())
-	if survivor != newer {
+	if survivor != h.Service.inboxRef(newer) {
 		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}
@@ -139,7 +139,7 @@ func TestInboxReplyPolicyCollectionFollowMergedAppliesBothMembersNewestFirst(t *
 	changed := h.Service.inbox.bare().ApplyConnector("synthetic", "Synthetic", []connector.InboxThing{
 		{Thread: "new-member", Last: "new-1", At: base.Add(2 * time.Minute), Context: "Restricted newest member update"},
 		{Thread: "old-member", Last: "old-1", At: base.Add(time.Minute), Context: "Restricted older member update"},
-	}, time.Now())
+	}, time.Now(), false)
 	h.Service.inbox.FollowMerged(changed, time.Now())
 	h.Service.inbox.Release()
 	if survivor.Count != 3 || !survivor.UpdatedAt.Equal(base.Add(2*time.Minute)) {
@@ -253,7 +253,7 @@ func TestInboxReplyPolicyRemergeUndoPreUpgradeSurvivorKeepsMemberScope(t *testin
 	h.Service.inbox.look().Items()[member.ID] = member
 	h.Service.inbox.look().Items()[newer.ID] = newer
 	survivor, _ := h.Service.inbox.Merge([]*record.InboxItem{old, newer}, time.Now())
-	if survivor != newer {
+	if survivor != h.Service.inboxRef(newer) {
 		h.Service.inbox.Release()
 		t.Fatalf("remerge survivor = %+v, want newer row", survivor)
 	}

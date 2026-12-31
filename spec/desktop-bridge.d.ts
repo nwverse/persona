@@ -256,6 +256,55 @@ export type DesktopKnownHubEntry =
   | { readonly url: string; readonly name?: string; readonly label?: string; readonly added?: number }
   | { readonly removed: string; readonly at: number };
 
+export interface DesktopMeshHubReport {
+  readonly hubId: string;
+  readonly name?: string;
+  readonly online: boolean;
+  readonly self: boolean;
+  readonly center: boolean;
+  readonly endpoints: readonly string[];
+  readonly tlsPort?: number;
+  readonly fp?: string;
+  readonly fpNext?: string;
+}
+export interface DesktopHubSessionReport {
+  readonly hubId: string;
+  readonly hubName?: string;
+  readonly endpoints: readonly string[];
+  readonly tlsPort?: number;
+  readonly fp?: string;
+  readonly fpNext?: string;
+  readonly mesh: readonly DesktopMeshHubReport[];
+  readonly deviceToken?: string;
+}
+export interface DesktopPairHubOptions {
+  readonly label?: string;
+  readonly knownHubs?: readonly DesktopKnownHubEntry[];
+}
+export interface DesktopHubGroupAddress {
+  readonly url: string;
+  readonly source: "paired" | "manual" | "mesh";
+  readonly enabled: boolean;
+  readonly online: boolean;
+  readonly inUse: boolean;
+  readonly member?: boolean;
+  readonly memberName?: string;
+}
+export interface DesktopHubGroup {
+  readonly url: string;
+  readonly hubId?: string;
+  readonly hubName?: string;
+  readonly current: boolean;
+  readonly activeUrl?: string;
+  readonly members: number;
+  readonly addresses: readonly DesktopHubGroupAddress[];
+}
+
+export interface DesktopOpenExternalResult {
+  readonly ok: boolean;
+  readonly error?: "invalid" | "denied" | "unavailable" | "failed";
+}
+
 export interface DesktopBridge {
   /** Counts for retained Hubs, keyed by normalized Hub base address. Absent in older version-1 shells. */
   hubBadges?(): Readonly<Record<string, number>>;
@@ -268,6 +317,12 @@ export interface DesktopBridge {
   onHubRostersChange?(callback: (rosters: readonly DesktopHubRosterEntry[]) => void): () => void;
   onSelectManager?(callback: (managerId: string) => void): () => void;
   syncKnownHubs?(entries: readonly DesktopKnownHubEntry[]): void;
+  reportHubSession?(report: DesktopHubSessionReport): void;
+  takeHubSignIn?(): Promise<string | undefined>;
+  forgetHubSignIn?(rejectedToken?: string): Promise<void>;
+  pairHub?(link: string, options?: DesktopPairHubOptions): Promise<DesktopSwitchHubResult>;
+  hubGroups?(): readonly DesktopHubGroup[];
+  onHubGroupsChange?(callback: (groups: readonly DesktopHubGroup[]) => void): () => void;
   dictationSupported?(): boolean;
   startDictation?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopDictationErrorCode }>;
   stopDictation?(): void;
@@ -285,6 +340,8 @@ export interface DesktopBridge {
   readonly deviceName: string;
   /** Triggered from the macOS View menu to locate the active conversation in the sidebar. Absent in older shells. */
   onLocateInSidebar?(callback: () => void): () => void;
+  /** Called on macOS when Cmd+W is pressed in the main Hub window; return true if an in-page pane was closed. Absent in older shells. */
+  onCloseRequest?(callback: () => boolean): () => void;
   notificationPermission(): string;
   setBadge(count: number): void;
   /** false keeps the existing browser notification fallback. */
@@ -298,6 +355,8 @@ export interface DesktopBridge {
   getLaunchAtLogin(): Promise<DesktopLaunchAtLogin>;
   /** Opens the shell-owned local options window. Older shells omit this additive capability. */
   openLocalSettings?(): void;
+  /** Opens a validated http(s) URL in the system browser. Older shells omit this additive capability. */
+  openExternalURL?(url: string): Promise<DesktopOpenExternalResult>;
   /** The notch island (#7669); absent in shells before it. */
   getIsland?(): Promise<DesktopIsland>;
   setIslandEnabled?(enabled: boolean): Promise<DesktopIsland>;

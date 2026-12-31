@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agytest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,8 +53,8 @@ func TestPreparedClearClaudeFirstInputAfterNodeRestart(t *testing.T) {
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	t.Cleanup(n.stopAllAssistants)
-	state, _ := f.n.state.get(id)
-	n.state.merge(map[string]sessionState{id: state})
+	state, _ := recordtest.Get(f.n.state, id)
+	recordtest.Load(n.state, map[string]recordtest.Row{id: state})
 	raw, err := sendPreparedClear(t, n, id, true)
 	if err != nil || !strings.Contains(string(raw), id) {
 		t.Fatalf("first Claude input after restart: %s, %v", raw, err)
@@ -99,8 +101,8 @@ func TestPreparedClearCodexKeepsIDOrRefusesMissingThread(t *testing.T) {
 			cold.configureCodex(proto.CodexConfig{LegacyHome: source.home})
 			withFakeHub(t, cold)
 			t.Cleanup(cold.stopAllAssistants)
-			state, _ := n.state.get(id)
-			cold.state.merge(map[string]sessionState{id: state})
+			state, _ := recordtest.Get(n.state, id)
+			recordtest.Load(cold.state, map[string]recordtest.Row{id: state})
 			if missing {
 				if err := os.Remove(source.path); err != nil {
 					t.Fatal(err)
@@ -130,6 +132,20 @@ func TestPreparedClearCodexKeepsIDOrRefusesMissingThread(t *testing.T) {
 	}
 }
 
+func TestWorkspaceAgyEmptyPreparation(t *testing.T) {
+	n, hub := runtimeNode(t)
+	assistantHub(hub)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["launcher"], hello["agent"] = "agy", "agy", "agy"
+	host := dialRuntime(t, n, hello)
+	agytest.CheckWorkspace(t, n.home, host.got, func(method string, p any) (json.RawMessage, error) { return nodeCall(t, n, method, p) }, func() {
+		h := n.assistantRuntime("agy")
+		h.mu.Lock()
+		h.localAgy = true
+		h.mu.Unlock()
+	}, func(answer func(string, json.RawMessage) (any, error)) { host.answer = answer })
+}
+
 func TestPreparedClearAgyKeepsPolicyOnFirstInputAfterNodeRestart(t *testing.T) {
 	n, hub := runtimeNode(t)
 	assistantHub(hub)
@@ -139,25 +155,13 @@ func TestPreparedClearAgyKeepsPolicyOnFirstInputAfterNodeRestart(t *testing.T) {
 	host := dialRuntime(t, n, hello)
 	cwd := t.TempDir()
 	row := proto.Session{SessionID: "agy-01a19300-7e92-7073-9bb8-d2ad3126f328", Cwd: cwd, Status: proto.StatusIdle, PermissionMode: "plan"}
-	host.answer = func(method string, _ json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": row}, nil
-		}
-		return map[string]bool{"ok": true}, nil
-	}
+	host.answer = agytest.AnswerSession(row)
 	id := prepareClearSegment(t, n, "agy", cwd, "gemini-test")
-	starts := host.got("session.start")
-	if id != row.SessionID || len(starts) != 1 || len(host.got("session.send")) != 0 {
-		t.Fatalf("agy did not allocate one empty segment: %s", id)
-	}
-	start := string(starts[0])
-	if !strings.Contains(start, `"model":"gemini-test"`) || !strings.Contains(start, `"permission_mode":"plan"`) || !strings.Contains(start, "Follow this direction's policy.") || strings.Contains(start, "This is old context.") {
-		t.Fatalf("agy start options: %s", start)
-	}
+	agytest.CheckPrepared(t, host.got, id, row.SessionID)
 	cold, coldHub := runtimeNode(t)
 	assistantHub(coldHub)
-	state, _ := n.state.get(id)
-	cold.state.merge(map[string]sessionState{id: state})
+	state, _ := recordtest.Get(n.state, id)
+	recordtest.Load(cold.state, map[string]recordtest.Row{id: state})
 	reconnected := dialRuntime(t, cold, hello)
 	if err := reconnected.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{row}}); err != nil {
 		t.Fatal(err)
@@ -166,14 +170,7 @@ func TestPreparedClearAgyKeepsPolicyOnFirstInputAfterNodeRestart(t *testing.T) {
 		return listed(t, cold)[id].SessionID == id
 	})
 	raw, err := sendPreparedClear(t, cold, id, true)
-	sends := reconnected.got("session.send")
-	if err != nil || !strings.Contains(string(raw), id) || len(sends) != 1 || len(reconnected.got("session.start")) != 0 {
-		t.Fatalf("first agy input after restart: %s, %v, %d sends", raw, err, len(sends))
-	}
-	send := string(sends[0])
-	if !strings.Contains(send, "First real input.") || !strings.Contains(send, "Follow this direction's policy.") || strings.Contains(send, "This is old context.") {
-		t.Fatalf("agy first input: %s", send)
-	}
+	agytest.CheckResumed(t, reconnected.got, id, raw, err)
 }
 
 func TestPreparedClearRefusesRuntimeWithoutRolePolicy(t *testing.T) {

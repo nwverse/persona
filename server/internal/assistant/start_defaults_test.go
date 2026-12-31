@@ -18,8 +18,10 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -1130,13 +1132,13 @@ func TestCodexTerminalFallbackNotedOnTaskOnly(t *testing.T) {
 		{name: "default", permission: "default", starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 		{name: "plan", permission: "plan", starts: 1},
 		{name: "bypassPermissions", permission: "bypassPermissions", starts: 1, fallback: proto.CodexFallbackAnnounced},
-		{name: "read-only sandbox", readonly: true, readonlyMode: readonlySandbox, starts: 1},
+		{name: "read-only sandbox", readonly: true, readonlyMode: permissions.ReadonlySandbox, starts: 1},
 		// Instructions only: the launcher's own approval policy stays, so Codex can still ask.
-		{name: "read-only prompt", readonly: true, readonlyMode: readonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
+		{name: "read-only prompt", readonly: true, readonlyMode: permissions.ReadonlyPrompt, starts: 2, notes: 1, fallback: proto.CodexFallbackAnnounced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			setSettings(t, s, func(v *Settings) { v.ReadonlyMode = tc.readonlyMode })
+			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.With(v.Permissions, "readonly_mode", tc.readonlyMode) })
 			note := i18n.T(s.lang(t.Context()), taskapp.CodexRouteNoticeKey)
 			codexFallsBack(f, nil)
 			task := defaultsTask()
@@ -1306,8 +1308,8 @@ func TestCodexFallbackKeepsAgentResult(t *testing.T) {
 	assertSnapshot(progress)
 	f.sessions["box"][0].State = proto.StateUnread
 	todo, _ = s.todoNow(todo.ID)
-	todo.Supervision.State = reviewUserCheck
-	todo.Supervision.Reviews = []TaskReview{{At: replyAt, Verdict: reviewAccepted, UserCheck: true}}
+	todo.Supervision.State = todobook.ReviewUserCheck
+	todo.Supervision.Reviews = []TaskReview{{At: replyAt, Verdict: todobook.ReviewAccepted, UserCheck: true}}
 	putTodo(s, todo)
 	assertSnapshot("")
 

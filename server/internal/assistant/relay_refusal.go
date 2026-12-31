@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"slices"
@@ -157,9 +158,13 @@ func (s *Service) relayRefused(machine, to string, head *relayMsg, err error) (s
 		return false, nil
 	case msg.Tool == chatReplyTool:
 		// The chat's later batches wait the gap as after one that went in, and the owner is pushed once for this
-		if !s.chatReplyRefused(to, msg) {
-			what = "it leaves the queue; the owner was told of an earlier chat reply"
-			return false, nil
+		s.chatReplyRefused(to, msg)
+		return false, func(ctx context.Context) {
+			if s.chatReplyRefusalDue(to) {
+				push(ctx)
+			} else {
+				s.logf("relay chat_reply to %s: the owner was told of an earlier chat reply", short(to))
+			}
 		}
 	}
 	// Persona's own notices: a quiet task's other notices, a task's end, a spawned conversation's notice, a chat's
@@ -256,7 +261,7 @@ func (s *Service) refused(ctx context.Context, machine, id string) bool {
 	return ok && s.refusedRow(machine, c)
 }
 func (s *Service) refusedRow(machine string, c proto.Session) bool {
-	c.TurnErrorCode = sessionTurnErrorCode(c)
+	c.TurnErrorCode = models.SessionTurnErrorCode(c)
 	return safetyrefusal.Refused(c) && (c.Assistant || s.listedAssistant(machine, c.SessionID))
 }
 
@@ -387,7 +392,7 @@ func (s *Service) quietNoticeRefused(ctx context.Context, msg relayMsg) {
 					return
 				}
 			}
-			s.notifyInteraction(s.withTask(ix), s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
+			s.notifyInteractionAt(s.withTask(ix), s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), "", "", "")
 		}
 	case "failed":
 		machine, reason := "", ""

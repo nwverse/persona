@@ -21,10 +21,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	artifactowner "github.com/nwverse/persona/server/internal/hub/artifacts"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
@@ -92,10 +95,8 @@ type Hub struct {
 	testAfterFinishAppend func()
 	testAfterFinishRefuse func()
 	clientOps             clientOpsWake
-	codexPendingMu        sync.Mutex
-	codexPending          map[string]*codexSaveEntry
-	looksGoneMu           sync.Mutex
-	looksGonePending      []string
+	codexQueue            codexinventory.Queue
+	looksGoneState        personas.LooksGone[lookView]
 	assistantProfileSave  assistantProfileSaveState
 	logger                *log.Logger
 	traffic               trafficLog // privacy-safe minute counters, flushed to the journal
@@ -178,6 +179,7 @@ type Hub struct {
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
 	deltas              map[[2]string]string
+	deltaItems          map[[2]string]string
 	ttft                hubttft.Tracker
 	sessionCache        sessioncache.Cache
 	phoneTools          map[string]db.PhoneToolRegistration
@@ -223,17 +225,17 @@ type Hub struct {
 	apps       clientApps  // the apps' versions as they last said (client_apps.go)
 	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
 
-	secret         secretState                         // secretkey.go
-	devtok         devTokens                           // device token lookups (devicetokens.go)
-	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
-	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	shareIngress   shareIngress                        // anonymous admission limits; no sharing business state
-	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
-	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
-	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)
-	public         publicState                         // TLS identity, listener and advertised addresses (public.go)
-	sends          sendLog                             // messages being / just sent, by client_msg_id (send.go)
-	fresh          freshStarts                         // agents started for a todo without a prompt, until their first message (assistant_todos.go)
+	secret          secretState                         // secretkey.go
+	devtok          devTokens                           // device token lookups (devicetokens.go)
+	readonlyMu      sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
+	viewLinks       viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
+	sharingService  atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
+	review          reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
+	artifactService *artifactowner.Service
+	artifactOnce    sync.Once   // published artifact owner and runtime state (hub/artifacts)
+	public          publicState // TLS identity, listener and advertised addresses (public.go)
+	sends           sendLog     // messages being / just sent, by client_msg_id (send.go)
+	fresh           freshStarts // agents started for a todo without a prompt, until their first message (assistant_todos.go)
 	// ext is what the hub keeps of the extensions, connectors and bots, the manager's (extensions_link.go).
 	ext   extLink
 	admin adminState // the admin UI (admin.go, docs/operations/admin.md)
@@ -377,7 +379,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		return err // before anything starts that could reach past the private network
 	}
-	if err := cfg.checkArtifacts(); err != nil {
+	if err := artifactowner.ValidateConfig(cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
 	h.upd = newUpdater(h)
@@ -457,7 +459,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
 	h.push.web.revoked = h.devtok.devices.Revoked
-	h.push.web.drQuarantined = h.drQuarantined
+	h.push.web.drQuarantined = h.admin.dr.Quarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
 	h.push.desktopOpen = h.desktopOpen
@@ -472,11 +474,11 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		h.phoneToolsChanged()
 	} // a phone that takes MCP forms by push (fleet_link.go)
 	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
-	h.push.drQuarantined = h.drQuarantined
+	h.push.drQuarantined = h.admin.dr.Quarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
-	h.loadArtifactPause(ctx)
-	go h.artifactsMaintenanceLoop(ctx)
+	h.artifactOwner().LoadPause(ctx)
+	go h.artifactOwner().MaintenanceLoop(ctx)
 	// The machines are the manager's to connect (devices_link.go); until it reports them they show as before a
 	// restart (what it handed over), before the assistant's process starts and takes that hand-over.
 	h.loadMachineTrust(ctx)          // before the manager connects them and the assistant asks (machine_trust.go)

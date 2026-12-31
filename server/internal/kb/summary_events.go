@@ -120,7 +120,11 @@ func (e *Engine) RepublishProjectSummary(id string) (slug, status string, err er
 		return "", "", ErrNotFound
 	}
 	slug = project.Slug
-	s := e.Store
+	return e.Store.republishProjectSummary(slug, fileTime{})
+}
+
+// The owner command and background refresh both hold applyMu. Only refresh supplies a file stamp.
+func (s *Store) republishProjectSummary(slug string, stamp fileTime) (string, string, error) {
 	if !s.recordEvents() {
 		return slug, SummaryRepublishDisabled, nil
 	}
@@ -134,13 +138,16 @@ func (e *Engine) RepublishProjectSummary(id string) (slug, status string, err er
 	if !ok {
 		return slug, "", ErrNotFound
 	}
-	if !current.Live() || current.Status == "ignored" || current.referenceOnly() || current.LocalOnly ||
-		len(current.SensitiveCategories) != 0 {
+	if current.Slug != slug || !eligibleProjectSummary(current) {
 		return slug, "", ErrInvalidProjectSource
 	}
 	material, err := s.readSummaryLocked("project:" + slug)
 	if err != nil {
 		return slug, "", err
+	}
+	if stamp.ok && (material.Ref.ObservedAt.UnixNano() != stamp.mod || int64(len(material.Content)) != stamp.size ||
+		statFile(s.path(KindProject, slug, "summary.md")) != stamp) {
+		return slug, "", nil // Changed during the read. Retry on a later pass.
 	}
 	if material.Ref.SourceID == "" || strings.TrimSpace(material.Content) == "" {
 		return slug, SummaryRepublishEmpty, nil
@@ -151,6 +158,17 @@ func (e *Engine) RepublishProjectSummary(id string) (slug, status string, err er
 	}
 	if exists {
 		return slug, SummaryRepublishExisting, nil
+	}
+	if stamp.ok {
+		// A touch changes the revision even when the latest published bytes are identical.
+		last, err := s.lastSummary(material.Ref.SourceID)
+		if err != nil {
+			return slug, "", err
+		}
+		if last.SourceEpoch == material.Ref.SourceEpoch && last.Digest == material.Ref.Digest &&
+			!strings.HasPrefix(string(last.SourceRevision), "withdraw-") {
+			return slug, SummaryRepublishExisting, nil
+		}
 	}
 	if err := s.publishSummaryRef(material.Ref); err != nil {
 		return slug, "", err
@@ -425,30 +443,6 @@ func visitCurrentDecisions(p *Project, rows []ProjectMemoryRecord, visit func(st
 		}
 	}
 	return nil
-}
-
-// HasProjectEvidence covers projects with published decisions or timeline entries but no summary.
-func (s *Store) HasProjectEvidence(slug string) bool {
-	if strings.TrimSpace(s.Summary(KindProject, slug)) != "" {
-		return true
-	}
-	s.metaMu.Lock()
-	defer s.metaMu.Unlock()
-	if m, err := s.projectLogMaterialLocked(slug, "", ""); err == nil && m.Ref.SourceID != "" {
-		if known, err := s.matchSourceRef(m.Ref, true); err == nil && known {
-			return true
-		}
-	}
-	found := false
-	err := s.visitDecisionsLocked(slug, func(_ string, m kbwire.RetainMaterial) error {
-		if !found {
-			known, err := s.hasSourceRef(m.Ref)
-			found = known && err == nil
-			return err
-		}
-		return nil
-	})
-	return err == nil && found
 }
 
 func (s *Store) hiddenSummaryLink(kind, id string) bool {

@@ -65,7 +65,7 @@ func main() {
 func program(client *http.Client) ext.Program {
 	var about struct{ Version string }
 	_ = json.Unmarshal(manifest, &about)
-	e := &engine{mu: &sync.RWMutex{}}
+	e := &engine{mu: &sync.RWMutex{}, recalls: &heldRecalls{}}
 	return ext.Program{
 		ID: extensionID, Version: about.Version, Manifest: manifest,
 		Init: func(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
@@ -108,6 +108,13 @@ func program(client *http.Client) ext.Program {
 			}
 			e.mu.Lock()
 			prevClient := e.client
+			if e.conversations != nil {
+				e.conversations.cancel()
+				e.conversations = nil
+			}
+			if nextClient != nil && slices.Contains(in.Granted.Hub, "assistant.read") && key == "" {
+				e.conversations = startConversations(ctx, cfg, nextClient.base, nextDir, hub)
+			}
 			e.cfg = cfg
 			e.dir = nextDir
 			e.client = nextClient

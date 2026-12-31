@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 )
@@ -93,6 +94,9 @@ type Fold struct {
 	// BotHome marks a bot's open Home Chat (Session.bot.home == true, #42034) so Counts can report BotHomes in the
 	// same shape without growing Item past its allocation size class.
 	BotHome bool
+	// Lead puts the item before those with a lower one, however recent they are, in a view of one provider's items alone
+	// (Options.Provider, or a single one of Providers). Every other view keeps to the time.
+	Lead uint8
 	// UnreadDisplay contains the list-only representations for older clients
 	// when the selected Unread group differs from actual origin.
 	UnreadDisplay *UnreadDisplay
@@ -179,6 +183,14 @@ func (v *Item) listedInAgents() bool { return v.Fold != nil && v.Fold.ListedInAg
 func (v *Item) hiddenInAgents() bool { return v.Fold != nil && v.Fold.HiddenInAgents }
 
 func (v *Item) botHome() bool { return v.Fold != nil && v.Fold.BotHome }
+
+// lead is how far ahead of the others e's item goes: a removal has no item, and no place to keep.
+func (e event) lead() uint8 {
+	if e.value == nil || e.value.item.Fold == nil {
+		return 0
+	}
+	return e.value.item.Fold.Lead
+}
 
 // todo is the open to-do v is on ("" for none).
 func (v *Item) todo() string {
@@ -356,6 +368,8 @@ type filters struct {
 	// spells the authorization allowlist: filters stay comparable.
 	Places, Spaces, Providers, AllowedMachines                                                         string
 	Roots, CrossMachineHierarchy, NoPrivate, IncludeHidden, IncludeArchived, AgentsOnly, ProjectUnread bool
+	// Leads: the view is of one provider's items, which Fold.Lead orders.
+	Leads bool
 }
 
 type binding struct {
@@ -419,6 +433,7 @@ type Index struct {
 	cacheClock     uint64
 	snapshots      map[string]*snapshot
 	snapshotOrder  []string
+	withheld       map[string]map[string]bool // by source, the items no page may have (Withhold)
 	// undecoded counts the current records without a search document: a search with none to decode lists none
 	// (decodeSearchDocuments).
 	undecoded int
@@ -546,6 +561,7 @@ func (i *Index) ReplaceOwned(source, owner string, items []Item) {
 	}
 	// Do not retain historical views except bounded cursor snapshots.
 	i.cache = make(map[cacheKey]*cacheEntry)
+	i.endWithheld(source)
 }
 
 // sameItem is reflect.DeepEqual(*a, *b) without walking what is plainly the same: the attributes compared as values,
@@ -586,6 +602,39 @@ func (i *Index) Items(ids []string) []Item {
 		}
 	}
 	return out
+}
+
+// Withhold has ids be all the items of source that no page may have from now on. A cursor into a result that has one ends, as when its time
+// is over, and so does one given while the source still has the item: once a batch without it comes. An item outside the index, as a
+// search in the archive has, counts too. Every other cursor goes on.
+func (i *Index) Withhold(source string, ids []string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	delete(i.withheld, source)
+	if len(ids) == 0 {
+		return
+	}
+	if i.withheld == nil {
+		i.withheld = map[string]map[string]bool{}
+	}
+	i.withheld[source] = make(map[string]bool, len(ids))
+	for _, id := range ids {
+		i.withheld[source][id] = true
+	}
+	i.endWithheld(source)
+}
+
+func (i *Index) endWithheld(source string) {
+	withheld := i.withheld[source]
+	if len(withheld) == 0 {
+		return
+	}
+	for _, s := range i.snapshots {
+		s.ended = s.ended || slices.ContainsFunc(s.result.events, func(e event) bool {
+			// A side session's hit is in the row it folds under, with its words as the evidence.
+			return withheld[e.id] || e.value != nil && withheld[ListID(e.value.item.Machine, s.result.searchHits[e.id].HitSessionID)]
+		})
+	}
 }
 
 // EndCursors ends every cursor given so far, as when its time is over: what its next page holds is not to be read any more.

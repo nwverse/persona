@@ -1,4 +1,5 @@
 {
+  "schema_header_secret": "Enter credentials in the secret field. Remove credential headers from the extra headers.",
   "exclusive_conflict": "Multiple extensions would provide {point} ({ids}). Keep only one enabled. Restart after resolving a startup conflict.",
   "direct_usage_needs_url": "Save an HTTPS address for the direct usage source before setting its key.",
   "no_auth": "no sign-in",
@@ -129,6 +130,7 @@
   "git_timeout": "Timed out",
   "market_warning": "The extension market has a warning",
   "sandbox_checking": "The sandbox check is still running",
+  "sandbox_required": "This extension needs a sandbox. Turn the sandbox back on in the extension settings to continue.",
   "sandbox_unavailable": "The sandbox is unavailable",
   "settings_moved": "The settings changed while this was being checked. Nothing was saved; try again",
   "pending_permissions": "Approve this extension's new permissions on the computer running the Persona server (personad extension upgrade <id> --approve-builtin) before using or changing it",

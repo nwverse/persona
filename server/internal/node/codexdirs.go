@@ -14,7 +14,7 @@ import (
 // installation, SQLite/rollout indexing, remote attachment and session listing. The node's own default home
 // (~/.codex / LegacyHome) is never blocked.
 
-func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string) {
+func (n *Node) defaultCodexHomesLocked(pass *listFS) (def, legacy string) {
 	def = canonicalCodexHomeIn(n.codexHome(), n.home, pass)
 	if n.codices != nil {
 		legacy = n.codices.config.LegacyHome
@@ -22,7 +22,7 @@ func (n *Node) defaultCodexHomesLocked(pass *codexListPass) (def, legacy string)
 	return def, legacy
 }
 
-func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedBy(raw, canon, def, legacy string, patterns []string, pass *listFS) bool {
 	return codexhome.NewHomeBlocker(n.home, func() string {
 		return realHome(n.home)
 	}, func(raw string) string {
@@ -38,7 +38,7 @@ func (n *Node) codexDirBlockedLocked(home string) bool {
 	return n.codexDirBlockedWith(home, n.codices.config.LegacyHome, n.codices.blockedDirs, nil)
 }
 
-func (n *Node) codexDirBlockedWith(home, legacy string, patterns []string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedWith(home, legacy string, patterns []string, pass *listFS) bool {
 	if len(patterns) == 0 {
 		return false
 	}
@@ -46,14 +46,9 @@ func (n *Node) codexDirBlockedWith(home, legacy string, patterns []string, pass 
 	return n.codexDirBlockedBy(home, canonicalCodexHomeIn(home, n.home, pass), def, legacy, patterns, pass)
 }
 
-// codexDirBlocked reports whether home matches any blocked Codex directory pattern. The default home is never blocked.
-func (n *Node) codexDirBlocked(home string) bool {
-	return n.codexDirBlockedIn(home, nil)
-}
-
 // The default home's canonical path is shared with the pass's other path lookups. The blocklist and legacy home
 // are still read from the registry so a configuration update is visible during a rebuild.
-func (n *Node) codexDirBlockedIn(home string, pass *codexListPass) bool {
+func (n *Node) codexDirBlockedIn(home string, pass *listFS) bool {
 	if n == nil || n.codices == nil {
 		return false
 	}
@@ -115,6 +110,9 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		r.retryBook.Forget(id)
 		delete(r.config.Joined, id)
 	}
+	if r.exits != nil {
+		r.exits.Prune(shouldRemove, serverIDs)
+	}
 	for sid, inst := range r.config.Joined {
 		if serverIDs[inst] {
 			delete(r.config.Joined, sid)
@@ -127,6 +125,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		homes = append(homes, src.home)
 		delete(r.threads, id)
 		delete(r.lastRows, id)
+		delete(r.lastPaneRows, id)
 		delete(r.liveRollouts, id)
 		delete(r.liveEndpoints, id)
 		delete(r.liveCanQuit, id)
@@ -153,6 +152,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		}
 		homes = append(homes, c.spec.Home)
 		closed = append(closed, c)
+		c.queues.Retire()
 		delete(r.remotes, id)
 		r.retryBook.Forget(id)
 		delete(r.remoteDiags, c.spec.Endpoint)

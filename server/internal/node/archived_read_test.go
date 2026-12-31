@@ -248,9 +248,9 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 }
 
 func TestNormalizeRuntimeRowsArchivedDoneBecomesIdle(t *testing.T) {
-	h := &runtimeConn{
+	h := saidHello(&runtimeConn{
 		hello: runtimeHello{Runtime: "custom-rt", Agent: "custom-rt", Name: "Custom"},
-	}
+	})
 	longQuestion := strings.Repeat("details ", 40) + "Should I ship?"
 	rows := normalizeRuntimeRows(h, []proto.Session{
 		{SessionID: "rt-1", Title: "Archived done", Status: proto.StatusDone, Archived: true, LastText: longQuestion},
@@ -285,9 +285,9 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 		t.Fatalf("no source for %s", id)
 	}
 	unreadable := func() []proto.Session {
-		pass := newCodexListPass()
-		pass.index = &n.codices.index
-		pass.markHomeUnavailable(src.home, codexHomeFailure{reason: "rollout_cache_busy"})
+		pass := newListRound()
+		pass.rollouts.index = &n.codices.index
+		pass.rolloutFacts().markHomeUnavailable(src.home, codexHomeFailure{reason: "rollout_cache_busy"})
 		return n.codexSessionsIn(map[string]bool{}, pass)
 	}
 

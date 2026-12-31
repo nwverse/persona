@@ -29,9 +29,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -171,7 +172,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	// provider of the name, whatever launcher of the shell's or of Persona's has it too (#8140).
 	h := n.runtimeOfIn(ctx, name)
 	if h == nil && !profile && !n.usesAgyPane(ctx, name, "") {
-		if m, ok := n.managedLauncher(name); ok && m.AgentType() == agyAgent {
+		if m, ok := n.managed.Launcher(name); ok && m.AgentType() == agyAgent {
 			h = n.runtimes.launcherRuntime(agyAgent)
 		}
 	}
@@ -280,7 +281,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		text, err = run("")
 	}
 	res := proto.LauncherCheck{Agent: agent, Millis: int(time.Since(start).Milliseconds()), AssistantTurn: turn.on}
-	if _, managed := n.managedLauncher(name); !managed && !turn.on {
+	if _, managed := n.managed.Launcher(name); !managed && !turn.on {
 		for _, l := range usagequota.LauncherQuotaScopes(n.cachedLaunchers(), realPath) {
 			if l.Name == name {
 				res.QuotaScope = l.QuotaScope
@@ -295,14 +296,14 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if tail := checkOutput(text); tail != "" {
 			res.Error += "；最后的输出：" + tail
 		} else if err != nil {
-			res.Error += "；" + clipText(redactCheck(err.Error()), 200)
+			res.Error += "；" + textfmt.ClipText(redactCheck(err.Error()), 200)
 		}
 		return res
 	}
 	if agent == "claude" {
 		if r, ok := modelpool.ParseClaudeResult(text); ok {
 			isError := r.IsError()
-			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			res.Model, res.Answer = r.Model(), textfmt.ClipText(textfmt.StripTerminalEscapes(r.Result()), 200)
 			if n.localLauncher(name) { // any model of the run may be the one asked for
 				res.Model = r.Answered(o.model, func(m string) bool { return ranModel(m, o.model) })
 			}
@@ -311,7 +312,8 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 				isError, res.Answer = false, ""
 			}
 			if isError {
-				res.Error = clipText(redactCheck(textfmt.LauncherErrorSummary(r.Result(), 400)), 400)
+				res.Error = textfmt.ClipText(redactCheck(textfmt.LauncherErrorSummary(r.Result(), 400)), 400)
+				res.Answer = textfmt.ClipText(redactCheck(textfmt.StripTerminalEscapes(r.Result())), 200) // masked before the cut: half a key is not seen as one
 				// A result that is only its kind (error_during_execution…) says nothing of why; what claude printed
 				// besides its result line often does.
 				if r.Bare() {
@@ -331,7 +333,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		out := modelpool.ParseAgyStreamOutput(text)
 		res.Model = out.Model()
 		if err == nil && out.HasResult() && out.Status() == "SUCCESS" && strings.TrimSpace(out.Response()) != "" {
-			res.OK, res.Answer = true, clipText(textfmt.StripTerminalEscapes(out.Response()), 200)
+			res.OK, res.Answer = true, textfmt.ClipText(textfmt.StripTerminalEscapes(out.Response()), 200)
 			return res
 		}
 		if out.ErrMsg() != "" {
@@ -339,12 +341,12 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		}
 	} else if err == nil && text != "" {
 		lines := strings.Split(textfmt.StripTerminalEscapes(text), "\n")
-		res.OK, res.Answer = true, clipText(lines[len(lines)-1], 200)
+		res.OK, res.Answer = true, textfmt.ClipText(lines[len(lines)-1], 200)
 		return res
 	}
 	res.Error = checkOutput(text)
 	if res.Error == "" && err != nil {
-		res.Error = clipText(redactCheck(err.Error()), 400)
+		res.Error = textfmt.ClipText(redactCheck(err.Error()), 400)
 	}
 	return res
 }
@@ -359,7 +361,7 @@ var agyRuntimeGOOS = runtime.GOOS
 // request. It only short-circuits when local credentials are definitely absent; unknown/ambiguous states fail open to
 // the normal check.
 func (n *Node) nativeLoginPrecheck(ctx context.Context, name string, o launcherCheckOpts) (proto.LauncherCheck, bool) {
-	if _, managed := n.managedLauncher(name); o.assistantTurn || managed {
+	if _, managed := n.managed.Launcher(name); o.assistantTurn || managed {
 		return proto.LauncherCheck{}, false
 	}
 	return agentexec.NativeLoginPrecheck(ctx, name, agentexec.NativeLoginOps{
@@ -476,7 +478,7 @@ func (n *Node) cursorACPHealthCheck(ctx context.Context, dir, model string) (pro
 		OK:     true,
 		Agent:  cursorAgent,
 		Millis: millis,
-		Answer: clipText(answer, 200),
+		Answer: textfmt.ClipText(answer, 200),
 	}, true
 }
 
@@ -511,16 +513,12 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 // agyNativeNotLoggedIn reports whether Antigravity's native local credentials are confirmed absent.
 // See agy.NativeNotLoggedIn for Linux/Windows (#19638) and macOS wrapper/shim (#45626) fail-open rules.
 func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
-	if _, managed := n.managedCatalog(agyAgent); managed {
+	if _, managed := n.managed.Catalog(agyAgent); managed {
 		return false
 	}
 	n.ensureLaunchersLoaded(ctx)
-	launcherCache.Lock()
-	cachedBin := launcherCache.agyBin
-	snapshotOK := !launcherCache.at.IsZero() && !launcherCache.failed &&
-		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
-	launcherCache.Unlock()
-	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK, agyRuntimeGOOS, agy.KeychainStampFn)
+	cachedBin, _, snapshotOK, list, scripts, agyEnvs := mprobe.DefaultDiscovery.AgySnapshot()
+	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK && agy.NativeLauncherSnapshotVerified(list, scripts, agyEnvs), agyRuntimeGOOS, agy.KeychainStampFn)
 }
 
 // agyRemoteWrapperCheck checks a wrapper or alias that runs agy on remote agents by asking it for its models: agy
@@ -578,7 +576,7 @@ func (n *Node) launcherFamilyLookup(l proto.Launcher) (agentexec.AdapterKey, boo
 		Name:    name,
 		Profile: strings.HasPrefix(name, agyProfilePrefix),
 	}
-	if m, ok := n.managedLauncher(name); ok {
+	if m, ok := n.managed.Launcher(name); ok {
 		evidence.ManagedAgent = m.AgentType()
 	} else if n.launcherRemoteAgent(name) {
 		evidence.RemoteAgent = true
@@ -628,7 +626,7 @@ var (
 
 // redactCheck keeps keys, gateway URLs and addresses out of a check's error (it is shown and may be logged).
 func redactCheck(s string) string {
-	return checkIP.ReplaceAllString(checkURL.ReplaceAllString(nodekit.RedactSecrets(s), "<url>"), "<ip>")
+	return checkIP.ReplaceAllString(checkURL.ReplaceAllString(secretref.MaskFreeText(s), "<url>"), "<ip>")
 }
 
 // withoutResultLines is what claude printed besides its JSON result.
@@ -641,10 +639,6 @@ func withoutResultLines(text string) string {
 	}
 	return strings.TrimSpace(strings.Join(keep, "\n"))
 }
-
-// clipText truncates a note to n runes. The shared implementation is in nodekit so the computer-use browser fill
-// refusals format text identically.
-func clipText(s string, n int) string { return nodekit.ClipText(s, n) }
 
 // removeCheckProject removes the projects directory Claude Code keeps for the check's temp directory dir: it makes one
 // (holding an empty memory directory) even under --no-session-persistence, and a claude without the flag writes the

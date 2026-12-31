@@ -80,7 +80,7 @@ func everyToolStart(t *testing.T, args []string) {
 // go (reapAssistants: idleCompactable, then compactIdle).
 func compactsWhenIdle(t *testing.T, n *Node, p *nodeassistant.Process, input string) {
 	t.Helper()
-	p.CompactedTo(assistantIdleCompact * 2)
+	p.CompactedTo(nodeassistant.IdleCompactDefault * 2)
 	compactable := p.IdleCompactable()
 	if p.StartedWith().Round || p.StartedWith().ToolSet != "" || !compactable {
 		t.Fatalf("round %v, tool set %q, compactable %v", p.StartedWith().Round, p.StartedWith().ToolSet, compactable)
@@ -192,7 +192,7 @@ func relay(once string) map[string]any {
 // workingNow is whether stopping p now would lose something (workingLocked), and its row's status.
 func workingNow(n *Node, p *nodeassistant.Process) (bool, string) {
 	working := p.Working()
-	for _, s := range n.assistantSessions() {
+	for _, s := range n.assistantSessionsIn(nil) {
 		if s.SessionID == p.ID() {
 			return working, s.Status
 		}
@@ -418,7 +418,7 @@ func TestAStartedTurnIsNotCut(t *testing.T) {
 	})
 	t.Run("the owner's, then a round", func(t *testing.T) {
 		n, argv, input := roundTestNode(t, roundStarted("2.1.322", 1), false)
-		if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "the owner's first", nil, "", ""); err != nil {
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "the owner's first"}); err != nil {
 			t.Fatal(err)
 		}
 		p := roundProc(n)
@@ -577,7 +577,7 @@ func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
 // right before its end, is not a turn.
 func TestLaterInitIsATurn(t *testing.T) {
 	n, argv, _ := roundTestNode(t, roundStarted("2.1.322", 1), false)
-	if _, err := n.assistantSend(context.Background(), roundConversation, "", "", "the owner's message", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: roundConversation, text: "the owner's message"}); err != nil {
 		t.Fatal(err)
 	}
 	p := roundProc(n)

@@ -40,12 +40,12 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 		}
 		// The requested Git directory is authoritative, even when no terminal space holds it.
 		// Only a matched directory within that repository may supply a workspace ID.
-		dir, err = n.gitDir(dir)
+		dir, err = gitopsService(n).GitDir(dir)
 		if err != nil {
 			return nil, "", repo, err
 		}
 		repo, err = localws.RepoAt(ctx, dir)
-		if err == nil && space.Workspace() != "" && within(space.Cwd(), realPath(repo.Root())) {
+		if err == nil && space.Workspace() != "" && localws.Within(space.Cwd(), realPath(repo.Root())) {
 			workspace = space.Workspace()
 		}
 		return h, workspace, repo, err
@@ -54,7 +54,7 @@ func (n *Node) repoOfWorkspace(ctx context.Context, kind, workspace, cwd string)
 	if err != nil {
 		return nil, "", repo, err
 	}
-	dir, err = n.gitDir(dir)
+	dir, err = gitopsService(n).GitDir(dir)
 	if err != nil {
 		return nil, "", repo, localws.ComposerError(ctx, "workspace_dir_unknown")
 	}
@@ -113,7 +113,7 @@ func (n *Node) worktreePrepareBranch(ctx context.Context, in worktreePreparePara
 	return n.localWorkspace().PrepareBranch(ctx, prep, in.Branch, in.AllowUntracked)
 }
 
-func (n *Node) worktreeCreateFixed(ctx context.Context, in worktreeCreateParams) (proto.WorktreeCreateResult, error) {
+func (n *Node) worktreeCreateFixed(ctx context.Context, in localws.WorktreeCreateParams) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult
 	in.Branch = strings.TrimSpace(in.Branch)
 	if rt, runtime, err := n.worktreeRuntime(ctx, in.Kind); runtime {

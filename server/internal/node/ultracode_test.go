@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -179,7 +181,7 @@ func TestHerdrUltracodeRejectionAndModelChange(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.318","message":{"model":"sonnet","content":[{"type":"text","text":"Done"}]}}`)
-	n.paths[sidA] = path
+	n.localTranscripts.Paths().SetNow(sidA, path)
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""))
 	plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
 	f.setScreens("w1:p1", plain, ansi)
@@ -209,7 +211,7 @@ func TestHerdrUltracodeVersionUsesSessionInsteadOfDefault(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","version":"2.1.283","message":{"model":"opus","content":[{"type":"text","text":"Done"}]}}`)
-	n.paths[sidA] = path
+	n.localTranscripts.Paths().SetNow(sidA, path)
 	n.claudeV.set("2.1.318")
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusDone, "w1:p1", "w1:t1", "w1", cwd, ""))
 	if err := requestUltra(t, n, true); err == nil || !strings.Contains(err.Error(), "升级") {
@@ -297,7 +299,7 @@ func TestHerdrUltracodeRunsQueuedRequestAfterTheTurn(t *testing.T) {
 	for time.Now().Before(until) {
 		n.mu.Lock()
 		u := n.ultracodeLocked(sidA)
-		done := u.Value != nil && *u.Value && u.pending == nil && !u.applying
+		done := u.Value != nil && bool(*u.Value) && u.pending == nil && !u.applying
 		n.mu.Unlock()
 		if done {
 			return
@@ -309,7 +311,7 @@ func TestHerdrUltracodeRunsQueuedRequestAfterTheTurn(t *testing.T) {
 
 func TestUltracodeRefusesAssistantAndOtherAgents(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.state.put(sidA, sessionState{Cwd: filepath.Join(home, ".persona", "assistant")})
+	recordtest.Put(n.state, sidA, recordtest.Row{Cwd: filepath.Join(home, ".persona", "assistant")})
 	if err := requestUltra(t, n, true); err == nil {
 		t.Fatal("assistant accepted ultracode")
 	}
@@ -327,7 +329,7 @@ func TestUltracodeOwnStartupDoesNotSwallowExternalResume(t *testing.T) {
 	n.beginUltracodeProcess(sidA, false, true, time.Now().Add(-time.Second))
 	n.mu.Lock()
 	u := n.ultracodeLocked(sidA)
-	u.Value, u.At = ultraBool(true), time.Now()
+	u.Value, u.At = new(recordwire.UltracodeSwitch(true)), time.Now()
 	n.mu.Unlock()
 	n.ultracodeHook(sockRequest{}, hookInput{SessionID: sidA, HookEventName: "SessionStart", Source: "resume"})
 	n.mu.Lock()
@@ -417,7 +419,7 @@ func TestUltracodeDismissLostWithBlockedToggleReturnsPartial(t *testing.T) {
 	lostAt := time.Now().UTC()
 	n.mu.Lock()
 	u := n.ultracodeLocked(sidA)
-	u.LostAt = &lostAt
+	u.LostAt = &recordwire.UltracodeLoss{Time: lostAt}
 	u.LostDismissed = false
 	n.mu.Unlock()
 	_, err := request(t, n, "session.ultracode", map[string]any{"session_id": sidA, "ultracode": true, "dismiss_lost": true})

@@ -123,15 +123,15 @@ func (c *CodexConn) Standing() (thread, turn string, waiting bool, permissions c
 	return c.threadID, c.turnID, len(c.asks) != 0, c.permissions
 }
 
-// TurnAsked drops what an earlier turn proved about the policy, before the next one is asked for.
-func (c *CodexConn) TurnAsked() {
+// turnAsked drops what an earlier turn proved about the policy, before the next one is asked for.
+func (c *CodexConn) turnAsked() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.policy.EndTurn()
 }
 
-// TurnAccepted: the app-server runs the turn asked for, unless it already said that one ended.
-func (c *CodexConn) TurnAccepted(thread, turn, status, mode string, params map[string]any) {
+// turnAccepted: the app-server runs the turn asked for, unless it already said that one ended.
+func (c *CodexConn) turnAccepted(thread, turn, status, mode string, params map[string]any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if turn != "" && c.endedTurnID != turn {
@@ -184,7 +184,7 @@ func (c *CodexConn) CleanBackgroundTerminals(ctx context.Context) error {
 	p.invalidateUpdateTasksLocked()
 	p.mu.Unlock()
 	if err != nil {
-		p.Owner().AssistantLog("assistant codex %s: clean background terminals: %v", shortID(thread), err)
+		p.Connection().AssistantLog("assistant codex %s: clean background terminals: %v", shortID(thread), err)
 	}
 	return err
 }

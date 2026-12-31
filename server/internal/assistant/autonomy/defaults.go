@@ -2,6 +2,7 @@ package autonomy
 
 import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 )
 
 // Effective defaults: what a setting the owner never set means under the autonomous orchestration tier. They are read
@@ -26,13 +27,13 @@ const (
 	waitingKindExternal    = "external"
 )
 
-// autonomousOn are the boolean settings that are off by default and on by default under autonomous. The
-// prompt switches are not here: autonomous keeps them on whatever is saved (package promptprofile).
+// autonomousOn are the boolean settings that are off by default and on by default under autonomous. Prompt switches
+// (package promptprofile) are independent of permission and orchestration tiers and never appear here.
 var autonomousOn = map[string]bool{
 	prEventsRouteToAgentKey: true,
 }
 
-func autonomous(policy string) bool { return settings.IsAutonomousOrchestration(policy) }
+func autonomous(policy string) bool { return permissions.IsAutonomousOrchestration(policy) }
 
 // BoolSetting is the effective value of the off-by-default boolean setting key: the saved value when the owner set
 // one, else on under autonomous for assistant.pr_events_route_to_agent, else off.

@@ -21,12 +21,16 @@ import (
 	codexcli "github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -70,7 +74,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.startEcho = nil
 		defer func() {
 			if startErr == nil && started != nil {
-				record.recordStart(n, started.SessionID, prompt)
+				recordEchoStart(n, record, started.SessionID, prompt)
 			}
 		}()
 	}
@@ -145,7 +149,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.PlanThen = ""
 		if kind == "codex" {
 			mode, execution.Visitor = proto.ModePlan, true
-			ctx = withNewID(ctx, newID)
+			ctx = sessionassistant.WithNewID(ctx, newID)
 		} else if owner.visitorDefaultMode() {
 			mode = proto.ModeDefault
 		}
@@ -335,8 +339,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		resumeWithTranscript = n.transcriptPath(resume) != ""
 		if !resumeWithTranscript {
 			execution.TaskInstructions = ""
-		} else if st, ok := n.state.get(resume); ok {
-			execution.TaskInstructions = st.TaskInstructions
+		} else if st, ok := n.state.Get(resume); ok {
+			execution.TaskInstructions = st.TaskInstructions()
 		}
 	}
 	// Main-repo TRAE active launch is retired. A live TRAE pane attached above and a runtime/remote-driver-owned
@@ -357,7 +361,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	var instructionFile, instructionChannel string
 	if execution.TaskInstructions != "" {
 		switch {
-		case codex && len(codexTaskConfig(execution.TaskInstructions)) < maxResumeArgv-2048 &&
+		case codex && len(codexTaskConfig(execution.TaskInstructions)) < termherdr.MaxResumeArgv-2048 &&
 			n.taskCodexChannel(ctx, launcher, cwd, argv, codexPaneEnv(launch)):
 			instructionChannel = "codex"
 			argv = codexTaskArgs(argv, execution.TaskInstructions)
@@ -369,8 +373,8 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			instructionChannel = "claude"
 		default:
 			if clearingSession(ctx) == nil {
-				previous, _ := n.state.get(resume)
-				prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
+				previous, _ := n.state.Get(resume)
+				prompt, err = nodekit.TaskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel())
 				if err != nil {
 					return nil, err
 				}
@@ -477,7 +481,7 @@ func (o *claudeStart) checkResume(ctx context.Context, resume string, execution 
 	}
 	if execution.ConfigDir == "" {
 		o.n.healClaudeRefusalTranscript(resume)
-	} else if profile := claudeTranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !sameScopePath(profile, execution.ConfigDir) {
+	} else if profile := claude.TranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !sameScopePath(profile, execution.ConfigDir) {
 		return claudeTakeoverRefusal("changed")
 	}
 	return nil
@@ -585,7 +589,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		return nil, err
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
-	managed, managedHere := n.managedLauncher(launcher)
+	managed, managedHere := n.managed.Launcher(launcher)
 	// A local launcher's program maps model aliases itself.
 	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
@@ -598,20 +602,20 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 	}
 	// No tier alias on the command line for a gateway provider (#10365): its model for that tier, else its default.
-	var mcpPolicy *recordwire.MCPPolicy
-	if visitor {
-		mcpPolicy = &recordwire.MCPPolicy{Mode: agentMCPPersonaOnly}
-	} else {
-		mcpPolicy = n.agentMCPolicyForStart(id, resume, launcher, cwd)
-		mcpPolicy = n.withResolvedConfigFile(ctx, mcpPolicy, launcher, execution.ConfigDir)
-	}
+	exposure := mcpcatalog.NewAgentExposure(n.dir, n.home, n.logf)
+	previous, recorded := n.state.Get(id)
+	mcpPolicy := exposure.WithClaudeProfile(exposure.ForStart(previous, recorded, resume != "", visitor, launcher, cwd), launcher, execution.ConfigDir,
+		func() (string, bool) {
+			dir, known := n.launcherClaudeDir(ctx, launcher)
+			return n.claudeConfigPathForDir(dir), known && dir != ""
+		})
 	spec := claudeLaunch{Source: execution.Source, Launcher: launcher, ConfigDir: execution.ConfigDir, Settings: settings, Hooks: hooks, Model: modelArg, Effort: effort, Managed: managedRestart,
 		Plugins: n.claudeLoadsPlugins(ctx) && !visitor, Visitor: visitor, TaskInstructionFile: instructionFile, Cwd: cwd, MCPPolicy: mcpPolicy}
 	// A managed Space task runs in a sibling isolation directory: authorize its Space data root and exclude the
 	// Space assistant instructions and control tree. Ordinary cwds return unchanged.
 	if !visitor {
 		var spaceSettingsErr error
-		spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.applySpaceClaudeLaunch(ctx, launcher, cwd, spec.Settings, spec.AdditionalDirs)
+		spec.Settings, spec.AdditionalDirs, spaceSettingsErr = n.localWorkspace().ApplySpaceClaudeLaunch(ctx, localWorkspaceHost{n: n}, spaceLaunchSettings(n), launcher, cwd, spec.Settings, spec.AdditionalDirs)
 		if spaceSettingsErr != nil {
 			return nil, spaceSettingsErr
 		}
@@ -636,11 +640,16 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	prev, hasPrev := n.state.get(id)
-	visitor = visitor || (hasPrev && prev.Visitor)
-	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
-	skipLive := secgate.SkipLiveRepliesForStart(execution.SkipLiveReplies, resume != "", hasPrev && prev.SkipLiveReplies)
+	prev, storedPick, hasPrev := n.state.ResumeRead(id)
+	visitor = visitor || (hasPrev && prev.Visitor())
+	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly())
+	skipLive := secgate.SkipLiveRepliesForStart(execution.SkipLiveReplies, resume != "", hasPrev && prev.SkipLiveReplies())
 	spec.Display, spec.SkipLiveReplies = secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.live.off.Load(), skipLive, os.Stat), skipLive
+	// Capture the pick before the tab opens: a new pick queued while the tab opens must not be failed by this resume.
+	var resumePick *record.ResumePick
+	if resume != "" {
+		resumePick = n.resumeSelection(id, storedPick)
+	}
 	effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass := secgate.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
 	}, proto.PermissionModes)
@@ -658,11 +667,11 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 	}
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor, lineSpec.Display, lineSpec.SkipLiveReplies = effectiveMode, enforceReadonly, visitor, spec.Display, skipLive
-	line := termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+planThenFlags(effectiveMode, planThen), localShellQuote)
+	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
-	line = termherdr.WithVisitorEnv(resumeBuildDeps{n: n}, termherdr.WithDispatchReadonlyEnv(resumeBuildDeps{n: n}, line, enforceReadonly), visitor)
+	line = termherdr.WithVisitorEnv(termherdr.WithDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
 	if err != nil {
 		return nil, err
@@ -678,16 +687,10 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	}
 
 	n.notePaneStart(launcher) // not in the agent sandbox unless a managed launcher (agentsandbox.go)
-	c := claudeStartFacts{effort: effort, mode: storedMode, planThen: planThen, instructionFile: instructionFile, instructionChannel: instructionChannel,
-		explicitMode: explicitMode, readonly: enforceReadonly, visitor: visitor, resumed: resume != "", skipLiveReplies: skipLive, policy: mcpPolicy, prev: prev}
-	if c.resumed {
-		if old := n.queuedModelOf(id); old != nil {
-			c.queued = old.Failed(errQueuedModelGone.Error())
-		}
-	}
-	n.state.startClaude(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution, c)
-	if c.queued != nil {
-		n.clearQueuedModelMemory(id)
+	c := recordwire.ClaudeStart{Effort: effort, Mode: storedMode, PlanThen: planThen, InstructionFile: instructionFile, InstructionChannel: instructionChannel,
+		ExplicitMode: explicitMode, Readonly: enforceReadonly, Visitor: visitor, SkipLiveReplies: skipLive, Policy: mcpPolicy}
+	if n.state.StartClaude(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution.terminal(), execution.Source, c, resumePick) {
+		n.finishResumePick(id, resumePick)
 	}
 	n.noteModes(id, storedMode, effort) // shown before the first prompt writes them down
 	// The fresh shell at rest first: a question its startup files ask would eat the typed line's head (#2570).
@@ -699,7 +702,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	shells := n.startPaneShells(ctx, launch, created)
 	cmd := withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line)
 	cmd = n.agentStartCommand(cmd, localShellQuote, shells...)
-	if cdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
+	if modelswitch.CdFirst(ctx) { // a launcher switch in a shell that is not in the conversation's folder (launcher_switch.go)
 		cmd = cdThen(cwd, cmd, shells...)
 	}
 	n.beginUltracodeProcess(id, resume != "", true, time.Now())
@@ -733,8 +736,8 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 		return nil, b.CwdMismatch()
 	}
-	n.bindPane(pane, id)
-	n.state.confirmPaneRun(id, pane, n.boot.node)
+	n.bindPaneSeen(pane, id, time.Now)
+	n.state.ConfirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
 	spec.Mode, spec.PlanThen, spec.DispatchReadonly, spec.Visitor = resumeMode, planThen, enforceReadonly, visitor // it resumes in the mode it started in (claudeResumeArgv, #18250)
@@ -767,7 +770,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		// session needing the user, with why, not idle (firstprompt.go).
 		if err := n.firstPrompt(ctx, pane, id, prompt, a, goal); err != nil {
 			if adoptedPane(ctx) != nil && !errors.Is(err, host.ErrNotDelivered) && !errors.Is(err, host.ErrNoAgent) {
-				return nil, unconfirmedStart(err) // a switch's message (engine_switch.go) may be in the claude
+				return nil, modelswitch.UnconfirmedStart(err) // a switch's message (engine_switch.go) may be in the claude
 			}
 			return nil, err
 		}
@@ -791,13 +794,13 @@ func (n *Node) resumeKnown(ctx context.Context, id string) bool {
 		return true
 	}
 	n.mu.Lock()
-	m, seen := n.modes[id]
+	hasUltra := n.ultracodes[id] != nil
 	n.mu.Unlock()
-	if seen && m.Ultracode != nil {
+	if hasUltra {
 		return true
 	}
-	_ = n.state.loaded(ctx)
-	_, ok := n.state.get(id)
+	_ = n.state.Loaded(ctx)
+	_, ok := n.state.Get(id)
 	return ok
 }
 
@@ -842,28 +845,20 @@ func (n *Node) resumeOutsideHealth(ctx context.Context, id string) bool {
 		started = true
 	}
 	if n.state != nil {
-		if n.state.loaded(ctx) != nil {
+		if n.state.Loaded(ctx) != nil {
 			return false // its record, which may say the space, is not in yet
 		}
-		if st, ok := n.state.get(id); ok {
-			dirs = append(dirs, st.Cwd)
-			started = started || st.EngineRuntime != "" && st.Cwd != ""
+		if st, ok := n.state.Get(id); ok {
+			dirs = append(dirs, st.Cwd())
+			started = started || st.EngineRuntime() != "" && st.Cwd() != ""
 		}
 	}
 	for _, d := range dirs {
-		if d != "" && (identity.InSpace(d) || n.cwdBlocked(d)) {
+		if d != "" && (identity.InSpace(d) || n.claudeDirsOwner().CwdBlocked(d)) {
 			return false
 		}
 	}
 	return started
-}
-
-// keepSpaceCwd keeps a session record's folder inside its space when a resume names a directory outside that space (#12216).
-func keepSpaceCwd(prevCwd, cwd string) string {
-	if space := identity.SpaceAt(prevCwd); space != "" && identity.SpaceAt(cwd) != space {
-		return prevCwd
-	}
-	return cwd
 }
 
 // retypeStart types a start's line again into pane once its shell is at rest (settleShell), after leaving the
@@ -905,7 +900,7 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 	case errors.As(err, &stalled):
 		// The whole screen, as a dialog is read (screen.DialogLines): whoever remedies the start reads what stopped it
 		// (an unrecognized dialog's question and every choice), not only its last rows.
-		whole := stalledScreen(shown)
+		whole := screen.StalledScreen(shown)
 		return keep(refusal(proto.CodeAgentStartStalled, fmt.Sprintf("%v\n%s", err, whole), map[string]any{"screen": whole}))
 	case errors.As(err, &rejected):
 		n.closeFailedStartTab(ctx, launch, created, ws, id)
@@ -938,19 +933,6 @@ func (n *Node) closeFailedStartTab(ctx context.Context, launch host.Launcher, cr
 		return closed
 	}
 	return n.closeNewTab(ctx, launch, created, ws)
-}
-
-// stalledScreen is the last screen.DialogLines rows of a stalled start's pane, the blank rows under what it drew left
-// out (a tall pane's fresh screen is mostly blank rows below a dialog drawn from its top).
-func stalledScreen(shown string) string {
-	lines := strings.Split(strings.TrimRight(shown, "\n"), "\n")
-	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
-		lines = lines[:len(lines)-1]
-	}
-	if len(lines) > screen.DialogLines {
-		lines = lines[len(lines)-screen.DialogLines:]
-	}
-	return strings.Join(lines, "\n")
 }
 
 // checkStart validates a start's arguments and returns the directory (~ expanded, home when empty) and launcher.
@@ -991,7 +973,7 @@ func (n *Node) checkStart(cwd, launcher, resume, mode, effort, agentType string)
 // A nil stat error here means the path exists but is not a directory.
 func startDirectoryRefusal(cwd string, err error) error {
 	data := map[string]any{"directory": cwd, "retryable": false}
-	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, errWorkspaceNotDirectory) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, localws.ErrWorkspaceNotDirectory) {
 		return refusal(proto.CodeDirectoryUnavailable, "cannot access start directory", data)
 	}
 	return refusal(proto.CodeDirectoryMissing, fmt.Sprintf("directory %s does not exist", cwd), data)
@@ -1097,10 +1079,10 @@ func (n *Node) sessionFor(id string, a host.Agent) *proto.Session {
 	}
 	_ = n.refreshHosts(context.Background())
 	if a.Agent == agyAgent {
-		n.agyPaneTitle(s, n.agyConversation(id, a.PaneID))
+		n.agyPaneTitleIn(s, n.agyConversation(id, a.PaneID), nil)
 	}
 	n.placeIn(s, a)
-	n.decorate(s)
+	n.decorateIn(s, nil)
 	s.PermissionMode, s.Effort = n.modesOf(id)
 	if why := n.lostFirstPrompt(id, s.Status); why != "" { // firstprompt.go
 		s.Status, s.AttentionReason = proto.StatusBlocked, why
@@ -1127,8 +1109,8 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		return err
 	}
 	a, live := n.agent(id)
-	st, mine := n.state.get(id)
-	if host.ParsePane(st.Pane).Kind == host.Orca {
+	st, mine := n.state.Get(id)
+	if host.ParsePane(st.Pane()).Kind == host.Orca {
 		if h := n.hosts.Get(host.Orca); h != nil {
 			// An Agent that just quit can still be in the poll cache. Do not
 			// send interrupts to its shell or close it as a live Agent.
@@ -1136,7 +1118,7 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 				return err
 			}
 			a, live = n.agent(id)
-			st, mine = n.state.get(id)
+			st, mine = n.state.Get(id)
 		}
 	}
 	if route, routed := sessionRouteFrom(ctx); routed && route.Kind == proto.SessionRouteTerminal &&
@@ -1148,12 +1130,12 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
 			return err
 		}
-		defer n.state.stopped(id, proto.StopUser)
+		defer n.state.Stopped(id, proto.StopUser)
 	} else {
-		n.state.stopped(id, proto.StopUnknown) // an automatic close that fails grants no recovery
+		n.state.Stopped(id, proto.StopUnknown) // an automatic close that fails grants no recovery
 		defer func() {
 			if err == nil && !paneGone {
-				n.state.stopped(id, cause)
+				n.state.Stopped(id, cause)
 			}
 		}()
 	}
@@ -1212,15 +1194,6 @@ func (n *Node) closeWithCauseChecked(ctx context.Context, id string, cause proto
 	return err
 }
 
-// exitCommand: the message is Claude's or Codex's own command to quit (/exit, /quit).
-func exitCommand(text string) bool {
-	switch strings.TrimSpace(text) {
-	case "/exit", "/quit":
-		return true
-	}
-	return false
-}
-
 // exitAgent is a message that only says to quit: a running agent is stopped as session.stop does (its tab stays with
 // the shell, retire.go), and one already stopped is left as it is rather than resumed in a new tab just to quit there.
 // It runs inside send's turn for the session, so it does not take the typing lock again as stop does.
@@ -1230,7 +1203,7 @@ func (n *Node) exitAgent(ctx context.Context, id string) error {
 	if err := n.saveStopCause(ctx, id, proto.StopExit); err != nil {
 		return err
 	}
-	defer n.state.stopped(id, proto.StopExit)
+	defer n.state.Stopped(id, proto.StopExit)
 	a, ok := n.agent(id)
 	if !ok {
 		n.readonlyReports.Make().RevokeSession(id)

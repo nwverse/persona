@@ -272,7 +272,7 @@ func (s *tieredScan) reuse(x *v2Snapshot, entries []*dirEnt, selected []int, sta
 	for _, i := range selected {
 		d := entries[i]
 		st := fileStat{path: d.fullPath(s.engine.Store.Dir), mod: stats[i].mod, size: stats[i].size}
-		if recordingViewFile(d.rel) || settling(st) {
+		if recordingViewFile(d.rel) || settling(st) || s.req.dirtyLogShard(d.rel) {
 			return nil, false
 		}
 		if x.rejected[st] {
@@ -325,13 +325,16 @@ func (s *tieredScan) selectView(messages bool) *viewSelection {
 			raw := s.recording.get(d.id)[d.name]
 			stats[i] = fileTime{size: int64(len(raw)), ok: raw != nil}
 		} else {
-			if s.req.directory != nil {
+			if s.req.directory != nil && !s.req.dirty[d.rel] {
 				stats[i] = s.req.snap.stamp(d.rel)
 				if stats[i].ok {
 					return
 				}
 			}
-			stats[i] = statFile(d.fullPath(e.Store.Dir))
+			stats[i] = s.req.statCandidate(d.rel, d.fullPath(e.Store.Dir))
+			if !stats[i].ok && !s.req.dirty[d.rel] {
+				s.stats.noteInterrupted()
+			}
 			s.stats.noteStat()
 		}
 	})
@@ -370,6 +373,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 	if h := s.req.handoff; h != nil && h.view != nil {
 		view = h.view
 		s.req.order = h.order
+		s.req.dirty = h.disk.req.dirty
 		s.rankDays(h.order.days)
 		s.recording = h.recording
 	} else {
@@ -432,6 +436,8 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 			return nil, nil
 		}
 	}
+	scanStart := time.Now()
+	defer s.stats.scanDone(scanStart)
 	files := make([]v2File, len(selected))
 	// Keep small-file read buffers local to this build. Only the independent
 	// replay-filtered string is retained beyond the read.
@@ -448,7 +454,13 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		st := fileStat{path: path, mod: stats[i].mod, size: stats[i].size}
 		var t *findText
 		var ok bool
-		if prior := s.spill[d.rel]; prior != nil {
+		if s.req.dirtyLogShard(d.rel) {
+			t = s.readDirtyLogShard(path, stats[i])
+			if t == nil {
+				return
+			}
+			st.content = sha256.Sum256([]byte(t.raw))
+		} else if prior := s.spill[d.rel]; prior != nil {
 			if !recordingViewFile(d.rel) && (prior.stat.mod != st.mod || prior.stat.size != st.size) {
 				return
 			}
@@ -510,14 +522,8 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		p := &v2Parsed{raw: t.raw, stat: st}
 		files[j] = v2File{rel: d.rel, parsed: p}
 	})
-	// A deadline during I/O still leaves a bounded set of completed reads.
-	// Hand it back to this request only. Never tokenize or publish a partial view.
+	// A failed build must never publish a view or replay completed reads.
 	if s.stopped() {
-		for _, f := range files {
-			if p := f.parsed; p != nil {
-				s.spill[f.rel] = newFindText(p.stat, p.raw)
-			}
-		}
 		return nil, nil
 	}
 	// Reserve line storage in priority order before any parallel tokenization.
@@ -589,7 +595,7 @@ func (s *tieredScan) snapshot(messages bool, epoch uint64) (*v2Snapshot, []*dirE
 		kept = append(kept, f)
 	}
 	clear(files[len(kept):])
-	if ix.purgeEpoch.Load() != epoch {
+	if ix.purgeEpoch.Load() != epoch || s.stopped() || s.stats != nil && s.stats.interrupted.Load() {
 		return nil, nil
 	}
 	for _, x := range slots {

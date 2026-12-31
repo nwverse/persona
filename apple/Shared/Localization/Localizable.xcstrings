@@ -1,6 +1,394 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Already covered by an active task [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Already covered by an active task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "该工作已由进行中的任务覆盖" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "進行中のタスクで既に対応されています" } }
+      }
+    },
+    "Already covered by existing work [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Already covered by existing work" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已由现有任务覆盖" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "既存のタスクで対応済み" } }
+      }
+    },
+    "Already running [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Already running" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已在运行" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "実行中" } }
+      }
+    },
+    "Completed [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Completed" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已完成" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "完了" } }
+      }
+    },
+    "Already created [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Already created" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已创建" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "作成済み" } }
+      }
+    },
+    "View original task [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "View original task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "查看原任务" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "元のタスクを開く" } }
+      }
+    },
+    "Will skip [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Will skip" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "将跳过" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "スキップ予定" } }
+      }
+    },
+    "Will start separately [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Will start separately" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "将单独启动" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "別タスクとして開始" } }
+      }
+    },
+    "Start anyway [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Start anyway" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍要启动" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "このまま開始" } }
+      }
+    },
+    "Skip this task [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Skip this task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "跳过此项" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "スキップする" } }
+      }
+    },
+    "This work may already be covered by an existing task [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This work may already be covered by an existing task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这项工作可能已由现有任务处理" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "この作業は既存のタスクで既に対応されている可能性があります" } }
+      }
+    },
+    "This work may already be covered by “%@” [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This work may already be covered by “%@”" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这项工作可能已由「%@」处理" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "この作業は「%@」で既に対応されている可能性があります" } }
+      }
+    },
+    "Start remaining 1 task [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Start remaining 1 task" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "启动剩余 1 个任务" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "残り1件を開始" } }
+      }
+    },
+    "Start remaining %lld tasks [Plan Card]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Start remaining %lld tasks" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "启动其余 %lld 个任务" } },
+        "ja": { "stringUnit": { "state": "translated", "value": "残り%lld件を開始" } }
+      }
+    },
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Sign in and grant access again after reinstalling. Appointments and scheduled tasks won’t be restored.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Sign in and grant access again after reinstalling. Appointments and scheduled tasks won’t be restored."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。重装后需重新登录和授权。预约和定时任务不会恢复。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。再インストール後はログインと許可が必要です。予約や定期タスクは復元されません。"
+          }
+        }
+      }
+    },
+    "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A compatible reinstall can reuse files and non-sensitive preferences. Saved records and their managed unlock keys are kept separately; the owner chooses whether to reconnect them in the web admin console (/admin)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重装兼容版本可沿用文件和非敏感偏好。记录和用于解锁的托管密钥会单独保留，需由主人在网页管理后台（/admin）选择是否接回。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "互換性のあるバージョンでファイルと機密情報を含まない設定を引き継げます。記録とその復号用の管理鍵は別に保持され、再接続するかどうかは所有者がウェブ管理画面（/admin）で選びます。"
+          }
+        }
+      }
+    },
+    "Permanently delete all extension data, saved records, managed unlock keys and backups. This cannot be undone.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently delete all extension data, saved records, managed unlock keys and backups. This cannot be undone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除全部扩展数据、记录、用于解锁的托管密钥和备份，且无法恢复。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能のデータ、保存済みの記録、復号用の管理鍵、バックアップをすべて完全に削除します。元に戻せません。"
+          }
+        }
+      }
+    },
+    "Files and non-sensitive preferences can be reused. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files and non-sensitive preferences can be reused. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件和非敏感偏好可沿用。记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルと機密情報を含まない設定は引き継げます。記録とその復号用の管理鍵は残り、所有者がウェブ管理画面（/admin）で再接続します。"
+          }
+        }
+      }
+    },
+    "All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部扩展数据、记录、用于解锁的托管密钥和备份都会被永久删除，无法恢复。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能のデータ、保存済みの記録、復号用の管理鍵、バックアップはすべて完全に削除され、復元できません。"
+          }
+        }
+      }
+    },
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Files and non-sensitive preferences stay reusable; saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Files and non-sensitive preferences stay reusable; saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。文件和非敏感偏好会保留可沿用；记录和用于解锁的托管密钥会保留，需由主人在网页管理后台（/admin）接回。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。ファイルと機密情報を含まない設定は引き継げ、記録と復号用の管理鍵は所有者がウェブ管理画面（/admin）で再接続します。"
+          }
+        }
+      }
+    },
+    "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "卸载会停止扩展，移除连接器，撤销授权并删除登录凭据。全部扩展数据、记录、用于解锁的托管密钥和备份都会被永久删除，无法恢复。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張機能を停止し、コネクタとログイン情報を削除して権限を取り消します。拡張機能のデータ、記録、管理鍵、バックアップはすべて完全に削除され、復元できません。"
+          }
+        }
+      }
+    },
+    "Pack Only keeps its members. Everything also uninstalls them. Files and non-sensitive preferences stay reusable; saved records and managed unlock keys stay for the owner to reconnect in /admin.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pack Only keeps its members. Everything also uninstalls them. Files and non-sensitive preferences stay reusable; saved records and managed unlock keys stay for the owner to reconnect in /admin."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「只卸载合集」会保留成员。「也卸载成员」会一并卸载它们；文件和非敏感偏好可沿用，记录和管理密钥会保留，由主人在 /admin 接回。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「パックのみ」ではメンバーは残ります。「メンバーも」ではメンバーもアンインストールされ、ファイルと機密情報を含まない設定は引き継げ、記録と管理鍵は所有者が /admin で再接続します。"
+          }
+        }
+      }
+    },
+    "Pack Only keeps its members. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pack Only keeps its members. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「只卸载合集」会保留成员。「也卸载成员」会一并卸载它们，并永久删除其数据、记录、用于解锁的托管密钥和备份。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「パックのみ」ではメンバーは残ります。「メンバーも」ではメンバーもアンインストールされ、そのデータ、記録、管理鍵、バックアップを完全に削除します。"
+          }
+        }
+      }
+    },
+    "Members: %@. Pack Only keeps them. Everything also uninstalls them while files and non-sensitive preferences stay reusable; saved records and managed unlock keys await owner reconnection in /admin.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Members: %1$@. Pack Only keeps them. Everything also uninstalls them while files and non-sensitive preferences stay reusable; saved records and managed unlock keys await owner reconnection in /admin."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成员：%1$@。「只卸载合集」会保留它们；「也卸载成员」会一并卸载，文件和非敏感偏好可沿用，记录和管理密钥等待主人在 /admin 接回。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メンバー：%1$@。「パックのみ」ではこれらを残します。「メンバーも」ではメンバーもアンインストールされ、ファイルと機密情報を含まない設定は引き継ぎ、記録と管理鍵は所有者が /admin で再接続するのを待ちます。"
+          }
+        }
+      }
+    },
+    "Members: %@. Pack Only keeps them. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Members: %1$@. Pack Only keeps them. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成员：%1$@。「只卸载合集」会保留它们；「也卸载成员」会一并卸载，并永久删除其数据、记录、用于解锁的托管密钥和备份。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メンバー：%1$@。「パックのみ」ではこれらを残します。「メンバーも」ではメンバーもアンインストールされ、そのデータ、記録、管理鍵、バックアップを完全に削除します。"
+          }
+        }
+      }
+    },
+    "Ask the owner to finish installation under Extensions in the web admin console (/admin) and choose what to do with the saved records.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask the owner to finish installation under Extensions in the web admin console (/admin) and choose what to do with the saved records."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请主人前往网页管理后台（/admin）的「扩展」页面，选择如何处理保留的记录后完成安装。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "所有者がウェブ管理画面（/admin）の「拡張機能」で保存済みの記録の扱いを選択し、インストールを完了してください。"
+          }
+        }
+      }
+    },
     "Batch ID": {
       "extractionState": "manual",
       "localizations": {
@@ -50652,28 +51040,28 @@
       }
     },
     "Conversation Menu": {
-    "localizations": {
-      "en": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "Conversation Menu"
-        }
-      },
-      "ja": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "会話メニュー"
-        }
-      },
-      "zh-Hans": {
-        "stringUnit": {
-          "state": "translated",
-          "value": "对话菜单"
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation Menu"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話メニュー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话菜单"
+          }
         }
       }
-    }
-  },
-  "Conversation Rows": {
+    },
+    "Conversation Rows": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -58190,29 +58578,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "拡張アクションの必須値と JSON パラメータを確認してください。"
-          }
-        }
-      }
-    },
-    "Check the forecast [Sidebar Preview]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Check the forecast"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "天気予報を確認する"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "查天气预报"
           }
         }
       }
@@ -100807,29 +101172,6 @@
       },
       "extractionState": "manual"
     },
-    "Expand tasks & agents in sidebar": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expand tasks & agents in sidebar"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "サイドバーでタスクとエージェントを展開"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "侧栏展开对话任务与 Agent"
-          }
-        }
-      }
-    },
     "Expand the message box": {
       "localizations": {
         "en": {
@@ -116384,29 +116726,6 @@
         }
       },
       "extractionState": "manual"
-    },
-    "Icons & Navigation": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Icons & Navigation"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "アイコンとナビゲーション"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "图标与导航"
-          }
-        }
-      }
     },
     "Icon [Spaces]": {
       "extractionState": "manual",
@@ -139877,6 +140196,52 @@
         }
       },
       "extractionState": "manual"
+    },
+    "No message body was received, so this can't be allowed.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No message body was received, so this can't be allowed."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ本文が受信されていないため、許可できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未收到正文，无法批准。"
+          }
+        }
+      }
+    },
+    "The message body is incomplete and can't be allowed. Prepare the full content again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The message body is incomplete and can't be allowed. Prepare the full content again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージ本文が不完全なため、許可できません。完全な内容を再度用意してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "消息正文不完整，无法批准。请重新准备完整内容。"
+          }
+        }
+      }
     },
     "Message text": {
       "extractionState": "manual",
@@ -186853,29 +187218,6 @@
       },
       "extractionState": "manual"
     },
-    "Pick a meetup time [Sidebar Preview]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pick a meetup time"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "集合時間を決める"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "选个集合时间"
-          }
-        }
-      }
-    },
     "Pick a system: Mac, Linux or Windows.": {
       "localizations": {
         "en": {
@@ -224259,29 +224601,6 @@
         }
       }
     },
-    "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Show a progress ring while Main chat and unpinned chats are working, and expand their tasks and agents in the sidebar. On by default; turn off anytime. Saved on this device only."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メインチャットや固定していないチャットの処理中に進捗リングを表示し、サイドバーでタスクやエージェントを展開できます。既定はオンで、いつでもオフにできます。このデバイスにのみ保存されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "主对话和未置顶对话工作时会显示进度环，也可直接在侧栏展开它们的任务和 Agent。默认开启，可随时关闭，仅保存在此设备上。"
-          }
-        }
-      }
-    },
     "Show a read-only widget from a paired hub extension.": {
       "localizations": {
         "en": {
@@ -235064,6 +235383,52 @@
           }
         }
       }
+    },
+    "Mentions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mentions"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メンション"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提及"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "To": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "宛先"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件人"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Subject": {
       "localizations": {
@@ -246565,6 +246930,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "原来选的「%1$@」会保留、划掉，交给 Agent 时只带新的这条。"
+          }
+        }
+      }
+    },
+    "The earlier messages didn't load.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The earlier messages didn't load."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これまでのメッセージを読み込めませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前的消息没有加载出来。"
+          }
+        }
+      }
+    },
+    "The earlier messages didn't load. You can still send a message below.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The earlier messages didn't load. You can still send a message below."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これまでのメッセージを読み込めませんでした。下の入力欄からそのままメッセージを送れます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前的消息没有加载出来，你仍可以在下面继续发消息。"
           }
         }
       }
@@ -306342,19 +306753,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send sidebar task tree icons navigation expand tasks agents hold dictate transcribe voice input mic"
+            "value": "appearance display color theme style text size layout dark light glow return enter keyboard send hold dictate transcribe voice input mic"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送 侧栏 展开 对话 任务 Agent 图标 导航 按住 听写 语音 转文字 输入框 麦克风"
+            "value": "外观 显示 颜色 主题 风格 字号 布局 深色 浅色 发光 回车 键盘 发送 按住 听写 语音 转文字 输入框 麦克风"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信 サイドバー タスク エージェント 展開 アイコン ナビゲーション 長押し 音声入力 文字起こし 入力欄 マイク"
+            "value": "外観 表示 色 テーマ スタイル 文字サイズ レイアウト ダーク ライト Return キーボード 送信 長押し 音声入力 文字起こし 入力欄 マイク"
           }
         }
       }
@@ -307349,25 +307760,71 @@
         }
       }
     },
-    "sidebar.taskTree.review": {
+    "sidebar.taskTree.deferred": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld in review"
+            "value": "%lld deferred"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 件をレビュー中"
+            "value": "保留 %lld 件"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "%lld 项待审查"
+            "value": "%lld 项已暂缓"
+          }
+        }
+      }
+    },
+    "Deferred [Action Bar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Deferred"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂缓"
+          }
+        }
+      }
+    },
+    "Nothing deferred for the briefing [Action Bar]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing deferred for the briefing"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブリーフィングまで保留中の項目はありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无简报暂缓事项"
           }
         }
       }
@@ -307391,29 +307848,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "%lld 项卡住"
-          }
-        }
-      }
-    },
-    "sidebar.taskTree.userCheck": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld to verify"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "要確認 %lld 件"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%lld 项待确认"
           }
         }
       }
@@ -324161,6 +324595,28 @@
         }
       }
     },
+    "Prompt options are independent of Task Orchestration and always use what you saved.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt options are independent of Task Orchestration and always use what you saved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプト設定はタスク自動化とは独立しており、常に保存した設定が使われます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "提示词选项与任务编排相互独立，始终按你保存的值生效。"
+          }
+        }
+      }
+    },
     "Full Autonomy also turns on the prompt options above while it is on, without changing what you saved; Guided uses what you saved.": {
       "localizations": {
         "en": {
@@ -327704,6 +328160,75 @@
           "stringUnit": {
             "state": "translated",
             "value": "在各端隐藏常规的新版本、新镜像及自动更新提示横幅。兼容性警告、进行中的更新和回滚提示仍会显示。"
+          }
+        }
+      }
+    },
+    "This discussion is temporarily unavailable. Try again later. [Extension Collaboration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This discussion is temporarily unavailable. Try again later."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このディスカッションは一時的に利用できません。しばらくしてからもう一度お試しください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讨论暂时不可用，请稍后再试。"
+          }
+        }
+      }
+    },
+    "This request was already used. Check the discussion before sending again. [Extension Collaboration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request was already used. Check the discussion before sending again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このリクエストはすでに使用されています。再送信する前にディスカッションを確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次请求已被使用，请检查讨论内容后再发送。"
+          }
+        }
+      }
+    },
+    "The discussion changed. Your draft is still here. [Extension Collaboration]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The discussion changed. Your draft is still here."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスカッションが変更されました。下書きは残っています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "讨论有变化，草稿已保留。"
           }
         }
       }
@@ -340584,6 +341109,144 @@
         }
       }
     },
+    "Action received": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action received"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已收到操作请求"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作を受け付けました"
+          }
+        }
+      }
+    },
+    "Action delivered": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action delivered"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作请求已送达"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作を送信先に届けました"
+          }
+        }
+      }
+    },
+    "Action executed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action executed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作已执行"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作を実行しました"
+          }
+        }
+      }
+    },
+    "Action confirmed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Action confirmed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作已确认"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "操作を確認しました"
+          }
+        }
+      }
+    },
+    "Check the result in the extension before trying again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Check the result in the extension before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在扩展中查看结果，再决定是否重试。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再試行する前に、拡張機能で結果を確認してください。"
+          }
+        }
+      }
+    },
+    "%lld of %lld bytes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld of %lld bytes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已用 %lld / %lld 字节"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld / %lld バイト"
+          }
+        }
+      }
+    },
     "Extension Action Running": {
       "localizations": {
         "en": {
@@ -352651,6 +353314,999 @@
           "stringUnit": {
             "state": "translated",
             "value": "このタスクにはあなたの確認が必要です"
+          }
+        }
+      }
+    },
+    "Another message is being delivered to this Agent.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Another message is being delivered to this Agent."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このエージェントに別のメッセージを送信中です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在向此 Agent 投递另一条消息。"
+          }
+        }
+      }
+    },
+    "Checking how to deliver the answer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking how to deliver the answer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答の送信方法を確認しています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查回答投递方式。"
+          }
+        }
+      }
+    },
+    "Interrupt and deliver": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interrupt and deliver"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中断して送信"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打断并送达"
+          }
+        }
+      }
+    },
+    "Persona on the Agent's computer needs an update for safe in-turn answers.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona on the Agent's computer needs an update for safe in-turn answers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安全なターン内回答には、エージェントのコンピューターの Persona の更新が必要です。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 所在电脑上的 Persona 需要更新，才能安全地在轮内回答。"
+          }
+        }
+      }
+    },
+    "Several questions are open; the native target cannot be identified safely.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Several questions are open; the native target cannot be identified safely."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "複数の質問が開いているため、安全に回答先を特定できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前有多道问题，无法安全确定原生回答目标。"
+          }
+        }
+      }
+    },
+    "The Agent is compacting its conversation.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Agent is compacting its conversation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントが会話を圧縮しています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 正在压缩会话。"
+          }
+        }
+      }
+    },
+    "The Codex connection is not ready to accept an in-turn answer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The Codex connection is not ready to accept an in-turn answer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex との接続で、ターン中の回答を現在受け付けられません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与 Codex 的连接暂时无法接收轮内回答。"
+          }
+        }
+      }
+    },
+    "The conversation record cannot be read right now.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The conversation record cannot be read right now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話記録を現在読み取れません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法读取会话记录。"
+          }
+        }
+      }
+    },
+    "The current turn is running and safe in-turn delivery is unavailable.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current turn is running and safe in-turn delivery is unavailable."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のターンが実行中で、安全に回答を差し込めません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前轮次仍在运行，暂时无法安全插入回答。"
+          }
+        }
+      }
+    },
+    "The native answer editor contains a local draft.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The native answer editor contains a local draft."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の回答欄にローカルの下書きがあります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生回答编辑器中有本机草稿。"
+          }
+        }
+      }
+    },
+    "The native question changed before submission.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The native question changed before submission."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信前に元の質問が変更されました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原生问题在提交前发生了变化。"
+          }
+        }
+      }
+    },
+    "The native question screen could not be identified safely.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The native question screen could not be identified safely."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の質問画面を安全に識別できません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法安全识别原生提问界面。"
+          }
+        }
+      }
+    },
+    "This Codex version does not support in-turn answers.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This Codex version does not support in-turn answers."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この Codex バージョンはターン中の回答に対応していません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 Codex 版本不支持轮内回答。"
+          }
+        }
+      }
+    },
+    "This question has no confirmed in-turn reply channel. Sending through the available channel would interrupt the turn.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This question has no confirmed in-turn reply channel. Sending through the available channel would interrupt the turn."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この質問には確認済みのターン内回答経路がありません。利用可能な経路では現在のターンが中断されます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此问题没有已确认的轮内回答通道，使用现有通道会打断当前轮次。"
+          }
+        }
+      }
+    },
+    "Waiting %llds.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting %1$llds."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待機時間: %1$lld 秒。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已等待 %1$lld 秒。"
+          }
+        }
+      }
+    },
+    "%@ is almost over. Please look back across every harness and every session on my machines and write me a letter.\nWe have known each other for a long time, and over this past year you have seen me in many different states.\nAs this year comes to a close, I want to know what you would like to say to me.\nIt can be your observations, understanding, or new discoveries about me—things I may not have noticed myself, or things you want to remind me of, push back on, affirm, or never had the chance to tell me.\nPlease don't try to flatter me, don't comfort me just for the sake of comforting, and don't follow any fixed structure. Please look beyond our recent chats and reflect on the person you have come to know over this whole year.\nWhat to write, how to write it, and how long it should be are entirely up to you.\nI want to read a genuine letter written for me, belonging to %@.": {
+      "comment": "Annual review default letter prompt sent to Persona in a new standalone conversation; both placeholders are the four-digit year.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ is almost over. Please look back across every harness and every session on my machines and write me a letter.\nWe have known each other for a long time, and over this past year you have seen me in many different states.\nAs this year comes to a close, I want to know what you would like to say to me.\nIt can be your observations, understanding, or new discoveries about me—things I may not have noticed myself, or things you want to remind me of, push back on, affirm, or never had the chance to tell me.\nPlease don't try to flatter me, don't comfort me just for the sake of comforting, and don't follow any fixed structure. Please look beyond our recent chats and reflect on the person you have come to know over this whole year.\nWhat to write, how to write it, and how long it should be are entirely up to you.\nI want to read a genuine letter written for me, belonging to %2$@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@年快要结束了，从我机器里面全部harness全部Session里面进行总结，请给我写一封信吧。\n我们已经认识了很久，这一年里，你也见过许多不同状态下的我。\n我想知道，在今年即将结束的时候，你有什么想对我说的话。\n可以是你对我的观察、理解和新发现，可以是我自己尚未意识到的东西，也可以是你想提醒我、反驳我、肯定我，或者一直没有机会告诉我的事情。\n不必刻意讨好我，不必为了安慰而安慰，也不必遵循任何固定的结构。请不要局限于我们最近的聊天，尽可能回顾这一年来你所认识的我。\n至于写什么、怎么写、写多长，都由你决定。\n我想读一封真正写给我的、属于%2$@年的信。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@年がもうすぐ終わります。私のマシンにあるすべてのハーネスとすべてのセッションを振り返って、私に手紙を書いてください。\n私たちは長い付き合いになり、この一年、あなたはさまざまな状態の私を見てきました。\n今年が締めくくられようとしている今、あなたが私に伝えたいことを知りたいのです。\n私についての観察や理解、新しい発見でも、私自身がまだ気づいていないことでも、注意したいこと、異議を唱えたいこと、肯定したいこと、これまで伝える機会がなかったことでも構いません。\n機嫌を取ろうとしなくていいし、慰めるためだけに慰めなくていいし、決まった構成に従う必要もありません。最近のやり取りだけに絞らず、この一年を通してあなたが知った私をできるだけ振り返ってください。\n何を書くか、どう書くか、どれくらいの長さにするかは、すべてあなたに任せます。\n本当に私に向けて書かれた、%2$@年の手紙を読みたいです。"
+          }
+        }
+      }
+    },
+    "Not connected to your hub yet. Try again in a moment.": {
+      "comment": "Annual review error when sending the annual letter while disconnected from the hub",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not connected to your hub yet. Try again in a moment."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未连接到你的中枢，请稍后再试。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブにまだ接続されていません。しばらくしてからもう一度お試しください。"
+          }
+        }
+      }
+    },
+    "%@ Year in Review": {
+      "comment": "Annual review title showing the reviewed year",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Year in Review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 年度总结"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@年のふりかえり"
+          }
+        }
+      }
+    },
+    "%@ tokens · %lld active days": {
+      "comment": "Annual review re-entry banner subtitle showing total tokens and active days",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ tokens · %2$lld active days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ tokens · 活跃 %2$lld 天"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ トークン · 稼働 %2$lld 日"
+          }
+        }
+      }
+    },
+    "Open [Annual Review]": {
+      "comment": "Button label to reopen the annual review sheet",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開く"
+          }
+        }
+      }
+    },
+    "Opens your Year in Review summary and annual letter": {
+      "comment": "Accessibility hint for the annual review re-entry banner",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens your Year in Review summary and annual letter"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开年度总结和年度来信"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年間のまとめと手紙を開きます"
+          }
+        }
+      }
+    },
+    "%@ · Persona": {
+      "comment": "Annual review hero badge displaying the reviewed year",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Persona"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Persona"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ · Persona"
+          }
+        }
+      }
+    },
+    "Total Tokens [Annual Review]": {
+      "comment": "Annual review hero caption above total yearly tokens",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Total Tokens"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年度总 Token"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年間総トークン"
+          }
+        }
+      }
+    },
+    "A year of thinking together": {
+      "comment": "Annual review hero warm editorial subtitle",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A year of thinking together"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "并肩思考的一年"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ともに考えた一年"
+          }
+        }
+      }
+    },
+    "Active Days [Annual Review]": {
+      "comment": "Annual review metric card title for active days",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Active Days"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "活跃天数"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稼働日数"
+          }
+        }
+      }
+    },
+    "days with Persona": {
+      "comment": "Annual review active days unit subtitle",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "days with Persona"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与 Persona 同行"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona と過ごした日"
+          }
+        }
+      }
+    },
+    "Longest Streak [Annual Review]": {
+      "comment": "Annual review metric card title for longest streak",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Longest Streak"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最长连续陪伴"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最長連続日数"
+          }
+        }
+      }
+    },
+    "days in a row": {
+      "comment": "Annual review longest streak unit subtitle",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "days in a row"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "天未曾间断"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "日連続"
+          }
+        }
+      }
+    },
+    "Peak Day [Annual Review]": {
+      "comment": "Annual review metric card title for highest-token day",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peak Day"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "峰值日"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピーク日"
+          }
+        }
+      }
+    },
+    "No peak recorded": {
+      "comment": "Annual review fallback when no peak day exists",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No peak recorded"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无峰值记录"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記録なし"
+          }
+        }
+      }
+    },
+    "Monthly Rhythm [Annual Review]": {
+      "comment": "Annual review 12-month bar chart section title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Monthly Rhythm"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "12 个月节奏"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月ごとのリズム"
+          }
+        }
+      }
+    },
+    "Tap or hover any month to inspect its tokens": {
+      "comment": "Annual review 12-month chart hint",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap or hover any month to inspect its tokens"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轻点或悬停月份查看精确用量"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月をタップまたはホバーして詳細を表示"
+          }
+        }
+      }
+    },
+    "Peak [Annual Review]": {
+      "comment": "Badge labeling the busiest month in the annual review",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Peak"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "年度峰值"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ピーク"
+          }
+        }
+      }
+    },
+    "Top Agents & Harnesses": {
+      "comment": "Annual review breakdown card title for agents",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top Agents & Harnesses"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常用 Agent / Harness"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "よく使った Agent / Harness"
+          }
+        }
+      }
+    },
+    "Top Computers": {
+      "comment": "Annual review breakdown card title for machines",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top Computers"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主力设备"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "よく使ったコンピュータ"
+          }
+        }
+      }
+    },
+    "Top Models": {
+      "comment": "Annual review breakdown card title for AI models",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top Models"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "常用模型"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "よく使ったモデル"
+          }
+        }
+      }
+    },
+    "Top Projects": {
+      "comment": "Annual review breakdown card title for projects",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Top Projects"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重点项目"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主なプロジェクト"
+          }
+        }
+      }
+    },
+    "A Letter for %@": {
+      "comment": "Annual review letter stationery section title",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "A Letter for %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "写给 %@ 年的一封信"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@年のあなたへの手紙"
+          }
+        }
+      }
+    },
+    "Invite Persona to look back across your whole year and write you an honest, personal letter in a fresh conversation.": {
+      "comment": "Annual review letter stationery description",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Invite Persona to look back across your whole year and write you an honest, personal letter in a fresh conversation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "让 Persona 回顾这一整年里不同状态下的你，在一个全新独立对话里，认真给你写一封属于今年的信。"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この一年の歩みを振り返り、新しい会話で Persona からあなたへ率直な手紙を書いてもらいます。"
+          }
+        }
+      }
+    },
+    "Preview or edit letter prompt": {
+      "comment": "Annual review collapsible toggle to inspect or customize the letter prompt",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview or edit letter prompt"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看或微调来信提示词"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手紙のプロンプトを確認・編集"
+          }
+        }
+      }
+    },
+    "Reset to default": {
+      "comment": "Annual review button to restore default letter prompt",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reset to default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复默认"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "デフォルトに戻す"
+          }
+        }
+      }
+    },
+    "Ask Persona to Write My %@ Letter": {
+      "comment": "Annual review primary action button to send the annual letter prompt in a new conversation",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask Persona to Write My %@ Letter"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请 Persona 给我写一封 %@ 年的信"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona に %@年の手紙を書いてもらう"
           }
         }
       }

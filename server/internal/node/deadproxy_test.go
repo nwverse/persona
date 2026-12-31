@@ -213,7 +213,7 @@ func TestManagedCodexAssistantProxyEnv(t *testing.T) {
 	withFakeHub(t, n)
 	const proxy = "http://override.example:8080"
 	n.setCatalog([]proto.ManagedLauncher{{Name: "managed-proxy", Agent: "codex", Proxy: "http://proxy.example:3128", Env: "HTTPS_PROXY=" + proxy}})
-	p, err := n.spawnCodex("", t.TempDir(), "managed-proxy", false, false)
+	p, err := n.spawnCodex(t.TempDir(), "managed-proxy", false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,32 +221,6 @@ func TestManagedCodexAssistantProxyEnv(t *testing.T) {
 	got, err := os.ReadFile(record)
 	if want := proxy + "|" + proxy + "||\n"; err != nil || string(got) != want {
 		t.Fatalf("Codex proxy environment = %q, %v, want %q", got, err, want)
-	}
-}
-
-// One rule for a line, the hub's (checkEnv) and the apps' too: "export" and any space after it, a byte-order mark,
-// quotes, and a comment after an unquoted value.
-func TestLauncherEnvLines(t *testing.T) {
-	for line, want := range map[string][3]string{
-		"export\tFOO=1":            {"FOO", "1", "ok"},
-		"\uFEFFFOO=1":              {"FOO", "1", "ok"},
-		"HTTP_PROXY= # off":        {"HTTP_PROXY", "", "ok"},
-		`A="x # y" # z`:            {"A", "x # y", "ok"},
-		"A='it''s'":                {"A", "it", "ok"},
-		"B=p#q":                    {"B", "p#q", "ok"},
-		"  # a note":               {"", "", "ok"},
-		"export =1":                {"", "", "bad"},
-		"1A=x":                     {"", "", "bad"},
-		"no assignment":            {"", "", "bad"},
-		"export FOO_BAR=a b":       {"FOO_BAR", "a b", "ok"},
-		"exportFOO=1":              {"exportFOO", "1", "ok"},
-		"FOO = spaced  ":           {"FOO", "spaced", "ok"},
-		"PATH_LIKE=$HOME/bin:/usr": {"PATH_LIKE", "$HOME/bin:/usr", "ok"},
-	} {
-		k, v, ok := envLine(line)
-		if got := [3]string{k, v, map[bool]string{true: "ok", false: "bad"}[ok]}; got != want {
-			t.Errorf("%q: %q, want %q", line, got, want)
-		}
 	}
 }
 

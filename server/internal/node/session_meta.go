@@ -181,9 +181,9 @@ const metaMinInterval = 3 * time.Second
 // of a few seconds ago must not make (metaMinInterval).
 func (n *Node) metaNow(path string, st os.FileInfo) quickMeta {
 	n.mu.Lock()
-	if prev, ok := n.metas[path]; ok {
+	if prev, ok := n.transcriptMetaCache.Metas().Get(path); ok {
 		prev.readAt = time.Time{}
-		n.metas[path] = prev
+		n.transcriptMetaCache.Metas().Put(path, prev)
 	}
 	n.mu.Unlock()
 	return n.meta(path, st)
@@ -200,7 +200,7 @@ func (n *Node) metaQuick(path string, st os.FileInfo) quickMeta {
 
 func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 	n.mu.Lock()
-	m, ok := n.metas[path]
+	m, ok := n.transcriptMetaCache.Metas().Get(path)
 	n.mu.Unlock()
 	if len(m.rewound) == 0 {
 		if rw := n.persistedRewindLines(path); len(rw) > 0 {
@@ -224,9 +224,9 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 			n.mergeModelFallback(path, &m)
 			n.mergeNamingMetadata(path, &m)
 			n.mu.Lock()
-			current := n.metas[path]
+			current := n.transcriptMetaCache.Metas().Value(path)
 			m.toolLoop = current.toolLoop
-			n.metas[path] = m
+			n.transcriptMetaCache.Metas().Put(path, m)
 			n.mu.Unlock()
 		}
 		if m.size != st.Size() || !m.mtime.Equal(st.ModTime()) {
@@ -262,12 +262,9 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 		m.bgWait = true // a subsequent full n.meta call will populate bgScan state
 	}
 	n.mu.Lock()
-	current := n.metas[path]
+	current := n.transcriptMetaCache.Metas().Value(path)
 	m.toolLoop = current.toolLoop
-	if n.metas == nil {
-		n.metas = map[string]quickMeta{}
-	}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	return m
 }
@@ -499,14 +496,7 @@ func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, age
 // task_started the moment a turn begins; herdr reads "working" off the screen and can be a moment ahead of it.
 const codexStaleWorking = 30 * time.Second
 
-// codexTurnOver reports whether a Codex session herdr calls working has in fact finished: its rollout ends with the
-// turn complete and nothing has been written for a while. herdr has said so for hours-old turns (2026-10-30: a turn
-// finished two days earlier showed "working for 45 hours" for eight minutes, the rollout untouched).
-func (n *Node) codexTurnOver(id string, now time.Time) bool {
-	return n.codexTurnOverIn(id, now, nil)
-}
-
-func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bool {
+func (n *Node) codexTurnOverIn(id string, now time.Time, pass *listRound) bool {
 	// Paginated history can contain only older completed turns while a continuation runs. The live owner's
 	// cached observation wins even when this node joined after turn/started and has not observed a turn ID.
 	if _, thread, err := n.codexOwner(id); err == nil &&
@@ -517,7 +507,7 @@ func (n *Node) codexTurnOverIn(id string, now time.Time, pass *codexListPass) bo
 	if p == "" {
 		return false
 	}
-	st, err := pass.stat(p)
+	st, err := pass.files().stat(p)
 	if err != nil {
 		return false
 	}

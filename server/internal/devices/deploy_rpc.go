@@ -557,7 +557,7 @@ func (m *Machine) startRPCDeploymentRunWithBaseline(pkg nodePackage, saved *node
 		ExpectedGeneration: expectedGen,
 		baselineInstance:   baselineInstance,
 	}
-	resuming := saved != nil
+	resuming := saved != nil && isPostCommitPhase(saved.Phase)
 	if saved != nil {
 		record = *saved
 		record.baselineInstance = record.PreviousInstance
@@ -594,7 +594,7 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 		record.baselineInstance = record.PreviousInstance
 	}
 	m.mu.Lock()
-	already := resuming && m.online && replacementProcessReady(m.info, &record, nil, m.peer, "")
+	already := resuming && isPostCommitPhase(record.Phase) && m.online && replacementProcessReady(m.info, &record, nil, m.peer, "")
 	resumingDrain := !already && !record.SessionHost && record.Phase == "draining" && matchesDrainingInfo(record, m.info)
 	resumingSessionHost := !already && resuming && record.SessionHost && record.Phase == "switching" &&
 		m.online && m.info.Version == record.Target && !samePreviousInstance(m.info, record)
@@ -606,11 +606,11 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 	if autoAlreadyOnTarget {
 		err = m.convergeAlreadyRunningTarget(ctx, &record, nil, resuming)
 	} else {
-		if !already && !resumingDrain && !resumingSessionHost { // a release's build is downloaded and checked first (phase transferring)
+		if !already && !resumingDrain && !resumingSessionHost { // a release's build is downloaded and checked first (phase transferring), unless the node pulls it directly
 			if pkg.path == "" {
 				err = m.deploymentPhase(ctx, &record, "transferring")
 			}
-			if err == nil {
+			if err == nil && !m.canPullDeployment(pkg, record) {
 				bin, err = m.fetchDeployment(ctx, pkg)
 				m.mu.Lock()
 				record.Source = m.deploySource
@@ -634,15 +634,19 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 			}
 		}
 		if !autoAlreadyOnTarget && err == nil {
-			err = m.performRPCDeploymentWith(ctx, bin, &record, resuming)
+			err = m.performRPCDeploymentPkg(ctx, pkg, bin, &record, resuming)
 		}
 	}
 	if ctx.Err() == nil {
 		lastPhase, lastTxID := record.Phase, record.TransactionID
 		beginSent := record.beginSent || lastTxID != ""
+		committed := record.commitSent || (resuming && isPostCommitPhase(lastPhase))
 		record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
 		if err != nil {
 			record.State, record.Error = "failed", err.Error()
+			if committed && lastTxID != "" {
+				record.TransactionID = lastTxID
+			}
 		} else {
 			if record.convergedNoOp {
 				record.Source = ""
@@ -696,6 +700,10 @@ func (m *Machine) performRPCDeployment(ctx context.Context, bin string, record *
 }
 
 func (m *Machine) performRPCDeploymentWith(ctx context.Context, bin string, record *nodeDeployRecord, resuming bool) error {
+	return m.performRPCDeploymentPkg(ctx, nodePackage{}, bin, record, resuming)
+}
+
+func (m *Machine) performRPCDeploymentPkg(ctx context.Context, pkg nodePackage, bin string, record *nodeDeployRecord, resuming bool) error {
 	if record.Target == "" {
 		return i18n.Err("devices-deploy.not_confirmed")
 	}
@@ -704,9 +712,9 @@ func (m *Machine) performRPCDeploymentWith(ctx context.Context, bin string, reco
 	m.mu.Unlock()
 	var err error
 	if !sessionHost {
-		err = m.legacyNodeUpdate(ctx, bin, record, resuming)
+		err = m.legacyNodeUpdatePkg(ctx, pkg, bin, record, resuming)
 	} else {
-		err = m.performSessionHostDeployment(ctx, bin, record, resuming)
+		err = m.performSessionHostDeploymentPkg(ctx, pkg, bin, record, resuming)
 	}
 	var cliff *bootstrapSizeCliffError
 	if errors.As(err, &cliff) {
@@ -975,8 +983,12 @@ func (m *Machine) convergeAlreadyRunningTarget(ctx context.Context, record *node
 }
 
 func (m *Machine) performSessionHostDeployment(ctx context.Context, bin string, record *nodeDeployRecord, resuming bool) error {
+	return m.performSessionHostDeploymentPkg(ctx, nodePackage{}, bin, record, resuming)
+}
+
+func (m *Machine) performSessionHostDeploymentPkg(ctx context.Context, pkg nodePackage, bin string, record *nodeDeployRecord, resuming bool) error {
 	m.mu.Lock()
-	already := resuming && m.online && replacementProcessReady(m.info, record, nil, m.peer, "")
+	already := resuming && isPostCommitPhase(record.Phase) && m.online && replacementProcessReady(m.info, record, nil, m.peer, "")
 	resumingSwitching := !already && resuming && record.SessionHost && record.Phase == "switching" &&
 		m.online && m.info.Version == record.Target && !samePreviousInstance(m.info, *record)
 	m.mu.Unlock()
@@ -989,7 +1001,7 @@ func (m *Machine) performSessionHostDeployment(ctx context.Context, bin string, 
 	record.beginSent = false
 	record.commitSent = false
 	record.SessionHost = true
-	outcome, err := m.transferAndCommitSessionHostUpdate(ctx, bin, record)
+	outcome, err := m.transferAndCommitSessionHostUpdatePkg(ctx, pkg, bin, record)
 	if err != nil {
 		return err
 	}
@@ -1239,7 +1251,12 @@ func (m *Machine) uploadNodeUpdateBinary(
 }
 
 func (m *Machine) transferAndCommitSessionHostUpdate(ctx context.Context, bin string, record *nodeDeployRecord) (sessionHostCommitOutcome, error) {
-	peer, preVersion, txID, abort, err := m.uploadNodeUpdateBinary(ctx, bin, record, func() {
+	return m.transferAndCommitSessionHostUpdatePkg(ctx, nodePackage{}, bin, record)
+}
+
+func (m *Machine) transferAndCommitSessionHostUpdatePkg(ctx context.Context, pkg nodePackage, bin string, record *nodeDeployRecord) (sessionHostCommitOutcome, error) {
+	var pullAttempted bool
+	peer, preVersion, txID, abort, err := m.uploadOrPullNodeUpdate(ctx, pkg, bin, record, &pullAttempted, func() {
 		record.SessionHost = true
 		record.HotUpdate = false
 		record.RunnersBefore = 0
@@ -1576,7 +1593,8 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 					if record.SessionHost {
 						allowLateConfirm = verifySessionHostHandover(info, &record) == nil
 					} else if !record.HotUpdate {
-						allowLateConfirm = hotUpdateReady(info, &record)
+						allowLateConfirm = hotUpdateReady(info, &record) &&
+							(info.Handover == nil || info.Handover.Update == "" || string(info.Handover.Update) == record.TransactionID)
 					}
 				} else {
 					// Out-of-band upgrade to the current authoritative target version:
@@ -1630,8 +1648,8 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 	// A pre-commit queued automatic update whose node upgraded out-of-band onto
 	// record.Target (for example via local hot-standby) converges directly instead
 	// of re-fetching/transferring or staying stuck in queued when AutoUpdateNodes is off.
-	installed := record.Phase == "restarting" || record.Phase == "confirming" || record.Phase == "switching"
-	if !installed && record.Phase != "draining" && canAutoConvergeWithoutInstall(true, peer, info, record, true) &&
+	postCommit := isPostCommitPhase(record.Phase)
+	if !postCommit && canAutoConvergeWithoutInstall(true, peer, info, record, true) &&
 		!cfg.DevelopmentHold && m.d.CheckDevelopmentTarget(ctx, cfg.DevelopmentTarget) == nil &&
 		(record.Development == nil || m.d.CheckDevelopmentTarget(ctx, record.Development) == nil) {
 		if info.NodeUpdate && peer != nil && confirmedVersion != info.Version {
@@ -1652,7 +1670,7 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 	// If a pre-commit queued automatic update already has a newer authoritative hub
 	// target and the node upgraded out-of-band onto that newer version (skipping
 	// record.Target), converge directly rather than failing with hub_changed.
-	if !installed && record.Phase != "draining" && record.Auto && record.TransactionID == "" &&
+	if !postCommit && record.Auto && record.TransactionID == "" &&
 		!unreplacedInstance && supersededByAuthoritativeCurrent(record) &&
 		!cfg.DevelopmentHold && m.d.CheckDevelopmentTarget(ctx, cfg.DevelopmentTarget) == nil &&
 		outOfBandConvergedHealthy(info, &record) {
@@ -1685,12 +1703,15 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 			sessionHostPending = true
 		}
 	}
+	// Only post-commit phases can already have an installed candidate from this record;
+	// pre-commit records must pass the out-of-band convergence checks above or run a normal transfer.
+	installedReady := postCommit && replacementProcessReady(info, &record, nil, peer, "")
 	// A Hub-only update must not resume an old queued transfer. Confirmation of
 	// already installed candidates (including an in-progress drain or pending session_host_v1 report) remains allowed.
-	if !m.d.config().AutoUpdateNodes && !replacementProcessReady(info, &record, nil, peer, "") && !drainingNow && !sessionHostPending && !sessionHostTerminal {
+	if !m.d.config().AutoUpdateNodes && !installedReady && !drainingNow && !sessionHostPending && !sessionHostTerminal {
 		return
 	}
-	if (installed || record.Phase == "draining") && replacementProcessReady(info, &record, nil, peer, "") {
+	if installedReady {
 		// Running what it was sent: confirmed, whatever the target is now (a newer one, or one not known while the
 		// release site is away, is no reason to let the node roll a working update back; updateOnConnect moves it on).
 		err = m.startRPCDeployment(nodePackage{Version: record.Target}, &record)
@@ -1713,33 +1734,31 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 			return
 		case record.Target != target:
 			err = i18n.Err("devices-deploy.hub_changed")
-		case installed || record.Phase == "draining":
+		case postCommit:
 			// An accepted install (or a drain that is no longer active on the node) may have rolled back while the
 			// hub was down. Do not automatically reinstall a build that just failed to start.
 			err = i18n.Err("devices-deploy.rolled_back")
 		default:
-			pkg := nodePackage{Version: record.Target} // running it already: only confirmed
-			if !replacementProcessReady(info, &record, nil, peer, "") {
-				if !turn {
-					m.d.queueFleetUpdate(m, func(ctx context.Context) { m.nodeUpdateConnectedAt(ctx, peer, info, true) })
-					return
-				}
-				pkg, err = m.d.nodePackageForInfo(ctx, info)
-				if err == nil && (pkg.Version != record.Target || pkg.Fallback && !record.Fallback) {
-					// The build found now is another one than the record's, or the same version now as a fallback (the
-					// hub moved to a version without a release of its own): what was queued for the hub's version
-					// does not go out as a fallback by itself.
-					err = i18n.Err("devices-deploy.hub_changed")
-				}
-				if err == nil {
-					if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
-						if limit, blocked := m.queuedRecordBlockedBySizeCliff(info, record, pkgSize); blocked {
-							m.pauseQueuedSizeCliffRecord(ctx, peer, info, record, limit, pkgSize)
-							return
-						}
-						if record.BootstrapSizeCliff {
-							record.clearBootstrapSizeCliff()
-						}
+			if !turn {
+				m.d.queueFleetUpdate(m, func(ctx context.Context) { m.nodeUpdateConnectedAt(ctx, peer, info, true) })
+				return
+			}
+			var pkg nodePackage
+			pkg, err = m.d.nodePackageForInfo(ctx, info)
+			if err == nil && (pkg.Version != record.Target || pkg.Fallback && !record.Fallback) {
+				// The build found now is another one than the record's, or the same version now as a fallback (the
+				// hub moved to a version without a release of its own): what was queued for the hub's version
+				// does not go out as a fallback by itself.
+				err = i18n.Err("devices-deploy.hub_changed")
+			}
+			if err == nil {
+				if pkgSize := packageKnownSize(pkg); pkgSize > 0 {
+					if limit, blocked := m.queuedRecordBlockedBySizeCliff(info, record, pkgSize); blocked {
+						m.pauseQueuedSizeCliffRecord(ctx, peer, info, record, limit, pkgSize)
+						return
+					}
+					if record.BootstrapSizeCliff {
+						record.clearBootstrapSizeCliff()
 					}
 				}
 			}
@@ -1749,7 +1768,10 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 		}
 	}
 	if err != nil {
-		record.State, record.Phase, record.TransactionID, record.Error = "failed", "", "", err.Error()
+		record.State, record.Phase, record.Error = "failed", "", err.Error()
+		if !postCommit {
+			record.TransactionID = ""
+		}
 		_ = m.saveDeployRecord(ctx, record)
 		m.mu.Lock()
 		m.deployErr = err.Error()
@@ -2020,9 +2042,12 @@ func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *h
 		return makeErr("handover_missing", false, "node.info.handover is missing")
 	}
 
-	if record != nil && record.TransactionID != "" && rep.Update != "" && string(rep.Update) != record.TransactionID {
+	if record != nil && rep.Update != "" && string(rep.Update) != record.TransactionID {
 		if record.PreviousGeneration > 0 && rep.Generation <= record.PreviousGeneration {
 			return makeErr("generation_mismatch", false, fmt.Sprintf("waiting for generation %d (still seeing previous update %q at generation %d)", expectedGen, rep.Update, rep.Generation))
+		}
+		if record.TransactionID == "" {
+			return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match uncommitted deploy record", rep.Update))
 		}
 		return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
 	}

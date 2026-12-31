@@ -68,12 +68,10 @@ func (e Entry) WithVerifiedWorkerShare() Entry {
 	return e
 }
 
-// AtObservation uses the time of a verified local source revision.
-func (e Entry) AtObservation(stamp time.Time) Entry {
-	if !stamp.IsZero() {
-		e.record.UpdatedAt = stamp.UTC().Format(time.RFC3339Nano)
-	}
-	return e
+// SourceTime is when the source was recorded, or zero if the provider gave no time.
+func (e Entry) SourceTime() time.Time {
+	at, _ := time.Parse(time.RFC3339Nano, e.record.UpdatedAt)
+	return at
 }
 
 func (e Entry) SourceRef() string { return e.record.SourceRef }
@@ -538,15 +536,21 @@ func (e Entry) Searchable() bool {
 	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
 }
 
-// AutoFact is for authenticated main-conversation owner reads only.
-func (e Entry) AutoFact() bool { return e.automaticFact("", true) }
+// StandaloneWorkflow identifies a provider-local workflow with no archive or project references.
+func (e Entry) StandaloneWorkflow() bool {
+	r := e.record
+	return r.Layer == "" && r.SourceRef == "" && len(r.SourceRefs) == 0 && !r.Observation && e.where == nil && len(r.Subjects) == 0
+}
+
+// AutoFact admits conditional entries only for the main turn, where SelectEntities checks them.
+func (e Entry) AutoFact(main bool) bool { return e.automaticFact("", true, main) }
 
 // WorkerFact requires the authenticated project to match any location grant.
-func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false) }
+func (e Entry) WorkerFact(project string) bool { return e.automaticFact(project, false, false) }
 
-func (e Entry) automaticFact(project string, owner bool) bool {
+func (e Entry) automaticFact(project string, owner, main bool) bool {
 	r := e.record
-	if !e.Searchable() || r.Layer != "fact" || r.OriginSpace != "" || r.Standing || e.who != nil || e.when != nil {
+	if !e.Searchable() || r.OriginSpace != "" || r.Standing || e.who != nil || !main && (r.Layer != "fact" || e.when != nil) {
 		return false
 	}
 	w := e.where
@@ -558,4 +562,21 @@ func (e Entry) automaticFact(project string, owner bool) bool {
 	}
 	place := w.Places[0]
 	return place.Kind == proto.AssistantEntryPlaceProject && place.ID != "" && (owner || string(place.ID) == project)
+}
+
+// SharedWorkerFact checks applicability against verified source projects.
+// All explicit project tags must agree, even if one location already matches.
+func (e Entry) SharedWorkerFact(projects []string) bool {
+	for _, tag := range e.record.Subjects {
+		if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") && !projectIn(projects, tag) {
+			return false
+		}
+	}
+	if !NewScene("", "", projects, "").ForTask().Includes(e) {
+		return false
+	}
+	if len(projects) == 0 {
+		return e.WorkerFact("")
+	}
+	return slices.ContainsFunc(projects, e.WorkerFact)
 }

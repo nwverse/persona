@@ -267,7 +267,7 @@ func (h *liveHub) isWithdrawn(id string) bool {
 func daemonNode(t *testing.T, c *herdr.Client, d *liveDaemon) (*Node, *liveHub) {
 	n := liveCodexNode(c)
 	n.logger = log.New(os.Stderr, "node: ", log.Lmicroseconds)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = t.TempDir()
 	n.codices = newCodexRegistry()
 	n.codices.scan = func() []codexProcess { return nil } // never the processes (and daemons) in use
@@ -316,7 +316,7 @@ type daemonCases struct {
 
 func (dc *daemonCases) joined() bool {
 	route, _ := dc.lc.n.codexRoute(dc.lc.id)
-	return route == codexRouteAppServer
+	return route == codexdaemon.RouteAppServer
 }
 
 // approval asks for a command approval and waits for its card.
@@ -675,7 +675,7 @@ func (dc *daemonCases) caseFallback(n int) error {
 	}
 	f := dc.fallback
 	f.sync()
-	if route, note := f.n.codexRoute(f.id); route != codexRouteTerminal || note == "" {
+	if route, note := f.n.codexRoute(f.id); route != codexdaemon.RouteTerminal || note == "" {
 		return fmt.Errorf("route %q %q", route, note)
 	}
 	off := f.size()

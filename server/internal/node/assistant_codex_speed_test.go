@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,7 +43,7 @@ func TestCodexAssistantStartSpeedPrecedesFirstTurn(t *testing.T) {
 				f.errors = map[string]string{"thread/settings/update": tc.refuse}
 				f.mu.Unlock()
 			}
-			id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, "high",
+			id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "cx_test", text: "hello", mode: proto.ModeBypass, effort: "high"},
 				modelExecution{Effort: "high", ServiceTier: tc.tier})
 			if tc.refuse != "" {
 				if err == nil || len(f.sent("turn/start")) != 0 {
@@ -58,10 +59,10 @@ func TestCodexAssistantStartSpeedPrecedesFirstTurn(t *testing.T) {
 				if registered || spare != nil {
 					t.Fatalf("refused start left a process: registered %t spare %p", registered, spare)
 				}
-				if _, known := n.state.get(testThread); known {
+				if _, known := recordtest.Get(n.state, testThread); known {
 					t.Fatal("refused start persisted a conversation")
 				}
-				for _, row := range n.assistantSessions() {
+				for _, row := range n.assistantSessionsIn(nil) {
 					if row.SessionID == testThread {
 						t.Fatalf("refused start is still listed: %+v", row)
 					}
@@ -126,10 +127,9 @@ func TestAssistantServiceTierRefusesBeforeNormalization(t *testing.T) {
 			probedLaunchers(t, map[string]string{"claude": "claude"})
 			withFakeHub(t, n)
 			if tc.guest {
-				n.state.put(tc.id, sessionState{Launcher: "claude", Guest: []string{"lark_agent_reply"}})
+				recordtest.Put(n.state, tc.id, recordtest.Row{Launcher: "claude", Guest: []string{"lark_agent_reply"}})
 			}
-			id, err := n.assistantSend(context.Background(), tc.id, t.TempDir(), "claude", "hello", nil, proto.ModeBypass, "",
-				modelExecution{ServiceTier: "priority"})
+			id, err := n.admitAssistant(context.Background(), assistantMessage{id: tc.id, cwd: t.TempDir(), launcher: "claude", text: "hello", mode: proto.ModeBypass}, modelExecution{ServiceTier: "priority"})
 			if id != "" || refusalCode(err) != tc.code {
 				t.Fatalf("start: id %q code %q err %v, want %q", id, refusalCode(err), err, tc.code)
 			}
@@ -160,7 +160,7 @@ func TestCodexAssistantSpeed(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(testThread, "", p)
 	n.mu.Unlock()
-	rows := n.assistantSessions()
+	rows := n.assistantSessionsIn(nil)
 	if len(rows) != 1 || rows[0].ServiceTier != "default" || len(rows[0].ServiceTiers) != 2 {
 		t.Fatalf("assistant speed missing: %+v", rows)
 	}
@@ -313,7 +313,7 @@ func TestCodexAssistantSpeedFollowsLiveSwitchAndExplicitModel(t *testing.T) {
 			f.mu.Lock()
 			f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": turn, "status": "inProgress"}}
 			f.mu.Unlock()
-			if err := n.deliverCodex(t.Context(), c, "", "hi", nil); err != nil {
+			if err := askCodex(t.Context(), n, c, "", "hi", nil); err != nil {
 				t.Fatalf("deliver failed: %v", err)
 			}
 			codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": turn, "status": "completed"}})

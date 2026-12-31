@@ -41,14 +41,26 @@ final class HubPairingCoordinator {
     /// functions (HubLinks.swift), which save it (`saveRegistry`).
     var registry: HubRegistry
     /// The group hub-level pages show (`selectHub`); the first group when it is not one of them.
-    var hubGroup: String
+    var hubGroup: String {
+        didSet { hubGroupNow = hubGroup }
+    }
+    /// Unobserved mirror of `hubGroup` for `AppModel.protectedSessionKeys()` (P5).
+    @ObservationIgnored private(set) var hubGroupNow: String
     /// What a Settings disconnect is signing this device out of (HubSignOut.swift); nil when none runs.
     var hubSignOut: HubSignOutScope?
     /// One per group, in the registry's order; the demo's alone in Demo Mode.
     var links: [HubLink] = [] {
         didSet {
+            linksNow = links
             onLinksDidChange?(oldValue, links)
         }
+    }
+    /// Unobserved mirror of `links` for `AppModel.protectedSessionKeys()` (P5).
+    @ObservationIgnored private(set) var linksNow: [HubLink] = []
+
+    /// Active hub group resolved without `@Observable` tracking (`hub?.group ?? ""`).
+    var hubGroupForActiveLinkNow: String {
+        linksNow.first(where: { $0.group == hubGroupNow })?.group ?? linksNow.first?.group ?? ""
     }
     /// The machine whose engine the pairing asks for (a newly paired group's hub machine).
     var pairingEngineMachine: MachineRef?
@@ -99,6 +111,7 @@ final class HubPairingCoordinator {
     ) {
         self.registry = registry
         self.hubGroup = hubGroup
+        self.hubGroupNow = hubGroup
         self.registryUnreadable = registryUnreadable
         self.readHubRegistry = readHubRegistry
         self.hubSelectionDefaults = hubSelectionDefaults
@@ -406,7 +419,10 @@ final class HubPairingCoordinator {
         }
         if let ssh, ssh.isUsable {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
-            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
+            if !direct {
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url)
+                new = new.scoped(to: SSHTunnels.pairingID)
+            }
         }
         let client = pairingClient(for: new)
         let pairedMachines: [Machine]
@@ -539,7 +555,8 @@ final class HubPairingCoordinator {
         var tried: [HubRoute.Tried] = []
         if let ssh, ssh.isUsable, ssh.always {
             try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-            let first = candidates[0]
+            var first = candidates[0]
+            first.config = first.config.scoped(to: SSHTunnels.pairingID)
             let res = await inspectTunneled(first)
             tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
             if res.outcome == .answers {
@@ -553,7 +570,8 @@ final class HubPairingCoordinator {
             tried = probe.tried
             if winner == nil, let ssh, ssh.isUsable {
                 try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-                let first = candidates[0]
+                var first = candidates[0]
+                first.config = first.config.scoped(to: SSHTunnels.pairingID)
                 let res = await inspectTunneled(first)
                 tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
                 if res.outcome == .answers {

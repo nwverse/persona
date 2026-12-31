@@ -10,7 +10,7 @@ import (
 
 func archiveRec(machine, session string, archived bool, changed time.Time) Record {
 	return Record{
-		Session:   proto.Session{MachineID: machine, SessionID: session, Status: proto.StatusOffline, State: proto.StateOffline},
+		Session:   storedSession{MachineID: machine, SessionID: session, Status: proto.StatusOffline, State: proto.StateOffline},
 		Archived:  archived,
 		ChangedAt: changed,
 	}
@@ -254,9 +254,9 @@ func TestArchivedAtSessionMatchesAliasesAndNewestRestore(t *testing.T) {
 		t.Fatal("unloaded ledger reported archived")
 	}
 	aliasedArchived := archiveRec("mac", "canon-1", true, t1)
-	aliasedArchived.Session.SetAliases([]string{"pane-1"})
+	aliasedArchived.Session.Hierarchy = &proto.SessionHierarchy{Aliases: []string{"pane-1"}}
 	overriddenArchived := archiveRec("mac", "canon-2", true, t1)
-	overriddenArchived.Session.SetAliases([]string{"pane-2"})
+	overriddenArchived.Session.Hierarchy = &proto.SessionHierarchy{Aliases: []string{"pane-2"}}
 	records := map[string]Record{
 		RuntimeListID("mac", "canon-1"): aliasedArchived,
 		RuntimeListID("mac", "canon-2"): overriddenArchived,
@@ -302,5 +302,25 @@ func TestReadOnlyActivityDoesNotPlanARestore(t *testing.T) {
 	next, _ := PlanRestores("box", rows, ledger, pending, 0, func() time.Time { return at.Add(2 * time.Minute) })
 	if rec, ok := next[key]; !ok || rec.Archived || !pending[key] || !ledger[key].Archived || rec.Source == nil || rec.Source.Action != proto.ArchiveActionActivityRestore {
 		t.Fatal("publication should plan a restore in a separate ledger")
+	}
+}
+
+// What is kept of a bot's chat says whose it is, and nothing is written into a record from before that does not: the computer's book of
+// its bots' chats knows it (devices).
+func TestARecordSaysWhoseChatItIs(t *testing.T) {
+	chat := proto.Session{MachineID: "mac", SessionID: "chat", Title: "Release notes", Status: proto.StatusIdle, UpdatedAt: time.Now().Add(-time.Hour).UTC()}
+	chat.SetBot(&proto.BotRef{ID: "b1", Name: "Helper", Home: true, Untitled: true})
+	want := proto.BotRef{ID: "b1", Name: "Helper", Untitled: true} // which is the open Home Chat is for the computer to say
+	plain := chat
+	plain.SetBot(nil)
+	if kept := Snapshot(chat); kept.Bot() == nil || *kept.Bot() != want || !chat.Bot().Home {
+		t.Fatalf("kept as %+v, the row itself %+v", kept.Bot(), chat.Bot())
+	}
+	if kept := Snapshot(plain); kept.IsBot() || kept.Hierarchy != nil {
+		t.Fatalf("a session of nobody's kept as %+v", kept.Hierarchy)
+	}
+	old := map[string]Record{RuntimeListID("mac", "chat"): {Session: KeepSession(Snapshot(plain)), Archived: true, ChangedAt: time.Now().UTC()}}
+	if next, _ := PlanRestores("mac", []proto.Session{chat}, old, map[string]bool{}, 0, time.Now); next != nil {
+		t.Errorf("a record that had ended was written again: %+v", next)
 	}
 }

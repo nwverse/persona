@@ -30,8 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/hub/artifactrules"
-	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
+	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
@@ -93,7 +92,7 @@ func (h *Hub) routes() http.Handler {
 	// Members check ingress before forwarding to the center's shared API.
 	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
 	h.mesh.localAuthedAPI.Store(authedAPI)
-	protected := h.centerArtifacts(h.sharing().CenterSharing(h.auth(authedAPI)))
+	protected := h.artifactOwner().CenterArtifacts(h.sharing().CenterSharing(h.auth(authedAPI)))
 	centerAPI := h.centerSignInIdentity(httpauth.CenterLogins(browserAPI, passwordAPI, protected))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
@@ -104,8 +103,10 @@ func (h *Hub) routes() http.Handler {
 	mux.Handle("/api/", appAPI)
 	mux.Handle("/", h.adminRoutes(mux, appAPI, h.webHandler(filepath.Join(h.cfg.dir, "web"))))
 	local := h.plaintextLoopbackOnly(h.peerComponent().LinkTunnelDispatcher(jsonRouteErrors(mux)))
-	shared := h.artifactsDispatcher(h.sharing().SharingDispatcher(local))
+	shared := h.artifactOwner().Dispatcher(h.sharing().SharingDispatcher(local))
 	root := h.previewDispatcher(h.outerLayers(h.privateNetworkOnly(shared)))
+	probe := h.readOnlySessionDeps().ProbeHandler(webApp(filepath.Join(h.cfg.dir, "web")))
+	root = httpauth.ProbeIngress(root, h.privateNetworkOnly(h.plaintextLoopbackOnly(h.transportGate(probe))))
 	tunnelBase := hubedge.IdleBodies(root)
 	h.tunnel.Handler.Store(&tunnelBase)
 	return root
@@ -136,12 +137,11 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	sharing := h.sharing()
 	register(h.deviceRoutesRelayed, sharing.SharingRoutes, sharing.RegisterSiteRoutes)
 	reviewshares.RegisterOwnerRoutes(api, h.reviewOwnerDeps())
-	artifactapp.RegisterRoutes(api, h.artifactRoutesDeps())
-	artifactapp.RegisterStateRoutes(api, h.artifactStateRoutesDeps())
+	h.artifactOwner().RegisterOwnerRoutes(api)
+	h.artifactOwner().RegisterStateRoutes(api)
 	register(h.fileRoutes, h.machineFileRoutes, h.gitRoutes)
 	register(h.agentSettingsRoutes, h.sessionRoutes, h.paneRoutes, h.nodeDoctorRoutes)
-	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes,
-		h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
+	register(h.machineProcRoutes, h.machineToolchainRoutes, h.machineServicesRoutes, h.machineNetworkRoutes, h.machineStorageRoutes, h.nodeUpdateRelayRoutes)
 	api.HandleFunc("GET /api/v1/interactions", func(w http.ResponseWriter, r *http.Request) {
 		pendingCards, _ := h.reported.cards.Snapshot()
 		ixs := visibleInteractions(pendingCards, h.requestHasElicitation(r))
@@ -173,7 +173,15 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
-	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes)
+	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.pairRoutes, func(api *http.ServeMux) {
+		httpauth.RegisterLinkRoutingRoutes(api, httpauth.NewLinkRouting(func(fn func(http.ResponseWriter, *http.Request, httpauth.LinkMachine)) http.HandlerFunc {
+			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
+				fn(w, r, httpauth.MachineAdapter(m.call, m.announces))
+			})
+		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, func(r *http.Request, mid, action string, raw []byte) {
+			h.machineAudit(r.Context(), mid, action, trustActor(principalOf(r.Context())), raw)
+		}, callErr))
+	})
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
@@ -525,18 +533,13 @@ func loggedPath(p string) string {
 
 // requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
 func requestLogPath(p string) (path string, hideQuery bool) {
-	for _, prefix := range []string{"/share/", publicshare.AgentSharePrefix, publicArtifactSitePrefix, publicArtifactPreviewPrefix, assistantwire.HealthCatalogMediaPrefix} {
+	for _, prefix := range []string{"/share/", publicshare.AgentSharePrefix, assistantwire.HealthCatalogMediaPrefix} {
 		if strings.HasPrefix(p, prefix) {
 			return prefix + "<capability>", true
 		}
 	}
-	for _, prefix := range []string{"/s/", "/p/"} {
-		if rest, ok := strings.CutPrefix(p, prefix); ok {
-			tok, _, _ := strings.Cut(rest, "/")
-			if artifactrules.WellFormedToken(tok) {
-				return prefix + "<capability>", true
-			}
-		}
+	if prefix, ok := artifactrules.CapabilityPathPrefix(p); ok {
+		return prefix + "<capability>", true
 	}
 	if strings.HasPrefix(p, publicshare.PagePrefix) || strings.HasPrefix(p, publicshare.Prefix) {
 		return publicshare.RedactPath(p), true
@@ -717,8 +720,8 @@ func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
-// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
-// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+// markSettledReplyPlaceholders asks the owning manager's feed for the recovery notice while no kept answer holds
+// (transcripttext.Notices). The manager stays the source of recovery; the hub only changes the client projection.
 func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
 	if m == nil || sid == "" || len(rows) == 0 {
 		return rows
@@ -727,11 +730,9 @@ func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid 
 	if !listed || !m.isAssistant(row) {
 		return rows
 	}
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	call := transcripttext.Caller(h.managerCaller(owner))
 	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return transcripttext.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, call)
+	return h.assistant.replyNotices.MarkPage(callCtx, m.cfg.ID, sid, rows, m.call, transcripttext.Caller(h.managerCaller(h.sessionOwner(m.cfg.ID, sid))))
 }
 
 // refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
@@ -877,8 +878,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 			text = "" // the manager must read and validate the complete item
 		}
 		cards = append(cards, proto.Item{
-			ID: it.ID, Seq: it.Seq, Role: it.Role, Kind: it.Kind,
-			Text: text, TS: it.TS, FullSize: it.FullSize, RetiredSegment: it.RetiredSegment,
+			ID: it.ID, Seq: it.Seq, Role: it.Role, Kind: it.Kind, Text: text, TS: it.TS, FullSize: it.FullSize, RetiredSegment: it.RetiredSegment,
 		})
 		if allSettledSoFar && settled[i] {
 			settledCount++
@@ -888,8 +888,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 	}
 	if len(cards) > 0 {
 		h.asstOf(h.sessionOwner(machine, sid)).notify(assistantwire.EventInlineViewPage, assistantwire.SessionItems{
-			MachineID: machine, SessionID: sid, Items: cards,
-			History: history, SettledCount: settledCount, HasNewer: hasNewer,
+			MachineID: machine, SessionID: sid, Items: cards, History: history, SettledCount: settledCount, HasNewer: hasNewer,
 		})
 	}
 }
@@ -1573,9 +1572,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 	report := assistantwire.StartEnded{MachineID: m.cfg.ID, SessionID: p.ResumeSessionID, Launcher: resolvedLauncher, OK: err == nil, Start: start}
 	if results != nil {
 		report.Result = &assistantwire.AgentStartResult{
-			ID: assistantwire.AgentStartResultID(randomHex(16)), SessionID: wireids.SessionID(res.Session.SessionID),
-			Starting: res.Session.Starting, PickedModel: p.Model, PlannedModel: model,
-			Launcher: res.Session.Launcher, Model: res.Session.Model, Instead: res.Instead,
+			ID: assistantwire.AgentStartResultID(randomHex(16)), SessionID: wireids.SessionID(res.Session.SessionID), Starting: res.Session.Starting, PickedModel: p.Model, PlannedModel: model, Launcher: res.Session.Launcher, Model: res.Session.Model, Instead: res.Instead,
 		}
 	}
 	if replay != nil {
@@ -1634,9 +1631,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		}
 		recCtx, recCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		recRes, recErr := callAssistant(recCtx, h.asstOf(owner), assistantwire.AgentExternalOriginMethod, assistantwire.AgentExternalOriginParams{
-			MachineID: wireids.MachineID(m.cfg.ID), SessionID: wireids.SessionID(res.Session.SessionID),
-			Role: extRole, Extension: wireids.ExtensionID(pr.Extension), Origin: startOrigin, OriginRef: startOriginRef,
-			Create: p.ResumeSessionID == "", Resume: p.ResumeSessionID != "",
+			MachineID: wireids.MachineID(m.cfg.ID), SessionID: wireids.SessionID(res.Session.SessionID), Role: extRole, Extension: wireids.ExtensionID(pr.Extension), Origin: startOrigin, OriginRef: startOriginRef, Create: p.ResumeSessionID == "", Resume: p.ResumeSessionID != "",
 		})
 		recCancel()
 		if recErr != nil {
@@ -1655,9 +1650,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 			parentMachine = ""
 		}
 		res.Session.SetSubagentProvenance(
-			cmp.Or(res.Session.ParentMachineID(), parentMachine),
-			res.Session.A2ATaskID(),
-			cmp.Or(res.Session.SubagentOrigin(), p.SubagentOrigin),
+			cmp.Or(res.Session.ParentMachineID(), parentMachine), res.Session.A2ATaskID(), cmp.Or(res.Session.SubagentOrigin(), p.SubagentOrigin),
 		)
 	}
 	if hasLinks && res.Session.SessionID != "" {
@@ -1809,6 +1802,7 @@ type client struct {
 	traffic        trafficAttribution   // inferred once from the upgrade; hello may refine platform
 	indexedSubs    map[[2]string]uint64 // subscription generation under Hub.mu
 	subs           map[[2]string]bool
+	subWG          sessioncache.BacklogWorkers
 	termSubs       map[[3]string]bool       // canonical machine, session, requested machine; independent of stream retries
 	fsw            map[[3]string]fsWatchReq // {machine id, cwd, asked id} -> the folders this browser has open there (fswatch.go)
 	phone          bool
@@ -1898,6 +1892,7 @@ func (h *Hub) broadcast(v any) {
 	if carries {
 		elicitation = ix.Kind == proto.IxElicitation
 		approvalMirror = ix.MirrorOf != ""
+		h.leaveToOrca(ix)
 	}
 	h.broadcastToApprovalMirror(typ, b, elicitation, approvalMirror)
 }
@@ -2145,7 +2140,7 @@ func (h *Hub) toSubscribersWith(machineID, sessionID, feature string, v any) {
 	defer h.mu.Unlock()
 	// The node remembers a delta before publishing it. A disconnect may have
 	// cleared that text even before this publisher obtained the session lock.
-	if d, ok := v.(deltaPush); ok && h.deltas != nil && d.Text != h.deltas[key] {
+	if d, ok := v.(deltaPush); ok && h.deltas != nil && (d.Text != h.deltas[key] || d.ItemID != h.deltaItems[key]) {
 		return
 	}
 	for _, to := range targets {
@@ -2215,6 +2210,7 @@ func (h *Hub) toSubscribersLocked(machineID, sessionID, feature string, v any) {
 // Sorted fields preserve legacy frame bytes without map allocation.
 type (
 	deltaPush struct {
+		ItemID    string `json:"item_id,omitempty"`
 		MachineID string `json:"machine_id"`
 		SessionID string `json:"session_id"`
 		Text      string `json:"text"`
@@ -2487,6 +2483,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		for _, manager := range c.extTerm.Managers() {
 			_ = h.notifyBus(manager, extwire.EventExtTerminalConnectionGone, h.uiPrincipal(c))
 		}
+		c.subWG.Wait()
 	}()
 
 	// Track registration too: shutdown must not miss a newly hijacked connection.
@@ -2719,10 +2716,9 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.sendLiveText(c, m.cfg.ID, msg.SessionID)
 		m.replayLiveTools(c, msg.SessionID)
 		// Watch setup can wait for the node and must leave the socket reader free.
-		go func() {
-			m.syncWatchWithRetry(ctx, msg.SessionID)
-			h.sendBacklog(ctx, c, m, msg.SessionID, msg.SinceSeq)
-		}()
+		c.subWG.Start(ctx, key, func() { m.syncWatchWithRetry(ctx, msg.SessionID) }, func(sub context.Context) {
+			h.sendBacklog(sub, c, m, msg.SessionID, msg.SinceSeq)
+		})
 	case "unsubscribe":
 		m := h.localMachine(msg.MachineID)
 		if m == nil {
@@ -2736,6 +2732,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		c.mu.Unlock()
 		h.bus.audience.unsubscribe(c, key)
 		h.mu.Unlock()
+		c.subWG.Cancel(key)
 		if had {
 			m.watcherLeft(msg.SessionID)
 			h.fleetClientsChanged()
@@ -2860,13 +2857,11 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			}
 			if frames, err := marshalItemsFrames(opts); err == nil {
 				if !m.queueConversationBacklog(sid, func() {
-					for _, b := range frames {
-						if !c.queue(b) {
-							break
-						}
-					}
+					sessioncache.QueueBacklog(ctx, frames, c.queue)
 				}) {
-					c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
+					if ctx.Err() == nil {
+						c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
+					}
 					return false
 				}
 			}

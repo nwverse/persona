@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,7 +40,7 @@ func (n *Node) ownPersonaOf() ownPersona {
 
 // ownPersonaFor is ownPersonaOf for home and data directories (tests build it without a Node).
 func ownPersonaFor(home string, dataDirs ...string) ownPersona {
-	return ownPersonaWithHome(home, realHome(home), nil, guestPathCaseFold(), dataDirs...)
+	return ownPersonaWithHome(home, realHome(home), nil, nodeassistant.W122GuestPathFold(), dataDirs...)
 }
 
 // Only the list's home alias outlives a pass. Refresh it so a retargeted home link is picked up.
@@ -61,7 +62,7 @@ func (c *listHomeAlias) resolve(home string, now time.Time, lookup func(string) 
 	return c.real
 }
 
-func ownPersonaWithHome(home, homeReal string, pass *codexListPass, fold bool, dataDirs ...string) ownPersona {
+func ownPersonaWithHome(home, homeReal string, pass *listFS, fold bool, dataDirs ...string) ownPersona {
 	bases := localpath.DataDirs(home, homeReal, pass.evalSymlinks, dataDirs...)
 	o := ownPersona{dirs: bases, projects: map[string]bool{}}
 	o.guestProjects = make([]string, 0, len(bases))
@@ -172,11 +173,11 @@ func (n *Node) ownsSessionRecord(id string) bool {
 		return false
 	}
 	_, running := n.Assistants().Current(id)
-	if running || n.keptSessions()[id] {
+	if running || n.listPolicy.KeepHas(id) {
 		return true
 	}
 	if n.state != nil {
-		if _, ok := n.state.get(id); ok {
+		if _, ok := n.state.Get(id); ok {
 			return true
 		}
 	}

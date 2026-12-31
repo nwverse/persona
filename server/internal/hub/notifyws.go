@@ -60,8 +60,10 @@ func (h *Hub) notifyDoneUnder(owner, kind, machineID, machine, sessionID, title,
 		p := withInterruption(donePayloadIn(l, machineID, machine, sessionID, title, text), summaryInterruption(policy))
 		if recordingID != "" {
 			p["recording_id"] = recordingID
-			if aps, ok := p["aps"].(map[string]any); ok && strings.HasPrefix(policy.relatedKey, assistantwire.MeetingReminderKeyPrefix) {
-				aps["category"] = assistantwire.MeetingReminderCategory // a meeting reminder: the iPhone offers End on it (#22604)
+			if category := assistantwire.RecordingPushCategory(recordingID, policy.relatedKey); category != "" {
+				if aps, ok := p["aps"].(map[string]any); ok {
+					aps["category"] = category // a meeting reminder: the iPhone offers End on it (#22604)
+				}
 			}
 		}
 		if policy.link != "" {
@@ -101,7 +103,7 @@ func (h *Hub) notifyAcrossTransports(owner, kind string, build localized, policy
 		}
 	}
 	fn, quiet := wants.fn(), wants.quiet()
-	selected, reachable, held, tracker, burstRes := h.push.sendFromPolicyTracked(owner, policy, build, collapse, fn, quiet, to.push(nil), sent, true, h.pushZeroAccepted)
+	selected, reachable, held, tracker, burstRes := h.push.sendFromPolicyTracked(owner, policy, pushburst.WithKind(kind, build), collapse, fn, quiet, to.push(nil), sent, true, h.pushZeroAccepted)
 	return h.finishNotify(owner, kind, build, fn, quiet, selected, reachable, held, tracker, burstRes, policy.cardLog, to)
 }
 
@@ -326,8 +328,9 @@ func (h *Hub) notifyWSLogged(manager, kind string, build localized, wants func(N
 		if !c.takesNotify(capability) || !to.socket(c, worn) {
 			continue
 		}
-		event := pending[c.device]
-		if event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay) {
+		event, retained := pending[c.device]
+		if (retained && c.meta.notifyHold != nil) ||
+			(event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay)) {
 			continue
 		}
 		reach.reachable++
@@ -336,10 +339,8 @@ func (h *Hub) notifyWSLogged(manager, kind string, build localized, wants func(N
 			continue
 		}
 		if b := msgFor(c.lang(), quiet); b != nil {
-			if c.has(proto.FeatureNotifyReplay) {
-				b = event.frame(b)
-			}
-			if socket.Queued(c.queue(b)) {
+			b = pushburst.DeliveryFrame(event.deliveryID, b, c.has(proto.FeatureNotifyReplay))
+			if socket.Queued(c.meta.notifyHold.Send(b, c.queue)) {
 				live[c.device] = true
 			}
 		}
@@ -430,16 +431,15 @@ func (h *Hub) notifyWSForCredentials(kind string, build localized, allowed map[s
 		if !c.takesNotify("") || !allowed[c.device] {
 			continue
 		}
-		event := pending[c.device]
-		if event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay) {
+		event, retained := pending[c.device]
+		if (retained && c.meta.notifyHold != nil) ||
+			(event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay)) {
 			continue
 		}
 		reach.reachable++
 		if b := msgFor(c.lang()); b != nil {
-			if c.has(proto.FeatureNotifyReplay) {
-				b = event.frame(b)
-			}
-			if c.queue(b) {
+			b = pushburst.DeliveryFrame(event.deliveryID, b, c.has(proto.FeatureNotifyReplay))
+			if c.meta.notifyHold.Send(b, c.queue) {
 				live[c.device] = true
 			}
 		}

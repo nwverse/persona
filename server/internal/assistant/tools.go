@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"os"
 	"slices"
 	"sort"
@@ -69,6 +72,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
@@ -257,6 +261,9 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
+		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+			s.background.Progress(ref, "supervision_finish", "")
+		}
 	}
 	return res, err
 }
@@ -296,6 +303,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	}
 	// The NoKBWrite guard above still refuses the three writes first.
 	if historyControl {
+		var opening proto.Item
+		if (name == "kb_history_plan" || name == "kb_history_resume") && s.verifiedOwnerRequestTurn(ctx, machine, self, &opening) {
+			ctx = context.WithValue(ctx, knowledgeuihost.ReviewTurn{}, knowledgeuihost.NewReviewTurn(machine, self, cmp.Or(opening.ClientMsgID, opening.ID), opening.Seq))
+		}
 		return s.knowledge.HistoryTool(ctx, name, args)
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
@@ -347,26 +358,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
-		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
-			args = norm
+		var outcome todobook.ReviewOutcome
+		res, err := s.toolTaskReview(ctx, self, args, &outcome)
+		if err != nil {
+			return res, err
 		}
-		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
-		if err == nil {
-			var a struct {
-				TodoID    string `json:"todo_id"`
-				Verdict   string `json:"verdict"`
-				UserCheck bool   `json:"user_check"`
-			}
-			if json.Unmarshal(args, &a) == nil {
-				if a.Verdict == reviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
-					message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
-					body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
-					return string(body), marshalErr
-				}
-				if a.Verdict == reviewAccepted || a.Verdict == reviewNeedsUser {
-					err = s.promoteSupervision(self)
-				}
-			}
+		quiet, promote := outcome.Visibility(ctx, s.quietInternalAcceptedReview)
+		if quiet {
+			message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
+			body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
+			return string(body), marshalErr
+		}
+		if promote {
+			err = s.promoteSupervision(self)
 		}
 		return res, err
 	case "todo_workspace":
@@ -418,7 +422,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
-		return s.toolInteractionAnswer(ctx, self, args)
+		return supervisepure.RunWithSilentFinish(args, func() (string, error) { return s.toolInteractionAnswer(ctx, self, args) }, func(f json.RawMessage) (string, error) { return s.toolSupervisionFinish(ctx, self, f) })
 	case "ask_escalate":
 		return s.toolAskEscalate(ctx, self, args) // ask_route.go
 	case "secret_run":
@@ -701,7 +705,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", taskapp.StoppedRefusal(agentLabel(c))
 			}
 			resume = cleanWhy(a.ResumeWhy)
-			if resume == "" && s.modelLedOrchestration(ctx) {
+			if resume == "" && s.autonomousOrchestration(ctx) {
 				resume = "continued by supervisor"
 			}
 			if a.Task != nil && strings.TrimSpace(string(a.ResumeTodoID)) != "" {
@@ -762,7 +766,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var inboxTodo Todo
 		if source.InboxItem != "" {
 			var onTask bool
-			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
+			inboxTodo, onTask = s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
 			if needsReopen {
 				inboxTodo, mayLink = pendingReopenTodo, true
@@ -817,7 +821,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var desktop *proto.Session
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
-			current, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			current, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
 			if err != nil {
 				return "", err
@@ -954,7 +958,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err := recipient.Check(ctx, am, c); err != nil || recipient == nil {
 				return rpc.NotSent(err)
 			}
-			now, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			now, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
@@ -1145,7 +1149,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if handoff != nil {
 				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
-					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, todobook.ReviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -1184,9 +1188,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "agent_modes": // adjusts a running agent's model, effort, or permission mode (agent_modes.go, #17863)
 		return s.toolAgentModes(ctx, machine, self, args)
 	case "agent_switch": // moves a running agent to another launcher and goes on with it (agent_switch.go, #5973)
-		return s.toolAgentSwitch(ctx, machine, self, args)
+		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
+		return sw.AgentSwitch(ctx, machine, self, args)
 	case "agents_switch": // moves many running agents to another launcher at once (agents_switch.go, #6008)
-		return s.toolAgentsSwitch(ctx, machine, self, args)
+		sw := agentswitch.New(agentSwitchHost{s}, &s.switchQ)
+		return sw.AgentsSwitch(ctx, machine, self, args)
 	case "agent_interrupt":
 		return s.toolAgentInterrupt(ctx, machine, self, args) // agent_control.go
 	case "agent_supervise":
@@ -1256,7 +1262,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", err
 		}
 		intent.TodoID = targetTodo.ID
-		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.modelLedOrchestration(ctx)); err != nil {
+		if _, err := s.checkPlanRepositoryDuplicatesForPolicy(ctx, []PlanTask{intent}, s.autonomousOrchestration(ctx)); err != nil {
 			return "", err
 		}
 		if err := s.checkDispatchReuseForStart(ctx, self, intent, origin.Request); err != nil {
@@ -1530,7 +1536,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if swapped != "" {
 			note = " Note: " + swapped + "." + note
 		}
-		if repoDupWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(sctx, []PlanTask{intent}, s.modelLedOrchestration(sctx)); err != nil {
+		if repoDupWarnings, err := s.checkPlanRepositoryDuplicatesForPolicy(sctx, []PlanTask{intent}, s.autonomousOrchestration(sctx)); err != nil {
 			return "", err
 		} else if len(repoDupWarnings) > 0 {
 			note = " " + strings.Join(repoDupWarnings, " ") + note
@@ -1835,14 +1841,14 @@ func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, pro
 		if err != nil {
 			return Todo{}, fmt.Errorf("todo_id: %w; no agent was started", err)
 		}
-		if t.closedForGood() {
+		if t.ClosedForGood() {
 			return Todo{}, fmt.Errorf("todo_id: %s is already done or cancelled; no agent was started", explicit)
 		}
 		return t, nil
 	}
 	var candidates []Todo
 	for _, id := range dispatchguard.PromptTodoIDs(prompt) {
-		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.closedForGood() {
+		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.ClosedForGood() {
 			candidates = append(candidates, t)
 		}
 	}
@@ -1999,7 +2005,7 @@ func (s *Service) pendingAgentStart(ctx context.Context, task Todo, m Device, cw
 	current, ok := s.todoNow(task.ID)
 	closed := ok && current.DoneAt != nil
 	if !closed {
-		s.signal(superviseSignal{Todo: task.ID, Kind: sigUnjudged, Key: "start-unknown@" + task.ID, Detail: startUnknownDetail})
+		s.signal(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: startUnknownDetail})
 	}
 	return startfailure.PendingAgentStart(m.Name, cwd, task.ID, note, closed)
 }
@@ -2096,14 +2102,14 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 		}
 		s.questions.mu.Unlock()
 	}
-	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
+	err = i.History(len(v.Reviews), v.State == todobook.ReviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
 		recheck := r.RecheckAt
 		if a, ok := s.accept.Ask(todo); ok && j == len(v.Reviews)-1 && a.Open(taskFacts(t)) {
 			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
 		}
 		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
-			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
+			r.OwnerResponse, r.Verdict == todobook.ReviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {
 		release()
@@ -2914,17 +2920,17 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 					"e.g. herdr's bare resume after a restart, so not on %s; agent_switch to %s brings it back)", c.Launcher, c.Launcher)
 			}
 		}
-		if to := s.queuedSwitchOf(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
+		if to := agentswitch.New(agentSwitchHost{s}, &s.switchQ).QueuedLauncher(r.m.ID, c.SessionID); to != "" { // agents_switch queued it for the end of its turn
 			fmt.Fprintf(&b, " · switch_queued=%s", to)
 		}
-		if reset, ok := usageLimitReset(c); ok { // stopped on its subscription's usage limit (limitwait)
+		if reset, ok := limitwait.UsageLimitReset(c); ok { // stopped on its subscription's usage limit (limitwait)
 			fmt.Fprintf(&b, " · usage_limit resets_at=%s", reset.Format(time.RFC3339))
 		} else if c.TurnErrorKind == proto.TurnErrorUsageLimit && c.TurnError != "" {
 			b.WriteString(" · usage_limit")
 		}
 		if upstreamRow(c) { // stalled on an exhausted upstream pool or consecutive 5xx turns (fleet_upstream.go, #13372)
 			b.WriteString(" · upstream_unavailable")
-			if n := s.upstreamAttempts(r.m.ID, c); n >= upstreamStallAfter {
+			if n := s.fleet.list.UpstreamAttempts(r.m.ID, c); n > 1 {
 				fmt.Fprintf(&b, " attempts=%d", n)
 			}
 		} else if c.TurnError != "" && c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {

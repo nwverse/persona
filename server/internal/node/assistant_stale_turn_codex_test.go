@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,10 +26,9 @@ func staleCodexNode(t *testing.T, quiet time.Duration, started ...func(*procNow)
 	t.Helper()
 	n := assistantNode(t)
 	p := procNow{ProcessStart: agentexec.ProcessStart{ID: "codex-stale-1", Agent: "codex", Stdin: &frameSink{}, Born: time.Now().Add(-quiet)}, ProcessRun: agentexec.ProcessRun{Busy: true}}.proc(started...)
-	n.bindOwner(p)
-	c, _ := n.newCodexConn(p, agentexec.CodexLink{Thread: p.ID(), Turn: "turn-1"}, nil)
+	n.seat().Connects(p)
+	c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Thread: p.ID(), Turn: "turn-1"}, nil)
 	redirectFrames(p, func([]byte) error { return errors.New("wedged pipe") })
-	t.Cleanup(func() { forgetCodexLedger(c) })
 	n.processes.Register(p.ID(), "", p)
 	return n, p, c
 }
@@ -102,7 +102,7 @@ func TestCodexStaleTurnTimesOutAndRecyclesWedgedProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	p, conn, server := newStaleCodexPipe(t, n, cwd, 15*time.Minute, "stale task")
-	n.state.put(p.ID(), sessionState{Launcher: "codex", Cwd: cwd, Tasks: []string{"stale task"}})
+	recordtest.Put(n.state, p.ID(), recordtest.Row{Launcher: "codex", Cwd: cwd, Tasks: []string{"stale task"}})
 	server.mu.Lock()
 	server.beforeReply = func(m agentexec.CodexMessage) bool { return m.Method != "thread/read" }
 	server.results["thread/backgroundTerminals/list"] = json.RawMessage(`{"data":[]}`)
@@ -113,12 +113,12 @@ func TestCodexStaleTurnTimesOutAndRecyclesWedgedProcess(t *testing.T) {
 	if !p.Stopped() || conn.Turn() != "" || len(server.sent("thread/backgroundTerminals/list")) != 1 {
 		t.Fatal("the watchdog did not stop the original process after observing an empty inventory")
 	}
-	rows := n.codexAssistantsAtRest(nil)
+	rows := n.codexAssistantsAtRestIn(nil, nil)
 	if len(rows) != 1 || rows[0].SessionID != p.ID() || rows[0].Status != proto.StatusOffline ||
 		rows[0].TurnError != "Codex turn timed out after inactivity" || rows[0].TurnErrorKind != proto.TurnErrorTransient {
 		t.Fatalf("offline Codex row lost the transient timeout: %+v", rows)
 	}
-	if state, _ := n.state.get(p.ID()); len(state.Tasks) != 0 {
+	if state, _ := recordtest.Get(n.state, p.ID()); len(state.Tasks) != 0 {
 		t.Fatalf("recycled process retained task ledger %v", state.Tasks)
 	}
 }
@@ -183,8 +183,8 @@ func TestCodexStaleTurnPipePaginatedNoticeLeavesQuiet(t *testing.T) {
 func TestCodexStaleTurnPipeRefreshesAnEmptyTaskCache(t *testing.T) {
 	n := assistantNode(t)
 	p, _, server := newStaleCodexPipe(t, n, t.TempDir(), 5*time.Minute)
-	hub := map[string]sessionState{}
-	n.state.put(p.ID(), sessionState{Launcher: "codex", Cwd: p.StartedWith().Cwd})
+	hub := map[string]recordtest.Row{}
+	recordtest.Put(n.state, p.ID(), recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd})
 	tasksHub(t, n, hub)
 	server.mu.Lock()
 	server.results["thread/read"] = json.RawMessage(`{"thread":{"id":"` + p.ID() + `","status":{"type":"idle"},"turns":[]}}`)
@@ -427,7 +427,7 @@ func TestCodexStaleTurnRecycleChecksOriginalProcess(t *testing.T) {
 }
 
 func TestCodexReceiveUpdatesLastOutOnlyForCurrentMainTurn(t *testing.T) {
-	_, p, c := staleCodexNode(t, 20*time.Minute)
+	n, p, c := staleCodexNode(t, 20*time.Minute)
 	beforeOut := p.LastOut()
 
 	// Pure JSON-RPC reply frame (Method == "") must NOT advance p.lastOut.
@@ -465,12 +465,12 @@ func TestCodexReceiveUpdatesLastOutOnlyForCurrentMainTurn(t *testing.T) {
 				t.Fatal(err)
 			}
 			beforeOut := p.LastOut()
-			c.Receive(agentexec.CodexMessage{Method: "item/reasoning/textDelta", Params: params})
+			n.readAssistant(p, strings.NewReader(`{"method":"item/reasoning/textDelta","params":`+string(params)+"}\n"))
 			if changed := p.LastOut() != beforeOut; changed != test.advances {
 				t.Fatalf("notification advanced last output = %t, want %t", changed, test.advances)
 			}
 			beforeOut = p.LastOut()
-			c.Receive(agentexec.CodexMessage{ID: agentexec.CodexRequestID(json.RawMessage(`7`)), Method: "item/unknown/request", Params: params}) // refused at once, nobody is asked
+			n.readAssistant(p, strings.NewReader(`{"id":7,"method":"item/unknown/request","params":`+string(params)+"}\n")) // refused at once, nobody is asked
 			if changed := p.LastOut() != beforeOut; changed != test.advances {
 				t.Fatalf("request advanced last output = %t, want %t", changed, test.advances)
 			}

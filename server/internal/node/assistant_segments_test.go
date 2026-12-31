@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -39,7 +42,7 @@ func TestSegmentPreparationIsEmptyAndReceiptedAndRetirementIsReversible(t *testi
 	if err != nil || string(again) != string(raw) {
 		t.Fatalf("replay created another session: %s %v", again, err)
 	}
-	saved, _ := f.n.state.get(receipt.SessionID)
+	saved, _ := recordtest.Get(f.n.state, receipt.SessionID)
 	// The manager's role policy is installed with the preparation, so the first input (same policy) keeps this process.
 	if saved.SegmentOperation != "scoped-operation" || saved.SupervisionInstructions != "the role policy the manager made" {
 		t.Fatalf("preparation lost the role policy or the receipt: %+v", saved)
@@ -57,15 +60,15 @@ func TestSegmentPreparationIsEmptyAndReceiptedAndRetirementIsReversible(t *testi
 		t.Fatalf("retired session resumed: %v", err)
 	}
 	// A stale session snapshot cannot erase a retirement written through update.
-	f.n.state.put(receipt.SessionID, saved)
-	current, _ := f.n.state.get(receipt.SessionID)
+	recordtest.Put(f.n.state, receipt.SessionID, saved)
+	current, _ := recordtest.Get(f.n.state, receipt.SessionID)
 	if !current.SegmentRetired {
 		t.Fatal("stale snapshot cleared retirement")
 	}
 	if _, err = nodeCall(t, f.n, "assistant.segment.restore", map[string]any{"session_id": receipt.SessionID}); err != nil {
 		t.Fatal(err)
 	}
-	current, _ = f.n.state.get(receipt.SessionID)
+	current, _ = recordtest.Get(f.n.state, receipt.SessionID)
 	if current.SegmentRetired {
 		t.Fatal("forward rollback did not restore source")
 	}
@@ -99,7 +102,7 @@ func TestCodexSegmentRequiresDurableThreadBeforeReceipt(t *testing.T) {
 			t.Cleanup(func() { n.stopAssistantProcess(testThread) })
 			request := map[string]any{"operation_id": "prepare-codex", "launcher": "codex", "cwd": t.TempDir(), "title": tc.title}
 			_, err := nodeCall(t, n, "assistant.segment.prepare", request)
-			id, received := n.state.bySegmentOperation("prepare-codex")
+			id, received := n.state.BySegmentOperation("prepare-codex")
 			if tc.refused {
 				var refusal *rpc.Error
 				if !errors.As(err, &refusal) || refusal.Code != "missing_generation" || received {
@@ -140,7 +143,7 @@ func TestSegmentRetirementWaitsForRuntimeApprovalToSettle(t *testing.T) {
 			if !errors.As(err, &refused) || refused.Code != assistantwire.CodeConversationBusy {
 				t.Fatalf("pending approval was retired: %v", err)
 			}
-			if st, _ := n.state.get(id); st.SegmentRetired {
+			if st, _ := recordtest.Get(n.state, id); st.SegmentRetired {
 				t.Fatal("busy refusal changed authority")
 			}
 		} else if err != nil {
@@ -204,53 +207,28 @@ func TestSegmentCheckResolvesDiscoveredShellWrappersAndFailsClosed(t *testing.T)
 	n, _ := runtimeNode(t)
 	now := time.Now()
 
-	launcherCache.Lock()
-	prevAt := launcherCache.at
-	prevList := launcherCache.list
-	prevCodex := launcherCache.codex
-	launcherCache.at = now
-	launcherCache.list = []proto.Launcher{
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList([]proto.Launcher{
 		{Name: "shell-claude-wrap", Source: "zshrc"},
 		{Name: "shell-codex-wrap", Source: "zshrc", Agent: "codex"},
 		{Name: "shell-pi-wrap", Source: "zshrc", Agent: "pi"},
-	}
-	launcherCache.codex = map[string][]string{
+	})
+	tkSetDiscoveryCodex(map[string][]string{
 		"shell-codex-wrap": {"codex", "--profile", "work"},
-	}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at = prevAt
-		launcherCache.list = prevList
-		launcherCache.codex = prevCodex
-		launcherCache.Unlock()
 	})
 
-	probeCache.Lock()
-	prevProbeAt := map[string]time.Time{}
-	prevProbeGot := map[string]proto.LauncherDetail{}
-	for _, name := range []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"} {
-		if at, ok := probeCache.at[name]; ok {
-			prevProbeAt[name] = at
-			prevProbeGot[name] = probeCache.got[name]
-		}
-		probeCache.at[name] = now
-		probeCache.got[name] = proto.LauncherDetail{Error: "probe failed"}
+	probeNames := []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"}
+	restoreProbe := map[string]func(){}
+	for _, name := range probeNames {
+		restoreProbe[name] = mprobe.DefaultLauncherCache.ForTestSet(name, now, &proto.LauncherDetail{Error: "probe failed"})
 	}
-	probeCache.got["shell-cursor-probed"] = proto.LauncherDetail{Agent: "cursor"}
-	probeCache.Unlock()
+	restoreCursor := mprobe.DefaultLauncherCache.ForTestSet("shell-cursor-probed", now, &proto.LauncherDetail{Agent: "cursor"})
 	t.Cleanup(func() {
-		probeCache.Lock()
-		for _, name := range []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"} {
-			if at, ok := prevProbeAt[name]; ok {
-				probeCache.at[name] = at
-				probeCache.got[name] = prevProbeGot[name]
-			} else {
-				delete(probeCache.at, name)
-				delete(probeCache.got, name)
-			}
+		for _, restore := range restoreProbe {
+			restore()
 		}
-		probeCache.Unlock()
+		restoreCursor()
 	})
 
 	for _, tc := range []struct {
@@ -314,7 +292,7 @@ func TestAssistantSendRecordsSegmentInputReceiptsWithoutLeakingSyntheticIDs(t *t
 	assistantHub(hub)
 	host := dialRuntime(t, n, assistantRuntimeHello())
 	sid := startedAssistant(t, n, host)
-	staleSnapshot, _ := n.state.get(sid)
+	staleSnapshot, _ := recordtest.Get(n.state, sid)
 
 	sendsForText := func(text string) []map[string]any {
 		var matched []map[string]any
@@ -402,13 +380,13 @@ func TestAssistantSendRecordsSegmentInputReceiptsWithoutLeakingSyntheticIDs(t *t
 	}
 
 	// 5. Stale state.put cannot erase persisted receipts, and restart merge preserves them.
-	n.state.put(sid, staleSnapshot)
-	persisted, ok := n.state.get(sid)
+	recordtest.Put(n.state, sid, staleSnapshot)
+	persisted, ok := recordtest.Get(n.state, sid)
 	if !ok {
 		t.Fatal("missing session state after stale put")
 	}
 	n2, _ := runtimeNode(t)
-	n2.state.merge(map[string]sessionState{sid: persisted})
+	recordtest.Load(n2.state, map[string]recordtest.Row{sid: persisted})
 	for _, id := range []string{"segment-once:relay-1", "segment-input:deadbeef", "caller-msg-1"} {
 		if !segmentInputAcceptedRPC(t, n2, sid, id) {
 			t.Fatalf("restarted node lost accepted segment receipt for %q", id)
@@ -433,7 +411,7 @@ func TestSessionSendSyntheticSegmentIDRecordsReceiptWithoutTaggingEcho(t *testin
 		if !segmentInputAcceptedRPC(t, n, sid, "segment-input:sess1") {
 			t.Fatal("assistant.segment.input returned accepted=false for synthetic session.send")
 		}
-		if _, hasEcho := n.echoes.record(sid, "segment-input:sess1"); hasEcho {
+		if _, hasEcho := n.echoes.Record(sid, "segment-input:sess1"); hasEcho {
 			t.Fatal("synthetic segment-input id polluted n.echoes")
 		}
 		count := 0
@@ -475,7 +453,7 @@ func TestSessionSendSyntheticSegmentIDRecordsReceiptWithoutTaggingEcho(t *testin
 		if !segmentInputAcceptedRPC(t, n, sid, "segment-input:work1") {
 			t.Fatal("assistant.segment.input returned accepted=false for non-assistant runtime synthetic session.send")
 		}
-		if _, hasEcho := n.echoes.record(sid, "segment-input:work1"); hasEcho {
+		if _, hasEcho := n.echoes.Record(sid, "segment-input:work1"); hasEcho {
 			t.Fatal("synthetic segment-input id polluted n.echoes on runtime session")
 		}
 		count := 0
@@ -497,18 +475,18 @@ func TestSessionSendSyntheticSegmentIDRecordsReceiptWithoutTaggingEcho(t *testin
 func TestSegmentInputReceiptsAreBoundedAndMergeCleanly(t *testing.T) {
 	n, _ := runtimeNode(t)
 	sid := "bounded-session"
-	n.state.put(sid, sessionState{Launcher: "agy", Cwd: t.TempDir()})
+	recordtest.Put(n.state, sid, recordtest.Row{Launcher: "agy", Cwd: t.TempDir()})
 	for i := range 70 {
 		n.recordSegmentInput(sid, fmt.Sprintf("segment-input:%03d", i))
 	}
 	// Repeat an already-recorded ID; list must stay deduplicated and capped.
 	n.recordSegmentInput(sid, "segment-input:069")
-	st, ok := n.state.get(sid)
+	st, ok := recordtest.Get(n.state, sid)
 	if !ok {
 		t.Fatal("missing session state")
 	}
-	if len(st.SegmentInputs) != segmentInputReceiptCap {
-		t.Fatalf("SegmentInputs len = %d, want %d", len(st.SegmentInputs), segmentInputReceiptCap)
+	if len(st.SegmentInputs) != record.SegmentInputReceiptCap {
+		t.Fatalf("SegmentInputs len = %d, want %d", len(st.SegmentInputs), record.SegmentInputReceiptCap)
 	}
 	if segmentInputAcceptedRPC(t, n, sid, "segment-input:000") {
 		t.Fatal("oldest evicted receipt still reported accepted")
@@ -519,28 +497,28 @@ func TestSegmentInputReceiptsAreBoundedAndMergeCleanly(t *testing.T) {
 
 	// Merging hub state into a node that already recorded a local receipt keeps both.
 	n2, _ := runtimeNode(t)
-	n2.state.put(sid, sessionState{Launcher: "agy", Cwd: t.TempDir()})
+	recordtest.Put(n2.state, sid, recordtest.Row{Launcher: "agy", Cwd: t.TempDir()})
 	n2.recordSegmentInput(sid, "segment-input:local-after-boot")
-	n2.state.merge(map[string]sessionState{sid: {Launcher: "agy", SegmentInputs: []string{"segment-input:hub-before-boot"}}})
+	recordtest.Load(n2.state, map[string]recordtest.Row{sid: {Launcher: "agy", SegmentInputs: []string{"segment-input:hub-before-boot"}}})
 	if !segmentInputAcceptedRPC(t, n2, sid, "segment-input:hub-before-boot") || !segmentInputAcceptedRPC(t, n2, sid, "segment-input:local-after-boot") {
 		t.Fatal("state.merge failed to union persisted and newly recorded segment receipts")
 	}
 
 	// Stale state.put snapshot from before cap rollover must not resurrect evicted receipts or evict current ones.
 	n3, _ := runtimeNode(t)
-	n3.state.put(sid, sessionState{Launcher: "agy", Cwd: t.TempDir()})
-	for i := range segmentInputReceiptCap {
+	recordtest.Put(n3.state, sid, recordtest.Row{Launcher: "agy", Cwd: t.TempDir()})
+	for i := range record.SegmentInputReceiptCap {
 		n3.recordSegmentInput(sid, fmt.Sprintf("segment-input:%03d", i))
 	}
-	stale, _ := n3.state.get(sid)
-	want := make([]string, 0, segmentInputReceiptCap)
-	for i := segmentInputReceiptCap; i < 2*segmentInputReceiptCap; i++ {
+	stale, _ := recordtest.Get(n3.state, sid)
+	want := make([]string, 0, record.SegmentInputReceiptCap)
+	for i := record.SegmentInputReceiptCap; i < 2*record.SegmentInputReceiptCap; i++ {
 		id := fmt.Sprintf("segment-input:%03d", i)
 		n3.recordSegmentInput(sid, id)
 		want = append(want, id)
 	}
-	n3.state.put(sid, stale)
-	afterStale, _ := n3.state.get(sid)
+	recordtest.Put(n3.state, sid, stale)
+	afterStale, _ := recordtest.Get(n3.state, sid)
 	if !slices.Equal(afterStale.SegmentInputs, want) {
 		t.Fatalf("stale state.put corrupted SegmentInputs: got first=%q last=%q len=%d, want first=%q last=%q len=%d",
 			afterStale.SegmentInputs[0], afterStale.SegmentInputs[len(afterStale.SegmentInputs)-1], len(afterStale.SegmentInputs),
@@ -552,11 +530,11 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 	n, hub := runtimeNode(t)
 	sid := "pre-load-session"
 	var mu sync.Mutex
-	var persisted []sessionState
+	var persisted []recordtest.Row
 	hub.answer = func(method string, _ json.RawMessage) (any, error, bool) {
 		if method == "state.load" {
 			return map[string]any{
-				"sessions": map[string]sessionState{
+				"sessions": map[string]recordtest.Row{
 					sid:  {Launcher: "agy", Cwd: t.TempDir(), SegmentInputs: []string{"segment-once:from-hub"}},
 					sidA: {Pane: "w1:p1"}, sidB: {Pane: "w1:p2"},
 				},
@@ -564,14 +542,14 @@ func TestPreLoadSegmentInputFlushesOnFetchState(t *testing.T) {
 		}
 		return nil, nil, false
 	}
-	n.state.persist = func(id string, v sessionState) {
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) {
 		if id != sid {
 			return
 		}
 		mu.Lock()
 		persisted = append(persisted, v)
 		mu.Unlock()
-	}
+	})
 
 	// Receipt accepted before state.load returns has no state record yet.
 	n.recordSegmentInput(sid, "segment-input:pre-load")
@@ -603,7 +581,7 @@ func TestSyntheticSegmentIDDoesNotResetIdleCompaction(t *testing.T) {
 	sid := startedAssistant(t, n, host)
 
 	oldTime := time.Now().Add(-2 * time.Hour).UTC().Truncate(time.Second)
-	n.state.update(sid, func(st *sessionState) bool {
+	recordtest.Edit(n.state, sid, func(st *recordtest.Row) bool {
 		st.IsMain = true
 		st.IdleCompaction = &recordwire.IdleCompactionState{Since: oldTime}
 		return true
@@ -617,7 +595,7 @@ func TestSyntheticSegmentIDDoesNotResetIdleCompaction(t *testing.T) {
 		if _, err := nodeCall(t, n, "assistant.send", req); err != nil {
 			t.Fatalf("assistant.send %v: %v", req["client_msg_id"], err)
 		}
-		st, ok := n.state.get(sid)
+		st, ok := recordtest.Get(n.state, sid)
 		if !ok || st.IdleCompaction == nil {
 			t.Fatal("missing idle compaction state")
 		}

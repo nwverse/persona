@@ -67,7 +67,7 @@ func TestUsageRoutesReachTheManager(t *testing.T) {
 		return assistantwire.HTTPResponse{Status: 200, Header: map[string][]string{"Content-Type": {"application/json"}}, Body: []byte(`{"accounts":[]}`)}, nil
 	})
 	app := &adminClient{t: t, h: srv.Config.Handler, remote: "127.0.0.1:1", header: http.Header{"Authorization": {"Bearer " + h.cfg.Token}, assistantwire.AdminHeader: {"1"}}}
-	for _, route := range []string{"/api/v1/usage/windows", "/api/v1/usage/directions?range=8h"} {
+	for _, route := range []string{"/api/v1/usage/windows", "/api/v1/usage/directions?range=8h", "/api/v1/usage/annual-review?year=2026"} {
 		path, query, _ := strings.Cut(route, "?")
 		for _, role := range []string{roleFull, roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
 			if allowed(principal{Role: role}, http.MethodGet, path) != (role == roleFull) {
@@ -93,11 +93,7 @@ func TestUsageRoutesReachTheManager(t *testing.T) {
 	}
 }
 
-// The usage dialog's account details and Refresh now answer only one of the user's own signed-in devices (the details
-// name accounts; a refresh runs collectors on the computers): the hub's token, which any process that read hub.json
-// has, a pairing code and an answer-only device are refused before the manager is asked (an extension's token is no
-// device either: userDeviceWrite, TestMessagingWriteGate). The
-// user's phone passes the gate (and finds the manager away here), and the ordinary windows stay as they were.
+// Account details, Refresh now, and annual-review seen updates require userDeviceWrite (user's own signed-in devices).
 func TestUsageDetailsAndRefreshAreForTheUsersDevices(t *testing.T) {
 	h := newTestHub(t)
 	store := newPairStore()
@@ -114,7 +110,7 @@ func TestUsageDetailsAndRefreshAreForTheUsersDevices(t *testing.T) {
 		t.Fatal(err)
 	}
 	routes := h.routes()
-	for _, r := range [][2]string{{"GET", "/api/v1/usage/windows/details"}, {"POST", "/api/v1/usage/windows/refresh"}} {
+	for _, r := range [][2]string{{"GET", "/api/v1/usage/windows/details"}, {"POST", "/api/v1/usage/windows/refresh"}, {"PUT", "/api/v1/usage/annual-review/seen"}} {
 		for _, token := range []string{"synthetic-master", "jp_synthetic-pair", "synthetic-watch"} {
 			w := securityRequest(routes, r[0], r[1], token, "", "127.0.0.1:1", false)
 			if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), "assistant_offline") {
@@ -123,7 +119,11 @@ func TestUsageDetailsAndRefreshAreForTheUsersDevices(t *testing.T) {
 		}
 		requireCode(t, securityRequest(routes, r[0], r[1], "synthetic-phone", "", "127.0.0.1:1", false), http.StatusServiceUnavailable, "assistant_offline")
 	}
-	requireCode(t, securityRequest(routes, "GET", "/api/v1/usage/windows", "synthetic-master", "", "127.0.0.1:1", false), http.StatusServiceUnavailable, "assistant_offline")
+	for _, p := range []string{"/api/v1/usage/windows", "/api/v1/usage/annual-review?year=2026"} {
+		requireCode(t, securityRequest(routes, "GET", p, "synthetic-master", "", "127.0.0.1:1", false), http.StatusServiceUnavailable, "assistant_offline")
+	}
 	token := extTokensOf(t, h).issue("example-extension", "Example", extension.HubScopes)
-	requireCode(t, securityRequest(routes, "GET", "/api/v1/usage/directions?range=7d", token, "", "127.0.0.1:1", false), http.StatusForbidden, "permission_denied")
+	for _, r := range [][2]string{{"GET", "/api/v1/usage/directions?range=7d"}, {"GET", "/api/v1/usage/annual-review"}, {"PUT", "/api/v1/usage/annual-review/seen"}} {
+		requireCode(t, securityRequest(routes, r[0], r[1], token, "", "127.0.0.1:1", false), http.StatusForbidden, "permission_denied")
+	}
 }

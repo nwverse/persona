@@ -336,11 +336,13 @@ extension APIClient {
     }
 
     @discardableResult func uninstallExtension(_ id: String, keepData: Bool = true, cascade: Bool = false, members: Bool = false) async throws -> ExtensionRemovalResult {
-        try JSON.decoder.decode(ExtensionRemovalResult.self, from: try await request("DELETE", extensionPath("/\(id)/-/"), query: [
+        let result = try JSON.decoder.decode(ExtensionRemovalResult.self, from: try await request("DELETE", extensionPath("/\(id)/-/"), query: [
             "keep_data": keepData ? "1" : "0",
             "cascade": cascade ? "1" : "",
             "members": members ? "1" : "",
         ], timeout: 60))
+        ExtensionDeclarations.changed()
+        return result
     }
 }
 
@@ -716,6 +718,8 @@ nonisolated enum ExtensionMarketSaveResult: Equatable, Sendable {
     private(set) var retainedDataKeptOnUninstall = false
     /// An install blocked by incompatible retained data (#30916): shown until explicitly resolved or dismissed.
     var retainedDataConflict: ExtensionRetainedDataConflict?
+    /// Server-localized reason data must be kept (a claimed Health module, #50017); the uninstall sheet hides delete.
+    private(set) var keepDataReason: String?
     /// The last uninstall went through with cleanup warnings: shown until its OK (acknowledgeRemoval), not as a toast.
     var removalNotice: ExtensionRemovalNotice?
     var uninstallConfirmation: ExtensionDisableConfirmation?
@@ -781,9 +785,11 @@ nonisolated enum ExtensionMarketSaveResult: Equatable, Sendable {
             if it.installed != nil, let detail = try? await api().plugin(pluginID) {
                 isPack = detail.plugin.kind == "extension_pack"
                 members = detail.extensionPack ?? []
+                keepDataReason = detail.keepDataReason
             } else {
                 isPack = false
                 members = []
+                keepDataReason = nil
             }
             if !members.isEmpty { await nameMembers() }
             error = nil
@@ -874,7 +880,10 @@ nonisolated enum ExtensionMarketSaveResult: Equatable, Sendable {
             do {
                 op = try await operations.agree(pluginID, preview: pv, discardRetained: discardRetained, manager: manager)
             } catch {
-                if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(error: error) {
+                if ExtensionStorageChoice.matches(error: error) {
+                    retainedDataConflict = nil
+                    self.error = ExtensionStorageChoice.guidance()
+                } else if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(error: error) {
                     retainedDataConflict = ExtensionRetainedDataConflict(
                         extensionID: pluginID,
                         name: item?.name ?? pv.manifest.name ?? pluginID,
@@ -897,7 +906,10 @@ nonisolated enum ExtensionMarketSaveResult: Equatable, Sendable {
             )
         }
         guard op.state == .succeeded else {
-            if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(operation: op) {
+            if ExtensionStorageChoice.matches(operation: op) {
+                retainedDataConflict = nil
+                self.error = ExtensionStorageChoice.guidance()
+            } else if pv.upgrade != true, !discardRetained, ExtensionRetainedDataConflict.matches(operation: op) {
                 retainedDataConflict = ExtensionRetainedDataConflict(
                     extensionID: pluginID,
                     name: item?.name ?? pv.manifest.name ?? pluginID,

@@ -37,6 +37,9 @@ func (e *Engine) ObserveChanges() {
 
 func (s *Store) notify(kind, id, what string) {
 	s.bumpMutationVersion()
+	if what == "metadata" {
+		s.reads.invalidate(kind)
+	}
 	if kind == KindProject || kind == KindChat {
 		s.invalidatePrompt()
 	}
@@ -348,6 +351,12 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 		}
 	}
 	if kind == KindProject && exists {
+		if !manual && string(current["status"]) == `"merged"` {
+			if p, ok := v.(*Project); ok && p.Live() {
+				// A stale automatic writer read this project before it was merged: never resurrect or dirty the stub.
+				return false, nil
+			}
+		}
 		// Only a digest commit or a summary write can change the field records.
 		// Other project writers may have read their copy while a digest was running.
 		keys := []string{"field_coverage", "one_line_needs_summary_review", "one_line"}
@@ -388,6 +397,10 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 			}
 		}
 	}
+	if kind == KindProject && string(incoming["status"]) == `"merged"` {
+		delete(incoming, "dirty")
+		delete(incoming, "refresh_asked")
+	}
 	if overlay != nil {
 		overlay(incoming, current)
 	}
@@ -417,6 +430,7 @@ func (s *Store) putEntityOverlayWithWhat(kind, id string, v any, t *Tagging, man
 	if changed {
 		err = writeJSON(path, incoming)
 		if err == nil {
+			s.reads.invalidate(kind)
 			// Count the write while metaMu is held: a reader taking the lock next must not see the new file under the
 			// old MutationVersion (notify bumps it again after the unlock).
 			s.bumpMutationVersion()
@@ -647,6 +661,13 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 		unlock()
 		return err
 	}
+	if kind == KindProject && t.Status == "merged" {
+		unlock()
+		if !manual {
+			return nil
+		}
+		return fmt.Errorf("project %s is merged: cannot save summary: %w", id, ErrNotFound)
+	}
 	if kind == KindProject && t.Mode == referenceOnly {
 		unlock()
 		return fmt.Errorf("%w: cannot save summary", ErrReferenceOnly)
@@ -663,6 +684,16 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 	}
 	path := s.path(kind, id, "summary.md")
 	next := []byte(strings.TrimSpace(text) + "\n")
+	// An explicit kb_update/API write (writer names its source) must fail with actionable guidance instead of
+	// silently truncating what the caller asked to persist. Background and derived writers carry no writer and are
+	// clipped so a model's oversized reply cannot fail every round and retry forever.
+	if len(next) > SummaryMaxBytes {
+		if len(writer) > 0 {
+			unlock()
+			return summaryTooLargeError(len(next))
+		}
+		next = clampSummaryBytes(next)
+	}
 	old, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		unlock()
@@ -698,7 +729,7 @@ func (s *Store) saveSummary(kind, id, text string, manual, retain bool, writer .
 			}
 			if p.OneLine != "" && (len(writer) > 0 || len(old) > 0) {
 				p.OneLineNeedsReview = true
-				if len(writer) > 0 && !taggingFieldLocked(&p.Tagging, "one_line") {
+				if p.Live() && len(writer) > 0 && !taggingFieldLocked(&p.Tagging, "one_line") {
 					p.Dirty = true
 				}
 			}

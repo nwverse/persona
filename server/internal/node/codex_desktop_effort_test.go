@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -114,7 +115,7 @@ func TestCodexAppChatEffortIsSetInTheOwningWindowForItsNextTurn(t *testing.T) {
 	at := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x","effort":"low"}}`)
 	n.mu.Lock()
-	clear(n.metas) // read again now, not after metaMinInterval
+	n.transcriptMetaCache.Metas().Clear() // read again now, not after metaMinInterval
 	n.mu.Unlock()
 	if s := appChatRow(t, n); s.Effort != "low" {
 		t.Fatalf("after a later turn the row shows %q, want the turn's", s.Effort)
@@ -220,7 +221,7 @@ func TestCodexAppChatSwitchesModelAndEffort(t *testing.T) {
 	at := time.Now().Add(time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x"}}`)
 	n.mu.Lock()
-	clear(n.metas)
+	n.transcriptMetaCache.Metas().Clear()
 	n.mu.Unlock()
 	if s := appChatRow(t, n); s.Model != "gpt-x" {
 		t.Fatalf("after later turn_context model=%q, want gpt-x", s.Model)
@@ -230,14 +231,16 @@ func TestCodexAppChatSwitchesModelAndEffort(t *testing.T) {
 // A chat no window has loaded is opened in the App first, as for a message; one the App does not load is refused.
 func TestCodexAppChatEffortOpensAChatTheAppHasNotLoaded(t *testing.T) {
 	n, id, bus, _ := appEffortChatOwned(t, "another-thread", appChat)
-	defer func(f func(string) error, w time.Duration) { openCodexThread, codexDesktopLoadWait = f, w }(openCodexThread, codexDesktopLoadWait)
-	codexDesktopLoadWait = 2 * time.Second
-	openCodexThread = func(string) error { return nil } // the App does not load it
+	defer func(f func(string) error, w time.Duration) {
+		codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait = f, w
+	}(codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait)
+	codexdesktop.CodexDesktopLoadWait = 2 * time.Second
+	codexdesktop.OpenCodexThread = func(string) error { return nil } // the App does not load it
 	if code, _ := refusalOf(t, modesCall(t, n, id, map[string]any{"effort": "ultra"})); code != "codex_desktop_not_loaded" {
 		t.Fatalf("refusal %s", code)
 	}
 	var opened string
-	openCodexThread = func(thread string) error { opened = thread; bus.opened.Store(true); return nil }
+	codexdesktop.OpenCodexThread = func(thread string) error { opened = thread; bus.opened.Store(true); return nil }
 	if err := modesCall(t, n, id, map[string]any{"effort": "ultra"}); err != nil || opened != appChat {
 		t.Fatalf("%v, opened %q", err, opened)
 	}
@@ -284,7 +287,7 @@ func TestCodexAppEffortsAreTheModelsOnTheAppsCodex(t *testing.T) {
 		t.Fatalf("a model without efforts: %v", got)
 	}
 	s := proto.Session{SessionID: "x", Model: "gpt-plain", Capabilities: &proto.SessionCapabilities{Send: true}}
-	n.codexDesktopEffortRow(&s, codexSource{home: home}, quickMeta{model: "gpt-plain"})
+	n.codexDesktopEffortRowIn(&s, codexSource{home: home}, quickMeta{model: "gpt-plain"}, nil)
 	if s.Efforts != nil || s.Effort != "" {
 		t.Fatalf("a model without efforts offers %v (%q)", s.Efforts, s.Effort)
 	}
@@ -467,16 +470,12 @@ func TestCodexAppModelSwitchReconcilesEffortAfterNoEffortModel(t *testing.T) {
 	}
 	<-bus.settings
 	n.mu.Lock()
-	if m := n.modes[id]; m.App != nil {
-		earlier := time.Now().Add(-2 * time.Second)
-		m.App.modelAt, m.App.effortAt = earlier, earlier
-		n.modes[id] = m
-	}
+	n.settings.PickDesktop(id, "gpt-plain", "", true, false, time.Now().Add(-2*time.Second))
 	n.mu.Unlock()
 	at := time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)
 	appendLines(t, rollout, `{"timestamp":"`+at+`","type":"turn_context","payload":{"model":"gpt-x","effort":"high"}}`)
 	n.mu.Lock()
-	clear(n.metas)
+	n.transcriptMetaCache.Metas().Clear()
 	n.mu.Unlock()
 	bus.mu.Lock()
 	bus.effort = nil

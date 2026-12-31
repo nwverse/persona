@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -24,8 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
-// These tests run in every build: persona_without_lark and persona_core_only have no declaration of a successor, and the
-// owner record may still name one.
+// The owner record may name a sync successor even when the build omits that provider.
 
 const (
 	keepsRecords = `"permissions": {"storage": {"records": ["notes"]}}, "contributes": {"ui": [{"id": "page", "title": "Example", "placement": "extension_page"}]}`
@@ -40,11 +40,11 @@ func (ignores) Index(larksyncwire.IndexRecord) error           { return nil }
 func (ignores) Row(larksyncwire.OutboxRow) error               { return nil }
 func (ignores) Seq(int64) error                                { return nil }
 
-func handOver(t *testing.T, store *db.DB, to string) larksyncwire.Tenure {
+func handOver(t *testing.T, store *db.DB, to string) capabilitywire.Tenure {
 	t.Helper()
 	held, err := store.LarkSyncTenure(t.Context())
 	if err == nil {
-		held, err = store.HandOverLarkSync(t.Context(), held, larksyncwire.SuccessorExtensionID(to), ignores{})
+		held, err = store.HandOverLarkSync(t.Context(), held, capabilitywire.SuccessorID(to), ignores{})
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -52,7 +52,7 @@ func handOver(t *testing.T, store *db.DB, to string) larksyncwire.Tenure {
 	return held
 }
 
-func takeBack(t *testing.T, store *db.DB, held larksyncwire.Tenure) {
+func takeBack(t *testing.T, store *db.DB, held capabilitywire.Tenure) {
 	t.Helper()
 	if _, err := store.TakeBackLarkSync(t.Context(), held, func(larksyncwire.Saved) error { return nil }, ignores{}); err != nil {
 		t.Fatal(err)
@@ -94,7 +94,16 @@ func TestTheOwnerCannotBeUninstalled(t *testing.T) {
 		t.Helper()
 		for way := range uninstalls {
 			if _, there := installed(t, store, id); !there {
-				m.install(id, keepsRecords)
+				if m.install(id, keepsRecords) {
+					rec, _ := installed(t, store, id)
+					h, err := syncsucc.BindHostRun(t.Context(), store, rec)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !hasNote(t, h) {
+						t.Fatal("the saved note was lost on reinstall")
+					}
+				}
 			}
 			if code := uninstall(id, way); code != http.StatusOK {
 				t.Fatalf("%s: uninstalling %s by %s: %d", when, id, uninstalls[way].path, code)
@@ -158,9 +167,12 @@ func (plain) Open(s string) (string, error) { return s, nil }
 func TestTheOwnerKeepsItsID(t *testing.T) {
 	store, ctx := openStore(t), t.Context()
 	reg := extension.NewRegistry(t.TempDir(), store, plain{}, 202612280000)
-	reg.MayRemove = syncsucc.MayRemove(func(ctx context.Context) (string, string, error) {
+	reg.MayRemove = syncsucc.MayRemove(func(ctx context.Context) ([]capabilitywire.Tenure, error) {
 		held, err := store.LarkSyncTenure(ctx)
-		return string(held.Owner), string(held.Extension), err
+		return []capabilitywire.Tenure{{
+			Owner:     held.Owner,
+			Extension: held.Extension,
+		}}, err
 	})
 	preview := func(id, version, replaces, upgrade string) *extension.Preview {
 		t.Helper()

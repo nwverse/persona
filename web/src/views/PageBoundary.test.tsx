@@ -78,4 +78,24 @@ describe("PageBoundary", () => {
     expect(deleted).toEqual([]);
     expect(stored.size).toBe(0);
   });
+
+  it("coalesces concurrent chunk failures across boundaries while a reload is in flight without double-reloading or reporting", async () => {
+    let resolveProbe!: (r: Response) => void;
+    const reload = vi.fn();
+    const stored = new Map<string, string>();
+    vi.stubGlobal("location", { reload });
+    vi.stubGlobal("sessionStorage", { getItem: (k: string) => stored.get(k) ?? null, setItem: (k: string, v: string) => void stored.set(k, v) });
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => { resolveProbe = resolve; })));
+
+    const e1 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/RouteA-old.js");
+    const e2 = new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/RouteB-old.js");
+    const b1 = new PageBoundary({ page: "a", children: null });
+    const b2 = new PageBoundary({ page: "b", children: null });
+
+    b1.componentDidCatch(e1, { componentStack: "" });
+    b2.componentDidCatch(e2, { componentStack: "" });
+    resolveProbe(new Response(null, { status: 404 }));
+    await vi.waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+    expect(reports.list).toEqual([]);
+  });
 });

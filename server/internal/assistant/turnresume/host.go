@@ -13,11 +13,13 @@ import (
 
 // Ledger is the durable turn execution store. *db.DB implements it.
 type Ledger interface {
-	RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
-	RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
+	RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
+	RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
+	RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
 	RecordTurnStop(context.Context, string, string) error
 	RecoverableTurns(context.Context, string, string, int) ([]db.TurnExecution, error)
 	InterruptedTurns(context.Context, time.Time, db.TurnExecution, int) ([]db.TurnExecution, error)
+	StartTurnHistoryWait(context.Context, db.TurnExecution) error
 	HoldTurn(context.Context, db.TurnExecution, string) (bool, error)
 	ConversationTurnControls(context.Context, string, string) (int64, int64, string, error)
 	MarkTurnCheckpoint(context.Context, db.TurnExecution, int64, string, string, string) (bool, error)
@@ -28,16 +30,12 @@ type Ledger interface {
 	FinishTurnExecution(context.Context, string, string, string, string, string, string) (bool, error)
 }
 
+var _ Ledger = (*db.DB)(nil)
+
 // LogicalStore is the logical-conversation subset the recovery reads.
 type LogicalStore interface {
 	LogicalConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
 	LogicalConversations(ctx context.Context) ([]db.LogicalConversation, error)
-}
-
-// ConfigStore persists execution identity captured at the owner send.
-type ConfigStore interface {
-	SetConversationPick(context.Context, string, string, int64, db.ConversationPick) error
-	SetConversationSegmentModes(context.Context, string, string, int64, string, *string, *string, *string) error
 }
 
 // Host is what the component takes from the assistant root. platform.Base supplies
@@ -71,6 +69,7 @@ type edges struct {
 	ConversationDisabled        func(ctx context.Context, machine, session string) bool
 	FinishRestart               func(context.Context, db.TurnExecution, string, string) (bool, error)
 	ReplyAttempted              func(context.Context, db.TurnExecution) (bool, error)
+	SystemTurnDone              func(context.Context, string, string, string)
 }
 
 // Option sets one injected root edge.
@@ -110,6 +109,11 @@ func WithFinishRestart(f func(context.Context, db.TurnExecution, string, string)
 }
 func WithReplyAttempted(f func(context.Context, db.TurnExecution) (bool, error)) Option {
 	return func(e *edges) { e.ReplyAttempted = f }
+}
+
+// WithSystemTurnDone observes a committed system turn without replaying its input.
+func WithSystemTurnDone(f func(context.Context, string, string, string)) Option {
+	return func(e *edges) { e.SystemTurnDone = f }
 }
 
 type funcHost struct {
@@ -155,6 +159,7 @@ type Component struct {
 	conversationDisabled func(ctx context.Context, machine, session string) bool
 	finishRestart        func(context.Context, db.TurnExecution, string, string) (bool, error)
 	replyAttempted       func(context.Context, db.TurnExecution) (bool, error)
+	systemTurnDone       func(context.Context, string, string, string)
 	scanned              db.TurnExecution // the last row of the sweep's previous page
 }
 
@@ -175,9 +180,9 @@ func New(h Host, opts ...Option) *Component {
 		conversationDisabled: e.ConversationDisabled,
 		finishRestart:        e.FinishRestart,
 		replyAttempted:       e.ReplyAttempted,
+		systemTurnDone:       e.SystemTurnDone,
 	}
 }
 
 func (c *Component) ledger() Ledger             { l, _ := c.host.Store().(Ledger); return l }
 func (c *Component) logicalStore() LogicalStore { st, _ := c.host.Store().(LogicalStore); return st }
-func (c *Component) configStore() ConfigStore   { st, _ := c.host.Store().(ConfigStore); return st }

@@ -244,7 +244,7 @@ func (s *Service) machineFallbackSweep(ctx context.Context, now time.Time) {
 			continue
 		}
 		if !known {
-			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, LogicalPlaceholder: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.DefaultPermissionMode, "default")}
+			row = proto.Session{MachineID: machine, SessionID: id, Assistant: true, LogicalPlaceholder: true, Launcher: cfg.Launcher, PermissionMode: cmp.Or(cfg.Permissions.DefaultMode(), "default")}
 		}
 		before := models.ExecutionNow(machine, row, c)
 		if before.Machine != evidence.SourceMachine || proto.IsAgyAccountLauncher(before.Launcher) {
@@ -305,32 +305,6 @@ func (s *Service) wakeRelaysFor(machine, sid string) {
 		}
 	}
 	s.drainRelays(machine, []proto.Session{row})
-}
-
-// machineFallbackScheduleMachine returns a backup computer for an unbound default scheduled
-// routine when defMachine has been offline past assistant.machine_fallback_minutes.
-func (s *Service) machineFallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string {
-	cfg := s.settings(ctx)
-	fallbacks := cfg.Fallbacks.Machines()
-	if len(fallbacks) == 0 || defMachine == "" {
-		return defMachine
-	}
-	if !s.machinePhysicallyOffline(ctx, defMachine) {
-		return defMachine
-	}
-	offlineAt, tracked := s.nodeOfflineSince(defMachine)
-	if !tracked || now.Sub(offlineAt) < machineFallbackThreshold(cfg) {
-		return defMachine
-	}
-	for _, cand := range fallbacks {
-		if cand == "" || cand == defMachine {
-			continue
-		}
-		if s.machinePhysicallyOnline(ctx, cand) {
-			return cand
-		}
-	}
-	return defMachine
 }
 
 // ---- assistant.machine_fallbacks and assistant.machine_fallback_minutes in persona_settings ----

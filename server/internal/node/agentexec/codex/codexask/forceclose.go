@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -116,6 +117,36 @@ func ForceCloseRestingCodex(in ForceCloseCodexInput) bool {
 	}
 }
 
+// CanDeliverNative reports whether a terminal Codex screen can safely deliver
+// an in-turn async question via the native picker without disturbing an unsent
+// composer draft.
+func CanDeliverNative(allowNative, inTurn bool, openCount int, s screen.CodexScreen) bool {
+	if !allowNative || s.Compacting || !inTurn || openCount != 1 {
+		return false
+	}
+	return s.View == screen.CodexAsyncPane || (s.View == screen.CodexComposer && s.AsyncReady && s.Draft == "")
+}
+
+// BusyDeliveryWait returns the retryable AnswerWaiting refusal when a terminal
+// Codex session cannot take a queued question reply right now, or nil when the
+// session is clear to proceed to composer delivery.
+func BusyDeliveryWait(allowNative, working, busy bool, openCount int, s screen.CodexScreen) error {
+	if working || busy || s.Working || s.Compacting {
+		reason := DeliveryWaitReason(allowNative, s.Compacting, openCount, s.Draft)
+		msg := "Safe in-turn delivery is unavailable."
+		if reason == "draft" {
+			msg = DraftMessage(s.Draft)
+		} else if !working {
+			msg = "The native question is not available while the Agent is busy."
+		}
+		return AnswerWaiting(msg, reason)
+	}
+	if s.View == screen.CodexApproval || s.View == screen.CodexQuestion {
+		return AnswerWaiting("The native question is not available while the Agent is busy.", "native_unavailable")
+	}
+	return nil
+}
+
 // DeliveryWaitReason classifies why an in-turn Codex question answer must wait before typing.
 func DeliveryWaitReason(allowNative, compacting bool, openCount int, draft string) string {
 	switch {
@@ -132,6 +163,13 @@ func DeliveryWaitReason(allowNative, compacting bool, openCount int, draft strin
 	}
 }
 
+// RestingPane reports whether a Codex pane can show a hook review or model suggestion its host does not report: one
+// herdr runs, with no turn going.
+func RestingPane(pane host.PaneRef, status string) bool {
+	return pane.ID != "" && (pane.Kind == host.Herdr || pane.Kind == host.HerdrCore) &&
+		(status == proto.StatusDone || status == proto.StatusIdle || status == proto.StatusUnknown)
+}
+
 // RestingDialogHead returns the recognized resting Codex dialog title (hooks review or rate-limit picker), or "".
 func RestingDialogHead(text string) string {
 	if screen.CodexHooksReview(text) {
@@ -146,6 +184,9 @@ func RestingDialogHead(text string) string {
 // MatchNativePicker validates an open Codex async question pane against expected question text and options, returning
 // the target option and whether custom text entry ("Other") is required, or an AnswerWaiting error when unsafe.
 func MatchNativePicker(s screen.CodexScreen, question, displayed string, options []proto.QuestionOption, answer string) (target *screen.CodexOption, custom bool, err error) {
+	if s.View == screen.CodexComposer && s.Draft != "" {
+		return nil, false, AnswerWaiting(DraftMessage(s.Draft), "draft")
+	}
 	o := s.Question
 	matches := o != nil && (SameText(o.Question, question) || SameText(o.Question, displayed))
 	if s.View != screen.CodexAsyncPane || !matches || len(o.Options) != len(options)+1 {

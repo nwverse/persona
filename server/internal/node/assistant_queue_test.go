@@ -22,14 +22,14 @@ func queuedNow(p *nodeassistant.Process) []string {
 // said it queued, until claude starts it (#4342).
 func TestAssistantQueueFollowsCommandLifecycle(t *testing.T) {
 	n, p, f := queueTestProc(t, "first", "second")
-	if err := p.WriteInput(agentexec.ProcessInput{Text: "never queued", Content: contentOf([]map[string]any{{"type": "text", "text": "never queued"}})}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "never queued", Content: contentOf([]map[string]any{{"type": "text", "text": "never queued"}})}); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()
 	if len(lines) != 3 || lines[0].id == "" || lines[0].id == lines[1].id {
 		t.Fatalf("user lines %+v, want each with an id of its own", lines)
 	}
-	list := n.assistantSessions()
+	list := n.assistantSessionsIn(nil)
 	if len(list) != 1 || !list[0].Capabilities.QueueExpected || !slices.Equal(list[0].Queued, []string{"first", "second"}) {
 		t.Fatalf("listed %+v, want first and second queued", list)
 	}
@@ -39,7 +39,7 @@ func TestAssistantQueueFollowsCommandLifecycle(t *testing.T) {
 		t.Fatalf("queue %q after first started", got)
 	}
 	p.ReleaseTurn()
-	if list := n.assistantSessions(); len(list[0].Queued) != 0 {
+	if list := n.assistantSessionsIn(nil); len(list[0].Queued) != 0 {
 		t.Fatalf("an idle conversation lists %q queued", list[0].Queued)
 	}
 }
@@ -119,7 +119,7 @@ func TestAssistantEditQueueWaitsForAMessageOnItsWayIn(t *testing.T) {
 		answered <- err
 	}()
 	waitFor(t, "the edit", func() bool { return goroutineAt("", "node.(*Node).assistantEditQueue(") })
-	if err := p.WriteInput(agentexec.ProcessInput{Text: "b", Content: contentOf([]map[string]any{{"type": "text", "text": "b"}})}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "b", Content: contentOf([]map[string]any{{"type": "text", "text": "b"}})}); err != nil {
 		t.Fatal(err)
 	}
 	lifecycle(n, p, f.userLines()[1].id, "queued")
@@ -133,7 +133,7 @@ func TestAssistantEditQueueWaitsForAMessageOnItsWayIn(t *testing.T) {
 func TestAssistantEditQueueAnswersPhotos(t *testing.T) {
 	n, p, f := queueTestProc(t, "words")
 	img := proto.Image{Mime: "image/png", Data: "iVBORw0KGgo="}
-	if err := p.WriteInput(agentexec.ProcessInput{Text: "with a photo", Images: []proto.Image{img}, Content: contentOf([]map[string]any{{"type": "text", "text": "with a photo"}})}); err != nil {
+	if err := tellClaude(p, agentexec.ProcessInput{Text: "with a photo", Images: []proto.Image{img}, Content: contentOf([]map[string]any{{"type": "text", "text": "with a photo"}})}); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()

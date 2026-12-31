@@ -113,7 +113,7 @@ separate questions.
 
 The hub only handles communication: app and other clients ↔ managers, hub ↔ hub (linked hubs), connections (WebSocket, node / connector links), pairing and auth, the admin UI, push delivery, and various relays.
 Business logic lives in the managers (`server/internal/assistant`, `devices`, `extmgr`; see `docs/server/machines.md`, `docs/extensions/extensions.md` ("Who owns what"), `docs/assistant/assistant.md`, and `docs/architecture/server-first-logic.md` for the server-first / thin-client boundary):
-the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/ownership_lists.go`, `server/internal/hub/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/hub/meeting_receipts.go`), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
+the data for the assistant, Inbox, to-dos, usage limits, board, extensions and devices, plus model calls (triage, titles, summaries, judgments). The hub forwards these endpoints to the managers as-is (`assistantwire.Routes`, `devicewire.Routes`, `extwire.Routes`), except the merged lists, which it joins, adding up the to-dos' `counts` and joining their places over the JSON as the managers send it (`server/internal/hub/ownership_lists.go`, `server/internal/hub/todo_view.go`); it never works out a to-do's phase. A few relayed writes keep an operation receipt at the hub (`client_ops`): a meeting's Just me and follow-up (`server/internal/assistantwire/recording_routes.go` declares their receipt kinds and rules, which the hub's receipt middleware applies), and the answer to a to-do's ask and a message to a to-do on its conversation's route (`server/internal/hub/todo_receipts.go`); the hub keeps the manager's reply for the same op id, while the manager decides the answer. For the two to-do writes the hub also says on the socket that it has the write (`todo_send_state`) before the manager answers, as it does for a session's message (`message_send_state`): transport only, never the to-do's state.
 An ordinary route goes as one `http.request` on the bus, its body read whole (a body of 1 MiB or more goes on a relay stream of its own beside the bus, `http.request_streamed`, so the bus is not held up behind it: `docs/protocol/protocol.md` "Forwarding App requests"); a route that upgrades to a WebSocket cannot, so the extensions' routes and the assistant's
 WebSocket routes (`assistantwire.SocketRoutes`: a meeting's audio socket, `docs/assistant/meeting-minutes.md` "Audio from the phone") go over a relay stream instead
 (`extwire.MethodAccept`): the manager dials the relay and serves the request there, and later ones while the hub keeps the stream open (`docs/extensions/extensions.md` ("Who owns what")), and the manager's extensions layer hands the assistant's to it
@@ -161,7 +161,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
   - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
-  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
+  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
 - **Upgrade migration**:
   - Hub admin over TLS checks `__Host-persona_admin` first and reads legacy TLS names (`persona_admin_tls`, then the pre-cutover TLS alias) only when `__Host-persona_admin` is absent, so already-signed-in admins are not logged out by an upgrade. This fallback is safe because admin cookie values are 256-bit server-issued secrets verified against Postgres, and once `__Host-persona_admin` is present, tossed legacy cookies are ignored. Sign-in writes only the canonical name; sign-out clears both `__Host-persona_admin` (`Path=/`) and legacy names (`Path=/api/v1/admin/`).
@@ -1393,6 +1393,16 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
 - A2A sends carry their original parameters into the send path. A wake builds an automatic resume from the
   allowed fields only. Both continue after the same route fence. The outer reload slot stays occupied until
   `rpc.AfterReply` runs after the write, or until the handler returns for a direct call.
+- `node.browsers.list` and `node.open_url` (`open_url_v1`, bound with `nodeRPC` in
+  `server/internal/node/browser_bridge.go`) support cross-machine link routing. Discovery returns browser and
+  profile metadata only; open validates the URL through `server/internal/netaddr/linkurl.go` and launches an argv
+  array with no shell. Cloud metadata addresses are always refused; private/loopback addresses require the caller's
+  explicit consent. Node-side open requires a successful DNS answer and repeats the lookup immediately before
+  launch, failing closed on resolution error, an empty answer, a changed IP set or a new metadata/private answer.
+  The native OS browser still performs its own TLS resolution; because TLS SNI and the HTTP Origin cannot be
+  rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
+  connection binding is the responsibility of the in-app remote browser (PR2).
+  The hub answers `node_outdated` for a node that does not announce the capability.
 
 ### Resident session execution
 
@@ -2109,10 +2119,13 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   the queue is saved first and the rows are deleted after it, so a stop in between repeats a message and never loses
   one, and the wake done again finds the message queued and only deletes the rows. `Receiver.Release` moves all of them
   when the owner asks: queue, rows and wakes in one transaction. Which messages are due and how several become one is
-  `keptwatch`'s (`move.go`). The state and its lock are still the root's; `relayReceiver` in
+  `keptwatch`'s (`move.go`). A queue is a `relay.Lines`: only the package can put a message in, take one out or change one,
+  and everyone else reads copies; the load may mend what it just read (`Mended`). After a removal that could not be saved the head still waits, so the next look is at the
+  time its attempt was given, not at once; what came of it is told once, at the first of these tries that has
+  something to tell, and not after one that delivered it. The state and its lock still lie in the root; `relayReceiver` in
   `conversation_fanout.go`, `relayStock` in `state_cas.go` and `relayQueues` in `supervise_signals.go` lend them to the
-  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function
-  that touches them, by field and by type, so that an alias counts too.
+  package, and move with them last. Archguard's `TestRelayStateAccess` lists every root function that touches them, by
+  field and by type, so that an alias counts too, with the step that takes it away.
 - **The idle fresh_segment rotation** is `assistant/autofresh` (#7891): the minute loop over the main conversation and
   the direction leaders the policy names, the fences a conversation passes before it rotates (idle long enough, no
   turn, card, queued input, compaction or switch), the probe of its active segment's compactions and items, the
@@ -2196,21 +2209,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `Host` (the inbox commit, the repository links), which read and write the to-do book under its locks. The root's
   integration tests of the routes stay in the root; the routes' own tests are the component's, on a
   `platformtest.FakeBase`.
-- **Tell Health** is `assistant/healthtell` (#7891, #14714): the receipt route (`POST /api/v1/assistant/health/tell`),
-  the training chat's pointer, and the single worker that delivers the kept sentences in order to the day's training
-  chat or to a new Health conversation. `health_tell.go` moved with the codemod
-  (`server/scripts/assistant_extract/healthtell.map` has the replay command and the hand edits). The loop's wake and
-  the pointer's lock, once two `Service` fields, are the component's; the root reaches it through `s.healthTell()`
-  which makes it on first use in one atomic pointer field. `kernel/assembly` supplies its `Host` over `platform.Base`
-  and `platform.Routes`; the route registers through `kernel/seam` only while the Health module is on, preserving its
-  previous absence otherwise. Its `Host` asks in its own words: the settings'
-  machine as a value rather than the settings, whether a training chat is still open in the Health space (the
-  conversations and the schedule's directory check behind one answer), one send, a signed-in start, whether the
-  Health space's start runs in Claude Code, and the watch's answer-only role. The failure push is assembled with the
-  shared Health card source in `kernel/assembly`, where the root's push ledger and
-  `TestAllAssistantPushesTagCardSource` still see it. The schedule's adapter asks the component for the training chat.
-  The Health module's adapter (`health_layer.go`) and the training-chat read (`health.go`) stay in the root. The root's integration tests run the delivery
-  through a whole `Service` and reach it through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **Tell Health** is `assistant/healthtell` (#7891, #14714): the host side of the claimed Health extension's Tell
+  delivery, reached through `host.health.*` (`bridge.go`). The extension keeps the sentences, their order and their
+  attempts; this component chooses the ongoing chat, the day's training chat or a new Health conversation and sends at
+  most once per key on the manager's send ledger (`claimed.go`, `sent_messages`). It also keeps the two chat pointers
+  and the claimed tools and cards. The root reaches it through `s.healthTell()`, which makes it on first use in one
+  atomic pointer field, and `kernel/assembly` supplies its `Host` over `platform.Base`: the assistant's machine, whether
+  a training chat is still open in the Health space, one send and a signed-in start. The schedule's adapter asks the component for the training chat. The root's integration tests deliver
+  through a whole `Service`; the component's own tests run on a `platformtest.FakeBase` and on a claimed database.
 - **The development update** is the leaf package `assistant/devupdate` (#7891): the loop with which a manager that runs
   on its own follows the build its node received (a development or a published one), waits until the manager may stop
   and stages that build's manager program, which the assistant's run (`main.go`) then cuts over to.
@@ -2428,20 +2434,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
   the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
   `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
-- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
-  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
-  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
-  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
-  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
-  hand edits). It holds no state, so the `Service` gains no field: `s.workouts()` in `health.go` makes it at each use
-  through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. Those ports ask for the Health
-  module's strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write
-  (`LockedSchedule`, `SaveLocked`), rather than for the schedule component. While Health is enabled, `New` registers
-  the component's `RoutesOn` entry through `kernel/seam`; the schedule's adapter has the component keep a task's
-  receipt and assemble its prompt.
-  The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through
-  a whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
-  `platformtest.FakeBase`, are the component's.
+- **The workout uploads** are `assistant/workouts` (#7891): the host side of the phone's report of a finished workout.
+  `POST /api/v1/assistant/health/workouts` checks who sends and how much, and hands the report to the claimed Health
+  extension without the schedule's lock. The extension checks the report, asks for its one-off task through
+  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt. Before the schedule deletes or prunes such a
+  task, `KeepReceipt` records the workout in the manager's send ledger (`sent_messages`); when that write fails the
+  task stays, and a recorded workout never gets a second task, whatever became of the extension's receipt. The component
+  also assembles the strength report's prompt again when the task runs. It holds no state: `s.workouts()` in `health.go`
+  makes it at each use through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. The root's
+  integration tests upload through a whole `Service` and a fake extension that asks for the task as the real one does.
 - **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
   computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
   of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
@@ -3214,10 +3215,13 @@ does not count, so the ratchets measure state, not only files:
   (`turnOwner`, `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into
   (a start's `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's
   branch; its comment says what it does not see.
-- **Session records**: `TestSessionRecordAccess` (`server/internal/archguard/record_access_test.go`) lists in
-  `record_access.txt` each function outside `session_state.go` that touches a field of the record store, its locks among
-  them. The list only gets shorter. Other code reads records through named queries there, which return copies, and
-  changes them through its operations.
+- **Session records**: `sessionexec/record` owns a session's record: its fields, the stored format, loading, merging,
+  saving and the rule that a restriction only tightens. Other code reads a `View`, a copy without fields, and changes a
+  record through a named operation of `record.Store`; anything else does not compile
+  (`TestRecordsCannotBeWrittenFromOutside`, `server/internal/archguard/record_groups_test.go`). Inside the package the
+  fields form eleven groups. `TestSessionRecordGroups` lets only the file that declares a group write its fields, and
+  refuses an exported name that takes or gives a whole record. Tests outside the package make and read records through
+  `record/recordtest`, in the stored format.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

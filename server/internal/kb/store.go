@@ -295,6 +295,7 @@ type Store struct {
 	historyRevision         uint64
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
+	missingAtOpen           atomic.Bool // only a read-only store may start without an archive
 	Dir                     string
 	projectList, peopleList entryIndex       // immutable rows, published under metaMu
 	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
@@ -410,6 +411,7 @@ type Store struct {
 	// meta.mu, both leaves.
 	chatFactsIdx chatFactsIndex
 	sources      sourceCatalogCache
+	reads        readIndexes
 }
 
 // MutationVersion returns the store's monotonic write counter for cache invalidation.
@@ -602,6 +604,11 @@ func writeJSON(p string, v any) error {
 // .json, so listings and search skip it. It does not fsync: it backs frequent small writes (metadata, judged files,
 // handles). Rewrites of archive text that holds live lines go through archiveWrite, which does.
 func writeFile(p string, data []byte) error {
+	// The 14 KB summary.md cap is enforced at every atomic write, including derived paths that do not go through
+	// saveSummary. Callers that own a model-derived summary clamp it beforehand so the write succeeds.
+	if err := checkSummaryBytes(p, data); err != nil {
+		return err
+	}
 	dir := filepath.Dir(p)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -781,6 +788,11 @@ func (s *Store) IDs(kind string) []string {
 }
 
 func (s *Store) entityIDs(kind string) ([]string, error) {
+	return s.cachedIDs(kind)
+}
+
+func (s *Store) scanIDs(kind string) ([]string, error) {
+	s.reads.count(directoryScan)
 	entries, err := os.ReadDir(filepath.Join(s.Dir, kind))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -844,6 +856,31 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 		return ErrReadOnly
 	}
 	s.metaMu.Lock()
+	target, exists, resolveErr := s.resolveLiveProjectSlug(slug)
+	if resolveErr != nil {
+		s.metaMu.Unlock()
+		return resolveErr
+	}
+	if exists && target != slug {
+		// Keyed replay crash recovery may re-enter appendProjectLog on a merged stub whose line was already
+		// durable before the merge (pendingAppendTarget). Treat that existing line as an idempotent no-op,
+		// and never append new timeline entries to a merged stub.
+		if opID != "" {
+			record := keyedProjectLogRecord(source, line, opID)
+			s.mu.Lock()
+			raw, readErr := os.ReadFile(s.path(KindProject, slug, "log.md"))
+			s.mu.Unlock()
+			if readErr == nil && hasKeyedProjectLog(raw, record) {
+				s.metaMu.Unlock()
+				return nil
+			}
+		}
+		if target == "" {
+			s.metaMu.Unlock()
+			return fmt.Errorf("project %s is merged with no live target: %w", slug, ErrNotFound)
+		}
+		slug = target
+	}
 	if err := s.checkProjectDetailWrite(slug, "log"); err != nil {
 		s.metaMu.Unlock()
 		return err

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,34 +15,8 @@ var (
 )
 
 func (s *Service) sessionLinks() archiveread.SessionLinks {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	in := make([]archiveread.TodoLinkInput, 0, len(s.todos.todos))
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		facts := make([]archiveread.PRFactInput, 0, 1+len(t.OtherPRs))
-		if t.PRStatus != nil {
-			facts = append(facts, archiveread.PRFactInput{URL: t.PRStatus.URL, State: t.PRStatus.State, MergedAt: t.PRStatus.MergedAt, CheckedAt: t.PRStatus.CheckedAt})
-		}
-		for _, f := range t.OtherPRs {
-			facts = append(facts, archiveread.PRFactInput{URL: f.URL, State: f.State, MergedAt: f.MergedAt, CheckedAt: f.CheckedAt})
-		}
-		agents := make([]archiveread.TodoAgentInput, 0, len(t.Agents))
-		for _, a := range t.Agents {
-			agents = append(agents, archiveread.TodoAgentInput{
-				MachineID: a.MachineID, SessionID: a.SessionID,
-				Review: a.Source == sourceReview, Released: a.ReleasedAt != nil, Dismissed: a.DismissedAt != nil,
-			})
-		}
-		in = append(in, archiveread.TodoLinkInput{DoneAt: t.DoneAt, Facts: facts, URLs: append([]string{t.PRURL}, t.PRs...), Agents: agents})
-	}
-	active := make(map[[2]string]bool, len(s.todos.activeBySession))
-	for key := range s.todos.activeBySession {
-		active[key] = true
-	}
-	return archiveread.BuildSessionLinks(in, active, normalizePRKey)
+	in, active := s.todos.archiveInputs()
+	return archiveread.BuildSessionLinks(in, active, taskapp.NormalizePRURL)
 }
 
 func (s *Service) autoArchiveHost() archiveread.SweepHost {
