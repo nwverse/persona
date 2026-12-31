@@ -1940,7 +1940,7 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		mergedCount++
 	}
 	if mergedCount == 0 {
-		if !automatic {
+		if !automatic && len(dropIDs) > 0 {
 			return fmt.Errorf("一条都没合并：%s", report)
 		}
 		return nil
