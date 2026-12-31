@@ -23,13 +23,16 @@ struct AssistantSidebar: View {
     #if os(iOS)
     @Environment(\.duoRegularWindow) private var duoRegularWindow
     @Environment(\.duoExpandedSafeBottom) private var duoExpandedSafeBottom
+    @Environment(\.duoFoldedCodexEdge) private var duoFoldedCodexEdge
     /// True only when rendered as a regular-width sidebar column (unfolded Duo / iPad); strictly false on compact
     /// phone drawers and Duo outer folded cover screens so compact keeps `origin/main` verbatim.
     private var isDuoRegularSidebar: Bool { duoRegularWindow && drawer == nil }
     private var duoLandscapeSafeBottom: CGFloat? { isDuoRegularSidebar ? duoExpandedSafeBottom : nil }
+    private var isFoldedCodexDrawer: Bool { drawer != nil && duoFoldedCodexEdge != nil }
     #else
     private var isDuoRegularSidebar: Bool { false }
     private var duoLandscapeSafeBottom: CGFloat? { nil }
+    private var isFoldedCodexDrawer: Bool { false }
     #endif
     var current: SessionKey?
     var open: (SessionKey) -> Void
@@ -98,6 +101,9 @@ struct AssistantSidebar: View {
     /// Axis for `shellFooter` (`.horizontal` at the bottom of the sidebar; `.vertical` when hosted in
     /// `DuoTrailingActionRail` on unfolded iPhone Duo landscape, #48627).
     var footerAxis: Axis = .horizontal
+    /// True only when hosted inside `DuoFoldedCodexRail` on iPhone Duo's folded cover screen: places blue New Chat
+    /// at the top of the rail (under `×`) and pins the vertical `[⚙ Settings / 🔍 Search]` capsule to the bottom.
+    var foldedCodexRail = false
     private var isVerticalRailFooter: Bool { part == .footer && footerAxis == .vertical }
     /// What the parts share (the search, the open dialogs); nil: this sidebar's own.
     var shared: AssistantSidebarUI? = nil
@@ -287,9 +293,9 @@ struct AssistantSidebar: View {
         let archived = tabDrawer ? 0 : shownArchived
         VStack(spacing: 0) {
             topBar
-                .padding(.horizontal, Theme.Space.xl)
-                .padding(.top, besideBar ? AssistantTopBar.topInset : Theme.Space.s)
-                .padding(.bottom, Theme.Space.s)
+                .padding(.horizontal, isFoldedCodexDrawer ? Theme.Space.l : Theme.Space.xl)
+                .padding(.top, isFoldedCodexDrawer ? Theme.Space.xs : (besideBar ? AssistantTopBar.topInset : Theme.Space.s))
+                .padding(.bottom, isFoldedCodexDrawer ? Theme.Space.xs : Theme.Space.s)
             // A list (not a stack in a scroll view) for its rows' own swipe: a conversation swipes left to Archive.
             List {
                 // Each part a segment of its own (#36129, as #28975): unoptimized, every slot of the list's chain
@@ -310,7 +316,7 @@ struct AssistantSidebar: View {
                         spacesSection.stackSegment()
                         VStack { Divider() }.padding(.horizontal, Theme.Space.m).padding(.vertical, Theme.Space.s) // a row lays a bare Divider out upright
                         conversations(all, archived: archived).stackSegment()
-                        if usesDrawerFooter, !isShell {
+                        if usesDrawerFooter, !isShell, !isFoldedCodexDrawer {
                             AssistantProfileFooter(machineID: machineID, openProfile: openProfile, openSettings: nil)
                         }
                     } else {
@@ -324,14 +330,22 @@ struct AssistantSidebar: View {
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
-            .contentMargins(.bottom, Theme.Space.l, for: .scrollContent)
+            .contentMargins(.bottom, isFoldedCodexDrawer ? Theme.Shell.codexDrawerBottomFade + Theme.Space.l : Theme.Space.l, for: .scrollContent)
             .scrollDismissesKeyboard(.interactively)
-            if usesDrawerFooter {
-                phoneDrawerFooter
-            } else {
-                footer
+            #if os(iOS)
+            .modifier(DuoFoldedCodexListMask(edge: isFoldedCodexDrawer ? duoFoldedCodexEdge : nil))
+            #endif
+            if !isFoldedCodexDrawer {
+                if usesDrawerFooter {
+                    phoneDrawerFooter
+                } else {
+                    footer
+                }
             }
         }
+        #if os(iOS)
+        .padding(duoFoldedCodexEdge == .leading ? .leading : .trailing, isFoldedCodexDrawer ? Theme.Space.s : Theme.Space.flush)
+        #endif
         #if os(iOS)
         // A column (the iPad's split, the open iPhone Duo) keeps out of the keyboard only while its own search field is
         // typed in, so the chats found stay above it. Another field's keyboard, above all a sheet's over the page, shrank
@@ -897,11 +911,18 @@ extension AssistantSidebar {
     /// trailing system edge column on unfolded iPhone Duo landscape (#48627).
     var shellFooter: some View {
         let outerLayout = isVerticalRailFoot
-            ? AnyLayout(VStackLayout(spacing: Theme.Space.m))
+            ? AnyLayout(VStackLayout(spacing: foldedCodexRail ? Theme.Shell.sideRailSpacing : Theme.Space.m))
             : AnyLayout(HStackLayout(spacing: Theme.Space.m))
-        let capsuleLayout = isVerticalRailFoot
-            ? AnyLayout(VStackLayout(spacing: Theme.Space.xxs))
-            : AnyLayout(HStackLayout(spacing: Theme.Space.flush))
+        let capsuleLayout: AnyLayout = {
+            #if os(iOS)
+            if foldedCodexRail {
+                return AnyLayout(FoldedRailPairLayout(spacing: Theme.Space.xxs, reversed: true))
+            }
+            #endif
+            return isVerticalRailFoot
+                ? AnyLayout(VStackLayout(spacing: Theme.Space.xxs))
+                : AnyLayout(HStackLayout(spacing: Theme.Space.flush))
+        }()
         return outerLayout {
             Button(action: newConversation) {
                 if isVerticalRailFoot {
@@ -920,7 +941,7 @@ extension AssistantSidebar {
             .accessibilityShowsLargeContentViewer { Label("New Chat [Quick Actions ea4b29]", systemImage: Theme.Icon.compose) }
             .accessibilityIdentifier("sidebar-new")
             .layoutPriority(1) // offered the row's room before the spacer, so the name shows wherever it fits
-            if !isVerticalRailFoot {
+            if !isVerticalRailFoot || foldedCodexRail {
                 Spacer(minLength: Theme.Space.s)
             }
             if envShell?.phoneChats == true {

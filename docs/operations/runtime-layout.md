@@ -54,7 +54,7 @@ older version can still use.
 | `assistant-hooks/` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | Assistant hook plugin used with the saved Assistant configuration. |
 | `mcp.json` | [Node Assistant integration](../../server/internal/node/generated.go) | Yes | Yes | MCP launch configuration for Assistant tools and the local runtime. |
 | `personas/` | [Hub](../../server/internal/hub/persona.go) | Yes | Yes | Custom Persona appearance packages and assets used by the Hub. |
-| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant_user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
+| `profiles/` | [Node Assistant launchers](../../server/internal/node/assistant/user_setup.go) | Yes | Yes | Assistant launcher profiles, stored settings, and session data used by Manager-selected launches. |
 | `extensions/` | [Extension Manager](../../server/internal/extension/registry.go) | Yes | Yes | Installed extensions, their data, and market configuration used by the Manager. |
 | `plugins/` | [Extension Manager](../../server/internal/extmgr/extension_compat.go) | Yes | Yes | Former extension location. The Manager may migrate it or keep a compatibility link here. |
 | `skills/` | [Assistant skills](../../server/internal/assistantskills/embed.go) | Yes | Yes | User skills loaded into Assistant workspaces and referenced by their links. |

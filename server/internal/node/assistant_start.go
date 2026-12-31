@@ -287,7 +287,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 		if err := os.MkdirAll(configPath, 0o700); err != nil {
 			return nil, err
 		}
-	} else if err := n.prepareAssistantProfile(configPath); err != nil {
+	} else if err := n.processes.PrepareProfile(n.profiles(), configPath, n.claudeDirsOwner().ConfigDirs(), n.logger.Printf); err != nil {
 		return nil, err
 	}
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",

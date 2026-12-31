@@ -30,7 +30,7 @@ type managerHostAdapter struct {
 	CheckWorkerModeFn    func(machine, session, mode, planCap string) error
 	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	NewWorktreeFn        func(ctx context.Context, todoID string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error)
-	StartWorkerFn        func(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
+	StartWorkerFn        func(ctx context.Context, todoID string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	DeliveryFn           func(todoID string) DeliveryHost
 	DispatchFn           func(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
 	UnknownFn            func(err error) bool
@@ -85,8 +85,8 @@ func (h *managerHostAdapter) ApplyReceipt(ctx context.Context, id string, in ass
 func (h *managerHostAdapter) NewWorktree(ctx context.Context, id string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error) {
 	return h.NewWorktreeFn(ctx, id, stageIndex, machine, cwd, permit)
 }
-func (h *managerHostAdapter) StartWorker(ctx context.Context, id string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
-	return h.StartWorkerFn(ctx, id, resolved, pick, worker, prompt, title, key)
+func (h *managerHostAdapter) StartWorker(ctx context.Context, id string, stage assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
+	return h.StartWorkerFn(ctx, id, stage, resolved, pick, worker, prompt, title, key)
 }
 func (h *managerHostAdapter) Delivery(id string) DeliveryHost { return h.DeliveryFn(id) }
 func (h *managerHostAdapter) Dispatch(ctx context.Context, id string, p *assistantwire.RolePipeline) error {

@@ -161,16 +161,18 @@ struct Query<'a> {
     empty: bool,
 }
 
+// ECMAScript trim and /\s+/ include the byte-order mark but not NEXT LINE.
+fn web_whitespace(c: char) -> bool {
+    c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace())
+}
+
 impl<'a> Query<'a> {
     fn parse(raw: &'a str, now: Time) -> Self {
         let mut q = Self {
             empty: true,
             ..Self::default()
         };
-        for token in raw
-            .split(|c: char| c.is_whitespace() || c == '\u{feff}')
-            .filter(|t| !t.is_empty())
-        {
+        for token in raw.split(web_whitespace).filter(|t| !t.is_empty()) {
             q.empty = false;
             let Some((key, value)) = token.split_once(':').filter(|(_, v)| !v.is_empty()) else {
                 q.terms.push(token);

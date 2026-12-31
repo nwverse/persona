@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -28,9 +27,9 @@ func TestAssistantProfileUsesValidSourceAfterReadFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(alternate, "settings.json"), settings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
+	var owner Owner
 	profile := filepath.Join(t.TempDir(), "profiles", "other")
-	if err := PrepareProfile(&mu, profile, source, source, []string{source, alternate}, nil, nil, nil); err != nil {
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source, alternate}, nil); err != nil {
 		t.Fatalf("a later valid source was blocked by an earlier read failure: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(profile, "settings.json"))
@@ -62,13 +61,13 @@ func TestAssistantProfileIgnoresUnrelatedSourceReadFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(unrelated, "settings.json"), []byte(`{"hooks": {,}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
+	var owner Owner
 	var logBuf bytes.Buffer
 	logf := func(format string, args ...any) {
 		fmt.Fprintf(&logBuf, format+"\n", args...)
 	}
 	profile := filepath.Join(t.TempDir(), "profiles", "claude")
-	if err := PrepareProfile(&mu, profile, source, source, []string{source, unrelated}, nil, nil, logf); err != nil {
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source, unrelated}, logf); err != nil {
 		t.Fatalf("an unrelated broken source without any opt-in blocked a new profile: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(profile, "settings.json")); !os.IsNotExist(err) {
@@ -89,9 +88,9 @@ func TestAssistantProfileRetriesSourceReadFailure(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
+	var owner Owner
 	profile := filepath.Join(t.TempDir(), "profiles", "claude")
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err == nil {
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source}, nil); err == nil {
 		t.Fatal("an unreadable source policy did not abort the first start")
 	}
 	if _, err := os.Stat(profile); !os.IsNotExist(err) {
@@ -101,7 +100,7 @@ func TestAssistantProfileRetriesSourceReadFailure(t *testing.T) {
 	if err := os.WriteFile(path, settings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
+	if err := owner.PrepareProfile(setupProfiles(home), profile, []string{source}, nil); err != nil {
 		t.Fatalf("second start did not retry after the source became readable: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(profile, "settings.json")); err != nil {

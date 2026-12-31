@@ -37,6 +37,7 @@ registerHooks({
    export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
    export function registerNativeCoreContinuity(){s.nativeCoreContinuityRegistered=(s.nativeCoreContinuityRegistered||0)+1;return true;}
    export function registerNativeCoreSync(){s.nativeSyncRegistered=(s.nativeSyncRegistered||0)+1;return true;}
+   export function registerNativeCoreStorage(){s.storageRegistered=(s.storageRegistered||0)+1;return true;}
    export function registerNativeScreenVideoDecoder(){s.nativeScreenVideoRegistered=(s.nativeScreenVideoRegistered||0)+1;}
    export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
    export const rpc={};
@@ -124,7 +125,9 @@ test('fresh mock Wants replace the window without stale callbacks or paired star
    getOverrideResourceManager(config) { locales.push(config.locale); return this; } };
   const want = (mode, locale) => ({ parameters: { mockHubUrl: 'http://127.0.0.1:18088', mode, locale } });
   const light = want(1, 'en-US');
+  const registrations = state.storageRegistered || 0;
   ability.onCreate(coldMock ? light : {}, {});
+  assert.equal(state.storageRegistered, registrations + 1);
   ability.onWindowStageCreate({ getMainWindowSync() {}, loadContent(page, done) { loads.push(done); } });
   if (!coldMock) ability.onNewWant(light, {});
   ability.onNewWant(want(2, 'zh-CN'), {});

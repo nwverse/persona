@@ -128,9 +128,10 @@ func (n *Node) scanOffline() []proto.Session {
 		spaceOnes // transcripts whose directory is inside a Space: outside the others' 80 and held for 30 days
 	)
 	type cand struct {
-		path  string
-		st    os.FileInfo
-		count int
+		path    string
+		st      os.FileInfo
+		count   int
+		oneShot bool
 	}
 	var cands []cand
 	keep := n.listPolicy.KeepSnapshot()
@@ -153,7 +154,7 @@ func (n *Node) scanOffline() []proto.Session {
 			continue
 		}
 		if keep[id] { // the main conversation: listed however long it has been quiet and however busy the machine
-			cands = append(cands, cand{p, st, keptOnes})
+			cands = append(cands, cand{p, st, keptOnes, false})
 			continue
 		}
 		// In the desktop app's sidebar: listed however long it has been quiet, and however little it says yet.
@@ -163,34 +164,27 @@ func (n *Node) scanOffline() []proto.Session {
 			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.OwnsLaunch(id)))) {
 			continue
 		}
-		// Whether p is this node's own assistant conversation, another platform's run (agentfilters.go) or a
-		// program's one-shot run (`claude -p`, claude_oneshot.go) — those go before the newest are counted: hundreds
-		// a day would crowd out the user's own, unless the desktop app's sidebar lists the transcript: a session New
-		// Agent starts there is written by `claude -p` and taken over by the app (claudedesktop_new.go), and says
-		// only sdk-cli until the app ends a turn in it (#15522). agent_session_eligible.go.
+		// Pre-classify and drop stale non-Space transcripts in memory before touching disk for oneShotRun;
+		// oneShotRun is deferred to the newest-first pass after the per-bucket cap (#15522, agent_session_eligible.go).
 		base := filepath.Base(filepath.Dir(p))
-		assistant, ok := n.claudeCandidateAllowed(elig, id, base, p, st, inDesktop)
-		if !ok {
+		assistant := elig.own().assistantProject(base)
+		if !assistant && !forked[id] && n.listPolicy.Filtered(n.home, "claude", p) {
 			continue
 		}
-		assistantSpace := false
-		if assistant {
-			dir := n.assistantDirOfProject(base)
-			if dir == "" && !sessionexec.HealthSpaceProject(base) || dir != "" && !identity.InSpace(dir) {
-				if !inDesktop && age > offlineWindow {
-					continue // the assistant's own quiet transcripts keep their existing window
-				}
-				cands = append(cands, cand{p, st, assistants})
-				continue
+		assistantSpace := assistant && sessionexec.OfflineAssistantSpace(n.home, base)
+		if assistant && !assistantSpace {
+			if !inDesktop && age > offlineWindow {
+				continue // the assistant's own quiet transcripts keep their existing window
 			}
-			assistantSpace = true // built-in/current/legacy Health and health-m-<id> directories
+			cands = append(cands, cand{p, st, assistants, false})
+			continue
 		}
 		if inDesktop { // counted on their own: they neither take the others' 80 nor are pushed out by them
 			count := desktopOnes
 			if desktop.Parents[id] != "" {
 				count = desktopFolded
 			}
-			cands = append(cands, cand{p, st, count})
+			cands = append(cands, cand{p, st, count, false})
 			continue
 		}
 		var stateCwd string
@@ -199,27 +193,30 @@ func (n *Node) scanOffline() []proto.Session {
 				stateCwd = state.Cwd()
 			}
 		}
+		checkOneShot := !assistant && !forked[id] && !unlisted[id]
 		switch sessionexec.OfflineBucket(age, stateCwd, assistantSpace, base) {
 		case -1:
 			continue
 		case 0:
-			cands = append(cands, cand{p, st, others})
+			cands = append(cands, cand{p, st, others, checkOneShot})
 			continue
 		case 1:
-			cands = append(cands, cand{p, st, spaceOnes})
+			cands = append(cands, cand{p, st, spaceOnes, checkOneShot})
+			continue
+		}
+		if checkOneShot && n.oneShotRun(id, base, p, st, elig.persona) {
 			continue
 		}
 		m := n.metaQuick(p, st)
-		cwd := cmp.Or(m.cwd, m.start)
-		inSpace := identity.InSpace(n.assistantHome(id, cwd))
+		inSpace := identity.InSpace(n.assistantHome(id, cmp.Or(m.cwd, m.start)))
 		if age > offlineWindow && !inSpace {
 			continue
 		}
-		count := others
 		if inSpace {
-			count = spaceOnes
+			cands = append(cands, cand{p, st, spaceOnes, false})
+		} else {
+			cands = append(cands, cand{p, st, others, false})
 		}
-		cands = append(cands, cand{p, st, count})
 	}
 	// Newest first, and only what is listed counts: a session the filters below leave out (a blocked or out-of-scope
 	// directory, a probe that never said anything, an older copy) took one of the 80 and pushed a listed one out.
@@ -236,13 +233,16 @@ func (n *Node) scanOffline() []proto.Session {
 		if listed[id] {
 			continue // an older copy in another config directory (newest first): it used to win, and list the session twice
 		}
-		listed[id] = true
-		if !keep[id] && !forked[id] && desktop.Hidden(id, shown) {
-			continue // an archived session of the desktop app, or a transcript its session went on from
-		}
 		owned := ownedOnly && n.state.OwnsLaunch(id)
 		if counted[c.count] >= limit[c.count] && (!owned || ownedCounted[c.count] >= limit[c.count]) {
 			continue
+		}
+		if c.oneShot && n.oneShotRun(id, filepath.Base(filepath.Dir(c.path)), c.path, c.st, elig.persona) {
+			continue
+		}
+		listed[id] = true
+		if !keep[id] && !forked[id] && desktop.Hidden(id, shown) {
+			continue // an archived session of the desktop app, or a transcript its session went on from
 		}
 		m := n.meta(c.path, c.st)
 		// Whether the transcript belongs in this node's Agent work at all, and where it is listed: a launcher health

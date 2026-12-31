@@ -550,8 +550,17 @@ func cmpOr(a, b string) string {
 	return b
 }
 
-// StageMessage renders the compact handoff an advancing stage receives on an existing or newly started Agent.
+// StageMessage renders the compact handoff an advancing stage receives on an existing Agent session.
 func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string) string {
+	return stageMessage(p, stageIndex, locale, title, notes, false)
+}
+
+// NewSessionStageMessage renders the compact handoff a newly started stage Agent receives.
+func NewSessionStageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string) string {
+	return stageMessage(p, stageIndex, locale, title, notes, true)
+}
+
+func stageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, notes string, newSession bool) string {
 	if p == nil || stageIndex < 0 || stageIndex >= len(p.Stages) {
 		return ""
 	}
@@ -563,7 +572,8 @@ func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, 
 	}
 	prompt := prompts.RoleStagePrompt{
 		Language: language, Index: stageIndex + 1, Total: len(p.Stages), Role: string(stage.Role), Kind: string(stage.Kind),
-		Prompt: stage.Prompt, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Verdict: stage.Contract.Verdict,
+		NewSession: newSession,
+		Prompt:     stage.Prompt, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Verdict: stage.Contract.Verdict,
 	}
 	if rework != nil {
 		prompt.Rework, prompt.Round, prompt.Findings, prompt.Head = true, rework.Round, formatReworkFindings(rework.Findings), rework.Head

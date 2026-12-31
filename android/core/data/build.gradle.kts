@@ -13,6 +13,10 @@ plugins {
 android {
     namespace = "persona.core.data"
     defaultConfig { testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+    buildFeatures { buildConfig = true }
+    buildTypes.named("debug") {
+        buildConfigField("boolean", "COMPARE_STORAGE", (providers.gradleProperty("persona.storage").orNull == "shadow").toString())
+    }
 }
 
 dependencies {

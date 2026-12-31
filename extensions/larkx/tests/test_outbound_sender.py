@@ -31,7 +31,7 @@ from larkx_persona.hooks import Hooks
 from larkx_persona.main import Plugin
 from larkx_persona.mention_marks import mark, mark_name
 from larkx_persona.messaging import start
-from larkx_persona.real import RealBackend, SendRejectedError
+from larkx_persona.real import RealBackend, SendPreparationError, SendRejectedError
 from larkx_persona.routes import load_route_config
 from larkx_persona.store import MAIN_STREAM, Store
 from larkx_persona.wire import Peer, RpcError
@@ -432,6 +432,56 @@ class OutboundSenderTest(unittest.TestCase):
         self.c.store.prune(0)
         self.assertIsNone(self.c.store.outbound_delivery("channel:z1"))
 
+    def test_released_claim_survives_prune_and_restart_and_retry_posts_once(self):
+        ref, full = "rel1", "channel:rel1"
+
+        def preparation_error(*args, **kwargs):
+            raise SendPreparationError("not prepared")
+
+        with mock.patch.object(self.backend, "send", side_effect=preparation_error):
+            first = self.send(ref)
+            self.wait_for_request(full)
+            self.invoke.respond_raw(ref, 200, b"not json")
+            self.expire(ref)
+            with self.assertRaises(RpcError) as caught:
+                first.result(10)
+            self.assertEqual(caught.exception.code, connector_mod.CANNOT_SEND)
+
+        send_row = self.c.store._one(
+            "SELECT owner, result FROM sends WHERE key = ?", full)
+        self.assertIsNone(send_row["owner"])
+        self.assertIsNone(send_row["result"])
+        self.assertEqual(self.invoke.count(ref), 1)
+
+        self.c.store._do(
+            "UPDATE outbound_deliveries SET deadline = ? WHERE ref = ?",
+            time.time() - 2 * 86400, full)
+        with mock.patch("larkx_persona.store.time.time",
+                        return_value=time.time() + 2 * 86400):
+            self.c.store.prune(0)
+        self.assertIsNotNone(self.c.store.outbound_delivery(full))
+
+        path = os.path.join(self.directory.name, "larkx.db")
+        reopened = connector_mod.Connector(
+            self.backend, Store(path), self.hub)
+        self.addCleanup(reopened.close)
+        reopened.hub_url, reopened.hub_token = self.invoke.url, self.invoke.token
+        reopened.set_outbound_contributions({"outbound_sender": [sender_item()]})
+        reopened._ready.set()
+        reopened._signed_in = True
+        reopened._account_id = ME
+        reopened._account_gen = self.c._account_gen
+        reopened._signed_in_at = self.c._signed_in_at
+        reopened.store.prune(0)
+        self.assertIsNotNone(reopened.store.outbound_delivery(full))
+
+        result = reopened.channel_send({
+            "ref": ref, "reply_to": "request", "text": "body", "kind": "answer"})
+        self.assertTrue(result.get("message_id"))
+        self.assertEqual(self.invoke.count(ref), 1)
+        self.assertEqual(len(self.backend.sent), 1)
+        self.assertEqual(reopened.store.send_result(full), result["message_id"])
+
     def test_catch_up_triggered_answer_is_posted_once_and_retried_from_the_ledger(self):
         # A missed own /agent command arrives through gap/feed catch-up after the sign-in.
         caught = tc.message("catchup", "direct", 5, sender=ME, text="/agent hello", at=time.time())
@@ -645,6 +695,33 @@ class OutboundSenderTest(unittest.TestCase):
             self.assertIn(self.report("r4", ok=True, message_id="om_late"), (404, 409))
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
+
+    def test_success_response_arriving_as_the_wait_times_out_still_counts(self):
+        waiting, release_wait = threading.Event(), threading.Event()
+
+        class TimeoutRaceEvent(threading.Event):
+            """Hold Event.wait until the response has been persisted, then report a timeout."""
+            def wait(self, timeout=None):
+                waiting.set()
+                release_wait.wait(10)
+                return False
+
+        with self.connector_events(TimeoutRaceEvent):
+            send = self.send("race1")
+            self.wait_for_request("channel:race1")
+            self.assertTrue(waiting.wait(5))
+            self.assertEqual(
+                self.invoke.respond("race1", 200, {"ok": True, "message_id": "om_race"}), 200)
+            self.wait_until(
+                lambda: self.c.store.outbound_delivery("channel:race1")["state"] == "succeeded",
+                "the success response is persisted before expiry")
+            release_wait.set()
+            result = send.result(5)
+
+        self.assertEqual(result, {"message_id": "om_race"})
+        self.assertEqual(self.c.store.send_result("channel:race1"), "om_race")
+        self.assertEqual(self.backend.sent, [])
+        self.assertEqual(self.invoke.count("race1"), 1)
 
     def test_waiting_for_response_does_not_hold_session_lock(self):
         with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 2):

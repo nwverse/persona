@@ -6,7 +6,8 @@ import { resolveArkTSImport } from '../support/arkts-import.mjs';
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === 'libpersona_core_ohos.so') return { url: 'core-host-native:', shortCircuit: true };
-    if (context.parentURL?.endsWith('/NativeCore.ets')) {
+    if (specifier === '@kit.CoreFileKit') return { url: 'core-host-files:', shortCircuit: true };
+    if (context.parentURL?.endsWith('/NativeCore.ets') || context.parentURL?.endsWith('/NativeStorage.ets')) {
       if (specifier === '@kit.BasicServicesKit') return { url: 'host-clock:', shortCircuit: true };
       if (specifier === '@kit.ArkTS') return { url: new URL('../support/session-snapshot-taskpool.mjs', import.meta.url).href, shortCircuit: true };
     }
@@ -20,6 +21,7 @@ registerHooks({
   },
   load(url, context, next) {
     if (url === 'core-host-native:') return { format: 'module', shortCircuit: true, source: 'export default {};' };
+    if (url === 'core-host-files:') return { format: 'module', shortCircuit: true, source: 'export const fileIo = {};' };
     if (url === 'host-clock:') return { format: 'module', shortCircuit: true,
       source: 'export const systemDateTime = { TimeType: { STARTUP: 1 }, getUptime: () => 1234 };' };
     if (!url.endsWith('.ets') && !url.endsWith('.ts')) return next(url, context);

@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use meter::{SAMPLES, bench};
 use persona_core::Item;
+use persona_core::cache_format::{self, Kind};
 use persona_core::continuity::{Batch, Gap, Reducer};
 use serde_json::json;
 
@@ -43,6 +44,53 @@ fn check(bytes: &[u8], expected: &str) {
     let patch: ChatPatch = wire::decode(bytes).unwrap();
     assert_eq!(patch.covered, ROWS);
     assert!(matches!(patch.ops.as_slice(), [ListOp::Update { index: 511, json, .. }] if json == expected));
+}
+
+// Two long exchanges. Match the disk codec's separate header and payload, without timing IO or a concatenation.
+fn cache() {
+    let reply = meter::mixed_reply();
+    let items: Vec<_> = (1..=128)
+        .map(|seq| {
+            if matches!(seq, 1 | 65) {
+                json!({"id":format!("row-{seq}"), "seq":seq, "role":"user", "kind":"text", "text":"Review this."})
+            } else {
+                line(seq, &reply)
+            }
+        })
+        .collect();
+    let snapshot = ChatSnapshot {
+        items_json: serde_json::to_string(&items).unwrap(),
+        history: Some("history".into()),
+        covered: 128,
+        has_more: Some(true),
+        loaded_once: true,
+    };
+    let payload = wire::encode(&snapshot);
+    let header = cache_format::encode_header(Kind::Chat, &payload);
+    let file = [header.as_slice(), &payload].concat();
+    assert_eq!(&header[..9], b"PCACHE01\x02");
+    assert_eq!(cache_format::decode(Kind::Chat, &file).unwrap(), payload);
+    bench(&format!("cache.crc32.{}B", payload.len()), SAMPLES, |_, meter| {
+        assert_eq!(
+            meter.run(|| cache_format::encode_header(Kind::Chat, black_box(&payload))),
+            header
+        );
+    });
+    bench("cache.encode128", SAMPLES, |_, meter| {
+        let encoded = meter.run(|| {
+            let bytes = wire::encode(black_box(&snapshot));
+            (cache_format::encode_header(Kind::Chat, &bytes), bytes)
+        });
+        assert_eq!(encoded.0, header);
+        assert_eq!(encoded.1, payload);
+    });
+    bench("cache.decode128", SAMPLES, |_, meter| {
+        let decoded: ChatSnapshot = meter.run(|| {
+            let bytes = cache_format::decode(Kind::Chat, black_box(&file)).unwrap();
+            wire::decode(bytes).unwrap()
+        });
+        assert_eq!(decoded, snapshot);
+    });
 }
 
 #[test]
@@ -81,6 +129,7 @@ fn hotpaths() {
     let push = |i: usize| &pushes[i % pushes.len()];
 
     println!("\ncase,n,mean_us,p50_us,p99_us,alloc_calls,requested_bytes");
+    cache();
     let mut reducer = Reducer::new();
     reducer.restore(
         Item::list_from_json(&snapshot.items_json).unwrap(),
