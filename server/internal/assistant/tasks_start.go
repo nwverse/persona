@@ -937,11 +937,9 @@ func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
 
-// todoAgentStopPresenceRow checks a's computer session list once, matching by SessionID or Aliases so an Antigravity
-// conversation running in a terminal pane under a pane row is still seen as live (listed: some row names a.SessionID,
-// so a live one stays fail-closed against a contradictory stop answer). Any live matching row wins, and among
-// live matches a terminal-backed row takes precedence so continuation never routes a terminal pane to session.close.
-// forHandoff: the handoff stops the Agent, so a runtime-owned row is live whatever it last said (taskapp.AgentRowDone).
+// todoAgentStopPresenceRow checks a's computer's list once by SessionID or Aliases (an agy conversation in a pane is the
+// pane row's alias): any live row wins, a terminal one first (never sent session.close), and a listed live one stays
+// fail-closed against a contradictory stop answer. forHandoff: a runtime row is live on cached words unless its node lists none.
 func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, forHandoff bool) (row proto.Session, stopped, listed bool, listErr error) {
 	list, err := s.sessions(ctx, a.MachineID)
 	if errors.Is(err, ErrNoDevice) {
@@ -950,7 +948,9 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, for
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	row, stopped, listed = taskapp.StopPresenceRowBy(list, a.SessionID, taskapp.AgentRowDone(switchStopped, forHandoff))
+	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func() bool {
+		return s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) == sessionPresenceMissing // asked only then
+	})
 	return row, stopped, listed, nil
 }
 
