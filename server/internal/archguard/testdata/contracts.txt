@@ -28,6 +28,7 @@ internal/assistantwire
 internal/skydive
 internal/timelinewire
 internal/bgjobwire
+internal/browsercookieswire
 internal/node/hooks/hookwire
 internal/buswire
 internal/capabilitywire

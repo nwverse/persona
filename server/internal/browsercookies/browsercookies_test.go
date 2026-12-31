@@ -11,6 +11,7 @@ import (
 	"golang.org/x/net/publicsuffix"
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -145,7 +146,7 @@ func TestSiteOfDomain(t *testing.T) {
 }
 
 func TestRawCookiesOfAndSitesOf(t *testing.T) {
-	all := []CDPFullCookie{
+	all := []browsercookieswire.CDPFullCookie{
 		{Name: "a", Domain: ".www.example.com", Path: "/p", Expires: 200, Session: false},
 		{Name: "b", Domain: "api.example.com", Path: "", Expires: 300, Session: true},
 		{Name: "c", Domain: "   ", Path: "/"},
@@ -173,7 +174,7 @@ func TestRawCookiesOfAndSitesOf(t *testing.T) {
 
 func TestFilterExportCookies(t *testing.T) {
 	now := time.Unix(1000, 0)
-	all := []CDPFullCookie{
+	all := []browsercookieswire.CDPFullCookie{
 		{Name: "host", Value: "v1", Domain: "www.example.com", Path: "/app", Expires: 2000, Secure: true, HTTPOnly: true, SameSite: "Lax"},
 		{Name: "domain", Value: "v2", Domain: ".api.example.com", Path: "", Expires: 3000},
 		{Name: "session", Value: "v3", Domain: "m.example.com", Path: "relative", Session: true, Expires: 500},
@@ -199,9 +200,9 @@ func TestFilterExportCookies(t *testing.T) {
 		t.Fatalf("FilterExportCookies with no sites = %d cookies, want 0", len(none))
 	}
 
-	many := make([]CDPFullCookie, MaxImport+5)
+	many := make([]browsercookieswire.CDPFullCookie, MaxImport+5)
 	for i := range many {
-		many[i] = CDPFullCookie{Name: "c", Domain: "example.com", Expires: 2000}
+		many[i] = browsercookieswire.CDPFullCookie{Name: "c", Domain: "example.com", Expires: 2000}
 	}
 	if capped := FilterExportCookies(many, []string{"example.com"}, now); len(capped) != MaxImport {
 		t.Fatalf("FilterExportCookies cap = %d, want %d", len(capped), MaxImport)
@@ -358,7 +359,7 @@ func TestFilterAndClearScopingRapidProperty(t *testing.T) {
 		if rapid.Bool().Draw(rt, "upper") {
 			request = strings.ToUpper(request)
 		}
-		all := []CDPFullCookie{
+		all := []browsercookieswire.CDPFullCookie{
 			{Name: "target", Value: "1", Domain: target, Path: "/", Expires: future},
 			{Name: "nested", Value: "2", Domain: domainPrefix + nested, Path: "/", Expires: future},
 			{Name: "sibling", Value: "3", Domain: sibling, Path: "/", Expires: future},

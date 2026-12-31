@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -12,7 +13,7 @@ var (
 	sinkSites   []string
 	sinkExports []proto.BrowserCookie
 	sinkSitesOf []proto.BrowserCookieSite
-	sinkCDP     []CDPCookie
+	sinkCDP     []browsercookieswire.CDPCookie
 	sinkBool    bool
 )
 
@@ -45,7 +46,7 @@ func BenchmarkDomainMatchesClearSite(b *testing.B) {
 }
 
 func BenchmarkFilterExportCookies(b *testing.B) {
-	all := make([]CDPFullCookie, 2000)
+	all := make([]browsercookieswire.CDPFullCookie, 2000)
 	sites := []string{"example.com", "demo.co.uk"}
 	now := time.Unix(1_800_000_000, 0)
 	for i := range all {
@@ -53,7 +54,7 @@ func BenchmarkFilterExportCookies(b *testing.B) {
 		if i%7 == 0 {
 			domain = fmt.Sprintf("host%d.other.org", i%50)
 		}
-		all[i] = CDPFullCookie{
+		all[i] = browsercookieswire.CDPFullCookie{
 			Name:    fmt.Sprintf("cookie%d", i),
 			Value:   "value",
 			Domain:  domain,
@@ -91,9 +92,9 @@ func BenchmarkToCDP(b *testing.B) {
 }
 
 func BenchmarkSitesOf(b *testing.B) {
-	raw := make([]RawCookie, 2000)
+	raw := make([]browsercookieswire.RawCookie, 2000)
 	for i := range raw {
-		raw[i] = RawCookie{
+		raw[i] = browsercookieswire.RawCookie{
 			Name:    fmt.Sprintf("cookie%d", i),
 			Domain:  fmt.Sprintf(".host%d.example.com", i%50),
 			Path:    "/",

@@ -3,24 +3,39 @@ package local
 // One-time migration of the remote browser's profile from the legacy cache location
 // (localpath.PrivateCacheDir("remote-browser")) to the durable state location (localpath.PrivateStateDir). The move
 // happens on first open of a policy subfolder, never merges two profiles, never touches the dev-server preview
-// browser's own profile, and leaves the legacy profile untouched whenever it is locked, invalid or not private.
+// browser's own profile, and leaves the legacy profile untouched whenever it is live-locked, invalid or not
+// private.
 
 import (
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // remoteLockFiles are Chromium's single-instance profile lock files. A legacy profile holding one may belong to a
-// running browser, so migration leaves it alone.
+// running browser, so migration leaves it alone until its owner is proven gone.
 var remoteLockFiles = []string{"SingletonLock", "SingletonSocket", "SingletonCookie", "lockfile"}
 
-// errLegacyRemoteProfileLocked reports that a legacy cache profile holds a Chromium lock file. Migration waits until
+// remoteCompanionLockFiles can identify their live owner. SingletonCookie carries no owner identity and only counts
+// as stale when at least one of these companions exists and every present companion is proven stale.
+var remoteCompanionLockFiles = []string{"SingletonLock", "SingletonSocket", "lockfile"}
+
+// remoteSocketProbeTimeout bounds the Unix socket probe that tells a live Chromium singleton socket from a stale
+// socket left behind by a crash.
+const remoteSocketProbeTimeout = 200 * time.Millisecond
+
+// errLegacyRemoteProfileLocked reports that a legacy cache profile holds a live Chromium lock. Migration waits until
 // that browser closes instead of creating an empty durable target that would prevent migrating the profile later.
 var errLegacyRemoteProfileLocked = errors.New("the remote browser's legacy cache profile is in use by another browser; close it and try again")
 
@@ -52,9 +67,188 @@ func realDir(path string) bool {
 	return err == nil && st.IsDir()
 }
 
+// hostPIDLockState reads a Chromium "<host>-<pid>" lock target. live says whether the lock is held by a live
+// process; known is false when the target does not have that shape or the local host cannot be determined, in which
+// case callers keep the lock conservatively because its owner cannot be disproved. A lock from another host is
+// also kept, since its process cannot be checked here.
+func hostPIDLockState(target string) (live, known bool) {
+	i := strings.LastIndexByte(target, '-')
+	if i <= 0 || i == len(target)-1 {
+		return false, false
+	}
+	host := target[:i]
+	pid, err := strconv.Atoi(target[i+1:])
+	if err != nil || pid <= 0 {
+		return false, false
+	}
+	local, err := os.Hostname()
+	if err != nil || local == "" {
+		return false, false
+	}
+	if host != local {
+		return true, true
+	}
+	return osproc.AliveMine(pid), true
+}
+
+// lockFileContentLive reads a lock file that holds a PID or "<host>-<pid>". An empty or unknown format stays
+// conservative because it cannot disprove a live owner.
+func lockFileContentLive(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	buf := make([]byte, 128)
+	n, err := f.Read(buf)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	content := strings.TrimSpace(string(buf[:n]))
+	if content == "" {
+		return true, nil
+	}
+	if pid, err := strconv.Atoi(content); err == nil {
+		if pid <= 0 {
+			return true, nil
+		}
+		return osproc.AliveMine(pid), nil
+	}
+	if live, known := hostPIDLockState(content); known {
+		return live, nil
+	}
+	return true, nil
+}
+
+// socketLockLive probes a Unix domain singleton socket. A connection refusal, missing target or non-socket file is
+// a stale Chromium socket left by a crash; a successful connection or an inconclusive probe error is treated as a
+// live browser.
+func socketLockLive(path string, st os.FileInfo) (bool, error) {
+	if st.Mode()&os.ModeSymlink == 0 && !st.Mode().IsRegular() && st.Mode()&os.ModeSocket == 0 {
+		return true, nil
+	}
+	target := path
+	if st.Mode()&os.ModeSymlink != 0 {
+		link, err := os.Readlink(path)
+		if err != nil {
+			return false, err
+		}
+		if link == "" {
+			return true, nil
+		}
+		if !filepath.IsAbs(link) {
+			link = filepath.Join(filepath.Dir(path), link)
+		}
+		target = link
+	}
+	conn, err := net.DialTimeout("unix", target, remoteSocketProbeTimeout)
+	if err == nil {
+		_ = conn.Close()
+		return true, nil
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ENOTSOCK) ||
+		errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// lockEntryExists reports whether one Chromium lock entry exists in dir, without following a final symlink.
+func lockEntryExists(dir, name string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(dir, name))
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+// lockFileLive reports whether one Chromium companion lock entry in dir is held by a live or unprovable owner. It
+// returns false only for entries proven stale, so migration can clean them up and proceed.
+func lockFileLive(dir, name string) (bool, error) {
+	path := filepath.Join(dir, name)
+	st, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch name {
+	case "SingletonLock", "lockfile":
+		if st.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(path)
+			if err != nil {
+				return false, err
+			}
+			if live, known := hostPIDLockState(target); known {
+				return live, nil
+			}
+			return true, nil
+		}
+		if st.Mode().IsRegular() {
+			return lockFileContentLive(path)
+		}
+		return true, nil
+	case "SingletonSocket":
+		return socketLockLive(path, st)
+	case "SingletonCookie":
+		// SingletonCookie carries no owner identity; legacyProfileLocked classifies it with the companion set.
+		return true, nil
+	default:
+		return true, nil
+	}
+}
+
+// legacyProfileLocked reports whether the legacy profile holds a live or unprovable lock. A standalone
+// SingletonCookie has no companion proving its owner gone, so it stays conservatively blocking; only when at
+// least one companion lock exists and every present companion is proven stale may migration clean all lock entries.
+func legacyProfileLocked(dir string) (bool, error) {
+	companionPresent := false
+	for _, name := range remoteCompanionLockFiles {
+		present, err := lockEntryExists(dir, name)
+		if err != nil {
+			return false, err
+		}
+		if !present {
+			continue
+		}
+		companionPresent = true
+		live, err := lockFileLive(dir, name)
+		if err != nil {
+			return false, err
+		}
+		if live {
+			return true, nil
+		}
+	}
+	cookiePresent, err := lockEntryExists(dir, "SingletonCookie")
+	if err != nil {
+		return false, err
+	}
+	if !companionPresent {
+		return cookiePresent, nil
+	}
+	return false, nil
+}
+
+// removeStaleRemoteLocks removes lock entries already classified as stale so the migrated profile starts clean.
+func removeStaleRemoteLocks(dir string) error {
+	for _, name := range remoteLockFiles {
+		err := os.Remove(filepath.Join(dir, name))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // migrateLegacyRemoteProfile moves the legacy cache profile for one policy into the durable target directory when
-// the target does not exist yet and the legacy source is a valid private directory owned by this user without
-// Chromium lock files. It returns nil without migrating when any condition does not hold.
+// the target does not exist yet and the legacy source is a valid private directory owned by this user without a
+// live Chromium lock. It cleans stale crash-left locks when their owner is proven gone and returns nil without
+// migrating when any other condition does not hold.
 func migrateLegacyRemoteProfile(sub, base, dir string) error {
 	remoteMigrationMu.Lock()
 	defer remoteMigrationMu.Unlock()
@@ -78,14 +272,15 @@ func migrateLegacyRemoteProfile(sub, base, dir string) error {
 	if !st.IsDir() || !realDir(filepath.Dir(legacyBase)) || checkRemotePrivateDir(legacyBase) != nil || checkRemotePrivateDir(legacy) != nil {
 		return nil // not a private real directory owned by this user: leave it alone
 	}
-	for _, name := range remoteLockFiles {
-		_, err := os.Lstat(filepath.Join(legacy, name))
-		if err == nil {
-			return errLegacyRemoteProfileLocked
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
+	locked, err := legacyProfileLocked(legacy)
+	if err != nil {
+		return err
+	}
+	if locked {
+		return errLegacyRemoteProfileLocked
+	}
+	if err := removeStaleRemoteLocks(legacy); err != nil {
+		return fmt.Errorf("clear stale remote browser profile locks: %w", err)
 	}
 	if err := moveRemoteProfileDir(legacy, base, dir); err != nil {
 		return fmt.Errorf("migrate remote browser profile from the legacy cache folder: %w", err)

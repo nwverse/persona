@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/browsercookies"
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const cookieBatchMax = 200
 
 // cdpFullCookie is the wire shape returned by CDP Storage.getCookies / Network.getAllCookies.
-type cdpFullCookie = browsercookies.CDPFullCookie
+type cdpFullCookie = browsercookieswire.CDPFullCookie
 
 // rawCookiesOf delegates to internal/browsercookies.
 func rawCookiesOf(all []cdpFullCookie) []rawCookie { return browsercookies.RawCookiesOf(all) }

@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/net/publicsuffix"
 
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,55 +26,6 @@ const (
 	// MaxImport bounds one import or one export: a browser's whole jar is a few thousand cookies.
 	MaxImport = 20000
 )
-
-// CDPFullCookie is the wire shape returned by CDP Storage.getCookies / Network.getAllCookies.
-//
-// CDPFullCookie is an exported alias to the unexported record so callers keep the documented field API without
-// adding an app-exported-record count in this library.
-type CDPFullCookie = cdpFullCookie
-
-type cdpFullCookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires"`
-	Session  bool    `json:"session"`
-	Secure   bool    `json:"secure"`
-	HTTPOnly bool    `json:"httpOnly"`
-	SameSite string  `json:"sameSite"`
-}
-
-// RawCookie is what CDP's getAllCookies gives, only the fields the summary and the clear need.
-//
-// RawCookie is an exported alias to the unexported record so callers keep the documented field API without adding
-// an app-exported-record count in this library.
-type RawCookie = rawCookie
-
-type rawCookie struct {
-	Name    string  `json:"name"`
-	Domain  string  `json:"domain"`
-	Path    string  `json:"path"`
-	Expires float64 `json:"expires"`
-	Session bool    `json:"session"`
-}
-
-// CDPCookie is a cookie as CDP's Network.setCookies takes it.
-//
-// CDPCookie is an exported alias to the unexported record so callers keep the documented field API without adding
-// an app-exported-record count in this library.
-type CDPCookie = cdpCookie
-
-type cdpCookie struct {
-	Name     string  `json:"name"`
-	Value    string  `json:"value"`
-	Domain   string  `json:"domain"`
-	Path     string  `json:"path"`
-	Expires  float64 `json:"expires,omitempty"`
-	Secure   bool    `json:"secure"`
-	HTTPOnly bool    `json:"httpOnly"`
-	SameSite string  `json:"sameSite,omitempty"`
-}
 
 // IsStrictDNSLabel reports whether label is a non-empty DNS label of at most 63 bytes: lowercase ASCII letters and
 // digits, with an optional hyphen inside the label.
@@ -200,8 +152,8 @@ func SiteOfDomain(domain string) string {
 
 // RawCookiesOf keeps the cookie fields the summary and the clear need, dropping cookies without a domain and
 // defaulting an empty path to "/".
-func RawCookiesOf(all []CDPFullCookie) []RawCookie {
-	out := make([]RawCookie, 0, len(all))
+func RawCookiesOf(all []browsercookieswire.CDPFullCookie) []browsercookieswire.RawCookie {
+	out := make([]browsercookieswire.RawCookie, 0, len(all))
 	for _, c := range all {
 		if strings.TrimSpace(c.Domain) == "" {
 			continue
@@ -210,7 +162,7 @@ func RawCookiesOf(all []CDPFullCookie) []RawCookie {
 		if path == "" {
 			path = "/"
 		}
-		out = append(out, RawCookie{
+		out = append(out, browsercookieswire.RawCookie{
 			Name:    c.Name,
 			Domain:  c.Domain,
 			Path:    path,
@@ -222,7 +174,7 @@ func RawCookiesOf(all []CDPFullCookie) []RawCookie {
 }
 
 // SitesOf sums cookies up by site, the sites by name.
-func SitesOf(cs []RawCookie) []proto.BrowserCookieSite {
+func SitesOf(cs []browsercookieswire.RawCookie) []proto.BrowserCookieSite {
 	by := map[string]*proto.BrowserCookieSite{}
 	for _, c := range cs {
 		s := SiteOfDomain(c.Domain)
@@ -251,7 +203,7 @@ func SitesOf(cs []RawCookie) []proto.BrowserCookieSite {
 
 // FilterExportCookies selects non-expired cookies matching any requested registrable site.
 // Never logs values. Refuses empty site lists via the caller.
-func FilterExportCookies(all []CDPFullCookie, sites []string, now time.Time) []proto.BrowserCookie {
+func FilterExportCookies(all []browsercookieswire.CDPFullCookie, sites []string, now time.Time) []proto.BrowserCookie {
 	wanted := map[string]bool{}
 	for _, s := range sites {
 		if reg := SiteOfDomain(s); reg != "" {
@@ -298,7 +250,7 @@ func FilterExportCookies(all []CDPFullCookie, sites []string, now time.Time) []p
 
 // ToCDP turns the cookies into CDP's form, skipping what is expired or malformed. A host-only cookie's domain has
 // no leading dot (CDP then keeps it to that host); a domain cookie's has one.
-func ToCDP(in []proto.BrowserCookie, now time.Time) (out []CDPCookie, skipped int) {
+func ToCDP(in []proto.BrowserCookie, now time.Time) (out []browsercookieswire.CDPCookie, skipped int) {
 	for _, c := range in {
 		d := strings.ToLower(strings.TrimSpace(c.Domain))
 		host := strings.TrimPrefix(d, ".")
@@ -325,7 +277,7 @@ func ToCDP(in []proto.BrowserCookie, now time.Time) (out []CDPCookie, skipped in
 			same = "None"
 		}
 		secure := c.Secure || same == "None" // Chromium refuses SameSite=None without Secure
-		out = append(out, CDPCookie{Name: c.Name, Value: c.Value, Domain: d, Path: path, Expires: c.Expires, Secure: secure, HTTPOnly: c.HTTPOnly, SameSite: same})
+		out = append(out, browsercookieswire.CDPCookie{Name: c.Name, Value: c.Value, Domain: d, Path: path, Expires: c.Expires, Secure: secure, HTTPOnly: c.HTTPOnly, SameSite: same})
 	}
 	return out, skipped
 }

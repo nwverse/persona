@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/browsercookies"
+	"github.com/nwverse/persona/server/internal/browsercookieswire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,8 +42,8 @@ var cookieLog = log.Printf
 // The pure cookie and site rules live in internal/browsercookies; these aliases and delegating helpers keep the node
 // browser's internal names and JSON shapes unchanged.
 type (
-	cdpCookie = browsercookies.CDPCookie
-	rawCookie = browsercookies.RawCookie
+	cdpCookie = browsercookieswire.CDPCookie
+	rawCookie = browsercookieswire.RawCookie
 )
 
 // toCDP delegates to internal/browsercookies.
