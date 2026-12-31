@@ -47,12 +47,12 @@ func TestAliasDefaultsRapid(t *testing.T) {
 
 	// Without a dedicated weekly importer, weekly-review must not be
 	// registered at all (never a generic fallback). The remaining aliases are
-	// the legacy opt-in cache plus the still-compiled default-on items
-	// (briefing, second-opinion and web-publishing retired in #51770).
+	// the legacy opt-in cache plus any still-compiled default-on items
+	// (briefing, second-opinion, web-publishing, and knowledge-history retired
+	// in #51770).
 	got := settings.BuiltinBootstraps(nil)
 	wantKeys := map[string]bool{
-		"cache-monitor":     true,
-		"knowledge-history": true,
+		"cache-monitor": true,
 	}
 	if !slices.Equal(sortedKeys(got), sortedKeys(wantKeys)) {
 		t.Fatalf("bootstrap ids = %v, want handwritten %v", sortedKeys(got), sortedKeys(wantKeys))

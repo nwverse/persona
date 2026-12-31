@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -23,8 +24,8 @@ func (s *Service) checkDecided(ctx context.Context, t Todo, a *acceptance.Ask, l
 	if err := s.userDecided(ctx, t.ID, a.AskedAt); err != nil {
 		return err
 	}
-	g := superviseSignal{Todo: t.ID, Kind: sigCheck, Report: checkDecidedReport,
-		Key: checkDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: label,
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigCheck, Report: supervisequeue.CheckDecidedReport,
+		Key: supervisequeue.CheckDecidedReport + "@" + a.AskedAt.UTC().Format(time.RFC3339Nano), Detail: label,
 		Decision: s.signalDecision(ctx, a), Told: told}
 	if imgs, _, _ := taskapp.DecisionReplyImagesFromContext(ctx); len(imgs) > 0 {
 		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(a.AskedAt)

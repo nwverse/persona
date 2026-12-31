@@ -126,7 +126,6 @@ internal/modules/screen-share/nodescreen
 internal/modules/screen-share/screenlink
 internal/modules/screen-share/vncbench
 internal/modules/voice
-internal/modules/voice/voicetest
 internal/moduleswitch
 internal/moduleswitch/switchtest
 internal/netaddr

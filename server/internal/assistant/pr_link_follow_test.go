@@ -75,7 +75,7 @@ func TestParkedTaskIsWokenWhenItsDeliveryPRsFinish(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("%d notices, want 1: %q", len(notices), notices)
 	}
-	for _, want := range []string{"signal=" + sigPRMerged, first, "The design team has to pick the icon set first"} {
+	for _, want := range []string{"signal=" + supervisequeue.SigPRMerged, first, "The design team has to pick the icon set first"} {
 		if !strings.Contains(notices[0], want) {
 			t.Errorf("the wake lacks %q:\n%s", want, notices[0])
 		}
@@ -111,7 +111,7 @@ func TestClosedPRWakeNamesLinkedSuccessors(t *testing.T) {
 	s.sweepPRStatuses(ctx, now.Add(2*deployRecheck)) // the first read is dated at the park, after now
 	b := &s.supervise
 	b.mu.Lock()
-	g, ok := b.pending[(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigReview}).ID()]
 	b.mu.Unlock()
 	if !ok {
 		t.Fatalf("the closed PR did not wake the park: %v", pendingKinds(s, task.ID))

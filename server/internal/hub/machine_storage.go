@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func (h *Hub) forwardMachineGitStorage() http.HandlerFunc {
 				return
 			}
 			body, _ := json.Marshal(in)
-			r = withBody(r, body)
+			r = lists.WithBody(r, body)
 			if in.Confirm {
 				if id, ok := h.owner(w, r, h.byMachine); ok {
 					h.forwardSend(w, r, id)

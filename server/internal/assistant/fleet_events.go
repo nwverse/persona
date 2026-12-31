@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -168,7 +170,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 		s.tasks.compactFailures.Remember(machine, sid, msgID, detail)
 	}
 	if t, ok := s.taskOf(ctx, machine, sid); ok && t.DoneAt == nil && t.Supervision != nil {
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Machine: machine, Session: sid,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true, Machine: machine, Session: sid,
 			Key: agentdelivery.CompactDeliveryFailureKey(msgID, sid), Detail: detail, At: now})
 	}
 }
@@ -617,7 +619,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := json.Unmarshal(params, &q); err != nil {
 			return nil, true, err
 		}
-		out, err := s.pullInTurn(ctx, machine, q)
+		out, err := s.a2aHop.PullInTurn(ctx, machine, q)
 		return out, true, err
 	case assistantwire.NodeToolErrorRecall:
 		var q assistantwire.ToolErrorRecallQuery
@@ -660,7 +662,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			main := s.isMainOn(ctx, machine, p.SessionID())
 			if !p.VerifiedLaneCaller(main) || p.Origin() == conversationhistory.OriginAside ||
 				main && !s.assistantCaller(ctx, machine, p.SessionID()) ||
-				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aToolAllowed(ctx, s.a2aConfig(ctx), a2aRef{s.canonical(machine), p.SessionID()})) {
+				!main && (!s.laneAgent(ctx, machine, p.SessionID()) || !s.a2aHop.A2AToolAllowed(ctx, s.a2aHop.A2AConfig(ctx), a2ahop.Ref{s.canonical(machine), p.SessionID()})) {
 				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
 			}
 			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
@@ -715,7 +717,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return larkxComponent(s).Dispatch(ctx, key, p.SessionID(), p.Name(), p.Args(), p.Origin(),
 					func(ctx context.Context, session, name string, args json.RawMessage, origin string) proto.ToolResult {
 						res := s.mcpCallWithOrigin(ctx, machine, session, name, args, true, origin)
-						return s.a2aAttachInTurn(ctx, session, res, machine)
+						return s.a2aHop.A2AAttachInTurn(ctx, session, res, machine)
 					})
 			}
 			if key, group, err := s.groupGuestOf(ctx, machine, p.SessionID()); err == nil && group {
@@ -740,7 +742,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			res := s.mcpCallWithOrigin(ctx, machine, session, p.Name(), p.Args(), p.Assistant(), p.Origin())
 			if p.Assistant() {
-				res = s.a2aAttachInTurn(ctx, session, res, machine)
+				res = s.a2aHop.A2AAttachInTurn(ctx, session, res, machine)
 			}
 			return res
 		})

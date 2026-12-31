@@ -420,7 +420,7 @@ func deliverPendingReview(t *testing.T, s *Service, f *fakeHub, todo Todo, super
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), To: supervisor})
+	s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), To: supervisor})
 	waitFor(t, "the initial review notice", func() bool { return reviewsTold(f, supervisor, todo.ID) == 1 })
 	if v := todoNow(s, todo.ID).Supervision; v == nil || v.Supervisor != supervisor || v.State != todobook.ReviewPending {
 		t.Fatalf("ledger = %+v, want %s waiting for review", v, supervisor)

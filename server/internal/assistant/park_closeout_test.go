@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -98,8 +100,8 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 				}
 				s.todos.mu.Unlock()
 			}
-			g := superviseSignal{Todo: task.ID, Kind: "idle"}
-			kept := s.screenMechanicalSignals(context.Background(), []superviseSignal{g}, at, at.Add(-time.Hour))
+			g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
+			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, at, at.Add(-time.Hour))
 			got := todoNow(s, task.ID)
 			if parked := got.Supervision.State == "parked"; parked != tc.want || (len(kept) == 0) != tc.want {
 				t.Fatalf("parked=%v, remaining idle=%d, want automatic=%v; ledger=%+v", parked, len(kept), tc.want, got.Supervision)
@@ -118,8 +120,8 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 					}
 				}
 				due := watchSignals(got, nil, p.Until.Add(time.Second))
-				due = slices.DeleteFunc(due, func(g superviseSignal) bool { return g.Kind == sigParkContactDue })
-				if len(due) != 1 || due[0].Kind != sigParkedDue {
+				due = slices.DeleteFunc(due, func(g supervisequeue.Signal) bool { return g.Kind == supervisequeue.SigParkContactDue })
+				if len(due) != 1 || due[0].Kind != supervisequeue.SigParkedDue {
 					t.Fatalf("existing deadline did not wake automatic park: %+v", due)
 				}
 			}
@@ -142,8 +144,8 @@ func TestAutomaticCloseoutThirdAttemptEscalatesAcrossReload(t *testing.T) {
 			c.UpdatedAt = c.UpdatedAt.Add(time.Minute)
 			f.setSessions("box", c)
 		}
-		g := superviseSignal{Todo: task.ID, Kind: "idle"}
-		kept := s.screenMechanicalSignals(context.Background(), []superviseSignal{g}, now, now.Add(-time.Hour))
+		g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
+		kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, now, now.Add(-time.Hour))
 		cur := todoNow(s, task.ID)
 		if a := automaticMetadata(t, cur.Supervision); a["count"] != float64(attempt) {
 			t.Fatalf("attempt %d, metadata %+v", attempt, a)
@@ -158,7 +160,7 @@ func TestAutomaticCloseoutThirdAttemptEscalatesAcrossReload(t *testing.T) {
 			t.Fatalf("third unchanged attempt did not return to supervisor: %+v", kept)
 		}
 		// A retry of the same stopped turn cannot increment the count.
-		s.screenMechanicalSignals(context.Background(), []superviseSignal{g}, now, now.Add(-time.Hour))
+		s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, now, now.Add(-time.Hour))
 		if a := automaticMetadata(t, todoNow(s, task.ID).Supervision); a["count"] != float64(3) {
 			t.Fatalf("same-turn replay consumed another attempt: %+v", a)
 		}
@@ -170,7 +172,7 @@ func TestAutomaticCloseoutRetainsExistingSafetyGuards(t *testing.T) {
 	for _, guard := range []string{"working", "queued", "interaction", "error", "owner wait", "scheduled wake", "stale work owner wait", "all stopped", "rework"} {
 		t.Run(guard, func(t *testing.T) {
 			s, f, task, c, now := automaticFixture(t, reply)
-			g := superviseSignal{Todo: task.ID, Kind: "idle"}
+			g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
 			switch guard {
 			case "working":
 				c.State = proto.StateWorking
@@ -213,7 +215,7 @@ func TestAutomaticCloseoutRetainsExistingSafetyGuards(t *testing.T) {
 func TestAutomaticCloseoutNewSourceResetsStreak(t *testing.T) {
 	reply := automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", nil)
 	s, f, task, c, now := automaticFixture(t, reply)
-	g := superviseSignal{Todo: task.ID, Kind: "idle"}
+	g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
 	if handled, _ := s.mechanicalSignal(context.Background(), g, now); !handled {
 		t.Fatal("first source did not park")
 	}
@@ -235,7 +237,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 	input := parkEvidenceArgs("external_event")
 	s, f, task, _, now := automaticFixture(t, automaticCloseout("upstream check run 42 completes", "", input))
 	ctx := context.Background()
-	if handled, _ := s.mechanicalSignal(ctx, superviseSignal{Todo: task.ID, Kind: "idle"}, now); !handled {
+	if handled, _ := s.mechanicalSignal(ctx, supervisequeue.Signal{Todo: task.ID, Kind: "idle"}, now); !handled {
 		t.Fatal("external wait was not automatically parked")
 	}
 	if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
@@ -262,7 +264,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 	s.supervise.mu.Lock()
 	g, ok := s.supervise.pending[task.ID+"|parked_summary"]
 	s.supervise.mu.Unlock()
-	if !ok || g.level() != "info" || g.immediate() {
+	if !ok || g.Level() != "info" || relay.SignalClass(g).AtOnce() {
 		t.Fatalf("missing quiet daily summary: %+v", g)
 	}
 	entry, ok := s.digestEntry(ctx, g, "")
@@ -287,7 +289,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 	st := &memStore{}
 	for i := 0; i < 3; i++ {
 		next, _ := newQuietServiceOn(t, st)
-		entries, _, rollback, err := next.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, at.Add(time.Duration(i)*time.Hour))
+		entries, _, rollback, err := next.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, at.Add(time.Duration(i)*time.Hour))
 		want := 0
 		if i == 0 || i == 2 {
 			want = 1
@@ -298,7 +300,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 		if i == 0 {
 			// A failed send releases the receipt; the next attempt must retry.
 			rollback()
-			entries, _, _, err = next.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, at)
+			entries, _, _, err = next.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, at)
 			if err != nil || len(entries) != 1 {
 				t.Fatalf("failed send lost its daily summary: %v, %d", err, len(entries))
 			}
@@ -315,7 +317,7 @@ func TestAutomaticCloseoutSummaryDailyAndDurable(t *testing.T) {
 	f.mu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	bg := withBackgroundBG1(t, s, f)
-	if !s.deliverDigest(ctx, s.settings(ctx), bg, []superviseSignal{g}, "", at, time.Time{}) {
+	if !s.deliverDigest(ctx, s.settings(ctx), bg, []supervisequeue.Signal{g}, "", at, time.Time{}) {
 		t.Fatal("daily summary did not reach the background supervisor")
 	}
 	send := lastSendTo(f, bg)
@@ -337,7 +339,7 @@ func TestAutomaticCloseoutParkingWriteFailureAndRecovery(t *testing.T) {
 	c := stopped(a.SessionID, automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", nil))
 	c.MachineID, c.UpdatedAt = a.MachineID, now.Add(-time.Hour)
 	f.setSessions(a.MachineID, c)
-	g := superviseSignal{Todo: task.ID, Kind: "idle"}
+	g := supervisequeue.Signal{Todo: task.ID, Kind: "idle"}
 	before, _ := json.Marshal(todoNow(s, task.ID).Supervision)
 	database.down.Store(true)
 	if handled, _ := s.mechanicalSignal(ctx, g, now); handled {
@@ -380,7 +382,7 @@ func TestAutomaticCloseoutParkingExistingSourceWakes(t *testing.T) {
 		c := stopped(a.SessionID, automaticCloseout("reviewer-a completes the requested review", "", parkEvidenceArgs("merge_review")))
 		c.MachineID, c.UpdatedAt = a.MachineID, now.Add(-time.Hour)
 		hub.setSessions(a.MachineID, c)
-		if handled, _ := s.mechanicalSignal(ctx, superviseSignal{Todo: task.ID, Kind: "idle"}, now); !handled {
+		if handled, _ := s.mechanicalSignal(ctx, supervisequeue.Signal{Todo: task.ID, Kind: "idle"}, now); !handled {
 			t.Fatal("evidenced current PR wait did not automatically park")
 		}
 		task = todoNow(s, task.ID)
@@ -399,7 +401,7 @@ func TestAutomaticCloseoutParkingExistingSourceWakes(t *testing.T) {
 		s, hub, task, c, _ := automaticFixture(t, reply)
 		c.UpdatedAt = at.Add(-time.Minute)
 		hub.setSessions("box", c)
-		if handled, _ := s.mechanicalSignal(ctx, superviseSignal{Todo: task.ID, Kind: "idle"}, at); !handled {
+		if handled, _ := s.mechanicalSignal(ctx, supervisequeue.Signal{Todo: task.ID, Kind: "idle"}, at); !handled {
 			t.Fatal("evidenced person wait did not automatically park")
 		}
 		hub.answerApp(AppConnectors, "connectors.lark_reply", func(json.RawMessage) (any, error) {
@@ -469,8 +471,8 @@ func TestAutomaticCloseoutPassivePRAdmission(t *testing.T) {
 			s.todos.mu.Lock()
 			s.todos.todos[task.ID].PRURL, s.todos.todos[task.ID].PRStatus = source, fact
 			s.todos.mu.Unlock()
-			g := superviseSignal{Todo: task.ID, Kind: sigIdle}
-			kept := s.screenMechanicalSignals(context.Background(), []superviseSignal{g}, now, now.Add(-time.Hour))
+			g := supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigIdle}
+			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{g}, now, now.Add(-time.Hour))
 			current := todoNow(s, task.ID)
 			if parked := current.Supervision.State == todobook.ReviewParked; parked != tc.want || (len(kept) == 0) != tc.want {
 				t.Fatalf("parked=%v, remaining idle=%d, want automatic=%v; ledger=%+v", parked, len(kept), tc.want, current.Supervision)
@@ -482,7 +484,7 @@ func TestAutomaticCloseoutPassivePRAdmission(t *testing.T) {
 					t.Fatalf("passive PR evidence invented a sent request or lost its exact source: %+v", r)
 				}
 				for _, next := range watchSignals(current, nil, now) {
-					if next.Kind == sigIdle || next.Kind == sigAllStopped {
+					if next.Kind == supervisequeue.SigIdle || next.Kind == supervisequeue.SigAllStopped {
 						t.Fatalf("parked task still raises %s", next.Kind)
 					}
 				}
@@ -504,7 +506,7 @@ func TestAutomaticCloseoutPassivePRUsesExistingWake(t *testing.T) {
 				t.Fatal(err)
 			}
 			hub.setSessions(c.MachineID, c)
-			if handled, _ := s.mechanicalSignal(ctx, superviseSignal{Todo: task.ID, Kind: sigIdle}, now); !handled {
+			if handled, _ := s.mechanicalSignal(ctx, supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigIdle}, now); !handled {
 				t.Fatal("passive upstream PR wait did not automatically park")
 			}
 			current := todoNow(s, task.ID)
@@ -633,7 +635,7 @@ func recordToldCloseout(t *testing.T, s *Service, task Todo, c proto.Session, no
 	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
 		doc.Turns[task.ID] = turns.TaskTurn{Machine: c.MachineID, Session: c.SessionID, Rev: c.Rev,
 			State: turns.Done, Receipt: true, Judged: &turns.TurnJudged{At: c.UpdatedAt},
-			Signal: &turns.TurnSignal{Kind: sigIdle, Key: "old-stop", Told: &told}}
+			Signal: &turns.TurnSignal{Kind: supervisequeue.SigIdle, Key: "old-stop", Told: &told}}
 	})
 }
 
@@ -660,7 +662,7 @@ func TestAutomaticCloseoutReviewArtifactBinding(t *testing.T) {
 			s.todos.todos[task.ID].PRURL = tc.source
 			s.todos.todos[task.ID].PRStatus.URL = tc.source
 			s.todos.mu.Unlock()
-			kept := s.screenMechanicalSignals(context.Background(), []superviseSignal{{Todo: task.ID, Kind: sigIdle}}, now, now.Add(-time.Hour))
+			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{{Todo: task.ID, Kind: supervisequeue.SigIdle}}, now, now.Add(-time.Hour))
 			cur := todoNow(s, task.ID)
 			if parked := cur.Supervision.State == todobook.ReviewParked; parked != tc.want || (len(kept) == 0) != tc.want {
 				t.Fatalf("parked=%v idle=%d want=%v", parked, len(kept), tc.want)
@@ -701,7 +703,7 @@ func TestAutomaticCloseoutPassivePRRequiresExternalActor(t *testing.T) {
 			s, f, task, c, now := reviewArtifactFixture(t)
 			c.LastText = strings.Replace(reviewArtifactCloseout, "maintainer-a/上游维护者复审", tc.waiting, 1)
 			f.setSessions(c.MachineID, c)
-			kept := s.screenMechanicalSignals(context.Background(), []superviseSignal{{Todo: task.ID, Kind: sigIdle}}, now, now.Add(-time.Hour))
+			kept := s.screenMechanicalSignals(context.Background(), []supervisequeue.Signal{{Todo: task.ID, Kind: supervisequeue.SigIdle}}, now, now.Add(-time.Hour))
 			if parked := todoNow(s, task.ID).Supervision.State == todobook.ReviewParked; parked != tc.want || (len(kept) == 0) != tc.want {
 				t.Fatalf("external actor admission parked=%v idle=%d want=%v", parked, len(kept), tc.want)
 			}
@@ -725,7 +727,7 @@ func TestAutomaticCloseoutStartupBackfill(t *testing.T) {
 	}
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
-		if g.Kind == sigIdle || g.Kind == sigAllStopped {
+		if g.Kind == supervisequeue.SigIdle || g.Kind == supervisequeue.SigAllStopped {
 			t.Errorf("backfilled task still queued %s", g.Kind)
 		}
 	}
@@ -830,8 +832,8 @@ func TestAutomaticCloseoutStartupBackfillConsumesOldIdle(t *testing.T) {
 	})
 	s.supervise.mu.Lock()
 	s.supervise.init()
-	s.supervise.pending[task.ID+"|idle"] = superviseSignal{Todo: task.ID, Kind: sigIdle, Key: idleSignalKey}
-	s.supervise.pending[task.ID+"|report"] = superviseSignal{Todo: task.ID, Kind: "report", Key: "new-report"}
+	s.supervise.pending[task.ID+"|idle"] = supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigIdle, Key: idleSignalKey}
+	s.supervise.pending[task.ID+"|report"] = supervisequeue.Signal{Todo: task.ID, Kind: "report", Key: "new-report"}
 	s.supervise.mu.Unlock()
 	s.superviseWatch(ctx, now)
 	if todoNow(s, task.ID).Supervision.State == todobook.ReviewParked {
@@ -852,7 +854,7 @@ func TestAutomaticCloseoutStartupBackfillConsumesOldIdle(t *testing.T) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == task.ID && (g.Kind == sigIdle || g.Kind == sigAllStopped) {
+		if g.Todo == task.ID && (g.Kind == supervisequeue.SigIdle || g.Kind == supervisequeue.SigAllStopped) {
 			t.Fatalf("startup parking left an old %s queued", g.Kind)
 		}
 	}

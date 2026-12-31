@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
@@ -160,7 +161,7 @@ func TestTodosV2RuntimeLoopsPRStatusEventAndBlockedByPREndToEnd(t *testing.T) {
 		t.Fatalf("expected blocker for %s to be resolved, still active: %+v", prURL1, rem)
 	}
 	s.supervise.mu.Lock()
-	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+sigBlockersUnblocked]
+	sig, hasWake := s.supervise.pending[waiterTodoID+"|"+supervisequeue.SigBlockersUnblocked]
 	s.supervise.mu.Unlock()
 	if !hasWake || sig.Key == "" {
 		t.Fatalf("expected blockers_unblocked wake for %s, got has=%t sig=%+v", waiterTodoID, hasWake, sig)

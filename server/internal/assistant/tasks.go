@@ -1664,7 +1664,7 @@ func (h workflowBudgetHost) TaskOf(ctx context.Context, m, sid string) (string, 
 	return t.ID, t.Origin, ok
 }
 func (h workflowBudgetHost) A2ALaunchParent(ctx context.Context, m, sid string) (string, string, string, bool) {
-	st, err := h.s.a2aStore()
+	st, err := h.s.a2aHop.A2AStore()
 	if err != nil {
 		return "", "", "", false
 	}

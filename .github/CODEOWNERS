@@ -65,9 +65,7 @@
 /sdk/go/ @chyroc @szupzj18
 /server/ @chyroc @szupzj18
 /server/extensions/engines-extra/
-/server/extensions/github/
 /server/extensions/imessage/
-/server/extensions/knowledge-history/
 /server/extensions/lark/
 /server/extensions/mail/
 /server/extensions/recording/

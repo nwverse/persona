@@ -287,24 +287,10 @@ func TestOwnershipRoutesByManager(t *testing.T) {
 	}
 }
 
-func TestMergeListOneManager(t *testing.T) {
-	rec := httptest.NewRecorder()
-	writeMerged(rec, "items", []listAnswer{{id: "assistant", status: 200, header: http.Header{"X-Kept": {"1"}},
-		body: []byte(`{"items":[{"id":"a","n":1},{}],"as_of":"t"}`)}})
-	var out map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-		t.Fatal(err)
-	}
-	items := out["items"].([]any)
-	if rec.Header().Get("X-Kept") != "1" || out["as_of"] != "t" || len(items) != 2 ||
-		items[0].(map[string]any)["manager"] != "assistant" || items[0].(map[string]any)["n"] != 1.0 || items[1].(map[string]any)["manager"] != "assistant" {
-		t.Fatalf("merged: %s", rec.Body.String())
-	}
-	rec = httptest.NewRecorder()
-	writeMerged(rec, "items", []listAnswer{{id: "assistant", status: 503, body: []byte(`{"code":"assistant_offline"}`)}})
-	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "assistant_offline") {
-		t.Fatalf("offline: %d %s", rec.Code, rec.Body.String())
-	}
+func TestExtensionsClientCanceledRequestIs499(t *testing.T) {
+	h := newTestHub(t)
+	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
+	testGETReadCancellation(t, h, "/api/v1/extensions", http.StatusServiceUnavailable, `code=internal detail="roster read: context canceled"`)
 }
 
 func TestInboxHistoryIsOneManagersPage(t *testing.T) {

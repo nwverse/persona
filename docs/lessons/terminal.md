@@ -207,7 +207,7 @@ Allow All resumed the same session id on a signed-out launcher; that Claude exit
 by hand in the same pane under another profile. The node correctly refused Stop and Close, but its refusal named
 nothing, so the user could neither tell what was there nor close it from the phone. A refusal on a terminal should say
 what it holds (another conversation, a program, an idle shell) and, where the node can fingerprint exactly that, offer a
-confirmed close that rechecks the fingerprint (`node/close_occupant.go`). Treat a pane's conversation as "the same" only
+confirmed close that rechecks the fingerprint (`node/agentexec/termhost/reclaim/occupant.go`). Treat a pane's conversation as "the same" only
 by its own process's `sessions/<pid>.json`, never by the engine's report alone: herdr keeps the last reported session.
 Every pane close stays in a function listed in `terminal_guard_test.go`'s `paneClosers`; a helper that decides
 (refuse, quit first, already gone) and leaves the close to the listed caller needs no new entry.

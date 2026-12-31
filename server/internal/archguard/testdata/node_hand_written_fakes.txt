@@ -11,7 +11,6 @@ agydesktopbridge_test.go 1
 agyhooks_test.go 1
 archive_test.go 1
 assistant_model_probe_test.go 1
-assistant_round_wait_test.go 2
 assistant_runner_test.go 3
 assistant_runtime_env_test.go 4
 assistant_runtime_test.go 2

@@ -307,7 +307,7 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 		r.cancel()
 		return nil, err
 	}
-	// Known from now on: its chat loads empty while it starts (startingSession) and its watch waits for the transcript.
+	// Known from now on: its chat loads empty while it starts (StartingSession) and its watch waits for the transcript.
 	// Record the requested model before process creation: decorateState publishes it as requested_model, and an empty
 	// string there would tell clients that this explicit start follows the launcher default.
 	// Reserve the policy with the row: AgentExposure.ForStart treats a nil policy on a resumed old Persona row as legacy

@@ -387,3 +387,36 @@ func TestStopHeldHoldsEveryNameOnlyForTheStop(t *testing.T) {
 		writing.Unlock()
 	}
 }
+
+// A handoff asks the node only when every row naming the id is done on its cached words but a runtime's, and then
+// treats the id as unlisted only on the node's own absence (#12475 follow-up). A live row, a terminal row and every
+// other reader (forHandoff false) never ask.
+func TestHandoffPresenceRowAsksTheNodeOnlyForCachedRuntimeRows(t *testing.T) {
+	rt := func(status string, archived bool) proto.Session {
+		return proto.Session{SessionID: "chat", SourceKind: proto.SourceRuntime, Status: status, Archived: archived}
+	}
+	pane := proto.Session{SessionID: "chat", PaneID: "%1", Status: proto.StatusOffline}
+	for _, tc := range []struct {
+		name               string
+		rows               []proto.Session
+		forHandoff, asked  bool
+		unlisted           bool // the node's answer
+		wantDone, wantList bool
+	}{
+		{"archive-only offline runtime row", []proto.Session{rt(proto.StatusOffline, false)}, true, true, true, false, false},
+		{"archive-only archived runtime row", []proto.Session{rt(proto.StatusIdle, true)}, true, true, true, false, false},
+		{"node still lists it offline", []proto.Session{rt(proto.StatusOffline, false)}, true, true, false, false, true},
+		{"node still lists it interrupted", []proto.Session{rt(proto.StatusInterrupted, false)}, true, true, false, false, true},
+		{"a live runtime row", []proto.Session{rt(proto.StatusWorking, false)}, true, false, true, false, true},
+		{"a live alias beside a cached row", []proto.Session{rt(proto.StatusOffline, false), rt(proto.StatusWorking, false)}, true, false, true, false, true},
+		{"a stopped terminal row", []proto.Session{pane}, true, false, true, true, true},
+		{"another reader", []proto.Session{rt(proto.StatusOffline, false)}, false, false, true, true, true},
+		{"no row", nil, true, false, true, false, false},
+	} {
+		asked := false
+		_, done, listed := HandoffPresenceRow(tc.rows, "chat", testSwitchStopped, tc.forHandoff, func() bool { asked = true; return tc.unlisted })
+		if asked != tc.asked || done != tc.wantDone || listed != tc.wantList {
+			t.Errorf("%s: asked=%v done=%v listed=%v, want %v %v %v", tc.name, asked, done, listed, tc.asked, tc.wantDone, tc.wantList)
+		}
+	}
+}

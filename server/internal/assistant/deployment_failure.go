@@ -5,13 +5,14 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/deployverify/deploymentwake"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // reportDeploymentFailure decides whom a failure report wakes (its task's supervisor or the server-resolved main chat, never an arbitrary
-// target), what the wake says and which identity de-duplicates it; admitDeploymentWake (state_cas.go) admits it to the relay.
+// target), what the wake says and which identity de-duplicates it; relay.Ledger.EnqueueDeployment admits it to the relay.
 func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f assistantwire.DeploymentFailure, now time.Time) (string, error) {
 	if f.Skip != nil {
 		return s.publishDeploymentSkip(ctx, f, now)
@@ -51,13 +52,15 @@ func (s *Service) reportDeploymentFailure(ctx context.Context, machine string, f
 		text = prompts.RenderDeploymentFailure(prompts.DeploymentFailure{Language: answerLanguage(string(s.botLang(ctx))), TodoID: task.ID, Batch: f.Batch, Stage: f.Stage, Log: f.Log, PRs: f.PRs, Summary: f.Summary})
 	}
 	key := deploymentwake.Key(machine, route, f.Fingerprint)
-	msg := relayMsg{From: from, FromTitle: fromTitle, Tool: "deployment_failure", Text: text, At: now}
-	admitted, err := s.admitDeploymentWake(ctx, cfg, to, key, msg)
+	msg := relay.Message{From: from, FromTitle: fromTitle, Tool: "deployment_failure", Text: text, At: now}
+	admitted, err := s.relays.EnqueueDeployment(ctx, to, key, msg)
 	if err != nil {
 		return "", err
 	}
 	if !admitted {
 		return "duplicate", nil
 	}
+	s.publish(ctx)
+	s.drainIfIdle(ctx, s.directionMachine(ctx, cfg, to), to)
 	return "queued", nil
 }

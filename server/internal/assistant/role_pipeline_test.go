@@ -662,7 +662,7 @@ func TestRolePipelineReportSuppressesIntermediateDoneAndWakesOnlyOnFinalPass(t *
 	enablePipeline(t, s, nil)
 	roleReportFixture(t, s, "todo_report")
 	todo := todoNow(s, "todo_report")
-	out := s.rolePipelineReport(t.Context(), todo, "", "", upReportDone, "", "findings.md", "", "found the retry loop", nil, nil, time.Now())
+	out := s.rolePipelineReport(t.Context(), todo, "", "", supervisequeue.UpReportDone, "", "findings.md", "", "found the retry loop", nil, nil, time.Now())
 	if !out.Handled || out.Refused || out.WaitReview || !out.Intermediate {
 		t.Fatalf("intermediate outcome = %+v", out)
 	}
@@ -676,7 +676,7 @@ func TestRolePipelineReportSuppressesIntermediateDoneAndWakesOnlyOnFinalPass(t *
 		t.Fatalf("intermediate stage pipeline = %+v", p)
 	}
 	head := strings.Repeat("a", 40)
-	out = s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "", "", upReportDone, head, "", assistantwire.RoleVerdictPass, "passed", nil, nil, time.Now())
+	out = s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "", "", supervisequeue.UpReportDone, head, "", assistantwire.RoleVerdictPass, "passed", nil, nil, time.Now())
 	if !out.Handled || !out.WaitReview || out.Intermediate {
 		t.Fatalf("final outcome = %+v", out)
 	}
@@ -697,7 +697,7 @@ func TestRolePipelineReportRefusesAContractMissWithoutWakingOrClosing(t *testing
 	enablePipeline(t, s, nil)
 	roleReportFixture(t, s, "todo_refuse")
 	todo := todoNow(s, "todo_refuse")
-	out := s.rolePipelineReport(t.Context(), todo, "", "", upReportDone, "", "", "", "done", nil, nil, time.Now())
+	out := s.rolePipelineReport(t.Context(), todo, "", "", supervisequeue.UpReportDone, "", "", "", "done", nil, nil, time.Now())
 	if !out.Handled || !out.Refused || out.WaitReview {
 		t.Fatalf("contract miss outcome = %+v", out)
 	}
@@ -974,7 +974,7 @@ func TestRolePipelineBlockedReceiptNeedsTheUserWithoutAFalseReview(t *testing.T)
 	s := newServiceOn(t, f, newPipelineTestStore())
 	enablePipeline(t, s, nil)
 	roleReportFixture(t, s, "todo_blocked")
-	out := s.rolePipelineReport(t.Context(), todoNow(s, "todo_blocked"), "", "", upReportBlocked, "", "", "", "the checkout is gone", nil, nil, time.Now())
+	out := s.rolePipelineReport(t.Context(), todoNow(s, "todo_blocked"), "", "", supervisequeue.UpReportBlocked, "", "", "", "the checkout is gone", nil, nil, time.Now())
 	if !out.Handled || !out.NeedsUser || out.WaitReview || out.Intermediate {
 		t.Fatalf("blocked outcome = %+v", out)
 	}
@@ -1221,7 +1221,7 @@ func TestRolePipelineReportToolDoesNotInterceptWhileOff(t *testing.T) {
 	s.bindTestRoleStage(t.Context(), todo.ID, 0, "box", "s1", "claude", "", "/code/app", false, false, time.Now())
 	off := false
 	setSettings(t, s, func(v *Settings) { v.Features.Try("collaboration_roles", &off) })
-	if out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "", "", upReportDone, "", "", "", "done", nil, nil, time.Now()); out.Handled {
+	if out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "", "", supervisequeue.UpReportDone, "", "", "", "done", nil, nil, time.Now()); out.Handled {
 		t.Fatalf("rolePipelineReport intercepted while off: %+v", out)
 	}
 	out, err := s.reportToSupervisor(t.Context(), "box", "s1", json.RawMessage(`{"kind":"done","text":"plain report"}`), time.Now())
@@ -1363,7 +1363,7 @@ func TestParallelVerifyStartsReadOnlySeatsLinksImmediately(t *testing.T) {
 		}
 		return false
 	})
-	out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "server", string(first.SessionID), upReportDone, head, "", assistantwire.RoleVerdictPass, "checked", nil, nil, time.Now())
+	out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "server", string(first.SessionID), supervisequeue.UpReportDone, head, "", assistantwire.RoleVerdictPass, "checked", nil, nil, time.Now())
 	require(t, out.Handled && !out.Refused && out.Intermediate, "early seat report = %+v", out)
 	w := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/cancel", "{}")
 	require(t, w.Code == http.StatusOK, "cancel: %d %s", w.Code, w.Body)
@@ -1405,7 +1405,7 @@ func TestParallelVerifyReworkHandsOffFromRecordedSingleAgent(t *testing.T) {
 		if seat.Role == "@review" {
 			verdict, findings = assistantwire.RoleVerdictChanges, []string{"timer leaks"}
 		}
-		out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "server", string(seat.SessionID), upReportDone, head, "", verdict, "summary", findings, nil, time.Now())
+		out := s.rolePipelineReport(t.Context(), todoNow(s, todo.ID), "server", string(seat.SessionID), supervisequeue.UpReportDone, head, "", verdict, "summary", findings, nil, time.Now())
 		require(t, out.Handled && !out.Refused, "seat report %s: %+v", seat.Role, out)
 	}
 	waitFor(t, "rework handoff starts from the recorded writer session", func() bool {
@@ -1502,7 +1502,7 @@ func TestPersonalStageHandoffUsesExactConversationAndTurn(t *testing.T) {
 	if e.device != "dev_phone" || p.PersonalTurn.SessionKey != clubTestKey || !strings.Contains(string(e.argsOf(clubAgentStartTool)[0]), string(turn)) {
 		t.Fatal("wrong dispatch identity")
 	}
-	if result := s.rolePipelineReport(ctx, todo, "box", "s1", upReportDone, "", "other.md", "", "wrong session", nil, nil, time.Now()); !result.Refused {
+	if result := s.rolePipelineReport(ctx, todo, "box", "s1", supervisequeue.UpReportDone, "", "other.md", "", "wrong session", nil, nil, time.Now()); !result.Refused {
 		t.Fatal("a linked terminal advanced the personal stage")
 	}
 	if w := pipelinePost(t, s, "/api/v1/tasks/"+todo.ID+"/pipeline/receipt", `{"receipt":{"stage_index":0,"kind":"done","artifact_ref":"other.md"}}`, "dev_phone"); w.Code != http.StatusConflict {

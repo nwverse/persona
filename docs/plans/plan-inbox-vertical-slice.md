@@ -101,7 +101,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
   answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
-  comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
+  comments in `hub/routeowner/lists/inbox_answers.go`, `hub/routeowner/lists/inbox_delta.go` and `hub/routeowner/lists/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
 - **The task bridge** (`supervise_inbox.go`, `tasks_inbox.go`, `inbox_no_output.go`, `inbox_task_*.go`,
   `inbox_todo.go`): To-dos code that consumes Inbox events and writes task links onto items. It stays with tasks (D5).

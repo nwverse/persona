@@ -1016,7 +1016,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			if syntheticSegment && retry == nil {
 				err := sendFn()
 				if err == nil {
-					n.recordSegmentInput(p.SessionID, opts.ClientMsgID)
+					n.assistantExec().RecordSegmentInput(n.state, p.SessionID, opts.ClientMsgID)
 				}
 				return err
 			}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"net/http"
 	"time"
@@ -177,9 +178,9 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 			s.sessionTodoProtection(am.ID, c).HasActiveOrUnknownTask() ||
 			idleclose.AnySessionID(c, func(sid string) bool { return s.sessionActivityReason(postCtx, am.ID, sid, time.Now()) != "" })
 		if !vetoed && req.A2ATaskID != "" {
-			if st, serr := s.a2aStore(); serr != nil || st == nil {
+			if st, serr := s.a2aHop.A2AStore(); serr != nil || st == nil {
 				return res, cmp.Or(serr, errors.New("a2a store unavailable"))
-			} else if t, terr := decodeA2A(st.A2AGet(postCtx, req.A2ATaskID)); terr != nil {
+			} else if t, terr := a2ahop.DecodeA2A(st.A2AGet(postCtx, req.A2ATaskID)); terr != nil {
 				if !idleclose.WatchVetoed(ctx.Err(), postCtx.Err()) {
 					return res, terr
 				}
@@ -302,7 +303,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 	if err := s.ensureTodosLoaded(ctx); err != nil || !s.todosLoaded() {
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil || st == nil {
 		return
 	}
@@ -336,7 +337,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 			seen.clearPending(key)
 			continue
 		}
-		t, err := decodeA2A(st.A2AGet(ctx, cand.taskID))
+		t, err := a2ahop.DecodeA2A(st.A2AGet(ctx, cand.taskID))
 		if err != nil {
 			if seen[key].archivePending {
 				active[key] = true

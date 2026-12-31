@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -25,15 +26,15 @@ func getMergeTrainHTTP(t *testing.T, s *Service, role string) *httptest.Response
 	return w
 }
 
-func pendingMergeTrainTurn(s *Service, todoID string) (superviseSignal, bool) {
+func pendingMergeTrainTurn(s *Service, todoID string) (supervisequeue.Signal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == todoID && g.Kind == sigMergeTrainTurn {
+		if g.Todo == todoID && g.Kind == supervisequeue.SigMergeTrainTurn {
 			return g, true
 		}
 	}
-	return superviseSignal{}, false
+	return supervisequeue.Signal{}, false
 }
 
 func TestTodosV2MergeTrainEndpointSnapshotAndScope(t *testing.T) {

@@ -18,7 +18,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
+	"github.com/nwverse/persona/server/internal/testkit/voicetest"
 )
 
 // openCallForTest connects an app socket without sending start yet, waits until converse registers the *conversation

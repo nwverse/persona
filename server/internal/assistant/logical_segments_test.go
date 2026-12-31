@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
@@ -1270,7 +1271,7 @@ func TestLogicalPreDispatchRestoreFailureRecoversSourceAndUnsentQueue(t *testing
 
 func TestLogicalQueueSettlesSupervision(t *testing.T) {
 	s, _, st, _ := logicalPair(t, "codex")
-	msg := relayMsg{Tool: superviseTool, Text: "Task completed", OnceID: "relay-x", At: time.Now().UTC()}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "Task completed", OnceID: "relay-x", At: time.Now().UTC()}
 	if err := s.tryDirectRelay(t.Context(), "server", "side-chat", &msg); err != nil || msg.DeliveryQueued {
 		t.Fatalf("supervision still awaiting confirmation: %v, %+v", err, msg)
 	}

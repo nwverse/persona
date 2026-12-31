@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -135,10 +136,10 @@ func (s *Service) askLaterEnded(ctx context.Context, q *question, r proto.Resolu
 	title := "提问「" + clip(oneLine(questionLine(ix)), 40) + "」" // i18n-ignore: a label of the relay queue, as a task notice's
 	// The owner's answer goes in though they are talking in the conversation (relayMsg.Owner); a card that closed or
 	answered := len(r.Answers) > 0 && r.Outcome() == proto.OutcomeAnswered
-	msg := relayMsg{From: ix.ID, FromTitle: title, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
+	msg := relay.Message{From: ix.ID, FromTitle: title, Tool: relay.AskAnswerTool, Text: text, At: time.Now().UTC(), Owner: answered}
 	if answered {
 		msg.CardQuestion, msg.CardAnswer = cardpolicy.AskAnswerSummary(ix, r)
-		s.schedule().TrackScheduledAnswer(ctx, ix, msg.askDeliveryID(ix.SessionID))
+		s.schedule().TrackScheduledAnswer(ctx, ix, askDeliveryID(msg, ix.SessionID))
 	}
 	if err := s.relayToAskerMsg(ctx, a, msg, s.queueRelaySaved); err != nil {
 		if time.Since(ix.ExpiresAt) < askround.AskLaterKeep {

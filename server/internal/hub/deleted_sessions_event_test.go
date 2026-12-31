@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -21,7 +22,7 @@ type failingDeletedStore struct {
 }
 
 func (s *failingDeletedStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == deletedSessionsKey && s.fail.Load() {
+	if key == sessioncache.DeletedSessionsKey && s.fail.Load() {
 		return false, errors.New("database hiccup")
 	}
 	return s.settingsStore.Setting(ctx, key, out)
@@ -114,7 +115,7 @@ func TestDeletedSessionsNotSentWhenUnreadable(t *testing.T) {
 	st := &failingDeletedStore{settingsStore: settingsStore{vals: map[string][]byte{}}}
 	st.fail.Store(true)
 	h.store = st
-	if err := st.PutSetting(context.Background(), deletedSessionsKey, map[string]time.Time{"m/s1": at}); err != nil {
+	if err := st.PutSetting(context.Background(), sessioncache.DeletedSessionsKey, map[string]time.Time{"m/s1": at}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := h.deletedSessionsEvent(); ok {
@@ -150,10 +151,10 @@ func TestDeletedSessionsScopedPerManagerAndPushed(t *testing.T) {
 
 	t1 := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
 	t2 := time.Date(2026, 12, 3, 9, 5, 0, 0, time.UTC)
-	if err := h.noteDeleted(context.Background(), "ma", "sa-1", t1); err != nil {
+	if err := h.deletions().Note(context.Background(), "ma", "sa-1", t1); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.noteDeleted(context.Background(), "mb", "sb-1", t2); err != nil {
+	if err := h.deletions().Note(context.Background(), "mb", "sb-1", t2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -182,7 +183,7 @@ func TestDeletedSessionsScopedPerManagerAndPushed(t *testing.T) {
 	}, "m-0b0b0b settle event")
 
 	// New deletion on ma pushes to assistant and not m-0b0b0b's list.
-	if err := h.noteDeleted(context.Background(), "ma", "sa-2", t2.Add(time.Minute)); err != nil {
+	if err := h.deletions().Note(context.Background(), "ma", "sa-2", t2.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	a.wait(t, func(s []assistantwire.DeletedSession) bool {
@@ -206,7 +207,7 @@ func TestDeletedSessionsScopedPerManagerAndPushed(t *testing.T) {
 func TestDeletedSessionsRetriedWhenUnreadableAtTheHandshake(t *testing.T) {
 	st := &failingDeletedStore{settingsStore: settingsStore{vals: map[string][]byte{}}}
 	at := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
-	if err := st.PutSetting(context.Background(), deletedSessionsKey, map[string]time.Time{"ma/sa-1": at}); err != nil {
+	if err := st.PutSetting(context.Background(), sessioncache.DeletedSessionsKey, map[string]time.Time{"ma/sa-1": at}); err != nil {
 		t.Fatal(err)
 	}
 	st.fail.Store(true)
@@ -230,7 +231,7 @@ func TestDeletedSessionsEventHandlesMachineIDWithSlash(t *testing.T) {
 	h.store = &settingsStore{vals: map[string][]byte{}}
 	registerMachine(h, newMachine(h, MachineConfig{ID: "org/desk"}))
 	at := time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC)
-	if err := h.noteDeleted(context.Background(), "org/desk", "sess-42", at); err != nil {
+	if err := h.deletions().Note(context.Background(), "org/desk", "sess-42", at); err != nil {
 		t.Fatal(err)
 	}
 	d, ok := h.deletedSessionsEvent()

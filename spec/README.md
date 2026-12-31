@@ -33,7 +33,7 @@ spec/
     attention/        Persona Link's "Needs you" summary against the web badge
     link-routing/     cross-machine link routing: wire config samples and URL host classification shared by Go and Web
     counts/           every place a count is drawn, the count it draws, and how the clients' replays agree
-    entries/          the Assistant's two composer entries, Needs you and In progress, and the tray's groups and numbers
+    entries/          the Assistant's Needs you, In progress and Finished rows, platform differences and tray counts
     needs-you/        the Agents tab's Needs you: one row per waiting session, what its header, filter and badge count
     triage/           the To-dos page's sections (status SOP), checked by the web app and the hub
     todo-view/        a to-do's view (phase, section, reason, line, asks) the manager works out, schema/wire/todo-view
@@ -99,7 +99,7 @@ spec/
 | counts | [README](fixtures/counts/README.md): the surface table, every place a count is drawn on each client, the count it draws and whether drawing the manager's view would show today's number, held to the code by `scripts/test/test_counts_surfaces.py`; and the agreement report, which compares what the iOS and Android needs-you replays count (`scripts/test/counts_agreement.py`, #11900) |
 | session-search | [README](fixtures/session-search/README.md): ranked runtime-Agent search, explicit query operators and shared local/server matching (#7624) |
 | chat-export | [README](fixtures/chat-export/README.md): a conversation exported as Markdown (#7375): who wrote each part, merged replies, work steps on and off, cut text and fences, written by the web app |
-| entries | [README](fixtures/entries/README.md): which of the Assistant's two composer entries (Needs you, In progress) each task, Agent, plan and message card goes to, checked by the web app and Android (#3387); and the tray the web draws, with In progress's groups and each entry's number, in the shape the hub is to send it (`tray/cases.json`, #25810) |
+| entries | [Assistant composer entries](fixtures/entries/README.md): ordered task, Agent, plan and message rows, background work, review placement, Finished freshness and grouped tray counts. `persona_core::entries`, C11, host JNI and the ArkTS host replay all 52 snapshots, including the Apple, Android and web differences, plus 10 tray-only grouping cases (#51873). The manager still owns the published tray. |
 | needs-you | [Agents rows](fixtures/needs-you/README.md): one row per waiting session, plus each sessionless card. The header, filter and badge count the same subset. The manager and `persona_core::needs_you` use the canonical expectations; the iOS and Android fallback tests retain their own `known_differences`. Rust, C11, host JNI and the ArkTS host replay all 18 cases, with `bot_homes` from [the counts samples](fixtures/counts/view_samples.json) (#51762). The nested [U8 event contract](fixtures/needs-you/u8/README.md) is separate. |
 | passed-up-cards | [README](fixtures/passed-up-cards/README.md): which conversations' Needs you list a card its reviewer passed up to the user with `ask_escalate`, checked by the web app and Android |
 | triage | [README](fixtures/triage/README.md): the To-dos page's sections (the status SOP), related rows and counts, checked by the web app and the hub (#3483) |

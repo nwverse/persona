@@ -158,7 +158,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, toolSet string, inbox boo
 		}
 		extensions = n.assistantLark(context.Background()).MCPServers // assistant_mcp.go
 	} else {
-		builtins = roundBuiltinTools
+		builtins = nodeassistant.W123RoundBuiltinTools
 	}
 	return nodeassistant.BuildClaudeMCPFlags(n.bin, n.dir, id, cwd, toolSet, inbox, mounts,
 		builtins, n.assistantTools(), extensions, inboxRead, inboxDeny, n.healthDenyRules(cwd)) // healthdeny.go

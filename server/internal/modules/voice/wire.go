@@ -3,6 +3,9 @@ package voice
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 	"net/http"
 	"net/url"
 	"strings"
@@ -88,7 +91,7 @@ type session struct {
 	ReadAloud bool
 	// Skydive carries the negotiated co-pilot capabilities and mode when the call opted in; nil keeps every start
 	// frame byte-for-byte as before.
-	Skydive *skydiveOptions
+	Skydive *skydivecore.Options
 }
 
 type toolDecl struct {
@@ -126,9 +129,9 @@ type event struct {
 	captions         bool     // evStarted: the interim-caption extension was granted
 	modalities       []string // evStarted: output_modalities echoed by the service, if any
 	// skydive is evStarted's granted Skydive capabilities when the session negotiated them; nil otherwise.
-	skydive *skydiveCapabilities
+	skydive *skydivecore.Capabilities
 	// call is the strongly typed form of evToolCall's function call.
-	call *typedFunctionCall
+	call *skydivecore.FunctionCall
 	// tag is an evAssistant's expression tag, cut from text by the call (avatarTagged), never by a wire ("" none).
 	tag string
 }
@@ -293,7 +296,7 @@ func callEvents(id, name, args string) []event {
 	return []event{
 		{kind: evDelegation, id: id},
 		{kind: evToolCall, id: id, callID: id, name: name, args: args,
-			call: &typedFunctionCall{CallID: callID(id), Name: name, Arguments: args}},
+			call: &skydivecore.FunctionCall{CallID: skydivecore.CallID(id), Name: name, Arguments: args}},
 	}
 }
 
@@ -320,11 +323,11 @@ func liveResponseEvent(delegation string, raw json.RawMessage) []event {
 	switch e.Type {
 	case "function_call":
 		return []event{{kind: evToolCall, id: delegation, callID: e.CallID, name: e.Name, args: e.Args,
-			call: &typedFunctionCall{CallID: callID(e.CallID), Name: e.Name, Arguments: e.Args}}}
+			call: &skydivecore.FunctionCall{CallID: skydivecore.CallID(e.CallID), Name: e.Name, Arguments: e.Args}}}
 	case "response.output_item.done":
 		if e.Item.Type == "function_call" {
 			return []event{{kind: evToolCall, id: delegation, callID: e.Item.CallID, name: e.Item.Name, args: e.Item.Args,
-				call: &typedFunctionCall{CallID: callID(e.Item.CallID), Name: e.Item.Name, Arguments: e.Item.Args}}}
+				call: &skydivecore.FunctionCall{CallID: skydivecore.CallID(e.Item.CallID), Name: e.Item.Name, Arguments: e.Item.Args}}}
 		}
 	case "response.output_text.delta":
 		return []event{{kind: evAssistant, text: e.Delta, name: "text"}}
@@ -698,4 +701,67 @@ func (realtimeWire) decode(raw []byte) []event {
 		return []event{{kind: evError, text: f.Error.Message, code: f.Error.Code, param: f.Error.Param}}
 	}
 	return nil
+}
+
+// VideoInputWire is implemented by wires that accept adaptive screen frames.
+type VideoInputWire interface {
+	videoCapabilities() skydivecore.VideoWireCaps
+	videoFrame(skydivecore.ScreenFrame) (any, error)
+}
+
+// FunctionCallingWire encodes a typed function call item for its provider dialect.
+type FunctionCallingWire interface {
+	functionCall(skydivecore.FunctionCall) (any, error)
+}
+
+// ToolResultWire encodes a typed function result for its provider dialect.
+type ToolResultWire interface {
+	toolResult(skydivecore.ToolResult) ([]any, error)
+}
+
+// InterruptionWire encodes the provider's immediate cancellation frames.
+type InterruptionWire interface {
+	interrupt(skydivecore.Interruption) []any
+}
+
+// ModeWire encodes the provider's co-pilot / autopilot / emergency-stop mode frame.
+type ModeWire interface {
+	mode(skydivecore.Mode) (any, error)
+}
+
+// skydiveWire is implemented by wires that negotiate Skydive capabilities.
+type skydiveWire interface {
+	skydiveCapabilities() skydivecore.Capabilities
+}
+
+var errSkydiveUnsupported = errors.New("skydive is not supported by this voice dialect")
+
+// negotiateSkydive intersects a call's request with what the wire supports and fails closed on a missing capability.
+func negotiateSkydive(w wire, req skydivecore.Request) (skydivecore.Capabilities, error) {
+	sw, ok := w.(skydiveWire)
+	if !ok {
+		return skydivecore.Capabilities{}, errSkydiveUnsupported
+	}
+	return skydivectl.Negotiate(sw.skydiveCapabilities(), req)
+}
+
+func dataURL(format skydivecore.VideoFormat, data []byte) string {
+	mime := "image/jpeg"
+	if format == skydivecore.VideoFormatPNG {
+		mime = "image/png"
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+// replyFrames answers a call: wires implementing ToolResultWire encode the typed function result, the rest keep the
+// existing reply path unchanged.
+func replyFrames(w wire, delegation, text string, final bool, id string) []any {
+	if delegation != "" && final {
+		if tw, ok := w.(ToolResultWire); ok {
+			if frames, err := tw.toolResult(skydivecore.ToolResult{CallID: skydivecore.CallID(delegation), Output: text, Final: final}); err == nil && len(frames) > 0 {
+				return frames
+			}
+		}
+	}
+	return w.reply(delegation, text, final, id)
 }

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -63,12 +64,9 @@ func bindDeliveryPR(t *testing.T, st *repositorystore.Store, id, pr string) {
 }
 
 func keptFollowupNotices(s *Service) []string {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	var tools []string
-	for _, msg := range b.st.Later[fupSup] {
-		if msg.Tool == prFollowupTool {
+	for _, msg := range laterFor(s, fupSup) {
+		if msg.Tool == relay.PrFollowupTool {
 			tools = append(tools, msg.Text)
 		}
 	}
@@ -122,7 +120,7 @@ func TestPRFollowupTerminalNoticeRequiresPostClosureTransition(t *testing.T) {
 			if rows := followupRows(t, s); len(rows) != 0 {
 				t.Fatalf("terminal PR left %d follow-up subscriptions", len(rows))
 			}
-			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.queuedFor(fupSup) != 0 {
+			if sent := f.sentTexts(fupSup); len(sent) != 0 || s.relays.QueueCount(fupSup) != 0 {
 				t.Fatalf("post-closure observation scheduled a wake: %v", sent)
 			}
 			got := keptFollowupNotices(s)
@@ -153,7 +151,7 @@ func TestPRFollowupConflictStaysQuietAndIsRecordedOncePerHead(t *testing.T) {
 	if got := keptFollowupNotices(s); len(got) != 1 || !strings.Contains(got[0], "冲突") {
 		t.Fatalf("expected one conflict notice, got %v", got)
 	}
-	if s.queuedFor(fupSup) != 0 {
+	if s.relays.QueueCount(fupSup) != 0 {
 		t.Fatal("closed-task conflict queued a supervisor wake")
 	}
 	// The same conflicting head is kept once.

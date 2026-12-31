@@ -55,6 +55,7 @@ internal/lcuconfirm
 internal/mcpwait
 internal/node/machineops/displays
 internal/testkit/fakeexe
+internal/testkit/voicetest
 internal/moduleswitch
 internal/node/screenport
 internal/streams

@@ -40,9 +40,11 @@ type InboxThing struct {
 	Preview string `json:"preview,omitempty"` // the newest move in a line
 	Context string `json:"context,omitempty"` // the thread as text, for triage, drafting and the AI alter ego
 	// At is when the newest move happened; Last marks it, and a different Last adds to the open item.
-	At   time.Time `json:"at,omitempty"`
-	Last string    `json:"last,omitempty"`
-	URL  string    `json:"url,omitempty"` // the thread on the web, opened in the app
+	At         time.Time `json:"at,omitempty"`
+	Last       string    `json:"last,omitempty"`
+	LegacyLast string    `json:"legacy_last,omitempty"`
+	HeadOID    string    `json:"head_oid,omitempty"`
+	URL        string    `json:"url,omitempty"` // the thread on the web, opened in the app
 	// OpenURL is a link the system opens instead (sms:…: reply in Messages), kept apart from URL.
 	OpenURL string `json:"open_url,omitempty"`
 	// ReplyTo says where a reply goes and who sees it ("Comment on example-org/example-repo#12 (visible to anyone with repository access)");

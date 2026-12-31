@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -207,7 +208,7 @@ func TestTaskTerminalDisappearanceBeforeAcceptanceStillOrphans(t *testing.T) {
 	f.setSessions("box")
 	s.orphanWatch(t.Context(), time.Now())
 	sig, ok := s.orphanSignal(todoNow(s, task.ID))
-	if !ok || sig.Kind != sigOrphaned || sig.Orphan != orphanClosed {
+	if !ok || sig.Kind != supervisequeue.SigOrphaned || sig.Orphan != orphanClosed {
 		t.Fatalf("original worker gone before acceptance: %+v, %t", sig, ok)
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -240,10 +241,10 @@ func (d prFeedbackDelivery) event(todoID string, status stages.TodoPRStatus) prR
 	return ev
 }
 
-func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) superviseSignal {
+func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) supervisequeue.Signal {
 	detail := ev.message().Fallback(cause)
-	signal := superviseSignal{
-		Todo: todoID, Kind: sigPREvent, PRURL: ev.PRURL, Report: ev.Kind, Key: ev.supervisorKey(), Detail: detail,
+	signal := supervisequeue.Signal{
+		Todo: todoID, Kind: supervisequeue.SigPREvent, PRURL: ev.PRURL, Report: ev.Kind, Key: ev.supervisorKey(), Detail: detail,
 	}
 	if ev.isFeedback() {
 		signal.PREventID = ev.EventID
@@ -255,7 +256,7 @@ func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) supervi
 }
 
 // prEventSignalStillHolds holds a queued PR event only for a PR the task still delivers, never one it only waits on.
-func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g superviseSignal) bool {
+func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervisequeue.Signal) bool {
 	if !s.stagePRDelivers(ctx, t.ID, g.PRURL) {
 		return false
 	}

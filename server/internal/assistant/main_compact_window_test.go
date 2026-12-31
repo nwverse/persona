@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
@@ -54,7 +55,7 @@ func TestMainCompactWindowGoesWithTheMainConversation(t *testing.T) {
 				t.Fatalf("assistant.model: %v %v %v", out, handled, err)
 			}
 			// A relay into the main conversation (Service.call fills in is_main and the window).
-			if err := s.deliverRelay(ctx, "server", sess.SessionID, relayMsg{Tool: noticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
+			if err := s.deliverRelay(ctx, "server", sess.SessionID, relay.Message{Tool: relay.NoticeTool, Text: "A task finished.", At: time.Now().UTC()}); err != nil {
 				t.Fatal(err)
 			}
 			if got := f.lastSend(t)["main_compact_window"]; got != float64(tt.want) {

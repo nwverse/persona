@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,12 +37,12 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 	}
 	listed := false
 	for _, s := range list.Settings {
-		if s.Key == pushGradingSelfSettingKey {
+		if s.Key == httpauth.PushGradingKey {
 			listed = strings.Join(s.Actions, ",") == "get,set" && s.Title != "" && s.About != ""
 		}
 	}
 	if !listed {
-		t.Fatalf("settings.list does not offer %s with get and set: %s", pushGradingSelfSettingKey, raw)
+		t.Fatalf("settings.list does not offer %s with get and set: %s", httpauth.PushGradingKey, raw)
 	}
 
 	mux := http.NewServeMux()
@@ -63,7 +64,7 @@ func TestPushGradingSettingChangesTheSwitchOnlyOnApproval(t *testing.T) {
 		t.Helper()
 		done := make(chan string, 1)
 		go func() {
-			out, err := h.toolPersonaSettings(ctx, assistantwire.AssistantID, m, "s1", json.RawMessage(args), nil)
+			out, err := h.selfSettings().Run(ctx, assistantwire.AssistantID, m.cfg.ID, "s1", json.RawMessage(args), nil)
 			if err != nil {
 				out = "error: " + err.Error()
 			}

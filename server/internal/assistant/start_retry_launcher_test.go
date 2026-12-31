@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -84,7 +85,7 @@ func TestReadOnlyStartRefusalOffersRetryToSupervisor(t *testing.T) {
 		t.Fatalf("failed-start receipt lacks retry alternatives: %v", err)
 	}
 	waitFor(t, "supervision to offer the compatible launcher", func() bool {
-		got := supervisionTo(f, "conv1", sigFailed)
+		got := supervisionTo(f, "conv1", supervisequeue.SigFailed)
 		return len(got) == 1 && strings.Contains(got[0], "可换启动器：codex")
 	})
 	retry, _ := json.Marshal(map[string]string{

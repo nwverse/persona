@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -95,7 +96,7 @@ func (s *Service) checkQueuedStartDuplicate(ctx context.Context, t *PlanTask) er
 
 func (s *Service) handleDuplicateQueuedStart(ctx context.Context, t *PlanTask, dup *errDuplicateQueuedStart) {
 	s.replaceTaskQueue(ctx, *t, nil, queueCAS)
-	s.signal(superviseSignal{Todo: t.TodoID, Kind: sigCheck, Report: checkErrorReport,
+	s.signal(supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigCheck, Report: checkErrorReport,
 		Key: dup.key, Machine: t.Machine, Detail: dup.detail})
 }
 
@@ -937,11 +938,9 @@ func (s *Service) todoAgentStopped(ctx context.Context, a TodoAgent) bool {
 	return s.todoAgentConfirmedMissing(ctx, a)
 }
 
-// todoAgentStopPresenceRow checks a's computer session list once, matching by SessionID or Aliases so an Antigravity
-// conversation running in a terminal pane under a pane row is still seen as live (listed: some row names a.SessionID,
-// so a live one stays fail-closed against a contradictory stop answer). Any live matching row wins, and among
-// live matches a terminal-backed row takes precedence so continuation never routes a terminal pane to session.close.
-// forHandoff: the handoff stops the Agent, so a runtime-owned row is live whatever it last said (taskapp.AgentRowDone).
+// todoAgentStopPresenceRow checks a's computer's list once by SessionID or Aliases (an agy conversation in a pane is the
+// pane row's alias): any live row wins, a terminal one first (never sent session.close), and a listed live one stays
+// fail-closed against a contradictory stop answer. forHandoff: a runtime row is live on cached words unless its node lists none.
 func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, forHandoff bool) (row proto.Session, stopped, listed bool, listErr error) {
 	list, err := s.sessions(ctx, a.MachineID)
 	if errors.Is(err, ErrNoDevice) {
@@ -950,7 +949,9 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, for
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	row, stopped, listed = taskapp.StopPresenceRowBy(list, a.SessionID, taskapp.AgentRowDone(switchStopped, forHandoff))
+	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func() bool {
+		return s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) == sessionPresenceMissing // asked only then
+	})
 	return row, stopped, listed, nil
 }
 
@@ -1135,7 +1136,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			return taskapp.ReadContinuedStopState(c, a.MachineID, a.SessionID, s.decoratedSession, s.session,
 				func(ctx context.Context) (proto.Session, bool, bool, error) {
 					return s.todoAgentStopPresenceRow(ctx, a, true)
-				}, s.queuedFor)
+				}, s.relays.QueueCount)
 		}
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
 			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut, todo.Cancelled(),
@@ -2069,7 +2070,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 				if pt.reconnectQueued() {
 					return s.retryReconnectStart(ctx, p, i)
 				}
-				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), superviseSignal{Kind: sigFailed, Todo: todoID, Remedying: true}) {
+				if with.by == "user" && pt.Start != nil && pt.Start.State == remedying && pt.Start.Pane != "" && s.independentFollowup(s.settings(ctx), supervisequeue.Signal{Kind: supervisequeue.SigFailed, Todo: todoID, Remedying: true}) {
 					if m, ok := s.machineByName(ctx, pt.Machine); pt.Machine == "" || !ok || !s.sameMachine(pt.Start.Machine, m.ID) ||
 						s.taskStage(ctx, todoID).Readonly && !pt.Readonly && pt.Continues != todoID {
 						return nil, false, permconfirm.ErrExecutionPermissionChanged

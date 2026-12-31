@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
@@ -82,7 +83,7 @@ func newTextDriftModel(fn func(ctx context.Context, system, user string) (string
 	}
 }
 
-func evalDrift(s *Service, ctx context.Context, to string, e prompts.SuperviseEntry, g superviseSignal) (string, bool) {
+func evalDrift(s *Service, ctx context.Context, to string, e prompts.SuperviseEntry, g supervisequeue.Signal) (string, bool) {
 	adv, _, _, attempted := s.evaluateTaskDriftCheck(ctx, s.newDriftDigestBudget(), to, e, g)
 	return adv, attempted
 }
@@ -189,8 +190,8 @@ func TestDriftCheckContinueIsSilentAndReadOnlyOverHTTP(t *testing.T) {
 	f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKey: "test-key", Model: "triage-fast"}
 	f.mu.Unlock()
 
-	s.signal(superviseSignal{
-		Todo: todo.ID, Kind: sigIdle, Key: "idle@1", At: now.Add(-time.Minute),
+	s.signal(supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@1", At: now.Add(-time.Minute),
 		Detail: "Still collecting benchmark readings",
 	})
 	s.sendDigest(ctx)
@@ -230,8 +231,8 @@ func TestDriftCheckPivotInjectsQuietLeaderAdvisoryWithZeroUserCards(t *testing.T
 	})
 	s.driftCheckModel = model
 
-	s.signal(superviseSignal{
-		Todo: todo.ID, Kind: sigIdle, Key: "idle@pivot", At: now.Add(-time.Minute),
+	s.signal(supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@pivot", At: now.Add(-time.Minute),
 		Detail: "Stopped after refactoring unrelated CSS",
 	})
 	s.sendDigest(ctx)
@@ -299,7 +300,7 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 			}
 			s.driftCheckModel = newTextDriftModel(func(context.Context, string, string) (string, error) { return reply, nil })
 
-			// Register an active no_progress spin stretch so digestEntry accepts sigNoProgress.
+			// Register an active no_progress spin stretch so digestEntry accepts supervisequeue.SigNoProgress.
 			since := now.Add(-35 * time.Minute)
 			todo.Supervision.State = ""
 			putTodo(s, todo)
@@ -308,7 +309,7 @@ func TestDriftCheckFailureLoopConvergeAndEscalate(t *testing.T) {
 			s.supervise.progress.watchLocked([2]string{agent.MachineID, agent.SessionID}, since).Restart(since)
 			s.supervise.progress.mu.Unlock()
 
-			s.signal(superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: noProgressKey(agent.SessionID, since), Machine: agent.MachineID,
+			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigNoProgress, Key: noProgressKey(agent.SessionID, since), Machine: agent.MachineID,
 				Session: agent.SessionID, Minutes: 35, Calls: 6, Waits: 6, At: now.Add(-time.Minute), Detail: "curl metrics endpoint returned 403"})
 			s.sendDigest(ctx)
 
@@ -336,7 +337,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@guided", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@guided", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(t.Context())
 
 		if model.callCount() != 0 {
@@ -356,7 +357,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@health", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@health", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(t.Context())
 
 		if model.callCount() != 0 {
@@ -381,7 +382,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		adv, attempted := evalDrift(s, t.Context(), "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted := evalDrift(s, t.Context(), "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		if adv != "" || attempted || model.callCount() != 0 {
 			t.Fatalf("expected Health worker Cwd block, got adv=%q attempted=%v calls=%d", adv, attempted, model.callCount())
 		}
@@ -403,8 +404,8 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		s.driftCheckModel = model
 
 		// Recipient "lead-offline" is NOT in f.sessions (offline), only noted in store.
-		entries := []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigIdle}}
-		kept := []superviseSignal{{Todo: todo.ID, Kind: sigIdle, Detail: "stopped"}}
+		entries := []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}}
+		kept := []supervisequeue.Signal{{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: "stopped"}}
 		s.attachDriftChecks(ctx, s.settings(ctx), "lead-offline", entries, kept)
 		if model.callCount() != 0 || entries[0].DriftCheck != "" {
 			t.Fatalf("offline Health recipient must be blocked: calls=%d drift=%q", model.callCount(), entries[0].DriftCheck)
@@ -451,7 +452,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		if adv != "" || attempted || model.callCount() != 0 {
 			t.Fatalf("HideFromExtensions worker track must be blocked: adv=%q attempted=%v calls=%d", adv, attempted, model.callCount())
 		}
@@ -481,7 +482,7 @@ func TestDriftCheckPrivacyIsolationComplete(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		if adv != "" || attempted || model.callCount() != 0 {
 			t.Fatalf("exitPolicy redaction must block before model call: adv=%q attempted=%v calls=%d", adv, attempted, model.callCount())
 		}
@@ -537,7 +538,7 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 
 		shortCtx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
-		adv, attempted := evalDrift(s, shortCtx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted := evalDrift(s, shortCtx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		if adv != "" || attempted || model.callCount() != 0 {
 			t.Fatalf("expected skip under 3s floor, got adv=%q attempted=%v calls=%d", adv, attempted, model.callCount())
 		}
@@ -578,8 +579,8 @@ func TestDriftCheckCircuitProbeNoLeakAndBudgetCancelExempt(t *testing.T) {
 		s.driftChecks.minRemaining = 10 * time.Millisecond
 
 		for i := 0; i < 3; i++ {
-			e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: fmt.Sprintf("slow %d", i)}
-			g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: fmt.Sprintf("slow %d", i)}
+			e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: fmt.Sprintf("slow %d", i)}
+			g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: fmt.Sprintf("slow %d", i)}
 			adv, _, _, attempted := s.evaluateTaskDriftCheck(ctx, s.newDriftDigestBudget(), "lead1", e, g)
 			failSupervisionIf(t, adv != "" || !attempted, "attempt %d: expected budget-canceled attempt, got adv=%q attempted=%v", i, adv, attempted)
 		}
@@ -620,7 +621,7 @@ func TestDriftCheckStrictSingleShotJSONParser(t *testing.T) {
 		f.hello.Models.AI = ai.Config{BaseURL: srv.URL, APIKey: "test-key", Model: "triage-fast"}
 		f.mu.Unlock()
 
-		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted := evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		failSupervisionIf(t, adv != "" || !attempted, "expected fail-open attempt, got adv=%q attempted=%v", adv, attempted)
 		requireSupervisionEqual(t, httpHits.Load(), 1, "expected strictly single-shot (1 HTTP call, zero implicit 2x retry), got %d")
 
@@ -634,7 +635,7 @@ func TestDriftCheckStrictSingleShotJSONParser(t *testing.T) {
 				}, nil
 			},
 		}
-		adv, attempted = evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle}, superviseSignal{Todo: todo.ID, Kind: sigIdle})
+		adv, attempted = evalDrift(s, ctx, "lead1", prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle}, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle})
 		failSupervisionIf(t, adv != "" || !attempted, "truncated reply must fail open, got adv=%q attempted=%v", adv, attempted)
 	})
 }
@@ -660,8 +661,8 @@ func TestDriftCheckFailureBackoffAndSharedMultiRecipientBudget(t *testing.T) {
 		})
 		s.driftCheckModel = model
 
-		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: "round"}
-		g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: "round"}
+		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: "round"}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: "round"}
 
 		// Failure 1 -> 2m backoff, checks stays 0.
 		if adv, attempted := evalDrift(s, ctx, "lead1", e, g); adv != "" || !attempted || model.callCount() != 1 {
@@ -744,7 +745,7 @@ func TestDriftCheckFailureBackoffAndSharedMultiRecipientBudget(t *testing.T) {
 				sup.Supervisor = lead
 				cp.Supervision = &sup
 				putTodo(s, cp)
-				s.signal(superviseSignal{Todo: cp.ID, Kind: sigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "stalled"})
+				s.signal(supervisequeue.Signal{Todo: cp.ID, Kind: supervisequeue.SigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "stalled"})
 			}
 		}
 
@@ -765,7 +766,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
-		if ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("quick 10m 0-round task should not trigger drift check, got reason=%q", reason)
 		}
 	})
@@ -780,7 +781,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 				},
 			},
 		}
-		if ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("mostly-parked task (15m active) should not trigger drift check, got reason=%q", reason)
 		}
 	})
@@ -792,7 +793,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 				Supervisor: "lead1", State: todobook.ReviewPending, Round: 0,
 			},
 		}
-		ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now)
+		ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now)
 		failSupervisionIf(t, !ok || reason != "long_active_non_code", "got (%v, %q), want (true, long_active_non_code)", ok, reason)
 	})
 
@@ -805,7 +806,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 				AutoReview: &AutoReview{State: autoFailed, Round: 1, Error: whyNoChange},
 			},
 		}
-		ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now)
+		ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now)
 		failSupervisionIf(t, !ok || reason != "non_code_rework_review", "got (%v, %q), want (true, non_code_rework_review)", ok, reason)
 	})
 
@@ -818,7 +819,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 				AutoReview: &AutoReview{State: autoClean, Round: 1},
 			},
 		}
-		if ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("fresh clean code review on round 1 should skip drift check, got reason=%q", reason)
 		}
 	})
@@ -832,7 +833,7 @@ func TestDriftCheckTriggerThresholds(t *testing.T) {
 					Reviews: []TaskReview{{Verdict: st, At: now.Add(-time.Minute)}},
 				},
 			}
-			if ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: sigIdle}, now); ok {
+			if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle}, now); ok {
 				t.Fatalf("state %q must not trigger drift check, got reason=%q", st, reason)
 			}
 		}
@@ -852,11 +853,11 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 			},
 		}
 		failSupervisionIf(t, isNonCodeOrNoDiffPhase(codeTodo, nil), "StageKind=code without PR must not be misclassified as non_code_phase")
-		if ok, reason := shouldTriggerDriftCheck(codeTodo, nil, superviseSignal{Todo: codeTodo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(codeTodo, nil, supervisequeue.Signal{Todo: codeTodo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("35m StageKind=code task should not trigger before 45m, got reason=%q", reason)
 		}
 		codeTodo.CreatedAt = now.Add(-46 * time.Minute)
-		ok, reason := shouldTriggerDriftCheck(codeTodo, nil, superviseSignal{Todo: codeTodo.ID, Kind: supervisequeue.SigReview}, now)
+		ok, reason := shouldTriggerDriftCheck(codeTodo, nil, supervisequeue.Signal{Todo: codeTodo.ID, Kind: supervisequeue.SigReview}, now)
 		failSupervisionIf(t, !ok || reason != "long_active", "46m StageKind=code task: got (%v, %q), want (true, long_active)", ok, reason)
 	})
 
@@ -869,7 +870,7 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 		}
 		brief := &briefs.TaskBrief{WorkModeNow: assistantwire.WorkModeExecute}
 		failSupervisionIf(t, isNonCodeOrNoDiffPhase(execTodo, brief), "WorkModeExecute without PR must not be misclassified as non_code_phase")
-		if ok, reason := shouldTriggerDriftCheck(execTodo, brief, superviseSignal{Todo: execTodo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(execTodo, brief, supervisequeue.Signal{Todo: execTodo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("35m WorkModeExecute task should not trigger before 45m, got reason=%q", reason)
 		}
 	})
@@ -882,11 +883,11 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 			},
 		}
 		brief := &briefs.TaskBrief{ExpectNow: 60}
-		if ok, reason := shouldTriggerDriftCheck(todo, brief, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(todo, brief, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("50m task with brief.ExpectNow=60 should not trigger yet, got reason=%q", reason)
 		}
 		todo.CreatedAt = now.Add(-61 * time.Minute)
-		if ok, reason := shouldTriggerDriftCheck(todo, brief, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); !ok || reason != "long_active_non_code" {
+		if ok, reason := shouldTriggerDriftCheck(todo, brief, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); !ok || reason != "long_active_non_code" {
 			t.Fatalf("61m task with brief.ExpectNow=60: got (%v, %q), want (true, long_active_non_code)", ok, reason)
 		}
 	})
@@ -904,7 +905,7 @@ func TestDriftCheckCodeStageExpectNowAndParkedReviewExclusion(t *testing.T) {
 			},
 		}
 		requireSupervisionEqual(t, countCurrentStretchReviews(todo), 0, "countCurrentStretchReviews = %d, want 0 (parked entries excluded)")
-		if ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
+		if ok, reason := shouldTriggerDriftCheck(todo, nil, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, now); ok {
 			t.Fatalf("pure parked reviews must not trigger multi_cycle_supervision, got reason=%q", reason)
 		}
 	})
@@ -926,9 +927,9 @@ func TestDriftCheckCooldownDedupCapAndBoundedEviction(t *testing.T) {
 	})
 	s.driftCheckModel = model
 
-	makeEntry := func(last string) (prompts.SuperviseEntry, superviseSignal) {
-		return prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: last},
-			superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: last}
+	makeEntry := func(last string) (prompts.SuperviseEntry, supervisequeue.Signal) {
+		return prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: last},
+			supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: last}
 	}
 
 	// 1st check succeeds.
@@ -989,8 +990,8 @@ func TestDriftCheckCooldownDedupCapAndBoundedEviction(t *testing.T) {
 		extra := todo
 		extra.ID = id
 		putTodo(s, extra)
-		ee := prompts.SuperviseEntry{ID: id, Title: extra.Title, Kind: sigIdle, Last: "round"}
-		gg := superviseSignal{Todo: id, Kind: sigIdle, Detail: "round"}
+		ee := prompts.SuperviseEntry{ID: id, Title: extra.Title, Kind: supervisequeue.SigIdle, Last: "round"}
+		gg := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Detail: "round"}
 		if _, ok := evalDrift(s, ctx, "lead1", ee, gg); !ok {
 			t.Fatalf("expected drift check to run for %s", id)
 		}
@@ -1030,7 +1031,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 			s.driftCheckModel = newTextDriftModel(func(context.Context, string, string) (string, error) {
 				return tc.reply, tc.err
 			})
-			s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "fail@" + tc.name, At: now.Add(-time.Minute), Detail: "stopped"})
+			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "fail@" + tc.name, At: now.Add(-time.Minute), Detail: "stopped"})
 			s.sendDigest(t.Context())
 
 			// Supervision MUST still deliver normally with zero [Drift Check] garbage.
@@ -1052,7 +1053,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 		f.hello.Models = assistantwire.HubModels{} // zero API models configured
 		f.mu.Unlock()
 
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@noconfig", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@noconfig", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(t.Context())
 
 		sent := strings.Join(f.sentTexts("lead1"), "\n")
@@ -1072,7 +1073,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 		if m, ok := s.resolveDriftCheckModel(ctx); ok || m != nil {
 			t.Fatalf("CLI launcher binding must not resolve for direct-API drift check: m=%v ok=%v", m, ok)
 		}
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@cli", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@cli", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(ctx)
 		sent := strings.Join(f.sentTexts("lead1"), "\n")
 		failSupervisionIf(t, !strings.Contains(sent, todo.ID) || strings.Contains(sent, "[Drift Check]"), "CLI launcher binding should fail open without [Drift Check]:\n%s", sent)
@@ -1090,7 +1091,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 			<-ctx.Done()
 			return "", ctx.Err()
 		})
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@timeout", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@timeout", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(t.Context())
 
 		failSupervisionIf(t, !sawDeadline.Load(), "drift check model call must carry a bounded context deadline")
@@ -1104,7 +1105,7 @@ func TestDriftCheckFailOpenAndSanitization(t *testing.T) {
 // switch, round change, reopen, and policy block (keeping tried==true byte-identical), generation
 // token race safety against clearDriftCheck, and all lifecycle clearDriftCheck sites.
 func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T) {
-	queueBusyLeader := func(t *testing.T) (*Service, *fakeHub, Todo, relayMsg, *stubDriftModel) {
+	queueBusyLeader := func(t *testing.T) (*Service, *fakeHub, Todo, relay.Message, *stubDriftModel) {
 		t.Helper()
 		now := time.Now().UTC()
 		s, f, todo := newDriftTestLeaderService(t, now)
@@ -1124,14 +1125,13 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 		})
 		s.driftCheckModel = model
 
-		s.signal(superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "idle@queued", At: now.Add(-time.Minute), Detail: "stopped"})
+		s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "idle@queued", At: now.Add(-time.Minute), Detail: "stopped"})
 		s.sendDigest(ctx)
 		if model.callCount() != 1 {
 			t.Fatalf("expected 1 drift check call when queuing digest, got %d", model.callCount())
 		}
-		s.relays.mu.Lock()
-		q := append([]relayMsg(nil), queueIn(s.relays.st.Queue, "lead1")...)
-		s.relays.mu.Unlock()
+		rs := relayNow(t, s)
+		q := append([]relay.Message(nil), rs.Queue["lead1"]...)
 		if len(q) != 1 || !strings.Contains(q[0].Text, "[Drift Check]") {
 			t.Fatalf("expected 1 queued relay with [Drift Check], got len=%d", len(q))
 		}
@@ -1144,9 +1144,9 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 
 		triedMsg := queuedMsg
 		triedMsg.TriedAt = time.Now().UTC()
-		s.relays.mu.Lock()
-		queueIn(s.relays.st.Queue, "lead1")[0] = triedMsg
-		s.relays.mu.Unlock()
+		editRelay(t, s, func(rs *savedRelay) {
+			rs.Queue["lead1"][0] = triedMsg
+		})
 
 		// Switch policy off model_led — tried message must STILL keep exact byte-identical text!
 		setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Guided(v.Permissions) })
@@ -1166,7 +1166,7 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 		next, stale, keep, _ := s.recheckQueuedDigestDetailed(ctx, "lead1", queuedMsg)
 		failSupervisionIf(t, stale || keep, "untried recheck unexpected state: stale=%v keep=%v", stale, keep)
 		failSupervisionIf(t, strings.Contains(next.Text, "[Drift Check]"), "untried recheck after switching to guided must clear [Drift Check]:\n%s", next.Text)
-		sigs, ok := decodeDigestSignals(next.Signals)
+		sigs, ok := supervisequeue.DecodeSignals[supervisequeue.Signal](next.Signals)
 		failSupervisionIf(t, !ok || len(sigs) != 1 || sigs[0].DriftCheck != "" || sigs[0].DriftCheckRound != 0, "persisted queued signal still has stale DriftCheck: %+v", sigs)
 	})
 
@@ -1216,8 +1216,8 @@ func TestDriftCheckStaleQueuedClearingAndClearSitesAndInFlightRace(t *testing.T)
 			return `{"goal_drift":"minor_drift","goal_note":"Fresh round 3.","failure_loop":false,"loop_note":"","action":"converge","guidance":"Fresh advice for new round."}`, nil
 		})
 
-		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: "work"}
-		g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: "work"}
+		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: "work"}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: "work"}
 
 		firstDone := make(chan string, 1)
 		go func() {
@@ -1327,7 +1327,7 @@ func TestDriftCheckMultiSignalFilteringInSameDigest(t *testing.T) {
 	s, _, todo := newDriftTestLeaderService(t, now)
 	ctx := t.Context()
 
-	// Make todo round=0 and young (10m) so sigIdle does NOT trigger, while sigOverdue DOES trigger.
+	// Make todo round=0 and young (10m) so supervisequeue.SigIdle does NOT trigger, while supervisequeue.SigOverdue DOES trigger.
 	todo.CreatedAt = now.Add(-10 * time.Minute)
 	todo.Supervision.Round = 0
 	todo.Supervision.StalledReworkRounds = 0
@@ -1340,14 +1340,14 @@ func TestDriftCheckMultiSignalFilteringInSameDigest(t *testing.T) {
 	})
 	s.driftCheckModel = model
 
-	// 1. Non-triggering sigIdle followed by triggering sigOverdue on the SAME todo -> sigIdle must NOT block sigOverdue!
+	// 1. Non-triggering supervisequeue.SigIdle followed by triggering supervisequeue.SigOverdue on the SAME todo -> supervisequeue.SigIdle must NOT block supervisequeue.SigOverdue!
 	entries := []prompts.SuperviseEntry{
-		{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: "paused briefly"},
-		{ID: todo.ID, Title: todo.Title, Kind: sigOverdue, Minutes: 40},
+		{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: "paused briefly"},
+		{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigOverdue, Minutes: 40},
 	}
-	kept := []superviseSignal{
-		{Todo: todo.ID, Kind: sigIdle, Detail: "paused briefly"},
-		{Todo: todo.ID, Kind: sigOverdue, Minutes: 40},
+	kept := []supervisequeue.Signal{
+		{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: "paused briefly"},
+		{Todo: todo.ID, Kind: supervisequeue.SigOverdue, Minutes: 40},
 	}
 	s.attachDriftChecks(ctx, s.settings(ctx), "lead1", entries, kept)
 
@@ -1361,12 +1361,12 @@ func TestDriftCheckMultiSignalFilteringInSameDigest(t *testing.T) {
 	// 2. Todo that ALREADY carries DriftCheck on signal 0 must skip re-checking signal 1.
 	s.clearDriftCheck(todo.ID)
 	entries2 := []prompts.SuperviseEntry{
-		{ID: todo.ID, Title: todo.Title, Kind: sigOverdue, DriftCheck: "[Drift Check] existing"},
-		{ID: todo.ID, Title: todo.Title, Kind: sigTimedOut},
+		{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigOverdue, DriftCheck: "[Drift Check] existing"},
+		{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigTimedOut},
 	}
-	kept2 := []superviseSignal{
-		{Todo: todo.ID, Kind: sigOverdue, DriftCheck: "[Drift Check] existing"},
-		{Todo: todo.ID, Kind: sigTimedOut},
+	kept2 := []supervisequeue.Signal{
+		{Todo: todo.ID, Kind: supervisequeue.SigOverdue, DriftCheck: "[Drift Check] existing"},
+		{Todo: todo.ID, Kind: supervisequeue.SigTimedOut},
 	}
 	s.attachDriftChecks(ctx, s.settings(ctx), "lead1", entries2, kept2)
 	if model.callCount() != 1 {
@@ -1403,8 +1403,8 @@ func TestDriftCheckIntegratesWithPurposeCircuitBreaker(t *testing.T) {
 		if i > 0 {
 			curNow = curNow.Add(3 * time.Minute) // advance past 2m failure backoff
 		}
-		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: fmt.Sprintf("fail %d", i)}
-		g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: fmt.Sprintf("fail %d", i)}
+		e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: fmt.Sprintf("fail %d", i)}
+		g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: fmt.Sprintf("fail %d", i)}
 		adv, attempted := evalDrift(s, ctx, "lead1", e, g)
 		failSupervisionIf(t, adv != "" || !attempted, "attempt %d: expected fail-open attempt, got adv=%q attempted=%v", i, adv, attempted)
 	}
@@ -1438,13 +1438,13 @@ func TestDriftCheckPerDigestCapSkipsBelowThresholdWithoutStarvingEligible(t *tes
 		sup.Reviews = nil
 		fast.Supervision = &sup
 		putTodo(s, fast)
-		s.signal(superviseSignal{Todo: fast.ID, Kind: sigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "quick stop"})
+		s.signal(supervisequeue.Signal{Todo: fast.ID, Kind: supervisequeue.SigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "quick stop"})
 	}
 	for i := 1; i <= 4; i++ {
 		elig := baseTodo
 		elig.ID = fmt.Sprintf("todo_elig_%d", i)
 		putTodo(s, elig)
-		s.signal(superviseSignal{Todo: elig.ID, Kind: sigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "stalled stop"})
+		s.signal(supervisequeue.Signal{Todo: elig.ID, Kind: supervisequeue.SigIdle, Key: "k", At: now.Add(-time.Minute), Detail: "stalled stop"})
 	}
 
 	s.sendDigest(ctx)
@@ -1474,8 +1474,8 @@ func TestDriftCheckConcurrencyRaceSafety(t *testing.T) {
 		return `{"goal_drift":"off_track","goal_note":"Drifted.","failure_loop":false,"loop_note":"","action":"pivot","guidance":"Refocus immediately."}`, nil
 	})
 
-	e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: sigIdle, Last: "same work"}
-	g := superviseSignal{Todo: todo.ID, Kind: sigIdle, Detail: "same work"}
+	e := prompts.SuperviseEntry{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: "same work"}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigIdle, Detail: "same work"}
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -1513,8 +1513,8 @@ func TestDriftCheckConcurrencyRaceSafety(t *testing.T) {
 		id := fmt.Sprintf("todo_race_%d", i)
 		go func(idx int, todoID string) {
 			defer wg.Done()
-			ee := prompts.SuperviseEntry{ID: todoID, Title: todo.Title, Kind: sigIdle, Last: fmt.Sprintf("r%d", idx)}
-			gg := superviseSignal{Todo: todoID, Kind: sigIdle, Detail: fmt.Sprintf("r%d", idx)}
+			ee := prompts.SuperviseEntry{ID: todoID, Title: todo.Title, Kind: supervisequeue.SigIdle, Last: fmt.Sprintf("r%d", idx)}
+			gg := supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigIdle, Detail: fmt.Sprintf("r%d", idx)}
 			evalDrift(s, ctx, "lead1", ee, gg)
 			if idx%5 == 0 {
 				s.clearDriftCheck(todoID)

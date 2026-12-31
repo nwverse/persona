@@ -7286,9 +7286,9 @@ Once the built-in is removed, hubs without the extension have no Telegram connec
 
 ## GitHub: from hub to extension (#2830)
 
-The built-in GitHub connector and the signed official package now run the same standard program
-(`server/extensions/github`, #31852). An upgrade or rollback stops and drains the current program
-before starting the next one. Disabling the module or the installation leaves the connector stopped.
+The GitHub connector runs as the signed official standalone package (`extensions/github`, #31852, #51770).
+An upgrade or rollback stops and drains the current program before starting the next one. Disabling the
+module or the installation leaves the connector stopped.
 See [Core and modules](../architecture/core-and-modules.md) for the build tags and registration.
 
 The Manager owns the selected source (`github_auth`) and the existing

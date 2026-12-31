@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -121,7 +122,7 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		h.toFullWanting(proto.FeatureAgentStartHold, out)
 		return
 	case "inbox": // before the apps hear it: the list they ask for then is fetched afresh (inbox_answers.go)
-		h.inboxAnswers.changed(from)
+		h.listReads.InboxChanged(from)
 	case string(assistantwire.FeedItemChanged):
 		var feed assistantwire.FeedEvent
 		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&
@@ -151,7 +152,7 @@ func (h *Hub) deliverBroadcastGap(parent context.Context, from string, dropped i
 		h.logf("bus: [%s] ws.broadcast queue overflowed: dropped=%d; rotating event stream for resync", from, dropped)
 	}
 	if inboxInv {
-		h.inboxAnswers.changed(from)
+		h.listReads.InboxChanged(from)
 	}
 	if healthInv && h.live != nil {
 		if owner, ok := h.defaultOwnerForBroadcast(parent); ok && from == owner {
@@ -535,7 +536,7 @@ func readsBusReply(w http.ResponseWriter, r *http.Request) bool {
 	}
 	for {
 		switch x := w.(type) {
-		case *bufferedWriter, *clientOpWriter, *keptRecorder, *bufferedResponse:
+		case *lists.Buffer, *clientOpWriter, *keptRecorder, *bufferedResponse:
 			return true
 		case interface{ Unwrap() http.ResponseWriter }:
 			w = x.Unwrap()
@@ -667,7 +668,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	// Invalidate both sides of a write so readers cannot retain an in-flight result.
 	changes := r.Method != http.MethodGet && r.Method != http.MethodHead
 	if changes {
-		h.inboxAnswers.changed(id)
+		h.listReads.InboxChanged(id)
 	}
 	started := time.Now()
 	var res assistantwire.HTTPResponse
@@ -678,7 +679,7 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		err = h.callBufferedHTTP(ctx, id, r.Pattern, req, legacy, &res)
 	}
 	if changes {
-		h.inboxAnswers.changed(id)
+		h.listReads.InboxChanged(id)
 	}
 	if bodyErr != nil {
 		writeBodyErr(w, bodyErr, bodyErr)
@@ -728,8 +729,8 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if readReply || !acceptsClientGzip {
 		if err := decodeBusReplyGzip(&res, replyHeader); err != nil {
 			bus.LogInvalidReply(ctx, h.logf, started)
-			if capture, ok := w.(*bufferedWriter); ok {
-				capture.busDecodeFailed = true
+			if capture, ok := w.(*lists.Buffer); ok {
+				capture.DecodeFailed()
 			}
 			writeErr(w, http.StatusBadGateway, fmt.Errorf("decode manager gzip response: %w", err))
 			return
@@ -762,11 +763,11 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		res.Body = localizedDeploymentError(h.requestLang(r), res.Body)
 	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/inbox") || strings.HasPrefix(r.URL.Path, "/api/v1/translate") {
-		if raw := inboxListRawOf(r); raw != nil && res.Status < http.StatusMultipleChoices {
-			raw.kept = true // an inbox list: localized item by item as it is merged (inbox_forms.go)
-		} else if localized := i18n.InboxJSON(h.requestLang(r), res.Body); !bytes.Equal(localized, res.Body) {
-			res.Body = localized
-			w.Header().Del("Content-Length")
+		if !lists.KeepInboxRaw(r, res.Status) {
+			if localized := i18n.InboxJSON(h.requestLang(r), res.Body); !bytes.Equal(localized, res.Body) {
+				res.Body = localized
+				w.Header().Del("Content-Length")
+			}
 		}
 	}
 	if op, ok := w.(*clientOpWriter); ok {
@@ -801,7 +802,7 @@ func (h *Hub) relayConversationWriter(w http.ResponseWriter, r *http.Request, ow
 	for _, m := range machines {
 		if m != nil && h.machineOwner(m.cfg.ID) == owner {
 			if _, known := m.session(sid); known {
-				return conversationWriter(w, m, sid)
+				return m.conversations.Writer(w, sid, m.conversationDeleted)
 			}
 		}
 	}

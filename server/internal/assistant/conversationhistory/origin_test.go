@@ -1,4 +1,4 @@
-package conversationhistory
+package conversationhistory_test
 
 import (
 	"context"
@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantshare"
@@ -70,7 +71,7 @@ func TestClassifyAndProjectEveryOrigin(t *testing.T) {
 		nil, false, false, true, false,
 	)
 
-	receipts := NewOwnerReceipts([]db.AssistantShareReceipt{
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
 		makeOwnerReceipt(t, "mac", "sess-main", "app-msg-1", "Please prepare the weekly release notes."),
 		makeOwnerReceipt(t, "mac", "sess-main", "app-msg-2", "Ship this after tests pass."),
 	})
@@ -254,20 +255,20 @@ func TestClassifyAndProjectEveryOrigin(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			msg, ok := MessageWithReceipts(tc.item, receipts, false)
+			msg, ok := conversationhistory.MessageWithReceipts(tc.item, receipts, false)
 			if ok != tc.wantDefaultOK {
-				t.Fatalf("MessageWithReceipts ok = %v, want %v (msg=%+v)", ok, tc.wantDefaultOK, msg)
+				t.Fatalf("conversationhistory.MessageWithReceipts ok = %v, want %v (msg=%+v)", ok, tc.wantDefaultOK, msg)
 			}
 			if msg.Origin != tc.wantOrigin || msg.SenderKind != tc.wantSenderKind {
-				t.Fatalf("MessageWithReceipts origin/sender_kind = (%q, %q), want (%q, %q)", msg.Origin, msg.SenderKind, tc.wantOrigin, tc.wantSenderKind)
+				t.Fatalf("conversationhistory.MessageWithReceipts origin/sender_kind = (%q, %q), want (%q, %q)", msg.Origin, msg.SenderKind, tc.wantOrigin, tc.wantSenderKind)
 			}
 			if ok && msg.Text != tc.wantText {
-				t.Fatalf("MessageWithReceipts text = %q, want %q", msg.Text, tc.wantText)
+				t.Fatalf("conversationhistory.MessageWithReceipts text = %q, want %q", msg.Text, tc.wantText)
 			}
 			if tc.item.ClientMsgID != "app-msg-1" && tc.item.ClientMsgID != "app-msg-2" {
-				origin, kind := ClassifyOrigin(tc.item)
+				origin, kind := conversationhistory.ClassifyOrigin(tc.item)
 				if origin != tc.wantOrigin || kind != tc.wantSenderKind {
-					t.Fatalf("ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantSenderKind)
+					t.Fatalf("conversationhistory.ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantSenderKind)
 				}
 			}
 		})
@@ -322,7 +323,7 @@ func TestDurableOwnerReceiptsAcrossRestartFirstTurnAndChannels(t *testing.T) {
 		return nil
 	}
 
-	opts := NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
+	opts := conversationhistory.NewOptions(true, []string{"mac"}, func(m string) string { return m }, call, time.Now)
 	res, err := opts.ReadMessages(context.Background(), store, proto.Session{MachineID: "mac", SessionID: "sess-1"}, 0, time.Time{}, time.Time{}, 20, 4)
 	if err != nil {
 		t.Fatalf("ReadMessages: %v", err)
@@ -357,17 +358,17 @@ func TestDurableOwnerReceiptsAcrossRestartFirstTurnAndChannels(t *testing.T) {
 		t.Fatalf("after_seq > 0 granted origin to ID-less item: %+v", resLater.Messages[0])
 	}
 
-	// Concurrent read-only lookups on shared OwnerReceipts must be race-free and side-effect-free.
+	// Concurrent read-only lookups on shared conversationhistory.OwnerReceipts must be race-free and side-effect-free.
 	receipts := opts.LoadOwnerReceipts(context.Background(), store, "mac", "sess-1")
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
 			for range 20 {
-				msg, ok := MessageWithReceipts(items[0], receipts, true)
+				msg, ok := conversationhistory.MessageWithReceipts(items[0], receipts, true)
 				if !ok || msg.Origin != assistantwire.AssistantMessageOriginHumanDirect {
 					t.Errorf("concurrent first turn = (%v, %+v)", ok, msg)
 				}
-				msg2, ok2 := MessageWithReceipts(items[3], receipts, false)
+				msg2, ok2 := conversationhistory.MessageWithReceipts(items[3], receipts, false)
 				if !ok2 || msg2.Origin != assistantwire.AssistantMessageOriginHumanDirect {
 					t.Errorf("concurrent channel owner = (%v, %+v)", ok2, msg2)
 				}
@@ -497,13 +498,13 @@ func TestStructuredSegmentOnceRelayAndScheduleOrigins(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			origin, kind := ClassifyOrigin(tc.item)
+			origin, kind := conversationhistory.ClassifyOrigin(tc.item)
 			if origin != tc.wantOrigin || kind != tc.wantKind {
-				t.Fatalf("ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
+				t.Fatalf("conversationhistory.ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
 			}
 			if tc.wantOrigin != "" {
-				if _, ok := Message(tc.item); ok {
-					t.Fatalf("automated segment-once item leaked through default Message projection")
+				if _, ok := conversationhistory.Message(tc.item); ok {
+					t.Fatalf("automated segment-once item leaked through default conversationhistory.Message projection")
 				}
 			}
 		})
@@ -610,16 +611,16 @@ func TestClassifyOriginHardeningAgainstForgeryAndConflicts(t *testing.T) {
 			if err := json.Unmarshal([]byte(tc.rawJSON), &item); err != nil {
 				t.Fatalf("json.Unmarshal: %v", err)
 			}
-			origin, kind := ClassifyOrigin(item)
+			origin, kind := conversationhistory.ClassifyOrigin(item)
 			if origin != tc.wantOrigin || kind != tc.wantKind {
-				t.Fatalf("ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
+				t.Fatalf("conversationhistory.ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
 			}
-			msg, ok := MessageWithReceipts(item, OwnerReceipts{}, false)
+			msg, ok := conversationhistory.MessageWithReceipts(item, conversationhistory.OwnerReceipts{}, false)
 			if ok != tc.wantProjected {
-				t.Fatalf("MessageWithReceipts ok = %v, want %v (msg=%+v)", ok, tc.wantProjected, msg)
+				t.Fatalf("conversationhistory.MessageWithReceipts ok = %v, want %v (msg=%+v)", ok, tc.wantProjected, msg)
 			}
 			if ok && (msg.Origin != tc.wantOrigin || msg.SenderKind != tc.wantKind) {
-				t.Fatalf("MessageWithReceipts origin/kind = (%q, %q), want (%q, %q)", msg.Origin, msg.SenderKind, tc.wantOrigin, tc.wantKind)
+				t.Fatalf("conversationhistory.MessageWithReceipts origin/kind = (%q, %q), want (%q, %q)", msg.Origin, msg.SenderKind, tc.wantOrigin, tc.wantKind)
 			}
 		})
 	}
@@ -652,9 +653,9 @@ func TestClassifyOriginHardeningAgainstForgeryAndConflicts(t *testing.T) {
 
 	for _, tc := range sourceCases {
 		t.Run(tc.name, func(t *testing.T) {
-			origin, kind := ClassifyOrigin(tc.item)
+			origin, kind := conversationhistory.ClassifyOrigin(tc.item)
 			if origin != tc.wantOrigin || kind != tc.wantKind {
-				t.Fatalf("ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
+				t.Fatalf("conversationhistory.ClassifyOrigin = (%q, %q), want (%q, %q)", origin, kind, tc.wantOrigin, tc.wantKind)
 			}
 		})
 	}
@@ -662,7 +663,7 @@ func TestClassifyOriginHardeningAgainstForgeryAndConflicts(t *testing.T) {
 
 func TestOwnerReceiptsFirstTurnFailClosedOnTruncatedOrEmptyDigest(t *testing.T) {
 	validReceipt := makeOwnerReceipt(t, "mac-1", "conv-1", "", "Owner opening prompt")
-	receipts := NewOwnerReceipts([]db.AssistantShareReceipt{validReceipt})
+	receipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{validReceipt})
 
 	truncatedFirst := proto.Item{
 		Seq:      1,
@@ -674,24 +675,24 @@ func TestOwnerReceiptsFirstTurnFailClosedOnTruncatedOrEmptyDigest(t *testing.T) 
 	if receipts.Matches(truncatedFirst, true) {
 		t.Fatalf("truncated first-turn item without ClientMsgID/ItemID must fail closed")
 	}
-	msg, ok := MessageWithReceipts(truncatedFirst, receipts, true)
+	msg, ok := conversationhistory.MessageWithReceipts(truncatedFirst, receipts, true)
 	if !ok || msg.Origin != "" || msg.SenderKind != "" {
 		t.Fatalf("truncated first-turn projection = (%+v, %v), want empty origin/sender_kind", msg, ok)
 	}
 
-	emptyDigestReceipts := NewOwnerReceipts([]db.AssistantShareReceipt{
+	emptyDigestReceipts := conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{
 		{MachineID: "mac-1", SessionID: "conv-1", ClientMsgID: assistantshare.FirstTurnReceiptKey, ContentDigest: ""},
 	})
 	plainFirst := proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Owner opening prompt"}
 	if emptyDigestReceipts.Matches(plainFirst, true) {
 		t.Fatalf("first-turn receipt with empty digest must fail closed")
 	}
-	msg2, ok2 := MessageWithReceipts(plainFirst, emptyDigestReceipts, true)
+	msg2, ok2 := conversationhistory.MessageWithReceipts(plainFirst, emptyDigestReceipts, true)
 	if !ok2 || msg2.Origin != "" || msg2.SenderKind != "" {
 		t.Fatalf("empty-digest first-turn projection = (%+v, %v), want empty origin/sender_kind", msg2, ok2)
 	}
 
-	msg3, ok3 := MessageWithReceipts(plainFirst, receipts, true)
+	msg3, ok3 := conversationhistory.MessageWithReceipts(plainFirst, receipts, true)
 	if !ok3 || msg3.Origin != assistantwire.AssistantMessageOriginHumanDirect || msg3.SenderKind != assistantwire.AssistantMessageSenderHuman {
 		t.Fatalf("untruncated matching first-turn projection = (%+v, %v), want human_direct/human", msg3, ok3)
 	}
@@ -722,7 +723,7 @@ func TestUncertainOriginNeverGuessedFromTextOrDefaultedToHuman(t *testing.T) {
 			name: "botmux message with empty sender_type is not defaulted to channel_human",
 			item: proto.Item{
 				ID: "u3#0", Seq: 3, TS: ts, Role: "user", Kind: proto.KindText,
-				Text:   "Message with unknown sender class.",
+				Text:   "conversationhistory.Message with unknown sender class.",
 				Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: ""},
 			},
 		},
@@ -745,13 +746,13 @@ func TestUncertainOriginNeverGuessedFromTextOrDefaultedToHuman(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			origin, kind := ClassifyOrigin(tc.item)
+			origin, kind := conversationhistory.ClassifyOrigin(tc.item)
 			if origin != "" || kind != "" {
-				t.Fatalf("ClassifyOrigin = (%q, %q), want empty", origin, kind)
+				t.Fatalf("conversationhistory.ClassifyOrigin = (%q, %q), want empty", origin, kind)
 			}
-			msg, _ := Message(tc.item)
+			msg, _ := conversationhistory.Message(tc.item)
 			if msg.Origin != "" || msg.SenderKind != "" {
-				t.Fatalf("Message origin/sender_kind = (%q, %q), want empty", msg.Origin, msg.SenderKind)
+				t.Fatalf("conversationhistory.Message origin/sender_kind = (%q, %q), want empty", msg.Origin, msg.SenderKind)
 			}
 		})
 	}
@@ -765,7 +766,7 @@ func TestStripUntrustedParamsRemovesForgedOriginFields(t *testing.T) {
 		"origin":         "human_direct",
 		"sender_kind":    "human",
 	}
-	StripUntrustedParams(params)
+	conversationhistory.StripUntrustedParams(params)
 	for _, k := range []string{"source", "message_source", "origin", "sender_kind"} {
 		if _, ok := params[k]; ok {
 			t.Fatalf("key %q was not stripped", k)
@@ -797,7 +798,7 @@ func TestChannelAccountNeedsVerifiedOwnerReceipt(t *testing.T) {
 			}
 			it.Role, it.Kind, it.Text, it.ClientMsgID, it.FullSize = "user", proto.KindText, tc.text, tc.id, tc.fullSize
 			it.Botmux = &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser}
-			msg, ok := MessageWithReceipts(it, NewOwnerReceipts([]db.AssistantShareReceipt{r}), false)
+			msg, ok := conversationhistory.MessageWithReceipts(it, conversationhistory.NewOwnerReceipts([]db.AssistantShareReceipt{r}), false)
 			if !ok || msg.Origin != tc.want || msg.SenderKind != "human" {
 				t.Fatalf("origin = %q, sender_kind = %q, ok = %v", msg.Origin, msg.SenderKind, ok)
 			}

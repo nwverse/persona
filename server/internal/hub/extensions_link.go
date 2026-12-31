@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -285,15 +286,8 @@ func (h *Hub) features() []string {
 		}
 	}
 	out = append(out, h.assistantStartServiceTierFeatures()...)
-	out = append(out, h.todoViewFeatures()...)
-	out = append(out, h.todoRevisionFeatures()...)
-	out = append(out, h.todoListNotesFeatures()...)
-	out = append(out, h.todoRelatedConversationFeatures()...)
-	out = append(out, h.todoDecisionLaterFeatures()...)
-	out = append(out, h.todoAsksFeatures()...)
-	out = append(out, h.todoTimelineFeatures()...)
-	out = append(out, h.todoImageFeatures()...)
-	out = append(out, h.allManagersFeature(assistantwire.CapabilityPlanPermissionPreview, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)...)
+	reader := h.lists()
+	out = append(out, lists.Features(reader)...)
 	out = append(out, h.previewOriginFeatures()...)
 	out = append(out, h.sandboxOriginFeatures()...)
 	// The assistant's card interfaces, always on (docs/assistant/assistant-views.md, #5509): assistant_views is declarative
@@ -317,7 +311,7 @@ func (h *Hub) features() []string {
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentSessionVisibility, featureAgentAutoname,
-			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
+			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, assistantwire.CapabilityTodoView, assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoPlaces, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
 		out = taskcaps.AppendIfMissing(out, f)
@@ -526,7 +520,7 @@ func (h *Hub) extensionRoutesRelayed(api *http.ServeMux) {
 	for pattern, key := range mergedLists {
 		if p, ok := strings.CutPrefix(pattern, "GET "); ok && slices.Contains(extwire.Routes, p) {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				h.mergeList(w, r, key, func(w http.ResponseWriter, r *http.Request, id string) { h.relayTo(w, r, false, id) })
+				h.lists().Merge(w, r, key, func(w http.ResponseWriter, r *http.Request, id string) { h.relayTo(w, r, false, id) })
 			})
 		}
 	}
@@ -562,7 +556,7 @@ func (h *Hub) extensionAPIs(next http.Handler, mux *http.ServeMux) http.Handler 
 			return
 		}
 		seg, under, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/"), "/")
-		named, namedErr := impliedManager(r)
+		named, namedErr := h.managerSelector().Implied(r)
 		var ownerID string
 		var api *extwire.APIPrefix
 		recordingNative := false
@@ -782,7 +776,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	// What may change the manager's inbox, as in relayHTTP: before it goes, and when it is answered (inbox_answers.go).
 	changes := r.Method != http.MethodGet && r.Method != http.MethodHead
 	if changes {
-		h.inboxAnswers.changed(id)
+		h.listReads.InboxChanged(id)
 	}
 	pool := h.relayPool(id)
 	defer pool.settle()
@@ -824,7 +818,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		},
 		ModifyResponse: func(res *http.Response) error {
 			if changes {
-				h.inboxAnswers.changed(id)
+				h.listReads.InboxChanged(id)
 			}
 			if isComponent {
 				sanitizeComponentResponse(res)
@@ -844,7 +838,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 		FlushInterval: -1,
 		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			if changes {
-				h.inboxAnswers.changed(id)
+				h.listReads.InboxChanged(id)
 			}
 			if errors.Is(origCtx.Err(), context.Canceled) {
 				w.WriteHeader(statusClientClosedRequest)
@@ -1044,7 +1038,7 @@ func (h *Hub) authorizeExtension(ctx context.Context, tok string, r *http.Reques
 	sure = true
 	asked := time.Now()
 	query := extwire.Authorize{Hash: hashToken(tok), Pattern: pattern, Method: method, Path: path}
-	for _, id := range h.listManagers(ctx) {
+	for _, id := range h.lists().Managers(ctx) {
 		c := h.busConnOf(id)
 		if c == nil { // the default manager, listed first, may be off the bus
 			continue
