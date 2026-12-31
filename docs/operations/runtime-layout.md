@@ -3,10 +3,12 @@
 This reference is for operators recovering a Hub after a Web Development upgrade and contributors who add runtime
 files. The runtime home defaults to `~/.persona/` and can be set with `PERSONA_HOME`. A Hub, a local Manager, a
 resident Node, and Persona Link can share that home. An independently installed Manager or Node can use its own
-home. Nodes can optionally set `PERSONA_WORK_DIR` to relocate only the large managed subtrees (`scratch/`,
-`task-workspaces/`, and `repos/`) to a separate real directory while keeping credentials, configuration, and
-lightweight state under the runtime home. Existing non-empty `task-workspaces/` or `repos/` directories stay in
-place until an operator stops the node and moves them manually. See the [runtime and configuration settings](config.md) and the
+home. Nodes can optionally set `PERSONA_WORK_DIR` or configure `<state>/work-dir.json` (mode `0600`, marking the
+chosen folder with `.persona-work-root`, mode `0600`; takes effect on the next node restart) to relocate only the
+large managed subtrees (`scratch/`, `task-workspaces/`, and `repos/`) to a separate real directory while keeping
+credentials, configuration, and lightweight state under the runtime home. `PERSONA_WORK_DIR` takes precedence over
+`work-dir.json`. Existing non-empty `task-workspaces/` or `repos/` directories stay in place until an operator
+stops the node and moves them manually. See the [runtime and configuration settings](config.md) and the
 [runtime home resolver](../../server/internal/identity/paths.go).
 
 To move one assistant's preferences, open work and knowledge to another Hub, use a
@@ -28,7 +30,7 @@ older version can still use.
 
 | Path | Owner or source | Hub-version-coupled | Upgrade backup | Purpose |
 | --- | --- | --- | --- | --- |
-| `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. A web deploy also leaves the previous build's hashed assets in it, listed by `.assets-own` ([web-swap.sh](../../scripts/deploy/web-swap.sh)). |
+| `web/` | [Hub](../../server/internal/hub/web.go) | Yes | Yes | Active Web override for the installed Hub. A web deploy also keeps recent distinct prior builds' hashed assets in it, listed by `.assets-own` and `assets/.assets-keep` ([web-swap.sh](../../scripts/deploy/web-swap.sh)). |
 | `hub.json` | [Hub](../../server/internal/hub/config.go) | Yes | Yes | Hub configuration and credentials used by database and settings migrations. |
 | `secret.key` | [Hub](../../server/internal/hub/secretkey.go) | Yes | Yes | Encryption key for secrets in the Hub database dump. |
 | `secret.key.prev` | [Manager key rotation](../../server/internal/assistant/models/keyrotate.go) | Yes | Yes | Fallback keys still needed to open secrets during rotation. |
@@ -205,7 +207,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `sessions.json` | [Node session ledger](../../server/internal/node/node.go) | No | No | Old Node session ledger migrated by the Node. |
 | `sessions.json.migrated` | [Node session ledger](../../server/internal/node/node.go) | No | No | Retained preimage of the old Node session ledger. |
 | `task-instructions/` | [Node task execution](../../server/internal/node/task_instructions.go) | No | No | Node-local instructions materialized for an Agent task. |
-| `scratch/` | [Node workspaces](../../server/internal/node/workspace_scratch.go) | No | No | Node-managed scratch workspaces have their own lifecycle. |
+| `scratch/` | [Node workspaces](../../server/internal/node/taskworkspace/local/managed_workspace.go) | No | No | Node-managed scratch workspaces have their own lifecycle. |
 | `space-work/` | [Node Space task workspaces](../../server/internal/node/workspace_space.go) | No | No | Node-managed Space task execution directories, sibling to `tracks/`, with their own ownership receipts and lifecycle. |
 | `worktrees/` | [Node and terminal engines](../../server/internal/node/machineops/probe/storage.go) | No | No | Git worktrees stored under the runtime by a terminal or Node setup. |
 | `guest-meeting/` | [Node meeting guests](../../server/internal/node/assistant_guest.go) | No | No | Node-local work directories for short-lived meeting guests. |
