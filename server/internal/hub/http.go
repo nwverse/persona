@@ -953,20 +953,20 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	query := r.URL.Query()
-	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
-	var preview int
-	if query.Has("preview") {
-		preview = atoi(query.Get("preview"))
-		if preview <= 0 || preview > proto.ThumbMax {
-			writeErr(w, http.StatusBadRequest, errors.New("invalid image preview size"))
-			return
-		}
-		params["preview"] = preview
+	sid, iid := r.PathValue("sid"), r.PathValue("iid")
+	params, preview, err := sessioncache.SessionImageParams(sid, iid, query)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	var img proto.Image
-	if err := m.call(ctx, "session.image", params, &img); err != nil {
+	key, session := m.cacheSession(sid)
+	img, err := h.sessionCache.ReadImage(ctx, key, session, iid, preview, func(callCtx context.Context) (proto.Image, error) {
+		var got proto.Image
+		return got, m.call(callCtx, "session.image", params, &got)
+	})
+	if err != nil {
 		callErr(w, r, err)
 		return
 	}
