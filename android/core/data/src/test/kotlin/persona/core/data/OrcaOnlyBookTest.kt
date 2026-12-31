@@ -143,6 +143,11 @@ class OrcaOnlyBookTest {
         assertEquals(emptySet<BotRef>() to setOf(loose), book.state.bots to book.state.chats)
         book.read(row(blocked = true))
         assertEquals("its other chats are known as well", setOf(home, side, loose), book.state.chats)
+        // The bot is free again and its main chat, which was only held with it, says that it is blocked by itself: the bot's row does not open it.
+        book.listed(emptyMap()); book.read(row(blocked = false))
+        book.found(home, marked, book.ask())
+        book.read(row(blocked = false, chat = "home"))
+        assertTrue(home in book.state.chats)
     }
 
     @Test fun aSlowAnswerFromBeforeTheBlockFreesNothing() {
