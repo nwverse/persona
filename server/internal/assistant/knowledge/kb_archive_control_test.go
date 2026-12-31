@@ -333,7 +333,9 @@ func TestArchiveControlDoesNotBlockForegroundOrScheduling(t *testing.T) {
 			l.due = l.name == "archive" || l.name == "chat-compression"
 		}
 		lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool { return running < 2 },
-			func(l *Lane) { c.RunLane(ctx, e, l) })
+			// Run the lane body directly: RunLane also checks the purge ledger and
+			// model statistics, which are unrelated to this lock-isolation test.
+			func(l *Lane) { l.run(ctx, e) })
 		for range 2 {
 			select {
 			case l := <-lanes.done:
@@ -344,7 +346,7 @@ func TestArchiveControlDoesNotBlockForegroundOrScheduling(t *testing.T) {
 			}
 		}
 		if chat, ok := e.Store.Chat(kb.ChatID("example", "room")); !ok || chat.Messages != 1 || c.kb.passed {
-			done <- fmt.Errorf("connector ingestion or startup state: %+v, passed=%v", chat, c.kb.passed)
+			done <- fmt.Errorf("connector ingestion or startup state: ok=%v chat=%+v passed=%v", ok, chat, c.kb.passed)
 			return
 		}
 		for _, tc := range []struct {
