@@ -165,6 +165,113 @@ pub fn tail(items: &[Arc<Item>]) -> &[Arc<Item>] {
     &items[start..]
 }
 
+/// Raw records cannot be redacted and reserialized without altering repeated keys. Decline a whole candidate
+/// instead of making a gap or persisting a private extension view. Only the disk path uses this check.
+pub fn may_persist(window: &[Arc<Item>]) -> bool {
+    window.iter().all(|item| {
+        let raw = item.json();
+        // Check all copies (including escaped keys), not just the one the renderer sees. Older positional
+        // records have no text or tool views outside their optional fold.
+        if !raw.contains("\\u") && !raw.contains("tool_views") && !raw.contains("```") && !raw.contains("~~~") {
+            return true;
+        }
+        if raw.starts_with('[') {
+            return public_view(raw, 0);
+        }
+        all_fields(raw, |name, value| match name {
+            "tool_views" | "fold" => public_view(value, 0),
+            "text" if item.role == "assistant" && value.starts_with('"') => {
+                serde_json::from_str::<String>(value).is_ok_and(|text| public_cards(&text))
+            }
+            _ => true,
+        })
+    })
+}
+
+/// Visit every key, including repeats, without constructing a last-value-wins JSON object.
+fn all_fields(raw: &str, allowed: impl Fn(&str, &str) -> bool) -> bool {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    struct Check<F>(F);
+    impl<'de, F: Fn(&str, &str) -> bool> Visitor<'de> for Check<F> {
+        type Value = bool;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a cacheable object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+            while let Some((key, value)) = map.next_entry::<String, &serde_json::value::RawValue>()? {
+                if !(self.0)(&key, value.get()) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+    }
+    serde_json::Deserializer::from_str(raw)
+        .deserialize_map(Check(allowed))
+        .unwrap_or(false)
+}
+
+/// The input is one validated JSON value. Do not recurse unboundedly on opaque host data.
+fn public_view(raw: &str, depth: u8) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match raw.as_bytes().first() {
+        Some(b'[') => serde_json::from_str::<Vec<&serde_json::value::RawValue>>(raw)
+            .is_ok_and(|list| list.iter().all(|v| public_view(v.get(), depth + 1))),
+        Some(b'{') => all_fields(raw, |name, value| {
+            if name == "no_cache" && value == "true" {
+                return false;
+            }
+            if name == "copy"
+                && value.starts_with('{')
+                && !all_fields(value, |key, v| key != "sensitive" || v != "true")
+            {
+                return false;
+            }
+            public_view(value, depth + 1)
+        }),
+        _ => true,
+    }
+}
+
+fn public_cards(text: &str) -> bool {
+    let mut lines = text.split(['\n', '\r', '\u{0085}', '\u{2028}', '\u{2029}']);
+    while let Some(line) = lines.next() {
+        let line = line.trim_start();
+        let Some(ch @ ('`' | '~')) = line.chars().next() else {
+            continue;
+        };
+        let run = line.chars().take_while(|c| *c == ch).count();
+        if run < 3 {
+            continue;
+        }
+        let Some(lang) = line[run..].split_whitespace().next() else {
+            continue;
+        };
+        if !lang.eq_ignore_ascii_case("persona-view") && !lang.eq_ignore_ascii_case("persona-card") {
+            continue;
+        }
+        let mut body = String::new();
+        loop {
+            let Some(line) = lines.next() else { return false };
+            let trimmed = line.trim();
+            if trimmed.len() >= run && trimmed.chars().all(|c| c == ch) {
+                break;
+            }
+            body.push_str(line);
+            body.push('\n');
+        }
+        let Ok(view) = serde_json::from_str::<&serde_json::value::RawValue>(&body) else {
+            return false;
+        };
+        if !public_view(view.get(), 0) {
+            return false;
+        }
+    }
+    true
+}
+
 /// `overhead` is the encoded file size excluding the contents of the items string. Compute the size before
 /// copying large images. Drop image items once, and never truncate the remaining text or re-encode an item.
 pub fn items_json(window: &[Arc<Item>], overhead: usize) -> String {

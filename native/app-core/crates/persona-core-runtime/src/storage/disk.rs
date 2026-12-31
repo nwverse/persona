@@ -14,6 +14,8 @@ use crate::wire;
 const MANIFEST: &str = "manifest.json";
 pub(super) const LAUNCH: &str = "snapshot.bin";
 const ENVELOPE_VERSION: u32 = 1;
+// Bound allocations on restore even for a sparse or damaged cache. This is not the image fallback threshold.
+const MAX_READ: u64 = 64 << 20;
 // v1: raw JSON, two questions with referenced launches, committed cursors and one image fallback.
 const CONTENT_VERSION: u32 = 1;
 
@@ -247,6 +249,9 @@ impl Disk {
         self.prepare(kind)?;
         let path = self.path(kind, name);
         let bytes = wire::encode(value);
+        if kind == Kind::Launch && bytes.len() as u64 + cache_format::HEADER_LEN as u64 > MAX_READ {
+            return Err(foreign());
+        }
         atomic(&path, &cache_format::encode_header(kind, &bytes), &bytes)?;
         if kind == Kind::Chat {
             self.ledger.touch(name, &File::open(&path)?)?;
@@ -269,17 +274,22 @@ impl Disk {
             self.ledger.remove(name);
             return Ok(None);
         }
-        let mut file = File::open(&path)?;
+        let file = File::open(&path)?;
+        let size = file.metadata()?.len();
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let decoded = cache_format::decode(kind, &bytes)
-            .map_err(|fault| match fault {
-                cache_format::Fault::Magic => "magic",
-                cache_format::Fault::Kind => "kind",
-                cache_format::Fault::Truncated => "truncated",
-                cache_format::Fault::Checksum => "checksum",
-            })
-            .and_then(parse);
+        let decoded = if size > MAX_READ {
+            Err("oversized")
+        } else {
+            (&file).take(MAX_READ + 1).read_to_end(&mut bytes)?;
+            cache_format::decode(kind, &bytes)
+                .map_err(|fault| match fault {
+                    cache_format::Fault::Magic => "magic",
+                    cache_format::Fault::Kind => "kind",
+                    cache_format::Fault::Truncated => "truncated",
+                    cache_format::Fault::Checksum => "checksum",
+                })
+                .and_then(parse)
+        };
         match decoded {
             Ok(value) => {
                 if kind == Kind::Chat {

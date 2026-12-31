@@ -21,8 +21,11 @@ use throttle::Throttle;
 pub(super) struct Storage {
     scopes: HashMap<String, Scope>,
     now: Option<i64>,
+    /// Last-change order is also the LRU write order when several chats share a batch.
     dirty: HashMap<String, PendingTail>,
+    sequence: u64,
     batch: usize,
+    scheduled: bool,
 }
 
 struct Scope {
@@ -115,7 +118,7 @@ impl Storage {
     /// Coalesce a burst into one write of the latest verified reducer per chat. Bound delay even if the queue
     /// stays busy. The caller runs this before decrementing `pending`, so a successful flush is a real barrier.
     pub fn batch_ready(&mut self, idle: bool) -> bool {
-        if self.dirty.is_empty() {
+        if !self.scheduled {
             return false;
         }
         self.batch += 1;
@@ -132,9 +135,12 @@ impl Storage {
 
     pub fn changed(&mut self, chat: &str, state: &Chat) {
         let reducer = state.session.reducer();
+        self.scheduled = true;
+        self.sequence += 1;
         self.dirty.insert(
             chat.to_owned(),
             PendingTail {
+                sequence: self.sequence,
                 frozen: None,
                 snapshot: ChatSnapshot {
                     history: reducer.history().map(str::to_owned),
@@ -154,15 +160,19 @@ fn diagnostic(operation: &'static str) {
 }
 
 struct PendingTail {
+    sequence: u64,
     frozen: Option<Vec<Arc<Item>>>,
     snapshot: ChatSnapshot,
 }
 
 impl PendingTail {
-    fn snapshot(&self, chat: &Chat) -> ChatSnapshot {
+    fn snapshot(&self, chat: &Chat) -> Option<ChatSnapshot> {
         let items = self.frozen.as_deref().unwrap_or(&chat.published);
         let (committed, covered) = cache_window::committed(items, self.snapshot.covered);
         let tail = cache_window::tail(committed);
+        if !cache_window::may_persist(tail) {
+            return None;
+        }
         let mut snapshot = self.snapshot.clone();
         snapshot.covered = covered;
         if tail.len() < committed.len() {
@@ -170,7 +180,7 @@ impl PendingTail {
         }
         let overhead = HEADER_LEN + bincode::serialized_size(&snapshot).expect("fixed-width chat metadata") as usize;
         snapshot.items_json = cache_window::items_json(tail, overhead);
-        snapshot
+        Some(snapshot)
     }
 }
 
@@ -250,6 +260,7 @@ impl Worker {
 
     pub(super) fn close_chat(&mut self, chat: &str) {
         self.write_chat(chat);
+        self.storage.dirty.remove(chat);
         if let Some(key) = self.chats.remove(chat).and_then(|c| c.key)
             && let Some(scope) = self.storage.scopes.get_mut(&key.scope)
         {
@@ -265,22 +276,35 @@ impl Worker {
     }
 
     fn write_chat(&mut self, chat: &str) -> bool {
-        if let Some(tail) = self.storage.dirty.remove(chat)
-            && let Some(state) = self.chats.get(chat)
+        let Some(tail) = self.storage.dirty.get(chat) else {
+            return true;
+        };
+        if let Some(state) = self.chats.get(chat)
             && let Some(key) = state.key.as_ref()
             && let Some(scope) = self.storage.scopes.get_mut(&key.scope)
-            && scope.disk.write(Kind::Chat, &key.name, &tail.snapshot(state)).is_err()
+            && let Some(snapshot) = tail.snapshot(state)
+            && scope.disk.write(Kind::Chat, &key.name, &snapshot).is_err()
         {
+            // Retain the pending candidate for the next explicit flush, without retrying on every action.
             diagnostic("chat write");
             return false;
         }
+        self.storage.dirty.remove(chat);
         true
     }
 
     pub(super) fn write_chats(&mut self) -> bool {
         self.storage.batch = 0;
+        self.storage.scheduled = false;
+        let mut writes: Vec<_> = self
+            .storage
+            .dirty
+            .iter()
+            .map(|(chat, tail)| (tail.sequence, chat.clone()))
+            .collect();
+        writes.sort_unstable();
         let mut ok = true;
-        for chat in self.storage.dirty.keys().cloned().collect::<Vec<_>>() {
+        for (_, chat) in writes {
             ok &= self.write_chat(&chat);
         }
         ok

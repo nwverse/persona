@@ -176,6 +176,30 @@ fn envelope(kind: Kind, payload: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn private_cards_and_tool_views_are_live_but_never_written_to_disk() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    for raw in [
+        r#"{"id":"a","seq":1,"kind":"tool_result","tool_views":[{"sections":[{"no_cache":true}]}]}"#,
+        r#"{"id":"a","seq":1,"kind":"tool_result","tool_views":[],"tool_views":[{"no_cache":true,"no_cache":false}]}"#,
+        r#"{"id":"a","seq":1,"kind":"fold","fold":{"through_seq":1,"tool_views":[{"view":{"copy":{"sensitive":true}}}]}}"#,
+        r#"{"id":"a","seq":1,"kind":"text","role":"assistant","text":"```persona-view\n{\"no_cache\":true}\n```"}"#,
+        r#"{"id":"a","seq":1,"kind":"text","role":"assistant","text":"~~~Persona-Card\n{"}"#,
+    ] {
+        open(&rt, CHAT);
+        latest(&rt, CHAT, &format!("[{raw}]"), 1, None);
+        settle(&rt);
+        let patch: ChatPatch = wire::decode(&rt.drain(CHAT)).unwrap();
+        assert!(matches!(&patch.ops[..], [ListOp::Insert { json, .. }] if json == raw));
+        assert!(!dir.path(CHAT_FILE).exists());
+    }
+    let public = r#"{"id":"a","seq":1,"role":"assistant","text":"```persona-view\n{\"no_cache\":false}\n```"}"#;
+    latest(&rt, CHAT, &format!("[{public}]"), 1, None);
+    settle(&rt);
+    assert!(matches!(&open(&rt, CHAT).ops[..], [ListOp::Insert { json, .. }] if json == public));
+}
+
+#[test]
 fn additive_wire_and_first_cached_patch_before_subscribe() {
     assert!(wire::encode(&Config::default()).is_empty());
     assert_eq!(CoreConfig::from_bytes(&[]).unwrap(), CoreConfig::default());
@@ -638,6 +662,32 @@ fn last_verified_state_survives_a_gap_in_the_same_worker_batch() {
 }
 
 #[test]
+fn oversized_launch_is_not_allocated_and_a_failed_chat_write_can_be_flushed_again() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    settle(&rt);
+    let file = fs::File::create_new(dir.path(LAUNCH)).unwrap();
+    file.set_len((64 << 20) + 1).unwrap();
+    assert_eq!(restore(&rt, ""), None);
+    assert_eq!(
+        fs::metadata(dir.path("snapshot.bin.corrupt-1")).unwrap().len(),
+        (64 << 20) + 1
+    );
+    save(&rt, "", "new");
+    flush(&rt);
+    assert!(!dir.path("snapshot.bin.corrupt-1").exists());
+    open(&rt, CHAT);
+    let tmp = dir.path(CHAT_FILE).with_added_extension("tmp");
+    fs::create_dir(&tmp).unwrap();
+    latest(&rt, CHAT, &format!("[{RAW}]"), 1, None);
+    settle(&rt);
+    assert!(!dir.path(CHAT_FILE).exists());
+    fs::remove_dir(tmp).unwrap();
+    flush(&rt);
+    assert_eq!(open(&rt, CHAT).ops.len(), 1);
+}
+
+#[test]
 fn active_scope_survives_purge_but_does_not_adopt_a_replacement_directory() {
     let dir = Sandbox::new();
     let rt = dir.runtime();
@@ -692,6 +742,7 @@ fn symlinks_cannot_redirect_reads_replacements_or_orphan_cleanup() {
 #[ignore = "opt-in release host benchmark; run with --ignored --nocapture"]
 fn storage_cost() {
     use std::time::Instant;
+    assert!(!std::hint::black_box(cfg!(debug_assertions)), "use --release");
     const WARMUP: usize = 100;
     const SAMPLES: usize = 1000;
     let dir = Sandbox::new();
