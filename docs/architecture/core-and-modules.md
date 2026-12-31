@@ -389,7 +389,7 @@ With a module left out, its subcommand is unknown and the host registers no such
 
 Mail users keep the same accounts, Inbox choices, subscriptions and approval cards across upgrades (#31852).
 The tagged composition root in `server/internal/modules/all/mail.go` registers the original Settings target and
-`module.mail` feature alongside the standard program from `server/extensions/mail/program`. The built-in runs as
+`module.mail` feature alongside the standard program from `extensions/mail/internal/program`. The built-in runs as
 `personad mail`. The verified official package runs the same program over stdio. Only the active installation
 opens IMAP connections. The Manager drains it before starting its replacement.
 
@@ -400,9 +400,9 @@ Without an active installation, Mail routes return 404 and the Manager offers ne
 See [Mail](../extensions/mail.md) for handoff and credential storage.
 
 People who already use GitHub keep the same account, subscriptions, Inbox threads and archived conversations
-when they update the connector (#31852). The build-tagged composition root in `server/internal/modules/all/github.go`
-registers the standard program from `server/extensions/github`. The built-in runs as `personad github`.
-The standalone executable in `server/extensions/github/cmd/github` serves the same program over stdio.
+when they update the connector (#31852, #51770). The build-tagged composition root in `server/internal/modules/all/github.go`
+keeps lightweight `githubMetadata` for the `module.github` feature flag, live switch and Settings integration target,
+while the standalone official extension in `extensions/github` serves the connector over stdio.
 The Manager checks computer logins for the owner page without forwarding unselected credentials to the
 program. The existing auth route forwards the selected source and the Inbox adapter accepts older mute options.
 
@@ -422,12 +422,13 @@ settings, computer login diagnostics and PR check snapshots.
 The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -count=1 ./...` from its directory.
 `TestStandardExtensionsArePortable` checks standalone modules that the server's `./...` pattern skips.
 
-For people reading Messages on one selected Mac, the built-in and the verified official package use
-the same read-only Manager program and Darwin reader in `server/extensions/imessage`. The tagged composition
-roots register the standard program and its local handler. The Manager uses the connector protocol and
-`server/internal/imessagewire` for owner pages. It never imports the reader. The host preserves the
-`module.imessage` flag, the settings target and the original consent for the built-in. Only the package
-requires installation of a leased program and approval of its added permissions.
+For people reading Messages on one selected Mac, the verified official standalone package in
+`extensions/imessage` provides the read-only Manager program and Darwin leased node reader
+(the duplicate bundled copy was retired in #51770). The tagged composition
+root keeps `messagesMetadata` (`module.imessage` and Settings target) so older nodes and host switches stay
+compatible without linking the reader. The Manager uses the connector protocol and
+`server/internal/imessagewire` for owner pages. It never imports the reader. Only the package
+requires installation of a leased program and approval of its permissions.
 
 The host checks provenance and the exact reader contract before a package can take the reserved slot.
 It resolves the selected Mac and migrates the old `imessage.machine` setting once. On a change of Mac or
@@ -438,9 +439,9 @@ or hiding the Inbox source stops content reads without changing the owner's save
 taking away their Messages view. See `docs/extensions/extensions.md` ("Programs running on computers").
 
 Older Managers can call either `connector.*` or `plugin.node.call`. The node routes both to the live lease
-when present. Otherwise `server/internal/node/imessageport` forwards to `imessage.ServeLocal` and preserves
-the RPC error codes. With `persona_without_imessage` or `persona_core_only`, neither command graph links
-the extension. The node can accept an official handoff but advertises no built-in Messages reader.
+when present. Without a live lease (or with `persona_without_imessage` / `persona_core_only`),
+`server/internal/node/imessageport` has no bundled fallback and answers as a computer without Messages.
+The node still announces `builtin_handoffs: ["imessage"]` to accept an official package lease.
 Without an active installation the Manager exposes no connector and returns 404 on `/api/v1/imessage`.
 
 The `lark` module (#13404) runs in the manager process under the extension host. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
@@ -474,10 +475,10 @@ needs in its own terms:
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
 - optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
-  The standalone Go module in `server/extensions/engines-extra` contains the two portable CLI clients.
-  Their trusted host adapters stay in `server/internal/modules/engines-extra`. The node composition root
+  Their standard-library CLI clients (`rexcli`, `terncli`) and trusted host adapters (`rexhost`, `ternhost`)
+  live together under `server/internal/modules/engines-extra`. The node composition root
   (`server/internal/modules/all/node/enginesextra.go`) registers both through `server/internal/node/engineport`.
-  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on either directory.
+  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on the module.
   Herdr and Orca belong to Core in every build.
 
 The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.
@@ -658,7 +659,7 @@ extension package without its clients noticing. Only the host decides which: `mo
 - **A server that skips the hand-off release** (#45504) may have no installation row for the official package to adopt. Before reading the plugins table, `Registry.Load` consults the frozen manifests in `server/internal/modules/all/retired_builtins.go`. The program table also covers programs held off or missing after a failed registration. None of these run the retirement path. When the program is absent, each entry selects exactly one path.
   - **Import legacy data.** Only an explicit import entry can run its existing bootstrap with a frozen manifest. Weekly review uses the same importer for history, preferences, bookings and call receipts. Cache monitor uses its existing opt-in bootstrap for an explicit module choice. The import and retirement of the old producer share the original transaction. Core builds omit both import entries. Retained settings, a removal receipt, an independent package or nothing to persist roll the transaction back, including the claim and any new prior-manager snapshot. A switch-only migration can reconcile its own saved built-in row on first claim. An existing row never authorizes retiring unimported data. Purging the final retained settings for an otherwise vacant import slot records the existing removal receipt in the purge transaction. A simultaneous reinstall keeps the new installation. There is no disabled replacement shell. The saved installation carries the owner's choice. Disabling the old module alias prevents the old producer from running and leaves an enabled successor eligible for adoption.
   - **Backfill a missing default-on row.** Briefing, second opinion, web publishing and knowledge history accept their own `migrations.default_on_builtin.<id>` receipt. Full builds also accept the frozen `migrations.builtin_prior_manager` value, so an upgrade from before these receipts gets the same defaults as a staged upgrade. Core builds require the receipt and still honor the saved disable. Bootstrap, backfill and sandbox initialization share the same snapshot query. A new server freezes false before seeding its sandbox. For a missing installation with a receipt, only entries declaring manager history can ignore their own producer's disable, even if the frozen value is false. Without the receipt a disable is an owner choice. Saved installations keep their own switch. Before loading a retired alias, the manager removes producer markers and expands disabled parents. A parent that is off also blocks automatic takeover of an existing enabled child until the parent is back on. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
-  - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall.
+  - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall. An untouched stop shell does not prove ownership of pre-isolation data: its receipt prevents a fresh shell from inferring `legacy_data_owner` from the compiled built-in. Any later write to a false-owner stop shell makes the old global-store state ambiguous, so handoff fails closed and leaves the visible built-in row in place for a later explicit account-bound recovery; it never infers ownership from that write. A default-on built-in such as Mail keeps an already verified owner proof when its successor is uninstalled again, so existing global accounts do not switch to an empty installation scope. Default-off slots keep their existing rowless uninstall and clean-reinstall contract. Releases v0.29.0 and v0.30.0 could set the proof incorrectly after a fresh scoped installation's stop-shell reinstall. Existing true rows are not guessed back to false: the receipt does not identify that mistaken generation, and global rows cannot be split reliably into old and post-reinstall logins. Those installations stay on their visible global store. If the expected account is already visible, no migration is needed; if it is absent, sign in again to the same account after upgrading and continue using that global store. Do not delete the ownership row, either mail table or retained data. Old scoped rows and retained settings remain untouched for a later explicit account-bound recovery; no automatic merge is attempted.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
   package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds

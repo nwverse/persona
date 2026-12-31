@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
 	"github.com/nwverse/persona/server/internal/extmgr/sandboxmedia"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
@@ -1061,6 +1062,9 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
+	}
+	if ps.h != nil && peoplelookup.Touched(c.Old, c.ID, ps.reg) {
+		ps.h.peopleLookupChanged()
 	}
 	if ps.h != nil && codeIntelTouched(c.Old, c.ID, ps.reg) {
 		ps.h.codeIntelChanged() // the file viewer asks GET /api/v1/machines/{mid}/code-intel/status again

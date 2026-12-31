@@ -212,6 +212,7 @@ func (resp *launcherEnvResponse) ClaudeArgs(args []string, nodeDir string, warn 
 	}
 	model := modelswitch.SessionModelFor(argv[1:], nil, env, resp.DisableOneMillionSuffix)
 	resp.Clear = modelswitch.WithProviderToolSearch(resp.Clear, env)
+	resp.Clear = modelswitch.WithProviderRefusalRetry(resp.Clear, env)
 	resp.Env, resp.Clear = modelswitch.SessionOutput(env, resp.Clear, resp.MaxOutput, model)
 	effort := modelswitch.LaunchEffort(resp.Effort, resp.ModelDefaultEfforts, resp.NoEffort, model)
 	return claudePowerShellArgs(context.Background(), nodeDir, claude.EffortArgs(argv, len(argv)-len(args), effort))

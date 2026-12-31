@@ -319,6 +319,15 @@ either way: `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=` (empty) or `CLAUDE_CODE_DISA
 Claude Code's fallback on a gateway, and `CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK=1` turns it off on Anthropic's own API; the next process start
 picks it up. Plain `claude` and direct official Anthropic API endpoints keep their own environment.
 
+Beside it, `providerEnv` sets `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=1` for the same managed providers (#51986). In Claude
+Code 2.1.358, a structured refusal (`stop_reason: "refusal"`) can be retried once on the same model inside the CLI
+before Persona sees the outcome, even with refusal fallback off, so one invocation makes two requests; with the retry
+off it makes one, and a normal completion still makes one. The launcher's own environment wins the same way:
+`CLAUDE_CODE_DISABLE_REFUSAL_RETRY=` (empty) or `CLAUDE_CODE_DISABLE_REFUSAL_RETRY=0` opts back into the retry.
+`personad launch` drops an inherited value when the provider sets one, so a variable exported in the shell cannot keep
+the retry on. A per-start alias dispatch sets the same variable in its settings env and keeps an explicit value there.
+Official Anthropic API endpoints leave it unset by default.
+
 ### Going on after a refusal (#38992)
 
 A turn that ends on a safeguards refusal, whether of the first model or of the fallback Claude Code moved to, stays
@@ -359,7 +368,7 @@ So Persona decides per start and keeps Claude Code's own rule where it cannot te
   alike (settings env beats the process environment), so herdr Agents, `personad launch` typed in a terminal or from the
   assistant's Bash, and the assistant all load every tool there. `personad launch` drops an inherited value when the
   provider sets one. The provider's `env` is applied last: `ENABLE_TOOL_SEARCH=true` opts back in.
-- **The assistant's start** (`toolSearchFor`, `node/assistant_tool_search.go`): Anthropic's own API (no Base URL, or the
+- **The assistant's start** (`ToolSearchFor`, `node/assistant/tool_search.go`): Anthropic's own API (no Base URL, or the
   host `api.anthropic.com`) gets `true`, which also lifts Claude Code's hold-off for a conversation that once ran without
   `ToolSearch` (#7317); a known gateway gets `false`; a start that cannot tell where its requests go (a launcher the probe
   did not see) gets nothing, so Claude Code's rule decides, as before #7371; a launcher that sets the variable itself

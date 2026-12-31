@@ -194,6 +194,23 @@ func (n *testNode) setOnRequest(fn func(context.Context, string, json.RawMessage
 	n.mu.Unlock()
 }
 
+// saveStatePut lets a manager read back the exact stop revision written by the node. The event holds n.mu.
+func (n *testNode) saveStatePut(name, params string) {
+	if name != "state.put" {
+		return
+	}
+	var put struct {
+		SessionID string          `json:"session_id"`
+		State     json.RawMessage `json:"state"`
+	}
+	if json.Unmarshal([]byte(params), &put) == nil && put.SessionID != "" {
+		if n.saved == nil {
+			n.saved = map[string]any{}
+		}
+		n.saved[put.SessionID] = put.State
+	}
+}
+
 // run starts the node and connects the manager to it.
 func (n *testNode) run() {
 	n.t.Helper()

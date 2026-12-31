@@ -171,7 +171,7 @@ func (s Sender) hears(conv string) bool {
 type HeldQueues struct {
 	setup    *SetupTracker
 	offline  *OfflineTracker
-	notified *map[string][]string // relayBook's SetupNotified; a new map after each change
+	notified *map[string][]string // the relay state's SetupNotified; a new map after each change
 }
 
 const (

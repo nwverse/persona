@@ -13,7 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/directionidle"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -160,12 +162,12 @@ func TestLeaderStuckMasksPrivateDirection(t *testing.T) {
 				t.Fatalf("stuck report: %+v", got)
 			}
 			waitForLeaderStuck(t, e.s, id, "")
-			for _, kind := range []string{sigLeaderDown, sigDirectionIdle} { // the direction-level notices without a to-do (#35196)
-				e.s.signal(superviseSignal{To: "conv_main", RaisedBy: "conv_lead_a", Kind: kind, Key: kind, Detail: "Secret " + kind})
+			for _, kind := range []string{leaderdown.Kind, supervisequeue.SigDirectionIdle} { // the direction-level notices without a to-do (#35196)
+				e.s.signal(supervisequeue.Signal{To: "conv_main", RaisedBy: "conv_lead_a", Kind: kind, Key: kind, Detail: "Secret " + kind})
 			}
 			flushSuperviseDigest(t, context.Background(), e.s)
 			line := strings.Join(e.f.noticesTo("conv_main"), "\n")
-			for _, secret := range []string{"Secret stuck task", "Secret " + sigLeaderDown, "Secret " + sigDirectionIdle} {
+			for _, secret := range []string{"Secret stuck task", "Secret " + leaderdown.Kind, "Secret " + supervisequeue.SigDirectionIdle} {
 				if strings.Contains(line, secret) == tc.masked {
 					t.Fatalf("%q in main's line is %v: %q", secret, !tc.masked, line)
 				}

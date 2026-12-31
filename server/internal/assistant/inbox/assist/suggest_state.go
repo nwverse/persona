@@ -66,12 +66,19 @@ func AppendShallowLookupHint(reply string, it record.InboxItem, found bool, in S
 	if !found {
 		return reply
 	}
+	kind := strings.ToLower(strings.TrimSpace(in.Kind))
+	if kind != record.SuggestAgent {
+		// Recap-only, reported-only and follow calls have an empty/other kind while the ledger may
+		// retain the previous agent suggestion; that retained proposal must not become the current one.
+		return reply
+	}
 	text := in.Text
 	if g := record.CurrentSuggestion(&it); g != nil && g.Kind == record.SuggestAgent {
+		// Reply composition may have rewritten the instruction after the raw request was parsed.
 		text = g.Text
 	}
 	ownerInstructed := it.ReplyInstruction != nil || record.ChainReplyInstruction(it.Chain) != nil
-	hint := inboxautoagent.ShallowLookupAgentHint(it.ResponseTier, in.Kind, text, in.Session, in.Cwd,
+	hint := inboxautoagent.ShallowLookupAgentHint(it.ResponseTier, kind, text, in.Session, in.Cwd,
 		in.Handback, fromHandoff, ownerInstructed)
 	if hint == "" {
 		return reply

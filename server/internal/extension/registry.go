@@ -690,6 +690,7 @@ func (r *Registry) loadBuiltinRow(p *Extension, row Record) {
 // Keep the compiled program and its grants separate from the owner's choices.
 func (r *Registry) loadBuiltinSettings(p *Extension, row Record) {
 	p.Record.Enabled, p.Record.Config = row.Enabled, row.Config
+	p.Record.LegacyDataOwner = row.LegacyDataOwner
 	p.Record.PredatesOwnerProof = row.PredatesOwnerProof
 	if held := r.keptOff[row.ID]; held != nil {
 		held.row, p.Record.Enabled = row.Enabled, false
@@ -1062,12 +1063,17 @@ func (r *Registry) write(ctx context.Context, row Record) (time.Time, error) {
 	}
 	row = row.settingsRow()
 	prepareFirstInsert(&row)
+	firstInsert := row.InstalledAt.IsZero()
 	if row.InstalledAt.IsZero() {
-		row.InstalledAt = r.now()
+		row.InstalledAt = r.now().UTC().Truncate(time.Microsecond)
 	} else if row.freshBuiltinShell() {
 		row.NewInstallation, row.ExpectedID, row.ExpectedVersion = true, "", ""
 	}
-	row.UpdatedAt = r.revisionAfter(row.UpdatedAt)
+	revision := row.UpdatedAt
+	if firstInsert || row.freshBuiltinShell() {
+		revision = row.InstalledAt
+	}
+	row.UpdatedAt = r.revisionAfter(revision)
 	if row.Source == SourceInstalled {
 		row.ExpectedID, row.ExpectedVersion = row.ID, row.Version
 	}

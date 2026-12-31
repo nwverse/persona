@@ -40,6 +40,9 @@ import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget
 import { hasMath } from "./markdown-syntax";
 import { loadSerifFontFaces } from "./font-faces";
 import { usePathLinks } from "../lib/path-presence";
+import { usePeopleLookup } from "../lib/people-lookup";
+import { extractMarkdownPersonCandidates, parsePersonaPersonHref } from "../lib/person-refs";
+import { PersonPill } from "./PersonPill";
 import { StreamChunk } from "./stream/Chunk";
 import type { ChunkPathLinks } from "./stream/chunk-path-links";
 import { longMarkdownBlocks, type LongMarkdownBlock } from "./stream/chunks";
@@ -58,7 +61,7 @@ import "./markdown-links.css";
 import "./stream/stream.css";
 import { ReplyQuote, rehypeLinkedCode } from "./ReplyBlocks";
 import { ReplyStreaming } from "./reply-streaming";
-import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
+import { rehypeAgentEmbeds, rehypePathLinks, rehypePersonPills, rehypeTableBreaks } from "./markdown-rehype";
 import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
 import type { RenderRoot } from "./markdown-ir";
 import { renderMarkdown } from "./markdown-render";
@@ -70,6 +73,8 @@ import { SLOP } from "../lib/drawer";
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
 export const LONG_REPLY_BLOCK_VIRTUALIZE_CHARS = 64 * 1024;
+const EMPTY_PLUGINS: Pluggable[] = [];
+const EMPTY_STRINGS: string[] = [];
 // The oversized-reply block virtualizer (and @tanstack/react-virtual) loads on demand, only for a finished reply past
 // LONG_REPLY_BLOCK_VIRTUALIZE_CHARS.
 const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
@@ -80,6 +85,7 @@ const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
 export function markdownUrl(url: string): string {
   if (isWindowsDrivePath(url)) return url;
   if (parseConversationScheme(url)) return url;
+  if (parsePersonaPersonHref(url)) return url;
   const kind = linkRoute(url).kind;
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
@@ -670,6 +676,12 @@ const SHARE_PREVIEW_COMPONENTS: Components = {
 
 // A run of a reply's pictures (#9475), drawn by its own chunk; Components' type lists HTML's elements only.
 (markdownComponents as Record<string, unknown>)["reply-images"] = ({ node }: { node?: never }) => <ReplyImagesRun node={node} />;
+(markdownComponents as Record<string, unknown>)["person-pill"] = ({ node }: { node?: HastNode }) => {
+  const query = typeof node?.properties?.dataQuery === "string" ? node.properties.dataQuery : "";
+  const fallback = typeof node?.properties?.dataFallback === "string" ? node.properties.dataFallback : query;
+  if (!query) return null;
+  return <PersonPill query={query} fallback={fallback} />;
+};
 
 // A table cell's words fit on one line in what a long cell keeps (7em less its padding, about 5.5em of text): the cell
 // doesn't wrap and needs no minimum width, so a column of numbers or names is as narrow as they are (audit item 77).
@@ -1273,6 +1285,18 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
     ? textPaths(settled).filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)))
     : [], [mainThreadMarkdown, settled, mid, sharePreview]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
+  const peopleCandidates = useMemo(
+    () => (mainThreadMarkdown && !sharePreview && !outward && !streaming ? extractMarkdownPersonCandidates(text) : EMPTY_STRINGS),
+    [mainThreadMarkdown, sharePreview, outward, streaming, text],
+  );
+  const { resolvedQueries: resolvedPeople } = usePeopleLookup(
+    mainThreadMarkdown && !sharePreview && !outward && !streaming,
+    peopleCandidates,
+  );
+  const personPlugin = useMemo(
+    () => (resolvedPeople.length > 0 ? [rehypePersonPills((q) => resolvedPeople.includes(q))] : EMPTY_PLUGINS),
+    [resolvedPeople],
+  );
   // Code is highlighted by its blocks (CodeBlock), or with the switch off by rehype-highlight over the whole reply.
   const fenced = useMemo(() => hasLanguageFence(text), [text]);
   const inBlock = codeHighlight.inBlock;
@@ -1296,7 +1320,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
   // Keep file labels intact while the message is being written.
   const compactFileLinks = Boolean(key && !streaming);
   const hub = linkedHub();
-  // The plugin list around the path-link step. It does not depend on the path answers, so they leave sealed chunks alone.
+  // The plugin list around the path-link/person-pill step. It does not depend on lookup answers, so sealed chunks stay put.
   const pluginsWith = useMemo(
     () => (pathLinks: Pluggable[]): PluggableList =>
       sharePreview
@@ -1311,7 +1335,10 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key, compactFileLinks],
   );
-  const rehypePlugins = useMemo(() => pluginsWith(links ? [rehypePathLinks(links.linkable, (path) => links.files.has(path))] : []), [pluginsWith, links]);
+  const rehypePlugins = useMemo(
+    () => pluginsWith([...(links ? [rehypePathLinks(links.linkable, (path) => links.files.has(path))] : []), ...personPlugin]),
+    [pluginsWith, links, personPlugin],
+  );
   const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
   const chunks = prepared.chunks;
   const fallback = fadeFallback && cacheOn
@@ -1338,7 +1365,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, sid, cwd, stream
       >
         {chunks ? (
           chunks.map((c, index) => (
-            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
+            <StreamChunk key={c.start} start={c.start} content={c.content} remarkPlugins={remarkPlugins} rehypePlugins={pluginsWith} links={links} people={resolvedPeople} components={components} urlTransform={urlTransform} fade={wordFade} plain={Boolean(wordFade && !streaming)} wholeDocument={chunks.length === 1} streaming={Boolean(streaming)} sealed={index < chunks.length - 1} pendingCard={index === chunks.length - 1 ? pendingCard : undefined} />
           ))
         ) : cacheOn ? (
           <FinishedMarkdown
@@ -1433,13 +1460,15 @@ function FinishedMarkdown({
   let fallbackPrepared: ReturnType<typeof prepareMarkdown> | undefined;
   if (!worker && !prepared) {
     fallbackPrepared = prepareMarkdown(text, { lineBreaks, sharePreview });
-    prepared = rememberPreparedMarkdown(prepKey, { paths: fallbackPrepared.paths, hasMath: fallbackPrepared.hasMath });
+    prepared = rememberPreparedMarkdown(prepKey, { paths: fallbackPrepared.paths, people: fallbackPrepared.people, hasMath: fallbackPrepared.hasMath });
   }
   const paths = useMemo(() => {
     if (sharePreview || !mid || !prepared) return [];
     return prepared.paths.filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)));
   }, [sharePreview, mid, prepared]);
   const { linkable, key, stat } = usePathLinks(sharePreview ? undefined : mid, cwd, paths);
+  const peopleCandidates = useMemo(() => (sharePreview || outward || !prepared ? [] : prepared.people ?? []), [sharePreview, outward, prepared]);
+  const { key: peopleKey, resolvedQueries: resolvedPeople } = usePeopleLookup(!sharePreview && !outward, peopleCandidates);
   // The worker runs KaTeX itself (katex: auto); the fallback waits for the main-thread rehype-katex plugin as before.
   const hasMathHere = Boolean(prepared?.hasMath);
   const katexPlugin = useMath(!worker && hasMathHere);
@@ -1447,7 +1476,7 @@ function FinishedMarkdown({
   const linkablePaths = useMemo(() => (key ? paths.filter((path) => linkable(path)) : []), [key, paths, linkable]);
   const shortenPaths = useMemo(() => (key ? paths.filter((path) => stat(path)?.kind === "file") : []), [key, paths, stat]);
   const imagesMode: "" | "web" | "local" = imagesPlugin ? (mid ? "local" : "web") : "";
-  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`;
+  const pluginKey = `${sharePreview ? "sharePreview" : ""}|${lineBreaks ? "lineBreaks" : ""}|${outward ? "outward" : ""}|${openFile ? "file" : ""}|${worker ? "katex:auto" : katexPlugin ? "katex" : ""}|${highlightPlugin ? "highlight" : ""}|${imagesMode ? (mid ? "images:local" : "images") : ""}|${wantsAgentEmbed ? "agent-embed" : ""}|${mid && ro ? "ro" : ""}|${key}|${peopleKey}${over ? over.key : ""}`;
   const compileKey = markdownKey(text, pluginKey, sharePreview ? undefined : mid, sharePreview ? undefined : cwd);
   const cachedTree = getCompiledMarkdown(compileKey);
   const [asyncState, setAsyncState] = useState<{ key: string; tree: RenderRoot } | null>(null);
@@ -1462,6 +1491,7 @@ function FinishedMarkdown({
     agentEmbeds: wantsAgentEmbed,
     linkable: linkablePaths,
     shorten: shortenPaths,
+    people: resolvedPeople,
   });
   const finalize = (tree: RenderRoot): RenderRoot => (over ? applyOverrideRehype(tree, over.rehype, text) : tree);
   let syncTree: RenderRoot | undefined;
@@ -1480,7 +1510,7 @@ function FinishedMarkdown({
     void compileInWorker(request(), controller.signal).then(
       (result) => {
         // A finished result is kept even if the block unmounted (or moved on) as it arrived, so a remount is cached.
-        rememberPreparedMarkdown(prepKey, { paths: result.paths, hasMath: result.hasMath });
+        rememberPreparedMarkdown(prepKey, { paths: result.paths, people: result.people, hasMath: result.hasMath });
         const tree = rememberCompiledMarkdown(compileKey, finalize(result.tree));
         if (!controller.signal.aborted) setAsyncState({ key: compileKey, tree });
       },

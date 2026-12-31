@@ -245,7 +245,9 @@ object MainChatWidgetState {
                 sessionId = ix.sessionId,
                 assistant = isAssistant,
                 kind = ix.kind,
-                title = MainChatText.pendingTitle(ix, resources),
+                // Without the tray's inputs nothing says whether another session is hidden or muted, but for its own row.
+                title = if (ix.sessionKey == mainKey || liveByKey[ix.sessionKey]?.let { !it.hiddenByDirectory && !it.sessionHidden } == true)
+                    MainChatText.pendingTitle(ix, resources) else MainChatText.pendingFallback(ix.kind, resources),
             )
         }
 
@@ -331,7 +333,8 @@ object MainChatWidgetState {
     ): TrayNeedsYou {
         val conversation = mainKey.sessionId
         val owner = mainSession?.manager ?: manager.shown
-        val passedUpFrom = passedUpFrom(passedUpConversations(mainKey, mainSession, sessions, manager), sessions, mainKey, tray.mutes, tray.askers)
+        val conversations = passedUpConversations(mainKey, mainSession, sessions, manager)
+        val passedUpFrom = passedUpFrom(conversations, sessions, mainKey, tray.mutes, tray.askers, passedUpAskers(interactions, mainKey, conversations))
         val requests = trayRequests(mainKey, interactions, sessions, conversationTaskKeys(tray.todos, mainKey), owner,
             manager.defaultId, includeSessionlessOwnerCards = true, passedUpFrom = passedUpFrom)
         val feed = tray.feeds[conversation].orEmpty().filterNot { it.id in tray.later }
@@ -630,6 +633,17 @@ object MainChatWidgetState {
         liveSettled: Boolean,
     ): MainChatWidgetSnapshot =
         if (!live.paired || liveSettled) live else (persisted?.takeIf { it.paired } ?: live)
+
+    /**
+     * A stored [snapshot] as it may stand in until the live state is there: what another session than the main conversation asked
+     * is not said again, only that something of its kind waits. That session may have been hidden or muted since.
+     */
+    internal fun withoutOthersWords(snapshot: MainChatWidgetSnapshot, resources: Resources): MainChatWidgetSnapshot {
+        val pending = snapshot.pending ?: return snapshot
+        val own = SessionKey(pending.machineId, pending.sessionId) == snapshot.mainSession
+        return if (!snapshot.isMainChat || own || pending.target != MainChatPendingTarget.Request) snapshot
+        else snapshot.copy(pending = pending.copy(title = MainChatText.pendingFallback(pending.kind, resources)))
+    }
 
     private const val SUMMARY_MAX_CHARS = 400
     private const val TODO_MAX_CHARS = 80

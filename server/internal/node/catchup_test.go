@@ -123,6 +123,10 @@ func testNode(t testing.TB) (*Node, string) {
 	return n, home
 }
 
+const cacheFixtureBody = `{"model":"example-model","system":[{"type":"text","text":"fixture prompt","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"fixture"}],"max_tokens":100,"stream":true}`
+
+func cacheBase(p *nodeassistant.Process) string { return p.RunnerProc().Endpoints().CacheBase }
+
 // writeNodeClaudeSettings writes the claude- and assistant-settings.json a running node generates (not the hooks
 // plugins, which change how a start loads hooks). A Windows Claude start reads them for its PowerShell policy (#32725).
 func writeNodeClaudeSettings(t testing.TB, dir, bin string) {

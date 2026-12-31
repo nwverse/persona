@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1593,7 +1594,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	if ask == nil {
 		t.Fatal("missing user_check ask")
 	}
-	// Pre-populate an earlier ordinary sigIdle delivery for the same worker transcript so we
+	// Pre-populate an earlier ordinary supervisequeue.SigIdle delivery for the same worker transcript so we
 	// prove digestFingerprint does NOT swallow the handoff wake as a duplicate of ordinary idle.
 	worker := todoNow(s, todo.ID).Agents[0]
 	f.setSessions(worker.MachineID, proto.Session{
@@ -1604,8 +1605,8 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 	f.setSessions("server", proto.Session{SessionID: "conv1", Assistant: true, Status: proto.StatusIdle})
 	s.supervise.mu.Lock()
 	clear(s.supervise.pending)
-	s.supervise.pending[todo.ID+"|"+sigIdle] = superviseSignal{
-		Todo: todo.ID, Kind: sigIdle, Key: "earlier-ordinary-idle",
+	s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle] = supervisequeue.Signal{
+		Todo: todo.ID, Kind: supervisequeue.SigIdle, Key: "earlier-ordinary-idle",
 		Machine: worker.MachineID, Session: worker.SessionID,
 		At: time.Now().Add(-time.Minute),
 	}
@@ -1637,7 +1638,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 
 	// Verify exactly one pending handoff signal was queued for v1.
 	s.supervise.mu.Lock()
-	sig, hasSig := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig, hasSig := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig || !sig.Handoff || !strings.Contains(sig.Key, "investigation-review|") || !strings.Contains(sig.Detail, "task_review") {
 		t.Fatalf("expected deduped supervisor handoff signal, got has=%v sig=%+v", hasSig, sig)
@@ -1676,7 +1677,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 		t.Fatalf("v2 acceptTry err = %v, want investigation_review_required*", err)
 	}
 	s.supervise.mu.Lock()
-	sig2, hasSig2 := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig2, hasSig2 := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig2 || !sig2.Handoff || !strings.Contains(sig2.Key, "|v2|") {
 		t.Fatalf("expected v2 supervisor handoff signal, got has=%v sig=%+v", hasSig2, sig2)
@@ -1701,7 +1702,7 @@ func TestAcceptTryBlockedByInvestigationReviewAutoWakesSupervisorDeduped(t *test
 		t.Fatalf("post-cooldown acceptTry err = %v, want investigation_review_required*", err)
 	}
 	s.supervise.mu.Lock()
-	sig3, hasSig3 := s.supervise.pending[todo.ID+"|"+sigIdle]
+	sig3, hasSig3 := s.supervise.pending[todo.ID+"|"+supervisequeue.SigIdle]
 	s.supervise.mu.Unlock()
 	if !hasSig3 || !sig3.Handoff || !strings.HasSuffix(sig3.Key, "|n2") {
 		t.Fatalf("expected post-cooldown |n2 handoff signal, got has=%v sig=%+v", hasSig3, sig3)
@@ -1742,9 +1743,9 @@ func TestInvestigationWakesCacheBoundedAndHandoffFingerprintIsolated(t *testing.
 		t.Fatalf("eviction did not drop oldest / keep newest: hasOldest=%v hasNewest=%v", hasOldest, hasNewest)
 	}
 
-	// P2-4: sigIdle handoff fingerprint is independent of rendered SuperviseEntry and never collides with ordinary sigIdle.
-	handoff := superviseSignal{Todo: "todo_primary", Kind: sigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: true}
-	ordinary := superviseSignal{Todo: "todo_primary", Kind: sigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: false}
+	// P2-4: supervisequeue.SigIdle handoff fingerprint is independent of rendered SuperviseEntry and never collides with ordinary supervisequeue.SigIdle.
+	handoff := supervisequeue.Signal{Todo: "todo_primary", Kind: supervisequeue.SigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: true}
+	ordinary := supervisequeue.Signal{Todo: "todo_primary", Kind: supervisequeue.SigIdle, Key: "investigation-review|r0|v1|c0|stale=false|n1", Handoff: false}
 	kEmpty, hEmpty := digestFingerprint(prompts.SuperviseEntry{}, handoff)
 	kRendered, hRendered := digestFingerprint(prompts.SuperviseEntry{Machine: "box", AgentID: "worker-exited", Last: "Done."}, handoff)
 	if kEmpty != kRendered || hEmpty != hRendered {

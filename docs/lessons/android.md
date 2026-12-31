@@ -1507,6 +1507,18 @@ The card of a bot's chat says `bot.blocked` and names the bot, and the app locke
 when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
 notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.
 
+## An answer without a row settles nothing (#51926)
+
+The main chat reads the row of a session whose card was passed up, to learn whether it is hidden. No row was taken for "not hidden", so
+the card showed its question, opened the answer stack and was counted: on every opening until the first answer, and for good once an
+empty 200 came while the session's manager was away. The read had even moved its revision on, so no later hint or reconnect asked again,
+and a task whose working Agent lost its row in the same read said "Stopped".
+
+Four outcomes need four names: a row, an archived row, no row, a failure. Keep what the last row said of a restriction until another row
+lifts it, and let time, silence and an older answer lift nothing. What is not known is a state of its own to draw: the card stays counted
+and can be opened, but says nothing and opens nothing by itself. Hiding every card without a row would lose the ordinary ones.
+Asking again needs a bound that does not depend on being right: 1, 2, 4, ... hints apart costs a deleted session a handful of reads.
+
 ## A click is not always a touch (#50669)
 
 Holding back early touches on a question card's Skip (#36795) left the other way in open: `ACTION_CLICK` from an accessibility service

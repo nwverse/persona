@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -587,7 +588,7 @@ func TestMainConversationsHeldDecisionIsNotEscalated(t *testing.T) {
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
-	id := superviseSignal{Todo: todo.ID, Kind: sigEscalated}.id()
+	id := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigEscalated}.ID()
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	if _, waits := s.supervise.pending[id]; waits || s.supervise.sent[id] != "" {

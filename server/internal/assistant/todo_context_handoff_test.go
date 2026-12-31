@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol/plancheck"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -1634,7 +1635,7 @@ func TestDispatchControlledHandoffWritesPostgres(t *testing.T) {
 		t.Fatalf("a start nobody asked for took the to-do out of Someday: %v", left.SomedayUntil)
 	}
 	report := func(mid, sid string) error {
-		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: upReportDone, Text: "ready"})
+		return service.appendReportFeed(db.WithDispatchWriter(ctx, todo.ID, mid, sid), "m1", todo.ID, reportBody{Kind: supervisequeue.UpReportDone, Text: "ready"})
 	}
 	if err := report("box", "agent01"); !errors.Is(err, db.ErrTodoRunChanged) {
 		t.Fatalf("old report: %v", err)

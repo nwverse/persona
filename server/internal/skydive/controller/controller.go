@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"sync"
 
-	skydive "github.com/nwverse/persona/server/internal/skydive"
+	skydive "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 type cancelEntry struct {

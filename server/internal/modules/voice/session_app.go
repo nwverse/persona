@@ -9,7 +9,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
+	skydivectl "github.com/nwverse/persona/server/internal/skydive/controller"
 )
 
 // readApp pumps the app's frames until it hangs up.
@@ -95,67 +96,46 @@ func (c *conversation) readApp() {
 			c.closeReply(true)
 			w, gen := c.w, c.gen
 			c.mu.Unlock()
-			if sk := c.skydiveCall(); sk != nil {
+			if sk := c.skydive.Load(); sk != nil {
 				if iw, ok := w.(InterruptionWire); ok {
-					if frames := iw.interrupt(interruption{Kind: skydivecore.InterruptBargeIn, Reason: "app_interrupt", At: now}); len(frames) > 0 {
+					if frames := iw.interrupt(skydivecore.Interruption{Kind: skydivecore.InterruptBargeIn, Reason: "app_interrupt", At: now}); len(frames) > 0 {
 						c.sendUp(gen, frames...)
 					}
 				}
 			}
 		case "skydive_video":
-			sk := c.skydiveCall()
+			sk := c.skydive.Load()
 			if sk == nil {
 				continue
 			}
-			frame, err := skydiveVideoFrame(msg.Frame, msg.Format, msg.Width, msg.Height, msg.Seq)
+			frame, err := skydivectl.DecodeVideoFrame(msg.Frame, msg.Format, msg.Width, msg.Height, msg.Seq)
 			if err != nil {
 				continue
 			}
-			if _, ok := sk.submitVideo(frame); !ok {
+			if _, ok := sk.SubmitVideo(frame); !ok {
 				continue
 			}
 			c.flushSkydiveVideo()
-		case "skydive_mode":
-			sk := c.skydiveCall()
+		case "skydive_mode", "skydive_emergency_stop":
+			sk := c.skydive.Load()
 			if sk == nil {
 				continue
 			}
-			mode, ok := skydivecore.ParseMode(msg.Mode)
-			if !ok {
-				continue
+			mode := skydivecore.ModeEmergencyStop
+			if msg.Type == "skydive_mode" {
+				mode = skydivecore.Mode(msg.Mode)
+				if !mode.Valid() {
+					continue
+				}
 			}
 			if mode == skydivecore.ModeEmergencyStop {
-				sk.emergencyStop(msg.Reason)
-			} else if _, err := sk.setMode(mode, msg.LeaseEpoch, msg.ApprovalRevision); err != nil {
+				sk.EmergencyStop(msg.Reason)
+			} else if _, err := sk.SetMode(mode, msg.LeaseEpoch, msg.ApprovalRevision); err != nil {
 				continue
 			}
-			c.sendApp(map[string]any{"type": "skydive_state", "state": sk.snapshot()})
-			machine := c.skydiveMachine(msg.Machine)
-			if machine != "" {
-				go func(mode skydivecore.Mode, machine, reason string, lease, approval int64) {
-					ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-					defer cancel()
-					if mode == skydivecore.ModeEmergencyStop {
-						_, _ = c.pl.hub.skydiveEmergencyStop(ctx, machine, reason)
-						return
-					}
-					_, _ = c.pl.hub.skydiveMode(ctx, skydiveModeRequest{Machine: machine, Mode: mode, LeaseEpoch: lease, ApprovalRevision: approval, Reason: reason})
-				}(mode, machine, msg.Reason, msg.LeaseEpoch, msg.ApprovalRevision)
-			}
-		case "skydive_emergency_stop":
-			sk := c.skydiveCall()
-			if sk == nil {
-				continue
-			}
-			sk.emergencyStop(msg.Reason)
-			c.sendApp(map[string]any{"type": "skydive_state", "state": sk.snapshot()})
-			machine := c.skydiveMachine(msg.Machine)
-			if machine != "" {
-				go func(machine, reason string) {
-					ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
-					defer cancel()
-					_, _ = c.pl.hub.skydiveEmergencyStop(ctx, machine, reason)
-				}(machine, msg.Reason)
+			c.sendApp(map[string]any{"type": "skydive_state", "state": sk.Snapshot()})
+			if machine := c.skydiveMachine(msg.Machine); machine != "" {
+				go c.sendSkydiveMode(skydivecore.ModeRequest{Machine: machine, Mode: mode, LeaseEpoch: msg.LeaseEpoch, ApprovalRevision: msg.ApprovalRevision, Reason: msg.Reason})
 			}
 		case "playout": // what the app played of a reply (feature playout); an avatar plays on its own clock
 			c.mu.Lock()
@@ -354,4 +334,91 @@ func (c *conversation) ttsCutIn(now time.Time, why string) {
 // "Barging in"). The reply to a short cut-in comes before the 1.5 s pause that ends a drop otherwise.
 func (c *conversation) replyAfterCut(now time.Time) bool {
 	return !c.cutAt.IsZero() && now.Sub(c.pace.voice) >= replyAfterVoice && now.Sub(c.lastAudio) >= cutGap
+}
+
+// handleSkydiveInterrupt cuts the model's turn and tells the upstream wire (barge-in, human_preempted or emergency
+// stop) and the app's mode indicator. Control cancellations already ran synchronously in the state machine.
+func (c *conversation) handleSkydiveInterrupt(kind skydivecore.InterruptKind) {
+	sk := c.skydive.Load()
+	if sk == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	c.cancelMeetingHoldingLocked()
+	c.dropAudio, c.lastAudio, c.cutAt = true, now, time.Time{}
+	c.pace.drop(now)
+	c.barge = barge{}
+	if c.tts != nil {
+		c.ttsCutLocked(now, false)
+	}
+	c.closeAsst()
+	c.clearApp()
+	c.closeReply(true)
+	w, gen := c.w, c.gen
+	c.mu.Unlock()
+	if iw, ok := w.(InterruptionWire); ok {
+		frames := iw.interrupt(skydivecore.Interruption{Kind: kind, Reason: string(kind), At: now})
+		if len(frames) > 0 {
+			c.sendUp(gen, frames...)
+		}
+	}
+	c.sendApp(map[string]any{"type": "skydive_state", "state": sk.Snapshot()})
+}
+
+// flushSkydiveVideo drains the bounded video queue into the upstream wire, which already applied drop-oldest and
+// adaptive rate limits when the frames were submitted.
+func (c *conversation) flushSkydiveVideo() {
+	sk := c.skydive.Load()
+	if sk == nil {
+		return
+	}
+	c.mu.Lock()
+	w := c.w
+	c.mu.Unlock()
+	vw, ok := w.(VideoInputWire)
+	if !ok {
+		return
+	}
+	for {
+		frame, ok := sk.PopVideo()
+		if !ok {
+			return
+		}
+		encoded, err := vw.videoFrame(frame)
+		if err != nil {
+			continue
+		}
+		c.sendUp(-1, encoded)
+	}
+}
+
+// skydiveMachine resolves the machine a voice Skydive mode/stop frame applies to without assuming a live-call entry.
+func (c *conversation) skydiveMachine(explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.target != nil && c.target.MachineID != "" {
+		return c.target.MachineID
+	}
+	if c.live != nil {
+		return c.live.machine
+	}
+	return ""
+}
+
+func (c *conversation) sendSkydiveMode(req skydivecore.ModeRequest) {
+	ctx, cancel := context.WithTimeout(c.ctx, 5*time.Second)
+	defer cancel()
+	if req.Mode == skydivecore.ModeEmergencyStop {
+		_, _ = c.pl.hub.skydiveEmergencyStop(ctx, req.Machine, req.Reason)
+		return
+	}
+	_, _ = c.pl.hub.skydiveMode(ctx, req)
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -51,7 +52,7 @@ func TestScheduledTodoEvidenceAndStreakReset(t *testing.T) {
 					cur.Supervision.Criteria[0].State = "met"
 					putTodo(s, cur)
 				case "explicit report":
-					s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: upReportProgress, Text: "Backfilled two batches", Step: 2, Steps: 10, At: time.Now()})
+					s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Backfilled two batches", Step: 2, Steps: 10, At: time.Now()})
 				}
 			})
 			if moved.State != "progress" || moved.NoProgress != 0 {
@@ -73,7 +74,7 @@ func TestScheduledTodoRepeatedReportAndBookkeepingAreNotProgress(t *testing.T) {
 	s, _, todo := scheduledTodoFixture(t)
 	task := todoProgressTask(todo.ID)
 	setTasks(s, task)
-	report := TaskProgress{Kind: upReportProgress, Text: "Completed two batches", Step: 2, Steps: 10, At: time.Now()}
+	report := TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Completed two batches", Step: 2, Steps: 10, At: time.Now()}
 	s.noteProgress(t.Context(), todo.ID, report)
 	assessTodoBaseline(t, s, task.ID)
 	assessTodoRun(t, s, task.ID, nil)
@@ -340,7 +341,7 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 			told := false
 			for _, signal := range s.supervise.pending {
 				// The hub's check failed, about the task's Agent: never the check run's own conversation.
-				told = told || signal.Todo == todo.ID && signal.Kind == sigCheck && signal.Report == checkErrorReport &&
+				told = told || signal.Todo == todo.ID && signal.Kind == supervisequeue.SigCheck && signal.Report == checkErrorReport &&
 					strings.Contains(signal.Detail, run.ID) && signal.Machine == "box" && signal.Session == "worker"
 			}
 			s.supervise.mu.Unlock()
@@ -576,7 +577,7 @@ func TestScheduledTodoNonOutputDoesNotResetStreak(t *testing.T) {
 					f.mu.Lock()
 					items[0].Text = "An earlier artifact"
 					f.mu.Unlock()
-					s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: upReportBlocked, Text: "Still waiting for a slot", At: time.Now()})
+					s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportBlocked, Text: "Still waiting for a slot", At: time.Now()})
 				}
 			})
 			if result.State != "no_progress" || result.NoProgress != 1 {
@@ -751,7 +752,7 @@ func TestScheduledTodoKnownReportSurvivesUnreadableAgent(t *testing.T) {
 	unreadable = true
 	f.mu.Unlock()
 	_, result := assessTodoRun(t, s, task.ID, func() {
-		s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: upReportProgress, Text: "Finished a new batch", At: time.Now()})
+		s.noteProgress(t.Context(), todo.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Finished a new batch", At: time.Now()})
 	})
 	if result.State != "progress" || result.NoProgress != 0 {
 		t.Fatalf("an unrelated Agent read failure hid an explicit new progress report: %+v", result)
@@ -1190,7 +1191,7 @@ func TestScheduledTodoSnapshotNULGuard(t *testing.T) {
 				s.supervise.mu.Lock()
 				blocked := false
 				for _, signal := range s.supervise.pending {
-					blocked = blocked || signal.Todo == todo.ID && signal.Kind == sigCheck && signal.Report == checkErrorReport &&
+					blocked = blocked || signal.Todo == todo.ID && signal.Kind == supervisequeue.SigCheck && signal.Report == checkErrorReport &&
 						strings.Contains(signal.Detail, "progress snapshot contains NUL")
 				}
 				s.supervise.mu.Unlock()

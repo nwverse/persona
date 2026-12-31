@@ -287,8 +287,12 @@ func install(e *env, args []string) error {
 		if err := migrateSystemdDropins(existingUnit, unit, filepath.Base(existingUnit), unitName); err != nil {
 			return err
 		}
+	} else {
+		// Self-heal residual legacy alias symlinks and drop-ins BEFORE restarting the canonical unit so a stale
+		// ExecStart=/Environment= in a drop-in never causes restart to fail or run with legacy environment values.
+		healCanonicalSystemdService(e, unit, unitName, []string{legacyLinkUnit}, false, true)
 	}
-	if err := os.WriteFile(unit, []byte(unitFile(bin, e.logPath())), 0o644); err != nil {
+	if err := os.WriteFile(unit, []byte(unitFile(bin, e.logPath())), fileModeOrDefault(unit, 0o644)); err != nil {
 		return err
 	}
 	if migrating {
@@ -311,7 +315,7 @@ func install(e *env, args []string) error {
 					_, _ = e.systemctl("enable", "--now", filepath.Base(existingUnit))
 				}
 			} else if prevErr == nil {
-				_ = os.WriteFile(unit, prev, 0o644)
+				_ = os.WriteFile(unit, prev, fileModeOrDefault(unit, 0o644))
 				_, _ = e.systemctl("daemon-reload")
 			}
 			return link.NewTextError("link-cli.systemctl_step_failed", nil, i18n.Args{"step": strings.Join(step, " "), "error": orErr(out, err)})
@@ -327,8 +331,6 @@ func install(e *env, args []string) error {
 		rewriteSiblingSystemdUnits(filepath.Dir(unit), oldName, unitName)
 		_, _ = e.systemctl("daemon-reload")
 		fmt.Fprintf(e.stdout, "Migrated link service %s -> %s.\n", oldName, unitName)
-	} else if healCanonicalSystemdService(e, unit, unitName, []string{legacyLinkUnit}, false, true) {
-		_, _ = e.systemctl("daemon-reload")
 	}
 	fmt.Fprintln(e.stdout, terminalText("link-cli.systemd_installed", i18n.Args{"unit": unitName, "path": unit}))
 	if e.uid == 0 {

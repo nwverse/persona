@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -41,7 +42,7 @@ func TestGoldenNeedsUserExternalInfo(t *testing.T) {
 				Entries: []prompts.SuperviseEntry{{
 					ID:           "todo_example",
 					Title:        "Example task",
-					Kind:         sigNeedsUserExternalInfo,
+					Kind:         supervisequeue.SigNeedsUserExternalInfo,
 					ExternalInfo: &p,
 				}},
 			})
@@ -189,7 +190,7 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	ctx := t.Context()
 	st := &feedbackTestFaultStore{
 		feedbackTestBackend: planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}},
-		key:                 relayKey,
+		key:                 relayStateKey,
 	}
 	s, hub, task, posts, updates := setupNeedsUserTaskWithLark(t, st)
 	// The setup turn queued its own Lark report. Drain it before taking the card snapshot for PR feedback.
@@ -236,9 +237,9 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	st.fail.Store(false)
 	s.sweepPRStatuses(ctx, now.Add(2*deployRecheck))
 
-	var signals []superviseSignal
+	var signals []supervisequeue.Signal
 	for _, g := range storedSupervisePending(t, s) {
-		if g.Todo == task.ID && g.Kind == sigNeedsUserExternalInfo && g.PREventID != "" {
+		if g.Todo == task.ID && g.Kind == supervisequeue.SigNeedsUserExternalInfo && g.PREventID != "" {
 			signals = append(signals, g)
 		}
 	}
@@ -262,7 +263,7 @@ func TestNeedsUserExternalInfoDraftPRFeedbackKeepsDecision(t *testing.T) {
 	s.supervise.mu.Unlock()
 	s.sendDigest(ctx)
 	for _, g := range signals {
-		if cur := storedSupervisePending(t, s)[g.id()]; cur.Key != g.Key {
+		if cur := storedSupervisePending(t, s)[g.ID()]; cur.Key != g.Key {
 			t.Fatalf("busy supervisor lost the pending feedback %s", g.PREventID)
 		}
 	}
@@ -362,7 +363,7 @@ func TestInboxAndThreadAndPrereqSignalsWakeDuringNeedsUser(t *testing.T) {
 		it.Source, it.Connector = "github", &InboxConnector{Thread: "example/app#12", URL: "https://github.com/example/app/pull/12"}
 		s.inbox.Release()
 		s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
-		if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, sigNeedsUserExternalInfo) }) {
+		if got := pendingKinds(s, todo.ID); slices.ContainsFunc(got, func(k string) bool { return strings.HasPrefix(k, supervisequeue.SigNeedsUserExternalInfo) }) {
 			t.Fatalf("a comment on another task's PR woke the needs_user supervisor: %v", got)
 		}
 	})
@@ -646,7 +647,7 @@ func TestNeedsUserExternalInfoIdempotentDedupeAcrossSweepsAndRestart(t *testing.
 		return false
 	})
 	countAfterFirst := len(f.notices())
-	signal, ok := s.needsUserExternalInfoSignal(ctx, todoNow(s, todo.ID), superviseSignal{
+	signal, ok := s.needsUserExternalInfoSignal(ctx, todoNow(s, todo.ID), supervisequeue.Signal{
 		Key: "pr:" + triageNormalizePRURL(url) + ":approved@sha-a", Detail: "PR approved", ExternalSource: url, PRURL: url,
 	}, s.needsUserRoundKey(todoNow(s, todo.ID)))
 	if !ok {
@@ -708,10 +709,10 @@ func TestNeedsUserExternalInfoQueuedWakeDroppedOnceOwnerAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var sig superviseSignal
+	var sig supervisequeue.Signal
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
-		if g.Todo == todo.ID && g.Kind == sigNeedsUserExternalInfo {
+		if g.Todo == todo.ID && g.Kind == supervisequeue.SigNeedsUserExternalInfo {
 			sig = g
 		}
 	}

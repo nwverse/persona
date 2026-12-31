@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -176,30 +175,34 @@ func RetireLeader(ctx context.Context, machine string, params map[string]any, ou
 	return json.Unmarshal(result, out)
 }
 
+// leaderBook keeps the attempts whose outcome is open. It does each of these to its own record, under its own lock.
 type leaderBook interface {
-	Register(context.Context, func(map[string]bool) bool) error
-	Settle(context.Context, func(map[string]bool) bool)
+	// Begin saves a before anything of it is written.
+	Begin(ctx context.Context, a LeaderAttempt) error
+	// Retire takes a off, for a request that was refused. When the save fails it stays.
+	Retire(ctx context.Context, a LeaderAttempt) error
+	// Settle takes a off, or with doubted has it probed, which holds in this process also when the save fails.
+	Settle(ctx context.Context, a LeaderAttempt, doubted bool, members string)
 }
 
-// An attempt is the exact set of journal keys, including the generation,
+// LeaderAttempt is the exact set of journal keys, including the generation,
 // original payload and timestamp. No late callback can recreate a retired key.
-type leaderAttempt map[string]bool
+type LeaderAttempt map[string]bool
 
-func (a leaderAttempt) transition(probe bool, members string) func(map[string]bool) bool {
-	return func(entries map[string]bool) bool {
-		for token := range a {
-			if _, ok := entries[token]; !ok {
-				return false
-			}
+// Leave takes a off entries, unless some of it is gone already, and reports whether it did. doubted: it is to be probed.
+func (a LeaderAttempt) Leave(entries map[string]bool, doubted bool, members string) bool {
+	for token := range a {
+		if _, ok := entries[token]; !ok {
+			return false
 		}
-		for token, r := range OpenStops(a) {
-			delete(entries, token)
-			if probe {
-				RecordStop(entries, DoubtedStop, r.todo, r.key, r.to, r.assignment, r.delivery, r.target, r.generation, r.tried, "", cmp.Or(r.members, members))
-			}
-		}
-		return len(a) > 0
 	}
+	for token, r := range OpenStops(a) {
+		delete(entries, token)
+		if doubted {
+			RecordStop(entries, DoubtedStop, r.todo, r.key, r.to, r.assignment, r.delivery, r.target, r.generation, r.tried, "", cmp.Or(r.members, members))
+		}
+	}
+	return len(a) > 0
 }
 
 // WithdrawLeaders runs under the relay lock, in the same save as the pending
@@ -208,7 +211,7 @@ func WithdrawLeaders[S any](entries map[string]bool, event func(S) StopReceipt) 
 	changed := false
 	for token, r := range OpenLeaders(entries, event) {
 		if r.action == DoubtedStop && r.target != "" && r.replay != "" {
-			changed = leaderAttempt{token: false}.transition(true, r.members)(entries) || changed
+			changed = LeaderAttempt{token: false}.Leave(entries, true, r.members) || changed
 		}
 	}
 	return changed
@@ -219,20 +222,19 @@ func LeaderMayHaveTaken(err error) bool { return apierr.ChannelSendUncertain(err
 // Both dispatch paths consume the same outcome. A failure to checkpoint an
 // ambiguous result keeps the probe in memory and schedules a relay resave.
 // A positive result stays registered until the receipt checkpoint commits.
-func (a leaderAttempt) finish(ctx context.Context, book leaderBook, err error, logf func(string, ...any), members string) {
+func (a LeaderAttempt) finish(ctx context.Context, book leaderBook, err error, logf func(string, ...any), members string) {
 	if err == nil {
 		return
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if LeaderMayHaveTaken(err) {
-		book.Settle(cleanup, a.transition(true, members))
+		book.Settle(cleanup, a, true, members)
 		return
 	}
-	remove := a.transition(false, members)
-	if drop := book.Register(cleanup, remove); drop != nil {
+	if drop := book.Retire(cleanup, a); drop != nil {
 		logf("supervise: retry release of refused leader attempt: %v", drop)
-		book.Settle(cleanup, remove)
+		book.Settle(cleanup, a, false, members)
 	}
 }
 
@@ -246,12 +248,12 @@ func JournalLeader[S any](ctx context.Context, book leaderBook, signals []S, eve
 		return beforeSend(err)
 	}
 	members := leaderMembers(signals, event, false)
-	tokens := leaderAttempt{}
+	tokens := LeaderAttempt{}
 	for _, g := range signals {
 		r := event(g)
 		RecordStop(tokens, DoubtedStop, r.todo, r.key, r.to, r.assignment, id, address, r.generation, at, string(raw), members)
 	}
-	if err := book.Register(ctx, func(entries map[string]bool) bool { maps.Copy(entries, tokens); return true }); err != nil {
+	if err := book.Begin(ctx, tokens); err != nil {
 		return beforeSend(err)
 	}
 	err = send()
@@ -308,11 +310,12 @@ func ReplayLeader[M, S any](ctx context.Context, book interface {
 	if !known || ctx.Err() != nil {
 		return false
 	}
-	var open OpenReceipts
-	if !book.ReadWithin(ctx, func(_ map[string][]M, entries map[string]bool) { open = OpenLeaders(entries, event) }) {
+	_, entries, ok := book.ReadWithin(ctx)
+	if !ok {
 		return false
 	}
-	tokens := leaderAttempt{}
+	open := OpenLeaders(entries, event)
+	tokens := LeaderAttempt{}
 	expected := map[StopReceipt]bool{}
 	for _, g := range signals {
 		item := event(g)
@@ -353,12 +356,12 @@ func ReplayLeader[M, S any](ctx context.Context, book interface {
 		if result["retired"] {
 			// The original identity is permanently unavailable to dispatch.
 			// Pending members can now compete separately through normal routing.
-			book.Settle(ctx, tokens.transition(false, r.members))
+			book.Settle(ctx, tokens, false, r.members)
 		}
 		return false
 	}
 	if !valid || len(expected) != 0 {
-		book.Settle(ctx, tokens.transition(true, r.members))
+		book.Settle(ctx, tokens, true, r.members)
 		return false
 	}
 	err := call(params, signals, nil)

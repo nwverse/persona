@@ -152,6 +152,8 @@ internal class AssistantTaskHost(
      * chat, #33365). The host resolves the target session's computer and navigation; null when the surface cannot.
      */
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
+    /** The bound agents that were put away for good, which have no row in [sessions] ([TasksStore.archivedAgents]). */
+    val archived: Set<SessionKey> = emptySet(),
 ) {
     /** Each session's first card ([firstBySession]). */
     val cards: Map<SessionKey, persona.core.contracts.Interaction> by lazy { pending.ownerPendingCards().firstBySession() }
@@ -162,6 +164,7 @@ internal fun TaskState.status(): Status = when (this) {
     TaskState.Working, TaskState.NotStarted -> Status.Working
     TaskState.Unread -> Status.Unread
     TaskState.Followup -> Status.Idle
+    TaskState.Unknown -> Status.Unknown
     TaskState.Done -> Status.Offline
     TaskState.Failed -> Status.NeedsYou // red, as the web's "Didn't start"
 }

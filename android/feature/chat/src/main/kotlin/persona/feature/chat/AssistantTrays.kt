@@ -115,6 +115,8 @@ internal enum class AssistantTray { NeedsYou, Running, Verify, Parked, Finished,
 internal class AssistantTrayState {
     var expanded by mutableStateOf<AssistantTray?>(null)
     internal var entryAutoOpenHandled by mutableStateOf(false)
+    /** The cards that alone waited on entering, without their words: whether they belong here decides about opening for them. */
+    internal var entryWithheld by mutableStateOf<Set<String>?>(null)
     fun toggle(tray: AssistantTray) { expanded = tray.takeUnless { expanded == tray } }
 }
 
@@ -128,13 +130,19 @@ internal fun shouldAutoOpenNeedsYou(
 ): Boolean = isMain && autoOpenEnabled && !handled && expanded == null && needsCount > 0
 
 @Composable
-private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, needsCount: Int) {
+private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, needsCount: Int, own: List<Interaction>, withheld: Set<String>) {
     val autoOpen = LocalAppStyleStore.current?.needsYouAutoOpen?.collectAsStateWithLifecycle()?.value ?: false
     val latestAutoOpen by rememberUpdatedState(autoOpen)
     val latestNeedsCount by rememberUpdatedState(needsCount)
-    LaunchedEffect(isMain) {
+    LaunchedEffect(isMain, withheld) {
         if (!isMain || state.entryAutoOpenHandled) return@LaunchedEffect
-        if (shouldAutoOpenNeedsYou(true, latestAutoOpen, false, state.expanded, latestNeedsCount)) {
+        val entered = state.entryWithheld
+        val settled = if (entered == null) latestNeedsCount - withheld.size else own.count { it.id in entered && it.id !in withheld }
+        if (settled == 0 && withheld.any { entered == null || it in entered }) {
+            state.entryWithheld = entered ?: withheld
+            return@LaunchedEffect
+        }
+        if (shouldAutoOpenNeedsYou(true, latestAutoOpen, false, state.expanded, settled)) {
             state.expanded = AssistantTray.NeedsYou
         }
         state.entryAutoOpenHandled = true
@@ -171,6 +179,8 @@ internal data class TrayProgress(val id: String, val title: String, val todo: To
     /** Open, waiting on nobody, and none of its agents works (unread or seen, #3576): the row says Stopped, not In progress,
      *  and draws only a counted bar. Back to In progress once one of them works again. */
     val stopped: Boolean = false,
+    /** Drawn as [stopped], and called unknown: none of its agents is known to work, and the row of one could not be read. */
+    val unknown: Boolean = false,
     val placementWait: String? = null)
 
 /** Prefer an explicit supervisor report, then the agent's counted plan; do not estimate progress from status. */
@@ -213,7 +223,8 @@ internal fun trayProgress(todos: List<Todo>, plans: List<TaskPlan>, host: Assist
         val blocked = !cancelled && (todo.ask != null || state in setOf(TaskState.NeedsYou, TaskState.Interrupted, TaskState.Failed) || todo.supervision?.state == "needs_user")
         TrayProgress(bound[todo.id] ?: "todo:${todo.id}", todo.title, todo = todo,
             done = done, cancelled = cancelled, blocked = blocked, placementWait = placementWaits[todo.id],
-            stopped = !done && !cancelled && !blocked && (state == TaskState.Unread || state == TaskState.Followup),
+            stopped = !done && !cancelled && !blocked && (state == TaskState.Unread || state == TaskState.Followup || state == TaskState.Unknown),
+            unknown = state == TaskState.Unknown,
             text = if (done || cancelled) completedText else todo.ask?.verdict
                 ?: report?.takeIf { reportIsCurrent }?.rowText?.takeIf(String::isNotBlank)
                 ?: todo.startError?.takeIf { state == TaskState.Failed && it.isNotBlank() }
@@ -368,7 +379,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     val everyTodo = !main.isNullOrBlank() && main == host.conversation
     val conversationTaskCards = taskCards[host.conversation].orEmpty()
-    val progress = remember(todos, plans, host.conversation, host.sessions, host.tasks, feed, conversationTaskCards, everyTodo, requests) {
+    val progress = remember(todos, plans, host.conversation, host.sessions, host.archived, host.tasks, feed, conversationTaskCards, everyTodo, requests) {
         trayProgress(todos, plans.values.toList(), host, feed, conversationTaskCards, everyTodo = everyTodo, requests = requests)
     }
     val progressByTodo = remember(progress) {
@@ -480,7 +491,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     // Every style folds tasks idle for 48h into one quiet shortcut line under In progress (iOS `shelvedLine`, #4339 C18).
     val shelvedLine = true
-    NeedsYouAutoOpenEffect(everyTodo, state, needsCount)
+    NeedsYouAutoOpenEffect(everyTodo, state, needsCount, own, remember(own, passedUpFrom) { own.filter(passedUpFrom::withholds).mapTo(HashSet()) { it.id } })
     // the tray closes once its last thing is handled; tapped while empty it still opens "All caught up"
     LaunchedEffect(needsCount) { if (needsCount == 0 && state.expanded == AssistantTray.NeedsYou) state.expanded = null }
     BackHandler(state.expanded != null || pipelineDock.open) {
@@ -584,6 +595,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                             onReview = onReview,
                             onSend = onSend,
                             onPlan = onPlan,
+                            withholds = passedUpFrom::withholds,
                         )
                         AssistantTray.Verify -> verifyTrayItems(
                             verify = entries.verify,
@@ -877,6 +889,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
     onReview: (Interaction) -> Unit,
     onSend: (TrayDraft) -> Unit,
     onPlan: (TaskPlan) -> Unit,
+    withholds: (Interaction) -> Boolean,
 ) {
     if (needsCount == 0) item { JEmptyState(stringResource(R.string.chat_tray_caught_up), "", icon = PhIcons.CheckCircle) }
     // #4314: one group, as before; with several supervising conversations, each under its title,
@@ -915,7 +928,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
         items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
             val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
             val asker = bySession[GroupKeys.rawKey(request.sessionKey)]
-            TrayDecisionRow(request.trayTitle(asker) { request.sessionTitle ?: asker?.displayTitle },
+            TrayDecisionRow(if (withholds(request)) stringResource(R.string.chat_tray_other_conversation)
+                else request.trayTitle(asker) { request.sessionTitle ?: asker?.displayTitle },
                 request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
                 "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
                 if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
@@ -2050,6 +2064,7 @@ private fun TrayProgressRow(
                                 else if (row.cancelled) R.string.chat_tray_cancelled
                                 else if (row.blocked) R.string.chat_tray_blocked
                                 else if (row.plan != null) R.string.chat_tray_planned
+                                else if (row.stopped && row.unknown) persona.core.designsystem.R.string.designsystem_core_state_unknown
                                 else if (row.stopped) R.string.chat_tray_stopped_state
                                 else if (notStarted) persona.core.designsystem.R.string.designsystem_core_todo_not_started
                                 else R.string.chat_tray_in_progress,

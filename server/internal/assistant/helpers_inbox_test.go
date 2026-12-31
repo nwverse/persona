@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -88,7 +89,7 @@ func chainLine(e record.InboxChainEntry, loc *time.Location) string {
 // speak has b write for people in lang, whatever the user's language is.
 func speak(b *inboxBook, lang i18n.Lang) { b.look().Speak(lang) }
 
-func inboxSignalOf(it *record.InboxItem, linked bool) (superviseSignal, bool) {
+func inboxSignalOf(it *record.InboxItem, linked bool) (supervisequeue.Signal, bool) {
 	n, ok := inboxlink.NewsOf(it, linked)
 	return inboxSignal(n), ok
 }

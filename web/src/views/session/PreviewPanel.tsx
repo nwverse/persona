@@ -10,10 +10,11 @@ import { addCodeComment, commentKey } from "../../lib/comment-target";
 import { sendDraft } from "../../lib/drafts";
 import {
   addressOf, buttonName, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand,
-  elementQuote, frameImageMime, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen, parseBinary,
-  parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE, previewOptions, previewPortKey,
-  previewProblems, previewSocketURL, previewURLOrigin, remotePreviewSocketURL, safeExternal, toPage, type PickedElement, type PreviewGrant, type PreviewMessage,
-  type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers,
+  elementQuote, frameImageMime, frameMatchesViewport, initialPreviewMode, keyMessage, LAUNCH_EXAMPLE, modsOf, normalizeSelectOpen,
+  parseBinary, parseDirectNav, parsePreviewGrant, parseUnreachableMessage, PHONE_SIZE, PREVIEW_ORIGIN_FEATURE,
+  PREVIEW_RESIZE_DEBOUNCE_MS, previewOptions, previewPortKey, previewProblems, previewSocketURL, previewURLOrigin,
+  previewViewportSize, remotePreviewSocketURL, safeExternal, samePreviewSize, toPage, type PickedElement, type PreviewGrant,
+  type PreviewMessage, type PreviewMode, type PreviewOption, type PreviewSelectState, type PreviewServers, type PreviewSize,
 } from "../../lib/preview";
 import { classifyLinkURL } from "../../lib/link-routing-engine";
 import { sessionCan } from "../../lib/format";
@@ -34,7 +35,6 @@ import { LineBox } from "./files/LineComment";
 import { RemotePrivateConfirm } from "./RemotePrivateConfirm";
 import { initialPreviewRemotePrivateState, reducePreviewRemotePrivateState, type RemotePrivateNeed } from "../../lib/preview-remote-state";
 
-const MAX_DPR = 2;
 const RECOVERY_PROBE_MS = 4000;
 
 /** The server last shown for a session, so the panel opens on it again (lib/panel-memory.ts, kept in this browser). */
@@ -684,7 +684,6 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   const [bar, setBar] = useState<Bar | null>(() => (initialNotice ? { kind: "mode_notice", code: initialNotice } : null));
   const [area, setArea] = useState<{ w: number; h: number } | null>(null);
   const [drawn, setDrawn] = useState(false);
-  const [frameMetrics, setFrameMetrics] = useState<{ page: { w: number; h: number }; backing: { w: number; h: number } } | null>(null);
   const [selectOpen, setSelectOpen] = useState<PreviewSelectState | null>(null);
   const selectOpenRef = useRef<PreviewSelectState | null>(null);
   const selectPopupRef = useRef<HTMLDivElement>(null);
@@ -777,14 +776,17 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     focusKeys();
   }, [send, focusKeys]);
 
-  // the page's size: the panel's (desktop) or a phone's, in CSS pixels
-  const size = useMemo(() => {
-    if (!area) return null;
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
-    return phone ? { ...PHONE_SIZE, dpr, mobile: true } : { w: Math.max(200, Math.floor(area.w)), h: Math.max(200, Math.floor(area.h)), dpr, mobile: false };
-  }, [area, phone]);
+  // the page's size: the panel's (desktop) or a phone's, in CSS pixels; this logical viewport is the single source
+  // of truth for canvas layout, resize messages and stale-frame rejection
+  const size = useMemo(() => previewViewportSize(area, phone, window.devicePixelRatio || 1), [area, phone]);
   const sizeNow = useRef(size);
   sizeNow.current = size;
+  const requestedSize = useRef<PreviewSize | null>(null);
+  const viewportGen = useRef(0);
+  const viewportKey = size ? `${size.w}x${size.h}:${size.dpr}:${size.mobile ? 1 : 0}` : "";
+  useLayoutEffect(() => {
+    viewportGen.current++;
+  }, [viewportKey]);
 
   useLayoutEffect(() => {
     const el = box.current;
@@ -914,11 +916,12 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       }
       if (gone) return;
       let wsURL = "";
+      const connectSize = sizeNow.current!;
       try {
         wsURL = await signSocketURL(
           remote
-            ? remotePreviewSocketURL(location, mid, at.current || remoteURL!, allowPrivate, sizeNow.current!)
-            : previewSocketURL(location, mid, port, at.current, sizeNow.current!),
+            ? remotePreviewSocketURL(location, mid, at.current || remoteURL!, allowPrivate, connectSize)
+            : previewSocketURL(location, mid, port, at.current, connectSize),
         );
       } catch (e) {
         if (gone) return;
@@ -929,6 +932,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
         if (!gone) setConn({ kind: "error", code: "unreachable", error: t("preview.open_failed") });
         return;
       }
+      requestedSize.current = connectSize;
       const s = new WebSocket(wsURL);
       s.binaryType = "arraybuffer";
       sock.current = s;
@@ -1024,18 +1028,27 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     if (prev && area && (prev.w !== area.w || prev.h !== area.h)) dismissSelect(true, true);
   }, [area, dismissSelect]);
 
-  // a new size (the panel resized, Desktop ⇄ Phone) goes to the page, settled first
+  // A new size (the panel resized, Desktop ⇄ Phone) goes to the page after a debounce; the initial size was
+  // already sent in the socket URL, so it is not echoed as a size message.
   useEffect(() => {
-    if (direct || !size) return;
-    const id = setTimeout(() => send({ t: "size", ...size }), 150);
+    if (direct || !size || conn.kind !== "open") return;
+    const prev = requestedSize.current;
+    if (prev && samePreviewSize(prev, size)) return;
+    const id = setTimeout(() => {
+      requestedSize.current = size;
+      send({ t: "size", ...size });
+    }, PREVIEW_RESIZE_DEBOUNCE_MS);
     return () => clearTimeout(id);
-  }, [direct, size, send]);
+  }, [direct, size, send, conn.kind]);
 
   const draw = async (seq: number, data: Uint8Array, w: number, h: number) => {
     const c = canvas.current;
     if (!c) return;
     const mime = frameImageMime(data);
     if (!mime) return;
+    const gen = viewportGen.current;
+    const expected = sizeNow.current;
+    if (!frameMatchesViewport({ w, h }, expected)) return;
     let bmp: ImageBitmap;
     try {
       bmp = await createImageBitmap(new Blob([data as BlobPart], { type: mime }));
@@ -1044,6 +1057,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
     }
     try {
       if (canvas.current !== c || seq < lastDrawnSeq.current) return;
+      if (gen !== viewportGen.current || !frameMatchesViewport({ w, h }, sizeNow.current)) return;
       lastDrawnSeq.current = seq;
       if (c.width !== bmp.width || c.height !== bmp.height) {
         c.width = bmp.width;
@@ -1051,11 +1065,6 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
       }
       c.getContext("2d")?.drawImage(bmp, 0, 0);
       pageSize.current = { w, h };
-      setFrameMetrics((prev) =>
-        prev && prev.page.w === w && prev.page.h === h && prev.backing.w === bmp.width && prev.backing.h === bmp.height
-          ? prev
-          : { page: { w, h }, backing: { w: bmp.width, h: bmp.height } },
-      );
       setDrawn(true);
       if (pendingActionRef.current?.kind === "shot") {
         const { full } = pendingActionRef.current;
@@ -1429,12 +1438,13 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
   useEffect(() => {
     if (needPrivateReconnect) onRemotePrivateRequired({ kind: "reconnect" });
   }, [needPrivateReconnect, onRemotePrivateRequired]);
-  // the picture, letterboxed into the panel at the page's proportions (a phone's is narrower than the panel)
+  // the picture, letterboxed into the panel at the requested viewport's proportions (a phone's is narrower than
+  // the panel). The CSS box depends only on the requested logical viewport and the panel area, never on a
+  // transient frame or backing size, so a late/mismatched frame cannot shrink or bounce the canvas.
   const fit = useMemo(() => {
     if (!area || !size) return null;
-    const css = frameMetrics?.page ?? size;
-    return canvasFit(area, css, { mobile: phone, dpr: window.devicePixelRatio || 1, backing: frameMetrics?.backing });
-  }, [area, size, frameMetrics, phone]);
+    return canvasFit(area, size, { mobile: phone, dpr: window.devicePixelRatio || 1 });
+  }, [area, size, phone]);
   const directPhoneFit = useMemo(() => {
     if (!area) return { w: PHONE_SIZE.w, h: PHONE_SIZE.h, scale: 1 };
     return canvasFit(area, PHONE_SIZE, { mobile: true, dpr: window.devicePixelRatio || 1 });
@@ -1652,7 +1662,7 @@ function PreviewView({ mid, sid, cwd, port, path, machineName, hostnames, canDir
             {selectOpen && (
               <SelectListbox
                 select={selectOpen}
-                pageSize={frameMetrics?.page ?? pageSize.current}
+                pageSize={size ?? pageSize.current}
                 fit={fit}
                 area={area}
                 boxRef={box}

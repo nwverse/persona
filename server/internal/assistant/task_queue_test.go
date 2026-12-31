@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"slices"
@@ -153,7 +154,7 @@ func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
 	}
 	s.sendDigest(context.Background())
 	notices := f.notices()
-	if len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigAdmissionWait) {
+	if len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigAdmissionWait) {
 		t.Fatalf("one admission_wait notice expected, got %v", notices)
 	}
 	s.sweepAdmissionQueue(context.Background())
@@ -292,8 +293,8 @@ func failedSignalled(s *Service, id string) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, waits := b.pending[id+"|"+sigFailed]
-	_, sent := b.sent[id+"|"+sigFailed]
+	_, waits := b.pending[id+"|"+supervisequeue.SigFailed]
+	_, sent := b.sent[id+"|"+supervisequeue.SigFailed]
 	return waits || sent
 }
 

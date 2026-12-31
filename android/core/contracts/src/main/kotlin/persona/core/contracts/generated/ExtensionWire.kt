@@ -568,6 +568,7 @@ data class ExtensionContributes(
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
     @SerialName("deployment_verifiers") val deploymentVerifiers: List<ExtensionDeploymentVerifierItem>? = null,
     @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
+    @SerialName("people_lookup") val peopleLookup: List<ExtensionPeopleLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
     @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
@@ -624,6 +625,7 @@ private data class ExtensionContributesKnown(
     @SerialName("repository_providers") val repositoryProviders: List<ExtensionRepositoryProviderItem>? = null,
     @SerialName("deployment_verifiers") val deploymentVerifiers: List<ExtensionDeploymentVerifierItem>? = null,
     @SerialName("text_lookup") val textLookup: List<ExtensionTextLookupItem>? = null,
+    @SerialName("people_lookup") val peopleLookup: List<ExtensionPeopleLookupItem>? = null,
     @SerialName("memory_sources") val memorySources: List<ExtensionMemorySourceItem>? = null,
     @SerialName("disk_offload") val diskOffload: List<ExtensionDiskOffloadItem>? = null,
     @SerialName("web_shells") val webShells: List<ExtensionWebShellItem>? = null,
@@ -637,7 +639,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "people_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -687,6 +689,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             repositoryProviders = fields.repositoryProviders,
             deploymentVerifiers = fields.deploymentVerifiers,
             textLookup = fields.textLookup,
+            peopleLookup = fields.peopleLookup,
             memorySources = fields.memorySources,
             diskOffload = fields.diskOffload,
             webShells = fields.webShells,
@@ -744,6 +747,7 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             repositoryProviders = value.repositoryProviders,
             deploymentVerifiers = value.deploymentVerifiers,
             textLookup = value.textLookup,
+            peopleLookup = value.peopleLookup,
             memorySources = value.memorySources,
             diskOffload = value.diskOffload,
             webShells = value.webShells,
@@ -1389,6 +1393,33 @@ data class ExtensionTextLookupItem(
      * The languages it looks up. Only "en" is accepted for now; omitted means ["en"].
      */
     val languages: List<String>? = null,
+)
+
+/**
+ * Identifies one people_lookup provider within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionPeopleLookupContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A provider that resolves exact, unambiguous person identifiers in message text into inline person pills and profile
+ * cards (people_lookup.resolve, people_lookup.card; people_lookup.schema.json). Needs the program to speak the
+ * protocol.
+ */
+@Serializable
+data class ExtensionPeopleLookupItem(
+    val id: ExtensionPeopleLookupContributionID = ExtensionPeopleLookupContributionID(""),
+    /**
+     * Short display label for this people source, shown on profile cards.
+     */
+    val name: String? = null,
+    /**
+     * Optional explicit source prefixes (for example github, lark) matched by persona://person/<prefix>/<id> links.
+     */
+    val prefixes: List<String>? = null,
 )
 
 /**

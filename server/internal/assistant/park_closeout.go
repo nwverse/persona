@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -26,7 +27,6 @@ import (
 const (
 	maxAutomaticParks    = 3
 	closeoutBackfillMost = 4
-	sigParkedSummary     = "parked_summary"
 )
 
 var (
@@ -224,9 +224,9 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 			continue
 		}
 		switch g.Kind {
-		case sigIdle, sigStalled, sigOrphaned, sigAllStopped, sigStuck, sigStuckEscalated:
+		case supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigOrphaned, supervisequeue.SigAllStopped, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated:
 		default:
-			if timedRuntimeWait && g.Kind == sigReport {
+			if timedRuntimeWait && g.Kind == supervisequeue.SigReport {
 				continue
 			}
 			b.mu.Unlock()
@@ -254,14 +254,14 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 	// Reuse this sweep's reachable inventory; admission still rechecks current-turn identity before the write CAS.
 	if s.parkCloseout(ctx, t, agents[0], now) {
 		if e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID); ok && e.Machine == agents[0].MachineID &&
-			e.Session == agents[0].SessionID && e.Rev == agents[0].Rev && e.Signal != nil && e.Signal.Kind == sigIdle {
-			s.tasks.turns.SettleReceipts(ctx, turnReceipts([]superviseSignal{{Todo: t.ID, Kind: sigIdle, Key: e.Signal.Key}}), turns.Batch{})
+			e.Session == agents[0].SessionID && e.Rev == agents[0].Rev && e.Signal != nil && e.Signal.Kind == supervisequeue.SigIdle {
+			s.tasks.turns.SettleReceipts(ctx, turnReceipts([]supervisequeue.Signal{{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: e.Signal.Key}}), turns.Batch{})
 		}
 		b.mu.Lock()
 		for key, g := range b.pending {
 			if g.Todo == t.ID {
 				switch g.Kind {
-				case sigIdle, sigStalled, sigOrphaned, sigAllStopped, sigStuck, sigStuckEscalated:
+				case supervisequeue.SigIdle, supervisequeue.SigStalled, supervisequeue.SigOrphaned, supervisequeue.SigAllStopped, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated:
 					delete(b.pending, key)
 				}
 			}
@@ -538,32 +538,32 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 // automaticParkSummaryTo fixes the logical target routeTo would choose. Delivery still checks reachability; an
 // optimistic dispatcher lookup here only covers the no-main fallback and keeps generation and revalidation consistent.
 func (s *Service) automaticParkSummaryTo(ctx context.Context, cfg Settings, t Todo) string {
-	if to := s.digestTo(ctx, cfg, superviseSignal{Todo: t.ID}); to != "" {
+	if to := s.digestTo(ctx, cfg, supervisequeue.Signal{Todo: t.ID}); to != "" {
 		return to
 	}
 	return s.dispatcherOf(t.ID, func(string) bool { return true })
 }
 
 // One morning batch, starting the day after admission; never one immediate model wake per new park.
-func (s *Service) automaticParkSummary(ctx context.Context, t Todo, now time.Time) (superviseSignal, bool) {
+func (s *Service) automaticParkSummary(ctx context.Context, t Todo, now time.Time) (supervisequeue.Signal, bool) {
 	r := t.Supervision.Parking()
 	if t.DoneAt != nil || r == nil || r.Automatic == nil || !now.Before(r.Until) {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	a := r.Automatic
 	day := now.Format(time.DateOnly)
 	to := s.automaticParkSummaryTo(ctx, s.settings(ctx), t)
 	if now.Hour() < 9 || !a.FirstAt.In(now.Location()).Before(time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())) ||
 		to == "" || a.SummaryDay == day && a.SummaryTo == to {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigParkedSummary, Key: day + "|" + a.Dependency,
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigParkedSummary, Key: day + "|" + a.Dependency,
 		To: to, At: now}, true
 }
 
-func (s *Service) automaticParksTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) automaticParksTold(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigParkedSummary {
+		if g.Kind != supervisequeue.SigParkedSummary {
 			continue
 		}
 		_, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {
@@ -690,7 +690,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	block, _ := todobook.NewTaskRuntimeBlock(t, SessionRef{MachineID: primary.MachineID, SessionID: primary.SessionID}, wait, "", co.Waiting, primary.UpdatedAt)
 	block.Closeout = true
 	block.Rev = cmp.Or(primary.Rev, latest.Rev)
-	if err := s.recordTaskRuntimeReport(ctx, t, primary.MachineID, primary.SessionID, upReportBlocked, phase, wait, "", block, primary.UpdatedAt); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, primary.MachineID, primary.SessionID, supervisequeue.UpReportBlocked, phase, wait, "", block, primary.UpdatedAt); err != nil {
 		return t, false
 	}
 	current, exists := s.todoNow(t.ID)
@@ -702,7 +702,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 		s.parkCloseout(ctx, current, primary, now)
 		current, _ = s.todoNow(t.ID)
 	} else if !taskHasActiveBoundWake(current, now) {
-		s.signal(superviseSignal{Todo: t.ID, Kind: sigReport, Report: upReportBlocked, Key: "closeout-wait@" + primary.UpdatedAt.UTC().Format(time.RFC3339Nano), Machine: primary.MachineID, Session: primary.SessionID,
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Key: "closeout-wait@" + primary.UpdatedAt.UTC().Format(time.RFC3339Nano), Machine: primary.MachineID, Session: primary.SessionID,
 			Detail: prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: co.Waiting})})
 	}
 	return current, true

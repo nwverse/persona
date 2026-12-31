@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
@@ -64,7 +65,7 @@ type dispatchTask struct {
 	Cwd         string    `json:"cwd,omitempty"`
 	Title       string    `json:"title,omitempty"`
 	At          time.Time `json:"at"`
-	a2a         *a2aTask
+	a2a         *a2ahop.Task
 }
 
 // dispatchBook is the dispatched tasks, read from the settings on first use and saved on every change.
@@ -229,8 +230,8 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 	defer cancel()
 	a.Cwd = proto.ExpandHome(a.Cwd, am.Home)
-	source := a2aRef{machine, session}
-	launch := a2aLaunch{
+	source := a2ahop.Ref{machine, session}
+	launch := a2ahop.Launch{
 		CWD: a.Cwd, Launcher: a.Launcher, Runtime: a.Runtime,
 		Channel: a.Channel, Model: a.Model, Effort: a.Effort,
 		Speed: a.Speed, Capability: a.Capability,
@@ -241,7 +242,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	var resolved assistantwire.ResolvedLaunchWire
 	var fit models.StartAgent
 	var refused error
-	if !s.dispatchRetry(sctx, source, string(a.MessageID)) {
+	if !s.a2aHop.DispatchRetry(sctx, source, string(a.MessageID)) {
 		var rerr error
 		resolved, _, rerr = s.models().ResolveLaunch(sctx, models.LaunchResolveReq{
 			Draft:   assistantwire.LaunchDraftInput{Machine: am.ID, Workdir: a.Cwd, Branch: launch.Branch, Preset: launch.Tier, Runtime: launch.Runtime, Channel: launch.Channel, Launcher: launch.Launcher, Model: launch.Model, Effort: launch.Effort, Speed: launch.Speed, Capability: launch.Capability},
@@ -306,10 +307,10 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		task := tracker.Task
 		first := task.Events[0]
 		first.Text = params["prompt"].(string)
-		params["prompt"] = a2aPrompt(task, &first, source, string(s.lang(sctx)), s.a2aLaunchExecutable(sctx, am, params))
+		params["prompt"] = a2ahop.Prompt(task, &first, source, string(s.lang(sctx)), s.a2aHop.A2ALaunchExecutable(sctx, am, params))
 		params["session_id"] = task.TargetSession
-		params["client_msg_id"] = a2aDeliveryID(task.ID, 1)
-		params["message_source"] = a2aMessageSource(source)
+		params["client_msg_id"] = a2ahop.DeliveryID(task.ID, 1)
+		params["message_source"] = a2ahop.MessageSource(source)
 	}
 	ct := s.autonomyEngine().PropagateTaint(ctx, s.canonical(machine), session, nil, a.Prompt, nil, "", true, now)
 	if tracker != nil && tracker.Task.ContentTaint.Active() {
@@ -439,7 +440,7 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	tasks, _, err := s.dispatchTasks(ctx, a2aRef{machine, session})
+	tasks, _, err := s.dispatchTasks(ctx, a2ahop.Ref{machine, session})
 	if err != nil {
 		return "", err
 	}
@@ -465,7 +466,7 @@ func (s *Service) dispatchRead(ctx context.Context, machine, session string, arg
 	t := found[0]
 	wait := min(time.Duration(max(a.WaitSeconds, 0))*time.Second, dispatchWaitMost)
 	if t.a2a != nil {
-		return s.readDispatchA2A(ctx, a2aRef{machine, session}, t.a2a, wait)
+		return s.readDispatchA2A(ctx, a2ahop.Ref{machine, session}, t.a2a, wait)
 	}
 	state := s.dispatchState(ctx, t, time.Now())
 	for deadline := time.Now().Add(wait); state == "working" && time.Now().Before(deadline); {
@@ -514,8 +515,8 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 	var b strings.Builder
 	b.WriteString("Computers a task can go to:\n")
 	inventory, readErr := s.deviceInventoryWithErr(ctx)
-	_, durableErr := s.a2aStore()
-	cfg := s.a2aConfig(ctx)
+	_, durableErr := s.a2aHop.A2AStore()
+	cfg := s.a2aHop.A2AConfig(ctx)
 	var targets, online []Device
 	if readErr != nil {
 		b.WriteString("- computer status unavailable; retry the check later\n")
@@ -523,7 +524,7 @@ func (s *Service) dispatchOverview(ctx context.Context, machine string, mine []d
 	}
 	for _, m := range inventory.Devices {
 		if s.canonical(m.ID) == machine ||
-			durableErr == nil && !s.a2aMachineAllowed(ctx, cfg, s.canonical(m.ID)) {
+			durableErr == nil && !s.a2aHop.A2AMachineAllowed(ctx, cfg, s.canonical(m.ID)) {
 			continue
 		}
 		targets = append(targets, m)

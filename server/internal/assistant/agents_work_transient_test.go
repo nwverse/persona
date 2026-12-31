@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -398,7 +399,7 @@ func TestRateLimitRetryStopsAndNotifiesSupervisor(t *testing.T) {
 	guidance := workT(s.lang(ctx), "rate_limit_recovery")
 	waitFor(t, "rate-limit recovery notice to the supervisor", func() bool {
 		for _, notice := range f.noticesTo(todo.Supervision.Supervisor) {
-			if strings.Contains(notice, "signal="+sigInterrupted) && strings.Contains(notice, guidance) {
+			if strings.Contains(notice, "signal="+supervisequeue.SigInterrupted) && strings.Contains(notice, guidance) {
 				return true
 			}
 		}

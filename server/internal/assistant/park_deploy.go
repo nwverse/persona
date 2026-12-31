@@ -148,6 +148,6 @@ func (s *Service) applyParkDeployment(ctx context.Context, id string, held *Task
 		s.logf("task %s: record deployed wait: %v", id, err)
 	}
 	if changed {
-		s.signal(superviseSignal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true})
+		s.signal(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(&v), ParkWake: true})
 	}
 }

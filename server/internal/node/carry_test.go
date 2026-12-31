@@ -271,7 +271,9 @@ func TestCarryConcurrentReconnects(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 50 {
-				old := &Node{finishedSince: map[string]finishedClock{"p": {since: time.Now()}}, blockedAt: map[string]time.Time{"b": time.Now()}, agentTerms: map[string]string{"t": "s"}}
+				old := &Node{blockedAt: map[string]time.Time{"b": time.Now()}}
+				old.terminals.Remember("p", "server", "s")
+				old.terminals.MarkWorktree("t")
 				old.transcriptMetaCache.Metas().Put("s.jsonl", quickMeta{size: 42, readAt: time.Now()})
 				c.handOver(old)
 				next := &Node{state: newRecords()}

@@ -588,16 +588,16 @@ func (n *Node) attachCodexWait(ctx context.Context, w *panes.Wait, thread, how s
 	}
 	n.logf("codex %s: thread %s attached to row %s (%s)", w.Pane(), thread, w.ID(), how)
 	if !w.Manual() {
-		n.namePersonaTab(ctx, w.Pane(), thread)
+		n.reclaimer().NameTab(ctx, w.Pane(), thread)
 		if w.Excluded() != "" {
 			n.mu.Lock()
 			v := n.panes.View()
-			mark := n.personaTabLocked(v, v.Agent(thread))
+			mark := n.terminals.Owner(n.state, v, v.Agent(thread))
 			n.mu.Unlock()
 			if mark == w.ID() {
 				if h, ref, err := n.paneHost(w.Pane()); err == nil {
 					if launch, ok := h.(host.Launcher); ok {
-						n.markPersonaTab(ctx, launch, ref, thread)
+						n.reclaimer().MarkTab(ctx, launch, ref, thread)
 					}
 				}
 			}

@@ -41,7 +41,7 @@ func (n *Node) terminalPane(ctx context.Context, id string) (string, error) {
 	}
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
-		if p, ok := n.keptPane(id); ok { // a stopped agent's terminal: the shell it left (stopped.go, #4754)
+		if p, ok := n.reclaimer().KeptPane(id); ok { // a stopped agent's terminal: the shell it left (stopped.go, #4754)
 			return p.PaneID, nil
 		}
 	}
@@ -164,7 +164,7 @@ func (n *Node) listPanes(ctx context.Context) (proto.PanesResponse, error) {
 			item := proto.PaneItem{Pane: p.PaneID, Terminal: panePrefix + p.PaneID, TabID: proto.PaneTabID(p.TabID),
 				WorkspaceID: proto.PaneWorkspaceID(p.WorkspaceID), Agent: p.Agent, Status: proto.PaneItemStatus(p.AgentStatus),
 				Title: p.Title, Cwd: p.Cwd, SessionID: wireids.SessionID(sessionOf[p.PaneID])}
-			if id := n.personaTabLocked(v, p); validID(id) && p.Agent == "" && item.SessionID == "" {
+			if id := n.terminals.Owner(n.state, v, p); validID(id) && p.Agent == "" && item.SessionID == "" {
 				item.AgentSession = id // the terminal a stopped agent left (stopped.go)
 			}
 			ph.Panes = append(ph.Panes, item)
@@ -192,7 +192,7 @@ func paneSessions(v panes.View) map[string]string {
 // plainShellLocked says whether p is a plain shell as panes.list lists it: no agent in it, no agent session of the
 // node's on it (sessionOf, paneSessions), and not the terminal a stopped agent left (agent_session). n.mu is held.
 func (n *Node) plainShellLocked(v panes.View, p host.Agent, sessionOf map[string]string) bool {
-	return p.Agent == "" && sessionOf[p.PaneID] == "" && !validID(n.personaTabLocked(v, p))
+	return p.Agent == "" && sessionOf[p.PaneID] == "" && !validID(n.terminals.Owner(n.state, v, p))
 }
 
 // paneAbilities is what the menu methods (panes_actions.go, rename.go) can do on h, from what h implements: the
