@@ -259,7 +259,7 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
                 aria-hidden
                 className={cx(
                   "size-2 rounded-full",
-                  syncState === "attention" ? "bg-orange" : syncState === "syncing" ? "animate-pulse bg-green" : "bg-green",
+                  syncState === "attention" ? "bg-orange" : syncState === "syncing" ? "busy-motion animate-pulse bg-green" : "bg-green",
                 )}
               />
             </span>
