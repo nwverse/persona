@@ -678,6 +678,7 @@ struct RolePipelineMiniRail: View, Equatable {
 struct RolePipelineMiniRailIfPresent: View {
     var todo: TodoItem
     var status: AssistantEntries.Status
+    var markWidth: CGFloat = Theme.Size.markM
 
     var body: some View {
         if AppModel.shared.collaborationRolesEnabled, let summary = todo.rolePipeline {
@@ -686,7 +687,7 @@ struct RolePipelineMiniRailIfPresent: View {
                 stopped: RolePipelineDockLogic.stoppedState(summary: summary, taskStatus: status)
             )
             .equatable()
-            .padding(.leading, Theme.Space.m + Theme.Size.markM + Theme.Space.s)
+            .padding(.leading, TrayOpenTaskButton.lead(for: markWidth))
             .padding(.trailing, Theme.Space.m)
             .padding(.bottom, Theme.Space.xs)
         }

@@ -651,7 +651,7 @@ func (s *Service) supplementInvestigationFindings(ctx context.Context, t Todo, i
 	checked := activeTodoAgents(t)
 	if err := taskapp.EnsureWorkersNotExecuting(len(checked), func(i int) (bool, bool, string, string) {
 		return checked[i].Source == todobook.SourceReview, checked[i].StartError != "", checked[i].MachineID, checked[i].SessionID
-	}, s.queuedFor, func(m string) ([]proto.Session, error) {
+	}, s.relays.QueueCount, func(m string) ([]proto.Session, error) {
 		list, _, _, listErr := s.sessionsMutedWithCompleteness(ctx, m)
 		return s.deletionRows(ctx, m, list, false), listErr
 	}, func(m string, c proto.Session) (time.Time, bool) {
@@ -979,7 +979,7 @@ func (s *Service) notifySupervisorInvestigationReviewBlocked(ctx context.Context
 	if skip {
 		return
 	}
-	if !s.signalReplacing(nil, superviseSignal{Todo: t.ID, Kind: sigIdle, Key: fmt.Sprintf("investigation-review|%s|n%d", stateKey, nextSeq), Handoff: true, Detail: detail}) {
+	if !s.signalReplacing(nil, supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Key: fmt.Sprintf("investigation-review|%s|n%d", stateKey, nextSeq), Handoff: true, Detail: detail}) {
 		return
 	}
 	b.mu.Lock()
@@ -1015,7 +1015,7 @@ func (s *Service) sweepCloseoutRejectionReminders(ctx context.Context, now time.
 		if !due {
 			continue
 		}
-		sig := superviseSignal{Todo: t.ID, Kind: sigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(), To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
+		sig := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigIdle, Handoff: true, Key: rs.Key(), Detail: rs.Detail(), To: s.todoReadySupervisor(ctx, s.settings(ctx), t)}
 		if !s.signalReplacing(nil, sig) {
 			continue
 		}

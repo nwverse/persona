@@ -66,7 +66,7 @@ func (m *Machine) encodeKept(list []proto.Session, owner string, raws map[string
 // apps got last. The immutable kept list is its own version (keptListOf).
 func (h *Hub) broadcastSessions(m *Machine, list []proto.Session) {
 	owner := h.machineOwner(m.cfg.ID)
-	shown := h.shown(m.cfg.ID, list)
+	shown := h.deletions().Shown(m.cfg.ID, list)
 	enc := m.kept.Encode(shown, owner, m.rawsFor(list))
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
@@ -210,7 +210,7 @@ func (h *Hub) snapshotSessions(c *client, m *Machine) {
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	kept := m.keptSessions()
-	visible := h.shown(m.cfg.ID, kept)
+	visible := h.deletions().Shown(m.cfg.ID, kept)
 	rows := m.kept.Encode(visible, h.machineOwner(m.cfg.ID), m.rawsFor(kept))
 	var localized sessioncache.AttentionFrames
 	if !c.delta {

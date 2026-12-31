@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -193,7 +194,7 @@ func TestOutboundPromiseEscalationAndExactTopicFulfillment(t *testing.T) {
 		!strings.Contains(task.Notes, "outward-fulfilled") {
 		t.Fatal("fulfilled promise did not update the readable task record")
 	}
-	if _, holds := s.digestEntry(ctx, superviseSignal{Todo: e.Reply.TodoID, Kind: sigReport, Report: upReportBlocked,
+	if _, holds := s.digestEntry(ctx, supervisequeue.Signal{Todo: e.Reply.TodoID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked,
 		Key: "promise:" + e.Reply.ID}, ""); holds {
 		t.Fatal("fulfilled promise left an obsolete supervisor signal deliverable")
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -309,7 +310,9 @@ func TestConversationRouteAnswerUnchanged(t *testing.T) {
 		slices.Contains(rowAsks(t, sc.s, sc.row), "todo:decision@"+sc.values[fixtureRound]) {
 		t.Fatalf("no-Agent conversation decision answer: rows=%+v err=%v ask=%+v", rows, err, got)
 	}
-	if !slices.ContainsFunc(pendingFor(sc.s, sc.row), func(g superviseSignal) bool { return g.Kind == sigIdle && strings.Contains(g.Detail, "Hanami") }) {
+	if !slices.ContainsFunc(pendingFor(sc.s, sc.row), func(g supervisequeue.Signal) bool {
+		return g.Kind == supervisequeue.SigIdle && strings.Contains(g.Detail, "Hanami")
+	}) {
 		t.Fatalf("supervisor handoff missing: %+v", pendingFor(sc.s, sc.row))
 	}
 	drainAskScene(t, sc.s)

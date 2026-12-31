@@ -32,7 +32,7 @@ func (s *Service) autoFresh() *autofresh.Component {
 		MeetingTurnNow:  s.meetingHooks().TurnNow,
 		Models:          s.models,
 		Policy:          s.autoFreshSegmentPolicy,
-		QueuedFor:       s.queuedFor,
+		QueuedFor:       func(id string) int { return s.relays.QueueCount(id) },
 		Roles:           s.autoFreshRoles,
 		Rotates:         s.autoFreshRotates,
 		SegmentsEnabled: s.segmentsEnabled,

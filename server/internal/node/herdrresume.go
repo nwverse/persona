@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
@@ -301,7 +302,7 @@ func (n *Node) reportResumeLater(pane string, spec agentLaunch, movedFrom ...str
 	n.resumeWait.Go(func() {
 		n.reportResume(context.Background(), h, pane, spec)
 		for _, prevID := range movedFrom {
-			n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, spec.ID)
+			n.reclaimer().MoveTab(context.Background(), h, pane, prevID, spec.ID)
 		}
 	})
 }
@@ -392,13 +393,14 @@ func (n *Node) claimResumes(agents []host.Agent) *herdr.BackfillPlan {
 	tabs := map[string]string{}
 	layout, _ := v.LayoutOf(host.Herdr)
 	for p := range layout.Panes() {
-		tabs[p.PaneID] = p.Tokens[personaTabToken]
+		tabs[p.PaneID] = p.Tokens[reclaim.TabToken]
 	}
 	var rows []herdr.ResumeRow
 	for _, a := range agents {
 		if id, ok := herdr.ResumeSession(a, v.Session(a.PaneID)); ok {
 			st, known := n.resumeState(id)
-			rows = append(rows, herdr.NewResumeRow(a, id, conversations[a.PaneID], st, known).WithTab(tabs[a.PaneID], n.herdrTabMarks[a.PaneID].id))
+			_, pendingID := n.terminals.Pending(a.PaneID)
+			rows = append(rows, herdr.NewResumeRow(a, id, conversations[a.PaneID], st, known).WithTab(tabs[a.PaneID], pendingID))
 		}
 	}
 	return n.launches.Claim(rows)
@@ -421,13 +423,13 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		defer cancel()
 		marked := maps.Collect(plan.Tabs())
 		for pane, id := range plan.Tabs() {
-			n.restorePersonaTab(ctx, h, pane, id)
+			n.reclaimer().RestoreTab(ctx, h, pane, id)
 		}
 		for _, pane := range plan.Moved() {
 			if spec, ok := n.launches.Of(pane); ok {
 				n.logf("herdr resume: %s (%s) is on a new herdr server: its resume command again", pane, spec.ID)
 				if st, _ := n.resumeState(spec.ID); marked[pane] == "" && st.PersonaTab && st.Pane == pane {
-					n.restorePersonaTab(ctx, h, pane, spec.ID)
+					n.reclaimer().RestoreTab(ctx, h, pane, spec.ID)
 				}
 				n.reportResume(ctx, h, pane, spec)
 			}

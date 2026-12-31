@@ -196,6 +196,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_drain(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_drainLaunch(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    scope: JString,
+) -> jbyteArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        let runtime = core(handle)?;
+        let scope: String = env.get_string(&scope).ok()?.into();
+        env.byte_array_from_slice(&runtime.drain_launch(&scope))
+            .ok()
+            .map(JByteArray::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_persona_core_rustcore_NativeBridge_flush(
     _env: JNIEnv,
     _class: JClass,
@@ -268,6 +287,25 @@ pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectNeedsYou<'
     catch_unwind(AssertUnwindSafe(|| {
         let input: String = env.get_string(&input).ok()?.into();
         let projection = persona_core_domain::needs_you::project(&serde_json::from_str(&input).ok()?).ok()?;
+        env.new_string(serde_json::to_string(&projection).ok()?).ok()
+    }))
+    .ok()
+    .flatten()
+    .or_else(|| env.new_string("").ok())
+    .unwrap_or_default()
+}
+
+/// Assistant entry rows and counts. Debug/test only; no Release Android entry point or UI switch.
+#[cfg(not(feature = "release-android"))]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_persona_core_rustcore_NativeBridge_projectEntries<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    input: JString<'a>,
+) -> JString<'a> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let input: String = env.get_string(&input).ok()?.into();
+        let projection = persona_core_domain::entries::project(&serde_json::from_str(&input).ok()?).ok()?;
         env.new_string(serde_json::to_string(&projection).ok()?).ok()
     }))
     .ok()

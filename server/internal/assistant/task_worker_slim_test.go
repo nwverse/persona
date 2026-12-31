@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -239,7 +240,7 @@ func slimOutputs(t *testing.T, policy string, runtime, dedup, worker *bool) [4]s
 	}
 	main, _ := json.Marshal([]any{f.prepared[len(f.prepared)-1], s.settings(t.Context()).supervisionPolicyFor(supervisionrole.RoleMain())})
 	mainJSON := strings.ReplaceAll(string(main), s.knowledge.Dir(), "<hub>/data") // #41795: normalize per-render TempDir KB path so byte parity compares prompts
-	entry := prompts.SuperviseEntry{ID: "todo_one", Title: "Update the build", Kind: sigIdle, Detail: "The worker left a checkpoint",
+	entry := prompts.SuperviseEntry{ID: "todo_one", Title: "Update the build", Kind: supervisequeue.SigIdle, Detail: "The worker left a checkpoint",
 		DoneWhen: []string{"Build passes"}, Asked: "Use the updated build inputs.", Last: "Latest worker answer", LastAt: time.Unix(200, 0)}
 	digest := s.renderQueuedDigest(t.Context(), "main-1", []prompts.SuperviseEntry{entry, entry})
 	ws, wf, _ := taskHandoffTestFixture(t, "codex")

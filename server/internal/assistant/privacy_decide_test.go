@@ -7,9 +7,11 @@ import (
 	"time"
 
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -130,7 +132,7 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	if task.Audience != db.AudienceAutonomous || task.DirectionID != "" {
 		t.Fatal(task.Audience, task.DirectionID)
 	}
-	msg := relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{{Kind: sigNeedsYou}})}
+	msg := relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{{Kind: supervisequeue.SigNeedsYou}})}
 	if space, _, _ := s.contextSpace(ctx, ContextParams{SessionID: "space-lead"}, false); space != "qa-plain" || !s.supervisionRoleOf(ctx, "space-lead").IsLeader() || s.liveSideSupervisor(ctx, "space-lead") || !s.shouldHoldSupervisionPushes(ctx, "space-lead", msg) || !s.shouldHoldSupervisionPushes(ctx, "space-member", msg) {
 		t.Fatal("USM-02: space, role or push policy")
 	}

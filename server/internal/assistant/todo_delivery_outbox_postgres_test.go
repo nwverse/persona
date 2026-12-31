@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,7 +48,7 @@ func TestTodoOutboxCommittedPRFactReplaysPostgres(t *testing.T) {
 	if err := restarted.replayPRStatusClaims(ctx); err != nil {
 		t.Fatal(err)
 	}
-	key := wakeDeliveryKey(superviseSignal{Todo: task.ID, Kind: sigPRMerged, Key: prMergeSignalKey(task.PRURL)})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKey(task.PRURL)})
 	requireTodoDeliveryState(t, restarted, key, todoruntime.Queued())
 	sendV2WakeupDigest(t, restarted)
 	waitFor(t, "confirmed merge wake", func() bool { return todoDeliveryState(t, restarted, key) == todoruntime.Acked() })
@@ -70,7 +71,7 @@ func TestTodoOutboxQueuedAndDispatchedReplayPostgres(t *testing.T) {
 	if _, err := s.editTodo(ctx, child.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	key := wakeDeliveryKey(superviseSignal{Todo: parent.ID, Kind: sigParentCloseout, Key: parentCloseoutKey(parent, []Todo{child})})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: parent.ID, Kind: supervisequeue.SigParentCloseout, Key: parentCloseoutKey(parent, []Todo{child})})
 	requireTodoDeliveryState(t, s, key, todoruntime.Queued())
 	unblockOutboxWrites(t, st)
 

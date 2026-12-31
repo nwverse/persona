@@ -32,7 +32,7 @@ func LimitOfTurn(sess proto.Session) proto.Session {
 // Kind is the supervision signal kind shared with the root package's routing.
 const Kind = "leader_down"
 
-// Report values carried in superviseSignal.Report.
+// Report values carried in supervisequeue.Signal.Report.
 const (
 	ReportDown     = "down"
 	ReportSwitched = "switched"
@@ -103,7 +103,7 @@ func Skips(from []convswitch.CandidateSkip) []Skip {
 	return out
 }
 
-// Event is the direction-level notice the root turns into a superviseSignal. Its fields stay unexported so the
+// Event is the direction-level notice the root turns into a supervisequeue.Signal. Its fields stay unexported so the
 // component adds no exported-field record to the domain ratchet; the root reads them through accessors.
 type Event struct {
 	report    string

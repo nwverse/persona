@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
@@ -365,7 +366,7 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 	}
 	if changed {
 		s.todosChanged(ctx)
-		s.signal(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
+		s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: fmt.Sprintf("role-pipeline:%s:%d", t.ID, p.Revision),
 			Detail: "Collaboration pipeline: the final stage passed; review the result with task_review.", At: now})
 	}
 	return nil
@@ -373,10 +374,10 @@ func (s *Service) markRolePipelineReview(ctx context.Context, t Todo, p *assista
 
 // recordRoleStageProgress keeps the task card working after an intermediate stage or rework dispatch.
 func (s *Service) recordRoleStageProgress(ctx context.Context, t Todo, machine, session, note string, now time.Time) error {
-	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, upReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
+	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, supervisequeue.UpReportProgress, assistantwire.TaskPhaseWorking, nil, "", nil, now); err != nil {
 		return err
 	}
-	s.noteProgress(ctx, t.ID, TaskProgress{Kind: upReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
+	s.noteProgress(ctx, t.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: clip(oneLine(note), 200), At: now.UTC(),
 		Machine: s.canonical(machine), Session: session})
 	return nil
 }
@@ -638,7 +639,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.NotifySupervisorFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
 		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), h.SupervisorFn, func(_, k, detail string, at time.Time) error {
 			machine := s.conversationMachine(ctx, p.Supervisor, "")
-			msg := relayMsg{Tool: superviseTool, From: superviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relayMsgIDText(p.Supervisor, relayMsg{Tool: superviseTool}, k)}
+			msg := relay.Message{Tool: relay.SuperviseTool, From: relay.SuperviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relay.MessageIDText(p.Supervisor, relay.Message{Tool: relay.SuperviseTool}, k)}
 			return rolepipeline.SendOnce(func() (bool, error) { return s.relayArrived(machine, p.Supervisor, msg) },
 				func() (bool, error) { return s.tryDirectRelayWithHold(ctx, machine, p.Supervisor, &msg) })
 		})

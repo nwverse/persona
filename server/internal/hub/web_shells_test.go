@@ -12,6 +12,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
@@ -246,7 +247,8 @@ func TestWebShellSafeUI(t *testing.T) {
 func TestWebShellMultiManagerPrecedenceAndDedup(t *testing.T) {
 	// Default manager "m-beta" vs non-default "m-alpha": discovery (writeMergedWebShells) and serving (resolveWebShellRef)
 	// must agree on default-first order AND include shells installed only on non-default managers.
-	h := &Hub{}
+	h := &Hub{cfg: defaultConfig()}
+	h.cfg.Assistant.External = true
 	h.owners.def = "m-beta"
 	h.owners.until = time.Now().Add(time.Hour) // keep cached default owner without DB
 
@@ -273,12 +275,18 @@ func TestWebShellMultiManagerPrecedenceAndDedup(t *testing.T) {
 	}
 
 	// 2. Discovery merge (answers arrive in default-first order: m-beta then m-alpha): deduplicated with exact same winner.
-	answers := []listAnswer{
-		{id: "m-beta", status: http.StatusOK, body: []byte(`{"web_shells":[{"extension":"shared-ext","id":"main","key":"shared-ext/main","version":"2.0.0","name":"Beta Main"}]}`)},
-		{id: "m-alpha", status: http.StatusOK, body: []byte(`{"web_shells":[{"extension":"shared-ext","id":"main","key":"shared-ext/main","version":"1.0.0","name":"Alpha Main"},{"extension":"alpha-only","id":"solo","key":"alpha-only/solo","version":"1.0.0","name":"Alpha Solo"}]}`)},
+	bodies := map[string]string{
+		"m-beta":  `{"web_shells":[{"extension":"shared-ext","id":"main","key":"shared-ext/main","version":"2.0.0","name":"Beta Main"}]}`,
+		"m-alpha": `{"web_shells":[{"extension":"shared-ext","id":"main","key":"shared-ext/main","version":"1.0.0","name":"Alpha Main"},{"extension":"alpha-only","id":"solo","key":"alpha-only/solo","version":"1.0.0","name":"Alpha Solo"}]}`,
 	}
 	w := httptest.NewRecorder()
-	writeMergedWebShells(w, answers)
+	h.bus.current = map[string]*busConn{
+		"m-alpha": {presence: busPresence{ID: "m-alpha", Role: bus.RoleManager}},
+		"m-beta":  {presence: busPresence{ID: "m-beta", Role: bus.RoleManager}},
+	}
+	h.lists().Merge(w, httptest.NewRequest(http.MethodGet, "/api/v1/extensions/-/web-shells", nil), "web_shells", func(w http.ResponseWriter, _ *http.Request, id string) {
+		_, _ = w.Write([]byte(bodies[id]))
+	})
 	if w.Code != http.StatusOK {
 		t.Fatalf("writeMergedWebShells status: %d %s", w.Code, w.Body.String())
 	}

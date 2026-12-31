@@ -98,7 +98,7 @@ type RelayMessage[Request, Reply any] struct {
 	// Handover: the hand-over of the owner's words this conversation_send is, and Answers: the one it answers
 	Handover string `json:"handover,omitempty"`
 	Answers  string `json:"answers,omitempty"`
-	// DeferredWake marks a message in relayState.Later held back by the per-sender wake cap (conversation_fanout.go, #14352). NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
+	// DeferredWake marks a message in relay.state.Later held back by the per-sender wake cap (conversation_fanout.go, #14352). NoWake marks an explicit wake: false silent send, skipped by keptwatch/relay_kept; older versions ignore it and see zero LookBy.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
 	NoWake       bool `json:"no_wake,omitempty"`
 	// WakeAt is the wake_by deadline in the payload JSONB (zero = fanout-cap slot); no migration needed.

@@ -334,3 +334,55 @@ func TestCanonicalSystemdHubSelfHealsResidualAliasSymlinksAndDropins(t *testing.
 		t.Fatalf("custom drop-in file mode = %v (%v), want 0600", info.Mode().Perm(), err)
 	}
 }
+
+func TestCanonicalSystemdHubSelfHealsCompatDropinEnvAndSkipsSymlinkDropin(t *testing.T) {
+	runner := &fakeRun{}
+	env, bin := newMigrationEnv(t, "linux", runner)
+	unitDir := UnitDir(env)
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonSvc := filepath.Join(unitDir, "personad.service")
+	canonSock := filepath.Join(unitDir, "personad.socket")
+	if err := os.WriteFile(canonSvc, []byte(HubServiceUnit(env.Root, false, true, false)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonSock, []byte(HubSocketUnit([]string{":18660"})), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(canonSvc+".d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, legacyHome := compat.EnvNames("PERSONA_HOME")
+	compatFile := filepath.Join(canonSvc+".d", CompatDropin)
+	if err := os.WriteFile(compatFile, []byte("[Service]\nExecStart=\nExecStart=\""+filepath.Join(env.Root, "bin", compat.DaemonBinary)+"\" hub\nEnvironment=\""+legacyHome+"="+env.Root+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	extDropin := filepath.Join(env.Home, "external-dropin.conf")
+	extText := "[Service]\nEnvironment=\"" + legacyHome + "=" + env.Root + "\"\n"
+	if err := os.WriteFile(extDropin, []byte(extText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(extDropin, filepath.Join(canonSvc+".d", "85-linked.conf")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := SystemdService(context.Background(), env, SetupServiceConfig{Listen: ":18660"}, bin); err != nil {
+		t.Fatal(err)
+	}
+	compatBytes, err := os.ReadFile(compatFile)
+	if err != nil || strings.Contains(string(compatBytes), legacyHome) || strings.Contains(string(compatBytes), "/bin/"+compat.DaemonBinary) ||
+		!strings.Contains(string(compatBytes), "PERSONA_HOME="+env.Root) || !strings.Contains(string(compatBytes), bin) {
+		t.Fatalf("compat drop-in not scrubbed cleanly: %v\n%s", err, string(compatBytes))
+	}
+	if info, err := os.Lstat(compatFile); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("compat drop-in mode = %v (%v), want 0600", info.Mode().Perm(), err)
+	}
+	// Symlinked drop-in target remains untouched in both content and permissions.
+	if b, err := os.ReadFile(extDropin); err != nil || string(b) != extText {
+		t.Fatalf("symlinked drop-in target was modified: %v\n%s", err, string(b))
+	}
+	if info, err := os.Lstat(extDropin); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("symlinked drop-in target mode = %v (%v), want 0600", info.Mode().Perm(), err)
+	}
+}

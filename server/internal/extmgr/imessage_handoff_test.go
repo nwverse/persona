@@ -1444,6 +1444,32 @@ func TestIMessageMigrationCommitsChoiceAndEnableTogether(t *testing.T) {
 	}
 }
 
+func TestIMessageMigrationLeavesUninstallStopShellUntouched(t *testing.T) {
+	h, store := imessageMigrationHub(t)
+	ctx := context.Background()
+	h.cfg.IMessage = &imessagewire.Config{Machine: "mac"}
+	if err := store.PutSetting(ctx, "migrations.builtin_stop_shell."+imessagewire.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	before := h.imessageRow().Record
+	h.migrateIMessage(ctx)
+	assertStopped := func(t *testing.T, row *extension.Extension) {
+		t.Helper()
+		if row == nil || row.Record.Enabled || imessageRowPickedMac(row) != "" || !row.Record.UpdatedAt.Equal(before.UpdatedAt) {
+			t.Fatalf("legacy migration reopened the uninstall stop shell: %+v", row)
+		}
+	}
+	assertStopped(t, h.imessageRow())
+	h2 := newTestManager(t)
+	h2.store, h2.cfg.IMessage = store, &imessagewire.Config{Machine: "mac"}
+	_, _ = imessageNode(t, h2, imessageConnectorAnswer)
+	startTestExtensions(t, h2)
+	assertStopped(t, h2.imessageRow())
+	if machine, legacy := h2.imessageSelection(h2.imessageRow()); machine != "" || legacy {
+		t.Fatalf("uninstall stop shell selected legacy Messages: machine=%q legacy=%t", machine, legacy)
+	}
+}
+
 func TestIMessageMigrationWriteFailuresStayReentrant(t *testing.T) {
 	h, store := imessageMigrationHub(t)
 	ctx := context.Background()

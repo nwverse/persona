@@ -1,8 +1,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"cmp"
 	"context"
 	"encoding/json"
@@ -42,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/promptcontent"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -144,7 +143,7 @@ func (n *Node) assistantSessionRoute(id string, pass *listRound) (assistant bool
 	a := n.panes.View().Agent(id)
 	knownPath := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
-	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
+	if ok || n.externalStarts.has(id) || n.processes.RoundParent(n.state, id) != "" {
 		return true, ""
 	}
 	// A real host pane is stronger evidence than a working directory: users may resume a terminal session there.
@@ -447,7 +446,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	}
 	var previousStopAt int64
 	if id != "" {
-		release, err := n.beginInput(ctx, id)
+		release, err := n.assistantExec().BeginInput(ctx, n.state, id, admissionFrom(ctx), n.SendHeld)
 		if err != nil {
 			return "", err
 		}
@@ -574,8 +573,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	if err := n.validAssistantModes(ctx, launcherOr(launcher, st.Launcher()), mode, effort); err != nil {
 		return "", err
 	}
-	isMain, mainWindow := executionOption(options).IsMain, executionOption(options).MainCompactWindow
-	isLeader := executionOption(options).IsLeader
+	isMain, isLeader, mainWindow := nodeassistant.WindowForStart(st, executionOption(options).Execution, len(options) != 0)
 	policy := executionOption(options).SupervisionInstructions
 	policyResolved := executionOption(options).SupervisionResolved || policy != ""
 	policyRole := executionOption(options).SupervisionRole
@@ -601,10 +599,6 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		}
 	}
 	interject := executionOption(options).Interject // this message, not the conversation (assistant_interject.go)
-	if len(options) == 0 {
-		isMain, mainWindow = st.IsMain(), st.MainCompactWindow()
-		isLeader = st.IsLeader()
-	}
 	// A guest conversation: a new one asked for, or one that is.
 	guest, guestKind, guestWebRead := st.Guest(), st.GuestKind(), st.GuestWebRead()
 	guestIsRoom := false
@@ -859,7 +853,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		if err != nil {
 			return "", err
 		}
-		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported)
+		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyUnsupported)
 		return n.sendCursorInput(ctx, target, cursorH, id, cwd, rl, text, images, mode, effort, execution, isMain, callerModeExplicit, origin, originKnown, selected)
 	}
 	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
@@ -980,7 +974,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		ctx = assistant.WithOrchestrator(ctx, execution.Orchestrator)
 		ctx = assistant.WithInterject(ctx, interject)
 		ctx = context.WithValue(ctx, nodeassistant.RuntimeMainConversationKey{}, isMain && guest == nil)
-		superviseRoundFrom(ctx).set(roundKept, roundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
+		nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyUnsupported) // a runtime keeps its own context (assistant_round.go)
 		return n.sendRuntimeInput(telemetry.WithNodeSend(ctx, timing), target, onRuntime, id, cwd, rl, text, images, mode, execution.Public, execution.Strict, callerModeExplicit, origin, originKnown, selected, previousStopAt, execution.Model, eff, policy, style)
 	}
 	if !execution.Orchestrator.Empty() {
@@ -1269,7 +1263,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	// fallback model to answer.
 	// A pending rewind already leaves the refused turn out, and may go on from a line inside it: cutting the file would take
 	// that line away and leave the conversation nothing to resume at.
-	if agent == "claude" && id != "" && recovery == nil && (hasInput || resume) && !n.rewindPending(id) {
+	if agent == "claude" && id != "" && recovery == nil && (hasInput || resume) && !nodeassistant.RewindPending(n.state, id) {
 		canHeal := p == nil || !p.Alive()
 		if !canHeal {
 			subagentBusy := n.hasRunningSubagent(id)
@@ -1329,23 +1323,14 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	// the idle one stops once it settled, and the round gets the whole snapshot, the earlier ones being out of its
 	// context. One that began to work meanwhile (a turn Claude Code started on its own) takes the round as before.
 	joins := false // the round goes in as before because the process works: it joins that process (below)
-	if r := superviseRoundFrom(ctx); r != nil && !round.rewind && !forceFreshRewind {
-		round = n.superviseRound(ctx, r, id, p, agent, guest != nil)
-		if round.anchor != "" && p != nil && !n.stopSettled(ctx, p) {
-			r.set(roundKept, roundWhyBusy)
-			n.logf("assistant %s: supervision round goes in as before (%s)", short(id), roundWhyBusy)
-			round = spawnRound{}
-		}
-		joins = r.keptBusy()
+	if r := nodeassistant.SuperviseRoundFrom(ctx); r != nil && !round.rewind && !forceFreshRewind {
+		round.anchor, round.toolSet, joins = n.seat().StartRound(ctx, r, n, n.state, n.recoveries(), id, p, agent, guest != nil, settleFor(), n.roundActivity)
 		if round.anchor != "" {
 			if p != nil {
-				n.clearTasks(id) // idle, with no background task (superviseRound)
 				p = nil
 				why.Add("supervision_round")
 			}
-			n.mu.Lock()
-			delete(n.ctxSent, id)
-			n.mu.Unlock()
+			n.ResetRewindContext(id, false)
 		}
 	}
 	// A follow-up may carry the next segment's settings while the current
@@ -1372,10 +1357,10 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 	resumeToolsDisabled := turnresume.From(ctx) != nil
 	routineChanged := p != nil && p.StartedWith().Agent == "codex" && p.StartedWith().CodexRoutine != nodeassistant.CodexRoutineScope(execution.Execution, want)
 	otherTools := p != nil && (routineChanged || p.StartedWith().ToolSet != round.toolSet || p.WithoutResumeTools() != resumeToolsDisabled)
-	if otherTools && p.StartedWith().Round && superviseRoundFrom(ctx) == nil && recovery == nil && !resumeToolsDisabled {
+	if otherTools && p.StartedWith().Round && nodeassistant.SuperviseRoundFrom(ctx) == nil && recovery == nil && !resumeToolsDisabled {
 		// A message that needs every tool, for a round's process at work: it waits for the turn to end (bounded), so it
 		// goes into a plain resume with every tool below rather than into the round's process (assistant_round.go).
-		n.awaitRoundTurn(ctx, p)
+		n.seat().AwaitRoundTurn(ctx, n.recoveries(), p)
 	}
 	currentExecution := execution
 	// A process keeps its first tool list. It is replaced only when it listed none (#35070), before the first message (an
@@ -1478,7 +1463,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			restyled = p.MadeFor(n.executionFingerprint(launcher, same))
 		}
 		if (otherTools || mcpSchemaStale) && !active && alive && !restartForRecovery && p.StartedWith().Agent != "codex" {
-			active = !n.stopSettled(ctx, p) // once it settled: one that began to work meanwhile is not cut
+			active = !n.seat().StopSettled(ctx, n.recoveries(), p, settleFor(), n.roundActivity) // once it settled: one that began to work meanwhile is not cut
 		}
 		// #20009: a done resident Claude can retain a stale non-empty task inventory when the
 		// empty background_tasks_changed that cleared its finished tasks was missed in a long-lived
@@ -1492,7 +1477,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			n.logf("assistant %s: idle resident with stale categories task inventory re-synced empty; recycling with updated categories (#20009)", short(id))
 		}
 		need.Active = active
-		sentBy := nodeassistant.SentBy(recovery != nil, restartForRecovery, superviseRoundFrom(ctx) != nil, isSupervision)
+		sentBy := nodeassistant.SentBy(recovery != nil, restartForRecovery, nodeassistant.SuperviseRoundFrom(ctx) != nil, isSupervision)
 		replaces, err := target.Replaces(ctx, sentBy, execution.Execution, ask, need)
 		if err != nil {
 			return "", err
@@ -1659,13 +1644,13 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			return "", err
 		}
 	}
-	// A compaction this request just ran already settled the context; do not start a second one in the idle pass.
-	if compacted, err := n.explicitCompactBeforeInput(ctx, p, text, images); err != nil {
-		return "", err
-	} else if !compacted {
-		if err := n.idleCompactBeforeInput(ctx, p); err != nil {
-			return "", err
+	if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		// A2A delivery has a short deadline and cannot start compaction.
+		if busy, compacting, _, _ := p.Activity(); busy || compacting {
+			return "", a2aBusy()
 		}
+	} else if err := n.compactions().BeforeInput(ctx, p, text, images, n.idleCompactWait, n.contextUse); err != nil {
+		return "", err
 	}
 	// Idle compaction can trip the proxy while this send is waiting for its result. Only /compact reached the old CLI.
 	if p.CacheWarmTripped() {
@@ -1930,7 +1915,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			// went meanwhile): the message goes in as before, once, and the next round tries again.
 			n.logf("assistant %s: the supervision round did not start from its first turn (%v); resuming it as before", short(id), werr)
 			round = spawnRound{}
-			superviseRoundFrom(ctx).set(roundKept, roundWhyStartFailed)
+			nodeassistant.SuperviseRoundFrom(ctx).Keep(nodeassistant.W123RoundWhyStartFailed)
 			// An unconfirmed control rolled these back; the plain fallback
 			// must confirm the same request, just like an ordinary retry.
 			n.noteModes(id, retryMode, retryEffort)
@@ -2096,7 +2081,10 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 		}
 	}
 	if p.StartedWith().Round && ev.SessionID != "" && ev.SessionID != p.ID() && validID(ev.SessionID) {
-		n.noteRoundFork(ev.SessionID, p.ID())
+		if n.processes.NoteRoundFork(n.state, ev.SessionID, p.ID()) {
+			forgetOfflineScan()
+			n.notifySessionsSoon()
+		}
 	}
 	if p.StartedWith().Round {
 		n.settleSoon(p) // its row says working until it settled (assistant_round.go); it starts with its init (below)
@@ -2139,7 +2127,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 			n.state.RecordIdleContext(p.ID(), ev.Compact.Post)
 			n.contextCompacted(p.ID())
 			if report && !n.successorCompacts(p) {
-				n.compactionEnded(p.ID(), "")
+				n.compactions().EndCompaction(p.ID(), "")
 			}
 			return
 		}
@@ -2247,7 +2235,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 	case "assistant":
 		p.WorkSeen(line)
 		// Claude Code reports local command output here, then sends a successful result with no text.
-		if ev.LocalCommand == claudeCompactionCanceled {
+		if ev.LocalCommand == assistant.CompactCanceledMarker {
 			p.CompactionCanceled()
 		}
 	case "result":
@@ -2304,9 +2292,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 			n.logger.Printf("assistant %s: the model's window is %d tokens, idle compaction at %d", p.ID()[:8], done.Window, done.IdleAt)
 		}
 		if done.Compaction && !n.successorCompacts(p) { // /compact ended without a boundary
-			var details []string
-			_ = json.Unmarshal(ev.Errors, &details)
-			n.compactionEnded(p.ID(), compactFailure(i18n.Lang(done.CompactLang), done.CompactCanceled, ev.IsError, ev.Result, details...))
+			n.compactions().NoBoundary(p.ID(), done, ev.IsError, ev.Result, ev.Errors)
 		}
 		if f, err := n.file(p.ID()); err == nil {
 			n.refresh(p.ID(), f)
@@ -2455,7 +2441,7 @@ func (n *Node) recoverAssistantTasks(send func(id, text string) error) {
 func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text string) error, attempted map[string]bool) {
 	lost, held := n.state.InterruptedWork()
 	for _, id := range held {
-		go n.sendHeld(context.WithoutCancel(ctx), id)
+		go n.SendHeld(context.WithoutCancel(ctx), id)
 	}
 	for id, work := range lost {
 		if ctx.Err() != nil {

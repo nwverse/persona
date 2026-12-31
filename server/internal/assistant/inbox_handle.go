@@ -345,7 +345,7 @@ func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
 	return s.todoHasActiveAgent(ctx, t) || inboxcontext.HasActiveAgentSession(t.Agents,
 		func(a TodoAgent) bool { return a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" },
 		func(a TodoAgent) bool {
-			if s.queuedFor(a.SessionID) > 0 {
+			if s.relays.QueueCount(a.SessionID) > 0 {
 				return true
 			}
 			_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)

@@ -145,7 +145,7 @@ func (n *Node) scanOffline() []proto.Session {
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
 	for _, p := range files {
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		if !validID(id) || n.isRoundFork(id) {
+		if !validID(id) || n.processes.RoundParent(n.state, id) != "" {
 			continue
 		}
 		st, err := os.Stat(p)

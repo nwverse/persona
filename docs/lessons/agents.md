@@ -3295,5 +3295,8 @@ message by what it says and when, not by its place or number, and let one in dou
   lost after the lift, and one searched for before the rule stayed found (#51852). Try both orders, and touch no file in between.
 - One Codex thread has another session id in each Codex home. Take every id from where the lists take it (`codexhome.SourceID`), and
   give the made-up computer more than one home.
+- A test that is skipped passes. The App chats' part of that search had a check that never ran, since it needs `sqlite3`, and that had
+  not even set the rule. Run new checks once with `-v`, look for `SKIP`, and see them fail without the fix (#51930). Where a tool may be
+  missing, test the decision by itself as well.
 - An archive record is looked up by a row's `aliases` too, and written back under the row's own key. Carry over what the found record
   knew, unless the row is another tool's: a fork, or a session that went on elsewhere, is no chat of the first owner's.

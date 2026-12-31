@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -668,7 +669,7 @@ func (n *Node) paneFromMetadata(id string) string {
 	v := n.panes.View()
 	for _, layout := range v.Layouts() {
 		for p := range layout.Panes() {
-			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || v.Session(p.PaneID) == id) {
+			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[reclaim.TabToken] == id || v.Session(p.PaneID) == id) {
 				return p.PaneID
 			}
 		}
@@ -878,7 +879,7 @@ func (n *Node) paneProcessStopped(ctx context.Context, id, pane string) bool {
 	if err != nil {
 		return paneGone(err)
 	}
-	if len(names) == 0 || !allShells(names) {
+	if len(names) == 0 || !reclaim.AllShells(names) {
 		return false
 	}
 	if !live {

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -155,7 +156,7 @@ func TestInternalRouteRestoresAndRejectsStaleRelay(t *testing.T) {
 	ix.MachineID = "server"
 	ix.ToolInput = json.RawMessage(`{"command":"ls /tmp | head"}`)
 	done := e.raise(ix)
-	var old relayMsg
+	var old relay.Message
 	waitFor(t, "first active relay queued", func() bool {
 		for _, msg := range queuedRelays(e.s, "conv1") {
 			if msg.Card == ix.ID {
@@ -171,7 +172,7 @@ func TestInternalRouteRestoresAndRejectsStaleRelay(t *testing.T) {
 	if !e.s.restoreRoute(context.Background(), ix) {
 		t.Fatal("restored supervisor permission lost its route")
 	}
-	if _, ok := e.s.fleet.cards.Woken(old.wake("conv1"), time.Now()); ok {
+	if _, ok := e.s.fleet.cards.Woken(cardWakeOf(old, "conv1"), time.Now()); ok {
 		t.Fatal("pre-restart relay can still act on new route")
 	}
 	e.supervisorState(proto.StatusIdle, proto.StatusIdle)
@@ -291,18 +292,18 @@ func TestInternalAsyncQuestionRestoresFromDurableRecord(t *testing.T) {
 	}
 }
 
-func storedInternalQuestionWake(t *testing.T, store *fleetMem, id string) (relayMsg, bool) {
+func storedInternalQuestionWake(t *testing.T, store *fleetMem, id string) (relay.Message, bool) {
 	t.Helper()
-	var state relayState
-	if found, err := store.Setting(t.Context(), relayKey, &state); err != nil || !found {
+	var state savedRelay
+	if found, err := store.Setting(t.Context(), relayStateKey, &state); err != nil || !found {
 		t.Fatalf("read persisted relay queue: found=%t, err=%v", found, err)
 	}
-	for _, msg := range queueIn(state.Queue, "lead1") {
+	for _, msg := range state.Queue["lead1"] {
 		if msg.Card == id {
 			return msg, true
 		}
 	}
-	return relayMsg{}, false
+	return relay.Message{}, false
 }
 
 func snapshotInternalQuestion(t *testing.T, store *fleetMem, id string) *restoreMem {
@@ -450,7 +451,7 @@ func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
 				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "" })
 				ix, _ := e.s.pendingIx(e.s.pendingQuestions()[0].ID)
 				held, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
-				head := relayMsg{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: held, CardCreatedAt: ix.CreatedAt}
+				head := relay.Message{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: held, CardCreatedAt: ix.CreatedAt}
 				if out := e.s.fallbackGoneCardReviewerCurrentOutcome(ctx, "server", "bg1", head); !out.terminal {
 					t.Fatalf("the gone reviewer's question: %+v, want it settled", out)
 				}
@@ -666,7 +667,7 @@ func TestExtensionOwnerOperationCannotEnterMaintenanceRoute(t *testing.T) {
 }
 
 func TestInternalQueuePersistenceFailureEndsWithoutAuthorization(t *testing.T) {
-	store, fail := settingWriteFail(newFleetMem(), relayKey, "synthetic relay queue write failure")
+	store, fail := settingWriteFail(newFleetMem(), relayStateKey, "synthetic relay queue write failure")
 	e := newRouteEnv(t, store, true)
 	fail.Store(true)
 	defer fail.Store(false)

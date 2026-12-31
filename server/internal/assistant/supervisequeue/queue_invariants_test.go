@@ -4,63 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
-	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// relayCandidate is a queued message; stuck: it is the one that failed last.
-type relayCandidate struct {
-	hold                     time.Duration
-	stuck, owner, urgentConv bool
-	rank                     int
-	queuedSince              time.Time
-}
-
-// relayLine is the queue a relay.Delivery picks from, by index. A message of an urgent rank has the one RelayRankInWith gives
-// it, with urgent relays on or off.
-type relayLine struct {
-	items  []relayCandidate
-	urgent bool
-}
-
-func (l relayLine) To() string      { return "conv" }
-func (l relayLine) ID(i int) string { return strconv.Itoa(i) }
-func (l relayLine) Line(queue []int, _ time.Time) (line []relay.Candidate) {
-	for _, i := range queue {
-		line = append(line, l.candidate(i))
-	}
-	return line
-}
-func (l relayLine) candidate(i int) relay.Candidate {
-	c := l.items[i]
-	for priority, rank := range map[string]int{relaypriority.P0: RankUrgentP0, relaypriority.Urgent: RankUrgent} {
-		if c.rank == rank {
-			c.rank = RelayRankInWith("conversation_send", "ask_answer", "notice", "", false, false, priority, l.urgent)
-			break
-		}
-	}
-	return relay.NewCandidate(strconv.Itoa(i), c.rank, c.queuedSince).Hold(c.hold).Owner(c.owner).Awaited(c.rank <= RankDecision).Urgent(l.urgent && c.urgentConv)
-}
-
-func pickRelay(items []relayCandidate, now time.Time, maxWait time.Duration, urgentRelay bool) (int, time.Duration) {
-	var tries relay.Attempts[int]
-	queue := make([]int, len(items))
-	for i, c := range items {
-		if queue[i] = i; c.stuck {
-			tries.HeadMissed("conv", strconv.Itoa(i), i, now, false, false)
-		}
-	}
-	return relay.NewDelivery[int, any](nil, nil, &tries, nil, nil).Within(maxWait).Next(relayLine{items, urgentRelay}, queue, now)
-}
 
 func TestFoldDirectionBatchPreservesFoldedSiblingsWhenPrimaryRepeats(t *testing.T) {
 	base := time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC)

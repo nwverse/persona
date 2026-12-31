@@ -137,6 +137,9 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Only the shared close paths moved. Stop, launch and session presentation have separate owners.
+	{"node", "node/agentexec/termhost/reclaim", []string{"finished_close.go", "close_after_exit.go", "close_occupant.go"}, nil},
+	{"node", "node/agentexec/termhost/reclaim", nil, []string{"finishedClock", "herdrTabMark", "finishedPane", "finishedTerminal", "finishedRestState", "keptPaneLook", "terminalOccupant", "orcaShell", "orcaTaskProcess"}},
 	// The lightweight provider/companion/discovery/disk/family/history/pane/resume/transcript cores (#34242) were
 	// extracted as symbols into node/agentexec/light; no root file left wholesale. The root keeps the bridge/wiring files
 	// pi.go, pi_providers.go, pifamily.go, kirobridge.go, opencode.go, opencodebridge.go, paseobridge.go, ompdisk.go,
@@ -328,8 +331,8 @@ var movedClusters = []struct {
 		"deliveryRepoRef", "splitDeliveryRepository", "requestDeliveryRepo", "deliveryOriginMatches"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
-	{"assistant", "../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852)
-	{"knowledgeuihost/historyadapt", "../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
+	{"assistant", "../../extensions/knowledge-history", []string{"kb_history"}, nil}, // moved on into the portable driver (#31852, bundled copy retired in #51770)
+	{"knowledgeuihost/historyadapt", "../../extensions/knowledge-history", []string{"pace", "retry", "media_staging", "status", "tools", "call", "source", "anchor", "run"}, nil},
 	{"assistant", "assistant/archiverecovery", []string{"kb_archive_recovery"}, nil},
 	{"assistant", "assistant/kbsent", []string{"kb_sent"}, nil}, // into the knowledge-ui module, now knowledge-history (#14407), back to the core as its own package (#16266)
 	{"db", "assistant/repositorystore", []string{"todo_repositories", "workspace_naming", "task_workspaces"}, nil},
@@ -458,7 +461,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/northstar", []string{"north_star.go", "north_star_cli"}, nil},
 	// The kept owner messages (#7891): an owner's message the hub could not hand a conversation, saved, sent once the
 	// conversation can start, looked for when its first attempt's outcome is unknown, and its retry and drop routes.
-	// relay_later.go keeps construction, the shared lock and the supervisor-settle entries; kernel/assembly supplies
+	// quiet_messages.go keeps construction, the shared lock and the supervisor-settle entries; kernel/assembly supplies
 	// the Host and registers the routes and loop through kernel/seam. None matches a prefix.
 	{"assistant", "assistant/undelivered", []string{"undelivered.go"}, nil},
 	// The notifications log (#7891): the durable log of notify_user's and the scheduled tasks' pushes, the scheduled
@@ -1277,8 +1280,7 @@ var movedClusters = []struct {
 	{"assistant", "assistant/relayfold", nil, []string{
 		"QuoteExcerpt", "QuoteNote", "QuotePlaceName", "QuoteTime",
 		// The relay once-id identity rules (#34788, Lane C2) moved from relay_once.go to relayfold/identity.go.
-		// The root keeps the relayMsg/relayMsgID/... projections and lowercase forwarders; the exported identity
-		// vocabulary must not be redeclared at the root.
+		// The exported identity vocabulary must not be redeclared at the root.
 		"Identity", "NewIdentity", "MessageID", "LegacyMessageID", "SameLegacyContinuation", "MessageIDText",
 	}},
 	// The A2A JSON-RPC admission/error rules (#34788, Lane C2) moved from a2a_http.go to relaypriority/a2a_rpc.go,
@@ -1486,13 +1488,9 @@ var movedClusters = []struct {
 	// window / retry backoff (a2a_delivery.go), the task/body/launch and send-state core (a2a.go), the wake book,
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
-	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
-	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
-	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
-	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
-	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
-	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed function ports, which the root supplies
+	// (a2ahop_ports.go). The not-yet-moved HTTP/tools/resolve/read entry points remain in the root (A2A-2). The names
+	// below are left under their old root names and must not be redeclared. The old mutable a2aWakeSenderMax package variable
 	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",

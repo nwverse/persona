@@ -217,15 +217,15 @@ type Moved[M any] struct {
 // MovedTo is msg as it waits last for to.
 func MovedTo[M any](to string, msg M) Moved[M] { return Moved[M]{to: to, msg: msg} }
 
-// Vacate has refs hold to back from now on, whose feature gives it up, and look see what waits there; sending: the head is on
+// vacate has hold keep to back from now on, whose feature gives it up, and look see what waits there; sending: the head is on
 // its way. It returns false when the state cannot be read: then nothing is held.
-func (d Delivery[M, S]) Vacate(ctx context.Context, to string, refs RefCounts, look func(queue []M, sending bool)) bool {
+func (d Delivery[M, S]) vacate(ctx context.Context, to string, hold func(to string), look func(queue []M, sending bool)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.load(ctx) {
 		return false
 	}
-	refs.AddLocked(to)
+	hold(to)
 	look(d.queues.Lines().Of(to), d.queues.Sending(to))
 	return true
 }

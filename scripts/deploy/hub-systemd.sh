@@ -253,7 +253,7 @@ if [ -n "$LEGACY_UNIT" ]; then
   SOURCE_SERVICE_FILE="$UNIT_DIR/$LEGACY_UNIT.service"
 fi
 socket_before=$(cat "$SOCKET_FILE" 2>/dev/null || true)
-service_before=$(cat "$SERVICE_FILE" "$SERVICE_FILE.d/90-persona-compat.conf" 2>/dev/null || true)
+service_before=$(cat "$SERVICE_FILE" "$SERVICE_FILE.d"/*.conf 2>/dev/null || true)
 # The program the unit runs now (unit_program): persona-hub stays persona-hub; an ExecStart naming another persona-hub
 # stops the deploy here, before the unit is rewritten.
 runs=$(SPLIT_HUB="$SPLIT_HUB" unit_program "$SOURCE_SERVICE_FILE") || exit 1
@@ -435,6 +435,20 @@ unit += [
     '[Install]', 'WantedBy=default.target', '',
 ]
 service = unit_dir / (unit_name + '.service')
+compat_dropin_text = '\n'.join([
+    '[Service]', 'ExecStart=',
+    'ExecStart=' + quote(binary).replace('$', '$$') + command,
+    *protect,
+    'Environment=' + quote('PERSONA_HOME=' + root),
+    *(['Environment=' + quote('PERSONA_HUB_EDGE=' + edge)] if edge else []), '',
+])
+legacy_candidates = [name for name in os.environ.get('_PERSONA_HUB_LEGACY_UNITS', '').split() if name and name != unit_name]
+def scrub_all(text):
+    if legacy_candidates:
+        for old_base in legacy_candidates:
+            text = scrub_legacy_service_text(text, old_base, unit_name)
+        return text
+    return scrub_legacy_service_text(text, '', unit_name)
 if legacy_unit:
     old_service = unit_dir / (legacy_unit + '.service')
     old_dropin_dir = unit_dir / (legacy_unit + '.service.d')
@@ -457,57 +471,61 @@ if legacy_unit:
         os.chmod(service, old_service.stat().st_mode & 0o777)
         dropin = new_dropin_dir / '90-persona-compat.conf'
         dropin.parent.mkdir(parents=True, exist_ok=True)
-        dropin.write_text('\n'.join([
-            '[Service]', 'ExecStart=',
-            'ExecStart=' + quote(binary).replace('$', '$$') + command,
-            *protect,
-            'Environment=' + quote('PERSONA_HOME=' + root),
-            *(['Environment=' + quote('PERSONA_HUB_EDGE=' + edge)] if edge else []), '',
-        ]))
+        dropin.write_text(compat_dropin_text)
     else:
         service.write_text('\n'.join(unit))
-elif service.exists() and service.read_text() != '\n'.join(unit):
-    # Preserve operator EnvironmentFile, drop-ins, credentials and other service settings,
-    # while scrubbing any residual legacy service env keys / binary paths left by an earlier migration.
-    existing_text = service.read_text()
-    legacy_candidates = [name for name in os.environ.get('_PERSONA_HUB_LEGACY_UNITS', '').split() if name and name != unit_name]
-    scrubbed_text = existing_text
-    if legacy_candidates:
-        for old_base in legacy_candidates:
-            scrubbed_text = scrub_legacy_service_text(scrubbed_text, old_base, unit_name)
-    else:
-        scrubbed_text = scrub_legacy_service_text(scrubbed_text, '', unit_name)
-    if scrubbed_text != existing_text:
-        mode = service.lstat().st_mode & 0o777
-        service.write_text(scrubbed_text)
-        os.chmod(service, mode)
+else:
+    canonical_unit_text = '\n'.join(unit)
     dropin_dir = service.with_name(service.name + '.d')
-    if dropin_dir.is_dir():
+    compat_dropin = dropin_dir / '90-persona-compat.conf'
+    def write_regular(path, text, mode=None):
+        tmp = path.with_name(path.name + '.persona-tmp')
+        tmp.write_text(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    def write_compat_dropin():
+        if os.path.islink(dropin_dir):
+            raise SystemExit(f"hub: {dropin_dir} is a symlink; refusing to write {compat_dropin.name} through a symlinked drop-in directory")
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        mode = (compat_dropin.lstat().st_mode & 0o777) if (compat_dropin.exists() and not os.path.islink(compat_dropin)) else 0o644
+        if os.path.islink(compat_dropin) or not compat_dropin.exists() or compat_dropin.read_text() != compat_dropin_text:
+            write_regular(compat_dropin, compat_dropin_text, mode)
+    if service.exists() and service.read_text() != canonical_unit_text:
+        # Preserve operator EnvironmentFile, drop-ins, credentials and other service settings,
+        # while scrubbing any residual legacy service env keys / binary paths on non-symlink unit files.
+        if not os.path.islink(service):
+            existing_text = service.read_text()
+            scrubbed_text = scrub_all(existing_text)
+            if scrubbed_text != existing_text:
+                mode = service.lstat().st_mode & 0o777
+                service.write_text(scrubbed_text)
+                os.chmod(service, mode)
+        write_compat_dropin()
+    else:
+        if os.path.islink(service) and not service.exists():
+            # Replace a dangling unit symlink atomically with a regular canonical unit file.
+            write_regular(service, canonical_unit_text, 0o644)
+        elif not os.path.islink(service):
+            if not service.exists() or service.read_text() != canonical_unit_text:
+                mode = (service.lstat().st_mode & 0o777) if service.exists() else None
+                service.write_text(canonical_unit_text)
+                if mode is not None:
+                    os.chmod(service, mode)
+        # If an earlier migration left 90-persona-compat.conf alongside a now-canonical unit, refresh it (replacing a symlink atomically).
+        if os.path.lexists(compat_dropin):
+            write_compat_dropin()
+    # Always self-heal non-symlink custom drop-ins regardless of whether the main unit body changed.
+    if dropin_dir.is_dir() and not os.path.islink(dropin_dir):
         for conf in sorted(dropin_dir.glob('*.conf')):
-            if conf.name == '90-persona-compat.conf':
+            if conf.name == '90-persona-compat.conf' or os.path.islink(conf):
                 continue
             conf_text = conf.read_text()
-            conf_scrubbed = conf_text
-            if legacy_candidates:
-                for old_base in legacy_candidates:
-                    conf_scrubbed = scrub_legacy_service_text(conf_scrubbed, old_base, unit_name)
-            else:
-                conf_scrubbed = scrub_legacy_service_text(conf_scrubbed, '', unit_name)
+            conf_scrubbed = scrub_all(conf_text)
             if conf_scrubbed != conf_text:
                 mode = conf.lstat().st_mode & 0o777
                 conf.write_text(conf_scrubbed)
                 os.chmod(conf, mode)
-    dropin = dropin_dir / '90-persona-compat.conf'
-    dropin.parent.mkdir(parents=True, exist_ok=True)
-    dropin.write_text('\n'.join([
-        '[Service]', 'ExecStart=',
-        'ExecStart=' + quote(binary).replace('$', '$$') + command,
-        *protect,
-        'Environment=' + quote('PERSONA_HOME=' + root),
-        *(['Environment=' + quote('PERSONA_HUB_EDGE=' + edge)] if edge else []), '',
-    ]))
-else:
-    service.write_text('\n'.join(unit))
 socket = unit_dir / (unit_name + '.socket')
 if use_socket:
     socket.write_text('\n'.join([
@@ -523,7 +541,7 @@ elif socket.exists():
     socket.unlink()
 PY
 socket_after=$(cat "$SOCKET_FILE" 2>/dev/null || true)
-service_after=$(cat "$SERVICE_FILE" "$SERVICE_FILE.d/90-persona-compat.conf" 2>/dev/null || true)
+service_after=$(cat "$SERVICE_FILE" "$SERVICE_FILE.d"/*.conf 2>/dev/null || true)
 if [ -n "$LEGACY_UNIT" ]; then
   # Legacy hub unit migration: stop and disable the old socket+service first so the listening port is released cleanly,
   # then start the canonical unit. On failure, roll back to the preserved legacy unit files and restart them.

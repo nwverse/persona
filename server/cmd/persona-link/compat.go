@@ -362,7 +362,7 @@ func scrubLegacyPlistEnv(content string) string {
 }
 
 func fileModeOrDefault(path string, fallback os.FileMode) os.FileMode {
-	if info, err := os.Lstat(path); err == nil {
+	if info, err := os.Stat(path); err == nil {
 		return info.Mode().Perm()
 	}
 	return fallback
@@ -507,23 +507,26 @@ func healCanonicalSystemdService(e *env, canonicalFile, canonicalName string, le
 		}
 	}
 	if scrubDropins {
-		if entries, err := os.ReadDir(canonicalFile + ".d"); err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") {
-					continue
-				}
-				p := filepath.Join(canonicalFile+".d", entry.Name())
-				linfo, err := os.Lstat(p)
-				if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
-					continue
-				}
-				data, err := os.ReadFile(p)
-				if err != nil {
-					continue
-				}
-				if updated := scrubText(string(data)); updated != string(data) {
-					if os.WriteFile(p, []byte(updated), linfo.Mode().Perm()) == nil {
-						changed = true
+		dropinDir := canonicalFile + ".d"
+		if dinfo, err := os.Lstat(dropinDir); err == nil && dinfo.IsDir() && dinfo.Mode()&os.ModeSymlink == 0 {
+			if entries, err := os.ReadDir(dropinDir); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") {
+						continue
+					}
+					p := filepath.Join(dropinDir, entry.Name())
+					linfo, err := os.Lstat(p)
+					if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
+						continue
+					}
+					data, err := os.ReadFile(p)
+					if err != nil {
+						continue
+					}
+					if updated := scrubText(string(data)); updated != string(data) {
+						if os.WriteFile(p, []byte(updated), linfo.Mode().Perm()) == nil {
+							changed = true
+						}
 					}
 				}
 			}

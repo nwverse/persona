@@ -297,7 +297,7 @@ func TestRiskyTakeOverScopeAbortsAdoption(t *testing.T) {
 	f.setItems(
 		proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})},
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: supervisequeue.SigOrphaned}}})},
 	)
 	res, err := runJSON(t, s, "conv1", "agent_supervise", map[string]any{
 		"machine": "box", "session_id": "agent-old-1",
@@ -347,7 +347,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	// Later turns of the conversation are the supervisor's own: the take-overs follow a supervision message.
 	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})})
+			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: supervisequeue.SigOrphaned}}})})
 	takeOver := func(title, prompt, from, why string) Todo {
 		t.Helper()
 		before := len(todoNow(s, first.ID).Agents)
@@ -546,7 +546,7 @@ func TestTaskScopeIsLogged(t *testing.T) {
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	supervision := proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})}
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})}
 	f.setItems(supervision)
 
 	if got, isErr := tool(t, s, "task_scope", map[string]any{"todo_id": todo.ID, "change": "", "why": "x"}); !isErr {
@@ -628,7 +628,7 @@ func TestAgentSuperviseRescopesThroughTheLog(t *testing.T) {
 	}
 	// A turn the owner did not start: a risky criterion is refused, a plain one is logged.
 	f.setItems(proto.Item{ID: "m2", Role: "user", Kind: proto.KindText, TS: time.Now(),
-		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: sigStalled}}})})
+		Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: todo.ID, Title: todo.Title, Kind: supervisequeue.SigStalled}}})})
 	if got, isErr := tool(t, s, "agent_supervise", args("the table link is posted", "send the table to the whole team")); !isErr || !strings.Contains(got, "only the owner may allow") {
 		t.Fatalf("agent_supervise with a risky criterion: %s", got)
 	}
@@ -657,10 +657,10 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 	if want := b.ClockAt.Add(24 * time.Hour); !b.DueAt.Equal(want) { // 30 min × 3 is under a day
 		t.Fatalf("due %s, want %s", b.DueAt, want)
 	}
-	pending := func() (superviseSignal, bool) {
+	pending := func() (supervisequeue.Signal, bool) {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
-		g, ok := s.supervise.pending[todo.ID+"|"+sigOverdue]
+		g, ok := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOverdue]
 		return g, ok
 	}
 	ctx := context.Background()
@@ -675,7 +675,7 @@ func TestBriefClockRaisesOverdueOnce(t *testing.T) {
 		t.Fatalf("signal = %+v, %v", g, ok)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
-	if !ok || e.Kind != sigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
+	if !ok || e.Kind != supervisequeue.SigOverdue || e.Asked != "please fix the login crash before Friday" || e.AskedAt != "2026-11-03" {
 		t.Fatalf("entry = %+v, %v", e, ok)
 	}
 	if text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{e}, Overdue: true}); !strings.Contains(text, "signal=overdue") ||
@@ -751,7 +751,7 @@ func TestGoldenTaskDoneAgainstTheBrief(t *testing.T) {
 // criteria, and an overdue task with what to do about it.
 func TestGoldenSuperviseBrief(t *testing.T) {
 	golden(t, "supervise.brief", prompts.RenderSupervise(prompts.Supervise{Overdue: true, Entries: []prompts.SuperviseEntry{
-		{ID: "todo_1", Title: "接手登录修复", Kind: sigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
+		{ID: "todo_1", Title: "接手登录修复", Kind: supervisequeue.SigOverdue, Minutes: 1500, DoneWhen: []string{"PR 合并到 main"},
 			Asked: "登录页横屏会崩，周五前修好", AskedAt: "2026-11-03", Dropped: []string{"横屏有测试覆盖"}},
 		{ID: "todo_2", Title: "清理旧日志", Kind: supervisequeue.SigReview, DoneWhen: []string{"旧日志已删除"}, Started: briefs.ByAssistant, StartedWhy: "部署任务留下的尾巴"},
 	}}))

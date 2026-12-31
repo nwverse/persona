@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -81,7 +82,7 @@ func TestSupervisionHoldAcrossRestart(t *testing.T) {
 // leaves this item at the head of the current runtime turn until its echo arrives.
 func startHeldSupervision(t *testing.T, s *Service, f *fakeHub, machine, session string) proto.Item {
 	t.Helper()
-	msg := relayMsg{Tool: superviseTool, Text: "Check the example task.", At: time.Now()}
+	msg := relay.Message{Tool: relay.SuperviseTool, Text: "Check the example task.", At: time.Now()}
 	_, _, err := s.sendRelay(t.Context(), machine, session, msg)
 	requireSupervisionOK(t, err)
 	f.mu.Lock()

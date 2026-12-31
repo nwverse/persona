@@ -54,6 +54,11 @@ mod binding {
     }
 
     #[napi(catch_unwind)]
+    pub fn core_drain_launch(handle: i64, scope: String) -> Result<Uint8Array> {
+        registry::drain_launch(handle, &scope).map(Into::into)
+    }
+
+    #[napi(catch_unwind)]
     pub fn core_flush(handle: i64, timeout_millis: u32) -> Result<bool> {
         registry::flush(handle, timeout_millis)
     }
@@ -93,6 +98,12 @@ mod binding {
     pub fn core_project_needs_you(input: String) -> Result<String> {
         let projection =
             persona_core::needs_you::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
+        to_json(&projection)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn core_project_entries(input: String) -> Result<String> {
+        let projection = persona_core::entries::project(&from_json(&input)?).map_err(napi_ohos::Error::from_reason)?;
         to_json(&projection)
     }
 

@@ -364,13 +364,26 @@ func (b BusItems) Items(ctx context.Context) ([]kbwire.Item, error) {
 
 // DocTitle is "" when the connector cannot tell (or fails): a title is a nicety.
 func (b BusItems) DocTitle(ctx context.Context, url string) string {
+	return b.docTitle(ctx, url, "")
+}
+
+// DocTitleForAccount binds the lookup to the one account resolved from the item's independent sources.
+func (b BusItems) DocTitleForAccount(ctx context.Context, url, account string) string {
+	return b.docTitle(ctx, url, account)
+}
+
+func (b BusItems) docTitle(ctx context.Context, url, account string) string {
 	if b.s.ReadOnly(ctx) {
 		return ""
 	}
 	var out struct {
 		Title string `json:"title"`
 	}
-	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle, map[string]any{"id": b.id, "url": url}, &out) != nil {
+	params := map[string]any{"id": b.id, "url": url}
+	if account != "" {
+		params["account"] = account
+	}
+	if b.s.host.AppCall(ctx, assistantwire.AppConnectors, assistantwire.ConnectorsDocTitle, params, &out) != nil {
 		return ""
 	}
 	return out.Title

@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -151,9 +152,9 @@ func noProgressKey(session string, since time.Time) string {
 }
 
 // noProgressSignal: c, an agent of supervised task t, works but has only waited since its last progress.
-func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (superviseSignal, bool) {
+func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supervisequeue.Signal, bool) {
 	if t.Supervision == nil || c.Assistant || c.State != proto.StateWorking {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	b := &s.supervise.progress
 	b.mu.Lock()
@@ -162,18 +163,18 @@ func (s *Service) noProgressSignal(t Todo, c proto.Session, now time.Time) (supe
 	w.BindDelivery(openDeliveryPR(t))
 	w.Observe(c, now, taskprojection.WorkflowRunning)
 	if taskprojection.AliveBackgroundWork(c, now) {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	if stallpolicy.Active(t.Supervision.QuietUntil, now) {
 		// Inside an Agent-declared quiet window the wait/repeat stretch is expected, not a no-progress fault.
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	expect := t.Supervision.ExpectMinutes
 	since, calls, waits, ok := w.Check(now, superviseSpinCalls, supervisepure.SpinAfter(expect), supervisePostPRSpin, stallAfter(expect))
 	if !ok {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	g := superviseSignal{Todo: t.ID, Kind: sigNoProgress, Key: noProgressKey(c.SessionID, since), Machine: c.MachineID,
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigNoProgress, Key: noProgressKey(c.SessionID, since), Machine: c.MachineID,
 		Session: c.SessionID, Minutes: int(now.Sub(since).Minutes()), Calls: calls, Waits: waits, Detail: w.TopLines(3)}
 	return g, true
 }
@@ -194,7 +195,7 @@ func openDeliveryPR(t Todo) bool {
 }
 
 // noProgressHolds: g's stretch is still the one its agent is in (no progress came while it waited to go out).
-func (s *Service) noProgressHolds(g superviseSignal) bool {
+func (s *Service) noProgressHolds(g supervisequeue.Signal) bool {
 	b := &s.supervise.progress
 	b.mu.Lock()
 	defer b.mu.Unlock()

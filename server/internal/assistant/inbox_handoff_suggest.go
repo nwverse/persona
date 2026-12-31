@@ -6,6 +6,7 @@ import (
 	"fmt"
 	titlebook "github.com/nwverse/persona/server/internal/assistant/conversation/titles"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"strings"
 	"sync"
 	"time"
@@ -177,12 +178,12 @@ func (s *Service) validateHandoffTarget(ctx context.Context, todoID, selfSid, ra
 }
 
 func handoffTargetGone(err error) bool {
-	code, coded := relayErrCode(err)
+	code, coded := supervisequeue.ErrorCode(err)
 	return taskapp.HandoffTargetGone(err, code, coded)
 }
 
 func handoffRecoverableNotTaken(err error) bool {
-	code, coded := relayErrCode(err)
+	code, coded := supervisequeue.ErrorCode(err)
 	return taskapp.HandoffRecoverableNotTaken(err, logicalNotTaken(err), errors.Is(err, ErrNoDevice), handoffTargetGone(err), code, coded, nodeDelivered(err))
 }
 

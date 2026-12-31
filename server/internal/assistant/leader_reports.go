@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -195,7 +196,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	out := make([]assistantwire.LeaderReportEvent, 0, len(news))
-	var stuckSigs []superviseSignal // the main conversation's one line for each (sigLeaderStuck)
+	var stuckSigs []supervisequeue.Signal // the main conversation's one line for each (supervisequeue.SigLeaderStuck)
 	for _, r := range news {
 		if p, ok := planOf[r.Plan()]; ok {
 			out = append(out, leaderPlanReport(l, r, p))
@@ -210,7 +211,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		out = append(out, assistantwire.LeaderReportEvent{ID: directionidle.ReportID(r.Key()), Leader: lead, Kind: r.Kind(), Todo: t.ID,
 			Text: clip(text, assistantwire.LeaderReportTextMost), Link: t.PRURL, At: r.At().UTC()})
 		if r.Kind() == assistantwire.LeaderStuck {
-			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: r.Key(), Detail: text})
+			stuckSigs = append(stuckSigs, supervisequeue.Signal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: supervisequeue.SigLeaderStuck, Key: r.Key(), Detail: text})
 		}
 	}
 	var private directionidle.LazyLookup // so is a direction's space, read from its conversation (#34853)
@@ -237,7 +238,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		names := s.leaderNames(ctx, leads) // outside the book's lock: it reads the titles and the knowledge base
 		for i := range stuckSigs {
 			// a direction's name is its conversation's title (leaderNames hides a space seat's only)
-			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, sigLeaderStuck, clip)
+			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, supervisequeue.SigLeaderStuck, clip)
 		}
 		go func() { // not under the book's lock
 			for _, g := range stuckSigs {
@@ -296,7 +297,7 @@ func taskStuck(t Todo, tr todoTriage, reached bool, now time.Time) bool {
 	}
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		// The supervisor accepted and handed the final check to the owner: this wait is the owner's, not stalled work
-		// a leader report or sigLeaderStuck should nag about.
+		// a leader report or supervisequeue.SigLeaderStuck should nag about.
 		return false
 	}
 	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewParked {
@@ -447,6 +448,6 @@ func (h *directionIdleHost) Seat(ctx context.Context, lead string) (string, stri
 }
 
 func (h *directionIdleHost) Raise(lead, space, key, detail string) {
-	h.s.signal(superviseSignal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
-		SpaceSlug: space, Kind: sigDirectionIdle, Key: key, Detail: detail})
+	h.s.signal(supervisequeue.Signal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
+		SpaceSlug: space, Kind: supervisequeue.SigDirectionIdle, Key: key, Detail: detail})
 }

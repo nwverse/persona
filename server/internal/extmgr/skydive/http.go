@@ -5,18 +5,18 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"regexp"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 const maxBodyBytes = 1 << 20
 
 // machinePattern bounds a machine identifier: 1 to 128 characters of letters, digits, dot, underscore, colon, at or
 // dash. Every Skydive route refuses anything else before touching the controller map or the host seam.
-var machinePattern = regexp.MustCompile(`^[A-Za-z0-9._:@-]{1,128}$`)
+var machinePattern = lazyre.New(`^[A-Za-z0-9._:@-]{1,128}$`)
 
 func validMachine(machine string) bool {
 	return machinePattern.MatchString(machine)

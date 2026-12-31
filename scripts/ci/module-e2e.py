@@ -105,7 +105,8 @@ SERVER = {
             "title": "Module gate sample recording", "complete": True, "kind": "note",
             "segments": [{"start": 0, "end": 5, "text": "A made-up sample line for the module gate."}]}]],
     },
-    "github": {"connectors": ["github"], "routes": ["/api/v1/connectors/github/auth"]},
+    # Bundled server/extensions/github was retired (#51770); live GitHub runs through standalone extensions/github.
+    "github": {},
     "imessage": {"extensions": ["imessage"]},
     # Lark: its parts are the bot's client (internal/botport), the lark-cli adapter (internal/cliport) and the assistant's
     # Feishu layer (internal/larkhost), none with a route or list entry of its own. The bot's settings

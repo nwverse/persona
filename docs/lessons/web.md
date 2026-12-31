@@ -2916,6 +2916,10 @@ An answer can carry somebody else's failure (#51864). The hub gives 200 and an e
 failed, so telling answers from errors on the page was not enough. Before "none" is taken for an answer, follow it to where it is
 made, and see what else ends there.
 
+"Not while one is out" needs a note that somebody asked (#51935). A guard against a second read dropped the wish for it as well, and that
+was the last event there was. Keep one flag beside the read, look at it when the read is back, and test it with an event that
+nothing follows.
+
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
 The hover card looked its row up in the whole list of Bots. By account each section reads by itself, so the whole list can

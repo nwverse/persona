@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -235,7 +236,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 	a := newAskRig(t)
 	ix, done := a.ask(t)
 	waitFor(t, "the card's push", func() bool { return len(a.f.pushed()) == 1 })
-	a.s.queueRelay("s1", relayMsg{From: "m1", FromTitle: "Persona", Tool: "conversation_send", Text: "the numbers are in",
+	a.s.queueRelay("s1", relay.Message{From: "m1", FromTitle: "Persona", Tool: "conversation_send", Text: "the numbers are in",
 		At: time.Now().UTC()})
 	if text := a.result(t, done); !strings.Contains(text, "no longer holds this turn") {
 		t.Fatalf("tool result %q", text)
@@ -286,14 +287,12 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the answer on its way to the conversation", func() bool {
-		b := &next.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if !next.relayLocked(context.Background()) {
+		rs := relayNow(t, next)
+		if !next.relays.EnsureLoaded(context.Background()) {
 			return false
 		}
-		for _, m := range queueIn(b.st.Queue, "s1") {
-			if m.Tool == askAnswerTool && strings.Contains(m.Text, "Push it to beta? → Yes") {
+		for _, m := range rs.Queue["s1"] {
+			if m.Tool == relay.AskAnswerTool && strings.Contains(m.Text, "Push it to beta? → Yes") {
 				return true
 			}
 		}

@@ -400,9 +400,9 @@ Without an active installation, Mail routes return 404 and the Manager offers ne
 See [Mail](../extensions/mail.md) for handoff and credential storage.
 
 People who already use GitHub keep the same account, subscriptions, Inbox threads and archived conversations
-when they update the connector (#31852). The build-tagged composition root in `server/internal/modules/all/github.go`
-registers the standard program from `server/extensions/github`. The built-in runs as `personad github`.
-The standalone executable in `server/extensions/github/cmd/github` serves the same program over stdio.
+when they update the connector (#31852, #51770). The build-tagged composition root in `server/internal/modules/all/github.go`
+keeps lightweight `githubMetadata` for the `module.github` feature flag, live switch and Settings integration target,
+while the standalone official extension in `extensions/github` serves the connector over stdio.
 The Manager checks computer logins for the owner page without forwarding unselected credentials to the
 program. The existing auth route forwards the selected source and the Inbox adapter accepts older mute options.
 
@@ -658,7 +658,7 @@ extension package without its clients noticing. Only the host decides which: `mo
 - **A server that skips the hand-off release** (#45504) may have no installation row for the official package to adopt. Before reading the plugins table, `Registry.Load` consults the frozen manifests in `server/internal/modules/all/retired_builtins.go`. The program table also covers programs held off or missing after a failed registration. None of these run the retirement path. When the program is absent, each entry selects exactly one path.
   - **Import legacy data.** Only an explicit import entry can run its existing bootstrap with a frozen manifest. Weekly review uses the same importer for history, preferences, bookings and call receipts. Cache monitor uses its existing opt-in bootstrap for an explicit module choice. The import and retirement of the old producer share the original transaction. Core builds omit both import entries. Retained settings, a removal receipt, an independent package or nothing to persist roll the transaction back, including the claim and any new prior-manager snapshot. A switch-only migration can reconcile its own saved built-in row on first claim. An existing row never authorizes retiring unimported data. Purging the final retained settings for an otherwise vacant import slot records the existing removal receipt in the purge transaction. A simultaneous reinstall keeps the new installation. There is no disabled replacement shell. The saved installation carries the owner's choice. Disabling the old module alias prevents the old producer from running and leaves an enabled successor eligible for adoption.
   - **Backfill a missing default-on row.** Briefing, second opinion, web publishing and knowledge history accept their own `migrations.default_on_builtin.<id>` receipt. Full builds also accept the frozen `migrations.builtin_prior_manager` value, so an upgrade from before these receipts gets the same defaults as a staged upgrade. Core builds require the receipt and still honor the saved disable. Bootstrap, backfill and sandbox initialization share the same snapshot query. A new server freezes false before seeding its sandbox. For a missing installation with a receipt, only entries declaring manager history can ignore their own producer's disable, even if the frozen value is false. Without the receipt a disable is an owner choice. Saved installations keep their own switch. Before loading a retired alias, the manager removes producer markers and expands disabled parents. A parent that is off also blocks automatic takeover of an existing enabled child until the parent is back on. Mail uses a non-empty `mail_accounts` table. GitHub uses the `github_auth` setting or a `connector_secrets` row for its connector. The store checks existence without reading credentials, validates the references against fixed allowlists and uses literal table names. Proof, switch, module hold, slot ownership (including public ids and aliases), retained settings and removal receipt are checked in the insert transaction. Missing proof or any blocking condition leaves the database unchanged. A restored row is enabled with the frozen permissions. Recording still lacks a supported transactional proof of use and has a separate writer cutover.
-  - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall.
+  - **Restart and uninstall.** A failed transaction leaves the source intact for the next start. A saved row follows the ordinary orphan and official adoption rules above. Built-ins, verified successors and independent installs of backfill entries record `migrations.builtin_stop_shell.<id>` on uninstall. An independent install of an import entry records it only when its program is absent and the owner discards data. Retained settings block reimport and automatic adoption while allowing older Full builds to read legacy data on rollback. The receipt prevents automatic restoration and permits an explicit reinstall. An untouched stop shell does not prove ownership of pre-isolation data: its receipt prevents a fresh shell from inferring `legacy_data_owner` from the compiled built-in. Any later write to a false-owner stop shell makes the old global-store state ambiguous, so handoff fails closed and leaves the visible built-in row in place for a later explicit account-bound recovery; it never infers ownership from that write. A default-on built-in such as Mail keeps an already verified owner proof when its successor is uninstalled again, so existing global accounts do not switch to an empty installation scope. Default-off slots keep their existing rowless uninstall and clean-reinstall contract. Releases v0.29.0 and v0.30.0 could set the proof incorrectly after a fresh scoped installation's stop-shell reinstall. Existing true rows are not guessed back to false: the receipt does not identify that mistaken generation, and global rows cannot be split reliably into old and post-reinstall logins. Those installations stay on their visible global store. If the expected account is already visible, no migration is needed; if it is absent, sign in again to the same account after upgrading and continue using that global store. Do not delete the ownership row, either mail table or retained data. Old scoped rows and retained settings remain untouched for a later explicit account-bound recovery; no automatic merge is attempted.
 - **Handing a built-in off** (`server/internal/extmgr/builtin_market_upgrade.go`): the catalog offers the official
   package as the built-in's upgrade only when the built-in registered for it (`Registry.AllowBuiltinHandoff`) and the
   package provides every contribution the built-in's own manifest names, under the same ids; a point the package adds
@@ -890,11 +890,13 @@ People can bring earlier conversations into the knowledge base and stop the impo
 conversations they already have. History collection stays off until configured and approved. The standard
 extension and its host binding share the ID `knowledge-history` (#31852).
 
-- **One installation.** `server/internal/modules/all/knowledge_history.go` registers the program from
-  `server/extensions/knowledge-history` and the host adapter. The registration preserves the original
-  identity and owner choice for verified marketplace replacement. Its only step response asks for an
-  update. Automatic handoff uses the existing official catalog and permission checks. An owner who
-  disabled the installation keeps that choice. The older `knowledge-ui` switch turns both features off.
+- **One installation.** `server/internal/modules/all/knowledge_history.go` registers the host adapter
+  (`knowledgeuihost.Provide`), while the standalone official package lives in `extensions/knowledge-history`
+  (bundled copy retired in #51770). `retired_builtins.go` and
+  `retired_manifests/knowledge-history.json` preserve the original identity and owner choice for verified
+  marketplace takeover on upgraded hubs. Automatic handoff uses the existing official catalog and permission
+  checks. An owner who disabled the installation keeps that choice. The older `knowledge-ui` switch turns both
+  features off.
 - **Scheduling.** At startup, on the timer or after approval, the manager binds the current process.
   The original engine in `extensions/knowledge-history` chooses each source, chat, page, window,
   search, retry and wait. Each private `POST /step` exchanges one answer for one instruction. The host offers approved facts, checks
@@ -913,8 +915,7 @@ extension and its host binding share the ID `knowledge-history` (#31852).
   return 404 and the ordinary knowledge base keeps working. The host still answers `kb.import_checkpoint`
   for a bound, approved import. `kb.sent_markers` requires the active importer and an approved binding.
   The sent ledger and day annotations remain readable independently through `server/internal/assistant/kbsent`.
-  `TestKnowledgeUIFollowsItsModule`, `TestHistoryHandoffPostgres` and
-  `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
+  `TestKnowledgeUIFollowsItsModule` and `TestHistoryImportUsesHostRulesAndFiles` exercise these boundaries.
 
 ### Lark
 

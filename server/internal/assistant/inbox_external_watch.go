@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -153,7 +154,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			s.logf("%s", logMsg)
 		}
 		if queue {
-			if s.queueRelay(session, relayMsg{From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title), Tool: noticeTool, Text: prompts.RenderExternalWatchWake(delivery),
+			if s.queueRelay(session, relay.Message{From: string(watch.ID), FromTitle: firstNonEmpty(watch.Title, work.Title), Tool: relay.NoticeTool, Text: prompts.RenderExternalWatchWake(delivery),
 				At: now.UTC(), ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceInbox}}) == 0 {
 				return errors.New("the watch's message could not be queued")
 			}

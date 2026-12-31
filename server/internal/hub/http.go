@@ -46,6 +46,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
@@ -628,14 +629,10 @@ func (h *Hub) withMachine(fn func(http.ResponseWriter, *http.Request, *Machine))
 		}
 		w = apierr.WithMachine(w, m.name())
 		if sid := r.PathValue("sid"); sid != "" {
-			w = conversationWriter(w, m, sid)
+			w = m.conversations.Writer(w, sid, m.conversationDeleted)
 		}
 		fn(w, r, m)
 	}
-}
-
-func conversationWriter(w http.ResponseWriter, m *Machine, sid string) *conversationResponseWriter {
-	return &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
 }
 
 func callErr(w http.ResponseWriter, r *http.Request, err error) {
@@ -1027,7 +1024,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	w.Header().Set("Cache-Control", cache)
 	w.Header().Set("ETag", tag)
-	if tagMatches(r.Header.Values("If-None-Match"), tag) {
+	if lists.TagMatches(r.Header.Values("If-None-Match"), tag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
@@ -1125,7 +1122,7 @@ func (h *Hub) listSessions(w http.ResponseWriter, r *http.Request) {
 	inputs := stack[:0]
 	for _, m := range h.machinesNow() {
 		if owner := h.machineOwner(m.cfg.ID); (mid == "" || m.cfg.ID == mid) && (em == "" || owner == em) && (named == "" || owner == named) {
-			inputs = append(inputs, sessioncache.NewLegacyMachineInput(m.cfg.ID, owner, m.keptSessions(), h.deletedAt(m.cfg.ID), told.Of(m.cfg.ID)))
+			inputs = append(inputs, h.deletions().For(m.cfg.ID).LegacyInput(m.cfg.ID, owner, m.keptSessions(), told.Of(m.cfg.ID)))
 		}
 	}
 	h.listCache.Legacy().Serve(w, r, scope, inputs, gzipWanted(r))
@@ -1382,7 +1379,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		// A scoped token resumes only a chat its computer lists, shown and outside any space. An extension's
 		// resume is decided last (extensionResume): one its computer no longer lists goes to the computer's check (#10941).
 		if pr.Role == roleScoped && p.ResumeSessionID != "" && !h.publicSessionForControl(m, p.ResumeSessionID) {
-			writeErr(w, http.StatusNotFound, errDeleteUnknown)
+			writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 			return
 		}
 		if identity.InSpace(startCwd(m, p.Cwd)) {
@@ -1590,7 +1587,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		h.startEnded(owner, results, report, err)
 		if re := (*rpc.Error)(nil); checkedResume && errors.As(err, &re) && re.Code == proto.CodeResumeUnknown {
 			// Use the same hidden-session error when the node rejects the guarded resume.
-			writeErr(w, http.StatusNotFound, errDeleteUnknown)
+			writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 			return
 		}
 		startErr(apierr.OnMachine(err, m.name())) // a launcher the new tab cannot run "on <name>'s MacBook"
@@ -2701,7 +2698,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.mu.Lock()
 		if m.conversationDeleted(msg.SessionID) {
 			h.mu.Unlock()
-			c.sendJSON(deletedConversationEvent(m.cfg.ID, msg.SessionID))
+			c.sendJSON(sessioncache.DeletedConversationEvent(m.cfg.ID, msg.SessionID))
 			return
 		}
 		a := h.audienceLocked()
@@ -2861,11 +2858,11 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 				opts.hasMore = &hasMore
 			}
 			if frames, err := marshalItemsFrames(opts); err == nil {
-				if !m.queueConversationBacklog(sid, func() {
+				if !m.conversations.QueueBacklog(sid, m.conversationDeleted, func() {
 					sessioncache.QueueBacklog(ctx, frames, c.queue)
 				}) {
 					if ctx.Err() == nil {
-						c.sendJSON(deletedConversationEvent(m.cfg.ID, sid))
+						c.sendJSON(sessioncache.DeletedConversationEvent(m.cfg.ID, sid))
 					}
 					return false
 				}

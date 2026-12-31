@@ -368,8 +368,8 @@ func (s *Service) stageDelivery(ctx context.Context, id, url string) (bool, erro
 	return err == nil && !excluded[taskapp.NormalizePRURL(url)] && s.stages().Follows(id, url), err
 }
 
-func prConflictSignal(todoID, url, head string) superviseSignal {
-	return superviseSignal{Todo: todoID, Kind: sigPRConflict, PRURL: url, Key: url + "@" + head,
+func prConflictSignal(todoID, url, head string) supervisequeue.Signal {
+	return supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigPRConflict, PRURL: url, Key: url + "@" + head,
 		Detail: fmt.Sprintf("PR %s at head %s is open and has merge conflicts.", url, head)}
 }
 
@@ -564,13 +564,13 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 
 	var routes prStatusRoutes
 	var wakeErr error
-	wake := func(g superviseSignal) {
-		if inboxConflict && g.Kind == sigPRConflict {
+	wake := func(g supervisequeue.Signal) {
+		if inboxConflict && g.Kind == supervisequeue.SigPRConflict {
 			return
 		}
 		var fallback, covers []todoruntime.Key
 		switch g.Kind {
-		case sigPRConflict:
+		case supervisequeue.SigPRConflict:
 			fallback = append(fallback, routes.conflictFallback)
 		case supervisequeue.SigReview:
 			if routes.terminal {
@@ -582,14 +582,14 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 				fallback = append(fallback, routes.conflictFallback)
 			}
 		}
-		if status.State == "merged" && (g.Kind == supervisequeue.SigReview || g.Kind == sigNeedsUserExternalInfo) {
-			covers = append(covers, wakeDeliveryKey(superviseSignal{Todo: t.ID, Kind: sigPRMerged,
+		if status.State == "merged" && (g.Kind == supervisequeue.SigReview || g.Kind == supervisequeue.SigNeedsUserExternalInfo) {
+			covers = append(covers, wakeDeliveryKey(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigPRMerged,
 				Key: prMergeSignalKeyFor(status.URL, concernGeneration(t))}))
 		}
 		wakeErr = errors.Join(wakeErr, s.enqueuePRStatusWake(ctx, g, fallback, covers...))
 	}
 	if eventStatus.Checks != status.Checks {
-		if err := s.tellNeedsUserCI(ctx, t, status, claim.Previous, func(g superviseSignal) error { wake(g); return wakeErr }); err != nil {
+		if err := s.tellNeedsUserCI(ctx, t, status, claim.Previous, func(g supervisequeue.Signal) error { wake(g); return wakeErr }); err != nil {
 			return err
 		}
 	}
@@ -682,7 +682,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 				if reviewChange {
 					detail = "PR changes requested: " + status.URL
 				}
-				wake(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: detail})
+				wake(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: detail})
 			}
 		}
 	}

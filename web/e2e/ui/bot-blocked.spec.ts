@@ -1093,3 +1093,57 @@ for (const [size, viewport, theme] of SIZES) {
     expect(posts).toEqual([]);
   });
 }
+
+// The block is over, the waiting cards are read, and the last thing the page ever hears comes while they are: a change of the list.
+for (const [size, viewport, theme] of SIZES) for (const lost of [true, false]) {
+  test(`${lost ? "cards whose read fails are read once more for the last change of the list" : "cards that come are read once, whatever changes meanwhile"} (${size})`, async ({ openApp, page }) => {
+    if (lost) refusals(page, 500);
+    const h = hub(), side = h.state.chats[1], open = h.card, posts: string[] = [];
+    let revision = 1, exact: Json[] = [side], reads = 0, held: (() => void) | undefined;
+    const api: typeof h.options.api = (request) => {
+      const { path, search = "" } = request as { path: string; search?: string }, q = new URLSearchParams(search);
+      if (path !== "/sessions") return h.options.api(request);
+      const rows = q.has("session_id") ? exact.filter((c) => c.machine_id === q.get("machine_id") && c.session_id === q.get("session_id")) : q.has("since") ? [] : h.state.chats.filter((c) => c !== side);
+      return { body: { sessions: rows, remove: [], added: [], has_more: false, total: rows.length, revision: `s${revision}` } };
+    };
+    /** Something else in the list changed, and it is read. */
+    const change = async () => {
+      revision++;
+      await page.clock.setFixedTime(new Date(NOW + revision * 5_000));
+      h.state.send!({ type: "sessions_list", revision: `s${revision}`, since: `s${revision - 1}`, changed: [["attic", "home"]] });
+      await page.waitForTimeout(400);
+    };
+    await openApp({ ...h.options, api, viewport, theme, path: "/requests/i1", features: ["sessions_list", "sessions_lookup", "sessions_list_changes"] });
+    page.on("request", (r) => { if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(r.url())) posts.push(r.url()); });
+    const card = page.locator("[data-pending-card]"), draft = card.locator("textarea, input[type=text]").first(), go = (path: string) => page.evaluate((to) => { history.pushState(null, "", to); dispatchEvent(new PopStateEvent("popstate")); }, path);
+    await expect(card).toContainText(ASK);
+    await draft.fill("Ask Mia first");
+    exact = [];
+    h.block();
+    h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+    await expect(card).toContainText(TITLE);
+    await page.route("**/api/v1/interactions", async (route) => {
+      if (reads++) return route.fallback();
+      await new Promise<void>((done) => { held = done; });
+      return lost ? route.fulfill({ status: 500, json: { error: "failed", code: "internal" } }) : route.fallback();
+    });
+    // its end: the card comes, then its row, and the cards are read for the words
+    h.lift();
+    h.state.cards = [open];
+    exact = [side];
+    h.state.send!({ type: "interaction", interaction: open });
+    await expect.poll(() => reads).toBe(1);
+    await change();
+    await expect(card).toContainText(TITLE);
+    await expect(card).not.toContainText(ASK);
+    expect(reads).toBe(1);
+    held!();
+    // nothing else comes from here on
+    await expect(card).toContainText(ASK);
+    await expect(draft).toHaveValue("Ask Mia first");
+    await go("/inbox");
+    await expect(main(page).getByRole("heading", { name: /^Needs you/ })).toContainText("1 agent");
+    await page.waitForTimeout(1500);
+    expect([reads, posts]).toEqual([lost ? 2 : 1, []]);
+  });
+}

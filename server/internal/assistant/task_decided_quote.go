@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold/quoteverify"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -64,7 +66,7 @@ func (s *Service) verifiedChatCancellation(ctx context.Context, t Todo, d db.Tod
 	if d.SourceSession != supervisor && !s.isMain(ctx, d.SourceSession) {
 		return false
 	}
-	var quote *relayRequest
+	var quote *quoteverify.Request
 	if strings.HasPrefix(d.SourceMessage, ownerChatDecisionPrefix) {
 		quote = s.verifiedQuote(ctx, d.SourceSession, strings.TrimPrefix(d.SourceMessage, ownerChatDecisionPrefix))
 	} else if d.SourceMessage == "" {
@@ -80,7 +82,7 @@ func (s *Service) verifiedChatCancellation(ctx context.Context, t Todo, d db.Tod
 		quote.At.Truncate(time.Microsecond).After(d.CreatedAt.Truncate(time.Microsecond)) ||
 		quote.At.Before(t.CreatedAt.Truncate(time.Microsecond)) ||
 		t.ReopenedAt != nil && quote.At.Before(t.ReopenedAt.Truncate(time.Microsecond)) ||
-		quoteExcerpt(quote.Text, oneLine(d.Reason)) == "" {
+		relayfold.QuoteExcerpt(quote.Text, oneLine(d.Reason)) == "" {
 		return false
 	}
 	for _, received := range s.investigationReceivedFindings(t.ID) {

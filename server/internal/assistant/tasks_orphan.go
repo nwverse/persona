@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -253,14 +254,14 @@ func queuedTaskOrphan(planID string, t PlanTask, now time.Time) (orphans.Observa
 }
 
 // orphanSignal is the supervisor's signal for supervised task t while nobody works on it: one per stretch (its key).
-func (s *Service) orphanSignal(t Todo) (superviseSignal, bool) {
+func (s *Service) orphanSignal(t Todo) (supervisequeue.Signal, bool) {
 	o, ok := s.orphans.Snapshot(t.ID)
 	if !ok || t.Supervision == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	if st := t.Supervision.StateOf(t); st == reviewTimedOut || st == reviewClosing {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigOrphaned, Key: o.Key(), Machine: o.Machine(), Session: o.Session(),
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOrphaned, Key: o.Key(), Machine: o.Machine(), Session: o.Session(),
 		Detail: o.Detail(), Orphan: o.Reason(), WorkerSet: o.WorkerSet()}, true
 }

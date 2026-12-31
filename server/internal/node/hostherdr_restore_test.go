@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +19,7 @@ func failedHerdrRestore(f *fakeHerdr, home string) {
 	ghost := claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", filepath.Join(home, "removed")+" (deleted)", "")
 	broken := maps.Clone(ghost)
 	broken["restore_error"] = "Saved directory is unavailable."
-	broken["tokens"] = map[string]string{personaTabToken: sidA}
+	broken["tokens"] = map[string]string{reclaim.TabToken: sidA}
 	live := claudeAgent(sidB, proto.StatusIdle, "w1:p2", "w1:t1", "w1", home, "")
 	f.reply("agent.list", map[string]any{"agents": []any{ghost, live}})
 	f.reply("pane.list", map[string]any{"panes": []any{broken, live}})
@@ -76,7 +77,7 @@ func TestHerdrRestoreFailureLeavesSessionOffline(t *testing.T) {
 	if _, ok := n.agent(sidA); ok {
 		t.Fatal("failed pane remains in live placement")
 	}
-	if _, ok := n.keptPane(sidA); ok {
+	if _, ok := n.reclaimer().KeptPane(sidA); ok {
 		t.Fatal("failed pane can be reused as a shell")
 	}
 	_, err = request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "continue"})

@@ -1098,7 +1098,7 @@ redesign adds:
   back. A new rule in the settings-key scanner (`server/internal/hub/storeguard/store_tables_guard_test.go`) bans new `assistant.*`
   settings keys for to-do data.
 - **Hub:** a communication center. It merges per-manager lists and cursors as it does for the Inbox
-  (`server/internal/hub/ownership_lists.go`). Summing per-manager counts and places is **new merge logic**: today merged
+  (`server/internal/hub/routeowner/lists/ownership_lists.go`). Summing per-manager counts and places is **new merge logic**: today merged
   lists take `triage` and similar fields from the default manager, and the direction tree is the default manager's
   alone. The hub only sums; it never computes a phase. `server/internal/hub/architecture_guard_test.go` pins the new
   routes as relays (`assistantwire.Routes`, `testdata/route_scopes.txt`).

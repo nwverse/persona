@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -369,7 +370,7 @@ func TestSideSupervisorRemediesItsOwnStart(t *testing.T) {
 
 	task := startSideTask(t, s)
 	waitFor(t, "the failed start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	for _, name := range []string{"task_start_screen", "task_start_keys", "task_retry"} {
 		checkRemedyRefused(t, s, "side2", name, task.ID, "task's current supervising conversation")
@@ -408,7 +409,7 @@ func TestSideSupervisorRetriesItsFailedStart(t *testing.T) {
 	failSupervisionIf(t, plan.Tasks[0].Queue == nil || supervisorOf(task) != "side1", "expected admission to queue a task supervised by side1")
 	timeOutQueue(t, s, plan.ID)
 	waitFor(t, "the timed-out start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	cur := todoNow(s, task.ID)
 	failSupervisionIf(t, !cur.FailedStart() || len(cur.Agents) != 0, "expected a failed start with no Agent, got %+v", cur)
@@ -448,7 +449,7 @@ func TestFormerSideSupervisorCannotRemedy(t *testing.T) {
 	f.setFailStart(keptRefusal(proto.CodeShellWaiting))
 	task := startSideTask(t, s)
 	waitFor(t, "the kept start told to its supervising conversation", func() bool {
-		return len(supervisionTo(f, "side1", sigFailed)) == 1
+		return len(supervisionTo(f, "side1", supervisequeue.SigFailed)) == 1
 	})
 	if _, err := s.archive().Set(t.Context(), "server", "side1", true, titleByUser); err != nil {
 		t.Fatal(err)

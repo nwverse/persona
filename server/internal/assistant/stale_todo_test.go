@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -188,11 +189,11 @@ func TestStaleTodoBaselineIgnoresLifecycleClockAndResetsOnRealChange(t *testing.
 	}
 }
 
-func queuedStaleSignal(t *testing.T, s *Service, id string) superviseSignal {
+func queuedStaleSignal(t *testing.T, s *Service, id string) supervisequeue.Signal {
 	t.Helper()
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	g, ok := s.supervise.pending[id+"|"+sigStaleTodo]
+	g, ok := s.supervise.pending[id+"|"+supervisequeue.SigStaleTodo]
 	if !ok {
 		t.Fatalf("no queued stale signal for %s: %+v", id, s.supervise.pending)
 	}
@@ -282,7 +283,7 @@ func TestStaleTodoDisabledSkipsSweepAndQueuedDelivery(t *testing.T) {
 	off := false
 	setSettings(t, s, func(v *Settings) { v.StaleTodoEnabled = &off })
 	s.sweepStaleTodos(ctx, now)
-	if _, ok := s.supervise.pending[task.ID+"|"+sigStaleTodo]; ok {
+	if _, ok := s.supervise.pending[task.ID+"|"+supervisequeue.SigStaleTodo]; ok {
 		t.Fatal("disabled stale sweep queued a signal")
 	}
 
@@ -369,7 +370,7 @@ func TestStaleScheduledFollowupSuppression(t *testing.T) {
 	old := now.Add(-30 * time.Hour)
 	installStaleTestTodo(s, Todo{ID: "todo_stale_schedule", Title: "Linked follow-up", CreatedAt: old, UpdatedAt: old})
 	s.sweepStaleTodos(ctx, now)
-	if _, ok := s.supervise.pending["todo_stale_schedule|"+sigStaleTodo]; ok {
+	if _, ok := s.supervise.pending["todo_stale_schedule|"+supervisequeue.SigStaleTodo]; ok {
 		t.Fatal("to-do with a linked scheduled follow-up was reported stale")
 	}
 
@@ -496,22 +497,22 @@ func TestStaleTodoDedupSurvivesDigestWindowAndChangesWithPhase(t *testing.T) {
 		v.SupervisionDedupWindowMinutes = &window
 	})
 	now := time.Now().UTC()
-	entry := prompts.SuperviseEntry{ID: "todo_stale", Kind: sigStaleTodo}
-	first := superviseSignal{Todo: "todo_stale", Kind: sigStaleTodo, Key: "phase-a"}
-	out, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{first}, now)
+	entry := prompts.SuperviseEntry{ID: "todo_stale", Kind: supervisequeue.SigStaleTodo}
+	first := supervisequeue.Signal{Todo: "todo_stale", Kind: supervisequeue.SigStaleTodo, Key: "phase-a"}
+	out, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{first}, now)
 	if err != nil || len(out) != 1 {
 		t.Fatalf("first stale reservation = %d, %v", len(out), err)
 	}
 	s.supervise.dedupMu.Lock()
 	s.ackSupervisionDedupLocked(ctx, kept)
 	s.supervise.dedupMu.Unlock()
-	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{first}, now.Add(time.Hour))
+	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{first}, now.Add(time.Hour))
 	if err != nil || len(out) != 0 {
 		t.Fatalf("same stagnation phase repeated after digest window: %d, %v", len(out), err)
 	}
 	next := first
 	next.Key = "phase-b"
-	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{next}, now.Add(2*time.Hour))
+	out, _, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{next}, now.Add(2*time.Hour))
 	if err != nil || len(out) != 1 {
 		t.Fatalf("new phase was suppressed by old key: %d, %v", len(out), err)
 	}
@@ -536,8 +537,8 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 		t.Fatalf("repeat scan changed key %q -> %q", first.Key, again.Key)
 	}
 
-	entry := prompts.SuperviseEntry{ID: task.ID, Kind: sigStaleTodo}
-	out, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{first}, now)
+	entry := prompts.SuperviseEntry{ID: task.ID, Kind: supervisequeue.SigStaleTodo}
+	out, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{first}, now)
 	if err != nil || len(out) != 1 || len(kept) != 1 {
 		t.Fatalf("reserve stale = %d/%d, %v", len(out), len(kept), err)
 	}
@@ -554,7 +555,7 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 	if rescanned.Key != first.Key {
 		t.Fatalf("restart changed stagnation key %q -> %q", first.Key, rescanned.Key)
 	}
-	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{rescanned}, now.Add(2*time.Hour))
+	out, _, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{rescanned}, now.Add(2*time.Hour))
 	if err != nil || len(out) != 0 {
 		t.Fatalf("restart repeated acknowledged stale phase: %d, %v", len(out), err)
 	}
@@ -577,10 +578,10 @@ func TestStaleTodoSweepDedupRestartAndNewPhase(t *testing.T) {
 	s.todos.mu.Unlock()
 	s.sweepStaleTodos(ctx, changedAt.Add(25*time.Hour))
 	s.supervise.mu.Lock()
-	delete(s.supervise.pending, first.id())
+	delete(s.supervise.pending, first.ID())
 	s.supervise.mu.Unlock()
 	s.sweepStaleTodos(ctx, changedAt.Add(25*time.Hour+6*time.Minute))
-	if _, ok := s.supervise.pending[first.id()]; ok {
+	if _, ok := s.supervise.pending[first.ID()]; ok {
 		t.Fatal("structured wait must suppress stale sweep")
 	}
 
@@ -690,7 +691,7 @@ func TestStaleTodoPostgresTriage(t *testing.T) {
 	dispatchSupervisionNow(t, s, g)
 	dispatchSupervisionNow(t, s, g)
 	rows, err := database.DeferredSupervision(ctx, old, time.Now().Add(time.Second))
-	if err != nil || len(rows) != 1 || rows[0].TodoID != task.ID || rows[0].Signal != sigStaleTodo || rows[0].Decision != supervisionDefer {
+	if err != nil || len(rows) != 1 || rows[0].TodoID != task.ID || rows[0].Signal != supervisequeue.SigStaleTodo || rows[0].Decision != supervisionDefer {
 		t.Fatalf("expected one saved deferral after retry: %+v, %v", rows, err)
 	}
 	if got := f.noticesTo("conv1"); len(got) != 0 {
@@ -701,11 +702,11 @@ func TestStaleTodoPostgresTriage(t *testing.T) {
 	task.ID = "todo_triage_recheck"
 	installStaleTestTodo(s, task)
 	key, _, _ := staleTodoCandidate(task, time.Now(), defaultStaleTodoAfter)
-	g = superviseSignal{Todo: task.ID, Kind: sigStaleTodo, Key: key}
+	g = supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigStaleTodo, Key: key}
 	entry := prompts.SuperviseEntry{ID: task.ID, Kind: g.Kind}
 	check := func(want int) {
 		t.Helper()
-		out, kept := s.screenModelSupervision(ctx, "conv1", []prompts.SuperviseEntry{entry}, []superviseSignal{g}, time.Now(), time.Time{})
+		out, kept := s.screenModelSupervision(ctx, "conv1", []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, time.Now(), time.Time{})
 		if len(out) != want || len(kept) != want {
 			t.Fatalf("got %d entries and %d signals, want %d of each", len(out), len(kept), want)
 		}

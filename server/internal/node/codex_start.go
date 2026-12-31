@@ -431,7 +431,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, n.startTabFailed(ctx, launch, created, ws, "", nodekit.ErrVisitorMismatch)
 	}
 	n.bindPaneSeen(pane, id, time.Now)
-	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
+	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.state.StartCodex(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, execution.terminal(), execution.Source, codexStartFacts(mode, execution, began, dedicatedInstructions))
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil

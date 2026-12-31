@@ -199,7 +199,7 @@ func (s *Service) checkTaskReviewParkAdmission(ctx context.Context, t Todo, p Pa
 			c.MachineID = cmp.Or(c.MachineID, s.canonical(a.MachineID))
 			return todobook.TaskReportedDone(t, c)
 		})
-		if executing || s.queuedFor(a.SessionID) > 0 {
+		if executing || s.relays.QueueCount(a.SessionID) > 0 {
 			return fmt.Errorf("parked is refused: Agent %s on %s is still executing a turn or background work; wait for it to stop and submit task_review again", short(a.SessionID), a.MachineID)
 		}
 		confirmed := a.MachineID != "" && complete && ctx.Err() == nil && s.machineFresh(a.MachineID)
@@ -1366,15 +1366,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	b.mu.Lock()
 	b.init()
 	var keys []string
-	for _, k := range []string{sigAcceptanceRecheck, supervisequeue.SigReview, sigReviewNudge, sigIdle, supervisequeue.SigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigAllStopped, sigTimedOut, sigOrphaned, sigRecovered, sigOverdue, sigEstimateDue, sigRecheck, sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigParkedDue, sigCardlessWait, sigFailed, sigStuck, sigStuckEscalated} {
+	for _, k := range []string{supervisequeue.SigAcceptanceRecheck, supervisequeue.SigReview, supervisequeue.SigReviewNudge, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigOutageRecovery, supervisequeue.SigNeedsYou, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigAllStopped, supervisequeue.SigTimedOut, supervisequeue.SigOrphaned, supervisequeue.SigRecovered, supervisequeue.SigOverdue, supervisequeue.SigEstimateDue, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigDeliveryHold, supervisequeue.SigOwnerCannot, supervisequeue.SigParkedDue, supervisequeue.SigCardlessWait, supervisequeue.SigFailed, supervisequeue.SigStuck, supervisequeue.SigStuckEscalated} {
 		keys = append(keys, t.ID+"|"+k)
 	}
 	if verdict == todobook.ReviewAccepted || verdict == todobook.ReviewCancelled {
 		// Closed: a decision that ended a parking has nothing left to move. A review that leaves the task open, parking
 		// it again included, does not say its supervisor heard of the decision: that waits for its message (decidedPark).
-		keys = append(keys, t.ID+"|"+sigParkDecided)
+		keys = append(keys, t.ID+"|"+supervisequeue.SigParkDecided)
 	}
-	extPrefix := t.ID + "|" + sigNeedsUserExternalInfo + "@"
+	extPrefix := t.ID + "|" + supervisequeue.SigNeedsUserExternalInfo + "@"
 	for k := range b.pending {
 		if strings.HasPrefix(k, extPrefix) {
 			delete(b.pending, k)
