@@ -526,7 +526,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if enforceRO && !h.isDaemon() {
 		roStartID = runtimeextras.StartTaintCandidateID(s.SessionID, roPredictedIDs, runtimeIDRe.MatchString, n.readonlyExcludedID(h, start))
 		if s.SessionID != "" && !slices.Contains(roPredictedIDs, s.SessionID) && start.AlreadyOwned(s.SessionID) {
-			return nil, nil, termflow.ReadonlyStartUnsupported()
+			return nil, nil, sessionexec.MayHaveStarted(termflow.ReadonlyStartUnsupported())
 		}
 	}
 	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != p.PermissionMode {
@@ -558,15 +558,15 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	return started, instead, nil
 }
 
-// refusedAnswer is err, which refuses a new start that h has answered with session id, for its caller. A session that a
-// read-only start made (start knows the ones there already) is closed, and err stays as it is. In a task
-// workspace any other keeps the workspace, as it may run, and err no longer says that nothing was delivered.
+// refusedAnswer is err, refusing a new start that h answered with session id. A session a read-only start made (start knows
+// the ones there already) is closed. One that is not, and any other in a workspace, may run: err says so, a workspace is kept.
 func (n *Node) refusedAnswer(ctx context.Context, h *runtimeConn, p runtimeStartParams, id string, start runtimebind.Start, err error) error {
-	if p.Resume != "" || !runtimeIDRe.MatchString(id) || !sessionexec.ConfirmedNotDelivered(err) ||
-		start.Readonly() && !n.readonlyExcludedID(h, start)(id) && h.closes() && n.closeUnattestedRuntimeSession(ctx, h, id) == nil || localws.LaunchFrom(ctx) == nil {
+	workspace := localws.LaunchFrom(ctx)
+	if p.Resume != "" || !runtimeIDRe.MatchString(id) || !sessionexec.ConfirmedNotDelivered(err) || workspace == nil && !start.Readonly() ||
+		start.Readonly() && !n.readonlyExcludedID(h, start)(id) && h.closes() && n.closeUnattestedRuntimeSession(ctx, h, id) == nil {
 		return err
 	}
-	if unsaved := localws.LaunchFrom(ctx).KeepRefused(id); unsaved != nil {
+	if unsaved := workspace.KeepRefused(id); unsaved != nil {
 		n.logf("runtime %s: refused start: session %s not in the workspace's receipt: %v", h.id(), id, unsaved)
 	}
 	return sessionexec.MayHaveStarted(err)

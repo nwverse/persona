@@ -87,3 +87,68 @@ func TestReplayKeepsTheNewAgentOfItsClaim(t *testing.T) {
 		})
 	}
 }
+
+// A review claimed on a computer that could not hold its Agent, and started again on one that can by now, or the other way
+// round: the claim's Agent starts either way, and the record says what holds it.
+func TestReplayedReviewRecordsWhatHoldsIt(t *testing.T) {
+	for _, tc := range []struct{ claimed, now string }{
+		{assistantwire.ReadonlyModeInstructions, "sandbox"}, {"sandbox", assistantwire.ReadonlyModeInstructions},
+	} {
+		ctx, now := t.Context(), time.Now().UTC()
+		p := atReview(t).pipeline
+		starts := make(chan string, 4)
+		manager := func(h DeliveryHost, mode string) ManagerHost {
+			resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Workdir: "/code", Runtime: "agy", LegacyLauncher: "agy", Capability: "readonly", ReadonlyMode: mode, PipelineReview: true}
+			return &dispatchTestHost{agent: "claude", session: "s_dev", active: true, resolved: resolved, ManagerHost: &managerHostAdapter{
+				OnFn: func(context.Context) bool { return true }, LangFn: func(context.Context) string { return "en" },
+				TitleFn: func(string) string { return "Test" }, NotesFn: func(string) string { return "" },
+				UnknownFn: func(error) bool { return false }, LogfFn: t.Logf, DeliveryFn: func(string) DeliveryHost { return h },
+				ResolvedLaunchForFn: func(string, string) (assistantwire.ResolvedLaunchWire, bool) {
+					return assistantwire.ResolvedLaunchWire{}, false
+				},
+				StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
+					starts <- launch.LegacyLauncher + " " + launch.ReadonlyMode
+					return proto.Session{MachineID: "box", SessionID: "s_review", Agent: "agy"}, nil
+				},
+			}}
+		}
+		lost := &crashAfterStageClaim{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}, crashed: errors.New("lost after save")}
+		if err := HandoffStage(ctx, manager(lost, tc.claimed), "t1", p, 2); !errors.Is(err, lost.crashed) {
+			t.Fatal(err)
+		}
+		claimed, _ := lost.load()
+		worker := &recoveryDeliveryStore{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(claimed)}, confirmed: make(chan struct{}, 1)}
+		worker.call = func(method string, _, out any) error {
+			if method != proto.MethodStartStatus {
+				return errors.New("unexpected " + method)
+			}
+			*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusUnknown}
+			return nil
+		}
+		if err := ReconcileDelivery(ctx, worker, claimed, now.Add(6*time.Minute), manager(worker, tc.now)); err != nil {
+			t.Fatalf("replay: %v", err)
+		}
+		select {
+		case got := <-starts:
+			if got != "agy "+tc.now {
+				t.Errorf("claimed %s: started %s", tc.claimed, got)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the claimed review never started")
+		}
+		tick, timeout := time.NewTicker(2*time.Millisecond), time.After(3*time.Second)
+		for bound := false; !bound; {
+			select {
+			case <-tick.C:
+			case <-timeout:
+				t.Fatal("the review is not on record")
+			}
+			doc, _ := worker.load()
+			var ss assistantwire.RolePipelineStageSession
+			if ss, bound = StageSessionFor(doc, 2); bound && (ss.ReadonlyMode != tc.now || !ss.ReadOnly) {
+				t.Errorf("on record: %+v", ss)
+			}
+		}
+		tick.Stop()
+	}
+}

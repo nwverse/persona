@@ -9,7 +9,7 @@ Use kind "blocked" and explain why if you cannot do the work. Never invent evide
 {{else}}(Persona collaboration pipeline: stage {{.Index}}/{{.Total}}, role {{.Role}}, kind {{.Kind}}. {{if .NewSession}}Work in this session and workspace; do not open another session.{{else}}Continue in this session and workspace; do not open a new session.{{end}} Write replies and findings in {{or .Language "Simplified Chinese"}} unless the user requests another language. Preserve quotations, identifiers and protocol values.
 {{if .Title}}Task: {{.Title}}
 {{end}}{{if .Notes}}Task context: {{.Notes}}
-{{end}}{{if .ReadOnly}}Read only. Do not edit files or commit.
+{{end}}{{if .ReadOnly}}Read only. Do not edit files or commit. Look, verify and report; do not switch branches, push or send anything out either.
 {{end}}{{if and .Head .Verdict}}Inspect exactly {{.Head}}. If unavailable, report blocked.
 {{end}}{{if .Rework}}This is rework round {{.Round}}. The review's findings:
 {{.Findings}}

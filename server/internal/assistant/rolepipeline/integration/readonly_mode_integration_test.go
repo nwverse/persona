@@ -130,9 +130,9 @@ func TestReadonlyStagesFollowReadonlyMode(t *testing.T) {
 		{mode: "sandbox", role: "codex-ro", enforced: true, first: proto.ModePlan, next: proto.ModePlan},
 		{mode: "sandbox", role: "codex-rw", enforced: true, first: proto.ModePlan, next: proto.ModePlan},
 		{mode: "prompt", role: "claude-ro", first: proto.ModeBypass, next: proto.ModeBypass},
-		{mode: "prompt", role: "claude-rw", first: proto.ModeBypass, next: proto.ModeBypass},
+		{mode: "prompt", role: "claude-rw", enforced: true, first: proto.ModeBypass, next: proto.ModePlan}, // a review is held where it can be
 		{mode: "prompt", role: "codex-ro", first: proto.ModePlan, next: proto.ModePlan},
-		{mode: "prompt", role: "codex-rw", first: "default", next: "default"},
+		{mode: "prompt", role: "codex-rw", enforced: true, first: proto.ModePlan, next: proto.ModePlan},
 	} {
 		t.Run(tc.mode+"/"+tc.role, func(t *testing.T) {
 			t.Parallel()
@@ -363,15 +363,15 @@ func (e *rolePermEnv) setBoxOffline(offline bool) {
 	e.hub.boxOffline = offline
 }
 
-// Each parallel review seat follows the setting on its own launcher (#46122).
-func TestParallelReviewSeatsFollowReadonlyMode(t *testing.T) {
+// Each parallel review seat is held to read-only on its own launcher, whatever the setting says (#51797).
+func TestParallelReviewSeatsAreHeldWhateverReadonlyMode(t *testing.T) {
 	for _, tc := range []struct {
 		mode     string
 		enforced bool
 		modes    map[string]string // by launcher
 	}{
 		{mode: "sandbox", enforced: true, modes: map[string]string{"claude": proto.ModePlan, "codex": proto.ModePlan}},
-		{mode: "prompt", modes: map[string]string{"claude": proto.ModeBypass, "codex": "default"}},
+		{mode: "prompt", enforced: true, modes: map[string]string{"claude": proto.ModePlan, "codex": proto.ModePlan}},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			t.Parallel()

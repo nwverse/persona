@@ -40,6 +40,9 @@ func EchoReadonly(resolved assistantwire.ResolvedLaunchWire, fit TaskLauncher, p
 		if !kept {
 			mode = TaskDefault(fit, true, permission, "", nil)
 		}
+		if resolved.ReadonlyMode == assistantwire.ReadonlyModeInstructions {
+			mode = ReviewMode(fit, resolved.ReviewModeLimit)
+		}
 	}
 	return " [capability=readonly, readonly_mode=" + protection + ", permission_mode=" + cmp.Or(mode, proto.ModePlan) + "]"
 }

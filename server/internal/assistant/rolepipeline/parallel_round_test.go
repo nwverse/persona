@@ -49,7 +49,7 @@ func TestRoundTimeoutAfterTemporaryFailure(t *testing.T) {
 func TestRoundBlockedReceiptCannotReplaceLockedHead(t *testing.T) {
 	p := parallelPipeline(t, 2, "@qa", "@sec")
 	receipt := assistantwire.RolePipelineReceipt{StageIndex: 1, SeatRole: "@qa", Kind: assistantwire.RoleReceiptBlocked, Head: strings.Repeat("b", 40)}
-	if _, err := Decide(p, receipt, time.Now()); !errors.Is(err, ErrInvalid) || p.Stages[1].VerifySeats[0].Head != LastProducedHead(p) {
+	if _, err := decideClean(p, receipt, time.Now()); !errors.Is(err, ErrInvalid) || p.Stages[1].VerifySeats[0].Head != LastProducedHead(p) {
 		t.Fatalf("blocked receipt changed the locked commit: %+v, %v", p.Stages[1].VerifySeats[0], err)
 	}
 }
@@ -67,7 +67,7 @@ func TestRoundReceiptDoesNotRetryAcrossRework(t *testing.T) {
 		}
 		return store.save(next, expected, now)
 	}
-	_, _, err := ApplyReceipt(store.load, save, seatReceipt(1, "@qa", LastProducedHead(p), "pass"), 0, time.Now())
+	_, _, err := ApplyReceipt(store.load, save, cleanLook, seatReceipt(1, "@qa", LastProducedHead(p), "pass"), 0, time.Now())
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("old receipt accepted after rework: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestRoundStaggeredTimeout(t *testing.T) {
 		h := &roundHost{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}}
 		ScheduleSeatTimeout(t.Context(), h, 1, p)
 		<-time.After(time.Minute)
-		if _, _, err := ApplyReceipt(h.load, h.save, seatReceipt(1, "@qa", LastProducedHead(p), "pass"), 0, time.Now()); err != nil {
+		if _, _, err := ApplyReceipt(h.load, h.save, cleanLook, seatReceipt(1, "@qa", LastProducedHead(p), "pass"), 0, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 		<-time.After(SeatTimeout - time.Minute)
@@ -123,12 +123,12 @@ func TestRoundReworkResetsParallelSeats(t *testing.T) {
 	p.Stages = append(p.Stages, testPipeline(t, 2).Stages[2])
 	head := LastProducedHead(p)
 	for _, role := range []string{"@qa", "@sec"} {
-		if _, err := Decide(p, seatReceipt(1, role, head, "pass"), time.Now()); err != nil {
+		if _, err := decideClean(p, seatReceipt(1, role, head, "pass"), time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
 	target := 1
-	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: "changes", ReworkToStage: &target}, time.Now()); err != nil {
+	if _, err := decideClean(p, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone, Head: head, Verdict: "changes", ReworkToStage: &target}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	for _, seat := range p.Stages[target].VerifySeats {
@@ -229,7 +229,8 @@ func TestRoundStaleSeatStart(t *testing.T) {
 			initial, _ := h.load()
 			DispatchParallel(t.Context(), h, initial)
 			got, _ := h.load()
-			if got.Revision != 2 || h.links.Load() != 0 || change != "replaced" && h.releases.Load() != 1 {
+			if got.Revision != 3 || // the claim, the checkout the round begins with, and the change
+				h.links.Load() != 0 || change != "replaced" && h.releases.Load() != 1 {
 				t.Fatalf("stale start changed current seat: rev=%d seat=%+v links=%d released=%d", got.Revision, got.Stages[1].VerifySeats[0], h.links.Load(), h.releases.Load())
 			}
 		})

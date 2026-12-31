@@ -171,8 +171,9 @@ type PlanTask struct {
 	// planning prompt the card and brief keep.
 	rolePrompt string
 	// roleInitial: this start launched Stage 0 itself, so its linked session must not receive the prompt twice.
-	roleInitial bool
-	roleStage   *assistantwire.RolePipelineStage
+	roleInitial    bool
+	roleStage      *assistantwire.RolePipelineStage
+	pipelineReview bool // Stage 0 is a review that may run on its Agent's instructions alone; never serialized
 	// Host: where the task's Agent starts, as task_plan named it: agy (the computer's Antigravity companion, which has
 	// no terminal) or one of the computer's engine hosts. "" lets the hub choose: the companion for an agy launcher it
 	// runs, else the computer's default host (start_host.go, #13447).
@@ -443,7 +444,7 @@ func (t *PlanTask) normalizeReadonlyPermission(mode string) {
 		t.Capability = "readonly"
 	}
 	if t.Readonly && !t.preservePermission {
-		t.Permission = taskapp.ReadonlyPermission(t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
+		t.Permission = taskapp.ReadonlyPermission(!t.pipelineReview && t.startReadonlyMode(mode) == permissions.ReadonlyPrompt, t.CallerPermission)
 	}
 }
 

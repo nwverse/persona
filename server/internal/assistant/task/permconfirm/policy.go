@@ -564,6 +564,12 @@ func EvaluateResolvedPermission(
 			return
 		}
 		p.Requested = proto.ModePlan
+		if r.PipelineReview && r.PromptOnlyReadonly() {
+			// A review whose Agent cannot be held starts on its instructions, never in plan. Confirmed, it asks before it acts.
+			p.Effective = dispatchcap.ReviewMode(fit, proto.ModeDefault)
+			p.Requested, p.AllowedModes, p.Reason = p.Effective, []string{p.Effective}, ""
+			return
+		}
 		if !supportsPlanStart(machineEngine, r, fit) {
 			p.Reason = "unsupported"
 			return

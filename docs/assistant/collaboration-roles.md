@@ -129,16 +129,42 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
-A read-only stage never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
+A review or verification, or any other read-only stage whose contract asks for a verdict, runs on the Agent it is
+configured with, alone or in a parallel seat, in the first stage, after a handoff and after a restart. Where that Agent can be held to read-only it is, whatever `assistant.readonly_mode` says.
+Where it cannot, Antigravity on Linux without Landlock say, the same Agent starts with the same settings, its message is
+all that tells it not to write, and the stage session (or the seat) records `readonly_mode: "instructions"`, which the
+task's reason line says too. It starts in the mode of the work it reviews at most, and never in `plan`. A computer that
+refuses only at the start (`readonly_unsupported`, `delivered: "none"`) has started nothing, so the same start is sent
+once more that way; an answer that leaves the outcome open is reconciled and never repeated. The stage stays read-only in
+the document either way: it never counts as the author, and rework goes back to the author's session and checkout. This
+holds for nobody who has to be kept from writing: an inbox item's or a visitor's task, one under a read-only caller and
+one that was itself asked to only read keep the hard guard, and their review does not start without it.
+
+A pass counts only when the code stood still while it was reviewed. The manager reads `git.status` in the author's
+checkout when a review begins and again before it takes a pass, from a reviewer, from each seat and from the supervisor.
+It does not count when the checkout is at another commit than the one under review, when the state of a tracked file is
+not the one the review began with (modified, staged, deleted or restored since), when the directory is no Git checkout
+any more or belongs to another one, or when it cannot be read. Then the opinion stays on record as an attempt that was
+not accepted, nothing after it starts, and the supervisor gets the stage with the expected and the actual commit, the
+changed files and the reviewer's words. Nothing is ever reset or cleaned. Files that were uncommitted or untracked
+before the review, and untracked ones that appear during it (test output, say), take nothing from a pass: its attempt
+names them in `checkout_note`, and so do the outcome the supervisor reads and the pipeline's technical detail. A review
+with no beginning on record, one started before an upgrade say, is held to its commit alone, and the note says so. The
+supervisor's own pass is refused only when the checkout is read to be at another commit; when the computer is away or
+the directory is gone it counts, noted as not verified. `changes`, `blocked` and reviews of a report, or of a commit
+made on no computer of the owner's (a personal Agent's), read no checkout. The reading cannot show a further edit of a
+file that was modified already, a change that was undone again, ignored files or other refs
+(`server/internal/assistant/rolepipeline/checkout.go`).
+
+Any other read-only stage, an investigation say, never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
 computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
 apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
-(`instead_of`, `used`) and the task's reason line says who stands in for whom. Parallel verification seats are not
-switched: they are there to differ. With no such Agent the stage does not start: its attempt has `not_started:
+(`instead_of`, `used`) and the task's reason line says who stands in for whom. With no such Agent the stage does not start: its attempt has `not_started:
 "no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
 (`server/internal/assistant/models/readonly_elsewhere.go`).
 
-`assistant.readonly_mode` applies to read-only stages as it does to read-only tasks ([to-dos](todos.md), "Read-only planned
-tasks"): the first stage, one restored from the queue, later ones and parallel seats read it when they start (#46122). By
+`assistant.readonly_mode` applies to read-only stages that are no trusted review as it does to read-only tasks ([to-dos](todos.md), "Read-only planned
+tasks"): the first stage, one restored from the queue and later ones read it when they start (#46122). By
 default (`sandbox`) every one is enforced. With `prompt`, Claude Code and Codex start without `enforce_readonly`, and the
 stage message is what tells them not to edit or commit. Claude Code then runs in `bypassPermissions`; Codex runs in its
 read-only `plan` sandbox for a read-only role and in `default` for a writable role on a review or verify stage. Once the
@@ -253,12 +279,13 @@ The stage persists one strongly typed `verify_seats` entry per seat:
 | `session_id`, `machine_id` | The independent read-only session and computer the seat runs on. |
 | `head` | The exact upstream commit SHA the stage locked when it entered; every seat must name this same full SHA. |
 | `summary`, `findings` | The seat's conclusion and its blocking findings/evidence. |
+| `readonly_mode` | What holds the seat's Agent back: `sandbox`, or `instructions` where it cannot be held. |
 | `started_at` | When the read-only session started, anchoring the bounded timeout across restarts. |
 
 When the pipeline advances to the stage it locks the commit the preceding commit-producing stage accepted
 (`last_produced_head`) on every seat, releases the previous stage's Agent, and starts one independent session per
 seat concurrently through the unified `/model-roles` resolution: each seat uses its role's real launcher, runtime,
-channel, model and effort, is forced into `capability=readonly` and, unless `assistant.readonly_mode` is `prompt` (above),
+channel, model and effort, is forced into `capability=readonly` and, where its Agent can be held to it (above),
 starts with `enforce_readonly=true` (wire `permission_mode=plan`
 for older-node compatibility; on Claude the node launches in `default` (ask) mode under its fail-closed default-deny
 `PreToolUse` `readonlyguard` while keeping `PermissionRequest` / hub capability rules as a second gate, and Codex keeps

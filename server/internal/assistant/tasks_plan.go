@@ -1399,7 +1399,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				}
 				st := pipe.Stages[0]
 				stage = &st
-				s.prepareRolePlanStart(ctx, &cand, st, "")
+				s.prepareRolePlanStart(ctx, &cand, pipe, st, "")
 			}
 			if cand.Machine == "" && cand.Pool == "" && !cand.backendWorkspace() && !cand.containerWorkspace() && s.normalizePlacementConstraints(ctx, &cand) == nil {
 				// Where its launcher starts its mode (with its start defaults' tier), else where placement would: its row says why.
@@ -1419,7 +1419,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				}
 			}
 			if cand.Machine != "" && pipe != nil {
-				if err := s.checkRolePipelineStages(ctx, *task, pipe.Stages, cand.Machine, false, true); err != nil {
+				if err := s.checkRolePipelineStages(ctx, *task, pipe, cand.Machine, false, true); err != nil {
 					return assistantwire.TaskPermissionPreview{}, nil, planInvalid{err}
 				}
 			}
@@ -1472,11 +1472,11 @@ func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits
 			}
 			opts.pipelineReadonly[i] = dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)
 			if !rolepipeline.PreserveWritablePlanTask(st.ReadOnly, opts.pipelineReadonly[i]) {
-				s.prepareRolePlanStart(ctx, t, st, "")
+				s.prepareRolePlanStart(ctx, t, nil, st, "") // the start prepares it again with its document
 			}
 		},
-		func(t *PlanTask, fresh assistantwire.TaskPermissionPreview) {
-			if !rolepipeline.SkipReadonlyStageConfirmation(t.RolePipeline != nil && t.RolePipeline.Enabled, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability), fresh.Effective) {
+		func(t *PlanTask, fresh assistantwire.TaskPermissionPreview, readingStage bool) {
+			if !rolepipeline.SkipReadonlyStageConfirmation(t.RolePipeline != nil && t.RolePipeline.Enabled, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability), readingStage, fresh.Effective) {
 				permconfirm.ApplyConfirmedTask(fresh, &t.PermissionConfirmation, &t.PermissionDeferred, &t.Permission, &t.PermissionSource, &t.Machine, &t.MachinePolicy, &t.NativePermission, &t.CallerPermission, &t.preservePermission, &t.Readonly, &t.Capability, machineFixed)
 			}
 		})

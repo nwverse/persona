@@ -32,7 +32,7 @@ func (f *receiptRouteFixture) host() *routeHostAdapter {
 					return nil, ErrConflict
 				}
 				return p, CheckTurn(p, "")
-			}, f.save, in, expected.Revision, now)
+			}, f.save, cleanLook, in, expected.Revision, now)
 		},
 	}
 }
@@ -134,7 +134,7 @@ func TestParallelStartKeyReceiptResolvesSeatAcrossCASRetry(t *testing.T) {
 				return nil, assistantwire.RolePipelineDecision{}, err
 			}
 			sibling := seatReceipt(1, "@review", head, assistantwire.RoleVerdictPass)
-			if _, _, err := ApplyReceipt(f.load, f.save, sibling, cur.Revision, at); err != nil {
+			if _, _, err := ApplyReceipt(f.load, f.save, cleanLook, sibling, cur.Revision, at); err != nil {
 				t.Fatalf("concurrent sibling receipt: %v", err)
 			}
 			return nil, assistantwire.RolePipelineDecision{}, ErrConflict

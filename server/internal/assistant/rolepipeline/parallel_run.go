@@ -346,6 +346,9 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 		h.Logf("task %s: prepare verification seats: %v", todoID, err)
 		return
 	}
+	if judgesCheckout(p) {
+		p = keepReviewStart(ctx, h, h.Logf, p, "", time.Now().UTC())
+	}
 	head := LastProducedHead(p)
 	stage := p.Stages[stageIndex]
 	var pending []assistantwire.CollaborationRoleSlug
@@ -405,6 +408,7 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				// the launch receipt so a restart retries only the link.
 				pending := findSeat(current, stageIndex, role)
 				pending.SessionID, pending.PendingAgent = result.SessionID, session.Agent
+				pending.ReadonlyMode = findSeat(launch, stageIndex, role).ReadonlyMode
 				pending.StartedAt = time.Now().UTC().Truncate(time.Microsecond)
 				return assistantwire.RolePipelineDecision{}, true, nil
 			})
