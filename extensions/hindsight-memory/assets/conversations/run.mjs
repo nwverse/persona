@@ -20,6 +20,7 @@ async function remove(id) {
 
 async function retain({ id, project, messages }) {
   if (!messages?.some(m => m.role === 'user')) return remove(id)
+  const turns = messages.map(m => m.via === 'voice' && !m.spoken?.length ? {...m, role: 'assistant'} : m)
   const cwd = join(root, id)
   const transcript_path = join(cwd, 'turns.jsonl')
   const config = join(cwd, 'config.json'), diag = join(cwd, 'stop.jsonl')
@@ -31,8 +32,8 @@ async function retain({ id, project, messages }) {
     autoUpdate: false, codebaseSurvey: false, writeTools: false,
   }), { mode: 0o600 })
   await rename(config + '.tmp', config)
-  await writeFile(transcript_path, messages.map(({role, text, at}) =>
-    JSON.stringify({type: role, timestamp: at, message: {role, content: text}})).join('\n') + '\n', {mode: 0o600})
+  await writeFile(transcript_path, turns.map(({role, text, at, spoken}) =>
+    JSON.stringify({type: role, timestamp: at, message: {role, content: spoken?.length ? spoken.join('\n') : text}})).join('\n') + '\n', {mode: 0o600})
   await writeFile(diag, '', { mode: 0o600 })
   const env = { ...process.env, HOME: cwd, TMPDIR: cwd, HINDSIGHT_CONFIG: config, HINDSIGHT_DIAG_FILE: diag }
   await new Promise((resolve, reject) => {

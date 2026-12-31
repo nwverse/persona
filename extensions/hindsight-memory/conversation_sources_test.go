@@ -290,3 +290,39 @@ func TestConversationChunkBudget(t *testing.T) {
 		t.Fatalf("include.chunks.max_tokens = %d, want 32768", got)
 	}
 }
+
+func TestConversationVoiceAttribution(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"success":true,"operation_id":"example"}`))
+	}))
+	defer s.Close()
+	in := conversationInput{Endpoint: s.URL, Bank: "example", Root: t.TempDir(), Rows: []conversationRow{{
+		ID: "voice", Messages: []wire.AssistantMessage{
+			{Role: "user", Via: "voice", Text: "delegated task", Spoken: []string{"first", "second"}},
+			{Role: "user", Via: "voice", Text: "assistant wording"},
+			{Role: "user", Text: "typed"},
+		},
+	}}}
+	if _, err := nodeRunner(conversationScript(t))(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(filepath.Join(in.Root, "voice", "turns.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	for _, want := range [][2]string{{"user", "first\nsecond"}, {"assistant", "assistant wording"}, {"user", "typed"}} {
+		var row struct {
+			Type    string
+			Message struct{ Role, Content string }
+		}
+		if err := d.Decode(&row); err != nil || row.Type != want[0] || row.Message.Role != want[0] || row.Message.Content != want[1] {
+			t.Fatalf("unexpected attribution: %+v, %v", row, err)
+		}
+	}
+	if d.More() {
+		t.Fatal("unexpected extra turn")
+	}
+}
