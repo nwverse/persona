@@ -24,7 +24,7 @@ func (n *Node) recordSegmentInput(sessionID, clientMsgID string) {
 	}
 	n.assistantExec().Segments().Record(sessionID, clientMsgID)
 	if n.state != nil {
-		n.state.rememberSegmentInput(sessionID, clientMsgID)
+		n.state.RememberSegmentInput(sessionID, clientMsgID)
 	}
 }
 
@@ -36,7 +36,7 @@ func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
 		return true
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(sessionID); ok && slices.Contains(st.SegmentInputs, clientMsgID) {
+		if st, ok := n.state.Get(sessionID); ok && slices.Contains(st.SegmentInputs(), clientMsgID) {
 			return true
 		}
 	}
@@ -44,14 +44,14 @@ func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
 }
 
 // flushSegmentInputs folds receipts accepted before state.load completed into
-// loaded sessionState records so they are persisted via state.put.
+// loaded session records so they are persisted via state.put.
 func (n *Node) flushSegmentInputs() {
 	if n.state == nil {
 		return
 	}
 	pending := n.assistantExec().Segments().Snapshot()
 	for sid, ids := range pending {
-		n.state.mergeSegmentInputs(sid, ids)
+		n.state.MergeSegmentInputs(sid, ids)
 	}
 }
 
@@ -136,7 +136,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if operation == "" || len(operation) > 128 {
 		return nil, errors.New("invalid segment operation")
 	}
-	if err := n.state.loaded(ctx); err != nil {
+	if err := n.state.Loaded(ctx); err != nil {
 		return nil, err
 	}
 	if v, _ := p["visitor"].(bool); v {
@@ -144,7 +144,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	}
 	// A positive persisted receipt can reconcile a lost manager reply. Absence is
 	// deliberately unknown after a node restart: it never authorizes a second start.
-	if id, ok := n.state.bySegmentOperation(operation); ok {
+	if id, ok := n.state.BySegmentOperation(operation); ok {
 		return map[string]any{"session_id": id, "prepared": true}, nil
 	}
 	if method == "assistant.segment.receipt" {
@@ -177,7 +177,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if json.Unmarshal(out, &reply) != nil || strings.TrimSpace(reply.SessionID) == "" {
 		return nil, errors.New("segment start returned no identity")
 	}
-	if !n.state.prepareSegment(reply.SessionID, operation) {
+	if !n.state.PrepareSegment(reply.SessionID, operation) {
 		return nil, nodeassistant.W122SegmentMissingGeneration(ctx)
 	}
 	return map[string]any{"session_id": reply.SessionID, "prepared": true}, nil

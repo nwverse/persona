@@ -901,6 +901,11 @@ tests load all catalogs and cannot see it, and the main thread is idle meanwhile
 hub shows it as a gap with no requests; wrapping `globalThis.__personaI18nRest` to log each caller's stack names the
 held import.
 
+The first cache read also waits for every import in `useTranscript.ts`'s `loadReconcile()`, including the helper that
+keeps a reader's place across history changes (#51004). Even a helper with no strings waits for a catalog in production.
+`main-i18n-order.test.ts` checks each import against the build's gate. Keep the browser check too, since it covers
+waits outside that loader.
+
 ## A dynamic import of a first-screen module keeps all of its exports there (#34631)
 
 #34361 bound the recorder's triage loader in `App.tsx` with `const m = await import("./lib/todo-triage")` and read three
@@ -2853,6 +2858,12 @@ hub leaves the title out on purpose, and each stand-in put it back. Before you f
 it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
 the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
 missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## A rule the first screen must know can keep its answer there and its reasoning elsewhere (#51013)
+
+A blocked bot has to be known from the first frame, or its cached chat shows for a moment after a reload. The code that
+works it out cost 630 B of the first screen, most of the room left. Only the kept answer and a short queue stayed there
+(`lib/bot-shut.ts`, 260 B with the calls). The rest loads after the first render and reads what the queue held, in order.
 
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 

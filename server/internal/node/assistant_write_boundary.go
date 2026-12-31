@@ -15,6 +15,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary"
@@ -22,12 +23,12 @@ import (
 
 const assistantWriteBoundaryReason = "write_boundary" // the reason code on every refusal of the write boundary
 
-func (n *Node) writeBoundaryMain(id string) (sessionState, bool) {
+func (n *Node) writeBoundaryMain(id string) (record.View, bool) {
 	if n.state == nil || id == "" {
-		return sessionState{}, false
+		return record.View{}, false
 	}
-	st, _ := n.state.get(n.canonicalAssistantSession(id))
-	return st, st.IsMain && st.Origin != originInbox && st.Guest == nil && !st.SegmentRetired && !n.isRemoteRuntimeSession(id)
+	st, _ := n.state.Get(n.canonicalAssistantSession(id))
+	return st, st.IsMain() && st.Origin() != originInbox && st.Guest() == nil && !st.SegmentRetired() && !n.isRemoteRuntimeSession(id)
 }
 
 func (n *Node) writeBoundaryRoots(cfg proto.AssistantWriteBoundary, cwd string) []string {
@@ -66,7 +67,7 @@ func (n *Node) writeBoundaryConfinementKey(ctx context.Context, session, convCwd
 // fileBoundaryDecision holds the main conversation to the boundary, and one that only a protected hook vouches for.
 func (n *Node) fileBoundaryDecision(ctx context.Context, session, cwd, tool string, raw json.RawMessage, explicitPaths []string) writeboundary.Decision {
 	st, main := n.writeBoundaryMain(session)
-	convCwd, protected := st.Cwd, hooks.ProtectedOrVouched(ctx)
+	convCwd, protected := st.Cwd(), hooks.ProtectedOrVouched(ctx)
 	if !main && !protected {
 		return writeboundary.Decision{}
 	}
@@ -162,8 +163,7 @@ func (n *Node) runtimeWriteBoundary(ctx context.Context, h *runtimeConn, cwd str
 	key := writeboundary.ConfinementKey(n.home, true, cfg.OSSandbox && len(sandbox) > 0, n.writeBoundaryRoots(cfg, cwd))
 	return writeboundary.NewRuntimeProfile(true, known, generation, sandbox).WithConfinementKey(key), nil
 }
-
-func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id, cwd string, st sessionState, params map[string]any) error {
+func (n *Node) applyRuntimeWriteProfile(ctx context.Context, h *runtimeConn, id, cwd string, st record.View, params map[string]any) error {
 	p, err := n.runtimeWriteBoundary(ctx, h, n.runtimeAssistantCwd(id, cwd, st), true)
 	if err != nil {
 		return err
@@ -218,12 +218,12 @@ func (n *Node) refreshRuntimeWriteProfiles(cfg proto.AssistantWriteBoundary, gen
 	if n.state == nil || !n.runtimeWriteProfilesConnected() {
 		return
 	}
-	for id, stored := range n.state.mainRuntimeCwds() {
+	for id, stored := range n.state.MainRuntimeCwds() {
 		h := n.runtimes.ownerOf(id)
 		if h == nil || !h.supportsWriteProfiles() || !n.confinesWrites(h) || !h.assistantEnvironment() {
 			continue
 		}
-		cwd := n.runtimeAssistantCwd(id, stored, sessionState{})
+		cwd := n.runtimeAssistantCwd(id, stored, record.View{})
 		sandbox, sandboxErr := n.agyWriteSandbox(cfg, cwd)
 		policy := writeboundary.NewRuntimeProfile(!cfg.IsZero(), true, generation, sandbox).
 			WithConfinementKey(writeboundary.ConfinementKey(n.home, !cfg.IsZero(), cfg.OSSandbox && len(sandbox) > 0, n.writeBoundaryRoots(cfg, cwd)))

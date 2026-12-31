@@ -146,7 +146,7 @@ func (cli codexCLI) attestProcess(p *nodeassistant.Process, id string, current f
 		defer release()
 		mode := n.codexPermissionMode(id)
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok && (st.AppMode != "" && mode != st.AppMode || st.Guest != nil || st.SegmentRetired || st.Origin == originInbox) {
+			if st, ok := n.state.Get(id); ok && (st.AppMode() != "" && mode != st.AppMode() || st.Guest() != nil || st.SegmentRetired() || st.Origin() == originInbox) {
 				return nodekit.CodexPolicy{}, "", "", "", false
 			}
 		}

@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -155,16 +156,16 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	var st sessionState
+	var st record.View
 	if n.state != nil {
-		st, _ = n.state.get(id)
+		st, _ = n.state.Get(id)
 	}
 	var roGen, roCapGen uint64
 	roEnforce := false
 	var err error
 	if host != nil {
 		roGen, roCapGen = host.currentProfileGen(), host.currentCapGen()
-		roEnforce, err = n.readonlyActionGate(ctx, host, id, roGen, roCapGen, false, false, nil, st.Launcher, false)
+		roEnforce, err = n.readonlyActionGate(ctx, host, id, roGen, roCapGen, false, false, nil, st.Launcher(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -193,7 +194,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		guestKind = guestVisitor
 		guestTools = n.visitorRuntimeTools(ctx, id)
 	} else if visitor {
-		n.logVisitorWithoutIsolation(id, cmp.Or(host.agent(), st.Launcher, "runtime"))
+		n.logVisitorWithoutIsolation(id, cmp.Or(host.agent(), st.Launcher(), "runtime"))
 	}
 	isInbox := n.assistantOrigin(id) == originInbox && !noOwnerData
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
@@ -204,12 +205,12 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if host != nil {
 		own, _ = n.cli(host.agent()).(runtimeCompacter)
 	}
-	if own != nil && st.Launcher != "" {
-		if agyChannel, err = own.compactChannel(ctx, host, id, st.Launcher); err != nil {
+	if own != nil && st.Launcher() != "" {
+		if agyChannel, err = own.compactChannel(ctx, host, id, st.Launcher()); err != nil {
 			return nil, err
 		}
 	}
-	main := isAssistant && st.IsMain && !noOwnerData && !isInbox
+	main := isAssistant && st.IsMain() && !noOwnerData && !isInbox
 	writeProfile, err := n.runtimeWriteBoundary(ctx, host, cwd, main)
 	if err != nil {
 		return nil, err
@@ -247,7 +248,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	req.Channel = agyChannel
 	if roEnforce && host != nil {
 		req.Mode = proto.ModeDefault
-		if _, gateErr := n.readonlySendGate(ctx, host, id, roGen, roCapGen, true, false, &req, st.Launcher, false); gateErr != nil {
+		if _, gateErr := n.readonlySendGate(ctx, host, id, roGen, roCapGen, true, false, &req, st.Launcher(), false); gateErr != nil {
 			n.finishRuntimeCompaction(id, compaction, gateErr)
 			return nil, gateErr
 		}
@@ -255,7 +256,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	var compactPendingOrigin *runtimereg.PendingToken[*runtimeConn]
 	if isInbox {
 		compactToken := randHex(16)
-		compactPendingOrigin = n.runtimes.beginOriginStart(host, compactToken, originInbox, st.Launcher, cwd, id)
+		compactPendingOrigin = n.runtimes.beginOriginStart(host, compactToken, originInbox, st.Launcher(), cwd, id)
 		defer func() {
 			if compactPendingOrigin != nil {
 				n.runtimes.abortOriginStart(compactPendingOrigin)
@@ -267,9 +268,9 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	if useGuestPolicy {
 		compactRoomID := ""
 		if isGuest {
-			compactRoomID = st.GuestRoomID
+			compactRoomID = st.GuestRoomID()
 		}
-		compactPendingGuest, req.Guest = n.beginGuestIsolation(host, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id)
+		compactPendingGuest, req.Guest = n.beginGuestIsolation(host, guestKind, guestTools, st.Launcher(), cwd, compactRoomID, id)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
@@ -278,7 +279,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	sentAt := time.Now()
 	if host != nil {
-		if _, lateErr := n.readonlyActionGate(ctx, host, id, roGen, roCapGen, roEnforce, true, nil, st.Launcher, false); lateErr != nil {
+		if _, lateErr := n.readonlyActionGate(ctx, host, id, roGen, roCapGen, roEnforce, true, nil, st.Launcher(), false); lateErr != nil {
 			n.finishRuntimeCompaction(id, compaction, lateErr)
 			return nil, lateErr
 		}
