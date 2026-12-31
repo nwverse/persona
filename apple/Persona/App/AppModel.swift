@@ -445,7 +445,8 @@ final class AppModel {
     }
     /// `directoryVisibleInteractions` with a resolver the caller reads the same pass with.
     func directoryVisibleInteractions(reading session: (SessionKey) -> Session?) -> [Interaction] {
-        aggregatePendingInteractions.filter { !hidesCard($0, reading: session) }
+        aggregatePendingInteractions.filter { session($0.sessionKey)?.hiddenByDirectory != true }
+            .filter { !hidesCard($0, reading: session) } // and by what was said of a chat that has no row now
     }
     /// Pending cards' sessions no list holds, from an exact lookup each (#8584).
     var cardSessionRows: [SessionKey: Session] { interactionStore.cardSessionRows }
