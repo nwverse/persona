@@ -1,14 +1,19 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
-import { navHistoryAriaKeyshortcuts, navHistoryShortcutHint } from "../../../lib/shortcuts";
+import { navHistoryShortcutHint } from "../../NavHistoryMenu";
+import { navHistoryAriaKeyshortcuts } from "../../../lib/shortcuts";
 import { navigate } from "../../../lib/router";
 import { navHistorySnapshot, resetNavHistory, setCurrentNavTitle } from "../../../lib/nav-stack";
-import { NavHistoryArrows } from "./NavHistoryArrows";
+import { NavHistoryArrows, preloadNavHistoryMenu } from "./NavHistoryArrows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+beforeAll(async () => {
+  await preloadNavHistoryMenu();
+});
 
 let host: HTMLDivElement;
 let root: Root;
@@ -68,14 +73,14 @@ describe("NavHistoryArrows", () => {
     expect(first.back.getAttribute("aria-haspopup")).toBe("menu");
     const tipText = () => document.body.querySelector("[data-nav-history-tooltip]")?.textContent;
     act(() => { first.back.focus(); });
-    expect(tipText()).toBe(`${t("sidebar.nav_history_back_to", { title: t("sidebar.main_chat") })} (${navHistoryShortcutHint("back")})`);
+    expect(tipText()).toBe(`${t("sidebar.nav_history_hint_back_to", { title: t("sidebar.main_chat") })} (${navHistoryShortcutHint("back")})`);
     const describedBy = first.back.getAttribute("aria-describedby");
     expect(describedBy).toBeTruthy();
     expect(document.getElementById(describedBy!)?.textContent).toBe(tipText());
     act(() => { first.back.blur(); });
     expect(tipText()).toBeUndefined();
     act(() => { first.forward.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
-    expect(tipText()).toBe(t("sidebar.nav_history_forward_unavailable"));
+    expect(tipText()).toBe(t("sidebar.nav_history_hint_forward_unavailable"));
     act(() => { first.forward.dispatchEvent(new MouseEvent("mouseout", { bubbles: true })); });
 
     act(() => {
@@ -89,10 +94,10 @@ describe("NavHistoryArrows", () => {
     expect(atOverview.back.getAttribute("aria-disabled")).toBeNull();
     expect(atOverview.forward.getAttribute("aria-disabled")).toBeNull();
     act(() => { atOverview.forward.focus(); });
-    expect(tipText()).toBe(`${t("sidebar.nav_history_forward_to", { title: "收件箱" })} (${navHistoryShortcutHint("forward")})`);
+    expect(tipText()).toBe(`${t("sidebar.nav_history_hint_forward_to", { title: "收件箱" })} (${navHistoryShortcutHint("forward")})`);
     act(() => { atOverview.forward.blur(); });
     act(() => { atOverview.back.focus(); });
-    expect(tipText()).toBe(`${t("sidebar.nav_history_back_to", { title: t("sidebar.main_chat") })} (${navHistoryShortcutHint("back")})`);
+    expect(tipText()).toBe(`${t("sidebar.nav_history_hint_back_to", { title: t("sidebar.main_chat") })} (${navHistoryShortcutHint("back")})`);
     act(() => { atOverview.back.blur(); });
   });
 

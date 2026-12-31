@@ -3,8 +3,8 @@ import { hubViewWindow } from "./hub-view-window.js";
 import { HubSwitcher, applyKnownHubEntries, extractHubsHandoff, savedHubRoutes, cleanHubEntries, type HubConnection, type HubHandoffEntry } from "./hub-switch.js";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
-import { BaseWindow, WebContentsView, BrowserWindow, Menu, app, desktopCapturer, dialog, nativeTheme, net, protocol, screen, shell, powerMonitor, powerSaveBlocker, Notification } from "electron";
-import type { Session, WebContents } from "electron";
+import { BaseWindow, WebContentsView, BrowserWindow, Menu, app, clipboard, desktopCapturer, dialog, nativeTheme, net, protocol, screen, shell, powerMonitor, powerSaveBlocker, Notification } from "electron";
+import type { ContextMenuParams, Session, WebContents } from "electron";
 import { parseDeepLink, parseHubAddress, inHub, allowHubPermission } from "./urls.js";
 import { AdminWindow, bindImagePreviewCleanup, ImagePreviewWindow, keepNavigation, openNewWindowLink, type HubLinkTargets } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
@@ -40,12 +40,14 @@ import { EntryPreferences, type SavedEntries } from "./entry-preferences.js";
 import { JSONStore } from "./store.js";
 import { restoreWindow, DEFAULT_WINDOW } from "./window-state.js";
 import { WindowZoom } from "./window-zoom.js";
+import { MacCloseShortcut } from "./close-shortcut.js";
 import { closeToTray, installTray } from "./tray.js";
 import { openDesktop, trayLabels } from "./tray-menu.js";
 import type { DesktopTray } from "./tray.js";
 import { desktopLocale, loadStrings, type DesktopStrings } from "./strings.js";
 import { appMenuTemplate } from "./app-menu.js";
 import { installFileMenu } from "./file-menu.js";
+import { installLinkMenu } from "./link-menu.js";
 import { updateMenu } from "./update-state.js";
 import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
@@ -53,6 +55,20 @@ import { confirmRouteSession } from "./route-session.js";
 import { installSmokeCapture } from "./smoke.js";
 import { installAutoUpdate } from "./updater.js";
 import { HubWindowLifecycle, installHubBadgeReset } from "./hub-window-lifecycle.js";
+import {
+  MainWindowRecoveryController,
+  RECOVERY_FALLBACK_PARTITION,
+  allowFallbackSessionRequest,
+  encodeRecoveryFallbackDataURL,
+  isFallbackReloadURL,
+  isRecoverableChildProcessGone,
+  isRecoverableProcessGoneReason,
+  recoveryFallbackCopy,
+  sanitizeRecoveryURL,
+  type HealthProbeOutcome,
+  type RecoveryAttemptRequest,
+  type RecoveryTrigger,
+} from "./main-window-recovery.js";
 import { desktopPresence } from "./presence.js";
 import { NotchIsland, installIslandProtocol } from "./island.js";
 import { EMPTY_ISLAND } from "./island-model.js";
@@ -74,6 +90,10 @@ protocol.registerSchemesAsPrivileged([
 
 let mainWindow: BrowserWindow | undefined;
 let hostWindow: BaseWindow | undefined;
+let fallbackView: WebContentsView | undefined;
+let fallbackAuthorizedURL: string | undefined;
+let fallbackThemeListener: (() => void) | undefined;
+let lastMainHubURL: string | undefined;
 interface KeptHub {
   readonly key: string;
   readonly window: BrowserWindow;
@@ -162,7 +182,245 @@ let sharedSurfaceStyle: DesktopSurfaceStyle = "default";
 function layoutHubViews(): void {
   if (!hostWindow || hostWindow.isDestroyed()) return;
   const [width = 0, height = 0] = hostWindow.getContentSize();
-  hubViews.active?.view.setBounds({ x: 0, y: 0, width, height });
+  const bounds = { x: 0, y: 0, width, height };
+  hubViews.active?.view.setBounds(bounds);
+  if (fallbackView && !fallbackView.webContents.isDestroyed()) fallbackView.setBounds(bounds);
+}
+
+function disposeFallbackView(restoreForeground = true): void {
+  if (fallbackThemeListener) {
+    nativeTheme.removeListener("updated", fallbackThemeListener);
+    fallbackThemeListener = undefined;
+  }
+  const view = fallbackView;
+  fallbackView = undefined;
+  fallbackAuthorizedURL = undefined;
+  if (view) {
+    try {
+      if (hostWindow && !hostWindow.isDestroyed()) hostWindow.contentView.removeChildView(view);
+    } catch { /* Best-effort detachment during host teardown. */ }
+    try {
+      if (!view.webContents.isDestroyed()) view.webContents.close({ waitForBeforeUnload: false });
+    } catch { /* Best-effort cleanup of fallback contents. */ }
+  }
+  if (restoreForeground && !quitting && hostWindow && !hostWindow.isDestroyed()) {
+    const active = hubViews.active;
+    if (active && active.window === mainWindow && isMainWindowUsable(active.window)) {
+      try {
+        active.view.setVisible(true);
+      } catch { /* Best-effort foreground visibility restore. */ }
+      layoutHubViews();
+    }
+  }
+}
+
+function isMainWindowUsable(window: BrowserWindow | undefined = mainWindow): boolean {
+  if (!window || window.isDestroyed()) return false;
+  const kept = keptWindows.get(window);
+  if (!kept || !kept.usable()) return false;
+  const contents = window.webContents;
+  if (contents.isDestroyed()) return false;
+  if (typeof contents.isCrashed === "function" && contents.isCrashed()) return false;
+  return true;
+}
+
+function isMainViewHealthy(window: BrowserWindow | undefined = mainWindow): boolean {
+  return isMainWindowUsable(window) && mainWindowRecovery.phase === "healthy";
+}
+
+function repaintMainWindow(): void {
+  layoutHubViews();
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+  if (typeof mainWindow.webContents.invalidate === "function") mainWindow.webContents.invalidate();
+}
+
+function showAndFocusMainWindow(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  if (!setupWindow || setupWindow.isDestroyed()) {
+    mainWindow.focus();
+    mainWindow.webContents.focus();
+  }
+}
+
+async function probeMainViewHealth(): Promise<HealthProbeOutcome> {
+  const window = mainWindow;
+  const owner = hub;
+  if (quitting || switchingHub || !owner || !window || window.isDestroyed()) return "skip";
+  if (!isMainWindowUsable(window)) return "unhealthy";
+  const contents = window.webContents;
+  if (contents.isLoadingMainFrame()) return "skip";
+  const currentURL = contents.getURL();
+  if (!currentURL || !inHub(owner, currentURL)) return "skip";
+  if (typeof contents.executeJavaScript !== "function") return "skip";
+  try {
+    // Read-only liveness check with zero DOM mutation and no requestAnimationFrame dependency
+    // so healthy pages never lose unsent drafts or false-timeout on VSync pauses.
+    const alive = await contents.executeJavaScript(
+      "document.readyState !== undefined && document.body !== null",
+      false,
+    );
+    return alive === true ? "healthy" : "unhealthy";
+  } catch {
+    return "unhealthy";
+  }
+}
+
+function showRecoveryFallback(_trigger: RecoveryTrigger, shouldFocus: boolean): void {
+  if (quitting) return;
+  const host = hostWindow;
+  if (!host || host.isDestroyed()) {
+    if (shouldFocus && hub) void showSetup().catch(() => {});
+    return;
+  }
+  disposeFallbackView(false);
+  try {
+    hubViews.active?.view.setVisible(false);
+  } catch { /* Crashed foreground view may already be torn down. */ }
+  const locale = desktopLocale(app.getLocale());
+  const dataURL = encodeRecoveryFallbackDataURL(recoveryFallbackCopy(desktopStrings), locale);
+  fallbackAuthorizedURL = dataURL;
+  const view = new WebContentsView({
+    webPreferences: {
+      partition: RECOVERY_FALLBACK_PARTITION,
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      javascript: false,
+      devTools: !app.isPackaged,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webviewTag: false,
+    },
+  });
+  view.setBackgroundColor(windowBackground());
+  const contents = view.webContents;
+  contents.setWindowOpenHandler(() => ({ action: "deny" }));
+  contents.on("will-attach-webview", event => event.preventDefault());
+  contents.on("will-redirect", event => event.preventDefault());
+  contents.on("will-navigate", (event, url) => {
+    event.preventDefault();
+    if (isFallbackReloadURL(url)) mainWindowRecovery.onManualReload();
+  });
+  contents.on("render-process-gone", () => {
+    if (fallbackView !== view) return;
+    disposeFallbackView(false);
+    if (quitting || !hostWindow || hostWindow.isDestroyed()) return;
+    mainWindowRecovery.onFallbackRenderProcessGone();
+  });
+  const ses = contents.session;
+  ses.webRequest.onBeforeRequest((details, callback) => {
+    callback({ cancel: !allowFallbackSessionRequest(details.url, fallbackAuthorizedURL) });
+  });
+  ses.setPermissionRequestHandler((_sender, _permission, callback) => callback(false));
+  ses.setPermissionCheckHandler(() => false);
+  const onTheme = () => {
+    if (fallbackView === view && !contents.isDestroyed()) view.setBackgroundColor(windowBackground());
+  };
+  fallbackThemeListener = onTheme;
+  nativeTheme.on("updated", onTheme);
+  fallbackView = view;
+  host.contentView.addChildView(view);
+  view.setVisible(true);
+  layoutHubViews();
+  if (shouldFocus && (!setupWindow || setupWindow.isDestroyed())) {
+    if (host.isMinimized()) host.restore();
+    host.show();
+    host.focus();
+  }
+  void contents.loadURL(dataURL).catch(() => {});
+}
+
+async function recoverMainWindowView(request: RecoveryAttemptRequest): Promise<boolean> {
+  const owner = hub;
+  const route = hubRoute;
+  if (quitting || switchingHub || !owner) return false;
+  const generation = hubWindow.generation;
+  const wasVisible = Boolean(hostWindow && !hostWindow.isDestroyed() && hostWindow.isVisible());
+  const currentURL = mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()
+    ? mainWindow.webContents.getURL()
+    : lastMainHubURL;
+  const targetURL = sanitizeRecoveryURL(currentURL, owner.url.href, url => inHub(owner, url));
+  let candidate: BrowserWindow | undefined;
+  try {
+    candidate = await createHubView(owner, route, targetURL, true);
+  } catch {
+    return false;
+  }
+  const newKept = candidate && keptWindows.get(candidate);
+  if (
+    quitting ||
+    switchingHub ||
+    owner !== hub ||
+    generation !== hubWindow.generation ||
+    !candidate ||
+    !newKept ||
+    !newKept.usable()
+  ) {
+    if (newKept) newKept.dispose();
+    else if (candidate && !candidate.isDestroyed()) candidate.destroy();
+    return false;
+  }
+  disposeFallbackView(false);
+  connectionFailed = false;
+  hubViews.commit(newKept);
+  mainWindow = newKept.window;
+  lastMainHubURL = sanitizeRecoveryURL(candidate.webContents.getURL(), owner.url.href, url => inHub(owner, url));
+  syncHubShell();
+  layoutHubViews();
+  syncRouteController();
+  if (wasVisible && !request.userInitiated) {
+    mainWindow.show();
+  }
+  return true;
+}
+
+function flushPendingDeepLink(): void {
+  if (!pendingDeepLink) return;
+  const queued = pendingDeepLink;
+  pendingDeepLink = undefined;
+  navigateFromDeepLink(queued);
+}
+
+function handleFallbackUnavailable(): void {
+  if (quitting || switchingHub) return;
+  const hostWasVisible = Boolean(hostWindow && !hostWindow.isDestroyed() && hostWindow.isVisible());
+  if (hostWasVisible) hostWindow?.hide();
+  if (!hostWasVisible && (!setupWindow || setupWindow.isDestroyed())) return;
+  if (setupWindow && !setupWindow.isDestroyed()) {
+    setupWindow.show();
+    setupWindow.focus();
+    return;
+  }
+  void showSetup().catch(() => {});
+}
+
+const mainWindowRecovery = new MainWindowRecoveryController({
+  hasWindow: () => Boolean(hub && ((mainWindow && !mainWindow.isDestroyed()) || hubViews.active || fallbackView)),
+  isWindowUsable: () => isMainWindowUsable(mainWindow),
+  isWindowVisible: () => Boolean(hostWindow && !hostWindow.isDestroyed() && hostWindow.isVisible() && !hostWindow.isMinimized()),
+  isWindowLoading: () => Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && mainWindow.webContents.isLoadingMainFrame()),
+  isRecoveryBlocked: () => quitting || switchingHub,
+  showAndFocus: showAndFocusMainWindow,
+  onRecoveryHealthy: flushPendingDeepLink,
+  repaint: repaintMainWindow,
+  probeHealth: probeMainViewHealth,
+  performRecovery: recoverMainWindowView,
+  showFallback: showRecoveryFallback,
+  clearFallback: disposeFallbackView,
+  onFallbackUnavailable: handleFallbackUnavailable,
+});
+
+async function openOrRecoverMainWindow(): Promise<unknown> {
+  if (quitting) return undefined;
+  if ((mainWindow && !mainWindow.isDestroyed()) || hubViews.active || mainWindowRecovery.isFallbackActive) {
+    mainWindowRecovery.onUserActivate();
+    return mainWindow;
+  }
+  return showMain();
 }
 function publishToHubViews(channel: string, value: unknown): void {
   for (const kept of hubViews.views) if (!kept.window.isDestroyed()) kept.window.webContents.send(channel, value);
@@ -195,6 +453,7 @@ let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
 const windowZoom = new WindowZoom(process.platform, zoomFactor => store().update({ zoomFactor }));
+const closeShortcut = new MacCloseShortcut(process.platform);
 
 function normalizeHubKey(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -582,6 +841,7 @@ const hubSwitcher = new HubSwitcher({
         reconcileToPersistedHub();
       }
       syncRouteController();
+      mainWindowRecovery.onRecoveryUnblocked();
     }
   },
   resolve: async target => {
@@ -614,12 +874,15 @@ const hubSwitcher = new HubSwitcher({
     if (!pending) throw new Error("Missing Hub candidate");
     if (!pending.view.usable()) throw new Error("Hub view crashed before commit");
     const handoff = pendingHubHandoff;
+    mainWindowRecovery.resetForHubChange();
+    disposeFallbackView(false);
     hubViews.commit(pending.view);
     pendingHubView = undefined;
     pendingHubHandoff = undefined;
     hub = pending.view.owner;
     hubRoute = pending.view.route;
     mainWindow = pending.view.window;
+    lastMainHubURL = sanitizeRecoveryURL(mainWindow.webContents.getURL(), pending.view.owner.url.href, url => inHub(pending.view.owner, url));
     clearSetupAttemptState();
     hubWindow.replace();
     pending.view.pendingManagerId = pendingManagerId;
@@ -645,6 +908,8 @@ const hubSwitcher = new HubSwitcher({
   recovery: async () => {
     // openSwitchedHub restored the prior owner before its load failed. Keep its saved state for Retry.
     stopRouteController();
+    mainWindowRecovery.resetForHubChange();
+    disposeFallbackView(false);
     const failed = mainWindow;
     mainWindow = undefined;
     if (lastPersistedHub) {
@@ -763,6 +1028,11 @@ function navigateFromDeepLink(raw: string): void {
   const link = parseDeepLink(raw);
   if (!link) return;
   if (!hub || !mainWindow || mainWindow.isDestroyed()) { pendingDeepLink = raw; void showSetup(); return; }
+  if (!isMainViewHealthy(mainWindow)) {
+    pendingDeepLink = raw;
+    mainWindowRecovery.onUserActivate();
+    return;
+  }
   if (link.kind === "open" && link.route) openRoute(mainWindow, link.route);
   if (link.kind === "pair-app") {
     const pairing = appPairingURL(hub, raw, {
@@ -848,6 +1118,7 @@ function createAdminWindow(owner: HubAddress | undefined): BrowserWindow {
   });
   windowZoom.attach(admin.webContents);
   secureHubWindow(admin, undefined, owner);
+  installLinkMenu(admin, () => owner, desktopStrings, { Menu, clipboard });
   admin.once("ready-to-show", () => {
     if (!quitting && !admin.isDestroyed()) admin.show();
   });
@@ -901,6 +1172,9 @@ async function replaceMainWindow(next: HubAddress, close: (window: BrowserWindow
   if (inHub(next, previous.webContents.getURL()) && (() => { try { return parseHubAddress(previous.webContents.getURL()).url.href === next.url.href; } catch { return false; } })()) return;
   // Setting hub first lets closeToTray destroy this window without putting the old hub back on screen.
   hub = next;
+  lastMainHubURL = undefined;
+  mainWindowRecovery.resetForHubChange();
+  disposeFallbackView(false);
   clearSetupAttemptState();
   hubWindow.replace();
   const closed = new Promise<void>(done => previous.once("closed", done));
@@ -920,21 +1194,31 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     return undefined;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
-    connectionFailed = false;
-    const initial = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
-      ? pendingInitialURL.href
-      : undefined;
-    pendingInitialURL = undefined;
-    if (initial || windowPins.get(mainWindow) !== sessionPinKey(activePinFor(owner))) {
-      await applySessionPin(mainWindow, owner);
+    if (!isMainViewHealthy(mainWindow)) {
+      mainWindowRecovery.resetForHubChange();
+      disposeFallbackView(false);
+      const stale = mainWindow;
+      mainWindow = undefined;
+      stale.destroy();
+    } else {
+      disposeFallbackView(true);
+      connectionFailed = false;
+      const initial = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
+        ? pendingInitialURL.href
+        : undefined;
+      pendingInitialURL = undefined;
+      if (initial || windowPins.get(mainWindow) !== sessionPinKey(activePinFor(owner))) {
+        await applySessionPin(mainWindow, owner);
+        if (quitting || owner !== hub || generation !== hubWindow.generation || mainWindow.isDestroyed()) return undefined;
+      }
+      if (initial) await mainWindow.loadURL(initial);
       if (quitting || owner !== hub || generation !== hubWindow.generation || mainWindow.isDestroyed()) return undefined;
+      mainWindow.show();
+      syncRouteController();
+      return mainWindow;
     }
-    if (initial) await mainWindow.loadURL(initial);
-    if (quitting || owner !== hub || generation !== hubWindow.generation || mainWindow.isDestroyed()) return undefined;
-    mainWindow.show();
-    syncRouteController();
-    return mainWindow;
   }
+  disposeFallbackView(false);
   return createHubView(owner, hubRoute);
   });
 }
@@ -1025,6 +1309,9 @@ function reconcileToPersistedHub(): void {
   pendingInitialURL = undefined;
   connectionFailed = target.connectionFailed;
   stopRouteController();
+  lastMainHubURL = undefined;
+  mainWindowRecovery.resetForHubChange();
+  disposeFallbackView(false);
   const restoreGeneration = hubWindow.replace();
   const staleWindow = mainWindow;
   mainWindow = undefined;
@@ -1211,16 +1498,42 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       (host as import("node:events").EventEmitter).on(event, (...args: unknown[]) => {
         hubViews.active?.window.emit(event, ...args);
         if (event === "show" || event === "resize" || event === "maximize" || event === "unmaximize") layoutHubViews();
+        if (event === "show") mainWindowRecovery.onWindowShown();
       });
     }
     for (const event of ["enter-full-screen", "leave-full-screen"] as const) {
       (host as import("node:events").EventEmitter).on(event, () => { layoutHubViews(); for (const kept of hubViews.views) kept.window.emit(event); });
     }
     closeToTray(host, () => quitting, () => Boolean(hubViews.active));
-    host.once("closed", () => { hubViews.dispose(); hostWindow = undefined; });
+    host.once("closed", () => { disposeFallbackView(false); hubViews.dispose(); hostWindow = undefined; });
   }
   if (!provisional) mainWindow = current;
   windowZoom.attach(current.webContents);
+  const closeRequest = closeShortcut.attach({
+    webContents: current.webContents,
+    canAskRenderer: () => {
+      if (
+        quitting ||
+        switchingHub ||
+        mainWindowRecovery.isFallbackActive ||
+        current !== mainWindow ||
+        !hostWindow ||
+        hostWindow.isDestroyed() ||
+        !hostWindow.isVisible() ||
+        current.isDestroyed() ||
+        current.webContents.isDestroyed()
+      ) return false;
+      try {
+        const frame = current.webContents.mainFrame;
+        return Boolean(frame && !frame.detached && inHub(owner, frame.url));
+      } catch {
+        return false;
+      }
+    },
+    closeWindow: () => {
+      if (hostWindow && !hostWindow.isDestroyed()) hostWindow.close();
+    },
+  });
   let surfaceStyle: DesktopSurfaceStyle = initialStyle;
   if (process.platform === "darwin") {
     seedMacSurfaceState(current, {
@@ -1273,9 +1586,13 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       preview.open(url);
     }
   });
+  let showLinkMenu: ((params: ContextMenuParams) => boolean) | undefined;
   if (process.platform === "darwin") {
-    installFileMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, shell, dialog }, entries, undefined, host);
+    installFileMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, shell, dialog }, entries, undefined, host, params => {
+      showLinkMenu?.(params);
+    });
   }
+  showLinkMenu = installLinkMenu(current, () => mainWindow === current ? hub : undefined, desktopStrings, { Menu, clipboard }, host);
   // Tier 1 native HTML sandbox (ADR-2): frame-level navigation + webRequest blocking and non-persistent detached views.
   const htmlSandbox = new HtmlSandboxController(current, {
     getPin: () => activePinFor(owner),
@@ -1382,7 +1699,28 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       syncHubShell();
     }
   });
-  current.webContents.on("did-finish-load", () => { kept.crashed = false; });
+  current.webContents.on("did-finish-load", () => {
+    const contents = current.webContents;
+    if (current.isDestroyed() || contents.isDestroyed() || (typeof contents.isCrashed === "function" && contents.isCrashed())) {
+      return;
+    }
+    kept.crashed = false;
+    if (current === mainWindow) {
+      lastMainHubURL = sanitizeRecoveryURL(contents.getURL(), owner.url.href, url => inHub(owner, url));
+      mainWindowRecovery.onLoadSucceeded();
+    }
+  });
+  current.webContents.on("did-navigate-in-page", () => {
+    if (current === mainWindow) {
+      lastMainHubURL = sanitizeRecoveryURL(current.webContents.getURL(), owner.url.href, url => inHub(owner, url));
+    }
+  });
+  current.webContents.on("unresponsive", () => {
+    if (current === mainWindow) mainWindowRecovery.onUnresponsive();
+  });
+  current.webContents.on("responsive", () => {
+    if (current === mainWindow) mainWindowRecovery.onResponsive();
+  });
   function setLive(value: unknown): void {
     if (!ownsShellState()) { initialLive = value; return; }
     setHubViewLive(multiHub, kept.key, current.webContents, value);
@@ -1451,6 +1789,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       void store().update({ themeSource: theme });
     },
     htmlSandbox,
+    closeRequest,
   });
   const save = () => {
     if (current.isDestroyed() || current.isMinimized()) return;
@@ -1472,6 +1811,11 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
   });
   current.webContents.on("render-process-gone", () => {
     preview.close();
+  });
+  current.webContents.on("render-process-gone", (_event, details) => {
+    if (quitting) return;
+    const isMain = current === mainWindow;
+    if (isMain && !isRecoverableProcessGoneReason(details?.reason)) return;
     kept.crashed = true;
     initialIsland = EMPTY_ISLAND;
     if (ownsShellState()) {
@@ -1479,17 +1823,19 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       setHubViewLive(multiHub, kept.key, current.webContents, undefined);
       ringer.stopAll();
     }
-    if (!quitting && !current.isDestroyed() && current !== mainWindow) {
+    if (!current.isDestroyed() && !isMain) {
       hubViews.forget(kept);
       kept.dispose();
       return;
     }
     syncHubShell();
+    if (isMain) mainWindowRecovery.onRenderProcessGone(details?.reason);
   });
   current.once("closed", () => {
     nativeTheme.removeListener("updated", onThemeUpdated);
     removeIPC();
     removeTerminalIPC();
+    closeRequest.dispose();
     activeRouteController.windowClosed(current);
     hubViews.forget(kept);
     sessionOwners.release(hubSession, sessionOwner);
@@ -1933,13 +2279,20 @@ else {
     const raw = argv.find(value => /^(?:persona|jarvis):\/\//i.test(value));
     if (raw) navigateFromDeepLink(raw);
     if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
+      if (!isMainViewHealthy(mainWindow)) {
+        mainWindowRecovery.onUserActivate();
+      } else {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+        mainWindowRecovery.onWindowShown();
+      }
     } else if (setupWindow && !setupWindow.isDestroyed()) {
       if (setupWindow.isMinimized()) setupWindow.restore();
       setupWindow.show();
       setupWindow.focus();
+    } else if (hub) {
+      void openOrRecoverMainWindow().catch(() => { void showSetup().catch(() => {}); });
     }
   });
   app.on("open-url", (event, raw) => {
@@ -1956,10 +2309,22 @@ else {
       void activeRouteController.current?.refreshNetwork();
     };
     powerMonitor.on("lock-screen", () => { screenLocked = true; publishPresence(); });
-    powerMonitor.on("unlock-screen", () => { screenLocked = false; publishPresence(); });
+    powerMonitor.on("unlock-screen", () => {
+      screenLocked = false;
+      publishPresence();
+      mainWindowRecovery.onPowerWake("unlock-screen");
+    });
     powerMonitor.on("suspend", () => { screenLocked = true; publishPresence(); });
     // Resume by itself is not proof that the person unlocked the computer; only unlock-screen restores presence.
-    powerMonitor.on("resume", publishPresence);
+    powerMonitor.on("resume", () => {
+      publishPresence();
+      mainWindowRecovery.onPowerWake("resume");
+    });
+    app.on("child-process-gone", (_event, details) => {
+      if (quitting || !isRecoverableChildProcessGone(details?.type, details?.reason)) return;
+      if (!hub || (!mainWindow && !hubViews.active && !fallbackView)) return;
+      mainWindowRecovery.onChildProcessGone(details.type, details.reason);
+    });
     presenceTimer = setInterval(publishPresence, 30_000);
     const strings = await loadStrings(join(import.meta.dirname, "locales"), desktopLocale(app.getLocale()));
     desktopStrings = strings;
@@ -2032,7 +2397,9 @@ else {
     }
     if (!mainWindow) await showSetup();
     tray = installTray(trayLabels(strings), () => {
-      openDesktop(mainWindow, hub ? showMain : undefined, showSetup);
+      const healthy = isMainViewHealthy(mainWindow);
+      openDesktop(mainWindow, hub ? openOrRecoverMainWindow : undefined, showSetup, () => healthy);
+      if (healthy) mainWindowRecovery.onWindowShown();
     }, () => { quitting = true; app.quit(); }, action => {
       updates?.[action]();
     }, liveAction);
@@ -2049,6 +2416,8 @@ else {
 app.on("before-quit", event => {
   if (event.defaultPrevented) return; // kept on (a call or a recording is live, above)
   quitting = true;
+  mainWindowRecovery.markQuitting();
+  disposeFallbackView(false);
   restoringHubGeneration = undefined;
   clearSetupAttemptState();
   if (pendingHubView) { hubViews.discard(pendingHubView); pendingHubView = undefined; }

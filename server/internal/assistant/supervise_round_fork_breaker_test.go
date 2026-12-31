@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/background/backgroundtest"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -66,8 +67,8 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 		{SessionID: "spoofed-root-server", MachineID: "server", RootSessionID: "bg1", Cwd: "/code/example", Status: proto.StatusWorking},
 	})
 	d.setSessions("work", []proto.Session{{SessionID: forkFromRelay, MachineID: "work", ParentSessionID: "bg1", Cwd: "/code/example", Status: proto.StatusWorking}})
-	s.setSessions("other", append([]proto.Session(nil), d.machines["other"].sessions...))
-	s.setSessions("server", append([]proto.Session(nil), d.machines["server"].sessions...))
+	listRows(s, "other", append([]proto.Session(nil), d.machines["other"].sessions...))
+	listRows(s, "server", append([]proto.Session(nil), d.machines["server"].sessions...))
 
 	for _, sid := range []string{"bg1", forkFromRelay} {
 		t.Run("authorized/"+sid, func(t *testing.T) {
@@ -120,7 +121,7 @@ func TestBackgroundForkedRoundInheritsAuthAndSupervisionTools(t *testing.T) {
 	failSupervisionIf(t, len(finish.Content) == 0 || !strings.Contains(finish.Content[0].Text, `"level":"triage"`), "unexpected finish: %+v", finish)
 
 	// The fork inherits the base's delivered legacy notice (#5732).
-	s.rememberLegacyBackground("bg1", []superviseSignal{{Todo: todo.ID, Kind: sigReview, To: "bg1"}})
+	s.rememberLegacyBackground("bg1", []superviseSignal{{Todo: todo.ID, Kind: supervisequeue.SigReview, To: "bg1"}})
 	call("task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "Verified", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	done := todoNow(s, todo.ID)
 	failSupervisionIf(t, done.DoneAt == nil, "fork failed to accept todo: %+v", done)
@@ -143,7 +144,7 @@ func TestBackgroundForkedRoundsExcludedFromAgentsList(t *testing.T) {
 	}
 	d.setSessions("server", list)
 	f.setSessions("server", list...)
-	s.setSessions("server", list)
+	listRows(s, "server", list)
 
 	byID := map[string]proto.Session{}
 	for _, row := range s.publishList("server") {
@@ -302,7 +303,7 @@ func TestBackgroundBreakerIdleEpoch(t *testing.T) {
 			s, f, todo, bg, next := setupAllStoppedBackground(t)
 			ctx := t.Context()
 			s.registerBackgroundRoundFork(ctx, "server", "verified-fork", bg)
-			s.rememberLegacyBackground(bg, []superviseSignal{{Todo: todo.ID, Kind: sigReview, To: bg}})
+			s.rememberLegacyBackground(bg, []superviseSignal{{Todo: todo.ID, Kind: supervisequeue.SigReview, To: bg}})
 			args := reviewRaw(t, todo.ID, map[string]any{"change": "Clarify the scope", "why": "Record the criteria"})
 			call := ToolCall{MachineID: "server", SessionID: bg, Name: "task_scope", Arguments: args}
 			resume := pauseBackgroundProgress(t, s, call)

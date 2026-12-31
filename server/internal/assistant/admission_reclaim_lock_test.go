@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -53,8 +54,8 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			Supervision: &Supervision{
 				Round:      1,
 				Supervisor: "conv1",
-				State:      reviewParked,
-				Reviews:    []TaskReview{{At: now, Verdict: reviewParked, Until: parkUntil, Reason: "waiting"}},
+				State:      todobook.ReviewParked,
+				Reviews:    []TaskReview{{At: now, Verdict: todobook.ReviewParked, Until: parkUntil, Reason: "waiting"}},
 			},
 		},
 		{
@@ -79,7 +80,7 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 			Supervision: &Supervision{
 				Round:      1,
 				Supervisor: "conv1",
-				State:      reviewUserCheck,
+				State:      todobook.ReviewUserCheck,
 			},
 		},
 	} {
@@ -108,7 +109,7 @@ func TestAdmissionMemoryPressureActiveReclaim(t *testing.T) {
 	t.Cleanup(func() { s.fleet.cards.TakeID("ix-pending-1") })
 	f.sessions["busy"] = sessions
 	d.setSessions("busy", sessions)
-	s.setSessions("busy", sessions)
+	listRows(s, "busy", sessions)
 
 	var mu sync.Mutex
 	var stopped []string

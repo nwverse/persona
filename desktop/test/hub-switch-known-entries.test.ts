@@ -419,7 +419,7 @@ const electronStub = {
     setContextMenu() {}
   },
   nativeTheme,
-  nativeImage: { createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) }), createFromBuffer: () => ({}) },
+  nativeImage: { createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) }), createFromBuffer: () => ({}), createFromDataURL: () => ({ isEmpty: () => true, resize: () => ({}) }) },
   net: { isOnline: () => true, fetch: async () => new Response("") },
   protocol: { registerSchemesAsPrivileged() {}, handle() {} },
   screen: { getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1440, height: 900 } }], getPrimaryDisplay: () => ({ id: 1 }) },
@@ -429,6 +429,7 @@ const electronStub = {
   Notification: Object.assign(class FakeNotification extends EventEmitter { show() {} close() {} }, { isSupported: () => true }),
   dialog: { showMessageBoxSync: () => 1, showErrorBox(title, content) { state.startupErrors.push(title + ": " + content); } },
   desktopCapturer: { getSources: async () => [] },
+  clipboard: { writeText() {} },
   crashReporter: { start() {} },
   session: { fromPartition: makeSession },
   webContents: { getAllWebContents: () => [] },

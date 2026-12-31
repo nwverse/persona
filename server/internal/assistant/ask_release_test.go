@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -291,7 +292,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 		if !next.relayLocked(context.Background()) {
 			return false
 		}
-		for _, m := range b.st.Queue["s1"] {
+		for _, m := range queueIn(b.st.Queue, "s1") {
 			if m.Tool == askAnswerTool && strings.Contains(m.Text, "Push it to beta? → Yes") {
 				return true
 			}
@@ -308,10 +309,7 @@ func TestALetGoQuestionsCardOutlivesItsTurnOnTheQueue(t *testing.T) {
 // is never inlined), so once the call has returned and this is 0, every push it set off is in the hub's pushes. The
 // functions are named through method expressions, so renaming one cannot leave this counting nothing.
 func pushesUnderWay() func() int {
-	var pushers []string
-	for _, by := range []any{(*Service).deliver, (*Service).notifyInteraction} {
-		pushers = append(pushers, "\ncreated by "+runtime.FuncForPC(reflect.ValueOf(by).Pointer()).Name()+" in goroutine ")
-	}
+	pusher := "\ncreated by " + runtime.FuncForPC(reflect.ValueOf((*notifylog.CardPushes).Go).Pointer()).Name() + " in goroutine "
 	gs := goroutineStacks()
 	before := map[string]bool{}
 	for _, g := range gs {
@@ -321,8 +319,7 @@ func pushesUnderWay() func() int {
 	return func() int {
 		n := 0
 		for _, g := range goroutineStacks() {
-			pusher := strings.Contains(g, pushers[0]) || strings.Contains(g, pushers[1])
-			if pusher || !before[goroutineID(g)] && strings.Contains(g, startedHere) {
+			if strings.Contains(g, pusher) || !before[goroutineID(g)] && strings.Contains(g, startedHere) {
 				n++
 			}
 		}

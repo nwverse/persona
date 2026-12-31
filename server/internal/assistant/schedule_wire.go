@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"net/http"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -362,7 +364,7 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
-	return agentState(sess, seenAt)
+	return fleetstate.AgentState(sess, seenAt)
 }
 func (scheduleHost) NewGuestSessionID() string { return newGuestSessionID() }
 func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
@@ -371,7 +373,7 @@ func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule
 func (scheduleHost) SameTurn(c proto.Session, turnAt time.Time) bool { return sameTurn(c, turnAt) }
 func (scheduleHost) SendUnknown(err error) bool                      { return sendUnknown(err) }
 func (scheduleHost) StateWithBackground(host string, sess proto.Session) (string, bool) {
-	return stateWithBackground(host, sess)
+	return fleetstate.StateWithBackground(host, sess)
 }
 func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 	return withTaskViewMemo(ctx)
@@ -604,11 +606,11 @@ func (s *Service) pushRoutine(ctx context.Context, src string, n Notification, t
 }
 
 // quietRow is the turn row c is at, as a test that a later row of its conversation is still at it (rowAt.holds).
-func (s *Service) quietRow(c proto.Session) func(proto.Session) bool { return rowOf(c).holds }
+func (s *Service) quietRow(c proto.Session) func(proto.Session) bool { return quiet.RowOf(c).Holds }
 
 // quietRowAt is the row a quiet run's revision and time name, its words not kept (quietRunBook.restore).
 func (s *Service) quietRowAt(rev int64, seen time.Time) func(proto.Session) bool {
-	return rowAt{rev: rev, seen: seen}.holds
+	return quiet.NewRowAt(rev, seen).Holds
 }
 
 type scheduleBriefing struct{ s *Service }

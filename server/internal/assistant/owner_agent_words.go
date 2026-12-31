@@ -109,7 +109,7 @@ func (s *Service) searchOwnerLines(ctx context.Context, c proto.Session, rows []
 }
 
 func (h ownerWordsHost) AgentSessions(machine string, since time.Time) []proto.Session {
-	fm, known := h.s.fleetMachine(machine) // not under the devices' lock, where the filter runs
+	fm, known := h.s.fleetMachineByID(machine, false) // not under the devices' lock, where the filter runs
 	rows, _ := h.s.nodeSessionsWhere(machine, func(c *proto.Session) bool {
 		return !assistantRow(*c, fm, known) && !c.IsSubagent && !c.LogicalPlaceholder && !c.IsDeleted() &&
 			(c.UpdatedAt.IsZero() || !c.UpdatedAt.Before(since)) && runSpace(*c) != SpaceHealth
@@ -139,7 +139,7 @@ func (h ownerWordsHost) ActivityConversations(ctx context.Context) (map[[2]strin
 
 func (h ownerWordsHost) ActivityAgent(ctx context.Context, machine, session string) (string, string, bool) {
 	row, listed := h.s.nodeSession(machine, session)
-	fleet, known := h.s.fleetMachine(machine)
+	fleet, known := h.s.fleetMachineByID(machine, false)
 	if !listed || runSpace(row) != "" || assistantRow(row, fleet, known) || row.IsSubagent || row.LogicalPlaceholder || row.IsDeleted() || !h.ActivityVisible(ctx, row) {
 		return "", "", false
 	}
@@ -192,10 +192,7 @@ func (h ownerWordsHost) TaskViews(ctx context.Context, ids map[string]bool) (map
 	if err := h.s.ensureTodosLoaded(ctx); err != nil || len(ids) == 0 {
 		return nil, nil, err
 	}
-	h.s.todos.mu.RLock()
-	around := h.s.todosAroundLocked(ids)
-	h.s.todos.mu.RUnlock()
-	p, err := h.s.todoViewsOf(ctx, around, h.s.viewBook.Now())
+	p, err := h.s.todoViewsOf(ctx, h.s.todos.aroundIDs(ids), h.s.viewBook.Now())
 	return p.byID(), h.s.fleet.live.trays.RunningOf(h.s.settings(ctx).Main), err
 }
 

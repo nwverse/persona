@@ -26,7 +26,7 @@ func botMentionsDesk(items ...*record.InboxItem) *Desk {
 	for _, it := range items {
 		ledgertest.Look(book).Items()[it.ID] = it
 	}
-	return NewDesk(book, nil)
+	return NewDesk(book, nil, nil)
 }
 
 func botMentionItem(id string) *record.InboxItem {
@@ -68,6 +68,13 @@ func TestBotMentionsSelection(t *testing.T) {
 			it.ReplyContentSources = []string{"larkcli"}
 			return it
 		}, true},
+		{"same-source merge downgraded", func() *record.InboxItem {
+			it := botMentionItem("downgraded")
+			it.SourceTrusted = bmBool(false)
+			it.MergedFrom = []assistantwire.InboxMergeRef{{ID: "plugin", Source: "larkcli"}}
+			it.ReplyContentSources = []string{"larkcli"}
+			return it
+		}, false},
 		{"other untrusted source", func() *record.InboxItem {
 			it := botMentionItem("other")
 			it.Source = "example-plugin"
@@ -83,5 +90,23 @@ func TestBotMentionsSelection(t *testing.T) {
 				t.Fatalf("BotMentions=%v want eligible=%v", got, tc.want)
 			}
 		})
+	}
+}
+
+// An equal-body same-source untrusted merge must downgrade before the survivor context is refreshed; the refreshed
+// item keeps the member text but is no longer eligible for automatic hand-off.
+func TestBotMentionsExcludesSameBodyMergeAfterContextRefresh(t *testing.T) {
+	now := time.Now()
+	sv := botMentionItem("survivor")
+	mem := botMentionItem("member")
+	mem.SourceTrusted = bmBool(false)
+	mem.Context = sv.Context // equal bodies
+	d, book := trustDesk(sv, mem)
+	d.collect(func(b *Pass) {
+		book.MergeKeeping([]*record.InboxItem{sv, mem}, now, sv)
+		book.ReplaceContextKeepingMergedMembers(sv, "refreshed main text")
+	})
+	if got := d.BotMentions(nil); len(got) != 0 {
+		t.Fatalf("survivor remained eligible for automatic hand-off: %+v", got)
 	}
 }

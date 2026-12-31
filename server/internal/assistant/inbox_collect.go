@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -50,7 +51,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	b.sources.Read(r)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
 	b.sources.Begin(r.Replay, s.externalInboxDB() != nil, recon)
-	var changed []*record.InboxItem
+	var changed []ledger.Ref
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
 		changed = append(changed, s.collectMail(ctx, r.Mail)...)
@@ -80,7 +81,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 			for _, m := range moves {
 				ids = append(ids, m.ID())
 			}
-			s.handoffLarkMentions(ctx, ids...)
+			s.handoffBotMentions(ctx, ids...)
 			s.handleRecoveredInbox(ctx, moves)
 		}
 		// Recovery must not wake or maintain any unrelated Inbox item.
@@ -109,7 +110,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		s.urgentcall().ObserveOncallInbox(ctx, oncallInputs, now)
 	}
 	s.ageOutInboxNoise(ctx, now)
-	s.handoffLarkMentions(ctx)
+	s.handoffBotMentions(ctx)
 	b.PurgeHistory(ctx, now)
 	if readsChanged && len(changed) == 0 {
 		s.inboxChanged(ctx, nil) // nothing came in, but which sources could be read did (saveInbox tells otherwise)
@@ -167,8 +168,8 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 		b.triaging.Lock()
 		var ready []inboxMove
 		for _, move := range moves {
-			if it := b.sorter.Unsorted(move); it != nil {
-				if w := s.triage(ctx, it, move.Last()); w != nil {
+			if r := b.sorter.Unsorted(move); r.ID() != "" {
+				if w := s.triage(ctx, r, move.Last()); w != nil {
 					s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its recovered triage")
 				}
 			}
@@ -206,7 +207,7 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 // collectSource applies one connector's things: its batches go to be related to events (in the background), a
 // migrated connector's things with extra keep the items' own blocks, the others become generic items; then the open
 // items its rules now leave out are filed.
-func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []*record.InboxItem {
+func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSource) []ledger.Ref {
 	b := &s.inbox
 	b.ReadSource(src.ID, src.Name)
 	if len(src.Things) == 0 && !src.Settles {
@@ -333,29 +334,10 @@ func (s *Service) toolInboxReplay(ctx context.Context, args json.RawMessage) (st
 			return "", err
 		}
 	}
-	return s.inboxReplayItems(in.ChatID, in.MessageIDs)
-}
-
-func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, error) {
-	base := "larkcli:chat:" + chatID
-	wanted := make(map[string]struct{}, len(messageIDs))
-	for _, id := range messageIDs {
-		wanted[id] = struct{}{}
-	}
-	type result struct {
+	raw, err := json.Marshal(struct {
 		Items []record.InboxItem `json:"items"`
-	}
-	out := result{Items: []record.InboxItem{}}
-	for _, it := range s.inbox.sources.Replayed(base, wanted) {
-		listed := it.Listed()
-		listed.Context = it.Context
-		out.Items = append(out.Items, listed)
-	}
-	raw, err := json.Marshal(out)
-	if err != nil {
-		return "", err
-	}
-	return string(raw), nil
+	}{s.inbox.sources.ReplayedListed(in.ChatID, in.MessageIDs)})
+	return string(raw), err
 }
 
 // Only a positive mergeability observation can rearm a conflict.
@@ -367,11 +349,11 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 		return nil
 	}
 	t, ok := s.todoNow(todoID)
-	if !ok || !taskOpen(t) || !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) {
+	if !ok || !taskOpen(t) || !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return taskapp.NormalizePRURL(u) == taskapp.NormalizePRURL(status.URL) }) {
 		return nil
 	}
 	excluded, err := s.stagePRExclusions(ctx, todoID)
-	if err != nil || excluded[normalizePRKey(status.URL)] {
+	if err != nil || excluded[taskapp.NormalizePRURL(status.URL)] {
 		return err
 	}
 	return inboxcontext.PublishConflict(ctx, s.lang(ctx), status.URL, status.Title, status.HeadOID, status.BaseOID, status.CheckedAt, s.publishSyntheticInbox)

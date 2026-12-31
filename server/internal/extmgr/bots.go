@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
+	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -102,7 +104,7 @@ type FeishuBotSettings struct {
 	// GroupAccess is who else may @ the bot in a group (bots_group_access.go). nil is owner_only.
 	GroupAccess *botGroupAccess `json:"group_access,omitempty"`
 	// GuestSources are the non-owner @bot messages the hub took (bots_guest.go): each may get one reply.
-	GuestSources []botGuestSource `json:"guest_sources,omitempty"`
+	GuestSources []assistantwire.FeishuGuestSource `json:"guest_sources,omitempty"`
 	// MeetingJoinGen is the joining generation of the bot's meetings (meetingwire.Binding.Gen): one more every time
 	// joining meetings is turned on or off or is for another owner, kept in that same write (saveBotSettingsLocked).
 	// A wait, a join or a booking carries the generation it was made under, so none made before can join after it: a
@@ -206,14 +208,18 @@ const (
 )
 
 type botHub struct {
+	wakes     botguard.WakeState
+	wakeWait  func(context.Context, time.Duration) bool
 	mu        sync.Mutex
 	loaded    bool
 	loading   bool
+	reads     uint64 // a read begun before followRole moved it is void
 	loadErr   error
 	loadAfter time.Time
 	// pairLifecycle advances after a committed unpair, including an already-unpaired cancellation.
 	pairLifecycle uint64
 	set           FeishuBotSettings
+	owner         capabilitywire.Tenure // who provides the bot, read together with set
 	link          *botlink.Link
 	base          context.Context
 	told          map[string]time.Time // sender -> when the bot last refused them (10-minute window)
@@ -241,10 +247,10 @@ type botHub struct {
 	// Recent source evidence distinguishes local cancellation from handoff.
 	recentMessages     map[botMessageRef]botMessageState
 	recentMessageOrder []botMessageRef
-	// guestTold is the chat a rate-limit note was last posted in, so a busy group hears it once per botGuestNoteEvery.
+	// guestTold is the chat a rate-limit note was last posted in, so a busy group hears it once per botguard.GuestNoteEvery.
 	guestTold map[string]time.Time
-	// guestAsks are the recent refused @bot requests, memory only, newest last, at most botGuestAsksKeep.
-	guestAsks []botGuestAsk
+	// guestAsks are the recent refused @bot requests, memory only, newest last, at most botguard.GuestAsksKeep.
+	guestAsks []assistantwire.FeishuGroupRequest
 	// answerFiles keeps prepared long replies across retries and hub restarts.
 	answerFiles botAnswerFiles
 	// viewLink caches a recently minted read-only view link token for owner DM cards (bots_view_links.go).
@@ -301,26 +307,32 @@ func (h *Manager) loadBotsLocked(ctx context.Context) error {
 	if b.loadErr != nil && b.clock().Before(b.loadAfter) {
 		return b.loadErr
 	}
-	next := FeishuBotSettings{Features: defaultBotFeatures}
+	reads, next, owner, err := b.reads, FeishuBotSettings{Features: defaultBotFeatures}, capabilitywire.FirstTenure(), error(nil)
 	if h.store != nil {
 		readCtx, cancel := context.WithTimeout(ctx, botSettingsReadTimeout)
 		b.loading = true
 		b.mu.Unlock()
-		_, err := h.store.Setting(readCtx, botSettingsKey, &next)
+		owner, err = h.successorRule().SettingWithHolder(readCtx, h.store, "channel", botSettingsKey, &next)
 		cancel()
 		b.mu.Lock()
 		b.loading = false
+		if reads != b.reads {
+			return h.loadBotsLocked(ctx)
+		}
 		if err != nil {
 			h.logf("bots: load settings: %v", err)
 			b.loadErr, b.loadAfter = errBotSettingsUnread, b.clock().Add(botSettingsRetry)
 			return b.loadErr
 		}
 	}
-	b.set, b.loaded, b.loadErr = next, true, nil
+	b.set, b.owner, b.loaded, b.loadErr = next, owner, true, nil
 	b.keptJoins, b.keptGen = meetingJoinsFor(next), next.MeetingJoinGen
 	if b.base != nil {
 		h.publishTargetLocked()
 		go h.bots.link.Replace(b.base, h.botTarget)
+		if b.reads > 0 { // a new host: whose bot it is and what it may join, as read now
+			go h.sendReport()
+		}
 		if h.cfg.Lark.CLI != nil {
 			// CLI synchronization and registry replacement must run outside bots.mu.
 			h.larkCLIRecovery.needed.Store(true)
@@ -340,6 +352,25 @@ func (h *Manager) loadBotSettings(ctx context.Context) error {
 }
 
 func (h *Manager) saveBotSettingsLocked() error {
+	return h.putBotSettingsLocked(func(ctx context.Context) error {
+		if err := h.store.PutSetting(ctx, botSettingsKey, h.bots.set); err != nil {
+			return err
+		}
+		if owner := h.bots.owner; owner.Owner == capabilitywire.OwnerExtension && h.extensions != nil {
+			id := string(owner.Extension)
+			if hp := h.extensions.runtimeAt(id); hp != nil && hp.proc != nil {
+				if run := hp.proc.Run(); run != "" {
+					if err := botguard.Publish(ctx, h.store, botSettingsKey, botport.ChannelHold(channel.Feishu, owner.Generation), hp.started.Record, run); err != nil {
+						h.logf("bots: update policy: %v", err)
+					}
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func (h *Manager) putBotSettingsLocked(put func(context.Context) error) error {
 	if !h.bots.loaded {
 		return errBotSettingsUnread
 	}
@@ -362,7 +393,7 @@ func (h *Manager) saveBotSettingsLocked() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := h.store.PutSetting(ctx, botSettingsKey, h.bots.set); err != nil {
+	if err := put(ctx); err != nil {
 		h.logf("bots: save settings: %v", err)
 		h.bots.set.Configure, h.bots.set.MeetingJoinGen = previousConfigure, previousGen
 		return err
@@ -403,10 +434,9 @@ func (h *Manager) botCredentialsLocked() (appID, secret, domain string, fromConf
 	return "", "", "", false, nil
 }
 
-// startBots loads settings with the run context set. A successful first load
-// computes the target and starts the connection inside loadBotsLocked; when the
-// settings were already read by another call, startBots triggers the connection
-// itself (the old start always reconnected).
+// startBots loads settings with the run context set. A successful first load starts the connection inside loadBotsLocked;
+// when the settings were already read by another call, startBots replaces the connection itself (the old start always
+// reconnected).
 func (h *Manager) startBots(ctx context.Context) {
 	b := &h.bots
 	b.mu.Lock()
@@ -419,17 +449,15 @@ func (h *Manager) startBots(ctx context.Context) {
 	}
 }
 
-// publishTargetLocked computes the target and publishes its client while
-// b.mu is held; the connection is replaced after the lock is released.
+// publishTargetLocked publishes the target's client; b.mu is held, so the connection is replaced after it is released.
 func (h *Manager) publishTargetLocked() {
 	h.bots.link.SetClient(h.botTargetLocked().Client())
 }
 
-// botTargetLocked computes the target from settings, membership and
-// credentials; b.mu is held.
+// botTargetLocked is the target that the settings, the saved owner, the role and the credentials give; b.mu is held.
 func (h *Manager) botTargetLocked() botlink.Target {
 	b := &h.bots
-	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() {
+	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() || b.owner.Owner != capabilitywire.OwnerBuiltin {
 		return botlink.TargetOf(nil, false)
 	}
 	appID, secret, domain, _, err := h.botCredentialsLocked()
@@ -449,10 +477,14 @@ func (h *Manager) botTargetLocked() botlink.Target {
 		}
 		return botlink.TargetOf(nil, false)
 	}
+	return botlink.TargetOf(h.botClientLocked(appID, secret, domain), true)
+}
+
+func (h *Manager) botClientLocked(appID, secret, domain string) botport.Client {
 	if provider, ok := h.botTokenProviderLocked(); ok {
-		return botlink.TargetOf(botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil), true)
+		return botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil)
 	}
-	return botlink.TargetOf(botport.New(appID, secret, domain), true)
+	return botport.New(appID, secret, domain)
 }
 
 // botTarget re-reads the target under bots.mu after the old connection exits.
@@ -462,8 +494,56 @@ func (h *Manager) botTarget() botlink.Target {
 	return h.botTargetLocked()
 }
 
-// restartBot publishes the new client and replaces the connection; the exit
-// wait runs outside bots.mu.
+// followRole says whether the role changed. The old client goes at once, and a new host reads settings and owner again:
+// another hub may have written both. Until the flag moves, under the same lock, isMember still says standby.
+func (h *Manager) followRole(member bool) bool {
+	b := &h.bots
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if h.roleMemberApplied.Load() == member {
+		return false
+	}
+	if !member && h.store != nil {
+		b.unreadLocked()
+	}
+	h.roleMemberApplied.Store(member)
+	h.publishTargetLocked()
+	return true
+}
+
+// unreadLocked makes the settings and the owner be read again, and a read that began before void; b.mu is held.
+func (b *botHub) unreadLocked() {
+	b.loaded, b.loadErr, b.owner = false, nil, capabilitywire.Tenure{}
+	b.reads++
+}
+
+// SwitchBot makes to the bot's owner. Only a host that has read the owner may, and only from the one it read. The hub's own
+// connection ends first, and nobody reads the owner meanwhile. Whatever the database answered, the owner is what it says
+// afterwards. b.mu is free while the database waits for a write under the old owner.
+func (h *Manager) SwitchBot(ctx context.Context, to capabilitywire.Owner) error {
+	b := &h.bots
+	b.mu.Lock()
+	if !b.loaded || h.isMember() {
+		b.mu.Unlock()
+		return errBotSettingsUnread
+	}
+	held := b.owner
+	b.unreadLocked()
+	b.loading = true
+	b.mu.Unlock()
+	h.restartBot()
+	err := errBotSettingsUnread
+	if b.link.Current() == nil {
+		_, err = h.successorRule().Switch(ctx, h.store, "channel", held, to)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loading = false
+	_ = h.loadBotsLocked(context.WithoutCancel(ctx)) // starts the connection again when the bot is still the hub's
+	return err
+}
+
+// restartBot publishes the new client and replaces the connection, whose end is waited for outside bots.mu.
 func (h *Manager) restartBot() {
 	b := &h.bots
 	b.mu.Lock()
@@ -482,9 +562,7 @@ func (h *Manager) botAPI() (botport.Client, FeishuBotSettings) {
 		b.mu.Unlock()
 		h.requestLarkCLIRecovery(base)
 	}()
-	if !b.loaded {
-		h.loadBotsLocked(context.Background())
-	}
+	h.loadBotsLocked(context.Background())
 	set := b.set.copy()
 	api := h.bots.link.Client()
 	if api == nil || !b.set.Enabled || b.set.Owner == nil {
@@ -512,6 +590,9 @@ func (s FeishuBotSettings) sourceReportDelayMinutes() int {
 func (s FeishuBotSettings) copy() FeishuBotSettings {
 	s.TopicChats = slices.Clone(s.TopicChats)
 	s.AISources = slices.Clone(s.AISources)
+	for i := range s.AISources {
+		s.AISources[i].ReadReplies = botguard.CloneReadReplies(s.AISources[i].ReadReplies)
+	}
 	if s.NudgeAfter != nil {
 		n := *s.NudgeAfter
 		s.NudgeAfter = &n
@@ -1111,7 +1192,7 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 		return botConfigureReceipt{}, errBotSettingsSave
 	}
 	joinsOn := func(set FeishuBotSettings) bool { return set.Enabled && set.Owner != nil && set.Features.Meetings }
-	joiningOff := joinsOn(previous) && !joinsOn(*cur)
+	joiningOff, joiningOn := joinsOn(previous) && !joinsOn(*cur), !joinsOn(previous) && joinsOn(*cur) // cur is the shared settings: not read once b.mu is free
 	receipt := h.botConfigureReceiptLocked()
 
 	b.mu.Unlock()
@@ -1127,7 +1208,7 @@ func (h *Manager) applyBotUpdateWithReceipt(ctx context.Context, enabled *bool, 
 	}
 	if ownerLeft || joiningOff {
 		h.revokeMeetings(ctx) // the bookings go at once and for good: turned on again, none comes back
-	} else if joinsOn(*cur) && !joinsOn(previous) && h.opts.MCPToolsChanged != nil {
+	} else if joiningOn && h.opts.MCPToolsChanged != nil {
 		h.opts.MCPToolsChanged() // the assistant's meeting tools come with joining (meetings_tools.go)
 	}
 	if creds {

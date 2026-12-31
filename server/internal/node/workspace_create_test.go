@@ -19,7 +19,7 @@ func TestWorkspaceProjectCreatesOnlyRequestedDirectory(t *testing.T) {
 	dir := filepath.Join(home, "Project with spaces")
 	create := func() {
 		t.Helper()
-		w, err := n.createWorkspaceProject(context.Background(), dir, "My project", "", "", true)
+		w, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, dir, "My project", "", "", true, nil)
 		if err != nil || w.Cwd != realPath(dir) || w.Title != "My project" || w.Source != "directory" || !w.Available {
 			t.Fatalf("project = %+v, %v", w, err)
 		}
@@ -41,7 +41,7 @@ func TestWorkspaceProjectCreatesOnlyRequestedDirectory(t *testing.T) {
 
 func TestWorkspaceProjectAlreadyBoundHasNoEffects(t *testing.T) {
 	home := t.TempDir()
-	n := &Node{home: home, state: newState()}
+	n := &Node{home: home, state: newRecords()}
 	assertUnchanged := watchWorkspaceNativeProjectEffects(t, n)
 	for _, existing := range []bool{false, true} {
 		dir := filepath.Join(home, "Project with spaces")
@@ -57,7 +57,7 @@ func TestWorkspaceProjectAlreadyBoundHasNoEffects(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			bound = strings.ToUpper(dir)
 		}
-		w, err := n.createWorkspaceProjectWithBindings(context.Background(), dir, "Renamed project", "codex_app", "different-key", true, []string{bound})
+		w, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, dir, "Renamed project", "codex_app", "different-key", true, []string{bound})
 		if err == nil || !strings.Contains(err.Error(), "already bound") || !reflect.DeepEqual(w, proto.Workspace{}) {
 			t.Fatalf("existing=%v: workspace=%+v error=%v", existing, w, err)
 		}
@@ -84,7 +84,7 @@ func TestWorkspaceProjectAlreadyBoundResolvesDirectoryAlias(t *testing.T) {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
 	n := &Node{home: home}
-	if _, err := n.createWorkspaceProjectWithBindings(context.Background(), alias, "Renamed project", "", "", true, []string{dir}); err == nil || !strings.Contains(err.Error(), "already bound") {
+	if _, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, alias, "Renamed project", "", "", true, []string{dir}); err == nil || !strings.Contains(err.Error(), "already bound") {
 		t.Fatalf("alias bypassed duplicate check: %v", err)
 	}
 }
@@ -103,7 +103,7 @@ func TestWorkspaceProjectRejectsBeforeCreating(t *testing.T) {
 		{"Project", "", "", "relative-path", true},
 		{"Project", "", "", filepath.Join(home, "no-create"), false},
 	} {
-		if _, err := n.createWorkspaceProject(context.Background(), tc.path, tc.name, tc.app, tc.key, tc.create); err == nil {
+		if _, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, tc.path, tc.name, tc.app, tc.key, tc.create, nil); err == nil {
 			t.Fatalf("accepted %+v", tc)
 		}
 	}
@@ -120,7 +120,7 @@ func TestWorkspaceProjectDoesNotReplaceFileOrEscapeScope(t *testing.T) {
 	if err := os.WriteFile(file, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.createWorkspaceProject(context.Background(), file, "Project", "", "", true); err == nil {
+	if _, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, file, "Project", "", "", true, nil); err == nil {
 		t.Fatal("accepted a file")
 	}
 	b, _ := os.ReadFile(file)
@@ -128,7 +128,7 @@ func TestWorkspaceProjectDoesNotReplaceFileOrEscapeScope(t *testing.T) {
 		t.Fatal("existing file changed")
 	}
 	n.sessionScope = &nodeSessionScope{dir: filepath.Join(home, "scope")}
-	if _, err := n.createWorkspaceProject(context.Background(), filepath.Join(home, "outside"), "Project", "", "", true); err == nil {
+	if _, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, filepath.Join(home, "outside"), "Project", "", "", true, nil); err == nil {
 		t.Fatal("escaped scope")
 	}
 	if _, err := os.Stat(filepath.Join(home, "outside")); !os.IsNotExist(err) {
@@ -140,7 +140,7 @@ func TestWorkspaceNativeProjectSyncRefusesBeforeEffects(t *testing.T) {
 	for _, app := range []string{"codex_app", "claude_desktop"} {
 		t.Run(app, func(t *testing.T) {
 			home := t.TempDir()
-			n := &Node{home: home, state: newState()}
+			n := &Node{home: home, state: newRecords()}
 			assertUnchanged := watchWorkspaceNativeProjectEffects(t, n)
 			for _, existing := range []bool{false, true} {
 				for _, createDirectory := range []bool{false, true} {
@@ -153,7 +153,7 @@ func TestWorkspaceNativeProjectSyncRefusesBeforeEffects(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					w, err := n.createWorkspaceProject(context.Background(), dir, "Named project", app, "stable-key", createDirectory)
+					w, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, dir, "Named project", app, "stable-key", createDirectory, nil)
 					code, data := refusalOf(t, err)
 					if code != "desktop_project_sync_unavailable" || data["desktop_app"] != app || data["delivered"] != "none" {
 						t.Fatalf("refusal = %s %#v", code, data)
@@ -183,7 +183,7 @@ func TestWorkspaceNativeProjectDuplicatePrecedesSyncRefusal(t *testing.T) {
 	for _, app := range []string{"codex_app", "claude_desktop"} {
 		t.Run(app, func(t *testing.T) {
 			home := t.TempDir()
-			n := &Node{home: home, state: newState()}
+			n := &Node{home: home, state: newRecords()}
 			assertUnchanged := watchWorkspaceNativeProjectEffects(t, n)
 			for _, existing := range []bool{false, true} {
 				dir := filepath.Join(home, fmt.Sprintf("bound-%t", existing))
@@ -195,7 +195,7 @@ func TestWorkspaceNativeProjectDuplicatePrecedesSyncRefusal(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				w, err := n.createWorkspaceProjectWithBindings(context.Background(), dir, "Renamed project", app, "stable-key", true, []string{dir})
+				w, err := n.localWorkspace().CreateWorkspaceProject(context.Background(), localWorkspaceHost{n}, dir, "Renamed project", app, "stable-key", true, []string{dir})
 				if err == nil || !strings.Contains(err.Error(), "already bound") || !reflect.DeepEqual(w, proto.Workspace{}) {
 					t.Fatalf("duplicate = %+v %v", w, err)
 				}
@@ -246,8 +246,8 @@ func watchWorkspaceNativeProjectEffects(t *testing.T, n *Node) func() {
 				t.Fatalf("native metadata %q changed: %q %v", name, b, err)
 			}
 		}
-		if len(n.state.Sessions) != 0 {
-			t.Fatalf("refused project request created session state: %+v", n.state.Sessions)
+		if len(n.state.SessionIDs()) != 0 {
+			t.Fatalf("refused project request created session state: %+v", n.state.SessionIDs())
 		}
 	}
 }

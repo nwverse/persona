@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
@@ -24,7 +26,7 @@ func TestGuestDeleteWaitsForTheRoomsProcess(t *testing.T) {
 	rec, room := "0f8fad5b-d9cb-469f-a165-70867728950e", "7d4a3c1e-1111-4222-8333-444455556666"
 	rel := ".persona/guest-meeting/" + rec
 	dir := n.assistantDirOf(rel)
-	transcript := filepath.Join(home, ".claude", "projects", claudeProjectName(dir), room+".jsonl")
+	transcript := filepath.Join(home, ".claude", "projects", nodeassistant.W122GuestClaudeProjectName(dir), room+".jsonl")
 	sessionEnv := filepath.Join(home, ".claude", "session-env", room)
 	for _, d := range []string{dir, filepath.Dir(transcript), sessionEnv} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -34,7 +36,7 @@ func TestGuestDeleteWaitsForTheRoomsProcess(t *testing.T) {
 	if err := os.WriteFile(transcript, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.state.put(room, sessionState{Launcher: "claude", Cwd: dir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting})
+	recordtest.Put(n.state, room, recordtest.Row{Launcher: "claude", Cwd: dir, Guest: []string{"meeting_lines"}, GuestKind: guestMeeting})
 
 	// The room's process: on SIGTERM it takes a moment, then appends its last line, as Claude Code does.
 	cmd := exec.Command("/bin/sh", "-c", `trap 'sleep 0.3; printf "{\"type\":\"last-prompt\"}\n" >> "$F"; exit 0' TERM; echo ready; while :; do sleep 0.05; done`)

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
 	"strings"
 )
 
@@ -49,7 +51,19 @@ var readTools = []tool{
 	},
 	{
 		Name:        "graft_radar",
-		Description: "Read Graft Conflict Radar for an exact owner/repository: active PR pairwise file overlaps, merge conflicts, hotspot contention, and budget alerts.",
+		Description: "Read Graft Conflict Radar for an exact owner/repository: active PR pairwise file overlaps, merge conflicts, hotspot contention, dangling deletion references, and budget alerts.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"owner", "repo"},
+			"properties": map[string]any{
+				"owner": repoSchema,
+				"repo":  repoSchema,
+			},
+		},
+	},
+	{
+		Name:        "graft_train",
+		Description: "Read Graft Speculative Merge Train for an exact owner/repository: cumulative clean and blocked PR slots, final speculative tree OID, conflict/auto-resolved paths, mechanical-only flags, and cumulative hotspots.",
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"owner", "repo"},
@@ -91,38 +105,56 @@ var actionTools = []tool{
 }
 
 func decode(raw json.RawMessage, out any) error {
-	if len(raw) == 0 || string(raw) == "null" {
+	trimmed := trimJSONSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		raw = json.RawMessage(`{}`)
+		trimmed = raw
+	}
+	if trimmed[0] != '{' {
+		return errors.New("invalid arguments: expected JSON object")
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(out); err != nil {
 		return fmt.Errorf("invalid arguments: %w", err)
 	}
-	if dec.More() {
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
 		return errors.New("invalid arguments: trailing JSON value")
 	}
 	return nil
 }
 
+type repoArgs struct {
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+}
+
+type prsArgs struct {
+	Owner string `json:"owner"`
+	Repo  string `json:"repo"`
+	State string `json:"state"`
+}
+
+type prArgs struct {
+	Owner  string `json:"owner"`
+	Repo   string `json:"repo"`
+	Number int64  `json:"number"`
+}
+
 func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
-	c, _, _, gen := a.snapshot()
+	c, _, _, gen, seq := a.snapshot()
 	if c == nil {
 		return "", errors.New("Graft is not initialized")
 	}
-	var in struct {
-		Owner  string `json:"owner"`
-		Repo   string `json:"repo"`
-		Number int64  `json:"number"`
-		State  string `json:"state"`
-	}
-	if err := decode(raw, &in); err != nil {
-		return "", err
-	}
 	switch name {
 	case "graft_prs":
+		var in prsArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
 		items, err := c.pullRequests(ctx, in.Owner, in.Repo, in.State)
-		a.record(gen, err)
+		a.record(gen, seq, err)
 		if err != nil {
 			return "", err
 		}
@@ -135,26 +167,50 @@ func (a *app) callTool(ctx context.Context, name string, raw json.RawMessage) (s
 		}
 		return clipText(b.String(), 90000), nil
 	case "graft_pr":
+		var in prArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
 		item, err := c.pullRequest(ctx, in.Owner, in.Repo, in.Number)
-		a.record(gen, err)
 		if err != nil {
+			a.record(gen, seq, err)
 			return "", err
 		}
 		comments, err := c.comments(ctx, in.Owner, in.Repo, in.Number)
+		a.record(gen, seq, err)
 		if err != nil {
 			return "", err
 		}
 		return clipText(formatPR(item, comments, true), 90000), nil
 	case "graft_radar":
+		var in repoArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
 		rep, err := c.radar(ctx, in.Owner, in.Repo)
-		a.record(gen, err)
+		a.record(gen, seq, err)
 		if err != nil {
 			return "", err
 		}
 		return clipText(formatRadar(rep), 90000), nil
+	case "graft_train":
+		var in repoArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
+		rep, err := c.train(ctx, in.Owner, in.Repo)
+		a.record(gen, seq, err)
+		if err != nil {
+			return "", err
+		}
+		return clipText(formatTrain(rep), 90000), nil
 	case "graft_shadow_report":
+		var in repoArgs
+		if err := decode(raw, &in); err != nil {
+			return "", err
+		}
 		rep, err := c.shadowReport(ctx, in.Owner, in.Repo)
-		a.record(gen, err)
+		a.record(gen, seq, err)
 		if err != nil {
 			return "", err
 		}
@@ -245,8 +301,91 @@ func formatRadar(rep radarReport) string {
 			fmt.Fprintf(&b, "  - %s (%d PRs)\n", clipText(h.Hotspot, 200), len(h.Changes))
 		}
 	}
+	if len(rep.DanglingDeletions) > 0 {
+		fmt.Fprintf(&b, "  Dangling deletions (%d):\n", len(rep.DanglingDeletions))
+		for i, d := range rep.DanglingDeletions {
+			if i >= 30 {
+				fmt.Fprintf(&b, "  ... (%d more dangling deletions omitted)\n", len(rep.DanglingDeletions)-i)
+				break
+			}
+			why := d.Reason.Kind
+			if d.Reason.ReferencingPath != "" {
+				why += " in " + clipText(d.Reason.ReferencingPath, 200)
+			}
+			fmt.Fprintf(&b, "  - #%d deleted %s referenced by #%d [%s]\n",
+				d.DeletedBy, clipText(d.DeletedPath, 200), d.ReferencedBy, clipText(why, 240))
+		}
+	}
 	for _, al := range rep.BudgetAlerts {
 		fmt.Fprintf(&b, "  Budget alert [%s]: %s\n", clipText(al.Kind, 64), clipText(al.Summary, 300))
+	}
+	return b.String()
+}
+
+func trainStatusTag(e trainEntry) string {
+	switch {
+	case e.Status == "clean" && len(e.AutoResolvedPaths) > 0:
+		return "clean/auto-resolved"
+	case e.Status == "blocked" && e.MechanicalOnly:
+		return "blocked/mechanical"
+	case e.Status != "":
+		return e.Status
+	default:
+		return "unknown"
+	}
+}
+
+func formatTrain(rep trainReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Speculative merge train for %s (base=%s@%s, clean=%d, blocked=%d",
+		clipText(rep.Repo, 256), clipText(rep.BaseBranch, 128), shortOID(rep.BaseOID), rep.CleanCount, rep.BlockedCount)
+	if rep.FinalTreeOID != "" {
+		fmt.Fprintf(&b, ", final_tree=%s", shortOID(rep.FinalTreeOID))
+	}
+	b.WriteString(")\n")
+	if len(rep.Entries) == 0 {
+		b.WriteString("  Entries: none\n")
+	} else {
+		fmt.Fprintf(&b, "  Entries (%d):\n", len(rep.Entries))
+		for i, e := range rep.Entries {
+			if i >= 50 {
+				fmt.Fprintf(&b, "  ... (%d more entries omitted)\n", len(rep.Entries)-i)
+				break
+			}
+			pos := "-"
+			if e.Position > 0 {
+				pos = fmt.Sprintf("#%d", e.Position)
+			}
+			fmt.Fprintf(&b, "  - [%s] %s PR #%d: %s", trainStatusTag(e), pos, e.ChangeNumber, clipText(e.Title, 240))
+			if e.CumulativeTreeOID != "" {
+				fmt.Fprintf(&b, " (tree=%s)", shortOID(e.CumulativeTreeOID))
+			}
+			b.WriteByte('\n')
+			if len(e.AutoResolvedPaths) > 0 {
+				fmt.Fprintf(&b, "    auto_resolved: %s\n", clipText(strings.Join(e.AutoResolvedPaths, ", "), 300))
+			}
+			if len(e.ConflictPaths) > 0 {
+				fmt.Fprintf(&b, "    conflicts: %s\n", clipText(strings.Join(e.ConflictPaths, ", "), 300))
+			}
+			if e.Reason != "" {
+				fmt.Fprintf(&b, "    reason: %s\n", clipText(e.Reason, 240))
+			}
+		}
+	}
+	if len(rep.CumulativeHotspots) > 0 {
+		keys := make([]string, 0, len(rep.CumulativeHotspots))
+		for k := range rep.CumulativeHotspots {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		fmt.Fprintf(&b, "  Cumulative hotspots (%d):\n", len(keys))
+		for i, k := range keys {
+			if i >= 30 {
+				fmt.Fprintf(&b, "  ... (%d more hotspots omitted)\n", len(keys)-i)
+				break
+			}
+			fmt.Fprintf(&b, "  - %s (%d PRs)\n", clipText(k, 200), len(rep.CumulativeHotspots[k]))
+		}
 	}
 	return b.String()
 }

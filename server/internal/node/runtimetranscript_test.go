@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -129,7 +130,7 @@ func TestRuntimeSessionInATranscript(t *testing.T) {
 		t.Fatal("the send did not reach the runtime")
 	}
 	runtimeSessionCall(t, hub, "session.unwatch", map[string]any{"session_id": "paseo-a1"})
-	if len(host.got("session.unwatch")) != 1 || n.runtimes.isWatched("paseo-a1") {
+	if _, watched := n.runtimes.watches.Load().Watched("paseo-a1"); len(host.got("session.unwatch")) != 1 || watched {
 		t.Fatal("unwatch not passed on")
 	}
 }
@@ -176,7 +177,7 @@ func TestRuntimeTranscriptWatchStopsWithItsConnection(t *testing.T) {
 			watchExists := func() bool {
 				n.mu.Lock()
 				defer n.mu.Unlock()
-				_, ok := n.watches["paseo-a1"]
+				_, ok := n.watchBook.Active("paseo-a1")
 				return ok
 			}
 			waitFor(t, "the transcript watch", watchExists)
@@ -534,7 +535,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 	runtimeSessionCall(t, hub, "session.watch", map[string]any{"session_id": "paseo-a7", "since_seq": 0})
 	_ = host.peer.Notify("session.items", map[string]any{"session_id": "paseo-a7", "to_seq": 40, "items": []proto.Item{
 		{ID: "40#0", Seq: 40, Role: "assistant", Kind: proto.KindText, Text: "ready"}}})
-	waitFor(t, "the runtime's items pushed", func() bool { return n.runtimes.lastPushed("paseo-a7") == 40 })
+	waitFor(t, "the runtime's items pushed", func() bool { return n.runtimes.watches.Load().Cursor("paseo-a7") == 40 })
 	send := func(cm, text string) {
 		t.Helper()
 		if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": "paseo-a7", "text": text, "client_msg_id": cm}); err != nil {
@@ -544,7 +545,7 @@ func TestRuntimeTranscriptEchoAcrossTheMove(t *testing.T) {
 	send("cm-tied", "run the tests please")
 	_ = host.peer.Notify("session.items", map[string]any{"session_id": "paseo-a7", "to_seq": 41, "items": []proto.Item{
 		{ID: "41#0", Seq: 41, Role: "user", Kind: proto.KindText, Text: "run the tests please", ClientMsgID: "cm-tied", TS: time.Now()}}})
-	waitFor(t, "the runtime's line pushed", func() bool { return n.runtimes.lastPushed("paseo-a7") == 41 })
+	waitFor(t, "the runtime's line pushed", func() bool { return n.runtimes.watches.Load().Cursor("paseo-a7") == 41 })
 	send("cm-late", "and then deploy")
 	// Claude Code has written both into the transcript, and the runtime's list names it now.
 	now := time.Now()
@@ -609,7 +610,7 @@ func TestRuntimeSessionForksFromItsTranscript(t *testing.T) {
 	if !strings.Contains(string(b), "分支 · Fix the build") {
 		t.Fatalf("named after the session:\n%s", b)
 	}
-	if st, ok := n.state.get(id); !ok || st.Cwd != "/w/app" || st.Model != "claude-opus-5-5" {
+	if st, ok := recordtest.Get(n.state, id); !ok || st.Cwd != "/w/app" || st.Model != "claude-opus-5-5" {
 		t.Fatalf("its state: %+v %v", st, ok)
 	}
 	waitFor(t, "the branch listed", func() bool { s, ok := listed(t, n)[id]; return ok && s.Status == proto.StatusOffline })
@@ -632,7 +633,7 @@ func TestRuntimeNativeForkListsAgentAndAssistantBranches(t *testing.T) {
 	const reply = "4@identity#1"
 	work := t.TempDir()
 	assistantDir := filepath.Join(work, ".persona", "health")
-	n.state.put(assistant, sessionState{Cwd: assistantDir, Launcher: "agy", Model: "test-model", AppMode: "plan", IsMain: true, TaskID: "source-task"})
+	recordtest.Put(n.state, assistant, recordtest.Row{Cwd: assistantDir, Launcher: "agy", Model: "test-model", AppMode: "plan", IsMain: true, TaskID: "source-task"})
 	rt.mu.Lock()
 	rt.answer = func(method string, params json.RawMessage) (any, error) {
 		var input struct {
@@ -692,7 +693,7 @@ func TestRuntimeNativeForkListsAgentAndAssistantBranches(t *testing.T) {
 			})
 		})
 	}
-	if st, ok := n.state.get(assistant + "-fork"); !ok || !n.runtimeAssistant(assistant+"-fork") ||
+	if st, ok := recordtest.Get(n.state, assistant+"-fork"); !ok || !n.runtimeAssistant(assistant+"-fork") ||
 		st.Launcher != "agy" || st.Model != "test-model" || st.AppMode != "plan" || st.IsMain || st.TaskID != "" {
 		t.Fatalf("assistant branch state: %+v", st)
 	}
@@ -718,7 +719,7 @@ func TestRuntimeNativeForkListsAgentAndAssistantBranches(t *testing.T) {
 
 func TestRuntimeForkCapabilitiesHideNonForkableGuestAndInboxRows(t *testing.T) {
 	n, _ := runtimeNode(t)
-	n.state = newState()
+	n.state = newRecords()
 	work := t.TempDir()
 	assistantDir := filepath.Join(t.TempDir(), "persona-assistant")
 	guestDir := filepath.Join(t.TempDir(), "persona-guest")
@@ -734,8 +735,8 @@ func TestRuntimeForkCapabilitiesHideNonForkableGuestAndInboxRows(t *testing.T) {
 		inboxID    = "agy-inbox-fork"
 		archivedID = "agy-archived-fork"
 	)
-	n.state.put(guestID, sessionState{Cwd: guestDir, Launcher: agyAgent, RuntimeAssistant: true, GuestKind: "guest"})
-	n.state.put(inboxID, sessionState{Cwd: assistantDir, Launcher: agyAgent, RuntimeAssistant: true, Origin: originInbox, OriginKnown: true})
+	recordtest.Put(n.state, guestID, recordtest.Row{Cwd: guestDir, Launcher: agyAgent, RuntimeAssistant: true, GuestKind: "guest"})
+	recordtest.Put(n.state, inboxID, recordtest.Row{Cwd: assistantDir, Launcher: agyAgent, RuntimeAssistant: true, Origin: originInbox, OriginKnown: true})
 
 	hello := dshHello()
 	hello["runtime"], hello["agent"], hello["name"] = agyRuntimeID, agyAgent, "Antigravity"

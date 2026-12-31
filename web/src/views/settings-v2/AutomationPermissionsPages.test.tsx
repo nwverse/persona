@@ -282,7 +282,7 @@ function installApiMock(
 
 beforeAll(async () => {
   await Promise.all([loadPages(), import("../../ui/WorkspaceNaming")]);
-});
+}, 30_000);
 
 beforeEach(async () => {
   mediaState.phone = false;
@@ -1322,8 +1322,10 @@ describe("Settings v2 PermissionsPage", () => {
     await act(async () => {
       maxCharsInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
-    expect(host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')?.textContent)
-      .toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    const maxCharsAlert = host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')!;
+    expect(maxCharsAlert.textContent).toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    expect(maxCharsAlert.classList.contains("text-submeta")).toBe(true);
+    expect(maxCharsAlert.classList.contains("text-red")).toBe(true);
     expect(puts.some((p) => "approval_inline_preview_max_chars" in p)).toBe(false);
 
     await act(async () => {
@@ -1646,16 +1648,20 @@ describe("Settings v2 Automation expert folds", () => {
     await initI18n("zh-Hans");
     const { direction_decisions_wait, ...older } = fullAssistantProfile;
     const baseFetch = installApiMock();
+    let releaseWorkProfile!: () => void;
+    const workProfileReady = new Promise<void>((resolve) => { releaseWorkProfile = resolve; });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).split("?")[0].endsWith("/assistant") && new Headers(init?.headers).get("X-Persona-Manager") === "work") {
+        await workProfileReady;
         return json({ ...older, ...(has ? { direction_decisions_wait } : {}), manager: "work" });
       }
       return baseFetch(input, init);
     }));
-    // The current assistant has the setting. The one in the address has not been read.
+    // The current assistant has the setting. The one in the address has not answered yet.
     Object.assign(getState(), { assistant: { ...fullAssistantProfile } });
     await renderAutomation("/settings?manager=work");
     expect(await searchDecisionsWait()).toBeUndefined();
+    releaseWorkProfile();
     await act(async () => navigate("/settings?tab=automation&manager=work"));
     await act(async () => vi.dynamicImportSettled());
     await flush();

@@ -1332,7 +1332,7 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	if batchRecommendEligible(todos[1], &visualAsk) {
 		t.Fatal("decision with visual_evidence must be excluded from M2b batch auto-collapse")
 	}
-	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptance.Ask{Recommend: "Allow", Options: []DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.batch_reason_owner_knows" {
+	if got, grant := batchIneligibleReasonKey(todos[1], &visualAsk), batchIneligibleReasonKey(todos[1], &acceptance.Ask{Recommend: "Allow", Options: []DecisionOption{{Label: "Allow", GrantsExecute: true}}}); got != "assistant-reports.batch_reason_visual_evidence" || grant != "assistant-reports.execution_confirm_in_app" {
 		t.Fatalf("batchIneligibleReasonKey = %q and, for a grant, %q", got, grant)
 	}
 	if got := askRisk(legacyAsk, nil); got != assistantwire.OwnerAskRiskSafe {
@@ -1414,11 +1414,11 @@ func attachTodoImages(s *Service, todoID string, png []byte, count int) {
 		return
 	}
 	cur.Images = nil
-	cur.imageData = map[string][]byte{}
+	cur.ImageData = map[string][]byte{}
 	for i := 0; i < count; i++ {
 		id := "todo-img-" + string(rune('a'+i))
 		cur.Images = append(cur.Images, TodoImage{ID: id, Mime: "image/png", Name: "capture-" + string(rune('a'+i)) + ".png", Size: len(png)})
-		cur.imageData[id] = png
+		cur.ImageData[id] = png
 	}
 }
 

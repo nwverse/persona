@@ -309,7 +309,7 @@ How many tokens each machine runs, for the Machines page's cards and charts (the
   since the last read and the unfinished ones again, nothing while the database has not changed; without `sqlite3` (a Linux machine often has none) opencode is not metered.
   Antigravity (`agy`) keeps step-level token counts in `$ANTIGRAVITY_CLI_CONFIG_DIR` (else `~/.gemini/antigravity-cli`, plus discovered multi-account roots): `brain/<id>/.system_generated/logs/transcript.jsonl` (falling back to `transcript_full.jsonl`). Cursor's CLI keeps no token counts the node can read and check: it is not metered. A runtime with no record of its own can report per-request deltas through the runtime SDK (`docs/integrations/runtimes.md`, "Runtime token usage"). The parsers (`server/internal/tokenuse`)
   are the same ones the usage on a chat's replies and the subagent summaries read (`docs/protocol/protocol.md`, "Token usage on items"), so a request counts the same everywhere
-  and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`sessionState.Launcher`, looked up by the transcript's session or thread id;
+  and sums the replies per minute, model, **agent** (its adapter's, `proto.Session.Agent`'s names, #9984) and **launcher**: the launcher Persona started the session with (`record.View.Launcher`, looked up by the transcript's session or thread id;
   a subagent's or workflow agent's transcript is its session's). A session typed in a terminal has no launcher (`""`, shown as "Other"). The node keeps 26 hours and reports changed minutes as `usage`
   (`"launchers": true` says its buckets name the launcher; an older node's do not, and the apps grey out the launcher filter for it).
 - **Runtime reports** (`node/runtime_usage.go`): `usage.report` becomes a `usage` notification with `add: true`, one request in a minute/model/launcher/agent bucket. Memory and Postgres add all four counts and the request count; `full` file scans preserve runtime-only agents. Reports are not reconstructable and can be lost during reconnects or storage failures; they have no backfill. Reasoning remains part of output.
@@ -695,6 +695,8 @@ itself: the manager routes `GET /api/v1/machines/{mid}/diagnosis` and `POST /api
 
 The diagnosis is a description, not a tunnel: it answers a fixed, bounded question, and nothing in a request names a path or a command. Sections and cache ids are closed
 lists (`proto.DiagnoseSections`, `proto.CacheIDs`); the manager refuses anything else with 400 before the node is asked, and the node checks again.
+
+Antigravity `usage_limit` records naming concrete `limit_models` entries are model-scoped: native channel settings, machine channel health, machine alert counts, and fleet health show **Some models limited** instead of a red whole-channel error and do not count the record as a failed launcher. A missing or empty model list remains an account-wide/unattributed failure. For model-scoped records the raw error and reset remain visible, and the resource sheet keeps the record in its own model-limit section without presenting historical `fails` as consecutive channel failures. Testing that section performs a whole-channel check without clearing `limit_models` or `limit_resets`; the model picker continues to disable only the affected models.
 
 | Section | What is read | Bounds |
 | --- | --- | --- |

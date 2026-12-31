@@ -45,13 +45,13 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   main_context_menu: { title: "settings-labs.main_context_menu_title", field: "assistant-main-context-menu/main_context_menu" },
   main_tray_exclude_directions: { title: "settings-labs.main_tray_exclude_directions_title", field: "main-tray-exclude-directions/main_tray_exclude_directions" },
   readable_work_rows: { title: "settings-labs.readable_work_rows_title", field: "assistant-readable-work-rows/readable_work_rows" },
-  health_main_chat: { title: "settings-labs.health_main_chat_title", field: "health-main-chat/health_main_chat" },
   sidebar_keep_place: { title: "settings-labs.sidebar_keep_place_title", field: "sidebar-keep-place/keep_place" },
   code_projects: { title: "settings-labs.code_projects_title", field: "code-projects/enabled" },
   verify_drawer: { title: "settings-labs.verify_drawer_title", field: "verify-drawer/enabled" },
   review_report: { title: "settings-labs.review_report_title", field: "review-report/review_report" },
   graph_narrow: { title: "settings-labs.graph_narrow_title", field: "graph-narrow/graph_narrow" },
   kb_topic_tree: { title: "settings-labs.kb_topic_tree_title", field: "kb-topic-tree/topic_tree" },
+  extension_conversation: { title: "sidepanel.ext_lab_title", field: "extension-conversation/extension_conversation" },
   side_workspace: { title: "settings-labs.side_workspace_title", field: "side-workspace/enabled" },
   session_insights: { title: "settings-labs.session_insights_title", field: "session-insights/session_insights" },
   selection_menu: { title: "settings-labs.selection_menu_title", field: "selection-menu/enabled" },
@@ -348,7 +348,8 @@ function useFeatureMarksView(manager: string, view: Channels | null): FeatureMar
             {t("settings-labs.window_target_hint", { destination: categoryLabel(categoryMeta(windowTarget.category)) })}
           </span>
         )}
-        {own && (
+        {/* The discussion form resets both the shared and legacy browser choices together. */}
+        {own && d.id !== "extension_conversation" && (
           <Button size="sm" tone="quiet" icon="undo" busy={busy === d.id} testId="feature-default"
             onClick={() => { void choose(d, null); }}>{t("settings-labs.back_to_default")}</Button>
         )}

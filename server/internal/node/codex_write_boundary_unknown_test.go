@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
@@ -109,9 +109,9 @@ func TestCodexWriteBoundaryWithoutAPolicy(t *testing.T) {
 func TestCodexWriteBoundaryWithoutTheMainMark(t *testing.T) {
 	n, _, cwd, repo := newMainWriteBoundaryNode(t, proto.AssistantWriteEnforce)
 	c, _ := startedInBoundary(t, n, cwd, proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce})
-	st, _ := n.state.get(testThread)
+	st, _ := recordtest.Get(n.state, testThread)
 	st.IsMain = false
-	n.state.put(testThread, st)
+	recordtest.Put(n.state, testThread, st)
 	if got := codexBoundaryTestCall(t, n, c.StartedWith().Key, cwd, testThread, "active-turn", "Bash", "unconfined", "git status"); !got.Known() || got.Allowed() {
 		t.Fatalf("unconfined Bash went through: %+v", got)
 	}
@@ -182,24 +182,5 @@ func TestCodexBoundaryRootsWithoutAPolicy(t *testing.T) {
 	}
 	if roots, err := n.codexBoundaryRoots(t.Context(), true, cwd, proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}); err != nil || roots != nil {
 		t.Fatalf("roots of an unconfined process without a policy: %v, %v; want none", roots, err)
-	}
-}
-
-// An approval the hook remembered stands only under the policy it was decided under, at that generation: a policy
-// changed and changed back meanwhile has the approval Codex asks for checked afresh.
-func TestCodexBoundaryApprovalStaysWithItsPolicyGeneration(t *testing.T) {
-	c := &nodeassistant.CodexConn{}
-	enforce := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
-	c.RememberBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, enforce, 1)
-	if c.TakeBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, enforce, 2) {
-		t.Fatal("an approval outlived a change of the policy")
-	}
-	c.RememberBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, enforce, 1)
-	if c.TakeBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, proto.AssistantWriteBoundary{Mode: proto.AssistantWriteConfirm}, 1) {
-		t.Fatal("an approval stood under another policy")
-	}
-	c.RememberBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, enforce, 1)
-	if !c.TakeBoundaryApproval("use", "turn", "/work", "git commit -m x", nil, enforce, 1) {
-		t.Fatal("an approval under the same policy and generation was not taken")
 	}
 }

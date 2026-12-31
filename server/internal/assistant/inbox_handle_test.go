@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -47,7 +48,7 @@ func TestInboxSuggestionRejectsSupersededProcessingTurn(t *testing.T) {
 		h.Service.inbox.Hold()
 		it.Tell(record.InboxNote{Name: prompts.NoteNewMessages, Text: "A new message"}, true, time.Now())
 		h.Service.inbox.Release()
-		h.Service.deliverNotes(t.Context(), it)
+		h.Service.deliverNotes(t.Context(), h.Service.inbox.inboxRef(it))
 		h.Service.inbox.Hold()
 		turn := it.Agent.ProcessingTurn
 		h.Service.inbox.Release()
@@ -599,7 +600,7 @@ func TestInboxConversationResumes(t *testing.T) {
 	h.f.mu.Lock()
 	h.f.failSend = fmt.Errorf("no such session")
 	h.f.mu.Unlock()
-	h.Service.deliverNotes(context.Background(), it)
+	h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it))
 	if it.Agent.SessionID != "" || !it.Agent.FoundGone("s-found") || it.Agent.State != record.AgentQueued {
 		t.Fatalf("gone: %+v", it.Agent)
 	}
@@ -729,7 +730,7 @@ func TestInboxForgottenItemsDropTheirDeliveryLocks(t *testing.T) {
 		h.Service.inbox.look().Items()[it.ID] = it
 		it.Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "再看看分支"}, false, time.Now())
 		h.Service.inbox.Release()
-		h.Service.deliverNotes(ctx, it)
+		h.Service.deliverNotes(ctx, h.Service.inbox.inboxRef(it))
 		items = append(items, it)
 	}
 	if got := tellingLocks(h); got != n {
@@ -741,7 +742,7 @@ func TestInboxForgottenItemsDropTheirDeliveryLocks(t *testing.T) {
 		it.Source, it.DoneAt = "kept", &old
 	}
 	h.Service.inbox.Release()
-	h.Service.inbox.Save(ctx, items[:n/2])
+	h.Service.inbox.Save(ctx, h.Service.inbox.inboxRefs(items[:n/2]))
 	h.collectInbox(ctx, roundPoll)
 	h.Service.inbox.Hold()
 	for _, it := range items[:n/2] {
@@ -767,7 +768,7 @@ func TestInboxForgottenItemsDropTheirDeliveryLocks(t *testing.T) {
 	h.Service.inbox.Hold()
 	items[0].Tell(record.InboxNote{Name: prompts.NoteInstructed, Text: "迟到的一条"}, false, time.Now())
 	h.Service.inbox.Release()
-	h.Service.deliverNotes(ctx, items[0])
+	h.Service.deliverNotes(ctx, h.Service.inbox.inboxRef(items[0]))
 	if got, now := tellingLocks(h), sentCount(); got != 0 || now != sent {
 		t.Fatalf("a late delivery to a forgotten item: %d locks, %d sent (was %d)", got, now, sent)
 	}
@@ -795,7 +796,7 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	h.f.setSessions("server", proto.Session{SessionID: "s1", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-idle", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-work", Status: proto.StatusWorking},
 		proto.Session{SessionID: "sub-pr", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-main", Status: proto.StatusIdle}, proto.Session{SessionID: "sub-shared", Status: proto.StatusIdle})
 	h.Service.todos.mu.Lock()
-	h.Service.todos.todos[prep.ID].Supervision, h.Service.todos.todos[prTask.ID].PRStatus = &Supervision{State: reviewUserCheck}, &stages.TodoPRStatus{URL: "https://github.com/org/repo/pull/7", State: "open"}
+	h.Service.todos.todos[prep.ID].Supervision, h.Service.todos.todos[prTask.ID].PRStatus = &Supervision{State: todobook.ReviewUserCheck}, &stages.TodoPRStatus{URL: "https://github.com/org/repo/pull/7", State: "open"}
 	h.Service.todos.mu.Unlock()
 	other := actionItem("other-open", time.Now())
 	other.Agent = &record.InboxAgent{State: record.AgentRunning, TodoID: shared.ID}
@@ -808,7 +809,7 @@ func TestInboxSpawnedTodoAutoSettlesOnReplyArchiveAndGuards(t *testing.T) {
 	if code, out := suggestionCall(t, h, it.ID, `{"version":1,"action":"confirm"}`); code != 200 {
 		t.Fatalf("confirm reply = %d %v", code, out)
 	}
-	if gotPrep, _ := h.Service.todoNow(prep.ID); gotPrep.DoneAt == nil || gotPrep.DoneBy != "" || gotPrep.DoneReason == "" || (gotPrep.Supervision != nil && gotPrep.Supervision.State != reviewAccepted) {
+	if gotPrep, _ := h.Service.todoNow(prep.ID); gotPrep.DoneAt == nil || gotPrep.DoneBy != "" || gotPrep.DoneReason == "" || (gotPrep.Supervision != nil && gotPrep.Supervision.State != todobook.ReviewAccepted) {
 		t.Fatalf("exclusive prep todo not cleanly settled: %+v", gotPrep)
 	}
 	for _, keepID := range []string{working.ID, prTask.ID, mainTask.ID, shared.ID} {

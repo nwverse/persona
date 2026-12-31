@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,6 +48,7 @@ type Card struct {
 	nativeTerminalOnly           bool
 	nativeCanSkip                bool
 	nativeUnlisted               bool // the node's latest listing left the question out
+	nativeArchived               bool // that listing also confirmed the session was archived in Codex
 	nativeSourceUnknown          bool
 	answerDelivery               proto.AnswerDelivery
 	answerWaitReason             string
@@ -55,12 +57,13 @@ type Card struct {
 	answerSlot                   chan struct{} // held by a delivery attempt, or by a skip while it saves
 	answerInterruptRequested     bool
 	claimed, graceEnded, expired bool
-	inTerminal                   bool   // dismissed as answered in the terminal: the screen is read again
-	endedBy                      string // who gave the claimed answer, for the history (interactions.ended_by)
-	announced                    bool   // a screen card that rang, carried through a detach (#4979)
-	told                         bool   // it is the user's: it was rung, or is a screen card whose predecessor was
-	pushed                       bool   // a phone push was sent; follow-up reminders fire only then
-	handedToOwner                bool   // blocks assistant answers in flight during an explicit standalone handoff
+	inTerminal                   bool                    // dismissed as answered in the terminal: the screen is read again
+	endedBy                      string                  // who gave the claimed answer, for the history (interactions.ended_by)
+	announced                    bool                    // a screen card that rang, carried through a detach (#4979)
+	told                         bool                    // it is the user's: it was rung, or is a screen card whose predecessor was
+	pushed                       bool                    // a phone push was sent; follow-up reminders fire only then
+	named                        fleetinventory.ChatName // what the apps were told last that the bot's chat it is in is called
+	handedToOwner                bool                    // blocks assistant answers in flight during an explicit standalone handoff
 	route                        *cardroute.Route
 	seenTTL                      time.Duration
 	deadlineChanged              chan struct{}

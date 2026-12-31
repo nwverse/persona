@@ -10,8 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -331,7 +333,7 @@ func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *rolloutRo
 		// the Codex registry. The normal transcript lookup revalidates that
 		// path; it needs no inferred home or new public identity here.
 		n.mu.Lock()
-		path := n.paths[id]
+		path := n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 		return path != ""
 	}
@@ -587,9 +589,9 @@ type codexCLI struct{ plainCLI }
 func (c codexCLI) owner(m paneSend) paneOwner {
 	return codexSend{paneSend: m, waitsForPaste: c.n.codexPaste.Waits}
 }
-func (codexCLI) live(r *listedPane) liveRow                 { return &codexPaneRow{listedPane: r} }
-func (codexCLI) resumable() bool                            { return true }
-func (codexCLI) restored(s *proto.Session, st sessionState) { showReadonlyAsPlan(s, st) }
+func (codexCLI) live(r *listedPane) liveRow                { return &codexPaneRow{listedPane: r} }
+func (codexCLI) resumable() bool                           { return true }
+func (codexCLI) restored(s *proto.Session, st record.View) { showReadonlyAsPlan(s, st) }
 func (c codexCLI) toolLoop(s *proto.Session, pass *listRound) {
 	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
 }
@@ -599,6 +601,15 @@ func (c codexCLI) contextSources(s *proto.Session, detail bool) (profile, transc
 		transcriptPath = c.n.transcriptPath(s.SessionID)
 	}
 	return c.n.codexHomeOf(s.SessionID), transcriptPath, nil, nil
+}
+
+// fillWindow keeps the window the Codex service/rollout recorded: the managed launcher catalog must not overwrite
+// the native value.
+func (codexCLI) fillWindow(*proto.Session, *agyRound) {}
+
+// findRollout is this source's current rollout path for the session.
+func (c codexCLI) findRollout(id string, pass *listRound) string {
+	return c.n.codexPathIn(id, pass.rolloutFacts())
 }
 
 // codexPaneRow is the row of a live Codex pane, of the thread in home.
@@ -659,8 +670,60 @@ func (r *codexPaneRow) readable() bool {
 	return true
 }
 
+// refreshingCodexPaneRow reuses the last confirmed live pane row during a routine grace-period rollout refresh
+// (when the home is healthy and pinned to a completed snapshot), updating in-memory pane/owner state without
+// touching disk or flapping the pane to an unavailable app-server row every rolloutScanInterval.
+func (n *Node) refreshingCodexPaneRow(id string, a host.Agent) (proto.Session, bool) {
+	last, ok := n.lastCodexPaneRow(id)
+	if !ok || last.PaneID == "" || last.PaneID != a.PaneID {
+		return proto.Session{}, false
+	}
+	kind := host.ParsePane(a.PaneID).Kind
+	if kind != host.Herdr && kind != host.HerdrCore {
+		return proto.Session{}, false
+	}
+	owner, ownerThread, ownerErr := n.codexOwner(id)
+	if last.CodexRoute == codexdaemon.RouteAppServer && ownerErr != nil {
+		return proto.Session{}, false
+	}
+	row := last
+	row.TabID, row.WorkspaceID = a.TabID, a.WorkspaceID
+	if a.AgentStatus != "" && !(last.Status == proto.StatusBlocked && (a.AgentStatus == proto.StatusIdle || a.AgentStatus == proto.StatusDone)) {
+		row.Status = a.AgentStatus
+	}
+	n.mu.Lock()
+	if n.settings.Driving(id) && row.Status == proto.StatusBlocked {
+		row.Status = proto.StatusIdle
+	}
+	n.mu.Unlock()
+	row.CodexRoute, row.CodexRouteNote = n.codexRoute(id)
+	if ownerErr == nil {
+		ownerThread.checklist.Apply(&row, time.Time{})
+		if ownerThread.model != "" {
+			row.Model = ownerThread.model
+		}
+		if owner != nil && owner.wire != nil && ownerThread.id != "" && !ownerThread.archived && row.Capabilities != nil {
+			owner.projectQueue(&row, ownerThread)
+		}
+		if ownerThread.status == proto.StatusWorking || ownerThread.status == proto.StatusBlocked {
+			row.Status = ownerThread.status
+		}
+	}
+	if withdrawn := n.withdrawnQueuedIDs(id); len(withdrawn) > 0 {
+		row.SetWithdrawnQueuedIDs(withdrawn)
+	}
+	return row, true
+}
+
 // lastKnown makes the row what the node last knew of the thread: its home cannot be read in this rebuild.
 func (r *codexPaneRow) lastKnown() (more bool) {
+	if r.home != "" && r.pass.rolloutFacts().refreshingRollouts(r.home) && !r.pass.rolloutFacts().homeUnavailable(r.home) {
+		if row, ok := r.n.refreshingCodexPaneRow(r.id, r.a); ok {
+			r.s = row
+			r.pass.codexFacts().markRowUnavailable(r.id)
+			return false
+		}
+	}
 	last, ok := r.n.lastCodexRow(r.id)
 	if !ok {
 		last = proto.Session{SessionID: r.id, Agent: r.a.Agent, Cwd: r.s.Cwd, Title: r.a.Title}
@@ -680,8 +743,8 @@ func (r *codexPaneRow) dialog(string) string {
 
 // settled shows what the thread's app-server suggests to send next.
 func (r *codexPaneRow) settled() {
-	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexRouteAppServer, s.Status) {
-		if s.Suggestion = r.n.suggests.Text(r.id); s.Suggestion == "" && r.n.suggests.Pending(r.id) {
+	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexdaemon.RouteAppServer, s.Status) {
+		if s.Suggestion = r.n.listPolicy.Suggestions().Text(r.id); s.Suggestion == "" && r.n.listPolicy.Suggestions().Pending(r.id) {
 			s.SetNativeSuggestionPending(true)
 		}
 	}
@@ -712,9 +775,9 @@ func (r *codexPaneRow) archived() bool {
 func (r *codexPaneRow) decorated() {
 	// A node restart loses in-memory picks. Only a native model change in this
 	// terminal's rollout can supersede its launch choice, never a reply's model.
-	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexRouteTerminal && s.RequestedModel != nil &&
+	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexdaemon.RouteTerminal && s.RequestedModel != nil &&
 		!at.IsZero() && s.Model == r.meta.model && s.Model != *s.RequestedModel {
-		if st, ok := r.n.state.personaStart(r.id); ok && !at.Before(st.StartedAt) {
+		if st, ok := r.n.state.PersonaStart(r.id); ok && !at.Before(st.StartedAt()) {
 			model := r.meta.model
 			s.RequestedModel = &model
 		}

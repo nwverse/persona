@@ -224,6 +224,9 @@ export interface SessionCapabilities {
   approve?: boolean;
   /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
   queue_expected?: boolean;
+  queue_revision?: string;
+  /** A failed queue read cannot confirm dequeue. */
+  queue_unverified?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -325,7 +328,7 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
-  /** Continue after transient model errors (#3208): on when absent, and independent of `enabled`. */
+  /** Independent of `enabled`. New managers send false by default. Omission on older managers means true. */
   transient_retry?: boolean;
 }
 
@@ -692,8 +695,13 @@ export interface Session {
 
 export interface SessionBot {
   id: string;
+  /** Its owner keeps it to Orca (lib/bot-blocked.ts). Absent says nothing. */
+  blocked?: boolean;
   name?: string;
   home?: boolean;
+  /** Nobody has named this chat (#50238): the title is only the word its app shows for one, "Home" or "Grok Chat". Never
+   *  told by the words themselves, which can be a name somebody gave. Absent from an older hub. */
+  untitled?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -1377,13 +1385,28 @@ export interface SenderOption {
 
 /** The outgoing message of one send/reply call, as the node's gate read it. Every field is optional. */
 export interface ApprovalMessagePreview {
+  channel?: string;
+  operation?: string;
   target_name?: string;
   target_id?: string;
   target_kind?: "group" | "dm" | "topic" | "";
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
   mentions?: string[];
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
   body?: string;
+  body_sha256?: string;
+  editable?: boolean;
   /** True only when `body` was cut at the transport cap. */
   truncated?: boolean;
+  truncation_reason?: string;
+  /** Original rune count when known; absent when extraction was incomplete. */
+  original_runes?: number;
 }
 
 /** Static display facts from the node's examination of the submitted command. */
@@ -1397,6 +1420,7 @@ export interface GatedCommandSummary {
 }
 
 export interface Interaction {
+  bot?: SessionBot;
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
   /** A card to read: only the place that asked takes its answer. */
@@ -1565,8 +1589,22 @@ export interface Delegate {
   deadline?: string;
 }
 
+/** Whose subscription quota a launcher's sessions draw on, resolved by the hub's manager as dispatch does. Empty: a paid
+ *  API, or a gateway no usage source reads. Absent: a manager that does not say. */
+export interface LauncherQuotaRoute {
+  /** The usage source of its gateway (`UsageAccount.seats[].source`). */
+  source?: string;
+  /** The provider whose accounts serve it; "auto": the launcher's own. */
+  provider?: string;
+  /** A model ID → the name its use is counted under: a window's `model`, or a provider. */
+  model_pools?: Record<string, string>;
+  /** The accounts the computer itself is signed in to. */
+  local?: boolean;
+}
+
 export interface Launcher {
   name: string;
+  quota_route?: LauncherQuotaRoute;
   /** A verified separate runtime channel, independent of ordinary Assistant support. */
   supervision_policy?: boolean;
   /** A verified built-in companion enforcing Persona's Inbox origin attestation and isolation policy. */
@@ -1872,11 +1910,11 @@ export interface AssistantInfo extends TodoReadMetadata {
   permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
-  health_main_chat?: UILabChoice;
   sidebar_keep_place?: UILabChoice;
   code_projects?: UILabChoice;
   kb_topic_tree?: UILabChoice;
   side_workspace?: UILabChoice;
+  extension_conversation?: UILabChoice;
   session_insights?: UILabChoice;
   selection_menu?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */

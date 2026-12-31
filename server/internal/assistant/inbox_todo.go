@@ -103,7 +103,7 @@ func (s *Service) addInboxTodos(ctx context.Context, targets []inboxTodoTarget, 
 			bulk = append(bulk, inboxBulkTarget{ID: t.ID, Version: t.Version}) // reported as missing / unchanged by the filing
 			continue
 		}
-		td, newTodo, err := s.createTodoForInbox(ctx, t.ID, title, notes, plan, fields, promise, message)
+		td, newTodo, err := s.createTodoForInbox(ctx, it.Source, t.ID, title, notes, plan, fields, promise, message)
 		if err != nil {
 			s.rollbackTodos(ctx, created)
 			return inboxTodoReply{}, err
@@ -242,7 +242,7 @@ func (s *Service) inboxTodoRoutes() {
 
 // confirmTodo adds the confirmed to-do suggestion (title text, due as the user left it) and files the row as turned into
 // it, as the manual way does: one tap, nothing more to ask.
-func (s *Service) confirmTodo(ctx context.Context, it *record.InboxItem, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
+func (s *Service) confirmTodo(ctx context.Context, r ledger.Ref, text, due string, fields db.PersonalTodoFieldsEdit, sourceNote *string) (record.InboxItem, error) {
 	title := clipRunesTo(strings.TrimSpace(text), inboxTodoTitleMax)
 	if err := inboxreconcile.CheckSuggestedDue(due); err != nil || title == "" {
 		return record.InboxItem{}, errTodoSuggestion
@@ -250,7 +250,7 @@ func (s *Service) confirmTodo(ctx context.Context, it *record.InboxItem, text, d
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return record.InboxItem{}, errTodosUnavailable
 	}
-	now := s.inbox.CopyOf(it)
+	now := s.inbox.CopyOf(r)
 	var notes string
 	if sourceNote != nil {
 		notes = *sourceNote
@@ -262,14 +262,14 @@ func (s *Service) confirmTodo(ctx context.Context, it *record.InboxItem, text, d
 	if now.Connector != nil {
 		promise = now.Connector.OwnerPromise
 	}
-	td, newTodo, err := s.createTodoForInbox(ctx, it.ID, title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
+	td, newTodo, err := s.createTodoForInbox(ctx, now.Source, r.ID(), title, notes, inboxreconcile.PlanOfDue(due), fields, promise, message)
 	if err != nil {
 		return record.InboxItem{}, err
 	}
-	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: it.ID}}, nil, time.Time{}, time.Now(), map[string]string{it.ID: td.ID})
+	res := s.setInboxBulkTodos(ctx, bulkTodo, []inboxBulkTarget{{ID: r.ID()}}, nil, time.Time{}, time.Now(), map[string]string{r.ID(): td.ID})
 	if len(res.Changed) == 0 {
 		if newTodo && promise == nil {
-			s.rollbackTodos(ctx, map[string]Todo{it.ID: td})
+			s.rollbackTodos(ctx, map[string]Todo{r.ID(): td})
 		}
 		return record.InboxItem{}, ledger.ErrNotPersisted
 	}
@@ -278,7 +278,7 @@ func (s *Service) confirmTodo(ctx context.Context, it *record.InboxItem, text, d
 
 // A promise's stable task id makes a repeated tap or a restart after task
 // creation retry the filing without creating a second to-do.
-func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes string, plan db.TodoEdit,
+func (s *Service) createTodoForInbox(ctx context.Context, source, inboxID, title, notes string, plan db.TodoEdit,
 	fields db.PersonalTodoFieldsEdit, promise *connectorwire.OwnerPromise, message string) (Todo, bool, error) {
 	row := newPlannedTodo(title, notes, plan)
 	row.InboxItem, row.ItemType = inboxID, db.ItemTypePersonal
@@ -290,7 +290,8 @@ func (s *Service) createTodoForInbox(ctx context.Context, inboxID, title, notes 
 			s.todos.writing.Unlock()
 			return existing, false, nil
 		}
-		if s.ownerPromiseCovered(promise, message, inboxID) {
+		requestItems, _ := s.inbox.sources.PromiseRequestItems(source, promise)
+		if s.ownerPromiseCovered(requestItems, promise, message, inboxID) {
 			s.todos.writing.Unlock()
 			return Todo{}, false, i18n.Err("assistant-owner_promise.covered")
 		}

@@ -8,11 +8,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (n *Node) cliCapabilityEngine(launcher string) assistantwire.CLIEngine {
-	if m, ok := n.managedLauncher(launcher); ok {
+	if m, ok := n.managed.Launcher(launcher); ok {
 		return assistantwire.EngineForCLIName(m.AgentType())
 	}
 	if engine := assistantwire.EngineForCLIName(launcher); engine != "" {
@@ -21,9 +22,8 @@ func (n *Node) cliCapabilityEngine(launcher string) assistantwire.CLIEngine {
 	if runtime := n.runtimes.launcherRuntime(launcher); runtime != nil {
 		return assistantwire.EngineForCLIName(runtime.agent())
 	}
-	probeCache.Lock()
-	defer probeCache.Unlock()
-	return assistantwire.EngineForCLIName(probeCache.got[launcher].Agent)
+	detail, _ := mprobe.DefaultLauncherCache.CachedDetail(launcher)
+	return assistantwire.EngineForCLIName(detail.Agent)
 }
 
 func init() {
@@ -49,18 +49,16 @@ func (n *Node) addContextInventory(s *proto.Session, p *listRound) {
 }
 
 func (n *Node) sessionContextDetail(ctx context.Context, id string) (any, error) {
-	n.mu.Lock()
 	var s *proto.Session
-	if !n.sessionProbeAt.IsZero() {
-		s = localext.ContextSession(n.sessionProbeList, id, agyRemoteRuntimeID)
+	if list, at := n.inventory.Probe(); !at.IsZero() {
+		s = localext.ContextSession(list, id, agyRemoteRuntimeID)
 	}
-	n.mu.Unlock()
 	if s != nil {
 		if guest, _, _, _, _ := n.guestSessionInfoFast(id, s.Cwd); !guest {
 			profile, transcriptPath, tools, deferred := n.cli(s.Agent).contextSources(s, true)
 			assistantDir := n.assistantDirOf(".persona/assistant")
 			return localext.NewContextSources(n.home, profile, transcriptPath, tools, deferred).
-				InAssistant(assistantDir, n.memoryDir(cmp.Or(s.Cwd, assistantDir)), n.isVisitorSession(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.discoverMCP).
+				InAssistant(assistantDir, n.memoryOwner().Dir(cmp.Or(s.Cwd, assistantDir)), n.isVisitorSession(s.SessionID), n.canonicalAssistantSession(s.SessionID), n.discoverMCP).
 				Collect(ctx, s)
 		}
 	}

@@ -443,10 +443,55 @@ class MuteStateTest(unittest.TestCase):
             ({"isRemind": 1}, "unknown"),
             ({"isRemind": "false"}, "unknown"),
             ({"userSetting": {"isRemind": "false"}}, "unknown"),
+            # Large-group auto-mute overrides legacy isRemind=True; botAutoMutes and noticeType are distinct settings.
+            ({"isRemind": True, "userSetting": {"isRemind": True},
+              "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 1}, "noticeType": 1}}, "muted"),
+            ({"isRemind": True, "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 2}}}, "muted"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True}}}, "muted"),
+            ({"chatAutoMuteSetting": {"largeChatAutoMute": {"isMute": True}}}, "muted"),
+            ({"isRemind": True, "userSetting": {"isRemind": True},
+              "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": False}, "noticeType": 1}}, "normal"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": False}}}, "unknown"),
+            ({"isRemind": True, "userAutoMuteSetting": {"noticeType": 2, "showTopBanner": False}}, "normal"),
+            ({"isRemind": True, "userAutoMuteSetting": {"botAutoMutes": {"9001": {"isMute": True}}}}, "normal"),
+            ({"userAutoMuteSetting": {"botAutoMutes": {"9001": {"isMute": True}}}}, "unknown"),
+            ({"isRemind": True, "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": 1}}}, "normal"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": "true"}}}, "unknown"),
         ]
         for info, expected in cases:
             with self.subTest(info=info):
                 self.assertEqual(mute_state(info), expected)
+
+    def test_chat_info_includes_unread_only_when_counters_are_present(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = {
+            "name": "话题大群",
+            "type": 2,
+            "chatMode": 3,
+            "isRemind": True,
+            "userSetting": {"isRemind": True},
+            "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 1}, "noticeType": 1},
+            "lastThreadPosition": 420,
+            "readThreadPosition": 395,
+            "lastThreadPositionBadgeCount": 1200,
+            "readThreadPositionBadgeCount": 1175,
+        }
+        self.assertEqual(backend.chat_info("6001"), {
+            "name": "话题大群", "last_position": 0, "mute": "muted", "kind": "group", "unread": 25,
+        })
+        backend._client.get_chat_info.return_value = {
+            "name": "普通群",
+            "type": 2,
+            "isRemind": True,
+            "lastMessagePosition": 100,
+            "readPosition": 96,
+            "lastMessagePositionBadgeCount": 90,
+            "readPositionBadgeCount": 86,
+        }
+        self.assertEqual(backend.chat_info("6002"), {
+            "name": "普通群", "last_position": 100, "mute": "normal", "kind": "group", "unread": 4,
+        })
 
     def test_chat_info_keeps_existing_fields_and_returns_the_mute_state(self):
         backend = RealBackend(ROOT, "", "test")
@@ -485,6 +530,17 @@ class MuteStateTest(unittest.TestCase):
 
         backend._client.api.return_value = None
         self.assertEqual(backend.chat_infos(["6001"]), {"6001": {"name": "", "last_position": 0, "mute": "unknown"}})
+
+    def test_chat_info_names_the_chat_it_is_about(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = {"id": "6002", "type": 1}
+        got = backend.chat_info("6001")
+        self.assertEqual((got["id"], got["kind"]), ("6002", "dm"))
+        for value in (6001, "", "0", None, ["6001"]):
+            with self.subTest(value=value):
+                backend._client.get_chat_info.return_value = {"id": value, "type": 1}
+                self.assertNotIn("id", backend.chat_info("6001"))
 
     def test_chat_info_says_a_member_count_only_when_feishu_does(self):
         # memberCount (Chat field 12 of the pinned proto) becomes members; anything but a positive whole number is no
@@ -535,7 +591,7 @@ class OwnerReactionsTest(unittest.TestCase):
         backend._client.api.assert_called_once_with(
             "reactions.PullReactionsRequest", {"messageIds": ["m1", "m2", "m3"], "fetchUsers": True})
 
-    def test_typing_pseudo_reaction_is_not_a_reaction(self):
+    def test_typing_standard_reaction_is_included_for_counts_and_owner_only(self):
         backend = RealBackend(ROOT, "", "test")
         backend._auth = mock.Mock(user_id="u")
         backend._client = mock.Mock()
@@ -543,11 +599,60 @@ class OwnerReactionsTest(unittest.TestCase):
             {"messageId": "m1", "reactions": [{"type": "Typing", "count": 1, "userIds": ["u"]},
                                               {"type": "OK", "count": 2, "userIds": ["u"]},
                                               {"type": "DONE", "userIds": ["u"]}]},
+            {"messageId": "m2", "reactions": [{"type": "Typing", "count": 1, "userIds": ["bot_1"]}]},
         ]}
         mine = {}
-        self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"OK": 2}})
-        self.assertEqual(mine, {"m1": ["OK"]})
-        self.assertEqual(backend.owner_reactions(["m1"]), {"m1": ["OK", "DONE"]})
+        self.assertEqual(backend.reaction_counts(["m1", "m2"], mine),
+                         {"m1": {"Typing": 1, "OK": 2}, "m2": {"Typing": 1}})
+        self.assertEqual(mine, {"m1": ["Typing", "OK"]})
+        self.assertEqual(backend.owner_reactions(["m1", "m2"]),
+                         {"m1": ["Typing", "OK", "DONE"], "m2": []})
+
+    def test_pull_reactions_ignores_malformed_user_ids_while_keeping_valid_counts(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._auth = mock.Mock(user_id="7001")
+        backend._client = mock.Mock()
+        for bad_users in ([7001], {"7001": False}, ["7001", None], ["7001", ""], "7001"):
+            with self.subTest(bad_users=bad_users):
+                backend._client.api.return_value = {"messageReactions": [
+                    {"messageId": "m1", "reactions": [{"type": "Typing", "count": 2, "userIds": bad_users}]},
+                ]}
+                mine = {}
+                self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"Typing": 2}})
+                self.assertEqual(mine, {})
+                self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+        for bad_me in ("", "0", 0, False, True, None):
+            with self.subTest(bad_me=bad_me):
+                backend._auth = mock.Mock(user_id=bad_me)
+                backend._client.api.return_value = {"messageReactions": [
+                    {"messageId": "m1", "reactions": [{"type": "Typing", "count": 1, "userIds": ["7001", "0"]}]},
+                ]}
+                mine = {}
+                self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"Typing": 1}})
+                self.assertEqual(mine, {})
+                self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+
+    def test_own_reaction_times_includes_owner_typing_and_excludes_other_users(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._auth = mock.Mock(user_id="7001")
+        backend._api_call = mock.Mock(return_value={"messageReactions": [
+            {"messageId": "m1", "reactions": [
+                {"type": "VRHeadset", "count": 2, "userIds": ["7002", "7001"],
+                 "nanoUpdateTimes": {"7002": 1793000001 * 10 ** 9, "7001": 1793000005 * 10 ** 9}},
+                {"type": "Typing", "count": 1, "userIds": ["7001"],
+                 "nanoUpdateTimes": {"7001": 1793000003 * 10 ** 9}},
+            ]},
+            {"messageId": "m2", "reactions": [
+                {"type": "OK", "count": 1, "userIds": ["7002"],
+                 "nanoUpdateTimes": {"7002": 1793000002 * 10 ** 9}},
+                {"type": "Typing", "count": 1, "userIds": ["bot_1"],
+                 "nanoUpdateTimes": {"bot_1": 1793000004 * 10 ** 9}},
+            ]},
+        ]})
+        self.assertEqual(backend.own_reaction_times(["m1", "m2"]), [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
 
     def test_an_empty_answer_is_no_reactions(self):
         backend = RealBackend(ROOT, "", "test")
@@ -1480,6 +1585,34 @@ class RealTest(unittest.TestCase):
         response.chats["6001"].userSetting.isMuteAtAll = True
         info = self.gateway.response_to_dict(type(response), response.SerializeToString())["chats"]["6001"]
         self.assertEqual(mute_state(info), "unknown")
+
+        # Pin Chat.userAutoMuteSetting (#150) -> largeChatAutoMute (#1) -> isMute (#1) and Chat.chatMode THREAD_V2 (3).
+        auto_mute_fields = chat_fields["userAutoMuteSetting"].message_type.fields_by_name
+        large_mute_fields = auto_mute_fields["largeChatAutoMute"].message_type.fields_by_name
+        self.assertEqual(chat_fields["userAutoMuteSetting"].number, 150)
+        self.assertEqual((auto_mute_fields["largeChatAutoMute"].number, large_mute_fields["isMute"].number), (1, 1))
+        self.assertEqual(chat_fields["chatMode"].enum_type.values_by_name["THREAD_V2"].number, 3)
+        auto_resp = L.chats.PullChatsByIdsResponse()
+        auto_chat = auto_resp.chats["6002"]
+        auto_chat.name = "大群话题"
+        auto_chat.type = 2
+        auto_chat.chatMode = 3
+        auto_chat.isRemind = True
+        auto_chat.userSetting.isRemind = True
+        auto_chat.userAutoMuteSetting.largeChatAutoMute.isMute = True
+        auto_chat.userAutoMuteSetting.largeChatAutoMute.muteWay = 1
+        auto_chat.userAutoMuteSetting.noticeType = 1
+        auto_chat.lastThreadPosition = 500
+        auto_chat.readThreadPosition = 470
+        auto_chat.lastThreadPositionBadgeCount = 320
+        auto_chat.readThreadPositionBadgeCount = 295
+        auto_info = self.gateway.response_to_dict(type(auto_resp), auto_resp.SerializeToString())["chats"]["6002"]
+        backend = RealBackend(ROOT, self.home.name, "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = auto_info
+        self.assertEqual(backend.chat_info("6002"), {
+            "name": "大群话题", "last_position": 0, "mute": "muted", "kind": "group", "unread": 25,
+        })
         from larkx_persona.real import _chat_info
         self.assertEqual(_chat_info({"openChatId": "oc_group_123"})["open_chat_id"], "oc_group_123")
         self.assertNotIn("open_chat_id", _chat_info({"openChatId": "chat_123"}))
@@ -3080,6 +3213,106 @@ class RealTest(unittest.TestCase):
         self.assertEqual(client.acks, ["outer"])
         self.assertEqual(client.calls, [("improto.PullPacketsBySidsRequest", {"sids": ["2", "3", "1"]})])
         self.assertEqual([m["id"] for m in delivered], ["m-sid-2", "m-sid-3", "m-sid-1"])
+
+    def ws_reactions(self, backend, raw, client=None):
+        """The reactions one frame hands on, and the messages it hands on."""
+        reactions, messages = [], []
+
+        async def received(message):
+            messages.append(message)
+
+        async def reacted(event):
+            reactions.append(event)
+
+        asyncio.run(backend._handle_ws_raw(
+            raw, object(), client or _WsClient({}), received, self.P, self.full_lark, reacted))
+        return reactions, messages
+
+    def reaction_push(self):
+        """Two people have VRHeadset on m1, the owner has Typing on m1, and another user/bot has OK and Typing on m2."""
+        push = self.full_lark.reactions.PushReactions()
+        for mid, key, users in (("m1", "VRHeadset", {"7002": 1793000001, "7001": 1793000005}),
+                                ("m2", "OK", {"7002": 1793000002}), ("m1", "Typing", {"7001": 1793000003}),
+                                ("m2", "Typing", {"7002": 1793000004})):
+            item = push.messageReactions.add(messageId=mid)
+            reaction = item.reactions.add(type=key, count=len(users))
+            for user, at in users.items():
+                reaction.userIds.append(user)
+                reaction.nanoUpdateTimes[user] = at * 10 ** 9
+        return push
+
+    def reaction_status(self, user, cancelled=False, key="VRHeadset"):
+        push = self.full_lark.reactions.PushReactionStatus()
+        push.userReactionStatus.add(userId=user, messageId="m1", reactionType=key, isCancelled=cancelled,
+                                    nanoUpdateTime=1793000005 * 10 ** 9)
+        return push
+
+    def test_ws_reaction_pushes_hand_on_only_the_users_own(self):
+        mine = [{"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"}]
+        mine_push = mine + [{"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"}]
+        mine_typing = [{"message": "m1", "key": "Typing", "at": 1793000005.0, "user": "7001"}]
+        backend = self.ws_backend()
+        for cmd, push, expected in ((27, self.reaction_push(), mine_push), (137, self.reaction_status("7001"), mine),
+                                    (137, self.reaction_status("7001", key="Typing"), mine_typing),
+                                    (137, self.reaction_status("7002"), []),
+                                    (137, self.reaction_status("7002", key="Typing"), []),
+                                    (137, self.reaction_status("7001", cancelled=True), [])):
+            with self.subTest(cmd=cmd, expected=len(expected)):
+                client = _WsClient({})
+                raw = self.ws_frame(self.ws_packet(cmd, push.SerializeToString(), sid="s1"))
+                self.assertEqual(self.ws_reactions(backend, raw, client), (expected, []))
+                self.assertEqual(client.acks, ["s1"])
+
+    def test_ws_reaction_pushes_are_skipped_undecoded_without_a_listener(self):
+        backend = self.ws_backend()
+        with mock.patch.object(backend, "_handle_push_reactions") as decode:
+            raw = self.ws_frame(self.ws_packet(27, self.reaction_push().SerializeToString()))
+            self.assertEqual(self.ws_handle(backend, raw, _WsClient({})), [])
+        decode.assert_not_called()
+
+    def test_ws_reactions_compacted_into_cmd6000_are_handed_on(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.improto.PullPacketsBySidsResponse()
+        for sid, cmd, payload in (("1", 27, self.reaction_push()), ("2", 137, self.reaction_status("7002"))):
+            response.packets[sid].sid, response.packets[sid].cmd = sid, cmd
+            response.packets[sid].payload = payload.SerializeToString()
+        inner = self.full_lark.improto.Packet(sid="1")
+        inner.compactedSids.append(2)
+        raw = self.ws_frame(self.ws_packet(6000, inner.SerializeToString(), sid="outer"))
+        client = _WsClient({"improto.PullPacketsBySidsRequest": protobuf_to_dict(response)})
+        reactions, messages = self.ws_reactions(self.ws_backend(), raw, client)
+        self.assertEqual(reactions, [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
+        self.assertEqual(messages, [])
+
+    def test_pulled_reactions_carry_the_users_own_time(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.reactions.PullReactionsResponse()
+        response.messageReactions.extend(self.reaction_push().messageReactions)
+        backend = self.ws_backend()
+        backend._client = _WsClient({"reactions.PullReactionsRequest": protobuf_to_dict(response)})
+        self.assertEqual(backend.own_reaction_times(["m1", "m2"]), [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
+        self.assertEqual(backend._client.calls,
+                         [("reactions.PullReactionsRequest", {"messageIds": ["m1", "m2"], "fetchUsers": True})])
+        self.assertEqual(backend.own_reaction_times([]), [])
+
+    def test_a_message_is_read_by_id_without_knowing_its_chat(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.messages.PullMessagesByIdsResponse()
+        m = response.messages["101"]
+        m.id, m.fromId, m.chatId, m.type, m.chatType, m.position = "101", "7002", "6001", 4, 1, 10
+        m.createTime, m.content = 1793000001, self.text("hello")
+        backend = self.ws_backend()
+        backend._client = _WsClient({"messages.PullMessagesByIdsRequest": protobuf_to_dict(response)})
+        got = backend.message_by_id("101")
+        self.assertEqual((got["id"], got["chat"], got["chat_kind"], got["text"]), ("101", "6001", "dm", "hello"))
+        self.assertIsNone(backend.message_by_id("102"))
+        self.assertIsNone(backend.message_by_id("0"))
 
     def test_ws_cmd134_batch_copy_wire_format_and_position_sort(self):
         from protobuf_to_dict import protobuf_to_dict

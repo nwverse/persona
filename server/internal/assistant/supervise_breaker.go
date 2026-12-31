@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
@@ -35,7 +36,7 @@ func (s *Service) backgroundRoundDelivered(ctx context.Context, to string, msg r
 		if t, ok := s.todoNow(g.Todo); ok {
 			state, reviews, updated := "", 0, time.Time{}
 			if t.Supervision != nil {
-				state = t.Supervision.state(t)
+				state = t.Supervision.StateOf(t)
 				reviews = len(t.Supervision.Reviews)
 				updated = t.Supervision.UpdatedAt
 			}
@@ -108,7 +109,7 @@ func (s *Service) recheckBackgroundRound(ctx context.Context, end supervisionEnd
 	owner := end.caller
 	c, ok := s.session(ctx, owner.MachineID, owner.SessionID)
 	if !ok || c.Starting || s.isPlaceholderBackground(owner.MachineID, c) || c.Status != proto.StatusIdle && c.Status != proto.StatusDone ||
-		len(proto.WaitingQueued(c)) != 0 || backgroundRunning(c) {
+		len(proto.WaitingQueued(c)) != 0 || todoruntime.BackgroundRunning(c) {
 		return
 	}
 	id, kind := s.supervisionInput(ctx, owner.MachineID, owner.SessionID, &c, now)
@@ -158,7 +159,7 @@ func (h backgroundHost) TaskFact(id string) (background.TaskFact, bool) {
 		return background.NewTaskFact(t.DoneAt != nil, false, "", 0, time.Time{}), true
 	}
 	return background.NewTaskFact(
-		t.DoneAt != nil, true, t.Supervision.state(t), len(t.Supervision.Reviews), t.Supervision.UpdatedAt), true
+		t.DoneAt != nil, true, t.Supervision.StateOf(t), len(t.Supervision.Reviews), t.Supervision.UpdatedAt), true
 }
 
 func (h backgroundHost) Logf(format string, args ...any) { h.s.logf(format, args...) }

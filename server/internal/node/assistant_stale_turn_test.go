@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -108,10 +109,10 @@ func TestANewClaudeTurnGetsItsOwnStaleWindow(t *testing.T) {
 	})
 	stdin.p = p
 	n.processes.Register(p.ID(), "", p)
-	n.state.put(p.ID(), sessionState{Launcher: p.StartedWith().Launcher, Cwd: cwd})
+	recordtest.Put(n.state, p.ID(), recordtest.Row{Launcher: p.StartedWith().Launcher, Cwd: cwd})
 
 	const message = "a new question"
-	if _, err := n.assistantSend(t.Context(), p.ID(), cwd, p.StartedWith().Launcher, message, nil, nowOf(p).Mode, ""); err != nil {
+	if _, err := n.admitAssistant(t.Context(), assistantMessage{id: p.ID(), cwd: cwd, launcher: p.StartedWith().Launcher, text: message, mode: nowOf(p).Mode}); err != nil {
 		t.Fatal(err)
 	}
 	if lines := stdin.userLines(); len(lines) != 1 || lines[0].text != message {
@@ -131,10 +132,12 @@ func TestANewClaudeTurnGetsItsOwnStaleWindow(t *testing.T) {
 // A message Claude Code said it queued and then said nothing more of keeps a round's process from settling (workingLocked):
 // an idle Claude Code holds no queued message, so the row settles too.
 func TestAStaleHeldMessageIsDroppedWhenClaudeCodeSaysIdle(t *testing.T) {
+	shortSettle(t, time.Nanosecond)
 	n, p := staleTurnNode(t, "idle", staleUser, staleEnded)
 	p = startedLike(p, func(v *procNow) { v.Round, v.Stdin = true, &stdinBuf{} })
 	n.processes.Register(p.ID(), "", p)
 	holdsInput(t, p, true, agentexec.ProcessInput{Text: "relayed"})
+	n.reconcileStaleTurnWith(p, quietIsStale(), (*Node).claudeSessionFileTurn) // as after the silence since the message
 	if got := rowStatus(t, n, staleTurnID); got != proto.StatusDone {
 		t.Fatalf("status %q, want done", got)
 	}
@@ -160,7 +163,7 @@ func TestAQuietTurnStaysWorkingUnlessItEnded(t *testing.T) {
 		{"printed recently", "idle", []string{staleUser, staleEnded}, func(_ *Node, p *nodeassistant.Process) { p.Printed() }},
 		{"background tasks", "idle", []string{staleUser, staleEnded}, func(n *Node, p *nodeassistant.Process) { feedAssistant(n, p, tasksLine("a monitor")) }},
 		{"compacting", "idle", []string{staleUser, staleEnded}, func(_ *Node, p *nodeassistant.Process) { p.CompactionAsked("", time.Now()) }},
-		{"model recovery", "idle", []string{staleUser, staleEnded}, func(n *Node, p *nodeassistant.Process) { n.recoveryReg().Set(p.ID(), &assistantTurnRecovery{}) }},
+		{"model recovery", "idle", []string{staleUser, staleEnded}, func(n *Node, p *nodeassistant.Process) { n.retried(p) }},
 		{"exited", "idle", []string{staleUser, staleEnded}, func(_ *Node, p *nodeassistant.Process) { alreadyEnded(p) }},
 	}
 	for _, c := range cases {
@@ -227,7 +230,7 @@ func TestStaleTurnRejectionLogs(t *testing.T) {
 	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(newUUID()), Agent: "claude", Born: time.Now().Add(-time.Hour)})
 	path := writeAssistantTranscript(t, n.home, p.ID())
 	writeFile(t, path, staleEnded)
-	n.setPath(p.ID(), path)
+	n.localTranscripts.Paths().SetNow(p.ID(), path)
 	check := func(want string, timing nodeassistant.StaleTurnTiming) {
 		t.Helper()
 		logs.Reset()
@@ -244,9 +247,9 @@ func TestStaleTurnRejectionLogs(t *testing.T) {
 	p.HoldTurn()
 	p.Printed()
 	check("", usual) // healthy turn
-	n.recoveryReg().Set(p.ID(), &assistantTurnRecovery{})
+	n.retried(p)
 	check("recovering", quietIsStale())
-	n.recoveryReg().Delete(p.ID())
+	n.recoveries().Drop(p.ID())
 	check("state_changed", quietIsStale())
 	check("", quietIsStale()) // recheck cooldown
 }

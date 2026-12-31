@@ -23,6 +23,7 @@
 | [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `gap` |
+| [orca-bot-chats](#orca-bot-chats) | `P2` | `feature` | `shipped` | `gap` | `gap` | `gap` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -33,6 +34,7 @@
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
+| [verified-queue-handoff](#verified-queue-handoff) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `experiment` |
@@ -186,6 +188,28 @@
 6. **Evidence**:
    - Issues: [#41188](https://github.com/nwverse/persona/issues/41188)
    - Paths: `server/internal/agents/bot_row.go`, `server/internal/extmgr/orcabots_rows.go`, `server/internal/node/agentexec/termhost/orcahost/roster.go`, `spec/fixtures/agent-bots/rows.json`
+
+### orca-bot-chats
+
+**Title:** Open the bot chat that asks, switch between a bot's chats and start a new one · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Open the session each entry of `bot.waiting` names, and say so when one names none (docs/protocol/protocol.md, "An Orca bot's row"). A normal tap still opens the Home Chat.
+   - Keep the server's order of the bots, and take the filter for those that wait and its count from `state=needs_you`, never from unread.
+   - Name the bot and the chat on Inbox cards (`interaction.bot`, `session_title`) and in the chat's header.
+   - List, open and start a bot's chats only when `chatsAvailable` and `canCreate` say so ("A bot's chats"), one kept `clientId` for each new chat.
+2. **Impact**: People with several bots reach the question that waits in one step, find a bot's other chats, and start one from any of their apps without making two.
+3. **Rollout**: The header's chat switcher (`core/conversation.bot-chats`) starts hidden on every client. Rows of an older server name no waiting chats and offer none of the new actions; clients then open the Home Chat as before.
+4. **Client status**:
+   - **Server** (`shipped`): Rows, order, counts, chat list and one chat per request, measured on an isolated Orca 1.4.327 (#50238).
+   - **Web** (`gap`): In review as #50325 (#50239).
+   - **iOS** (`gap`): In review as #50297 (#50237).
+   - **Android** (`gap`): Merged in #50313, with #50642, #50652 and #50724 (#50240). The chat switcher is off by default. Not verified on a phone yet.
+   - **Harmony** (`gap`): No Bots list yet.
+5. **Exit bar**: Every client that lists bots reaches a question in the Home Chat, a side chat and a closed chat, and a new chat asked for twice or without an answer is one chat.
+6. **Evidence**:
+   - Issues: [#50237](https://github.com/nwverse/persona/issues/50237), [#50238](https://github.com/nwverse/persona/issues/50238), [#50239](https://github.com/nwverse/persona/issues/50239), [#50240](https://github.com/nwverse/persona/issues/50240)
+   - Paths: `server/internal/agents/bot_chats.go`, `server/internal/node/agentexec/termhost/orcahost/botchats.go`, `spec/fixtures/agent-bots/chats.json`, `spec/fixtures/agent-bots/order.json`
 
 ### reply-visualizations
 
@@ -388,7 +412,27 @@
 5. **Exit bar**: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
 6. **Evidence**:
    - Issues: [#28999](https://github.com/nwverse/persona/issues/28999), [#30829](https://github.com/nwverse/persona/issues/30829)
-   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/agentexec/usagequota/codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+
+### verified-queue-handoff
+
+**Title:** Keep queued follow-ups through a temporary read failure · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Retain claimed queue receipts when capabilities.queue_unverified is true and hide stale actions until the next verified snapshot.
+   - Pass the displayed queue_revision as expected_queue_revision on Send now, including confirmation retries.
+2. **Impact**: A long turn can outlive the queue projection. A later submission can carry the same text as the one the owner saw.
+3. **Rollout**: Update Web and the node together. A guarded Codex node refreshes and refuses an unversioned Send now request.
+4. **Client status**:
+   - **Server** (`experiment`): Renew live projections, report uncertainty and compare a click with the ordered submission IDs under the write lock.
+   - **Web** (`experiment`): Preserve the displayed revision and keep claimed rows through an unverified full snapshot.
+   - **iOS** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Android** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Harmony** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
+6. **Evidence**:
+   - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262)
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/codexqueue/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
 
 ### quiet-relay-deliver-now
 
@@ -1780,6 +1824,7 @@
 1. **Client changes** (`sync-fix`):
    - List a card passed up to the owner (no longer `delegating`, with `delegate` words) from another Persona conversation in the main chat's Needs you, count it once and answer it in place.
    - Keep a card its reviewer still holds, and a question asked of the owner in that conversation, out of the main chat.
+   - Keep out a card whose asking session is muted, by itself or with its space, or hidden, by an Agent-folder rule or by hand, as `persona_cards` does.
 2. **Impact**: A direction's question no longer waits unseen after the main chat was told that the user is asked.
 3. **Rollout**: The rule reads existing wire fields, so no hub change is needed and older clients keep today's behavior.
 4. **Client status**:

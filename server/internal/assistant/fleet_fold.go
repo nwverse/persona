@@ -21,7 +21,7 @@ func (s *Service) foldPlacement(machine, sid string) (underMachine, under, as, s
 
 func (s *Service) reviewerHiddenFor(machine string) map[string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
-	return s.todos.indexCache.ReviewersForMachine(s.todos.gen.Load(), rev, machine, keys, s.withTodoIndexSnapshot)
+	return s.todos.reviewersOn(machine, rev, keys)
 }
 
 // foldSeedMachine builds lightweight fold entries for another machine that has not yet entered foldMeta (for instance
@@ -45,10 +45,6 @@ func (s *Service) foldSeedMachine(machine string, opts ...inventoryOption) []fle
 	}
 	s.agentPrefs().ApplyHiddenSessions(machine, rows)
 	return fleetinventory.Entries(rows, s.reviewerHiddenFor(machine))
-}
-
-func (s *Service) updateCrossEdgesLocked(machine string, nextParents map[string]bool) (added, detached []string) {
-	return fleetinventory.UpdateCrossEdges(&s.fleet.crossParents, &s.fleet.crossChildren, machine, nextParents)
 }
 
 // dropRemovedFoldMachinesLocked removes machines confirmed absent from foldMeta/folds and returns
@@ -132,7 +128,6 @@ func (s *Service) notifyFoldDependents(republish []string, cardMachines map[stri
 		return
 	}
 	for _, other := range republish {
-		other := other
 		go s.publishSessions(other)
 	}
 	if s.hasPendingCardOn(cardMachines) {
@@ -163,7 +158,7 @@ func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session
 	s.agentPrefs().ApplyHiddenSessions(machine, list)
 	hidden := s.reviewerHiddenFor(machine)
 	crossRefs := fleetinventory.CrossParentMachines(machine, list)
-	todoOrigins := s.todoOriginsByID()
+	todoOrigins := s.todos.sessionIndex().Origins()
 
 	s.fleet.foldMu.Lock()
 	participates := len(crossRefs) > 0 || len(s.fleet.crossParents[machine]) > 0 || len(s.fleet.crossChildren[machine]) > 0
@@ -220,7 +215,7 @@ func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session
 		}
 	}
 	prevEntries, hadEntries := s.fleet.foldMeta[machine]
-	addedParents, detachedParents := s.updateCrossEdgesLocked(machine, crossRefs)
+	addedParents, detachedParents := fleetinventory.UpdateCrossEdges(&s.fleet.crossParents, &s.fleet.crossChildren, machine, crossRefs)
 	s.fleet.foldMeta[machine] = entries
 
 	// Short-circuit only when fold inputs, graph edges (added or detached), and fleet membership are unchanged.
@@ -283,18 +278,10 @@ func (s *Service) foldSubset(machine string, list []proto.Session) {
 	f.Apply(list)
 }
 
-// foldedUnder is the session machine's session sid folded under in its last complete list, why when it is no child
-// (proto.FoldedAsWorker, proto.FoldedAsSide) and the side session it belongs to when it folds through one; "" for
-// none.
-func (s *Service) foldedUnder(machine, sid string) (under, as, side string) {
-	_, under, as, side = s.foldedUnderWithMachine(machine, sid)
-	return under, as, side
-}
-
-// foldedUnderWithMachine is foldedUnder plus the cross-machine parent machine ID ("" when same machine or none).
+// foldedUnderWithMachine is the session machine's session sid folded under in its last complete list, with that one's machine ("" when same machine or
+// none), why when it is no child (proto.FoldedAsWorker, proto.FoldedAsSide) and the side session it belongs to when it folds through one; "" for none.
 func (s *Service) foldedUnderWithMachine(machine, sid string) (underMachine, under, as, side string) {
 	s.fleet.foldMu.Lock()
 	defer s.fleet.foldMu.Unlock()
-	f := s.fleet.folds[machine]
-	return f.Placement(sid)
+	return s.fleet.folds[machine].Placement(sid)
 }

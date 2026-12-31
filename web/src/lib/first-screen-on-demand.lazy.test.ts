@@ -42,6 +42,15 @@ describe("first-screen code loaded on demand", () => {
     }
   });
 
+  it("keeps the rare lines of a chat and the words of a model error's fix in the after-paint chunks", () => {
+    expect(read("../views/chat/SegmentView.tsx")).not.toMatch(valueImport("EngineSwitchDivider"));
+    expect(read("../views/chat/SegmentView.tsx")).not.toMatch(valueImport("CardReplyNote"));
+    for (const file of ["../views/chat/Lines.tsx", "../views/chat/ModelPill.tsx", "../views/after-paint.tsx", "./readiness.ts"]) {
+      expect(read(file), file).not.toMatch(valueImport("turn-error-help"));
+    }
+    expect(read("../views/shell/chat/Composer.tsx")).not.toMatch(valueImport("loop-hint"));
+  });
+
   it("keeps the single Agent menu's layout out of the row's and the chat header's imports", () => {
     for (const file of ["../views/AgentMenus.tsx", "../views/shell/chat/ChatView.tsx"]) {
       expect(read(file), file).not.toMatch(valueImport("agent-menu-layout"));
@@ -93,5 +102,18 @@ describe("first-screen code loaded on demand", () => {
     expect(todosGate).not.toMatch(valueImport("TodosSplitGateBody"));
     expect(todosGate).not.toMatch(/from\s+["']\.\.\/features\/tasks\/target-capability["']/);
     expect(todosGate).toContain('import("./TodosSplitGateBody")');
+  });
+
+  it("keeps nav-history overlays, connection pill details, full supervision digest parser and snoozed sidebar section off the first screen", () => {
+    expect(read("../views/shell/navigation/NavHistoryArrows.tsx")).not.toMatch(valueImport("NavHistoryMenu"));
+    expect(read("../views/after-paint.tsx")).toContain('import("./NavHistoryMenu")');
+    expect(read("../views/ConnectionPill.tsx")).not.toMatch(valueImport("ConnectionDetailsPopover"));
+    expect(read("../views/ConnectionPill.tsx")).toContain('import("./ConnectionDetailsPopover")');
+    expect(read("./connection.ts")).not.toMatch(valueImport("connection-details"));
+    expect(read("../views/chat/background-round-summary.ts")).not.toMatch(valueImport("supervision-prompt"));
+    expect(read("../views/shell/navigation/Sidebar.tsx")).not.toMatch(valueImport("SnoozedAgentsSection"));
+    expect(read("../views/shell/navigation/Sidebar.tsx")).toContain('import("../../agents/SnoozedAgentsSection")');
+    expect(read("./mac-chrome.ts")).not.toMatch(valueImport("mac-contour"));
+    expect(read("../views/shell/overlays/MacChrome.tsx")).toMatch(valueImport("mac-contour"));
   });
 });

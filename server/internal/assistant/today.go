@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -71,7 +72,7 @@ func (h todayHost) PublishToday(ctx context.Context, item assistantwire.FeedItem
 
 func (h todayHost) TodayLocal(ctx context.Context, conversation string, now time.Time) assistantwire.TodayBody {
 	s := h.s
-	body := assistantwire.TodayBody{Date: now.Format(dayLayout)}
+	body := assistantwire.TodayBody{Date: now.Format(todobook.DayLayout)}
 	since := feedwindow.DayStart(now).Add(-6 * time.Hour)
 	if done, err := s.feedItems(ctx, conversation, since); err == nil {
 		body.Done = feed.ClosedReceipts(done, now.Location(), func(id string) (*time.Time, bool) {
@@ -84,7 +85,7 @@ func (h todayHost) TodayLocal(ctx context.Context, conversation string, now time
 		slices.SortFunc(mine, func(a, b Todo) int { return a.CreatedAt.Compare(b.CreatedAt) })
 		lists := machineSessions{}
 		for _, t := range mine {
-			if t.Supervision.state(t) == reviewPending {
+			if t.Supervision.StateOf(t) == todobook.ReviewPending {
 				body.PendingReview = append(body.PendingReview, assistantwire.TodayTask{ID: wireids.TodoID(t.ID), Title: t.Title, At: taskapp.ReviewSince(t.Supervision.PendingSince, t.Supervision.UpdatedAt).In(now.Location())})
 				continue
 			}
@@ -107,13 +108,13 @@ func (h todayHost) TodayDue(ctx context.Context, conversation string, now time.T
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	date := now.Format(dayLayout)
+	date := now.Format(todobook.DayLayout)
 	rows, err := s.todos.read(records.ForLiveWork(ctx), nil, func(t *Todo) bool {
-		if t.DoneAt != nil || t.Origin != "" || t.DueDate == "" && t.DueAt == nil || isAskTodo(t.ID) || t.isConcern() ||
+		if t.DoneAt != nil || t.Origin != "" || t.DueDate == "" && t.DueAt == nil || isAskTodo(t.ID) || t.IsConcern() ||
 			t.ConversationID != "" && t.ConversationID != conversation || workspaceHasTaskWork(*t, false) {
 			return false
 		}
-		return t.DueDate == date || t.DueAt != nil && t.DueAt.In(now.Location()).Format(dayLayout) == date
+		return t.DueDate == date || t.DueAt != nil && t.DueAt.In(now.Location()).Format(todobook.DayLayout) == date
 	})
 	if err != nil {
 		return nil, err
@@ -183,7 +184,7 @@ type trustKind struct {
 }
 
 func (s *Service) trustList(ctx context.Context) ([]trustKind, error) {
-	have, err := s.trustedKindsErr(ctx)
+	have, err := s.tasks.trust.Read(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -207,31 +208,6 @@ func (s *Service) trustList(ctx context.Context) ([]trustKind, error) {
 	}
 	slices.SortFunc(out, func(a, b trustKind) int { return strings.Compare(a.Key, b.Key) })
 	return out, nil
-}
-
-// forgetTrust stops a kind from starting without asking; false when it was not remembered. A failed read is an
-// error, never an empty list written back.
-func (s *Service) forgetTrust(ctx context.Context, key string) (bool, error) {
-	st := s.store()
-	if st == nil {
-		return false, errors.New("no store")
-	}
-	s.tasks.trustMu.Lock()
-	defer s.tasks.trustMu.Unlock()
-	have, err := s.trustedKindsErr(ctx)
-	if err != nil {
-		return false, err
-	}
-	if !have[key] {
-		return false, nil
-	}
-	delete(have, key)
-	keys := make([]string, 0, len(have))
-	for k := range have {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return true, st.PutSetting(ctx, trustSetting, keys)
 }
 
 func (s *Service) todayRoutes() {
@@ -260,7 +236,7 @@ func (s *Service) todayRoutes() {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change settings"))
 			return
 		}
-		ok, err := s.forgetTrust(r.Context(), r.URL.Query().Get("key"))
+		ok, err := s.tasks.trust.Forget(r.Context(), r.URL.Query().Get("key"))
 		if err != nil {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return

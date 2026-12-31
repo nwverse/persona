@@ -323,7 +323,9 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.background-activity",
         "core/conversation.direction-handoff",
         "core/conversation.rewind-list",
+        "core/conversation.extension-panels",
         "core/conversation.chat-width",
+        "core/conversation.bot-chats",
       ),
       migratedHosts: ["web/src/views/shell/chat/ChatHeaderActions.tsx"],
     },
@@ -374,6 +376,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       migratedHosts: [
         "web/src/views/chat/CommentBar.tsx",
         "web/src/views/chat/PinnedMessagePanel.tsx",
+      ],
+    },
+  ],
+  "conversation.link-routing": [
+    {
+      ...items("core/link-routing", "core/link-routing.choose-machine", "core/link-routing.remember-rule"),
+      migratedHosts: [
+        "web/src/views/shell/chat/ChatView.tsx",
+        "web/src/views/session/TerminalPanel.tsx",
+        "web/src/views/link/LinkRoutingPickerOverlay.tsx",
       ],
     },
   ],
@@ -456,7 +468,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
   ],
   "extensions.content-surfaces": [
-    surface("core/extensions.native-content"),
+    { ...surface("core/extensions.native-content"), entries: ["core/navigation.extension-conversation"] },
     surface("core/extensions.readable-web-surfaces"),
   ],
   "extensions.dashboards-and-published-pages": [
@@ -614,11 +626,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-secondary-hints",
         "core/navigation.conversation-row-direction-badge",
         "core/navigation.conversation-create-direction",
+        "core/navigation.conversation-direction-todo-tree",
       ],
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/shell/navigation/SidebarDerived.tsx",
         "web/src/views/SidebarDirections.tsx",
+        "web/src/views/SidebarDirectionContents.tsx",
+        "web/src/views/SidebarDirectionTodoTree.tsx",
         "web/src/views/SidebarDisplayControls.tsx",
         "web/src/views/shell/navigation/SidebarRail.tsx",
         "web/src/views/shell/navigation/SidebarRows.tsx",
@@ -649,11 +664,13 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.sidebar-agents-archives",
         "core/navigation.sidebar-agents-mark-all-seen",
         "core/navigation.sidebar-agents-snoozed",
+        "core/navigation.sidebar-agents-hidden",
       ),
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/agents/LocalAgentsTab.tsx",
         "web/src/views/agents/SnoozedAgentsSection.tsx",
+        "web/src/views/agents/ShowHiddenSessionsNotice.tsx",
       ],
     },
     items(

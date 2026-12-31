@@ -14,7 +14,7 @@ import (
 // #21579: a restart during compaction would orphan its running status.
 func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	f, cwd := cliTestBash(t), t.TempDir()
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "first hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "first hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,11 +34,11 @@ func TestAssistantSendKeepsCompactingProcessForRestart(t *testing.T) {
 	// Simulate an in-place main-chat compaction on the live process and its session record.
 	startedAt := time.Now().UTC().Add(-time.Second)
 	p.CompactionAsked("", startedAt)
-	f.n.state.startCompaction(id, "", startedAt)
+	f.n.state.StartCompaction(id, "", startedAt)
 	f.n.notifySessions()
 
 	// A start-only permission mode change would force a fresh process on the next idle send.
-	if _, err := f.n.assistantSend(context.Background(), id, "", "", "owner message while compacting", nil, proto.ModeBypass, "", cliExec()); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, text: "owner message while compacting", mode: proto.ModeBypass}, cliExec()); err != nil {
 		t.Fatalf("send during compaction: %v", err)
 	}
 
@@ -71,7 +71,7 @@ func TestMCPSchemaStaleResumesOnlyWhenIdle(t *testing.T) {
 	f, cwd := cliTestBash(t), t.TempDir()
 	send := func(id string) string {
 		t.Helper()
-		id, err := f.n.assistantSend(t.Context(), id, cwd, "claude", "hello", nil, "", "", cliExec())
+		id, err := f.n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "hello"}, cliExec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +141,7 @@ func TestWarmSpareRejectsStaleCatalog(t *testing.T) {
 		t.Fatal("missing warm snapshot")
 	}
 	f.fh.setCatalog("after", nil)
-	id, err := f.n.assistantSend(t.Context(), "", cwd, "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(t.Context(), assistantMessage{cwd: cwd, launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}

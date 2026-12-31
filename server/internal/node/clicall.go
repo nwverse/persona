@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -126,7 +127,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 		if known && owner != h {
 			return false
 		}
-		if checkGuestToolsForKind(kind, tools) == nil {
+		if sessionassistant.CheckGuestToolsForKind(kind, tools) == nil {
 			return owner == h && n.runtimeSupportsGuest(h)
 		}
 		return true
@@ -618,7 +619,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		switch req.Name {
 		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
 			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
-				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max, 20 attempts per task). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
 			}
 		}
 		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
@@ -638,8 +639,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		}
 	}
 	if !registered {
-		if st, ok := n.state.get(session); ok && st.Cwd != "" {
-			cwd = st.Cwd
+		if st, ok := n.state.Get(session); ok && st.Cwd() != "" {
+			cwd = st.Cwd()
 		} else if s, _, ok := n.runtimes.rowOf(session); ok && s.Cwd != "" {
 			cwd = s.Cwd
 		} else if n.runtimeAssistant(session) {
@@ -752,7 +753,7 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 		if id := n.verifiedPaneAncestor(ancestor, req.Pane, claimed); id != "" {
 			return id
 		}
-		if id := readClaudeSessionID(n.claudeSessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
+		if id := readClaudeSessionID(n.claudeDirsOwner().SessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
 			return id
 		}
 	}
@@ -812,7 +813,7 @@ func (n *Node) callCLISession(ctx context.Context, c net.Conn, req sockRequest, 
 	var res proto.ToolResult
 	isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
 	paneGuest := !desktop && !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || sessionassistant.CheckGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 		return toolVisibilityDenied()
 	}
 	mcpSID := session
@@ -946,7 +947,7 @@ func (n *Node) panesForKnownPID(pid int) []string {
 			}
 		}
 	}
-	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeSessionFile(pid)) != "" {
+	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)) != "" {
 		for _, pane := range claudePanes {
 			add(pane)
 		}

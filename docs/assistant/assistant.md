@@ -47,19 +47,24 @@ Changing the default sender cannot broaden a grant bound to another identity.
 A pending send card is also bound to its displayed sender, recipient, and text.
 Changing the default before that card's send begins refuses the old approval.
 
-With `assistant.orchestration_policy` on `autonomous`, a message sent as the
-owner—through a gated command or `message_send`—still waits for the owner's
-card. `assistant.outbound_user_confirm` is that rule, and it is on by default.
-With it off, a gated command that is exactly one send or reply whose whole text
-the card could show, or a `message_send` with a unique enabled personal (`user`)
-sender, goes through the same autonomous checks (trusted caller, privacy
-screening, privacy space, voice hard blocks, login links) and is listed in the
-sent-as-user ledger and autonomous audit. Everything else still asks: scripts,
-several calls in one command, text past the preview limit, mentions of everyone,
+With `assistant.orchestration_policy` on `autonomous`, a message or outward
+extension write sent as the owner—through a gated command, `message_send`, or an
+extension `mcp_tools` write declaring `audience: "human_external"`—still waits
+for the owner's card. `assistant.outbound_user_confirm` is that rule, and it is
+on by default. With it off, a gated command that is exactly one send or reply
+whose whole text the card could show, a `message_send` with a unique enabled
+personal (`user`) sender, or an `audience: "human_external"` extension write
+with a complete non-truncated preview goes through the same autonomous checks
+(trusted caller, privacy screening, privacy space, voice hard blocks, login
+links, no credential/lock tool names) and is listed in the sent-as-user ledger
+and redacted autonomous audit. Everything else still asks: scripts, several
+calls in one command, text past the preview limit, mentions of everyone,
 `bot_invite`, ambiguous multi-account senders, comments, mail, reactions, and
-other outward writes. So does every message while
-`assistant.approval_inline_preview` is off. Turning the setting on or off always
-needs the owner's own approval.
+other outward writes. So does every send while
+`assistant.approval_inline_preview` is off. Per-extension `skip_write_approval`
+never bypasses `audience: "human_external"` writes. Turning
+`assistant.outbound_user_confirm` on or off always needs the owner's own
+approval.
 
 When the lark-cli connector is absent or switched off, `message_send` can offer
 the paired bot for a group enabled under **Topic groups**. The bot must be
@@ -574,7 +579,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
 - **Delivery to the assistant**: extension contribution `assistant` (`docs/extensions/extensions.md` ("Assistant")) supplies a skill directory and instructions. Skills **aren't in personad** (upstream redistribution isn't allowed, `docs/operations/hub-update.md` ("1. Skills move out of the binary"));
   node places them on the assistant machine and links them into `~/.persona/assistant/.claude/skills/` at each process start. User skills of the same name in `~/.persona/skills/` take precedence.
   Gated commands get a one-line wrapper in the assistant directory's command bin (the default assistant uses `~/.persona/assistant-bin/<command>`), first on the process PATH. Without the skill there is no command, and assistant CLAUDE.md mentions only MCP `lark_*`.
-- **Credentials**: hub gives them only to the assistant node (RPC `assistant.lark`), from extension `assistant.credentials`. They stay in node's local proxy (`node/gateproxy.go`);
+- **Credentials**: hub gives them only to the assistant node (RPC `assistant.lark`), from extension `assistant.credentials`. They stay in node's local proxy (`node/larkgate/gate_proxy.go`);
   the assistant gets only a local-only address that still requires write confirmation. `env` / `printenv` can't expose credentials.
 - **Gate** (`node/larkgate.go`): the assistant uses separate hooks (plugin `assistant-hooks`, or `assistant-settings.json` for older Claude Code, `docs/integrations/claude-integration.md` ("Hooks")), with an extra Bash PreToolUse hook (herdr Agents unaffected).
   It reads the whole command:
@@ -584,7 +589,7 @@ The current mechanisms are generic; specific commands, routes, and variables are
     For a gate without `Auth` in default mode, an `@file` body never selects a body-scoped `allow` (and cannot silently clear an earlier body-scoped restriction): the call is confirmed or denied by fallback rules because no proxy can verify the eventual request body at send time. Inline bodies, body-independent rules without an earlier body-scoped restriction, authenticated proxy gates (where the proxy enforces rules on the received body), and bypass mode are unchanged (#8413).
     `@file` body and `--url-query @file` reads pin the resolved parent directory with `os.OpenRoot`, open without blocking or following a final symlink, accept only regular files up to 1 MiB (with `os.DevNull` kept as an empty `--url-query` sentinel), reject lexical and resolved `/proc`, `/dev` and `/sys` paths, and keep the 4000-character whole-character clip for bodies.
     `sort -o` / `--output` / `--compress-program`, `date -s` / `--set` / positional clock-setting operands, and `uniq` with a second output-file operand are not treated as output-only filters.
-    On Claude Code, local `assistant_environment` runtimes (such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`), one static authenticated send/reply with a top-level text body declares `editable_text`: the web may replace that text on a plain Allow or attach a denial note. When the text changes, the node skips granting the original call, validates the edited body against the current gate and rules, and grants only the edited call once with all other fields and call identity unchanged (rebuilding `updatedInput.command` on Claude Code, or rewriting the JSON body inside `gateProxy` on local `assistant_environment` runtimes and `assistantGateTool`). Codex, remote/non-`assistant_environment` Bash runtimes, lark-cli, dynamic/file bodies and other routes keep ordinary Allow/Deny.
+    On Claude Code, local `assistant_environment` runtimes (such as Antigravity), and the node's MCP command-gate tool (`assistantGateTool`), one static authenticated send/reply with a top-level text body declares `editable_text`: the web may replace that text on a plain Allow or attach a denial note. When the text changes, the node skips granting the original call, validates the edited body against the current gate and rules, and grants only the edited call once with all other fields and call identity unchanged (rebuilding `updatedInput.command` on Claude Code, or rewriting the JSON body inside the gate proxy on local `assistant_environment` runtimes and `assistantGateTool`). Codex, remote/non-`assistant_environment` Bash runtimes, lark-cli, dynamic/file bodies and other routes keep ordinary Allow/Deny.
   - A write that went out through the proxy (the API answered 2xx) is kept in the sent-as-user ledger (`docs/extensions/connectors.md` "Sent as the user"): the node tells the manager (`lark.sent`) how the gate let it through. Not in it: lark-cli writes and gates without `auth`.
   - A health conversation's writes are confirmed each time, rules' allow included (`docs/assistant/health.md` "Outbound"), at both entrances: `larkCheck` turns an allow into a card, and the proxy address opened for a process started in the health space
     lets a write through only by taking the grant that card left (a conversation's own: a new Codex conversation's addresses are given its id once its thread starts, and take nothing before). Both decide the space from a record made when
@@ -614,7 +619,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
 - **Instructions**: no skill copied into the assistant directory. CLAUDE.md (`prompts/assistant/claude_md.md`) adds a section directing `lark-cli skills read lark-<domain>` first for bundled,
   version-matched domain instructions, with parameters from `--help` / `lark-cli schema`. CLI-only explains no unread / Moments; when the built-in connector is signed in, its read-only `larkcli_*` tools are also available. Find actionable messages with
   `im +messages-search --is-at-me / --chat-type p2p`. With both sources, divide according to `lark.prefer` (goldens `assistant_claude_md.lark_cli`, `.both`).
-  Send / reply through the app bot (`--as bot`): user identity requires app permission `im:message:send_as_user`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
+  Send / reply through the app bot (`--as bot`): user identity requires app permissions `im:message.send_as_user` and `im:message`, absent in the default app (measured 2026-11-04); other reads / writes use user identity.
   In CLI-only setups, a leftover gateway skill (copied by old personad) doesn't count: no gateway is available, so CLAUDE.md must not mention its commands
   (encountered deploying to the hub machine 2026-11-03: instructions recommended gateway commands then said no gateway existed).
 - **Gate** (`larkgate/larkcligate.go`, integrated with the `ol` gate in the same `larkCheck`, also used by Codex): lark-cli knows write commands; each `--help` prints
@@ -1169,7 +1174,7 @@ the same as normal Codex startup. Enabled entries with real regular instruction 
 mark the inventory incomplete. At send time the resolved file becomes a typed `skill` input in `turn/start` or
 `turn/steer`, alongside the unchanged reference text.
 
-Claude resolves the same effective profile as `assistantSend`, then reads only immediate skill directories under
+Claude resolves the same effective profile as `admitAssistant`, then reads only immediate skill directories under
 that profile's `skills` and the working directory's ancestor `.claude/skills` roots (at most 64 ancestors, 512 entries,
 16 KiB frontmatter per file). Names/descriptions are data, not executed YAML or shell substitutions; bodies are not
 read for the menu. `user-invocable: false` and local `skillOverrides: off` are respected.
@@ -1304,7 +1309,7 @@ then the whole chat. Any earlier byte change prevents reading the later history 
 - What really breaks post-restart cache reads is **changed tool definitions**: copy a real 275k-token assistant chat (new session id, temporary directory, same exported Persona definitions),
   then restart; results below. Schema key order doesn't matter; removing one MCP tool rewrites everything. Persona definitions come from prompt files (deployment changes them)
   and phone-reported `phone_*` (the last connected device and its permissions), so node now compares tool lists at each start, logging
-  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `readAssistant`).
+  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `AssistantLine`).
 - Idle over an hour (cache lifetime) always rewrites; only smaller context helps then, see "Compaction" below.
 
 | Main-chat copy (275k tokens) | First token | cache_read | cache_creation |
@@ -1536,8 +1541,10 @@ finished or failed and preserves Claude Code's reason when available. Both relea
 
 ### Antigravity idle compaction (#16604, #17260)
 
-The node checks Persona-managed Antigravity sessions (`server/internal/node/agy_idle_compact.go`) on its periodic sweep
-and before delivering a new message. Compaction requires both a large enough context and enough idle time. A turn,
+The node checks Persona-managed Antigravity sessions on its periodic sweep and before delivering a new message.
+`agy.IdleCompactor` (`server/internal/node/agentexec/agy/idlecompact.go`) holds the thresholds, timers, retries and
+latches as a ledger that takes values and returns decisions. `server/internal/node/agy_idle_compact.go` reads the
+connection, session record and account quota, takes the write lock and starts the compaction. Compaction requires both a large enough context and enough idle time. A turn,
 background work, a queued message, a question, or an attached terminal can keep the session from being idle.
 
 By default, every Persona-managed Antigravity session (both assistant conversations and task agents) follows the single
@@ -2241,8 +2248,11 @@ execution, the scheduler also requires the owner's exact answer relay, paired ac
 and the usual checks for that run. A recurring task only needs to save its note when the note changes. The scheduler
 records an unchanged close of the original draft separately from a saved revision. A missing draft or a placeholder
 rebuilt after a restart cannot establish that nothing changed (#49805). Reconnect uses the same bounded history read.
-A later input can supersede the session status, so only a native end tied to the earlier answer can settle it then.
-Missing or ambiguous evidence leaves the result unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
+When a later input or compaction overtakes the reply, the scheduler can use the exact answer relay's completed
+execution record in place of a missing native end (#50350). Committing that record triggers another receipt check
+if the earlier observation ran first. A pending or cancelled answer cannot be counted as successful. The original
+scheduled input can itself have been superseded by the answer. Missing or ambiguous evidence leaves the result
+unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
 
 A user edit takes precedence over updates from a run that started before that edit. The editor sends the note's
 revision when changing its text. If a run already saved a newer note, the hub rejects the stale edit so the user can
@@ -3408,7 +3418,7 @@ An ordinary extension conversation is an assistant conversation (the assistant d
   The manager registers the guest's session id and tools before starting the node, as it does for a meeting's room:
   Claude Code lists the Persona MCP server's tools as it starts, and a first list asked for before the registration
   would be empty. A start that fails drops that registration.
-  The guest flag and tools live in its session state (`sessionState.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
+  The guest flag and tools live in its session state (`record.View.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
 - **Hub** (`assistant/guest.go`, setting `assistant.guests`, kept 30 days): `mcp.tools` lists and `mcp.call` runs only its tools; `assistant.context` gives it an empty snapshot; `SendParams` drops a launcher, model, runtime or permission mode picked for a message.
   While the record can't be read, every tool call is refused (the user's own conversations keep their snapshot and picks: the node enforces those for a guest itself), and a conversation the node calls a guest but the hub doesn't know gets no tools.
 
@@ -3492,7 +3502,7 @@ omits the offset. Use `offset=0` to page from the start.
 - **Conversation tags** (#9719, server and web): user-defined labels on a chat, zero or more short strings each. They live only in the assistant's settings store as `assistant.conversation_tags` (session id → machine id, tag list, change time, actor `user` / `assistant`), the same shape and lazy-loaded book as `assistant.archived`; no database table or migration. Every write trims surrounding whitespace, drops empty entries and de-duplicates to the first occurrence; a tag is at most 32 runes and a chat carries at most 10 tags, an over-limit write refused (HTTP 400 / tool error) before anything changes. An empty tag set deletes the record; deleting the chat deletes its tags with it. The main space cannot tag a hidden health chat. Tagging an accessible chat across spaces can require the owner's approval; the card shows the resolved target and the tags to save. Decorated session rows carry the tags over the same snapshot / push path as titles and archives, so the apps' lists update live; `GET /api/v1/assistant?tag=<tag>` filters the list to one exact tag, and `PUT /api/v1/assistant/conversations/{id}/tags` (full-role only) replaces a chat's tags with `{"tags": [...]}`. The web "All chats" page shows one filter chip per tag in use, each row's tags, and an "Edit tags" dialog from the row menu (the main chat is taggable; the built-in supervisor is not). Default: no chat has tags.
 - **Conversation projects** (#31854, server and web): any chat, not only a direction, can be put in one knowledge-base project, and one project can hold many chats. The binding lives in the assistant's settings store as `assistant.conversation_projects` (session id → machine id, project slug, change time, actor), like `assistant.archived`; no table or migration. A `task_plan` task or a `todo_create` to-do that names no project inherits the calling chat's project while that project is still live, so the Tasks board's "By project" groups it there at once; an explicit project always wins, and a project removed since is inherited by nobody and fails no call. `GET /api/v1/assistant/conversation-projects` lists every binding with the project's name; `GET /api/v1/assistant/conversations/{id}/project` answers one chat's binding, or, while it has none, up to three suggested projects whose name, slug or alias its title or tags contain (`kb.ProjectLookup.Suggest`: an exact tag counts 3, a mention 1). The book, the routes and the inheritance rule live in `server/internal/assistant/convproject`; `PUT` there with `{"project": …}` binds it (`""` unbinds). Session rows do not carry the binding because `proto.Session` is at its allocation size class. `conversations_list` shows `project: <slug>`, and the web chat menu's "Project…" dialog offers the suggestions first, any other project by search, and removal. The main chat and the built-in supervisor have none: they hand out every kind of work.
 - **Conversation groups** (#25940, unified with Pinned in #45539, `assistant/convtags`): a sidebar group is a tag, and **Pinned** is the built-in top quick group. `conversation_groups` holds up to 20 ordered `{tag, color}` entries, using `assistantwire.ConversationGroupColors`. When the list has never been set, the sidebar projects `conversation_tag_filters` in order without saving them; updating `conversation_tag_filters` via `PUT /api/v1/assistant` while `conversation_groups` is still `null` fences the tag book and synchronizes `assistant.leaders` for the effective group diff. An explicitly saved `[]` means no groups, even if filters still exist.
-  - **Resident seat synchronization (`convtags.SyncResidentSeats`)**: every group move (`PUT …/conversations/{id}/group`), bulk apply (`POST …/conversation-groups/apply`), group-list edit (`PUT …/conversation-groups`), tag edit (`PUT …/conversations/{id}/tags` / `conversation_tags_set`), and filter-driven effective-group edit reconciles `assistant.leaders`, `pinned_conversations`, and `agent_conversations` in the same multi-key CAS transaction. Departures run in pass 1 before promotions in pass 2, so a batch that removes and adds residents at the 200-seat cap (`convpins.ResidentLimit = 200`) succeeds regardless of conversation ID order; exceeding 200 returns 409 (`ErrResidentLimit`). Moving a pinned chat into any sidebar group atomically removes its pin and keeps it continuously in `assistant.leaders`; leaving all sidebar groups exits `assistant.leaders` non-destructively (keeping open tasks under live side supervision, leaving pinned chats and outside reporting directions untouched). Permanent ineligibility (archived, non-assistant, other manager/space, restricted router session, missing/role conflict) is skipped, while transient lookup failures (`ErrUnavailable`) abort the CAS with 503 (`ErrResidentUnavailable`) instead of silently dropping promotion. Pure ordinary filter tags outside `conversation_groups` never promote into `assistant.leaders`.
+  - **Resident seat synchronization (`convtags.SyncResidentSeats`)**: every group move (`PUT …/conversations/{id}/group`), bulk apply (`POST …/conversation-groups/apply`), group-list edit (`PUT …/conversation-groups`), tag edit (`PUT …/conversations/{id}/tags` / `conversation_tags_set`), and filter-driven effective-group edit reconciles `assistant.leaders`, `pinned_conversations`, `grouped_pin_origins` (internal profile state, omitted from public API views and read-only on ordinary profile PUT/PATCH), and `agent_conversations` in the same multi-key CAS transaction. Departures run in pass 1 before promotions in pass 2, so a batch that removes and adds residents at the 200-seat cap (`convpins.ResidentLimit = 200`) succeeds regardless of conversation ID order; exceeding 200 returns 409 (`ErrResidentLimit`). Moving a pinned chat into any sidebar group—including absorbing a pinned chat that already carries a newly added group tag—atomically removes its pin, records its Pinned origin (machine ID and ordered neighbor snapshot), and keeps it continuously in `assistant.leaders`. When that group is later removed (**Ungroup**: the group leaves `conversation_groups` while the chat still carries the tag), eligible chats with a Pinned origin return to `pinned_conversations` near their earlier position (falling back to the front when no recorded neighbor remains in Pinned, without being blocked by the manual 100-pin cap) and remain continuously in `assistant.leaders`; Undo re-adds the group and re-records their Pinned origin on the next transition. Explicit removals (`group: ""`, dragging to Recent, or removing the group tag via tag edits) clear the Pinned origin and exit `assistant.leaders` non-destructively (keeping open tasks under live side supervision, leaving pinned chats and outside reporting directions untouched). Explicit Pin keeps/promotes `assistant.leaders` while clearing the grouped origin; explicit Unpin, moving to Agents, direction handoff swap, archiving, and deletion also clear any grouped origin under their own existing leader/handover rules. Pre-upgrade grouped chats without an origin record degrade cleanly to Recent on Ungroup, and entering a group from Recent clears any stale origin left behind by a rolling downgrade. Permanent ineligibility (archived, deleted, non-assistant, other manager/space, restricted router session, missing/role conflict) is skipped, while transient lookup failures (`ErrUnavailable`) abort the CAS with 503 (`ErrResidentUnavailable`) instead of silently dropping promotion or restoration. Pure ordinary filter tags outside `conversation_groups` never promote into `assistant.leaders`.
   - Enable editing only when the selected manager advertises `conversation_groups_conditional: true`. Current clients send all three group writes with `expected_conversation_groups`: the exact list the user acted on, including order and colors. Send `[]` when it was empty; an omitted or `null` list is not a snapshot. Do not send `conversation_groups` via ordinary profile PUT/PATCH.
   - During a rolling upgrade, an existing Web tab can still send a move with just `group` and optional `color`, a rename with just `from` and `to`, or a profile PUT containing only `conversation_groups` (#30677). The last form accepts one reorder, recolor, removal or undo and returns the profile. A mixed profile update, a profile PATCH including groups, and a null snapshot are refused. These older requests still compare the manager's stored revisions in the same transaction. Without the tab's original snapshot, the manager cannot detect an earlier change that looks like a valid single edit. The dedicated list route always requires a snapshot.
   - `PUT /api/v1/assistant/conversation-groups` also takes `conversation_groups`, the new list. `PUT /api/v1/assistant/conversations/{id}/group` takes `group` and optional `color`; `group: ""` removes group membership. Moving to a new name creates the group and tags the chat in the same transaction. The server chooses a color when none is supplied. `POST /api/v1/assistant/conversation-groups/rename` takes `from` and `to`; it renames the group in the list, filter entries and all tag records, archived chats included. A taken name is 409; a missing source is 404.
@@ -3893,9 +3903,15 @@ The model consolidates durable preferences and explicit corrections into `dreami
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
 the note and index still match the version reviewed by the model. The assistant stores the last attempt time and checkpoints processed messages so they survive a restart. If the transcript is replaced, the new history starts a fresh checkpoint.
 
-The same switch also allows Persona to learn how the owner writes from eligible edits made before sending a message. This
-pass has its own daily limit and only updates existing contact or conversation styles after enough examples pass the
-personal-space and visibility checks. Finished-task lessons have their own switch and history.
+Setting `assistant.auto_memory` to `false` skips background preference consolidation from the main conversation and any
+enabled direction-lead sources. Once the manager reads the setting, it stops starting preference reads, model requests,
+and writes. It can still settle a write that already reached the node and honor Undo for earlier changes. With
+`assistant.auto_memory` set to `true` or omitted, `assistant.memory_dreaming` controls whether preference consolidation runs.
+
+`assistant.memory_dreaming` also allows Persona to learn how the owner writes from eligible edits made before sending a message.
+Those style proposals remain available with `assistant.auto_memory` off. The style pass has its own daily limit and only
+updates existing contact or conversation styles after enough examples pass the personal-space and visibility checks.
+Finished-task lessons have their own switch and history.
 
 The **Memory** settings page shows whether automatic organization is off, waiting or running, with the last result and
 recent history alongside it. A completed review records whether it changed a memory, found no change or failed. Changes

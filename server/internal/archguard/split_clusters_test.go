@@ -72,9 +72,8 @@ var movedClusters = []struct {
 	// callers. Those five file names are the old stems and stay, so only the 82 moved exports are locked.
 	{"node", "node/assistantrecovery", nil, nil},
 	// The Codex queue extraction (#32591): the queue cache/edit/send-now and native queue rules. The root keeps the
-	// same-stem adapters codex_queue_cache.go, codex_queue_edit.go, codex_queue_sendnow.go, codex_native_queue.go and
-	// codex_desktop_native_queue.go (plus codex_registry.go and codex_remote.go as callers); the package's exports are
-	// the moved cluster and are absent from the root.
+	// same-stem adapters codex_queue_cache.go and codex_native_queue.go (plus codex_registry.go and codex_remote.go as
+	// callers); the package's exports are the moved cluster and are absent from the root.
 	{"node", "node/codexqueue", nil, nil},
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
@@ -146,13 +145,13 @@ var movedClusters = []struct {
 	// The session-execution / runner-handover split (#33560): routes, queues, deliveries, receipt and stream types and
 	// the runner constructors moved to internal/node/sessionexec (W10-2g #33387, from the former top-level
 	// internal/sessionexec). Eighteen node-root files import it
-	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go, gateproxy.go and the route_* files). The root
+	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go and the route_* files). The root
 	// keeps its own Admission request descriptor in node_methods.go:28, a separate root-side admission type, so
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
 	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
 	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
-	// shim/seam/edit/env/host-method/message-preview/refresh/usage files and larkcli_runtime.go, so the broad
+	// edit/env/host-method/refresh files, gateproxy.go (the *Node side of the gate proxy) and larkcli_runtime.go, so the broad
 	// larkgate_ stem is unsafe; each exact moved basename is a prefix and the 375 exported names are additionally
 	// auto-checked.
 	{"node", "node/larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",
@@ -198,7 +197,8 @@ var movedClusters = []struct {
 	{"node", "node/sessionexec/panes", nil, nil},
 	// Hub watch stdio-silence / transcript rendering (#30709); stdio_stop.go and node.go stay root.
 	{"node", "node/hubwatch", nil, nil},
-	// Checkpoint rewind (#32176) extracted from the retained checkpoint.go and its platform process files.
+	// Checkpoint rewind (#32176), with the captures and their state (#33387), extracted from checkpoint.go, which stays
+	// as the port and the RPC entries.
 	{"node", "node/checkpointrewind", nil, nil},
 	// Steering/queue relay behind the owner turn (#33624); steer.go and the assistant turn/segment/TUI files stay root.
 	{"node", "node/steerrest", nil, nil},
@@ -285,10 +285,10 @@ var movedClusters = []struct {
 	{"node", "node/actionbatchgate", nil, nil},
 	{"node", "node/launchhook", nil, nil},
 	{"node", "node/runtimeextras", nil, nil},
-	// The delivery evidence repository names and their matching (#35532) moved into node/workspace/deliveryrepo, next
-	// to the Git origins they are matched against; delivery_verify.go keeps the RPCs, the verifier registry and the
-	// checkout checks. The row locks the names they had in the root out of it.
-	{"node", "node/workspace/deliveryrepo", nil, []string{"normalizeDeliveryRepository", "validDeliveryHost",
+	// The delivery evidence repository names and their matching (#35532) first moved into node/workspace/deliveryrepo,
+	// then merged into the neutral internal/repositorywire package; node/localext/delivery_verify.go has the
+	// verifier registry and the checkout checks. The row locks the names they had in the root out of it.
+	{"node", "repositorywire", nil, []string{"normalizeDeliveryRepository", "validDeliveryHost",
 		"deliveryRepoRef", "splitDeliveryRepository", "requestDeliveryRepo", "deliveryOriginMatches"}},
 	{"assistant", "chatsearch", []string{"search_text"}, nil},
 	{"assistant", "assistant/saved", []string{"saved_"}, nil},
@@ -617,10 +617,9 @@ var movedClusters = []struct {
 	// files call, and the root's own part of the writes and links) matches no prefix; the root's integration tests keep
 	// their files' names.
 	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
-	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
-	// the sentences in order. kernel/assembly supplies the Host, failure push and conditional route registration;
-	// health.go keeps the accessor and training-chat read, and health_layer.go the Health module's adapter. Neither
-	// matches the moved prefix; the root's integration tests keep their files' names.
+	// Tell Health (#7891, #14714): the host side of the claimed extension's delivery and the chat pointers.
+	// kernel/assembly supplies the Host; health.go keeps the accessor and training-chat read, and health_layer.go the
+	// Health module's adapter. Neither matches the moved prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
 	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
 	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
@@ -1719,7 +1718,7 @@ var componentNames = []string{"New", "Options"}
 // need a comment on the row explaining why the root symbol stays.
 var autoScanNameSkip = map[string]map[string]bool{
 	"node/agentexec/cursor": {"Launch": true},                                                             // cursor export.go Launch is the ACP launch constructor alias; root managed.go Launch is the managed launch entry
-	"node/localext":         {"Probe": true, "MemoryFile": true},                                          // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct. localext.MemoryFile is the card engine's alias to its unexported shape; root memory.go keeps the manager-facing JSON wire record MemoryFile (frozen node record baseline) and converts at the seam.
+	"node/localext":         {"Probe": true},                                                              // localext.Probe is the catalog probe func (absorbed mcpcatalog); root launcherprobe.go Probe is the launcher probe struct.
 	"node/sessionexec":      {"Admission": true},                                                          // subpkg Admission is the route admission; root node_methods.go Admission is the root request descriptor
 	"hub/updateprogram":     {"AdmitDirectSwitch": true},                                                  // package AdmitDirectSwitch is the home-rooted rule; root AdmitDirectSwitch is the public hubcli entry delegating to it
 	"hub/httpauth":          {"AdminCommand": true, "AdminConfig": true, "Machine": true, "Device": true}, // AdminCommand is the public hubcli CLI wrapper delegating to the package; AdminConfig is the root config alias ~20 test/config sites construct; Machine/Device are pre-existing root core types the moved wire aliases share names with

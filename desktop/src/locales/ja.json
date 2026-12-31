@@ -3,6 +3,7 @@
   "file_play_default": "デフォルトのプレーヤーで再生",
   "file_show_finder": "Finderに表示",
   "file_open_failed": "ファイルを開けませんでした。ファイルを確認して、もう一度お試しください。",
+  "link_copy": "リンクをコピー",
   "welcome": "Persona に接続",
   "welcome_subtitle": "デバイスのペアリングリンクで1ステップサインイン、または Hub アドレスを入力。Persona Link は任意です。",
   "settings_title": "ローカル設定",
@@ -150,5 +151,8 @@
   "err_cert_pin_mismatch_tech": "Hub の TLS 鍵がペアリングリンク内のフィンガープリントと異なります。",
   "err_cert_expired_tech": "Hub の TLS 証明書の有効期限を確認してください。",
   "err_tls_protocol_tech": "通常の HTTP ポートは 18660 です。TLS ではペアリングリンクにある安全なポート（通常 18662）を使ってください。",
-  "err_connection_refused_tech": "Hub のコンピューターで personad が動作し、待ち受けポートに接続できるか確認してください。"
+  "err_connection_refused_tech": "Hub のコンピューターで personad が動作し、待ち受けポートに接続できるか確認してください。",
+  "window_recovery_title": "Persona の画面が一時的に応答しません",
+  "window_recovery_body": "画面が予期せず中断され、自動復旧できませんでした。下のボタンから再読み込みして再開してください。",
+  "window_recovery_reload": "再読み込み"
 }

@@ -393,7 +393,14 @@ internal class SpatialTranscriptMutationsCoordinator(
                     if (currentGenLocked() != ctx.hubGen) return@launchMutation
                     demoSyntheticItems[sessionKey] = kept.toMutableList()
                     state.update { cur ->
-                        cur.copy(itemsBySession = cur.itemsBySession + (sessionKey to kept))
+                        val removedEchoedIds = collectRemovedEchoedClientIds(
+                            previousItems = cur.itemsBySession[sessionKey].orEmpty(),
+                            nextItems = kept,
+                        )
+                        cur.copy(
+                            itemsBySession = cur.itemsBySession + (sessionKey to kept),
+                            optimisticMessages = pruneDeliveredOptimisticMessages(cur.optimisticMessages, sessionKey, removedEchoedIds),
+                        )
                     }
                 }
                 val kind = if (restore == RewindRestore.CodeAndConversation) {
@@ -464,7 +471,14 @@ internal class SpatialTranscriptMutationsCoordinator(
                     val updatedItems = prefix + editedItem
                     demoSyntheticItems[sessionKey] = updatedItems.toMutableList()
                     state.update { cur ->
-                        cur.copy(itemsBySession = cur.itemsBySession + (sessionKey to updatedItems))
+                        val removedEchoedIds = collectRemovedEchoedClientIds(
+                            previousItems = cur.itemsBySession[sessionKey].orEmpty(),
+                            nextItems = updatedItems,
+                        )
+                        cur.copy(
+                            itemsBySession = cur.itemsBySession + (sessionKey to updatedItems),
+                            optimisticMessages = pruneDeliveredOptimisticMessages(cur.optimisticMessages, sessionKey, removedEchoedIds),
+                        )
                     }
                 }
                 finishSuccess(ctx, SpatialTranscriptMutationNoticeKind.EditedMessage)

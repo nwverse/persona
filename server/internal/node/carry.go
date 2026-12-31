@@ -5,10 +5,11 @@ import (
 	"maps"
 	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -36,7 +37,7 @@ type finishedCarry struct {
 	agentRoots    map[string]bool
 	herdrTabMarks map[string]herdrTabMark
 	blockedAt     map[string]time.Time
-	state         atomic.Pointer[stateFile] // the newest connection's, for the limits pending in it
+	state         record.PendingCarry // the newest connection's, for the limits pending in it
 }
 
 // connectionCarry bundles the resident cross-connection carriers; unread is the per-replacement one-shot DTO.
@@ -44,15 +45,16 @@ type connectionCarry struct {
 	bg         *bgCarry
 	finished   *finishedCarry
 	unread     *unreadCarry
-	ownerLines *ownerLineReport
+	ownerLines *ownerlines.Report
 	readonly   *readonlyreport.Registry
 }
 
 func (c *connectionCarry) adopt(n *Node) {
 	n.adoptBgScans(c.bg)
 	n.adoptFinishedTerminals(c.finished)
-	n.ownerLines, n.unread = c.ownerLines, c.unread
-	n.state.adoptPending(&c.finished.state)
+	n.unread = c.unread
+	n.ownerLines.Adopt(c.ownerLines)
+	n.state.AdoptPending(&c.finished.state)
 	if c.readonly != nil {
 		n.readonlyReports.Set(c.readonly)
 	}
@@ -130,15 +132,14 @@ func (n *Node) adoptBgScans(c *bgCarry) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.bgScans = mergeCarryMap(n.bgScans, scans) // the new Node's own scans win
+	n.transcriptMetaCache.Scans().MergeMissing(scans) // the new Node's own scans win
 }
 
 // handOverBgScans leaves n's scans for the next connection's Node, once n's Serve has returned. Something of n still
 // running reads into a map of its own from then on, so a scan is never in two Nodes' maps.
 func (n *Node) handOverBgScans(c *bgCarry) {
 	n.mu.Lock()
-	scans := n.bgScans
-	n.bgScans = map[string]*bgScan{}
+	scans := n.transcriptMetaCache.Scans().Drain()
 	n.mu.Unlock()
 	c.mu.Lock()
 	c.scans = scans // a Node that ends later than the next one began leaves its scans for the one after that

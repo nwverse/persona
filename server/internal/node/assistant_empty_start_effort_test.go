@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,13 +23,13 @@ func TestAssistantSessionsPublishesEffortBeforeTranscriptExists(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(n.home, ".claude"))
 
 	cwd := t.TempDir()
-	n.persistModesIn(id, cwd, proto.ModeBypass, "xhigh")
-	n.persistAssistantSendMetadata(id, "gw", cwd, modelExecution{
+	n.writeModes(id, cwd, proto.ModeBypass, "xhigh", false, false)
+	n.state.RememberSend(id, "gw", cwd, modelExecution{
 		Model:       "claude-opus-5-5[1m]",
 		Effort:      "xhigh",
 		UseEffort:   true,
 		Fingerprint: "fp-xhigh",
-	}, false, false, false)
+	}.sent(), modelhttp.Source{}, nil, false, false, false)
 
 	n.mu.Lock()
 	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "gw", Agent: "claude", Cmd: &exec.Cmd{}, LastActive: time.Now()}))

@@ -8,7 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,10 +31,10 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range homes {
 		home = canonicalCodexHome(home, n.home)
-		if home == "" || seenHomes[folderKey(home)] {
+		if home == "" || seenHomes[codexdesktop.FolderKey(home)] {
 			continue
 		}
-		seenHomes[folderKey(home)] = true
+		seenHomes[codexdesktop.FolderKey(home)] = true
 		if n.codices != nil && !n.codexHomeReadable(home, deadline) {
 			continue
 		}
@@ -73,7 +75,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 			}
 			seenRoots := map[string]bool{}
 			for _, root := range roots {
-				if !filepath.IsAbs(root) || inICloud(root) || n.cwdBlocked(root) {
+				if !filepath.IsAbs(root) || identity.InICloud(root) || n.claudeDirsOwner().CwdBlocked(root) {
 					continue
 				}
 				cwd := filepath.Clean(root)
@@ -81,13 +83,13 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 				if real != "" {
 					cwd = real
 				}
-				if seenRoots[folderKey(cwd)] {
+				if seenRoots[codexdesktop.FolderKey(cwd)] {
 					continue
 				}
-				seenRoots[folderKey(cwd)] = true
+				seenRoots[codexdesktop.FolderKey(cwd)] = true
 				// Saved project identity distinguishes projects sharing a directory. Root-specific row IDs keep
 				// every directory of one project independently selectable.
-				out = append(out, proto.Workspace{ID: projectID + ":" + folderKey(cwd), Source: "codex_app", SourceID: projectID,
+				out = append(out, proto.Workspace{ID: projectID + ":" + codexdesktop.FolderKey(cwd), Source: "codex_app", SourceID: projectID,
 					Title: firstNonEmpty(strings.TrimSpace(p.Name()), filepath.Base(cwd)), Cwd: cwd,
 					ProjectID: projectID, ProjectName: p.Name(), ProjectPath: cwd, Index: i + 1, Online: true, Available: real != ""})
 			}
@@ -108,7 +110,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 			id := desktop.EnvironmentID(dir, environment.AccountID, environment.ID)
 			seenRoots := map[string]bool{}
 			for _, root := range append([]string{environment.Cwd}, environment.AdditionalFolders...) {
-				if !filepath.IsAbs(root) || inICloud(root) || n.cwdBlocked(root) {
+				if !filepath.IsAbs(root) || identity.InICloud(root) || n.claudeDirsOwner().CwdBlocked(root) {
 					continue
 				}
 				cwd := filepath.Clean(root)
@@ -116,7 +118,7 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 				if real != "" {
 					cwd = real
 				}
-				key := folderKey(cwd)
+				key := codexdesktop.FolderKey(cwd)
 				if seenRoots[key] {
 					continue
 				}
@@ -144,10 +146,10 @@ func (n *Node) desktopWorkspaces() ([]proto.Workspace, int, []proto.WorkspaceSou
 				continue
 			}
 			root := claudeDesktopProjectRoot(firstNonEmpty(about.OriginCwd, about.Cwd), projects)
-			if root == "" || inICloud(root) || n.cwdBlocked(root) {
+			if root == "" || identity.InICloud(root) || n.claudeDirsOwner().CwdBlocked(root) {
 				continue
 			}
-			roots[folderKey(root)] = root
+			roots[codexdesktop.FolderKey(root)] = root
 		}
 		keys := make([]string, 0, len(roots))
 		for key := range roots {
@@ -173,7 +175,7 @@ func codexDesktopProjectID(home, id string) string {
 }
 
 func claudeDesktopProjectRoot(cwd string, projects map[string]string) string {
-	if !filepath.IsAbs(cwd) || inICloud(cwd) {
+	if !filepath.IsAbs(cwd) || identity.InICloud(cwd) {
 		return ""
 	}
 	return codexProjectRoot(cwd, projects)
@@ -183,7 +185,7 @@ func claudeDesktopProjectRoot(cwd string, projects map[string]string) string {
 // environments keep their own identities even when several of them use the same directory.
 func claudeDesktopDirectoryProject(root, home string) (id, name string) {
 	rows := []proto.Session{{Agent: "claude", SourceKind: proto.SourceClaudeDesktop, RepoRoot: root}}
-	placeClaudeDesktop(rows, nil, home)
+	desktop.Listing{}.Place(rows, home, physicalRoot)
 	return rows[0].SpaceID, rows[0].SpaceName
 }
 
@@ -198,7 +200,7 @@ func (n *Node) decorateClaudeDesktop(s *proto.Session, index desktop.ClaudeDeskt
 	about, indexed := index.About[s.SessionID]
 	pendingImport := n.pendingClaudeDesktopImport(s.SessionID, index)
 	if !indexed && !pendingImport && s.SourceKind == "" && s.AgentSurface == transcript.SurfaceDesktop && n.state != nil {
-		if st, ok := n.state.get(s.SessionID); ok && st.ConfigDir != "" && st.Launcher != claudeDesktopLauncher {
+		if st, ok := n.state.Get(s.SessionID); ok && st.ConfigDir() != "" && st.Launcher() != claudeDesktopLauncher {
 			// A fork of a Desktop transcript retains the historical entrypoint in its copied lines.
 			s.AgentSurface = ""
 			return
@@ -231,7 +233,7 @@ func (n *Node) decorateClaudeDesktop(s *proto.Session, index desktop.ClaudeDeskt
 	}
 	// Older Desktop entries can lack their original folder. A transcript in an actual
 	// worktree then identifies the repository even if the index only kept a plain directory.
-	if about.OriginCwd == "" && about.Cwd != s.Cwd && filepath.IsAbs(s.Cwd) && !inICloud(s.Cwd) &&
+	if about.OriginCwd == "" && about.Cwd != s.Cwd && filepath.IsAbs(s.Cwd) && !identity.InICloud(s.Cwd) &&
 		!codexhierarchy.RepositoryMarker(root) && codexhierarchy.RepositoryMarker(s.Cwd) {
 		root = claudeDesktopProjectRoot(s.Cwd, projects)
 	}
@@ -259,8 +261,8 @@ func (n *Node) pendingClaudeDesktopImport(id string, index desktop.ClaudeDesktop
 	if !claudeDesktopOpens || n.sessionScope != nil || n.state == nil || index.About[id].Local != "" {
 		return false
 	}
-	st, ok := n.state.get(id)
-	if !ok || st.Launcher != claudeDesktopLauncher {
+	st, ok := n.state.Get(id)
+	if !ok || st.Launcher() != claudeDesktopLauncher {
 		return false
 	}
 	if !index.Named[id] && (index.Deleted[id] || index.DeletedFromEntry[id]) {

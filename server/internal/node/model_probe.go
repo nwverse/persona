@@ -31,7 +31,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	}
 	if proto.IsExternalLauncher(name) {
 		if n.external != nil {
-			if target, ok := n.external.lookup(name); ok {
+			if target, ok := n.external.Lookup(name); ok {
 				for _, candidate := range target.Models {
 					if candidate.ID == model {
 						return "claude", nil
@@ -47,7 +47,7 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	if res, ok := n.runtimeLauncherModelsIn(ctx, name); ok {
 		return res.Agent, nil
 	}
-	if m, managed := n.managedLauncher(name); managed {
+	if m, managed := n.managed.Launcher(name); managed {
 		return m.AgentType(), nil
 	}
 	if _, ok := n.codexLauncher(ctx, name); ok {

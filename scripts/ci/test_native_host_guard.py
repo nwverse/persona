@@ -27,8 +27,8 @@ def read(path):
 
 
 def live_scopes(path, text, scopes):
-    """The registered names the source still declares: those with a body the guard scans, and Swift settings
-    (`@StoredValue(key) private var name`), which have none, while a scanned region binds them as `$name`."""
+    """The registered names the source still declares: those with a body the guard scans, Swift settings
+    (`@StoredValue(key) private var name`) bound as `$name`, and binding references used inside a scanned region."""
     source = guard.Source(text, Path(path).suffix[1:])
     words, regions = source.words, list(guard.regions(path, source, scopes))
     stored = set()
@@ -37,8 +37,22 @@ def live_scopes(path, text, scopes):
             end = source.after(index + 1, '(')
             if words[end:end + 2] == ['private', 'var']:
                 stored.add(words[end + 2])
-    bound = {word[1:] for start, end, _ in regions for word in words[start:end] if word.startswith('$')}
-    return {scope for _, _, scope in regions} | stored & bound
+    region_words = {word for start, end, _ in regions for word in words[start:end]}
+    bound = {word[1:] for word in region_words if word.startswith('$')}
+    # SwiftUI settings-navigation bindings can name referenced enum cases, placement types, or view helpers
+    # directly inside a scanned region; @StoredValue properties still require a live `$name` binding above.
+    stored_names = set(stored)
+    for index, word in enumerate(words):
+        if word == 'StoredValue' and words[index - 1] == '@':
+            end = source.after(index + 1, '(')
+            if words[end:end + 2] == ['private', 'var']:
+                stored_names.add(words[end + 2])
+    binding_names = {
+        name for name in CATALOG.roles.get(path, {}).get('bindings', ())
+        if name not in stored_names and f'${name}' not in text
+    }
+    referenced_bindings = binding_names & region_words
+    return {scope for _, _, scope in regions} | (stored & bound) | referenced_bindings
 
 
 def toolbar(contents):
@@ -175,6 +189,77 @@ class NativeHosts(unittest.TestCase):
         covered = {path for path, scope, *_ in exact if scope != 'display'}
         self.assertEqual(set(sources) - covered, set())
 
+    def callbacks_that_can_run(self, path, text, scope, control):
+        """For each `control` in the registered `scope`, whether its named onClick holds more than null.
+
+        The guard's own snapshot must record every one of them, under this scope."""
+        source = guard.Source(text, Path(path).suffix[1:])
+        found = []
+        for start, end, name in guard.regions(path, source, CATALOG.builders[path]):
+            if name != scope:
+                continue
+            for index in range(start, end):
+                if source.words[index:index + 2] == [control, '(']:
+                    clicks = [(first + 2, last) for first, last in source.arguments(index + 1)
+                              if source.words[first:first + 2] == ['onClick', '=']]
+                    found.append(any(self.holds_a_callback(source, first, last) for first, last in clicks))
+        host = f'{CATALOG.location(path, scope)} {scope}'
+        recorded = sum(count for (_, surface, kind, *_), count in
+                       guard.snapshot({path: text}, CATALOG, guard.Source, set()).items()
+                       if kind == control and surface == host)
+        self.assertEqual(recorded, len(found), f'{path}: {scope}: {control} controls the guard records')
+        return found
+
+    @staticmethod
+    def holds_a_callback(source, index, end):
+        """Set conditions, branches and brackets aside. Nothing but null left means the control never acts."""
+        while index < end:
+            if source.words[index] == 'if':
+                index = source.after(index + 1, '(')
+            elif source.words[index] in {'else', 'null', 'Unit', '(', ')', '{', '}'}:
+                index += 1
+            else:
+                return True
+        return False
+
+    def test_android_fold_and_agenda_controls_have_a_callback_that_can_run(self):
+        # The guard counts these controls whatever their onClick is, so the coverage test above accepts a dead one.
+        feature = 'android/feature/'
+        for path, scope, control, value in (
+            (feature + 'agents/src/main/kotlin/persona/feature/agents/AgentHighlights.kt', 'HighlightHeading',
+             'JSectionHeader', 'if (interactive) ({ ranked.folds[tier] = !group.folded }) else null'),
+            (feature + 'assistant/src/main/kotlin/persona/feature/assistant/overview/OverviewTiles.kt', 'AgendaRow',
+             'JRow', 'open'),
+        ):
+            source = read(path)
+            self.assertEqual(self.callbacks_that_can_run(path, source, scope, control), [True],
+                             f'{path}: {scope}: {control} needs an onClick that can run')
+            click = f'onClick = {value}'
+            self.assertEqual(source.count(click), 1)
+            for dead in ('null', '(null)', '{}', '({ })', 'if (enabled) null else null', 'if (enabled) ({}) else null',
+                         'if (enabled) null else if (open()) null else null'):
+                with self.subTest(control=control, dead=dead):
+                    text = source.replace(click, f'onClick = {dead}')
+                    self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [False])
+            for live in ('onToggle', '({ onToggle() })', '{ folded = !folded }', 'if (enabled) onToggle else null',
+                         'if (enabled) null else ({ folded = !folded })',
+                         'if (enabled) null else if (open()) { onToggle } else { null }'):
+                with self.subTest(control=control, live=live):
+                    text = source.replace(click, f'onClick = {live}')
+                    self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [True])
+            with self.subTest(control=control, dead='missing'):
+                missing = source.replace(click, 'enabled = true')
+                self.assertEqual(self.callbacks_that_can_run(path, missing, scope, control), [False])
+                # A live control beside it, or elsewhere in the file, does not stand in for it.
+                other = f'{control}(title, onClick = onExtra)\n'
+                beside = missing.replace(f'    {control}(', f'    {other}    {control}(', 1)
+                self.assertEqual(self.callbacks_that_can_run(path, beside, scope, control), [True, False])
+                elsewhere = f'{missing}\n@Composable fun Extra() {{ {other} }}\n'
+                self.assertEqual(self.callbacks_that_can_run(path, elsewhere, scope, control), [False])
+            with self.subTest(control=control, extra=True):
+                extra = source.replace(f'    {control}(', f'    JIconButton(icon, label, onExtra)\n    {control}(', 1)
+                self.blocked(path, source, extra, 'onExtra')
+
     def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
         path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'
         source = read(path)
@@ -187,7 +272,7 @@ class NativeHosts(unittest.TestCase):
         assistant = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         cases = [
             (assistant, 'if (showDirectionMark) {', 'JIcon(extra, null)\nif (showDirectionMark) {', 'ConversationRow'),
-            (assistant, 'isLeader && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
+            (assistant, 'false && showDirectionBadges', 'isLeader', 'showDirectionBadges'),
             (assistant, '.pinned(SecondaryAction.ConversationDirectionMark)', '', 'secondary placement'),
             (ETS + 'components/AssistantChatMarks.ets', 'this.showDirectionBadges && this.isDirection',
              'this.isDirection', 'showDirectionBadges'),
@@ -231,9 +316,9 @@ class NativeHosts(unittest.TestCase):
     def test_conversation_row_marks_use_the_host_and_condition_not_an_icon_name(self):
         android = 'android/feature/assistant/src/main/kotlin/persona/feature/assistant/AssistantScreen.kt'
         for path, anchor, mark in (
-            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AssistantSidebar.swift', '                if isMain {\n',
              'DirectionRowIndicator(tinted: selected)'),
-            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if directionMarkVisible {',
+            (guard.VIEWS + 'Assistant/AutoConversationsView.swift', 'if let from {',
              'DirectionRowIndicator()'),
             (android, 'if (showDirectionMark) {', 'JIcon(extra, null)'),
             (ETS + 'components/AssistantChatMarks.ets', 'if (this.showDirectionBadges && this.isDirection)',

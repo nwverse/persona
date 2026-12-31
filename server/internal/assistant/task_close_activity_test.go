@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -17,7 +18,7 @@ import (
 )
 
 func TestTaskReviewRefusesOwnerActivityWithoutSideEffects(t *testing.T) {
-	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
+	for _, verdict := range []string{todobook.ReviewAccepted, todobook.ReviewCancelled} {
 		for _, activity := range []string{"message", "message bus"} {
 			t.Run(verdict+"/"+activity, func(t *testing.T) {
 				s, f := newTaskService(t)
@@ -47,7 +48,7 @@ func TestTaskReviewRefusesOwnerActivityWithoutSideEffects(t *testing.T) {
 					t.Fatalf("missing actionable refusal: %v", err)
 				}
 				after := todoNow(s, todo.ID)
-				if after.DoneAt != nil || after.Supervision.state(after) != before.Supervision.state(before) ||
+				if after.DoneAt != nil || after.Supervision.StateOf(after) != before.Supervision.StateOf(before) ||
 					feedKinds(s, "conv1") != feed || len(f.retires()) != 0 {
 					t.Fatalf("refused review changed the task or its Agent: before %+v, after %+v", before, after)
 				}
@@ -107,13 +108,13 @@ func TestTaskActivitySurvivesRestartAndViewExit(t *testing.T) {
 	ctx := context.Background()
 	ft.s.UserSpoke(ctx, SessionRef{MachineID: "mac", SessionID: "s1"})
 	ft.s.markSeen(ctx, "mac", "s3")
-	ft.s.markSessionRead(ctx, "mac", "s4")
+	ft.s.markSeen(ctx, "mac", "s4")
 	restarted := New(Options{Hub: ft.f, Store: func() Store { return ft.st }, Devices: ft.d, Logf: t.Logf})
 	if why := restarted.sessionActivityReason(ctx, "mac", "s1", time.Now()); why == "" {
 		t.Fatal("a restart lost the recent user message")
 	}
-	restarted.loadSeen(ctx)
-	if restarted.seenAt("mac", "s3").IsZero() {
+	restarted.fleet.list.LoadSeen(ctx, activityHost{restarted})
+	if restarted.fleet.list.SeenAt("mac", "s3").IsZero() {
 		t.Fatal("a restart lost the owner's read receipt")
 	}
 	if why := restarted.sessionActivityReason(ctx, "mac", "s3", time.Now()); why != "" {
@@ -136,12 +137,12 @@ func TestTaskActivitySurvivesRestartAndViewExit(t *testing.T) {
 func TestOwnerActivityDoesNotChangeReadReceipts(t *testing.T) {
 	ft := newFleetTest(t)
 	ctx := context.Background()
-	ft.s.loadSeen(ctx)
-	before := ft.s.seenAt("mac", "s1")
+	ft.s.fleet.list.LoadSeen(ctx, activityHost{ft.s})
+	before := ft.s.fleet.list.SeenAt("mac", "s1")
 	ft.s.UserSpoke(ctx, SessionRef{MachineID: "mac", SessionID: "s1"})
 	setTaskViewer(t, ft.s, "mac", "s1", true)
 	setTaskViewer(t, ft.s, "mac", "s1", false)
-	if after := ft.s.seenAt("mac", "s1"); !after.Equal(before) {
+	if after := ft.s.fleet.list.SeenAt("mac", "s1"); !after.Equal(before) {
 		t.Fatalf("owner input/view exit marked an unread answer seen: %v -> %v", before, after)
 	}
 	if why := ft.s.sessionActivityReason(ctx, "mac", "s1", time.Now()); why == "" {
@@ -282,7 +283,7 @@ func TestAcceptedPlannedTaskStaysClosedWhenOwnerChatsDirectly(t *testing.T) {
 	agentTurn(s, f, proto.StatusIdle, "READY", 0)
 	reportCleanFindings(t, s, todo)
 	reviewed := make(chan error, 1)
-	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": reviewAccepted, "note": "Disposable lifecycle probe", "checks": completeReviewChecks(todo)})
+	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": todobook.ReviewAccepted, "note": "Disposable lifecycle probe", "checks": completeReviewChecks(todo)})
 	go func() {
 		_, err := s.runTool(context.Background(), "server", "conv1", "task_review", raw)
 		reviewed <- err

@@ -14,8 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -58,7 +61,7 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 	case "usage.report":
 		n.runtimeUsageReport(h, params, time.Now())
 	case "usage.windows":
-		n.runtimeUsageWindows(h, params, time.Now())
+		n.quotaWindows().AcceptRuntimeReport(n.usageRuntimeReport(h), params, time.Now())
 	case proto.EventModeSet:
 		var e proto.ModeSetEvent
 		if json.Unmarshal(params, &e) == nil && n.runtimes.owns(h, e.SessionID) {
@@ -76,8 +79,8 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 				}
 				return
 			}
-			if h.agent() == agyAgent {
-				return
+			if h.traits().plansHere {
+				return // no approved plan asked for it: the node keeps this agent's mode itself
 			}
 			if n.peer != nil {
 				_ = n.peer.Notify(proto.EventModeSet, params)
@@ -108,7 +111,9 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		if p.ToSeq != nil {
 			last = max(last, *p.ToSeq)
 		}
-		n.runtimes.pushed(p.SessionID, last, p.History, p.FromSeq != nil && *p.FromSeq == 0)
+		if !n.runtimes.acceptItems(n.hubWatches(), h, p.SessionID, pushGen, last, p.History, p.FromSeq != nil && *p.FromSeq == 0) {
+			return
+		}
 		n.runtimeUserInputsFlights.invalidate(p.SessionID)
 		if n.peer != nil {
 			scopeKey := n.runtimeTrackKey(h, pushGen, p.SessionID)
@@ -147,14 +152,14 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		// hub watches is told: a chat nobody has open gets no full text. Its turns' presence above is kept either way.
 		// The companion can end already published text after unwatch or after the switch turns off. Forward the empty
 		// boundary so the hub clears its retained text before a later subscription.
-		if h.agent() == agyAgent && p.Text != "" && (n.live.agyOff.Load() || !n.runtimes.watchedOn(h, p.SessionID)) {
+		if p.Text != "" && h.runs().keepsText(n, h, p.SessionID) {
 			return
 		}
-		n.deltaMu.Lock()
+		n.deltaOrder.Lock()
 		if n.runtimes.ownsAtGen(h, p.SessionID, deltaGen) {
 			_ = n.peer.Notify("session.delta", params)
 		}
-		n.deltaMu.Unlock()
+		n.deltaOrder.Unlock()
 	case "session.live":
 		n.runtimeLiveEvent(h, params)
 	case "interaction.cancel":
@@ -197,7 +202,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 	noSendReason := label + " 没有开放从手机发消息"
 	_, engine := engineRuntimes[rt]
 	ownWorkspaces := engine && caps.Workspaces && !daemon
-	hostRuntime := rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3codeRuntimeID || (rt == orcaRuntimeID && !daemon)
+	hostRuntime := rt == paseoRuntimeID || rt == cindyRuntimeID || rt == t3code.RuntimeID || (rt == orcaRuntimeID && !daemon)
 	panes := map[string]string{}
 	defer func() {
 		h.mu.Lock()
@@ -220,8 +225,8 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 			if n == nil || n.state == nil {
 				return "", false
 			}
-			state, ok := n.state.personaStart(id)
-			return state.Launcher, ok
+			state, ok := n.state.PersonaStart(id)
+			return state.Launcher(), ok
 		},
 		n.runtimeQuotaScope, preview, snippet,
 		maxRuntimeSubagents, maxRuntimeBackground, agyBackgroundEndedLimit,
@@ -229,16 +234,38 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 	)
 }
 
-// runtimeWatch asks a runtime to push a session's new items, from since on; for a session whose conversation is a
-// transcript here (transcript: true), only its live text. The caller owns the registered attempt and handles an error;
-// success leaves its registration untouched.
-func (n *Node) runtimeWatch(h *runtimeConn, id string, since int) error {
+// hubWatches is the book of watched sessions of n's own hub connection, nil (an ended book) once another connection is
+// served or n's has ended: what n still runs then must not touch the next one's watches.
+func (n *Node) hubWatches() *runtimereg.Watches {
+	book := n.runtimes.watches.Load() // before the look at the binding: attach binds first, then renews the book
+	if rh := n.runtimeHost; rh != nil && rh.hub.Load() != runtimeEndpoint(n) {
+		return nil
+	}
+	return book
+}
+
+// acceptItems moves the cursor of session id to the end of a push from h, made while h answered for id under profile
+// generation gen. False, and nothing moved, when h does no longer: the push is another connection's past.
+func (b *runtimeRegistry) acceptItems(book *runtimereg.Watches, h *runtimeConn, id string, gen uint64, seq int, history string, reset bool) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if now, ok := b.ownsGenLocked(h, id); !ok || now != gen {
+		return false
+	}
+	book.Advance(id, seq, history, reset)
+	return true
+}
+
+// runtimeWatch makes attempt: it asks h to push session id's new items; for a session whose conversation is a
+// transcript here (transcript: true), only its live text. An attempt that no longer counts is not made.
+func (n *Node) runtimeWatch(h *runtimeConn, id string, attempt runtimereg.Attempt) {
+	since, history, ok := attempt.Request()
+	if !ok {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), runtimeCallTimeout)
 	defer cancel()
 	params := map[string]any{"session_id": id, "since_seq": since}
-	n.runtimes.mu.Lock()
-	history := n.runtimes.lastHistory[id]
-	n.runtimes.mu.Unlock()
 	if history != "" {
 		params["history"] = history
 	}
@@ -246,10 +273,9 @@ func (n *Node) runtimeWatch(h *runtimeConn, id string, since int) error {
 		params["since_seq"], params["transcript"] = 0, true
 	}
 	if err := h.peer.Call(ctx, "session.watch", params, nil); err != nil {
+		attempt.Failed()
 		n.logger.Printf("runtime %s: watch %s: %v", h.id(), id, err)
-		return err
 	}
-	return nil
 }
 
 // runtimeAsk forwards a runtime's question / plan / permission to the phone and returns the answer; {dismiss: true}
@@ -287,11 +313,11 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	}
 	s, hasRow := h.row(ix.SessionID)
 	assistantSid, isAsstSession, s, hasRow, _ := runtimeextras.ResolveAskAssistantContext(ix.SessionID, s, hasRow, n.state != nil, runtimeIDRe.MatchString, h.row, n.isAssistantSession)
-	var st sessionState
+	var st record.View
 	if n.state != nil {
-		st, _ = n.state.get(assistantSid)
+		st, _ = n.state.Get(assistantSid)
 	}
-	sessionCwd, execCwd, rawCwd := runtimeextras.ResolveAskCwd(s.Cwd, st.Cwd, ix.Cwd, n.home)
+	sessionCwd, execCwd, rawCwd := runtimeextras.ResolveAskCwd(s.Cwd, st.Cwd(), ix.Cwd, n.home)
 	if n.runtimeSessionBlocked(ix.SessionID, "") ||
 		(rawCwd != "" && n.runtimeSessionBlocked(ix.SessionID, rawCwd)) ||
 		(execCwd != "" && execCwd != rawCwd && n.runtimeSessionBlocked(ix.SessionID, execCwd)) {
@@ -320,9 +346,10 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// ("Allow" / "Deny", its reason, "Always allow" only with an always_label it gives), not as Claude's, whose "Always allow for this session" a
 	// runtime cannot keep. A runtime hosting Claude Code (agent "claude") gets Claude's card.
 	h.mu.Lock()
-	helloAgent, helloName := h.hello.Agent, h.hello.Name
+	helloAgent, helloName, instance := h.hello.Agent, h.hello.Name, h.hello.Instance
 	h.mu.Unlock()
-	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, hasRow, s)
+	ofBots := instance != "" && instance == n.runtimeHost.orcaBridgeInstance()
+	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, ofBots, hasRow, s)
 	ix = runtimeextras.SanitizeAskInteraction(ix, isAsstSession, sessionCwd, execCwd)
 	// "Always allow for this session" kept by the hub for a runtime's permission card (#3974): what it grants is the node's word, never
 	// the runtime's. Only for a runtime that asked for it in its hello (caps.keep_always), never in a space or on a card with fields.
@@ -330,12 +357,12 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// file tools, inspected non-inbox Bash, or tool:<name>); non-assistant cards that already carry a native always_label keep their
 	// native rule without widening. Other keep_always runtimes (e.g. DSH) keep always_label-gated runtime:<rt>:tool:<tool> keys.
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
-		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
+		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.gateOwner().Existing().SpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
 	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(timeoutSeconds, nodeclient.HookTimeout, ix.TerminalOnly))
 	// Task boundary constraints deny before the read-only allowlist can early-allow a tool the task forbids.
 	if (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) && (n.hasSessionBoundaryConstraints(ix.SessionID) || assistantSid != "" && n.hasSessionBoundaryConstraints(assistantSid)) {
-		if res, denied := n.runtimeBoundaryDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd); denied {
+		if res, denied := n.runtimeBoundaryDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd()), st.Cwd()); denied {
 			return res, nil
 		}
 	}
@@ -399,7 +426,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	if err != nil || roRechecked {
 		return res, err
 	}
-	if ix.Kind == proto.IxPlan && h.agent() == agyAgent && !h.isDaemon() && !strings.Contains(ix.SessionID, subagentSep) {
+	if ix.Kind == proto.IxPlan && h.traits().plansHere && !h.isDaemon() && !strings.Contains(ix.SessionID, subagentSep) {
 		if isGuest, _, _, _, _ := n.guestSessionInfo(ix.SessionID, cmp.Or(sessionCwd, ix.Cwd)); isGuest {
 			h.clearPendingPlanMode(ix.SessionID)
 			return proto.Resolution{Dismiss: true}, nil
@@ -429,18 +456,18 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 // during the decision invalidates the stale answer. allowOSSandbox is entry-only: a late approval predating the bind
 // passes false, preventing post-bind sandbox evidence from laundering a stale command.
 func (n *Node) runtimeAskReadonly(ctx context.Context, h *runtimeConn, ix proto.Interaction, assistantSid, execCwd, sessionCwd string, interactionEnforceReadonly bool, allowOSSandbox bool) (proto.Resolution, bool, error) {
-	st, _ := n.state.get(ix.SessionID)
+	st, _ := n.state.Get(ix.SessionID)
 	roIDs := n.readonlySessionIDs(h, ix.SessionID)
 	pending, enforcedRT, persistedOSSandbox, boundDispatchReadonly, roCwd, bindingConflict := n.runtimes.readonlySnapshot(roIDs, n.readonlyBindingForSessionIDs)
 	_, trustedSandbox, _, _, trustedConflict := n.readonlyBindingForSessionIDs(n.trustedSandboxSessionIDs(ix.SessionID)...)
-	familyEnforced := h.agent() == agyAgent || h.externalEnforcedReadonlyRuntime()
-	pendingGate, readOnlyInteraction, osSandboxed := runtimeextras.AskReadonlyGate(ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan, pending, bindingConflict, enforcedRT, h.agent(), h.id(), interactionEnforceReadonly, n.isDispatchReadonly(ix.SessionID), boundDispatchReadonly || n.isDispatchReadonly(assistantSid), familyEnforced, allowOSSandbox && persistedOSSandbox && trustedSandbox && !trustedConflict, h.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, cmp.Or(st.Launcher, n.readonlyLauncherForIDs(roIDs))))
+	familyEnforced := h.enforcesReadonly()
+	pendingGate, readOnlyInteraction, osSandboxed := runtimeextras.AskReadonlyGate(ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan, pending, bindingConflict, enforcedRT, h.agent(), h.id(), interactionEnforceReadonly, n.isDispatchReadonly(ix.SessionID), boundDispatchReadonly || n.isDispatchReadonly(assistantSid), familyEnforced, allowOSSandbox && persistedOSSandbox && trustedSandbox && !trustedConflict, h.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, cmp.Or(st.Launcher(), n.readonlyLauncherForIDs(roIDs))))
 	if pendingGate {
-		res, err := n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, sessionCwd, roCwd), st.Cwd, false)
+		res, err := n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, sessionCwd, roCwd), st.Cwd(), false)
 		return res, true, err
 	}
 	if readOnlyInteraction {
-		res, err := n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, sessionCwd, roCwd), st.Cwd, osSandboxed)
+		res, err := n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, sessionCwd, roCwd), st.Cwd(), osSandboxed)
 		return res, true, err
 	}
 	return proto.Resolution{}, false, nil
@@ -458,7 +485,7 @@ func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 
 // applyAgyPlanApprovedMode persists only the exact approved mode (or allowed auto->bypass fallback) after plan approval.
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {
-	if h == nil || h.agent() != agyAgent || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) {
+	if h == nil || !h.traits().plansHere || h.isDaemon() || id == "" || strings.Contains(id, subagentSep) {
 		return false
 	}
 	if n.isReadonlyProtected(h, id) {
@@ -482,22 +509,14 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendi
 			if assistant {
 				n.setRuntimeModeAck(id, h, applied) // the runtime reported it applies the approved plan's mode (#25843)
 				n.noteModes(id, applied, "")
-				n.persistModes(id, applied, "", true)
+				n.writeModes(id, "", applied, "", true, false)
 				n.setAutoDegraded(id, degraded)
 				committed = true
 				return
 			}
 			blocked := false
 			if n.state != nil {
-				n.state.update(id, func(st *sessionState) bool {
-					nextMode, nextDegraded, changed, roBlocked := runtimeextras.AgyPlanModeTransition(st.DispatchReadonly, st.EnforceReadonlyRuntime != "", st.AppMode, st.AutoDegraded, applied, degraded)
-					blocked = roBlocked
-					if !changed {
-						return false
-					}
-					st.AppMode, st.AutoDegraded = nextMode, nextDegraded
-					return true
-				})
+				blocked = n.state.ConfirmRuntimeMode(id, applied, degraded)
 			}
 			if blocked {
 				n.setRuntimeModeAck(id, h, "")
@@ -520,18 +539,18 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendi
 
 func (n *Node) runtimeBoundaryDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string) (proto.Resolution, bool) {
 	return runtimeextras.BoundaryDecision(ctx, n.sessionBoundaryConstraints(sid), n.home, stCwd, cwd, ix,
-		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.dir, identity.DataDir(n.home))
+		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }), n.workRoots.StateAndWorkDirs(n.home, n.dir)...)
 }
 
 func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string, osSandboxed bool) (proto.Resolution, error) {
 	return runtimeextras.DispatchReadonlyDecision(ctx, ix, cwd,
-		[]string{n.dir, identity.DataDir(n.home)}, osSandboxed,
+		n.workRoots.StateAndWorkDirs(n.home, n.dir), osSandboxed,
 		n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd }))
 }
 
 // runtimeAssistantCommandGate runs a local assistant_environment runtime's Bash command through Persona's shared
 // Lark/command gate (larkCheck) before ordinary permission prompting: classified reads auto-allow, writes confirm on
-// the phone and issue one-use gateProxy grants, and configured or exfiltration rules deny. Truncated or empty commands
+// the phone and issue one-use gate proxy grants, and configured or exfiltration rules deny. Truncated or empty commands
 // fail closed to ordinary confirmation. Non-gated commands auto-allow only for non-guest sessions in bypass mode;
 // guest sessions still enforce gate deny rules and explicit card confirmations, but never auto-allow.
 func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interaction, session, sessionCwd, execCwd string, hasRow bool, s proto.Session, requestMode string) (any, bool, error) {
@@ -548,7 +567,7 @@ func (n *Node) runtimeAssistantCommandGate(ctx context.Context, ix proto.Interac
 		return nil, false, nil
 	}
 	if runtimeextras.GateInSpace(sessionCwd, hasRow, s) {
-		n.gates().markSpace(session)
+		n.gates().MarkSpace(session)
 	}
 	gateCwd := runtimeextras.GateCommandCwd(execCwd, n.home)
 	gateIx := runtimeextras.BashGateInteraction(ix, session)
@@ -596,7 +615,7 @@ func (n *Node) runtimeAlwaysKeys(h *runtimeConn, rt string, ix *proto.Interactio
 	return runtimeextras.RuntimeAlwaysKeys(ix, rt, cursor.ECursorACPRuntimeID, assistantSid, origin, n.home, inSpace, isAsstSession, keepAlways, remoteCap, h.remoteAgent(), h.assistantEnvironment(), origin == originInbox, func(id, cwd string) bool {
 		isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
 		return isGuest
-	}, n.isRemoteSession, runtimeextras.IsTruncatedCommandNote, func(input json.RawMessage) string {
+	}, n.isRemoteRuntimeSession, runtimeextras.IsTruncatedCommandNote, func(input json.RawMessage) string {
 		return runtimeextras.FileRuleScope(input, n.home, runtimeextras.IsTruncatedCommandNote, realPath)
 	}, func(toolName string, input json.RawMessage, cwd, home, origin string) []string {
 		return cursor.ECursorACPAlwaysKeys(toolName, input, cwd, home, origin)

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,7 +64,7 @@ func setSupervisionModeQuietly(t *testing.T, s *Service, mode string) {
 func queuedSupervise(s *Service, to string) (n int, withdrawn int) {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	for _, m := range s.relays.st.Queue[to] {
+	for _, m := range queueIn(s.relays.st.Queue, to) {
 		if m.Tool == superviseTool {
 			n++
 			if m.Withdrawn {
@@ -138,7 +140,7 @@ func TestAutoSupervisionOffGathersAndSchedulesNothing(t *testing.T) {
 		putAutoSupervision(t, s, false)
 		before := len(f.notices())
 		s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "off-1", Minutes: 50})
-		s.queueSignal(superviseSignal{Todo: todo.ID, Kind: sigUnjudged, Key: "off-2"})
+		s.queueSignal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Key: "off-2"})
 		s.restoreDigest([]superviseSignal{{Todo: todo.ID, Kind: sigInterrupted, Key: "off-3"}}, time.Now(), time.Time{})
 		checkWithdrawnSignals(t, s, "gathered while off: memory=%d durable=%d timer=%v")
 		time.Sleep(4 * shortSuperviseTimings.every) // sleep-ok: a negative check, nothing must go out over a window several digest ticks long; there is no event to wait for
@@ -276,13 +278,13 @@ func TestAutoSupervisionOffRaceBeforeQueueingIsSuppressed(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Queue race")
 	var before relayMsg
 	s.relays.mu.Lock()
-	before = s.relays.st.Queue["conv1"][0]
+	before = queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.mu.Unlock()
 	setAutoSupervisionQuietly(t, s, false)
 	g := superviseSignal{Todo: tasks[0].ID, Kind: sigStalled, Key: "late", Minutes: 50}
 	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}), "a suppressed digest reported as queued")
 	s.relays.mu.Lock()
-	queue := append([]relayMsg(nil), s.relays.st.Queue["conv1"]...)
+	queue := append([]relayMsg(nil), queueIn(s.relays.st.Queue, "conv1")...)
 	s.relays.mu.Unlock()
 	failSupervisionIf(t, len(queue) != 1 || queue[0].Text != before.Text || queue[0].Signals != before.Signals, "the queue changed while off: %d message(s)", len(queue))
 	_, sendErr := s.queueRelayDurable("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "x", At: time.Now().UTC()})
@@ -320,7 +322,7 @@ func TestAutoSupervisionOffMarksTheInFlightHeadWithdrawn(t *testing.T) {
 	n, withdrawn := queuedSupervise(s, "conv1")
 	failSupervisionIf(t, n != 1 || withdrawn != 1, "the in-flight head: %d queued, %d withdrawn", n, withdrawn)
 	s.relays.mu.Lock()
-	head := s.relays.st.Queue["conv1"][0]
+	head := queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.sending.Release("conv1")
 	s.relays.mu.Unlock()
 	got, structured := decodeDigestSignals(head.Signals)
@@ -355,7 +357,7 @@ func TestAutoSupervisionOffRestartDoesNotResend(t *testing.T) {
 	hub.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 	again.relays.mu.Lock()
 	loaded := again.relayLocked(ctx)
-	queuedOnDisk := len(again.relays.st.Queue["conv1"])
+	queuedOnDisk := len(queueIn(again.relays.st.Queue, "conv1"))
 	again.relays.mu.Unlock()
 	failSupervisionIf(t, !loaded || queuedOnDisk != 1, "fixture: the saved queue holds %d message(s) (loaded=%v)", queuedOnDisk, loaded)
 	drainQueuedDigest(t, again, hub)
@@ -363,7 +365,7 @@ func TestAutoSupervisionOffRestartDoesNotResend(t *testing.T) {
 	var saved relayState
 	_, err = st.Setting(ctx, relayKey, &saved)
 	requireSupervisionOK(t, err)
-	failSupervisionIf(t, len(saved.Queue["conv1"]) != 0 || len(saved.SupervisePending) != 0, "the saved queue still holds %d message(s), %d gathered signal(s)", len(saved.Queue["conv1"]), len(saved.SupervisePending))
+	failSupervisionIf(t, len(queueIn(saved.Queue, "conv1")) != 0 || len(saved.SupervisePending) != 0, "the saved queue still holds %d message(s), %d gathered signal(s)", len(queueIn(saved.Queue, "conv1")), len(saved.SupervisePending))
 
 	// The watch's tick applies a switch that was left off, with a queue the drain has not reached.
 	third, hub3 := newQuietServiceOn(t, &memStore{})
@@ -456,7 +458,7 @@ func TestAutoSupervisionOffKeepsLedgerReviewAndApprovals(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, "做完了，PR https://github.com/o/r/pull/901 已合并", 0)
 	waitFor(t, "the ledger moving to review", func() bool {
 		v := todoNow(s, todo.ID).Supervision
-		return v != nil && v.State == reviewPending
+		return v != nil && v.State == todobook.ReviewPending
 	})
 	time.Sleep(3 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
 	n := f.notices()
@@ -592,8 +594,8 @@ func TestSupervisionModeOfFallsBackToTheSwitch(t *testing.T) {
 // the routine checks while a task runs do not. all sends every one and off none.
 func TestSupervisionSignalAllowedByMode(t *testing.T) {
 	outcomes := []superviseSignal{
-		{Kind: sigReview}, {Kind: sigHandoffResult}, {Kind: sigParentCloseout}, {Kind: sigPRMerged}, {Kind: sigIdle},
-		{Kind: sigUnjudged}, {Kind: sigFailed}, {Kind: sigInterrupted}, {Kind: sigTimedOut}, {Kind: sigAllStopped},
+		{Kind: supervisequeue.SigReview}, {Kind: sigHandoffResult}, {Kind: sigParentCloseout}, {Kind: sigPRMerged}, {Kind: sigIdle},
+		{Kind: supervisequeue.SigUnjudged}, {Kind: sigFailed}, {Kind: sigInterrupted}, {Kind: sigTimedOut}, {Kind: sigAllStopped},
 		{Kind: sigOrphaned}, {Kind: sigRecovered}, {Kind: sigNeedsYou}, {Kind: sigAsk}, {Kind: sigDecide},
 		{Kind: sigEscalated}, {Kind: sigDecisionReply}, {Kind: sigUndecidable}, {Kind: sigDeliveryHold},
 		{Kind: sigOwnerCannot}, {Kind: sigCardlessWait}, {Kind: sigNeedsUserExternalInfo}, {Kind: sigParkDecided},
@@ -618,7 +620,7 @@ func TestSupervisionSignalAllowedByMode(t *testing.T) {
 		checkSupervisionIf(t, !supervisionSignalAllowed(supervisionModeAll, g) || supervisionSignalAllowed(supervisionModeOff, g), "%s/%s: all must send it and off must not", g.Kind, g.Report)
 	}
 	// A message is judged by what it carries: one outcome among routine checks is enough; legacy text is sent unless off.
-	mixed := []superviseSignal{{Kind: sigStalled}, {Kind: sigReview}}
+	mixed := []superviseSignal{{Kind: sigStalled}, {Kind: supervisequeue.SigReview}}
 	failSupervisionIf(t, !supervisionSignalsAllowed(supervisionModeOutcomes, mixed) || supervisionSignalsAllowed(supervisionModeOutcomes, routine), "outcomes judged a message by the wrong member")
 	routineMsg := relayMsg{Tool: superviseTool, Text: "x", Signals: encodeDigestSignals(routine)}
 	legacy := relayMsg{Tool: superviseTool, Text: "queued before signals"}
@@ -695,10 +697,10 @@ func queueRoutineOnly(t *testing.T, s *Service, to string, g superviseSignal) {
 	defer s.relays.mu.Unlock()
 	failSupervisionIf(t, !s.relayLocked(context.Background()), "the relay queue cannot be read")
 	if s.relays.st.Queue == nil {
-		s.relays.st.Queue = map[string][]relayMsg{}
+		s.relays.st.Queue = queuesIn(map[string][]relayMsg{})
 	}
-	s.relays.st.Queue[to] = append(s.relays.st.Queue[to], relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool,
-		Text: "routine only", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now().UTC()})
+	setQueueIn(&s.relays.st.Queue, to, append(queueIn(s.relays.st.Queue, to), relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool,
+		Text: "routine only", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now().UTC()}))
 	requireSupervisionOK(t, s.saveRelayLocked())
 }
 
@@ -709,7 +711,7 @@ func TestAutoSupervisionAllToOutcomesWithdrawsOnlyRoutine(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Outcome example") // conv1 waits with an interrupted + unjudged digest
 	todo := tasks[0]
 	s.signal(superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "w-stalled", Minutes: 50})
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "w-review"})
+	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "w-review"})
 	s.updateSupervisePending(func(p map[string]superviseSignal) {
 		g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: "w-estimate"}
 		p[g.id()] = g
@@ -727,18 +729,18 @@ func TestAutoSupervisionAllToOutcomesWithdrawsOnlyRoutine(t *testing.T) {
 	putSupervisionMode(t, s, "outcomes")
 	s.supervise.mu.Lock()
 	_, stalled := s.supervise.pending[todo.ID+"|"+sigStalled]
-	_, review := s.supervise.pending[todo.ID+"|"+sigReview]
+	_, review := s.supervise.pending[todo.ID+"|"+supervisequeue.SigReview]
 	_, indexed := s.supervise.queued["conv2"]
 	s.supervise.mu.Unlock()
 	failSupervisionIf(t, stalled || !review, "memory after outcomes: stalled=%v review=%v", stalled, review)
 	s.relays.mu.Lock()
 	durable := maps.Clone(s.relays.st.SupervisePending)
-	conv2 := len(s.relays.st.Queue["conv2"])
+	conv2 := len(queueIn(s.relays.st.Queue, "conv2"))
 	s.relays.mu.Unlock()
 	for id, g := range durable {
 		checkSupervisionIf(t, !supervisionSignalAllowed(supervisionModeOutcomes, g), "the durable outbox kept the routine %s", id)
 	}
-	_, survived := durable[todo.ID+"|"+sigReview]
+	_, survived := durable[todo.ID+"|"+supervisequeue.SigReview]
 	failSupervisionIf(t, !survived, "the durable outbox lost the review")
 	failSupervisionIf(t, conv2 != 0 || indexed, "the routine-only message stayed: queued=%d indexed=%v", conv2, indexed)
 	queued, withdrawn := queuedSupervise(s, "conv1")
@@ -768,17 +770,17 @@ func TestAutoSupervisionOutcomesKeepsMixedAndMarksInFlightRoutine(t *testing.T) 
 	s, _, tasks := queuedDigestFixture(t, "Mixed example")
 	todo := tasks[0]
 	s.relays.mu.Lock()
-	head := s.relays.st.Queue["conv1"][0]
+	head := queueIn(s.relays.st.Queue, "conv1")[0]
 	signals, _ := decodeDigestSignals(head.Signals)
 	head.Signals = encodeDigestSignals(append(signals, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "m-stalled"}))
-	s.relays.st.Queue["conv1"][0] = head
+	queueIn(s.relays.st.Queue, "conv1")[0] = head
 	markSending(&s.relays, "conv3")
 	s.relays.mu.Unlock()
 	queueRoutineOnly(t, s, "conv3", superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "m-inflight"})
 	putSupervisionMode(t, s, "outcomes")
 	s.relays.mu.Lock()
-	mixed := s.relays.st.Queue["conv1"]
-	inflight := s.relays.st.Queue["conv3"]
+	mixed := queueIn(s.relays.st.Queue, "conv1")
+	inflight := queueIn(s.relays.st.Queue, "conv3")
 	s.relays.sending.Release("conv3")
 	s.relays.mu.Unlock()
 	failSupervisionIf(t, len(mixed) != 1 || mixed[0].Withdrawn || mixed[0].Signals != head.Signals, "the mixed message changed: %+v", mixed)
@@ -791,7 +793,7 @@ func TestAutoSupervisionOutcomesKeepsMixedAndMarksInFlightRoutine(t *testing.T) 
 func TestAutoSupervisionOutcomesToOffWithdrawsEverything(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Off after outcomes")
 	putSupervisionMode(t, s, "outcomes")
-	s.signal(superviseSignal{Todo: tasks[0].ID, Kind: sigReview, Key: "x-review"})
+	s.signal(superviseSignal{Todo: tasks[0].ID, Kind: supervisequeue.SigReview, Key: "x-review"})
 	mem, _, _ := gatheredSignals(s)
 	failSupervisionIf(t, mem != 1, "fixture: memory=%d", mem)
 	queued := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking, Queued: []string{"督办消息"}}
@@ -854,7 +856,7 @@ func TestAutoSupervisionOutcomesLeaderRouting(t *testing.T) {
 	s.escalateLeaderMessage(lead, routine, routine, nil, "text", false, nil) // returns at once
 	got := f.callCount() - calls
 	failSupervisionIf(t, got != 0, "%d node call(s) for a routine leader message", got)
-	outcome := []superviseSignal{{Todo: todo.ID, Kind: sigReview, Key: "l-review"}}
+	outcome := []superviseSignal{{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "l-review"}}
 	sendErr = s.sendToLeaderNow(context.Background(), lead, "text", outcome)
 	failSupervisionIf(t, relaySuppressed(sendErr), "sendToLeaderNow(outcome) suppressed")
 	failSupervisionIf(t, f.callCount() == calls, "an outcome leader message was not sent")

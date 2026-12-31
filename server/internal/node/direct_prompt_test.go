@@ -11,6 +11,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -84,7 +86,7 @@ func TestDirectPromptMainBuiltinTools(t *testing.T) {
 	if round := n.claudeAssistantMCPAndToolsWith("main", cwd, "round", true); argAfter(round, "--tools") != claudeShellBuiltins(runtime.GOOS, roundBuiltinTools) {
 		t.Errorf("a supervision round got %q", argAfter(round, "--tools"))
 	}
-	n.state.put("inbox", sessionState{Origin: originInbox, OriginKnown: true})
+	recordtest.Put(n.state, "inbox", recordtest.Row{Origin: originInbox, OriginKnown: true})
 	if inbox := n.claudeAssistantMCPAndToolsWith("inbox", cwd, "", true); argAfter(inbox, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantInboxBuiltinTools) {
 		t.Errorf("an Inbox conversation got %q", argAfter(inbox, "--tools"))
 	}
@@ -189,13 +191,13 @@ func TestDirectPromptDynamicCommandNameStillAsks(t *testing.T) {
 		return spaceDir
 	}
 	inRemote := func(n *Node, _ string) string {
-		n.gates().markRemote(testThread)
+		n.gates().MarkRemote(testThread)
 		return ""
 	}
 	asGuest := func(n *Node, _ string) string {
-		st, _ := n.state.get(testThread)
+		st, _ := recordtest.Get(n.state, testThread)
 		st.Guest = []string{"kb_search"}
-		n.state.put(testThread, st)
+		recordtest.Put(n.state, testThread, st)
 		return ""
 	}
 	for _, tc := range []struct {
@@ -282,28 +284,28 @@ func TestDirectSessionChecksProcAndDirectory(t *testing.T) {
 // directDynamicName itself: each condition that keeps the card holds on its own.
 func TestDirectDynamicNameConditions(t *testing.T) {
 	cfg := proto.AssistantLark{Gates: []proto.CommandGate{{Command: "ol"}}}
-	base := larkVerdict{Other: true, Dynamic: true}
+	base := larkgate.LarkVerdict{Other: true, Dynamic: true}
 	if !directDynamicName(cfg, base, `$TOOL --summary`, false) {
 		t.Fatal("a bare dynamic program name was not let through")
 	}
 	for name, tc := range map[string]struct {
-		v    larkVerdict
+		v    larkgate.LarkVerdict
 		cmd  string
 		held bool
 	}{
 		"held":               {base, `$TOOL --summary`, true},
-		"not dynamic":        {larkVerdict{Other: true}, `$TOOL --summary`, false},
-		"executable env":     {larkVerdict{Other: true, Dynamic: true, ExecutableEnv: true}, `$TOOL --summary`, false},
-		"unsure":             {larkVerdict{Other: true, Dynamic: true, Unsure: true}, `$TOOL --summary`, false},
-		"unparsed":           {larkVerdict{Other: true, Dynamic: true, Unparsed: true}, `$TOOL --summary`, false},
-		"cli write":          {larkVerdict{Other: true, Dynamic: true, CliWrite: true}, `$TOOL --summary`, false},
-		"suspect send":       {larkVerdict{Other: true, Dynamic: true, SuspectOutbound: true}, `$TOOL --summary`, false},
-		"gated call":         {larkVerdict{Other: true, Dynamic: true, Calls: []larkCall{{}}}, `$TOOL --summary`, false},
-		"unread gate":        {larkVerdict{Other: true, Dynamic: true, Unread: []int{0}}, `$TOOL --summary`, false},
-		"mentions gate":      {larkVerdict{Other: true, Dynamic: true, NonCallMentionsGateOrCLI: true}, `$TOOL --summary`, false},
+		"not dynamic":        {larkgate.LarkVerdict{Other: true}, `$TOOL --summary`, false},
+		"executable env":     {larkgate.LarkVerdict{Other: true, Dynamic: true, ExecutableEnv: true}, `$TOOL --summary`, false},
+		"unsure":             {larkgate.LarkVerdict{Other: true, Dynamic: true, Unsure: true}, `$TOOL --summary`, false},
+		"unparsed":           {larkgate.LarkVerdict{Other: true, Dynamic: true, Unparsed: true}, `$TOOL --summary`, false},
+		"cli write":          {larkgate.LarkVerdict{Other: true, Dynamic: true, CliWrite: true}, `$TOOL --summary`, false},
+		"suspect send":       {larkgate.LarkVerdict{Other: true, Dynamic: true, SuspectOutbound: true}, `$TOOL --summary`, false},
+		"gated call":         {larkgate.LarkVerdict{Other: true, Dynamic: true, Calls: []larkgate.LarkCall{{}}}, `$TOOL --summary`, false},
+		"unread gate":        {larkgate.LarkVerdict{Other: true, Dynamic: true, Unread: []int{0}}, `$TOOL --summary`, false},
+		"mentions gate":      {larkgate.LarkVerdict{Other: true, Dynamic: true, NonCallMentionsGateOrCLI: true}, `$TOOL --summary`, false},
 		"names lark-cli":     {base, `$TOOL lark-cli`, false},
 		"names the gate":     {base, `$TOOL --summary; ol status`, false},
-		"refused command":    {larkVerdict{Other: true, Dynamic: true, Deny: "no"}, `$TOOL --summary`, false},
+		"refused command":    {larkgate.LarkVerdict{Other: true, Dynamic: true, Deny: "no"}, `$TOOL --summary`, false},
 		"substitution":       {base, `$(printf report) --summary`, false},
 		"backquotes":         {base, "`printf report` --summary", false},
 		"process subst in":   {base, `$TOOL <(printf x)`, false},

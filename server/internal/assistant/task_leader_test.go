@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -572,7 +575,7 @@ func TestWorkerSignalsGoToTheLeaderAndTheJudgeDoesNotCloseIt(t *testing.T) {
 			proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: state, LastText: text,
 				PendingInteractions: pending, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", worker, startRow{})
+			s.taskWorking(ctx, "box", worker, turns.StartRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", worker)
 		}
@@ -583,7 +586,7 @@ func TestWorkerSignalsGoToTheLeaderAndTheJudgeDoesNotCloseIt(t *testing.T) {
 	if !strings.Contains(m, "登录页布局改好") {
 		t.Errorf("the worker's done_when is not in the message:\n%s", m)
 	}
-	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
+	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the judge closed a supervised worker, or it does not wait for review: %+v %+v", cur, cur.Supervision)
 	}
 	if got := f.notices(); len(got) != 0 {
@@ -638,7 +641,7 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	if got := sendsTo(f, "box", w1.Agents[0].SessionID); len(got) != 1 || !strings.Contains(got[0], "补一个深色模式截图") {
 		t.Fatalf("what the worker was sent: %q", got)
 	}
-	if v := todoNow(s, w1.ID).Supervision; v.State != reviewRework || v.Round != 1 || v.Supervisor != "box/s1" {
+	if v := todoNow(s, w1.ID).Supervision; v.State != todobook.ReviewRework || v.Round != 1 || v.Supervisor != "box/s1" {
 		t.Fatalf("the ledger after a rework: %+v", v)
 	}
 	// accepted: closed by the leader's review, with no card to the user.
@@ -649,7 +652,7 @@ func TestTaskLeaderReviewsItsWorkers(t *testing.T) {
 	s.deploy.forge = &fakeForge{merged: true, sha: mergeSHA}
 	res = review("s1", accept)
 	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "accepted and closed"), "accepted: %+v", res)
-	if cur := todoNow(s, w2.ID); cur.DoneAt == nil || cur.DoneBy != "review" || cur.Supervision.State != reviewAccepted || cur.Supervision.Supervisor != "box/s1" || triageLatestReview(cur.Supervision).VerifiedDelivery == nil {
+	if cur := todoNow(s, w2.ID); cur.DoneAt == nil || cur.DoneBy != "review" || cur.Supervision.State != todobook.ReviewAccepted || cur.Supervision.Supervisor != "box/s1" || triageLatestReview(cur.Supervision).VerifiedDelivery == nil {
 		t.Fatalf("an accepted worker: %+v %+v", cur, cur.Supervision)
 	}
 	// cancelled: closed, its agent is stopped.
@@ -738,7 +741,7 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 	if len(f.pushed()) != pushes {
 		t.Fatalf("a card or push went to the user: %+v", f.pushed()[pushes:])
 	}
-	if cur := todoNow(s, w.ID); cur.Supervision.State != reviewNeedsUser || cur.Supervision.Supervisor != "box/s1" {
+	if cur := todoNow(s, w.ID); cur.Supervision.State != todobook.ReviewNeedsUser || cur.Supervision.Supervisor != "box/s1" {
 		t.Fatalf("the ledger: %+v", cur.Supervision)
 	}
 	// The main conversation decides with its own task_review; the worker stays the leader's.
@@ -751,14 +754,14 @@ func TestTaskLeaderNeedsUserGoesToItsOwnSupervisor(t *testing.T) {
 
 	// Two reworks, then the third goes up.
 	w2 := planWorker(t, s, f, map[string]any{"title": "改注册页"})
-	for i := 1; i <= maxReworkRounds; i++ {
+	for i := 1; i <= todobook.MaxReworkRounds; i++ {
 		if res := review("s1", map[string]any{"todo_id": w2.ID, "verdict": "rework", "note": "还不够"}); res.IsError {
 			t.Fatalf("rework %d: %+v", i, res)
 		}
 	}
 	res = review("s1", map[string]any{"todo_id": w2.ID, "verdict": "rework", "note": "还是不够"})
 	failSupervisionIf(t, res.IsError || !strings.Contains(res.Content[0].Text, "sent back 2 times already"), "the third rework: %+v", res)
-	if v := todoNow(s, w2.ID).Supervision; v.State != reviewNeedsUser {
+	if v := todoNow(s, w2.ID).Supervision; v.State != todobook.ReviewNeedsUser {
 		t.Fatalf("the ledger after the third rework: %+v", v)
 	}
 }
@@ -807,7 +810,7 @@ func TestTaskLeaderNeedsUserRecommendationRevisionIsNotDeduplicated(t *testing.T
 
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	leaderNeedsUserReview(t, s, id, "do not release; roll back first")
-	if task := todoNow(s, id); task.DoneAt != nil || task.Supervision.State != reviewNeedsUser || len(task.Supervision.Reviews) != 2 {
+	if task := todoNow(s, id); task.DoneAt != nil || task.Supervision.State != todobook.ReviewNeedsUser || len(task.Supervision.Reviews) != 2 {
 		t.Fatalf("second review was not recorded on the same open needs-user task: %+v", task.Supervision)
 	}
 	flushLeaderDecisionDigest(s)
@@ -900,13 +903,13 @@ func TestJudgeDoesNotCloseALeadersWorkerThatPassedItsCheck(t *testing.T) {
 	f.mu.Unlock()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", worker, startRow{})
+	s.taskWorking(ctx, "box", worker, turns.StartRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone, State: proto.StateUnread,
 			LastText: "做完了，证据见 PR\n交付：已上线并实测；卡点：无；谁来解：无", UpdatedAt: time.Now()})
 	s.taskTurnEnded(ctx, "box", worker)
 	gotMessage(t, f, "waits for your review")
-	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != reviewPending {
+	if cur := todoNow(s, w.ID); cur.DoneAt != nil || cur.Supervision.State != todobook.ReviewPending {
 		t.Fatalf("the judge closed a leader's worker: %+v %+v", cur, cur.Supervision)
 	}
 }
@@ -988,7 +991,7 @@ func TestUnreachableLeaderEscalatesInsteadOfDropping(t *testing.T) {
 	requireSupervisionEqual(t, s.supervisorAbove(ctx, leadRow), "conv1", "setup: the conversation above the released leader is %q")
 	f.setSessions("box", proto.Session{SessionID: w.Agents[0].SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Status: proto.StatusDone, State: proto.StateUnread, LastText: "做完了", UpdatedAt: time.Now()})
-	s.signal(superviseSignal{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了，等你验收"})
+	s.signal(superviseSignal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了，等你验收"})
 	waitFor(t, "the decision to go up to the main conversation", func() bool {
 		return len(f.notices()) == 1
 	})
@@ -1007,13 +1010,13 @@ func TestClosedLeaderRehomesItsWorkers(t *testing.T) {
 	ctx := context.Background()
 	todo := startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	if ok, err := s.autoDoneTodo(ctx, todo.ID, "done", time.Now().Add(-time.Minute)); err != nil || !ok {
 		t.Fatalf("closing the leader's task: %v %v", ok, err)
 	}
 	s.rehomeLeaderlessWorkers(ctx)
 	cur := todoNow(s, w.ID)
-	failSupervisionIf(t, cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != reviewPending || cur.DoneAt != nil, "the rehomed worker: %+v %+v", cur, cur.Supervision)
+	failSupervisionIf(t, cur.Supervision.Supervisor != "conv1" || cur.Supervision.State != todobook.ReviewPending || cur.DoneAt != nil, "the rehomed worker: %+v %+v", cur, cur.Supervision)
 	// The conversation can review it, and does not take over a worker whose leader is alive.
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": w.ID, "verdict": "accepted", "note": "测试通过",
 		"checks": completeReviewChecks(todoNow(s, w.ID))}); err != nil {
@@ -1039,7 +1042,7 @@ func TestLeaderResumeFailureEscalatesAndRetries(t *testing.T) {
 	f.mu.Lock()
 	f.failSend = context.DeadlineExceeded
 	f.mu.Unlock()
-	kept := []superviseSignal{{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了"}}
+	kept := []superviseSignal{{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了"}}
 	text := prompts.RenderWorkerSupervise([]prompts.SuperviseEntry{{ID: w.ID, Title: w.Title, Kind: "review"}})
 	s.resumeLeaderForSupervision(lead, text, kept, kept, kept, func(context.Context, error) {}, nil)
 	waitFor(t, "the failed resume to go up", func() bool { return len(f.notices()) >= 1 })
@@ -1066,7 +1069,7 @@ func TestUndeliveredMessageWithNobodyAboveIsRetried(t *testing.T) {
 	f.mu.Lock()
 	f.failSend = context.DeadlineExceeded
 	f.mu.Unlock()
-	kept := []superviseSignal{{Todo: w.ID, Kind: sigReview, Key: "review@1", Detail: "做完了"}}
+	kept := []superviseSignal{{Todo: w.ID, Kind: supervisequeue.SigReview, Key: "review@1", Detail: "做完了"}}
 	const text = "Persona · supervision: undelivered"
 	s.resumeLeaderForSupervision(lead, text, kept, kept, kept, func(context.Context, error) {}, nil)
 	time.AfterFunc(150*time.Millisecond, func() { f.mu.Lock(); f.failSend = nil; f.mu.Unlock() })
@@ -1245,21 +1248,16 @@ func TestLeaderSendUnconfirmedLeavesTheTurnUntold(t *testing.T) {
 	ctx := context.Background()
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
-	g := superviseSignal{Todo: w.ID, Kind: sigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
+	g := superviseSignal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
 		Session: w.Agents[0].SessionID, Detail: "done", At: time.Now()}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	if !s.turnsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("cannot load the turn ledger")
-	}
-	b.doc.Turns[w.ID] = taskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turnInterrupted,
-		Signal: &turnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		doc.Turns[w.ID] = turns.TaskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turns.Interrupted,
+			Signal: &turns.TurnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
+	})
 	f.mu.Lock()
 	f.failSend = &rpc.Error{Code: "peer_unconfirmed", Message: "dropped there", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 	f.mu.Unlock()
@@ -1268,9 +1266,10 @@ func TestLeaderSendUnconfirmedLeavesTheTurnUntold(t *testing.T) {
 	s.supervise.dedupMu.Lock()
 	delivered := s.deliverToLeaderAgent(ctx, lead, []superviseSignal{g}, "", time.Now(), time.Time{})
 	s.supervise.dedupMu.Unlock()
-	b.mu.Lock()
-	told := b.doc.Turns[w.ID].Signal.Told != nil
-	b.mu.Unlock()
+	told := false
+	if t, _, _ := s.tasks.turns.Lookup(ctx, w.ID); t.Signal != nil {
+		told = t.Signal.Told != nil
+	}
 	if delivered || told {
 		t.Errorf("an unconfirmed send: delivered %v, turn told %v", delivered, told)
 	}
@@ -1336,24 +1335,19 @@ func checkLeaderRetryDelivery(t *testing.T, status string) {
 	startTaskLeader(t, s, f)
 	w := planWorker(t, s, f, nil)
 	blocked := planWorker(t, s, f, nil)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = reviewPending; return true })))
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, w.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
 	s.supervise.mu.Lock()
 	s.supervise.init()
 	s.supervise.mu.Unlock()
-	g := superviseSignal{Todo: w.ID, Kind: sigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
+	g := superviseSignal{Todo: w.ID, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, w.ID).Supervision), Machine: "box",
 		Session: w.Agents[0].SessionID, Detail: "done", At: time.Now()}
 	// The blocked report renders before the review, which is first in the input.
 	signals := []superviseSignal{g, {Todo: blocked.ID, Kind: sigReport, Report: upReportBlocked, Machine: "box",
 		Session: blocked.Agents[0].SessionID, Detail: "waiting for access", At: g.At}}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	if !s.turnsLocked(ctx) {
-		b.mu.Unlock()
-		t.Fatal("cannot load the turn ledger")
-	}
-	b.doc.Turns[w.ID] = taskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turnInterrupted,
-		Signal: &turnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
-	b.mu.Unlock()
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		doc.Turns[w.ID] = turns.TaskTurn{Machine: "box", Session: g.Session, Key: g.Key, State: turns.Interrupted,
+			Signal: &turns.TurnSignal{Kind: g.Kind, Key: g.Key, Detail: g.Detail}}
+	})
 	lead, _, ok := s.leaderSupervisor(todoNow(s, w.ID))
 	failSupervisionIf(t, !ok, "no leader")
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
@@ -1364,19 +1358,21 @@ func checkLeaderRetryDelivery(t *testing.T, status string) {
 	s.supervise.dedupMu.Lock()
 	first := s.deliverToLeaderAgent(ctx, lead, signals, "", time.Now(), time.Time{})
 	s.supervise.dedupMu.Unlock()
-	b.mu.Lock()
-	toldBefore := b.doc.Turns[w.ID].Signal.Told != nil
-	b.mu.Unlock()
-	failSupervisionIf(t, first || toldBefore, "the unconfirmed send: delivered %v, told %v", first, toldBefore)
+	toldBefore := false
+	if t, _, _ := s.tasks.turns.Lookup(ctx, w.ID); t.Signal != nil {
+		toldBefore = t.Signal.Told != nil
+	}
+	if first || toldBefore {
+		t.Fatalf("the unconfirmed send: delivered %v, told %v", first, toldBefore)
+	}
 	waitFor(t, "the first attempt to escalate", func() bool { return leaderEscalations(f) > 0 })
 	f.mu.Lock()
 	f.failSend = nil
 	f.mu.Unlock()
 	waitFor(t, "the retry to reach the leader", func() bool { return len(deliveredTo(f, "s1")) > 0 })
 	waitFor(t, "the retried turn to be told", func() bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.doc.Turns[w.ID].Signal.Told != nil
+		t, _, _ := s.tasks.turns.Lookup(ctx, w.ID)
+		return t.Signal != nil && t.Signal.Told != nil
 	})
 
 	var entries []prompts.SuperviseEntry
@@ -1515,14 +1511,14 @@ func TestNeedsUserFromTaskLeaderIsReviewedByMain(t *testing.T) {
 	if res, err := review("conv1", map[string]any{"todo_id": w.ID, "verdict": "rework", "note": "只改登录页"}); err != nil || !strings.Contains(res, "Rework round 1") {
 		t.Fatalf("main's rework: %s %v", res, err)
 	}
-	if cur := todoNow(s, w.ID); cur.Supervision.Supervisor != "box/s1" || cur.Supervision.State != reviewRework {
+	if cur := todoNow(s, w.ID); cur.Supervision.Supervisor != "box/s1" || cur.Supervision.State != todobook.ReviewRework {
 		t.Fatalf("main took the worker over, or its state: %+v", cur.Supervision)
 	}
 	if res, err := review("conv1", map[string]any{"todo_id": w.ID, "verdict": "accepted", "note": "好了",
 		"checks": completeReviewChecks(todoNow(s, w.ID))}); err != nil || !strings.Contains(res, "accepted and closed") {
 		t.Fatalf("main's accepted: %s %v", res, err)
 	}
-	if cur := todoNow(s, w.ID); cur.DoneAt == nil || cur.Supervision.State != reviewAccepted || cur.Supervision.Supervisor != "box/s1" {
+	if cur := todoNow(s, w.ID); cur.DoneAt == nil || cur.Supervision.State != todobook.ReviewAccepted || cur.Supervision.Supervisor != "box/s1" {
 		t.Fatalf("the accepted worker: %+v %+v", cur, cur.Supervision)
 	}
 
@@ -1617,7 +1613,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 	f.setSessions("box",
 		proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle},
 		proto.Session{SessionID: worker, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", worker, startRow{})
+	s.taskWorking(ctx, "box", worker, turns.StartRow{})
 	f.mu.Lock()
 	f.failSend = &rpc.Error{Code: "peer_unconfirmed", Message: "not taken", Data: json.RawMessage(`{"delivered":"unknown"}`)}
 	f.mu.Unlock()
@@ -1634,7 +1630,7 @@ func TestLeaderRetryDeliveredIsNotRedeliveredAfterRestart(t *testing.T) {
 	f.mu.Unlock()
 	waitFor(t, "the retry to reach the leader", func() bool { return len(deliveredTo(f, "s1")) > 0 })
 	waitFor(t, "the retried turn to be told", func() bool {
-		turn, ok := s.turnOf(ctx, w.ID)
+		turn, ok, _ := s.tasks.turns.Lookup(ctx, w.ID)
 		return ok && turn.Signal != nil && turn.Signal.Told != nil
 	})
 

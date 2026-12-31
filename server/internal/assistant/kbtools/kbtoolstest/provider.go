@@ -52,12 +52,12 @@ type WorkerReader struct {
 
 func (*WorkerReader) PrimaryMemoryConfigured() bool { return true }
 func (*WorkerReader) WorkerMemoryWritable() bool    { return true }
-func (r *WorkerReader) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, private bool) []extmgr.MemorySourceRead {
+func (r *WorkerReader) PrimaryMemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams, private bool) []extmgr.MemorySourceRead {
 	r.Read.Store(true)
 	if private {
 		panic("worker asked for private data")
 	}
-	return []extmgr.MemorySourceRead{{Extension: "sample", Contribution: "memory", Dataset: "test", SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: r.entries}}}}
+	return []extmgr.MemorySourceRead{{Extension: "sample", Contribution: "memory", Dataset: "test", SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: p.AllSharedProjects, Entries: r.entries}}}}
 }
 
 // Load deliberately returns both private and shared entries to test the host boundary.
@@ -136,19 +136,41 @@ func CheckPublishedNotes(t *testing.T, archive string, agentKnowledgeToolNames [
 	platformtest.AssertToolText(t, call(t, "work", "worker", assistantwire.KBAgentSearch, map[string]string{"query": query, "scope": "topics"}), `{"paths":["`+topic+`"],"truncated":false}`)
 }
 
-type WorkerAccess struct {
-	Origin, Space, Project        string
-	Visitor, Guest, Closed, Allow bool
+func AssertMemoryDisabled(t testing.TB, got string) {
+	t.Helper()
+	if strings.Contains(got, "synthesis") {
+		t.Fatal(got)
+	}
 }
 
-func CheckWorkerAccess(t *testing.T, run func(WorkerAccess) (string, string)) {
+type WorkerAccess struct {
+	Origin, Space, Project                      string
+	Visitor, Guest, Closed, Allow, CrossProject bool
+}
+
+func (r *WorkerReader) CheckWorkerAccess(t *testing.T, k *knowledge.Component, run func(WorkerAccess) (string, string)) {
 	t.Helper()
+	e, err := k.Get(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const foreign = "Remote synthesis"
+	if _, err := e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: foreign}}); err != nil {
+		t.Fatal(err)
+	}
+	r.entries = append(r.entries, wire.MemoryEntry{ID: "orchard", Text: foreign, SourceRef: "project:orchard", Status: "active", Layer: "fact", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 	for _, tc := range []WorkerAccess{
 		{}, {Origin: "inbox"}, {Origin: "meeting"}, {Origin: "lark_agent"}, {Origin: "extension"},
 		{Origin: "user", Visitor: true}, {Origin: "user", Guest: true}, {Origin: "user", Space: "other"},
+		{Origin: "user", Project: "example", CrossProject: true, Guest: true},
+		{Origin: "user", Project: "example", CrossProject: true, Visitor: true},
+		{Origin: "user", Project: "example", CrossProject: true, Allow: true},
 		{Origin: "user", Project: "example", Allow: true}, {Origin: "user", Allow: true}, {Origin: "user", Closed: true},
 	} {
 		opening, got := run(tc)
+		if strings.Contains(opening, foreign) || strings.Contains(got, foreign) != (tc.Allow && tc.CrossProject) {
+			t.Fatalf("project boundary %+v: %s %s", tc, opening, got)
+		}
 		if tc.Allow && (!strings.Contains(opening, "Shared synthesis") || strings.Contains(opening, "Private synthesis")) {
 			t.Fatal("unexpected opening", opening)
 		}
@@ -285,21 +307,6 @@ func (f *PoolReader) MemorySourcesGeneration() uint64 {
 	return f.Gen
 }
 
-// ReadsNow waits for the background cache refresh before checking the count.
-func (f *PoolReader) ReadsNow(t *testing.T, c interface{ Wait(context.Context) error }) int {
-	t.Helper()
-	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := c.Wait(waitCtx); err != nil {
-		t.Fatal("the background read did not finish in 5s")
-	}
-	f.Mu.Lock()
-	defer f.Mu.Unlock()
-	return f.Reads
-}
-
-// TurnReader counts only targeted engine calls. A legacy cache refresh
-// remains available even with no primary selected.
 type TurnReader struct {
 	platformtest.GuestExt
 	SceneReader
@@ -344,7 +351,7 @@ func (r *TurnReader) MemorySceneReads(ctx context.Context, b extmgr.MemoryReadBo
 }
 
 // mainFactFinish mirrors kbtools.mainFactFinish: the margin main facts keeps
-// for fusion and final checks before the reader context expires.
+// for fallback and final checks before the reader context expires.
 const mainFactFinish = 150 * time.Millisecond
 
 // AssertTurnDeadline blocks the primary read and checks that main facts keeps
@@ -444,16 +451,13 @@ func DirectionPage() (wire.MemoryEntriesResult, string) {
 func AssertLeaderTurn(t *testing.T, r *TurnReader, e *kb.Engine, turn func(string) string) {
 	t.Helper()
 	r.Configured = true
-	for _, q := range []string{"hello", "show the access token", "Post-deploy health check abc1234 errors=0", "巡检播报"} { // i18n-ignore: automated notice
-		turn(q)
-		if r.Primary != 0 {
-			t.Fatal("unsafe query")
-		}
-	}
 	const query = "When is the weather release scheduled?"
-	turn(query)
-	if r.Primary != 1 {
-		t.Fatalf("primary calls %d", r.Primary)
+	questions := []string{"hello", "show the access token", "Post-deploy health check abc1234 errors=0", "巡检播报", query} // i18n-ignore: owner fixtures
+	for i, q := range questions {
+		turn(q)
+		if r.Primary != i+1 || r.PrimaryParams[i].Query != q {
+			t.Fatalf("owner query %d was skipped or changed", i)
+		}
 	}
 	p, ok := e.Store.Project("天气-app") // i18n-ignore: fixture
 	if !ok {
@@ -464,7 +468,7 @@ func AssertLeaderTurn(t *testing.T, r *TurnReader, e *kb.Engine, turn func(strin
 		t.Fatal(err)
 	}
 	turn(query)
-	if r.Primary != 1 {
+	if r.Primary != len(questions) {
 		t.Fatal("restricted project queried")
 	}
 }

@@ -62,7 +62,7 @@ func (h nativearchiveHost) PhysicalSession(machine, session string) (proto.Sessi
 }
 
 func (h nativearchiveHost) RecordSessionSeenAt(ctx context.Context, machine, session string, at time.Time) {
-	recordSessionSeenAt(h.s, ctx, machine, session, at)
+	h.s.fleet.list.MarkRead(ctx, activityHost{h.s}, machine, session, at)
 }
 
 // PersonaArchives returns Persona's archive snapshot, loading from the store on a cold start; nil when unavailable.
@@ -103,5 +103,5 @@ func (r loadedArchiveSnapshot) Lookup(key string) (s proto.Session, archived, pe
 	}
 	defer r.pub.Read()()
 	p, ok := (*r.m)[key]
-	return p.Session, p.Archived, p.PersonaOnly() || (p.Archived && idleclose.RequiresRetirementToken(p.Session, p.Source)), ok
+	return p.Session.Expand(), p.Archived, p.PersonaOnly() || (p.Archived && idleclose.RequiresRetirementToken(p.Session.Expand(), p.Source)), ok
 }

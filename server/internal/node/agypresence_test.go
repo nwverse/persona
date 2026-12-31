@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -90,7 +93,7 @@ func TestAgyCompanionRowCallsGoToItsPane(t *testing.T) {
 	n, f, home := herdrNode(t)
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil) // a call that reached it would fail: it has no peer
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	readyAs(companion, agyAgent, "")
 	acpRow := "agy-" + agyTestID
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
@@ -408,7 +411,7 @@ func TestHerdrAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	acpRow := "agy-" + agyTestID
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	readyAs(companion, agyAgent, "")
 	n.runtimes.setSessions(companion, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Real agy task", LastText: "All fixed."},
 	})
@@ -446,7 +449,7 @@ func TestHerdrAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	}
 
 	// Case 2: herdr pane whose agent_session came from custom:persona (resume_argv report) still merges via presence lock.
-	paneAgent["agent_session"] = map[string]any{"kind": "id", "value": agyTestRow, "source": resumeSource, "agent": agyAgent}
+	paneAgent["agent_session"] = map[string]any{"kind": "id", "value": agyTestRow, "source": termherdr.ResumeSource, "agent": agyAgent}
 	f.reply("session.snapshot", snapshot(nil, nil, []any{paneAgent}, nil))
 	list = listSessions(t, n)
 	agyRows = nil
@@ -487,7 +490,7 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 	acpRow := "agy-" + agyTestID
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime = true, agyAgent
+	readyAs(companion, agyAgent, "")
 	n.runtimes.setSessions(companion, []proto.Session{
 		{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusDone, Title: "Real agy task", LastText: "All fixed."},
 	})
@@ -559,16 +562,16 @@ func TestAgyTerminalHeldAllowsEchoStatus(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nil)
-	companion.ready, companion.hello.Runtime, companion.hello.Agent = true, agyAgent, agyAgent
+	readyAs(companion, agyAgent, agyAgent)
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
 
-	n.echoes.expect(echoRecord{
+	n.echoes.Expect(transcriptindex.EchoRecord{
 		SessionID:   acpRow,
 		ClientMsgID: "m-seen",
 		Text:        "hello",
 		SentAt:      time.Now(),
 		Line:        "1#0",
-		In:          echoInRuntime,
+		In:          transcriptindex.EchoInRuntime,
 	})
 
 	if _, _, isHeld := n.agyOpenCall(proto.MethodSessionEchoStatus, acpRow); isHeld {

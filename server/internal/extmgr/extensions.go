@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -31,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
@@ -169,6 +172,13 @@ const (
 
 var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+func errText(err error, l i18n.Lang) string {
+	if err == nil {
+		return ""
+	}
+	return i18n.Localize(err, l)
+}
+
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
 	recordUpdatedAt  time.Time
@@ -193,12 +203,13 @@ type hubExtension struct {
 	// seams is the module-owned runtime the proxy uses for per-run credentials.
 	seams RuntimeSeams
 
-	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
-	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
-	conns   []*proc.Conn // its connectors
-	links   []*proc.Link // theirs, to proc
-	status  string       // when proc is nil
-	err     string
+	pending  bool              // made before the plugins start (newExtensions): startExtensions runs it
+	proc     *host.Proc        // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
+	conns    []*proc.Conn      // its connectors
+	botOwner syncsucc.RunOwner // whom its program serves the reserved channel as
+	links    []*proc.Link      // theirs, to proc
+	status   string            // when proc is nil
+	err      error
 
 	speechReady atomic.Bool
 
@@ -316,7 +327,7 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
-	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	// memory tracks active reads and per-source backoff (memory_sources.go).
 	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
@@ -381,9 +392,9 @@ type extensions struct {
 	voiceID          string
 	voiceConfigID    string // accepted config entry for the built-in program, even with the module off
 	voiceGatewaySent string
-	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
+	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceSources).
 	voiceVolcSent string
-	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceDeepSeekSpec).
+	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceSources).
 	voiceDeepSeekSent string
 	// hubRelay is how a relayed manager's extensions reach the hub's API (hub_relay.go).
 	hubRelay hubRelay
@@ -497,9 +508,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	if c, ok := p.Legacy.(ExtensionConfig); ok {
 		v.Kind, v.Version = c.Kind, ""
 	}
-	ps.mu.Lock()
-	hp := ps.byID[p.Record.ID]
-	ps.mu.Unlock()
+	hp := ps.runtimeAt(p.Record.ID)
 	switch {
 	case p.Problem != "":
 		v.Status, v.Error = extensionIncompatible, p.ProblemText(l)
@@ -508,7 +517,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	case hp == nil:
 		v.Status = host.StateStarting
 	case hp.proc == nil:
-		v.Status, v.Error = hp.status, hp.err
+		v.Status, v.Error = hp.status, errText(hp.err, l)
 	default:
 		v.Status, v.Error = hp.proc.Status()
 	}
@@ -697,7 +706,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -731,16 +740,18 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		}
 	}
 	reg.Reserve("connectors", own...)
+	reg.Reserve("channel", channel.Reserved...)
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
-	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
-	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
-	// kb_search.
-	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
-	// a reserved connector (the lark sync handover). The composition supplies the declarations and source rule.
-	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.MayRemove(h.savedSyncOwner)
+	// Reserve the claimed host catalog even when an offer has no prompt file.
+	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
+		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
+			reg.Reserve(mcpToolsPoint, string(tool.ID))
+		}
+	}
+	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.RemovalGate(h.store)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)
 	h.addVoiceExtension(ctx, reg, store) // `personad voice`, taking hub.json's entry of it over (voice_extension.go)
@@ -981,18 +992,18 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
 	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
-	if vid := ps.voiceID; vid != "" && c.ID != vid {
-		next, nextVolc := string(ps.voiceGatewaySpec(ctx)), string(ps.voiceVolcSpec(ctx, true))
-		nextDeepSeek := string(ps.voiceDeepSeekSpec(ctx, true))
+	if c.ID == ps.voiceID && !ps.isVoice(p) {
 		ps.mu.Lock()
-		changedGW := next != ps.voiceGatewaySent || nextVolc != ps.voiceVolcSent || nextDeepSeek != ps.voiceDeepSeekSent
+		ps.voiceGatewaySent, ps.voiceVolcSent, ps.voiceDeepSeekSent = "", "", ""
 		ps.mu.Unlock()
-		if changedGW {
-			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec); an installed official
-			// package runs its own program and is not restarted, which would drop its calls.
-			if vp := ps.reg.Get(vid); vp != nil && vp.Record.Enabled && ps.isVoice(vp) {
-				ps.apply(ctx, vid)
-			}
+	} else if vp := ps.reg.SnapshotExact(ps.voiceID); ps.isVoice(vp) && vp.Record.Enabled && c.ID != vp.Record.ID {
+		old := ps.runtimeAt(vp.Record.ID)
+		inputs, _ := ps.voiceSources(ctx, true)
+		ps.mu.Lock()
+		changed := string(inputs.Gateway) != ps.voiceGatewaySent || string(inputs.Volc) != ps.voiceVolcSent || string(inputs.DeepSeek) != ps.voiceDeepSeekSent
+		ps.mu.Unlock()
+		if changed && (old != nil || ps.isVoice(ps.reg.SnapshotExact(vp.Record.ID))) {
+			ps.applyOver(ctx, vp.Record.ID, old)
 		}
 	}
 	ps.forgetAuth(c.ID) // another version, removed, switched, set up again: ask again
@@ -1091,7 +1102,7 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.forgetWriteApproval(ctx, c.Old.Record.StorageKey())
 		ps.h.extensionUpgrades().forget(ctx, c.Old.Record.StorageKey()) // installed again later, it starts afresh (extension_autoupgrade.go)
 	}
-	if c.Kind == "upgraded" && ps.h != nil && p != nil {
+	if (c.Kind == "upgraded" || c.Kind == "rolled_back") && ps.h != nil && p != nil {
 		ps.h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, c.Actor)
 	}
 	if (c.Kind == "upgraded" || c.Kind == "renamed") && c.Old != nil && p != nil && p.Record.Source == extension.SourceInstalled {
@@ -1152,15 +1163,11 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 		case extensionDisabled, extensionNeedsSetup:
 			return watchConfirmed, ""
 		case host.StateError, extensionIncompatible:
-			why := hp.err
-			if why == "" {
-				why = hp.status
-			}
 			// The unattended path rolls instance-creation failure back; an
 			// explicit owner handoff keeps the committed row and its own
 			// retry/rollback controls (pre-PR behavior, e.g. no bwrap).
 			if auto {
-				return ps.rollBackUpgrade(ctx, p, hp, backup, why)
+				return ps.rollBackUpgrade(ctx, p, hp, backup, cmp.Or(errText(hp.err, ps.h.contextLang(ctx)), hp.status))
 			}
 			return watchConfirmed, ""
 		default:
@@ -1388,21 +1395,21 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	var published chan struct{}
 	switch missing := ps.reg.Missing(ctx, p); {
 	case p.Problem != "":
-		hp.status, hp.err = extensionIncompatible, p.Problem
+		hp.status, hp.err = extensionIncompatible, errors.New(p.Problem)
 	case !p.Record.Enabled:
 		hp.status = extensionDisabled
 	case needsMac:
 		hp.status = extensionNeedsSetup
 	case len(missing) > 0:
 		l := ps.h.contextLang(ctx)
-		hp.status, hp.err = extensionNeedsSetup, i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))})
+		hp.status, hp.err = extensionNeedsSetup, errors.New(i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))}))
 	case p.Manifest.Runtime == nil:
 		hp.status = host.StateRunning // nothing to run: its declarations are in effect
 	default:
 		spec, err := ps.spec(ctx, p, hp)
 		if err != nil {
 			ps.logf("plugin %s: %v", id, err)
-			hp.status, hp.err = host.StateError, err.Error()
+			hp.status, hp.err = host.StateError, err
 			if hp.sandboxRetry != nil {
 				hp.status = host.StateStarting
 			}
@@ -1415,8 +1422,6 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 			if ps.h.opts.Runtime != nil {
 				ps.h.opts.Runtime.BindRun(id, &spec)
 			}
-		}
-		if ps.h != nil {
 			name := func(l i18n.Lang) string { return p.L10n.Name(l, p.Full.Name) }
 			spec.OnPaused = func(health host.RestartHealth) {
 				oom, count, signal := pausedBy(health)
@@ -1455,11 +1460,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		if p.SpeechProvider() != nil {
 			ps.bindSpeechProvider(p, hp, &spec, published)
 		}
-		processCtx := ctx
-		if ps.processCtx != nil {
-			processCtx = ps.processCtx
-		}
-		hp.proc = host.Start(processCtx, spec)
+		hp.proc = host.Start(cmp.Or(ps.processCtx, ctx), spec)
 		for _, l := range hp.links {
 			l.Proc = hp.proc
 		}
@@ -1910,7 +1911,16 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			}
 		}
 		for _, c := range m.Channels() {
-			params.Active["channel"] = append(params.Active["channel"], c.ID)
+			serves := ps.h == nil
+			if !serves {
+				var err error
+				if serves, err = hp.botOwner.Start(ctx, ps.h.store, ps.h.successorRule(), c.ID, id, ps.reg); err != nil {
+					return extension.InitializeParams{}, storeError(ctx, err)
+				}
+			}
+			if serves {
+				params.Active["channel"] = append(params.Active["channel"], c.ID)
+			}
 		}
 		for point := range m.Contributes { // the rest, without what the user switched off (docs/extensions/extensions.md "Turning contributions on and off")
 			if ids := m.Items(point); len(ids) > 0 && point != "connectors" && point != "channel" {
@@ -1925,6 +1935,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
 			return extension.InitializeParams{}, storeError(ctx, err)
+		}
+		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
+			channelID, _ := ps.h.successorRule().IDFor("channel")
+			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
+				return extension.InitializeParams{}, storeError(ctx, err)
+			}
 		}
 		return params, nil
 	}
@@ -2033,7 +2049,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return c.Handle(ctx, rest, params)
 		}
 		if rest, ok := strings.CutPrefix(method, channel.Namespace+"."); ok && ps.h != nil {
-			return ps.h.extensionChannelCall(id, rest, params)
+			return ps.h.extensionChannelCall(ctx, id, rest, params)
 		}
 		if method == "quota.http" || method == "gateway.http" || method == "usage.http" {
 			return ps.quotaHTTP(ctx, id, params)
@@ -2306,16 +2322,13 @@ func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *pr
 	ch := h.connectorChange(c.ID())
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
-	rule := h.successorRule()
-	if rule.Matches(c.ID()) {
-		var reg *extension.Registry
-		if h.extensions != nil {
-			reg = h.extensions.reg
-		}
-		// An owner that cannot be read is not the extension: the hub's own connector stays.
-		if owner, _, _ := h.savedSyncOwner(ctx); !rule.MayRegister(c.ID(), extID, owner, reg) {
-			return nil
-		}
+	var reg *extension.Registry
+	if h.extensions != nil {
+		reg = h.extensions.reg
+	}
+	// An owner that cannot be read is not the extension: the hub's own connector stays.
+	if owns, err := syncsucc.Owns(ctx, h.store, h.successorRule(), "connectors", c.ID(), extID, reg); err != nil || !owns {
+		return nil
 	}
 	// A Messages transition leaves the drained slot visible until the
 	// replacement passes validation. Both directions use Registry.Replace.

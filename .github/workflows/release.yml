@@ -19,7 +19,7 @@ jobs:
       pull-requests: read
     outputs:
       release_pr_number: ${{ steps.owner.outputs.number }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     steps:
       - name: Authorize release publisher
@@ -50,6 +50,8 @@ jobs:
           printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
   smoke:
     needs: authorize
+    # Keep container smoke and multi-arch QEMU publish on ubuntu-latest (#50646):
+    # ARC DinD sidecars isolate /tmp from the runner and diverge on binfmt/QEMU.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     outputs:
@@ -311,7 +313,7 @@ jobs:
     name: Desktop packages gate
     needs: authorize
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 5
     # Environment secrets are visible only in this protected context. Keep the existence check here, not in an
     # unbound job: the documented environment-only configuration would otherwise report every credential missing.
@@ -514,7 +516,7 @@ jobs:
     needs: [publish, desktop-gate, desktop-mac, desktop-win, persona-link-mac]
     # One platform's packages are attached even when the other was skipped or failed.
     if: ${{ !cancelled() && needs.publish.result == 'success' && (needs.desktop-mac.result == 'success' || needs.desktop-win.result == 'success' || needs.persona-link-mac.result == 'success') }}
-    runs-on: ubuntu-latest
+    runs-on: persona-linux-fast
     timeout-minutes: 30
     permissions:
       contents: write

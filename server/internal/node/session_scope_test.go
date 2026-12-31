@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -42,15 +43,15 @@ func TestNodeSessionScopeProfilesAndHistory(t *testing.T) {
 	originalPath := scopeClaudeTranscript(t, filepath.Join(n.home, ".claude"), original, "/original/assistant")
 	ownPath := scopeClaudeTranscript(t, n.sessionScope.claude, own, n.sessionScope.dir)
 	scopeClaudeTranscript(t, n.sessionScope.claude, other, n.sessionScope.dir+"-other")
-	n.setKnownClaudeDirs([]string{filepath.Join(n.home, ".claude")})
-	n.refreshClaudeDirs()
-	if got := n.claudeConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
+	testSetKnown(n, []string{filepath.Join(n.home, ".claude")})
+	n.claudeDirsOwner().Refresh()
+	if got := n.claudeDirsOwner().ConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
 		t.Fatalf("profiles: %v", got)
 	}
 	if got := n.transcriptPath(own); got != ownPath {
 		t.Fatalf("own history: %q", got)
 	}
-	n.paths[original] = originalPath // a late hook must not introduce the primary node's history.
+	n.localTranscripts.Paths().SetNow(original, originalPath) // a late hook must not introduce the primary node's history.
 	if got := n.transcriptPath(original); got != "" {
 		t.Fatalf("original history leaked: %q", got)
 	}
@@ -216,7 +217,7 @@ func TestNodeSessionScopePinsMCPEnvironment(t *testing.T) {
 	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	for _, guest := range []bool{false, true} {
 		if guest {
-			n.state.put(id, sessionState{Guest: []string{"ask_user"}})
+			recordtest.Put(n.state, id, recordtest.Row{Guest: []string{"ask_user"}})
 		}
 		raw := mcpFlag(t, n.claudeAssistantMCPAndTools(id, n.sessionScope.dir), "--mcp-config")
 		var config map[string]any

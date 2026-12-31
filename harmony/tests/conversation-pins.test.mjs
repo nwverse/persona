@@ -53,7 +53,7 @@ registerHooks({
         '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover',
         '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet',
         '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings',
-        '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/RuntimeMemoryBudget', '../core/PhoneInterfaceStyle',
+        '../core/ConversationOrder', '../core/ConversationPins', '../core/FollowUpDelivery', '../core/PendingWriteSummary', '../core/HubUrlSigner', '../core/HubFileLinks', '../core/RuntimeMemoryBudget', '../core/PhoneInterfaceStyle',
         '../core/ChatForwardWire', '../core/Markdown'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -231,14 +231,17 @@ const { EndpointConfig, HttpFailure, LocalStore } = await import('pins-boundary:
 
 const readEts = rel => readFileSync(new URL('../entry/src/main/ets/' + rel, import.meta.url), 'utf8');
 
-test('core ConversationPins enforces deduplication, cap 50, unified pin membership, and pure config updates', () => {
-  const many = Array.from({ length: 60 }, (_, i) => ({ conversation_id: `c-${i}`, machine_id: 'mac' }));
+test('core ConversationPins enforces deduplication, preserves server-returned pins past manual cap, unified pin membership, and pure config updates', () => {
+  const many = Array.from({ length: 110 }, (_, i) => ({ conversation_id: `c-${i}`, machine_id: 'mac' }));
   many.unshift({ conversation_id: 'c-0', machine_id: 'mac-dup' });
   const snap = readConversationPins({ conversation_pins_supported: true, pinned_conversations: many });
   assert.equal(snap.supported, true);
-  assert.equal(snap.pins.length, CONVERSATION_PINS_MAX);
+  assert.equal(snap.pins.length, 110);
   assert.equal(snap.pins[0].conversation_id, 'c-0');
   assert.equal(snap.pins[0].machine_id, 'mac-dup');
+  assert.equal(snap.pins[109].conversation_id, 'c-109');
+  assert.equal(serializeConversationPins(snap.pins).length, 110);
+  assert.equal(CONVERSATION_PINS_MAX, 100);
 
   const cfg = {
     main: 'main-chat',
