@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -49,10 +50,12 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/fullclient"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantmemory "github.com/nwverse/persona/server/internal/node/assistant/memory"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
@@ -73,6 +76,7 @@ import (
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
+	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/resident/sessionlist"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -133,12 +137,10 @@ type Node struct {
 	tunnels               *netdiag.Tunnels
 	stopLoss              stoploss.NodeState
 
-	// The assistant's one memory (memory_merge.go), both under memoryMu: per project key, the other profiles' notes
-	// already merged, and when a merge that failed is tried again.
-	memoryMerged     map[string]map[string]bool
-	memoryMergeRetry map[string]time.Time
-
-	memoryMu sync.Mutex
+	// The assistant's one auto-memory owner (assistant/memory): its merge state, retry window and mutex are private to
+	// the owner; the root only assembles the narrow host facts and keeps this handle.
+	memoryOnce sync.Once
+	memory     *assistantmemory.Owner
 
 	homeSpaceMu sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
 	Version     string
@@ -153,8 +155,9 @@ type Node struct {
 	bundleOS            string
 	launchBundleUpdate  func(context.Context, string, string) error
 
-	// dataDirs is the cached folded data-folder list owned by machineops.
-	dataDirs machineops.DataDirs
+	// dataDirs and workRoots are the cached folder lists owned by machineops.
+	dataDirs  machineops.DataDirs
+	workRoots machineops.WorkRoots
 
 	// decided: calls another PermissionRequest hook answered (hookdecided.go).
 	decided hooks.Authorizer
@@ -259,12 +262,9 @@ type Node struct {
 	toolVisibility toolVisibilityCache
 	// missingPersonaMCP bounds the zero-Persona-tool startup rebuild fallback per conversation.
 	missingPersonaMCP mcpcatalog.MissingGuard
-	// managerOwnerLines: the manager named assistantwire.ManagerFeatureOwnerLines in node.configure, so the node reads
-	// its Agents' new lines and reports them to it (ownerlines.go). Connection-local.
-	managerOwnerLines atomic.Bool
-	// ownerLines is the report (ownerlines.go): a resident node's, carried from connection to connection (attach.go),
-	// else made on first use (n.mu).
-	ownerLines *ownerLineReport
+	// ownerLines reports the lines written into this computer's Agent sessions to a manager that takes them, and finds
+	// who sent one (resident/ownerlines).
+	ownerLines ownerlines.Connection
 	// mcpWaits are the local calls that asked for progress updates, owned by the resident package.
 	mcpWaits resident.MCPWaits
 	// The LCU stdio session and its MCP machinery live in the computer-use module (nodecua); this root keeps only the
@@ -284,7 +284,6 @@ type Node struct {
 	// agyCompactions holds checkpoint cursors. Each cursor is accessed under its session's typing lock.
 	agyCompactions     map[string]*agyCompactionCursor
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
-	senders            senderIndex           // the sending calls in this disk's transcripts (senders.go)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
 	dirProbes          localpath.Probes      // bounded availability probes for Claude and Antigravity directories
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
@@ -326,8 +325,7 @@ type Node struct {
 	ultracodes          map[string]*ultracodeState              // independent Claude ultracode workflow book (ultracode.go)
 	heldSends           claude.HeldSends                        // messages outside Claudes held, by session
 	terms               termhost.Streams                        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
-	fulls               map[string]*fullClient                  // client id -> a full herdr client running for the web (fullclient.go)
-	focus               focusState                              // focus sync for the full views (focus.go)
+	fulls               fullclient.Views                        // the web's full herdr views, and their focus sync (terminal.go)
 	listPolicy          sessionlist.Book
 	localTranscripts    transcriptindex.LocalCache
 	transcriptMetaCache transcriptindex.MetaCache[quickMeta, *bgScan]
@@ -700,6 +698,7 @@ func New(version string, args ...any) (*Node, error) {
 		runtimes:            newRuntimeRegistry(),
 	}
 	n.claudeDirs = machineops.NewClaudeDirs(claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, machineops.HostProcessSource{})
+	n.ownerLines.Bind(ownerLineNode{n}, dir, n.logger.Printf)
 	n.initFileEngines()
 	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
@@ -720,6 +719,16 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.sessionScope = scope
+	if wd, werr := n.workRoots.Dir(home, dir); werr != nil {
+		return nil, werr
+	} else if wd != "" {
+		if n.offLimitsResolved(wd) != nil {
+			return nil, identity.ErrWorkDirInvalid
+		}
+		if legTW, legRepos := n.workRoots.LegacyControls(home, dir); legTW || legRepos {
+			n.logger.Printf("PERSONA_WORK_DIR set, keeping existing non-empty control dir(s) under %s (task-workspaces=%v repos=%v)", dir, legTW, legRepos)
+		}
+	}
 	n.bindUpdateService()
 	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
@@ -872,7 +881,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.streams.CloseAll()
 	defer n.mfUps.reg.AbortAll()
 	defer n.archiveStreams.closeAll()
-	defer n.closeFulls() // none of the web's full herdr clients outlives this hub connection (fullclient.go)
+	defer n.fullViews().CloseAll() // none of the web's full herdr clients outlives this hub connection
 	defer func() {
 		if n.handsOn == nil {
 			n.existingSourceProxy().Close()
@@ -884,7 +893,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 			return
 		}
 		if n.resident.ManagerEpochs().CheckRPC(ctx, &n.mgrEpoch, event) == nil &&
-			!n.receipts.Signal(event, params) && !n.mcpWaits.HandleEvent(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
+			!n.receipts.Signal(event, params) && !n.mcpWaits.HandleEvent(event, params) && !n.streams.Event(event, params) && !n.fullViews().OnEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
 			!n.onSessionsResync(event) && !n.stopLoss.HandleEvent(event, params, func() { n.stopLoss.ScheduleInterrupt(ctx, func() { _ = n.interruptStopLossMatches() }) }) {
 			n.onTerminalEvent(event, params)
 		}
@@ -953,7 +962,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 			case <-reaped:
 			case <-time.After(reaperStopWait()):
 			}
-			n.ownerLineReport().stop()
+			n.ownerLines.Stop()
 		}()
 	}
 	go n.meterUsage(ctx, n.stateReady)
@@ -2307,7 +2316,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		return n.assistantMemory(a)
+		return n.memoryOwner().Handle(a)
 	case "session.switch": // the switch picked a moment before, carried out now with no message (launcher_switch.go)
 		var to struct {
 			From string `json:"from"`
@@ -2700,8 +2709,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "terminal.unwatch":
 		n.terms.Unwatch(p.SessionID)
 		return ok(nil)
-	case "herdr.client.open": // the web's full herdr view: herdr's own client in a PTY (fullclient.go)
-		return n.fullOpen(ctx, params)
+	case "herdr.client.open": // the web's full herdr view: herdr's own client in a PTY
+		return n.fullViews().Open(ctx, params)
 	case "session.image":
 		var a struct {
 			ItemID string `json:"item_id"`
@@ -3537,6 +3546,18 @@ func writeFileAtomic(path string, b []byte) error { return writeAtomic(path, byt
 
 func writeAtomic(path string, r io.Reader) error { return localpath.WriteAtomic(path, r) }
 
+// clipBytes cuts s to at most most bytes on a rune boundary.
+func clipBytes(s string, most int) (string, bool) {
+	if len(s) <= most {
+		return s, false
+	}
+	end := most
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end], true
+}
+
 func shellQuote(s string) string { return osproc.ShellQuote(s) }
 
 // herdrVersion is the herdr host's version ("" without one): node.info's herdr_version.
@@ -3732,9 +3753,7 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 	if c.HubFeatures != nil || c.MachineID != "" {
 		n.mcpWaits.Enable(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
 	}
-	if c.ManagerFeatures != nil || c.MachineID != "" {
-		n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
-	}
+	n.ownerLines.Configure(c.ManagerFeatures, c.MachineID != "")
 	if c.CursorHistory != nil {
 		n.setCursorHistory(*c.CursorHistory)
 	} else if c.MachineID != "" {
