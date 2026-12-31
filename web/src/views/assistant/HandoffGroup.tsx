@@ -1240,7 +1240,9 @@ function FeedHandoffsBatch({ groupKey, items, plans, renderOther }: {
       }));
       continue;
     }
-    if (item.kind === "notice" && consumedRouteNotices.has(item.id)) continue;
+    // Only an unmatched legacy route notice splits the batch. A planned task row, an empty started plan or a
+    // repeated carried-over task owns no card but is already represented by the batch, so it must not split it.
+    if (item.kind !== "notice" || consumedRouteNotices.has(item.id)) continue;
     flush(index);
     output.push(<Fragment key={item.id}>{renderOther?.(item)}</Fragment>);
   }
