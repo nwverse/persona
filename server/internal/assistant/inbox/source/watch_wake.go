@@ -23,11 +23,8 @@ type WatchWakeMark struct {
 // WatchID is the watch rule that woke the session.
 func (m WatchWakeMark) WatchID() w.ExternalWatchID { return m.watchID }
 
-// Machine is the computer the wake runs on.
-func (m WatchWakeMark) Machine() string { return m.machine }
-
-// ExternalWatchReader is the watch-rule store the owner-subscription check reads.
-type ExternalWatchReader interface {
+// externalWatchReader is the watch-rule store the owner-subscription check reads.
+type externalWatchReader interface {
 	ExternalWatch(ctx context.Context, id w.ExternalWatchID) (w.ExternalWatch, bool, error)
 }
 
@@ -67,7 +64,7 @@ func (d *Desk) ActiveWatchWake(machine, session string, now time.Time) (WatchWak
 // OwnerSubscribedWatch reports whether (machine, session) is currently executing an owner-created external watch
 // wake. conversationhistory.OriginTask alone is only historical provenance: the watch must be an active standing
 // rule or the exact completed one-shot occurrence with a live wake.
-func (d *Desk) OwnerSubscribedWatch(ctx context.Context, store ExternalWatchReader, machine, session string, now time.Time) bool {
+func (d *Desk) OwnerSubscribedWatch(ctx context.Context, store externalWatchReader, machine, session string, now time.Time) bool {
 	if session == "" || store == nil {
 		return false
 	}
