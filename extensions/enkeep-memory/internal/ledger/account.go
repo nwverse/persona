@@ -397,11 +397,20 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 		gateRule = s.Resolve(candRuleID)
 	}
 	tombstoned := false
+	releasedRuleID := ""
 	if IsConfirmedHardRule(gateRule) {
 		tombstoned = s.IsRuleTombstoned(gateRule)
 	} else {
 		tombstoned = s.IsLineageTombstoned(candRuleID, nonEmptySlice(baseEntryID), ev.Text) ||
 			(ev.LedgerRef != "" && s.IsLineageTombstoned(ev.LedgerRef, nil, ""))
+		if tombstoned && st != nil && hydrateEntry != nil {
+			allLineages := slices.Concat(st.WrongLineages, s.RejectedLineages)
+			decision := store.CheckOwnerRestatement(st, hydrateEntry, baseEntryID, allLineages, time.Local)
+			if !decision.Blocked && decision.NewID != "" {
+				releasedRuleID = RuleID(kind, scope, ev.Text+"\x00"+decision.NewID)
+				tombstoned = false
+			}
+		}
 	}
 	if tombstoned {
 		existing := gateRule
@@ -421,6 +430,9 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 
 	// 1. Resolve target rule: explicit LedgerRef (following MergedInto) > provenance > text match.
 	r := findTargetRule(s, ev, kind, scope)
+	if releasedRuleID != "" {
+		r = nil
+	}
 	if r != nil {
 		if s.IsRuleTombstoned(r) {
 			r.Status = StatusRetired
@@ -435,6 +447,9 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 			return res
 		}
 		id := RuleID(kind, scope, ev.Text)
+		if releasedRuleID != "" {
+			id = releasedRuleID
+		}
 		if existing := s.Resolve(id); existing != nil && existing.Status != StatusRetired {
 			r = existing
 			res.Matched = true

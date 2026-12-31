@@ -953,7 +953,19 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			}
 			for id, e := range out.Entries {
 				if e != nil && IsCurrentLineageBlocked(e, id, specs) {
-					mutableEntry(id).MarkWrong(entry.Verdict{Mark: "wrong", At: ev.At, By: by, Note: ev.Reason})
+					if wrong := WrongMembersKeepingParent(e, specs); len(wrong) > 0 {
+						parent := mutableEntry(id)
+						parent.Members = slices.DeleteFunc(parent.Members, func(mid string) bool {
+							return slices.Contains(wrong, mid)
+						})
+						for _, mid := range wrong {
+							if m := out.Entries[mid]; m != nil && m.Parent == id {
+								mutableEntry(mid).Parent = ""
+							}
+						}
+					} else {
+						mutableEntry(id).MarkWrong(entry.Verdict{Mark: "wrong", At: ev.At, By: by, Note: ev.Reason})
+					}
 				}
 			}
 

@@ -73,9 +73,6 @@ func (c *Curator) appendTombstoneLiveDelta(kind store.LiveDeltaKind, ids []strin
 			for _, id := range targetIDs {
 				if e := eff.Entries[id]; e != nil {
 					addEv(e.ID)
-					for _, mid := range e.Members {
-						addEv(mid)
-					}
 					if ledgerRef == "" && strings.TrimSpace(e.LedgerRef) != "" {
 						ledgerRef = strings.TrimSpace(e.LedgerRef)
 					}

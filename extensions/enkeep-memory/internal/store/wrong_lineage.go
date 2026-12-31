@@ -41,11 +41,39 @@ func EntryObjectScope(e *entry.Entry) string {
 // WrongLineageForEntry captures the existing rule/evidence references, exact
 // wording and the scope in which close wording can also be rejected.
 func WrongLineageForEntry(e *entry.Entry) entry.LineageTombstone {
-	ids := append([]string{e.ID, e.MergedInto}, e.Members...)
+	ids := []string{e.ID, e.MergedInto}
 	ts := entry.NewLineageTombstone(e.LedgerRef, ids, "", "")
 	ts.TextFingerprint = norm.Q(e.Text)
 	ts.NearScope = EntryObjectScope(e)
 	return ts
+}
+
+// WrongMembersKeepingParent returns the directly marked members that should be
+// detached while the parent stays live. A directly marked parent, or a parent
+// whose entire membership is wrong, returns nil and is retired instead.
+func WrongMembersKeepingParent(e *entry.Entry, specs []entry.LineageTombstone) []string {
+	if e == nil || len(e.Members) == 0 {
+		return nil
+	}
+	targets := map[string]bool{}
+	for _, ts := range specs {
+		for _, id := range ts.EvidenceIDs {
+			targets[stripDeltaIDPrefix(id)] = true
+		}
+	}
+	if targets[stripDeltaIDPrefix(e.ID)] {
+		return nil
+	}
+	var wrong []string
+	for _, mid := range e.Members {
+		if targets[stripDeltaIDPrefix(mid)] {
+			wrong = append(wrong, mid)
+		}
+	}
+	if len(wrong) == 0 || len(wrong) == len(e.Members) {
+		return nil
+	}
+	return wrong
 }
 
 func (s *State) RememberWrongLineage(ts entry.LineageTombstone) {

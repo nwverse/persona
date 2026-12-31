@@ -121,11 +121,15 @@ func dispositionJSON(v any) (string, error) {
 	return string(b), err
 }
 
-func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any, string) {
+func correctionDailySuggestion(e *entry.Entry, ls *ledger.State, st *store.State) (map[string]any, string) {
 	if e == nil {
 		return nil, "daily mapping has not processed this correction yet"
 	}
 	sug := e.MapSuggestion
+	if sug != nil {
+		cp := *sug
+		sug = &cp
+	}
 	pendingDay := entry.FastHotDay(e)
 	fresh := sug != nil && sug.Day != "" && sug.Day >= pendingDay
 	if !fresh {
@@ -138,6 +142,10 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 		target = ls.Resolve(sug.RuleID)
 		if target == nil {
 			return nil, "daily mapping referenced a rule that is no longer available"
+		}
+		if target.Status == ledger.StatusRetired && correctionRestatementReleased(ls, st, e) {
+			sug.Action = "new"
+			target = nil
 		}
 	} else if !fresh || sug.Action == "new" {
 		target = ruleForCorrection(ls, e)
@@ -164,7 +172,7 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 		// observations alike; it is not proof that the line is not a requirement.
 		return nil, "daily mapping skipped this entry; skip is not a judgment that it is not a requirement"
 	case "new":
-		if err := checkNewCorrectionRule(ls, e); err != nil {
+		if err := checkNewCorrectionRule(ls, st, e); err != nil {
 			return nil, err.Error()
 		}
 		out := map[string]any{"action": "new", "day": sug.Day}
@@ -269,7 +277,7 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 			item["day"] = d.PendingDay
 			item["decided_at"], item["op_id"], item["action"] = d.At, d.OpID, d.Action
 			item["destination"], item["target"], item["reason"], item["landed"] = d.Destination, d.Target, d.Reason, d.Landed
-		} else if suggestion, reason := correctionDailySuggestion(e, ls); suggestion != nil {
+		} else if suggestion, reason := correctionDailySuggestion(e, ls, st); suggestion != nil {
 			item["suggestion"] = suggestion
 		} else {
 			item["suggestion"] = nil
@@ -313,9 +321,20 @@ func dispositionMergeTarget(ls *ledger.State, id string) error {
 	return dispositionRuleWritable(r, "merge")
 }
 
-func checkNewCorrectionRule(ls *ledger.State, e *entry.Entry) error {
+func correctionRestatementReleased(ls *ledger.State, st *store.State, e *entry.Entry) bool {
+	if st == nil || e == nil {
+		return false
+	}
+	decision := store.CheckOwnerRestatement(st, e, e.ID, slices.Concat(st.WrongLineages, ls.RejectedLineages), time.Local)
+	return !decision.Blocked && decision.NewID != ""
+}
+
+func checkNewCorrectionRule(ls *ledger.State, st *store.State, e *entry.Entry) error {
 	if e.LedgerRef != "" {
-		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
+		r := ls.Resolve(e.LedgerRef)
+		if r == nil || r.Status != ledger.StatusRetired || !correctionRestatementReleased(ls, st, e) {
+			return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
+		}
 	}
 	if r := ruleForCorrection(ls, e); r != nil {
 		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, r.ID)
@@ -424,7 +443,7 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 				}
 				for _, cid := range d.CorrectionIDs {
 					e := st.Entries[correctionEntryID(cid)]
-					if err := checkNewCorrectionRule(ls, e); err != nil {
+					if err := checkNewCorrectionRule(ls, st, e); err != nil {
 						return err
 					}
 				}

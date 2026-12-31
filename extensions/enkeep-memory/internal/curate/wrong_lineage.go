@@ -39,8 +39,15 @@ func (c *Curator) retireWrongLineages(specs []entry.LineageTombstone, v entry.Ve
 		if e == nil || (markedWrong(e) && e.Status == entry.Retired) || !store.IsCurrentLineageBlocked(e, id, specs) {
 			continue
 		}
+		if wrong := store.WrongMembersKeepingParent(e, specs); len(wrong) > 0 {
+			for _, mid := range wrong {
+				if m := s.Entries[mid]; m != nil && m.Parent == id {
+					c.detach(m, ActWrong)
+				}
+			}
+			continue
+		}
 		e = c.mutateEntry(id)
-		if e.MarkWrong(v) {
 			c.commitFullAt(entry.EvUser, e, "", ActWrong+" by "+v.By, "", v.At)
 		}
 	}

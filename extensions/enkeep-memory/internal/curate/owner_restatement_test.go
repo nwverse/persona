@@ -494,6 +494,30 @@ func TestRestoreRemarkKeepsOriginalRetiredAndMergesOriginalOnRestore(t *testing.
 	}
 }
 
+func TestRestoreWrongLineagesMergesOriginalAndDoesNotRestoreIt(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(true)
+	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if r == "" || r == h.oldID {
+		t.Fatalf("restatement ID=%q", r)
+	}
+
+	h.st.Lock()
+	defer h.st.Unlock()
+	a := h.st.S.Entries[h.oldID]
+	spec := store.WrongLineageForEntry(a)
+	if err := h.c.restoreWrongLineages([]entry.LineageTombstone{spec}, entry.Verdict{
+		Mark: "right", At: "2026-12-03T11:00:00Z", By: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := h.st.S.Entries[h.oldID]
+	if got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
+		t.Fatalf("original was restored instead of remaining merged: %+v", got)
+	}
+}
+
 func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
@@ -515,6 +539,89 @@ func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing
 	got := h.st.S.Entries[h.oldID]
 	if got == nil || got.Status != entry.Retired || got.MergedInto != "" || got.Live() {
 		t.Fatalf("original changed after failed merge: %+v", got)
+	}
+}
+
+func seedWrongLineageParent(h *ownerRestatementHarness, members int) string {
+	h.t.Helper()
+	const pid = "parent-with-wrong-members"
+	h.st.Lock()
+	defer h.st.Unlock()
+	p := &entry.Entry{ID: pid, Facet: entry.Interaction, Grain: entry.Class, Text: "Keep release checks complete",
+		Status: entry.Stable, Origin: entry.Behavior}
+	h.st.S.Entries[pid] = p
+	for i := 0; i < members; i++ {
+		id := fmt.Sprintf("wrong-parent-member-%d", i)
+		h.st.S.Entries[id] = &entry.Entry{ID: id, Facet: entry.Interaction, Grain: entry.Action,
+			Text: fmt.Sprintf("member wording %d", i), Status: entry.Candidate, Origin: entry.Behavior, Parent: pid}
+		p.Members = append(p.Members, id)
+	}
+	return pid
+}
+
+func TestWrongMemberDetachesOnlyThatMemberUntilAllWrong(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	pid := seedWrongLineageParent(h, 3)
+	for i := 0; i < 3; i++ {
+		mid := fmt.Sprintf("wrong-parent-member-%d", i)
+		if i == 0 {
+			if _, err := h.c.MarkWrongLiveDelta([]string{mid}, "assistant", "member wrong"); err != nil {
+				t.Fatal(err)
+			}
+			eff, _, _ := h.c.EffectiveState(h.st.S)
+			if p := eff.Entries[pid]; p == nil || !p.Live() || len(p.Members) != 2 || slicesContainsString(p.Members, mid) {
+				t.Fatalf("overlay retired or failed to detach parent member: %+v", p)
+			}
+			if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
+				t.Fatalf("drain member mark ok=%v err=%v", ok, err)
+			}
+		} else {
+			h.st.Lock()
+			_, err := h.c.MarkWrongBy(mid, "assistant", "member wrong")
+			h.st.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		p := h.entry(pid)
+		if i < 2 {
+			if p == nil || !p.Live() || len(p.Members) != 2-i || slicesContainsString(p.Members, mid) {
+				t.Fatalf("parent after member %d: live=%v members=%v", i, p != nil && p.Live(), p != nil && p.Members)
+			}
+			if m := h.entry(mid); m == nil || m.Live() || m.Parent != "" {
+				t.Fatalf("wrong member not retired and detached: %+v", m)
+			}
+		} else if p == nil || p.Live() || p.Status != entry.Retired {
+			t.Fatalf("parent with all members wrong was not retired: %+v", p)
+		}
+	}
+}
+
+func TestWrongParentKeepsMembersAndBlocksOldParentWording(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	pid := seedWrongLineageParent(h, 2)
+	h.st.Lock()
+	_, err := h.c.MarkWrongBy(pid, "assistant", "parent wrong")
+	h.st.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := h.entry(pid); p == nil || p.Live() {
+		t.Fatalf("wrong parent remained live: %+v", p)
+	}
+	for i := 0; i < 2; i++ {
+		if m := h.entry(fmt.Sprintf("wrong-parent-member-%d", i)); m == nil || !m.Live() {
+			t.Fatalf("member %d was retired with parent: %+v", i, m)
+		}
+	}
+	p := h.entry(pid)
+	candidate := &entry.Entry{Facet: p.Facet, Grain: entry.Class, Text: p.Text}
+	cid := EntryID(candidate.Facet, candidate.Grain, candidate.Text, "")
+	h.st.Lock()
+	blocked := store.IsEntrySuppressedByTombstones(candidate, cid, h.st.S.WrongLineages)
+	h.st.Unlock()
+	if !blocked {
+		t.Fatal("old parent wording can be assembled again despite its lineage tombstone")
 	}
 }
 

@@ -112,6 +112,50 @@ func TestFreshNewSuggestionForRetiredLinkedRuleIsNotExecutable(t *testing.T) {
 	}
 }
 
+func TestRetiredRuleSuggestionCreatesNewRuleForReleasedRestatement(t *testing.T) {
+	text := "Synthetic requirement restated after its rule retired"
+	freshText := "Supervisor wording for the fresh rule"
+	old := dispRule("rule-retired-released", ledger.StatusRetired)
+	old.Text, old.CompactText = text, text
+	e := dispEntry("entry-released-retired", "2026-12-29")
+	e.Text = text
+	e.LedgerRef = old.ID
+	e.Evidence = []entry.Evidence{rootOwnerEvidence("2026-12-29", 2, text+" latest wording")}
+	e.MapSuggestion = &entry.LedgerMapSuggestion{Action: "attach", RuleID: old.ID, Day: "2026-12-29"}
+	a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, old)
+	h := a.ledgerHolder()
+	if err := h.Update(func(ls *ledger.State) (bool, error) {
+		ts := entry.NewLineageTombstone(old.ID, []string{"i-old-rule-entry"}, "2026-12-28T10:00:00Z", "")
+		ts.TextFingerprint = text
+		ls.RejectedLineages = append(ls.RejectedLineages, ts)
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	item := r4List(t, a)[e.ID]
+	if item.Suggestion == nil || item.Suggestion["action"] != "new" || item.Suggestion["rule_id"] != nil {
+		t.Fatalf("retired released suggestion=%#v reason=%q, want new without rule_id", item.Suggestion, item.SuggestionReason)
+	}
+	if _, err := callDecide(a, dispositionDecision{
+		Action: "catalog", CorrectionIDs: []string{e.ID}, Text: freshText,
+	}); err != nil {
+		t.Fatalf("catalog released restatement: %v", err)
+	}
+	newID := a.c.St.S.Entries[e.ID].LedgerRef
+	if newID == "" || newID == old.ID {
+		t.Fatalf("correction attached to %q, want a fresh rule", newID)
+	}
+	ls := h.Snapshot()
+	oldAfter := ls.Rules[old.ID]
+	if oldAfter == nil || oldAfter.Status != ledger.StatusRetired || oldAfter.Text != text || oldAfter.CompactText != text {
+		t.Fatalf("retired rule was overwritten: %+v", oldAfter)
+	}
+	if created := ls.Rules[newID]; created == nil || created.Text != freshText {
+		t.Fatalf("fresh rule %s has text %q, want supervisor wording", newID, created.Text)
+	}
+}
+
 func TestUndoRejectsNonDispositionRetirementOperation(t *testing.T) {
 	rule := dispRule("rule-page-retire", ledger.StatusActive)
 	a, _ := newDispositionApp(t, nil, rule)
