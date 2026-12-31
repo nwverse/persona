@@ -2,12 +2,12 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 )
 
 // Tests in agyoutside_test.go replace this read; production queries conversation_summaries.db.
@@ -17,7 +17,7 @@ func (c agyCLI) status(id string, a host.Agent, now time.Time, _ *listRound) str
 	n := c.n
 	return agy.ResolveLiveStatus(
 		a.AgentStatus,
-		n.workSent.recent(a.PaneID, now),
+		n.workSent.Recent(a.PaneID, now),
 		func() string { return n.agySelfHealBlocked(id, a, now) },
 		func() { n.noteBlockedAt(id, false, now) },
 	)

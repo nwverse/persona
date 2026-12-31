@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -182,7 +183,7 @@ func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return o
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
-func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
+func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return termflow.ReadonlyStartUnsupported() }
 func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
 	return filelocal.PreviewSessionImage(img, size)
 }

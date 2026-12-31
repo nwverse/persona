@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
@@ -21,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 func codexRemoteAskFixture(t *testing.T) (*Node, *fakeHub, *codexdriver.Server, *codexdaemon.Remote, string) {

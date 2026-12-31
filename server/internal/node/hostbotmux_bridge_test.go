@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -470,19 +472,19 @@ func TestBotmuxDeliveryRefusalSeams(t *testing.T) {
 	base := fmt.Errorf("%w: botmux refused", host.ErrNotDelivered)
 
 	swapBotmuxSeams(t, &bmxService{refusalKind: func(error) (string, bool) { return engineport.BotmuxCodeOwnerMismatch, true }}, true)
-	r := deliveryRefusal(base)
+	r := termflow.Botmux(botmuxRejection).Refusal(base)
 	var re *rpc.Error
-	if !errors.As(r, &re) || re.Code != notDelivered {
+	if !errors.As(r, &re) || re.Code != termflow.NotDelivered {
 		t.Fatalf("refusal = %v", r)
 	}
 	var data map[string]any
 	_ = json.Unmarshal(re.Data, &data)
-	if data["reason"] != botmuxOwnerMismatchReason {
+	if data["reason"] != termflow.BotmuxOwnerMismatchReason {
 		t.Fatalf("reason data = %v", data)
 	}
 
 	swapBotmuxSeams(t, &bmxService{daemonDown: func(error) (string, string, bool) { return "cli_test_app", "daemon offline", true }}, true)
-	if r := deliveryRefusal(base); r == nil {
+	if r := termflow.Botmux(botmuxRejection).Refusal(base); r == nil {
 		t.Fatal("daemon-down error must become a refusal")
 	}
 }
@@ -540,10 +542,10 @@ func TestBotmuxNonBotmuxSessionNotDecorated(t *testing.T) {
 func TestBotmuxSendRoutesThroughPort(t *testing.T) {
 	for _, c := range []struct {
 		status string
-		opts   sendOpts
+		opts   inputwire.SendOptions
 		asks   bool // a question of the session waits: botmux queues the message behind it, no dialog takes it
-	}{{proto.StatusIdle, sendOpts{}, false}, {proto.StatusIdle, sendOpts{Steer: true}, false}, {proto.StatusWorking, sendOpts{Steer: true}, false},
-		{proto.StatusWorking, sendOpts{}, true}} {
+	}{{proto.StatusIdle, inputwire.SendOptions{}, false}, {proto.StatusIdle, inputwire.SendOptions{Steer: true}, false}, {proto.StatusWorking, inputwire.SendOptions{Steer: true}, false},
+		{proto.StatusWorking, inputwire.SendOptions{}, true}} {
 		n, stub, _, home := bmxBridgeNode(t)
 		stub.agents = []host.Agent{bmxAgent(sidA, "claude", c.status)}
 		writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
@@ -551,14 +553,14 @@ func TestBotmuxSendRoutesThroughPort(t *testing.T) {
 		if c.asks {
 			n.activeAskTable().Enter(t.Context(), proto.Interaction{SessionID: sidA})
 		}
-		if err := n.send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
+		if err := n.sender().Send(context.Background(), sidA, "继续", nil, c.opts); err != nil {
 			t.Fatalf("%s steer=%v: %v", c.status, c.opts.Steer, err)
 		}
 		if got := stub.promptTexts(); !slices.Equal(got, []string{"继续"}) {
 			t.Fatalf("%s steer=%v: prompts %v", c.status, c.opts.Steer, got)
 		}
 		// A send that must read the box still cannot: refused, its read's class said (#36072).
-		if _, data := refusalOf(t, n.checkPaneFor(t.Context(), "botmux:"+sidA, "claude", sendOpts{readBox: true})); data["read_error"] != "unsupported" {
+		if _, data := refusalOf(t, n.terminalInput().Check(t.Context(), "botmux:"+sidA, n.cli("claude"), inputwire.SendOptions{ReadBox: true})); data["read_error"] != "unsupported" {
 			t.Errorf("botmux read refusal %v, want read_error unsupported", data)
 		}
 	}
@@ -580,7 +582,7 @@ func TestBotmuxRefusesUltracode(t *testing.T) {
 	if got := stub.promptTexts(); len(got) != 0 {
 		t.Fatalf("sent to botmux before a send: %v", got)
 	}
-	if err := n.send(context.Background(), sidA, "继续", nil, sendOpts{}); err != nil {
+	if err := n.sender().Send(context.Background(), sidA, "继续", nil, inputwire.SendOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if got := stub.promptTexts(); len(got) != 1 || got[0] != "继续" {

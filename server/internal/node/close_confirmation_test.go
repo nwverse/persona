@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -114,10 +115,10 @@ func TestForceCloseDialogAfterUnacceptedAllowOrLostPrompt(t *testing.T) {
 			n.allowed.m = map[string]*allowWatch{sidA: {head: "Permissions"}}
 		},
 		"lost first prompt": func(n *Node) {
-			n.lostFirst.set(sidA, lostDialog, time.Now())
+			n.lostFirst.Set(sidA, termflow.LostDialog, time.Now())
 		},
 		"lost work-agent first prompt": func(n *Node) {
-			n.lostFirst.set(sidA, lostWorkDialog(), time.Now())
+			n.lostFirst.Set(sidA, termflow.LostWorkDialog(), time.Now())
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

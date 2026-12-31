@@ -22,12 +22,13 @@ import (
 	"time"
 	"unicode/utf16"
 
-	"golang.org/x/sys/windows"
-
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/startfile"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"golang.org/x/sys/windows"
 )
 
 // Against a real herdr on Windows (#8107): what the node types into a new herdr pane whose shell is Windows
@@ -288,15 +289,15 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 			if !powerShellPane(shells...) {
 				t.Fatalf("a new herdr pane on Windows PowerShell resolved to %q", shells)
 			}
-			cmd := n.agentStartCommand(withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line), shellQuote, shells...)
-			typed, err := n.typeStart(ctx, launch, created, ws, id, cmd, shells...)
+			cmd := n.agentStartCommand(classic.WithHerdrAgent(classic.TypedHerdrAgent(launch, "claude", shells...), line), shellQuote, shells...)
+			typed, err := n.starter(ctx, launch).Type(ctx, created, ws, id, cmd, true, shells...)
 			if err != nil {
 				t.Fatalf("typeStart: %v", err)
 			}
 			probe := n.probeFor(ctx, id, "gw8107", shells)
 			probe.typed(typed)
 			a, err := n.waitReady(ctx, pane, probe)
-			typed.done()
+			typed.Done()
 			if err != nil {
 				t.Fatalf("claude through the ~/.bashrc launcher did not come up: %v\n%s", err, redact(readTail(c, created.Pane.ID)))
 			}
@@ -317,8 +318,8 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 			}
 			argv := claudeArgv(t, id, "claude.exe")
 			checkClaudeArgs(t, n, argv, "--session-id", id)
-			_ = n.sendKeys(ctx, pane, "ctrl+c")
-			_ = n.sendKeys(ctx, pane, "ctrl+c")
+			_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
+			_ = n.paneIO().SendKeys(ctx, pane, "ctrl+c")
 		})
 	}
 
@@ -351,7 +352,7 @@ func TestLiveWindowsHerdrStart(t *testing.T) {
 				t.Fatalf("typed %d lines: %q", len(lines), lines)
 			}
 			t.Logf("typed into the Git Bash pane: %s", redact(lines[0]))
-			prefix := ". '" + filepath.ToSlash(n.dir) + "/" + startScriptPrefix
+			prefix := ". '" + filepath.ToSlash(n.dir) + "/" + startfile.StartScriptPrefix
 			if !strings.HasPrefix(lines[0], prefix) || !strings.HasSuffix(lines[0], ".sh' && true "+shellQuote(id)) {
 				t.Errorf("the Git Bash line is not the POSIX source line (%s… && true '<id>')", redact(prefix))
 			}
@@ -596,7 +597,7 @@ func waitTurn(t *testing.T, n *Node, id, text string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Minute)
 	for {
-		if p := n.transcriptPath(id); p != "" {
+		if p := n.TranscriptPath(id); p != "" {
 			if b, err := os.ReadFile(p); err == nil && answered(b, text) {
 				return
 			}
@@ -922,7 +923,7 @@ func checkClaudeArgs(t *testing.T, n *Node, argv []string, flag, id string) {
 
 func checkNoStartFiles(t *testing.T, dir string) {
 	t.Helper()
-	left, _ := filepath.Glob(filepath.Join(dir, startScriptPrefix+"*.sh"))
+	left, _ := filepath.Glob(filepath.Join(dir, startfile.StartScriptPrefix+"*.sh"))
 	if len(left) != 0 {
 		t.Errorf("start files left in the node's directory: %q", redactAll(left))
 	}
@@ -1046,7 +1047,7 @@ func agentCwd(t *testing.T, n *Node, id string) string {
 // firstUserText is the text of the first user message in id's transcript.
 func firstUserText(t *testing.T, n *Node, id string) string {
 	t.Helper()
-	p := n.transcriptPath(id)
+	p := n.TranscriptPath(id)
 	if p == "" {
 		t.Fatalf("no transcript for %s", id)
 	}

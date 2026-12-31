@@ -3,36 +3,19 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// codeRouteUnavailable is returned when a manager-leased route is no longer live/loaded on this node (#12604).
-const codeRouteUnavailable = "route_unavailable"
-
-func withSessionRoute(ctx context.Context, route proto.SessionRouteRef) context.Context {
-	return context.WithValue(ctx, sessionexec.RouteKey{}, route)
-}
-
-func sessionRouteFrom(ctx context.Context) (proto.SessionRouteRef, bool) {
-	route, ok := ctx.Value(sessionexec.RouteKey{}).(proto.SessionRouteRef)
-	return route, ok && route.Valid()
-}
-
-func routeUnavailable(route proto.SessionRouteRef) error {
-	return refusal(codeRouteUnavailable, fmt.Sprintf("leased route %s:%s is unavailable", route.Kind, route.ID), nil)
-}
 
 func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	if event != nodeproto.EventRouteFence {
@@ -52,17 +35,6 @@ func (n *Node) onRouteFenceEvent(event string, params json.RawMessage) bool {
 	}
 	n.execution().Routes().Advance(n.resolveAlias(p.SessionID), route, p.Epoch)
 	return true
-}
-
-type admissionKey struct{}
-
-func admissionFrom(ctx context.Context) sessionexec.Admission {
-	a, _ := ctx.Value(admissionKey{}).(sessionexec.Admission)
-	return a
-}
-
-func parseRouteParamStrict(params json.RawMessage) (proto.SessionRouteRef, bool, bool) {
-	return runtimeextras.ParseRouteParamStrict(params)
 }
 
 // RuntimeThread returns the Codex thread UUID named by a connected runtime session id, if any.
@@ -117,7 +89,7 @@ func (n *Node) codexTerminalControlRoute(method, id string) proto.SessionRouteRe
 		return proto.SessionRouteRef{}
 	}
 	h, _, err := n.paneHost(a.PaneID)
-	if err != nil || !drivesScreen(h) {
+	if err != nil || !termflow.DrivesScreen(h) {
 		return proto.SessionRouteRef{}
 	}
 	if method == "session.close" {
@@ -168,16 +140,16 @@ func (n *Node) runtimeForRouteGen(route proto.SessionRouteRef) (*runtimeConn, st
 }
 
 // paneForRoute resolves the exact live terminal pane named by a manager-leased terminal route (#12604).
-func (n *Node) paneForRoute(id string, route proto.SessionRouteRef) (string, error) {
-	if a, ok := n.agent(id); ok && a.PaneID != "" && a.AgentStatus != proto.StatusOffline && terminalRouteID(a.PaneID) == route.ID {
+func (n *Node) PaneForRoute(id string, route proto.SessionRouteRef) (string, error) {
+	if a, ok := n.agent(id); ok && a.PaneID != "" && a.AgentStatus != proto.StatusOffline && sessionexec.TerminalRouteID(a.PaneID) == route.ID {
 		return a.PaneID, nil
 	}
 	for _, a := range n.contestedPanesSnapshot()[id] {
-		if a.PaneID != "" && a.AgentStatus != proto.StatusOffline && terminalRouteID(a.PaneID) == route.ID {
+		if a.PaneID != "" && a.AgentStatus != proto.StatusOffline && sessionexec.TerminalRouteID(a.PaneID) == route.ID {
 			return a.PaneID, nil
 		}
 	}
-	return "", routeUnavailable(route)
+	return "", sessionexec.RouteUnavailable(route)
 }
 
 // terminalRouteAliasSession resolves a companion address a manager leased a terminal route for
@@ -188,7 +160,7 @@ func (n *Node) terminalRouteAliasSession(id string, route proto.SessionRouteRef)
 		return id
 	}
 	rowID, a, _ := n.agyOpenIn(id)
-	if rowID == "" || terminalRouteID(a.PaneID) != route.ID || a.AgentStatus == proto.StatusOffline {
+	if rowID == "" || sessionexec.TerminalRouteID(a.PaneID) != route.ID || a.AgentStatus == proto.StatusOffline {
 		return id
 	}
 	return rowID
@@ -227,12 +199,12 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 		return assistantTarget()
 	}
 	if paneNamed {
-		return terminalTurn{n}, agentexec.SessionBinding(id), nil
+		return termhost.NewTerminalTurn(termflow.NewTurn(n.terminalRoutes(), n, n, n)), agentexec.SessionBinding(id), nil
 	}
 	turn, live, err := runtimeTurn{n: n, leased: hasRoute}, true, error(nil)
 	if hasRoute {
 		if turn.h, id, turn.gen, live = n.runtimeForRouteGen(route); !live {
-			return nil, none, routeUnavailable(route)
+			return nil, none, sessionexec.RouteUnavailable(route)
 		}
 		if turn.gen, turn.memRev, err = n.validateDesktopOwner(ctx, method, id, turn.h, turn.gen, true); err != nil {
 			return nil, none, err
@@ -250,14 +222,14 @@ func (n *Node) turnOwner(ctx context.Context, id string, route proto.SessionRout
 		}
 		if turn.h == nil {
 			a, _ := n.agent(id)
-			_, work := n.workAgentPaneOwner(a)
+			_, work := n.WorkAgentPaneOwner(a)
 			if _, unread := n.terminalOnly(id); work || unread || n.ompStopped(method, id) || n.cursorStored(method, id) {
 				return nil, none, nil
 			}
 			if n.isAssistantSession(id) {
 				return assistantTarget()
 			}
-			return terminalTurn{n}, agentexec.SessionBinding(id), nil
+			return termhost.NewTerminalTurn(termflow.NewTurn(n.terminalRoutes(), n, n, n)), agentexec.SessionBinding(id), nil
 		}
 	}
 	return turn, agentexec.SessionBinding(id), nil
@@ -278,7 +250,7 @@ func (o runtimeTurn) Interrupt(ctx context.Context, b agentexec.Binding, req age
 	if desktop {
 		ctx = runtimeextras.WithRuntimeDesktopDispatchCtx(ctx, o.gen, o.leased, o.memRev)
 	}
-	dispatch := runtimeDispatchFrom(ctx)
+	dispatch := runtimeextras.RuntimeDispatchFrom(ctx)
 	gen, err := o.n.runtimes.checkDispatchCtx(o.h, id, desktop, dispatch)
 	if err != nil {
 		return 0, err
@@ -292,59 +264,7 @@ func (o runtimeTurn) Interrupt(ctx context.Context, b agentexec.Binding, req age
 	return o.n.interruptRuntimeTurn(runtimeextras.PreserveRuntimeDispatchCtx(ctx, dispatch, gen), o.h, id, req.Interactive, req.Source, req.Reason)
 }
 
-// terminalTurn interrupts a session in a terminal: one Esc in its pane, unless whoever runs there says that Esc stops
-// nothing now. It does not wait for the session's write lock, so a message on its way in never holds Stop back.
-type terminalTurn struct{ n *Node }
-
-func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
-	n, id := o.n, string(b.SessionID)
-	if _, live := n.agent(id); !live {
-		// A claude outside Persona's panes (the desktop app's, another terminal's): through its inbox (claudebg.go).
-		if handled, err := n.interruptOutside(ctx, id); err != nil {
-			return 0, err
-		} else if handled {
-			return agentexec.InterruptRequested, nil
-		}
-	}
-	if err := n.switching().Refusal(id); err != nil { // as keys says it, before the turn's state
-		return 0, err
-	}
-	// Resolve once, then judge the agent on that actual route. paneFor may discover a host agent or an outside
-	// tmux Claude that the first lookup did not know; both need the same no-Esc-on-idle guard (#10827).
-	pane, err := n.paneFor(ctx, id)
-	over := n.turnOver(id) // before the key: the Escape itself may end a turn
-	background := over && n.backgroundRuns(id)
-	if err == nil {
-		a, live := n.agent(id)
-		if !n.paneOwner(paneSend{n: n, id: id}, a).escStops(ctx, pane, a, live) {
-			if !live {
-				// There is no host agent for turnOver here: the owner's own word proves the foreground is over. Keep the
-				// background-specific result on this route too, instead of reporting plain not_running (#10828).
-				background = n.backgroundRuns(id)
-			}
-			if background {
-				// No Escape goes into a finished turn's box (#10827), but a background command still running is not a
-				// successful interruption either: keep #10828's explicit outcome and terminal recovery instruction.
-				return 0, refusal(proto.CodeTurnOverBackground, i18n.T(i18n.From(ctx), "rpc-errors."+proto.CodeTurnOverBackground), nil)
-			}
-			return agentexec.InterruptNotRunning, nil
-		}
-	}
-	qPath := n.transcriptPath(id)
-	qStat, _ := os.Stat(qPath) // nil without a transcript
-	n.listPolicy.Suggestions().Drop(id)
-	if err != nil {
-		return 0, err
-	}
-	n.logf("session %s: sending Esc source=session.interrupt at_ms=%d", id, time.Now().UnixMilli())
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return 0, err
-	}
-	outcome, err := termhost.NewPaneDriver(h, ref).Interrupt(ctx, b, req)
-	if err != nil {
-		return 0, err
-	}
+func (n *Node) Interrupted(id, qPath string, qStat os.FileInfo) {
 	n.withdraws.rearm(id)
 	if qPath != "" {
 		n.forgetMeta(qPath)
@@ -356,5 +276,4 @@ func (o terminalTurn) Interrupt(ctx context.Context, b agentexec.Binding, req ag
 			})
 		}
 	}
-	return outcome, nil
 }

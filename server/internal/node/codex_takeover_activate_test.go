@@ -16,16 +16,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
-	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
-
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/codexdriver"
 )
 
 var (
@@ -291,11 +291,11 @@ func TestCodexTakeoverHostSelectsAvailableLauncher(t *testing.T) {
 
 			gotCtx, err := n.takeoverHost(context.Background())
 			if tc.wantKind != "" {
-				if err != nil || n.startKind(gotCtx) != tc.wantKind {
-					t.Fatalf("takeoverHost = (%q, %v), want %q", n.startKind(gotCtx), err, tc.wantKind)
+				if err != nil || n.StartKind(gotCtx) != tc.wantKind {
+					t.Fatalf("takeoverHost = (%q, %v), want %q", n.StartKind(gotCtx), err, tc.wantKind)
 				}
 			} else if err == nil {
-				t.Fatalf("expected error from takeoverHost, got %q", n.startKind(gotCtx))
+				t.Fatalf("expected error from takeoverHost, got %q", n.StartKind(gotCtx))
 			}
 
 			cwd := t.TempDir()
@@ -377,7 +377,7 @@ func TestSendCodexDoesNotColdResumeOnSharedRemote(t *testing.T) {
 	if row.Capabilities.Send || row.Capabilities.Takeover == nil || !row.Capabilities.Takeover.CanResume {
 		t.Fatalf("cold history should be read-only with its takeover offered: %+v (%+v)", row.Capabilities, row.Capabilities.Takeover)
 	}
-	err := n.send(t.Context(), id, "continue", nil, sendOpts{})
+	err := n.sender().Send(t.Context(), id, "continue", nil, inputwire.SendOptions{})
 	if refusalCode(err) == "" || f.Count("thread/resume") != 0 || f.Count("turn/start") != 0 {
 		t.Fatalf("send = %v, resumes = %v, turns = %v", err, f.Sent("thread/resume"), f.Sent("turn/start"))
 	}

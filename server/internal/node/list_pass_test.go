@@ -152,7 +152,7 @@ func TestTranscriptPathTakesTheRolloutStatFromThePass(t *testing.T) {
 	if got := n.transcriptPathIn(id, pass); got != path {
 		t.Fatalf("within the pass the transcript is %q, want the rollout it stat'ed %q", got, path)
 	}
-	if got := n.transcriptPath(id); got != "" {
+	if got := n.TranscriptPath(id); got != "" {
 		t.Fatalf("without a pass the removed rollout is still found: %q", got)
 	}
 }

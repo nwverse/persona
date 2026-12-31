@@ -90,7 +90,7 @@ func TestClaudeTerminalPromptScope(t *testing.T) {
 	pane := &ownerTmuxPane{}
 	n := &Node{hosts: host.NewRegistry(pane)}
 	const raw = "!status"
-	if err := n.prompt(context.Background(), "tmux:orc:@11.%11", raw); err != nil {
+	if err := n.terminalInput().Prompt(context.Background(), "tmux:orc:@11.%11", raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.promptClaude(context.Background(), "tmux:orc:@11.%11", raw); err != nil {

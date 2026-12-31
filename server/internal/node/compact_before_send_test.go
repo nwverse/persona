@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,7 +62,7 @@ func TestCompactLivenessUnlistedClaudeWithItsBox(t *testing.T) {
 
 func TestCompactLivenessTerminalConfirmed(t *testing.T) {
 	transient := errors.New("socket busy")
-	for _, err := range []error{&herdr.Error{Code: "pane_not_found"}, host.ErrNotRunning, errTerminalFinished, transient} {
+	for _, err := range []error{&herdr.Error{Code: "pane_not_found"}, host.ErrNotRunning, host.ErrTerminalFinished, transient} {
 		n, _ := newCompactTestNode("", err)
 		deleteLiveAgent(n, "s1")
 		obs := n.compactLivenessObservation(t.Context(), "s1", "w1:p1", false)
@@ -151,7 +152,7 @@ func TestSendAfterTurnReleasesInputDuringRetryWait(t *testing.T) {
 		n.localTranscripts.Paths().SetNow("s1", p)
 		n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{p: {mtime: st.ModTime(), contextTokens: 99000, contextWindow: 100000}})
 		done := make(chan time.Time, 1)
-		go func() { n.sendAfterTurn("s1", "held", nil, sendOpts{}); done <- time.Now() }()
+		go func() { n.sendAfterTurn("s1", "held", nil, inputwire.SendOptions{}); done <- time.Now() }()
 		synctest.Wait() // The attempt owns input while waiting for the composer.
 		if release, ok := n.execution().Writes().TryTake("s1"); ok {
 			release()

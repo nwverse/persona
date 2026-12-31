@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -378,7 +380,7 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 // agyHeldCall drives the companion's agy-<conversation> while an agy in a terminal has it open (agyOpenIn, #13603): a
 // message or an interrupt goes to the pane running it, or to an agy in a terminal no engine runs that was started with
 // a token the node can read (agyoutside.go); nothing else may drive it from the companion, so the rest is refused.
-func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg paneMessage) (any, error) {
+func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.Agent, params json.RawMessage, msg inputwire.Message) (any, error) {
 	if method == "session.send" {
 		if isGuest, isRoom, _, _, _ := n.guests(nil).Resolve(id, ""); isGuest {
 			if isRoom {
@@ -398,7 +400,7 @@ func (n *Node) agyHeldCall(ctx context.Context, method, id, pane string, a host.
 			return res, err
 		}
 	}
-	return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
+	return nil, sessionexec.Refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
 }
 
 // agyLivePane is a live pane running agy: its session id and agent.

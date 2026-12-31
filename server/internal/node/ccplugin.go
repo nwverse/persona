@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -454,7 +455,7 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 	default:
 		return false, peer.RelayBusy
 	}
-	anchor := peer.NewTranscriptAnchor(n.transcriptPath(id))
+	anchor := peer.NewTranscriptAnchor(n.TranscriptPath(id))
 	m := peer.PluginMessage{ID: strings.ReplaceAll(newUUID(), "-", ""), Text: text, DeadlineMS: time.Now().Add(ccPluginSubmitWait).UnixMilli()}
 	acks := n.ccPlugins.Expect(id, m.ID)
 	defer n.ccPlugins.Settle(id, m.ID)
@@ -465,11 +466,11 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 	submitted := false
 	cursor := peer.NewPluginTranscriptCursor(text)
 	for {
-		anchor.Path = n.transcriptPath(id)
+		anchor.Path = n.TranscriptPath(id)
 		obs := cursor.ObserveContext(ctx, anchor)
 		if obs.Seen {
 			if claudeowner.VerifyPluginEnqueueLive(obs) {
-				markSendQueued(ctx)
+				sessionexec.MarkQueued(ctx, false)
 			}
 			return true, ""
 		}

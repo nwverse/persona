@@ -22,8 +22,6 @@ import (
 // desktop app, of runtimes and of engines that run agents themselves (Paseo, Cindy), and a branch nothing has started
 // yet (fork.go), whose first message starts it.
 
-const agentStopped = proto.CodeAgentStopped
-
 // stoppedReason is a stopped agent's read_only_reason (the apps show their own words for it).
 const stoppedReason = "Agent 已停止：对话和终端可以看，它不再收消息；要它接着做，在终端页点「恢复」"
 
@@ -37,13 +35,6 @@ func (n *Node) desktopSession(id string) bool {
 	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
-}
-
-// stoppedRefusal refuses a send to session id's stopped agent: nothing was typed.
-func (n *Node) stoppedRefusal(id string) error {
-	log.Printf("send %s: the agent has stopped: refused, nothing typed", id)
-	return refusal(agentStopped, "这个 Agent 已经停了：对话和终端还在，它不再收消息，这次没有发送。要它接着做，在它的终端页点「恢复」。",
-		map[string]any{"delivered": "none"})
 }
 
 // freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
@@ -118,7 +109,7 @@ func (n *Node) inKeptTerminal(ctx context.Context, id, cwd string) context.Conte
 	if err != nil {
 		return ctx
 	}
-	launch, err := n.launcherFor(n.startKind(ctx))
+	launch, err := n.launcherFor(n.StartKind(ctx))
 	if err != nil {
 		return ctx
 	}

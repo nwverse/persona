@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -221,7 +222,7 @@ func assertFileRefusalDelivery(t *testing.T, err error) *rpc.Error {
 		Delivered string `json:"delivered"`
 		Retryable *bool  `json:"retryable"`
 	}
-	if err := json.Unmarshal(refusal.Data, &data); err != nil || data.Delivered != deliveredNone || data.Retryable == nil || *data.Retryable {
+	if err := json.Unmarshal(refusal.Data, &data); err != nil || data.Delivered != sessionexec.DeliveredNone || data.Retryable == nil || *data.Retryable {
 		t.Errorf("file refusal must report no delivery and explicit non-retryability: %s (%v)", refusal.Data, err)
 	}
 	return refusal

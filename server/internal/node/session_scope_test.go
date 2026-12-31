@@ -48,14 +48,14 @@ func TestNodeSessionScopeProfilesAndHistory(t *testing.T) {
 	if got := n.claudeDirsOwner().ConfigDirs(); !reflect.DeepEqual(got, []string{n.sessionScope.claude}) {
 		t.Fatalf("profiles: %v", got)
 	}
-	if got := n.transcriptPath(own); got != ownPath {
+	if got := n.TranscriptPath(own); got != ownPath {
 		t.Fatalf("own history: %q", got)
 	}
 	n.localTranscripts.Paths().SetNow(original, originalPath) // a late hook must not introduce the primary node's history.
-	if got := n.transcriptPath(original); got != "" {
+	if got := n.TranscriptPath(original); got != "" {
 		t.Fatalf("original history leaked: %q", got)
 	}
-	if got := n.transcriptPath(other); got != "" {
+	if got := n.TranscriptPath(other); got != "" {
 		t.Fatalf("another cwd leaked: %q", got)
 	}
 	n.setKept([]string{original, other})
@@ -102,7 +102,7 @@ func TestNodeSessionScopeInternalAssistantSymlink(t *testing.T) {
 	}
 	const own = "bbbbbbbb-0000-0000-0000-000000000004"
 	path := scopeClaudeTranscript(t, n.sessionScope.claude, own, canonical)
-	if got := n.transcriptPath(own); got != path {
+	if got := n.TranscriptPath(own); got != path {
 		t.Fatalf("canonical history rejected: %q", got)
 	}
 	rows := n.appendOffline(nil, map[string]bool{})
@@ -126,7 +126,7 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	if got := n.codexPool.Register(filepath.Join(n.home, ".codex"), remoteRaw, rolloutPath(filepath.Join(n.home, ".codex"), remoteRaw)); got != "" {
 		t.Fatalf("external rollout registered: %s", got)
 	}
-	if got := n.transcriptPath(remoteRaw); got != "" {
+	if got := n.TranscriptPath(remoteRaw); got != "" {
 		t.Fatalf("original Codex history leaked: %s", got)
 	}
 	if got := n.codexSessions(map[string]bool{}); len(got) != 0 {
@@ -145,7 +145,7 @@ func TestNodeSessionScopeRejectsExternalCodexDiscovery(t *testing.T) {
 	}
 	resetCodexPool(n)
 	n.codexPool.Configure(proto.CodexConfig{})
-	if got := n.transcriptPath(remoteOther); !sameOnDisk(got, destination) { // found on disk
+	if got := n.TranscriptPath(remoteOther); !sameOnDisk(got, destination) { // found on disk
 		t.Fatalf("private Codex history lost: %q", got)
 	}
 }

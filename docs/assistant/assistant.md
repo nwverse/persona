@@ -2720,7 +2720,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   (the process did not start, the computer is away) clears the mark and is tried again by itself.
 - **A try in doubt is never sent again by itself (#10669).** A try that may have gone in (no answer in time, the link
   dropped, the manager stopped or restarted during it, or the hub's own first try unknown) cannot be settled by
-  sending again: the node remembers ids only in memory for ten minutes (`server/internal/node/sendsafe.go`), and the
+  sending again: the node remembers ids only in memory for ten minutes (`server/internal/node/sessionexec/delivery.go`), and the
   transcript can be late or unreadable. Such a message is only looked for in the conversation's latest turns, by id,
   or by its words written since the try where the node forgot the tie (it restarted), at 15 s, 45 s, 1 min 45 s and
   3 min after the doubt began (`undeliveredLookFor`: long enough for a line a busy computer writes late or a read

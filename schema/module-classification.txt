@@ -1083,6 +1083,7 @@ go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
 go server/internal/node/agentexec/termhost/reclaim core
+go server/internal/node/agentexec/termhost/startfile core
 go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
@@ -1187,9 +1188,11 @@ go server/internal/node/secgate/tools core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
+go server/internal/node/sessionexec/inputwire core
 go server/internal/node/sessionexec/panes core
 go server/internal/node/sessionexec/record/recordtest core
 go server/internal/node/sessionexec/switchflow core
+go server/internal/node/sessionexec/terminal core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
 go server/internal/node/startreceipt core

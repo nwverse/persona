@@ -75,7 +75,7 @@ func (p readyPort) ReadPane(ctx context.Context, pane, source string, lines int)
 func (p readyPort) PaneGone(err error) bool { return errors.Is(err, errNoOrcaTerminal) }
 
 func (p readyPort) SendKeys(ctx context.Context, pane string, keys ...string) {
-	_ = p.n.sendKeys(ctx, pane, keys...)
+	_ = p.n.paneIO().SendKeys(ctx, pane, keys...)
 }
 
 func (p readyPort) Pause(d time.Duration) { time.Sleep(d) }
@@ -107,7 +107,7 @@ func (p readyPort) ExternalImportsShown(screenText string) bool {
 func (p readyPort) MayHaveShellMiss(screenText string) bool { return mayHaveShellMiss(screenText) }
 
 func (p readyPort) PaneAgent(ctx context.Context, pane string) (*host.Agent, error) {
-	return p.n.paneAgent(ctx, pane)
+	return p.n.paneIO().PaneAgent(ctx, pane)
 }
 
 func (p readyPort) ShellBackOrUnknown(ctx context.Context, pane string) bool {

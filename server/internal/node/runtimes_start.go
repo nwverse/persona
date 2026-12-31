@@ -24,6 +24,7 @@ import (
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -106,7 +107,7 @@ func (n *Node) checkReadonlySessionIDReplayRoute(ctx context.Context, host, laun
 	ids := n.readonlySessionIDs(nil, id)
 	boundRT, _, dispatch, _, conflict := n.readonlyBindingForSessionIDs(ids...)
 	if n.runtimes.isPendingReadonly(ids...) || conflict {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	owner, _, known := n.runtimes.belongs(id)
 	expectedRT, needsTarget := runtimeextras.ReadonlyReplayExpectedRuntime(boundRT, dispatch, known, owner != nil && owner.externalEnforcedReadonlyRuntime(), owner.id)
@@ -115,12 +116,12 @@ func (n *Node) checkReadonlySessionIDReplayRoute(ctx context.Context, host, laun
 	}
 	routeCtx := withStartHost(ctx, host)
 	if n.usesAgyPane(routeCtx, launcher, agentType) {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	target, _ := n.startRuntimeIn(routeCtx, launcher)
 	currentOwner := n.runtimes.ownerOf(id)
 	if target == nil || !runtimeextras.ReplayRouteAllowed(expectedRT, target.id(), currentOwner == nil || currentOwner == target) {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	return nil
 }
@@ -129,16 +130,16 @@ func (n *Node) checkReadonlyResumeHost(host, id string) error {
 		return nil
 	}
 	if n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	if host != "" && n.enforcedReadonlyRuntimeOf(id) != "" && !runtimeextras.ReadonlyResumeHostAllowed(host, n.enforcedReadonlyRuntimeOf(id), engineRuntimes[host] != "") {
-		return readonlyStartUnsupported()
+		return termflow.ReadonlyStartUnsupported()
 	}
 	return nil
 }
 func (n *Node) readonlyResumeRecordConflict(ctx context.Context, id string, st record.View, target *runtimeConn, p runtimeStartParams) bool {
 	launcher := cmp.Or(p.Launcher, st.Launcher())
-	transcript, targetRuntimeID, ownedTranscript := n.transcriptPath(id), "", ""
+	transcript, targetRuntimeID, ownedTranscript := n.TranscriptPath(id), "", ""
 	if target != nil {
 		targetRuntimeID = target.id()
 		target.mu.Lock()
@@ -155,15 +156,15 @@ func (n *Node) runtimeResume(ctx context.Context, p runtimeStartParams) (*proto.
 	st, _ := n.state.Get(id)
 	enforcedRT := n.enforcedReadonlyRuntimeOf(id)
 	if n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
-		return nil, nil, readonlyStartUnsupported(), true
+		return nil, nil, termflow.ReadonlyStartUnsupported(), true
 	}
-	if _, onEngine := engineRuntimes[n.startKind(ctx)]; onEngine && enforcedRT == "" {
+	if _, onEngine := engineRuntimes[n.StartKind(ctx)]; onEngine && enforcedRT == "" {
 		return nil, nil, nil, false
 	}
 	if enforcedRT != "" {
 		if ex := n.exclusiveRuntime(ctx); ex != nil {
 			if _, own := ex.launcherNamed(cmp.Or(p.Launcher, st.Launcher())); own {
-				return nil, nil, readonlyStartUnsupported(), true
+				return nil, nil, termflow.ReadonlyStartUnsupported(), true
 			}
 		}
 	}
@@ -172,7 +173,7 @@ func (n *Node) runtimeResume(ctx context.Context, p runtimeStartParams) (*proto.
 	if h != nil {
 		if _, engine := engineRuntimes[h.id()]; engine {
 			if enforcedRT != "" {
-				return nil, nil, readonlyStartUnsupported(), true
+				return nil, nil, termflow.ReadonlyStartUnsupported(), true
 			}
 			return nil, nil, nil, false
 		}
@@ -192,11 +193,11 @@ func (n *Node) runtimeResume(ctx context.Context, p runtimeStartParams) (*proto.
 			ownerRuntime = owner.id()
 		}
 		if target == nil || n.readonlyResumeRecordConflict(ctx, id, st, target, p) {
-			return nil, nil, readonlyStartUnsupported(), true
+			return nil, nil, termflow.ReadonlyStartUnsupported(), true
 		}
 		_, engine := engineRuntimes[target.id()]
 		if !runtimeextras.ReadonlyResumeBindingAllowed(enforcedRT, target.id(), target.agent(), ownerRuntime, owner != nil, st.EnforceReadonlyOSSandbox(), target.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(target, launcher), engine, companionAgent(enforcedRT) && n.usesAgyPane(ctx, launcher, p.AgentType)) {
-			return nil, nil, readonlyStartUnsupported(), true
+			return nil, nil, termflow.ReadonlyStartUnsupported(), true
 		}
 		p.Launcher = launcher
 		return n.runtimeResumeOn(ctx, target, p, st)
@@ -204,17 +205,17 @@ func (n *Node) runtimeResume(ctx context.Context, p runtimeStartParams) (*proto.
 	switch runtimeextras.ResumeRoute(enforcedRT, known && h != nil, p.EnforceReadonly, st.DispatchReadonly(), external) {
 	case "owner":
 		if n.readonlyResumeRecordConflict(ctx, id, st, h, p) {
-			return nil, nil, readonlyStartUnsupported(), true
+			return nil, nil, termflow.ReadonlyStartUnsupported(), true
 		}
 		return n.runtimeResumeOn(ctx, h, p, st)
 	}
-	if !known && (p.EnforceReadonly || st.DispatchReadonly()) && p.Launcher != "" && st.EngineRuntime() == "" && st.Pane() == "" && n.transcriptPath(id) == "" {
+	if !known && (p.EnforceReadonly || st.DispatchReadonly()) && p.Launcher != "" && st.EngineRuntime() == "" && st.Pane() == "" && n.TranscriptPath(id) == "" {
 		target, model := n.startRuntimeIn(ctx, p.Launcher)
 		if target == nil || target.traits().readonlySandbox || !target.externalEnforcedReadonlyRuntime() || n.usesAgyPane(ctx, p.Launcher, p.AgentType) {
 			return nil, nil, nil, false
 		}
 		if n.readonlyResumeRecordConflict(ctx, id, st, target, p) {
-			return nil, nil, readonlyStartUnsupported(), true
+			return nil, nil, termflow.ReadonlyStartUnsupported(), true
 		}
 		p.Model = cmp.Or(p.Model, model)
 		return n.runtimeResumeOn(ctx, target, p, st)
@@ -235,7 +236,7 @@ func (n *Node) runtimeResumeOn(ctx context.Context, h *runtimeConn, p runtimeSta
 	_, engine := engineRuntimes[h.id()]
 	sandboxed := h.traits().readonlySandbox
 	if !runtimeextras.ReadonlyResumeStartAllowed(launcherKnown, canStart, engine, st.EnforceReadonlyRuntime() != "", st.EnforceReadonlyRuntime() == h.id(), st.EnforceReadonlyOSSandbox() == sandboxed && (!st.EnforceReadonlyOSSandbox() || h.agySandboxSentLocked()), n.runtimeSupportsEnforcedReadonlyForLauncher(h, p.Launcher)) {
-		return nil, nil, readonlyStartUnsupported(), true
+		return nil, nil, termflow.ReadonlyStartUnsupported(), true
 	}
 	p.EnforceReadonly = true
 	s, instead, err := n.runtimeStartOn(ctx, h, p)
@@ -249,7 +250,7 @@ func (n *Node) readonlyStartReplayDecision(h *runtimeConn, p runtimeStartParams)
 	_, boundRT, _, dispatch, conflict, _ := n.readonlyCallBinding(h, p.SessionID)
 	enforce, reject := runtimeextras.ReadonlySessionIDReplayDecision(n.runtimes.isPendingReadonly(ids...), conflict, boundRT, h.id(), dispatch)
 	if reject {
-		return false, readonlyStartUnsupported()
+		return false, termflow.ReadonlyStartUnsupported()
 	}
 	return enforce, nil
 }
@@ -292,7 +293,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		return nil, nil, replayErr
 	}
 	if n.readonlyStartIDsBlocked(h, p.EnforceReadonly || hasStickyBinding || boundDispatch, p.SessionID, p.Resume) {
-		return nil, nil, readonlyStartUnsupported()
+		return nil, nil, termflow.ReadonlyStartUnsupported()
 	}
 	visitor, checkErr := n.sessionFlags().CheckAgentVisitor(ctx, n.guests(nil), p.Resume, p.SessionID, p.Cwd, p.Visitor, n.awaitStateLoaded)
 	if checkErr != nil {
@@ -325,7 +326,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	wantEnforceRO, enforceRO, rejectRO := runtimeextras.ResolveReadonlyStart(p.EnforceReadonly, enforcedResume, boundDispatch, replayReadonly, isEngineRuntime, h.isDaemon(), p.Launcher != "", launcherKnown, n.runtimeSupportsEnforcedReadonlyForLauncher(h, p.Launcher), p.PermissionMode, capsReadonly, h.agent(), launcherAgent, p.Launcher, boundLauncher, h.externalEnforcedReadonlyRuntime(), p.Shell, discoveredWrapper)
 	if rejectRO {
-		return nil, nil, readonlyStartUnsupported()
+		return nil, nil, termflow.ReadonlyStartUnsupported()
 	}
 	if enforceRO {
 		p.EnforceReadonly, p.PermissionMode = true, h.enforcedReadonlyMode(p.Launcher)
@@ -333,7 +334,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		p.PermissionMode, p.EnforceReadonly = proto.ModePlan, true
 	}
 	if !runtimeextras.PlanStartReadonlyAllowed(p.PermissionMode, capsReadonly) {
-		return nil, nil, readonlyStartUnsupported()
+		return nil, nil, termflow.ReadonlyStartUnsupported()
 	}
 	// A remote companion owns its filesystem. For a fresh local start, check the
 	// requested directory on this node before the companion can spawn a worker.
@@ -383,7 +384,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		supported := h.hello.Caps.BackendWorkspaceRoot
 		h.mu.Unlock()
 		if !supported && !b.TaskDispatch() {
-			return nil, nil, refusal("backend_workspace_unsupported", "This runtime cannot start in a prepared task directory.", nil)
+			return nil, nil, sessionexec.Refusal("backend_workspace_unsupported", "This runtime cannot start in a prepared task directory.", nil)
 		}
 		if supported {
 			params["backend_workspace_root"] = true
@@ -418,7 +419,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return runtimeextras.ReadonlyStartWindowForIDs(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, n.readonlyLauncherForIDs, n.trustedSandboxSessionIDs, roPredictedIDs, []string{p.Resume, p.SessionID, inputSession}, h.id(), account.sandboxed, h.traits().readonlySandbox, h.agySandboxSentLocked(), runtimeextras.OtherOwner(b.owner, h, p.SessionID, p.Resume, inputSession), requestedLauncher, n.runtimeSupportsEnforcedReadonlyForLauncher(h, requestedLauncher))
 		}
 		if start, startAllowed = b.beginReadonlyStart(h, allowRO, roPredictedIDs...); !startAllowed {
-			return nil, nil, readonlyStartUnsupported()
+			return nil, nil, termflow.ReadonlyStartUnsupported()
 		}
 		defer func() { b.finishReadonlyStart(start, roStartOK, roStartID) }()
 	} else {
@@ -427,7 +428,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return runtimeextras.PlainStartAllowed(h.currentProfileGen(), h.currentCapGen(), startGen, startCapGen, b.roStarts.Pending, n.readonlyBindingForSessionIDs, plainIDs, allowDispatchRO, n.trustedSandboxSessionIDs, p.Resume, p.SessionID, expectedPlainID)
 		}
 		if start, startAllowed = b.beginPlainStart(h, expectedPlainID, plainIDs, plainStillWritable); !startAllowed {
-			return nil, nil, readonlyStartUnsupported()
+			return nil, nil, termflow.ReadonlyStartUnsupported()
 		}
 	}
 	sentAt := time.Now()
@@ -459,9 +460,9 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			n.existingSourceProxy().ReleaseScope(account.scope)
 		}
 		if grace > 0 && (errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) {
-			return nil, nil, refusal("backend_workspace_start_refused", err.Error(), nil)
+			return nil, nil, sessionexec.Refusal("backend_workspace_start_refused", err.Error(), nil)
 		}
-		if p.SessionID != "" && wirePrompt != "" && !maybeDelivered(err) {
+		if p.SessionID != "" && wirePrompt != "" && !sessionexec.MaybeDelivered(err) {
 			n.ttft.disarmOwned(n.runtimeTrackKey(h, startGen, p.SessionID), h.serial, startGen, sentAt)
 		}
 		n.logf("runtime %s session.start failed (reason=%s)", h.id(), creationFailureReason(err))
@@ -525,13 +526,13 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if enforceRO && !h.isDaemon() {
 		roStartID = runtimeextras.StartTaintCandidateID(s.SessionID, roPredictedIDs, runtimeIDRe.MatchString, n.readonlyExcludedID(h, start))
 		if s.SessionID != "" && !slices.Contains(roPredictedIDs, s.SessionID) && start.AlreadyOwned(s.SessionID) {
-			return nil, nil, readonlyStartUnsupported()
+			return nil, nil, termflow.ReadonlyStartUnsupported()
 		}
 	}
 	if enforceRO && !h.isDaemon() && s.PermissionMode != "" && s.PermissionMode != p.PermissionMode {
-		return nil, nil, n.refusedAnswer(ctx, h, p, s.SessionID, start, readonlyStartUnsupported())
+		return nil, nil, n.refusedAnswer(ctx, h, p, s.SessionID, start, termflow.ReadonlyStartUnsupported())
 	}
-	acceptedTranscript := runtimeextras.StartTranscriptPath(s.SessionID, row.Transcript, namesTranscript, n.transcriptPath)
+	acceptedTranscript := runtimeextras.StartTranscriptPath(s.SessionID, row.Transcript, namesTranscript, n.TranscriptPath)
 	started, err := n.listStartedAtGenWith(h, startGen, startCapGen, start, allowDispatchRO, false, s, row.Transcript, func(accepted *proto.Session) {
 		if !runtimeIDRe.MatchString(accepted.SessionID) {
 			return
@@ -597,7 +598,7 @@ func (n *Node) listStartedAtGenWith(h *runtimeConn, startGen, startCapGen uint64
 		return nil, fmt.Errorf("%s: %s", h.label(), s.StartError)
 	}
 	hID := h.id()
-	known := !h.isDaemon() && namesTranscript(s.SessionID, transcript) && n.transcriptPath(transcript) != ""
+	known := !h.isDaemon() && namesTranscript(s.SessionID, transcript) && n.TranscriptPath(transcript) != ""
 	checkIDs := runtimeextras.AppendUniqueNonEmpty(n.trustedSandboxSessionIDs(s.SessionID), s.ParentSessionID, s.AskingParentSessionID())
 	b := n.runtimes
 	releaseROMode := runtimeextras.AcquireModeLock(&n.runtimes.roModeMu, enforceRO)

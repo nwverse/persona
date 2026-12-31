@@ -3,8 +3,6 @@
 package node
 
 import (
-	"github.com/nwverse/persona/server/internal/node/transcriptindex"
-
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,6 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/inputwire"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -123,7 +124,7 @@ func TestAgyPaneSendRefusesAnotherConversationsEcho(t *testing.T) {
 		t.Fatal("pane agent missing")
 	}
 	_, err, handled := n.workAgentCalls(context.Background(), "session.send", agyTestRow, a, json.RawMessage(`{"text":"hello"}`),
-		paneMessage{Text: "hello", EchoSession: agyAgent + "-" + agyOtherTestID})
+		inputwire.Message{Text: "hello", EchoSession: agyAgent + "-" + agyOtherTestID})
 	if !handled || refusalCode(err) != proto.CodeStaleRoute || len(f.trace("agent.prompt")) != 0 {
 		t.Fatalf("handled=%v err=%v prompts=%v", handled, err, f.trace("agent.prompt"))
 	}
@@ -283,7 +284,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 1. A failed companion call must not mask a subsequent external write.
 	mu.Lock()
-	failNext = refusal("agent_busy", "busy", nil)
+	failNext = sessionexec.Refusal("agent_busy", "busy", nil)
 	mu.Unlock()
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "fail", "client_msg_id": "m0"}); refusalCode(err) != "agent_busy" {
 		t.Fatalf("expected agent_busy from failed call, got %v", err)
@@ -608,7 +609,7 @@ func TestAgyTerminalHeldAllowsEchoStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	routeCtx := withSessionRoute(t.Context(), proto.SessionRouteRef{
+	routeCtx := sessionexec.WithSessionRoute(t.Context(), proto.SessionRouteRef{
 		Kind: proto.SessionRouteRuntime,
 		ID:   runtimeRouteID(agyAgent, acpRow),
 	})

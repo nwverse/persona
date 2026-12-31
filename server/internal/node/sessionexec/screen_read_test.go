@@ -1,4 +1,4 @@
-package nodekit
+package sessionexec
 
 import (
 	"context"

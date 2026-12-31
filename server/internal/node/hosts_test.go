@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	termflow "github.com/nwverse/persona/server/internal/node/sessionexec/terminal"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // bareHost is a host with only the core methods (no Launcher, Organizer, Streamer…), recording the keys it was sent.
@@ -44,7 +46,7 @@ func TestCloseOnHostThatCannotCloseSendsNothing(t *testing.T) {
 	h := &bareHost{kind: host.Orca}
 	n := &Node{hosts: host.NewRegistry(h), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {Agent: "claude", PaneID: "orca:t1:l1"}}, nil),
 		state: newRecords()}
-	err := n.close(context.Background(), "s1")
+	err := n.stops().Close(context.Background(), "s1", proto.StopUser, nil)
 	if !errors.Is(err, host.ErrUnsupported) || !strings.HasPrefix(err.Error(), "unsupported") {
 		t.Fatalf("close = %v, want unsupported", err)
 	}
@@ -145,7 +147,7 @@ func TestLiveHostScreenCapabilities(t *testing.T) {
 			t.Fatalf("missing session for %s", h.Kind())
 		}
 		c := s.Capabilities
-		if drivesScreen(h) {
+		if termflow.DrivesScreen(h) {
 			if c == nil || !c.Read || !c.Send || !c.Terminal || !c.Interrupt || !c.Approve || !c.ModelQueue {
 				t.Fatalf("%s: unexpected capabilities %+v", h.Kind(), c)
 			}

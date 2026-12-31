@@ -149,7 +149,7 @@ func (n *Node) readonlyAgentBinding(pid int, req sockRequest) (session, pane, th
 			if root.pid != ancestor || root.start == "" || procStartMarkOf(root.pid) != root.start {
 				continue
 			}
-			id := n.paneCaller(root.pane)
+			id := n.PaneCaller(root.pane)
 			if id == "" || n.isAssistantSession(id) ||
 				(req.CodexThreadID != "" && !n.agentCallers().CodexSessionMatchesThread(id, req.CodexThreadID)) ||
 				(req.Pane != "" && req.Pane != root.pane) {
