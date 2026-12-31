@@ -95,6 +95,24 @@ abstract class BuildAndroidCore : Exec() {
             output.lineSequence().filter { it.isNotEmpty() }.forEach(logger::lifecycle)
             check(exit == 0) { "Release native export check failed\n$output" }
         }
+        // Check the built library, not just the requested Cargo features. A missing counter breaks the shared
+        // androidTest code at runtime. A one-ABI Debug build must only inspect its selected library.
+        if (cargoProfile.get() == "android-dev" || "android-attribution" in cargoFeatures.get().split(',')) {
+            for (abi in abis.get()) {
+                val library = jniDirectory.get().file("$abi/libpersona_core.so").asFile
+                val process = ProcessBuilder("$prebuilt/bin/" + NativeHost.executable("llvm-readelf"),
+                    "--dyn-syms", "--wide", library.absolutePath).redirectErrorStream(true).start()
+                val output = process.inputStream.bufferedReader().readText()
+                check(process.waitFor() == 0) { "Cannot inspect instrumentation exports for $abi" }
+                val prefix = "Java_persona_core_rustcore_NativeDiagnostics_"
+                val methods = output.lineSequence().map { it.trimEnd().substringAfterLast(' ') }
+                    .filter { it.startsWith(prefix) }.map { it.removePrefix(prefix) }.toSet()
+                check(methods == setOf("enableDiagnostics", "flushDiagnostic", "diagnostics")) {
+                    "Unexpected device timing JNI methods for $abi: $methods"
+                }
+                logger.lifecycle("$abi: instrumentation JNI verified (${methods.size} methods)")
+            }
+        }
     }
 }
 tasks.withType<BuildAndroidCore>().configureEach {
@@ -151,8 +169,9 @@ val buildAndroidAttributionCore by tasks.registering(BuildAndroidCore::class) {
 }
 val buildAndroidCore by tasks.registering(BuildAndroidCore::class) {
     description = "Builds stripped and symbol-retaining debug Rust libraries (arm64-v8a and x86_64, or -Ppersona.abis) with the pinned NDK."
-    cargoFeatures.set("")
-    // Debug APKs never ship and production code does not call the core yet: no optimisation or fat LTO (#10712).
+    // The shared androidTest sources call the device counters in Debug as well as in the optimized attribution APK.
+    cargoFeatures.set("android-attribution")
+    // Debug APKs never ship: no optimisation or fat LTO (#10712).
     cargoProfile.set("android-dev")
     abis.set(debugAbis)
     cargoTargetDirectory.set(coreWorkspace.file("target/android").asFile.absolutePath)
@@ -283,7 +302,7 @@ dependencies {
     // :core:rustcore rather than making NativeBridge public or adding a production diagnostic API.
     // friendPaths, not an -Xfriend-paths= argument: the argument's absolute path would be part of the cache key (#10712).
     val rustCoreJar = layout.buildDirectory.file("../../rustcore/build/libs/rustcore.jar")
-    tasks.matching { it.name == "compileReleaseAndroidTestKotlin" }.configureEach {
+    tasks.matching { it.name == "compileDebugAndroidTestKotlin" || it.name == "compileReleaseAndroidTestKotlin" }.configureEach {
         val compile = this as org.jetbrains.kotlin.gradle.tasks.KotlinJvmCompile
         compile.dependsOn(":core:rustcore:jar")
         compile.inputs.file(rustCoreJar).withPropertyName("rustCoreFriendJar").withPathSensitivity(PathSensitivity.NONE)

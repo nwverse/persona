@@ -93,7 +93,8 @@ against the previous file, including the streamed first session window. Differen
 row order and content differences: Room may retain explicitly paged history beyond two questions. Diagnostics are
 field codes and counts only. Scope close drains accepted work and removes the scope before directory erasure.
 Release compiles out the calls. `llvm-readelf` checks the production JNI allowlist on both ABIs. The diagnostic
-wire-envelope replay is excluded, and only an explicit instrumentation build includes the device timing counters.
+wire-envelope replay is excluded from Release. Debug retains the device timing methods; among optimized builds,
+only the separately requested attribution test APK includes them.
 There is no storage observer JNI method. See `ShadowStorageAdapterTest`, `StorageReleaseIsolationTest`,
 `harmony/tests/core-host/storage-adapter.test.mjs` and `harmony/tests/domain/storage.test.mjs`.
 
