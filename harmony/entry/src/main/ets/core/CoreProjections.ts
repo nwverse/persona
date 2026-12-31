@@ -14,6 +14,8 @@ export interface CoreProjectionHooks {
   coreProjectEntries?: (input: string) => string;
   /** Optional replay only. Empty string means unavailable, while '[]' is a successful search. */
   coreProjectSessionSearch?: (input: string) => string;
+  /** Optional per-item replay. An empty string signals failure, not an item with no fields. */
+  coreProjectChatSearch?: (input: string) => string;
   coreProjectAnswer?: (input: string) => string;
   coreDisplayAnswer?: (label: string) => string;
   coreProjectStreamChunks?: (input: string) => string;
@@ -41,6 +43,7 @@ function cloneHooks(source: CoreProjectionHooks): CoreProjectionHooks {
   if (source.coreProjectNeedsYou) next.coreProjectNeedsYou = source.coreProjectNeedsYou;
   if (source.coreProjectEntries) next.coreProjectEntries = source.coreProjectEntries;
   if (source.coreProjectSessionSearch) next.coreProjectSessionSearch = source.coreProjectSessionSearch;
+  if (source.coreProjectChatSearch) next.coreProjectChatSearch = source.coreProjectChatSearch;
   if (source.coreProjectAnswer) next.coreProjectAnswer = source.coreProjectAnswer;
   if (source.coreDisplayAnswer) next.coreDisplayAnswer = source.coreDisplayAnswer;
   if (source.coreProjectStreamChunks) next.coreProjectStreamChunks = source.coreProjectStreamChunks;
@@ -80,6 +83,7 @@ export function registerCoreProjections(hooks: CoreProjectionHooks): void {
   if (hooks.coreProjectNeedsYou) merged.coreProjectNeedsYou = hooks.coreProjectNeedsYou;
   if (hooks.coreProjectEntries) merged.coreProjectEntries = hooks.coreProjectEntries;
   if (hooks.coreProjectSessionSearch) merged.coreProjectSessionSearch = hooks.coreProjectSessionSearch;
+  if (hooks.coreProjectChatSearch) merged.coreProjectChatSearch = hooks.coreProjectChatSearch;
   if (hooks.coreProjectAnswer) merged.coreProjectAnswer = hooks.coreProjectAnswer;
   if (hooks.coreDisplayAnswer) merged.coreDisplayAnswer = hooks.coreDisplayAnswer;
   if (hooks.coreProjectStreamChunks) merged.coreProjectStreamChunks = hooks.coreProjectStreamChunks;

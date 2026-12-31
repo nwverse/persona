@@ -7,7 +7,6 @@
 mod document;
 mod markdown;
 mod model;
-mod record;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,9 +14,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::ids_wire::{InteractionID, MachineID, SessionID};
+use crate::search_record::Record;
 use crate::state::{AgentState, utc_timestamp};
 use document::Session;
-use record::Record;
 
 /// Pass the complete context with a single query, never the fixture's case list or expectations.
 /// Hub records may have additional fields; the projection envelope is closed.

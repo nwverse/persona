@@ -136,6 +136,16 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
         }
       };
     }
+    if (typeof native.coreProjectChatSearch === 'function') {
+      hooks.coreProjectChatSearch = (input: string): string => {
+        try {
+          return native.coreProjectChatSearch(input);
+        } catch (_) {
+          // No projection available. A successful item with no searchable fields still returns JSON.
+          return '';
+        }
+      };
+    }
   } catch (_) {
     return hooks;
   }
@@ -175,6 +185,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
+  if (hooks.coreProjectChatSearch) names.push('coreProjectChatSearch');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');

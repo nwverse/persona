@@ -1,0 +1,423 @@
+//! All clients use the original chat-search items and complete expectations. The native manifest
+//! pins names and order only. Generated combinations below have independent, constructed oracles.
+
+use std::collections::BTreeSet;
+
+use persona_core::chat_search::{Input, project};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
+
+fn run(raw: &str) -> Result<Value, &'static str> {
+    let item: Input = serde_json::from_str(raw).map_err(|_| "invalid item")?;
+    Ok(serde_json::to_value(project(&item)?).unwrap())
+}
+
+fn item(role: &str, kind: &str, text: &str) -> Value {
+    json!({"id":"m#0", "seq":1, "role":role, "kind":kind, "text":text})
+}
+
+fn check(input: &Value, fields: Value, index: Option<&str>) {
+    assert_eq!(
+        run(&input.to_string()).unwrap(),
+        json!({"fields":fields, "index":index}),
+        "{input}"
+    );
+}
+
+#[test]
+fn exact_manifest_and_complete_ordered_results() {
+    #[derive(Deserialize)]
+    struct Corpus {
+        version: u8,
+        cases: Vec<Case>,
+    }
+    #[derive(Deserialize)]
+    struct Case {
+        name: String,
+        item: Box<RawValue>,
+        fields: Vec<(String, String)>,
+        index: Value,
+    }
+    let corpus: Corpus =
+        serde_json::from_str(include_str!("../../../../../spec/fixtures/chat-search/cases.json")).unwrap();
+    let names: Vec<String> = serde_json::from_str(include_str!("../../../tests/chat_search_manifest.json")).unwrap();
+    assert_eq!(corpus.version, 1);
+    assert_eq!(corpus.cases.len(), 20);
+    assert_eq!(names.len(), 20);
+    assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), 20);
+    let (mut fields, mut indexed) = (0, 0);
+    for (case, name) in corpus.cases.iter().zip(names) {
+        assert!(!name.is_empty());
+        assert_eq!(case.name, name);
+        let actual = run(case.item.get()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let expected = json!({"fields":case.fields,"index":case.index});
+        assert_eq!(actual, expected, "{name}");
+        let mut wrong = expected.clone();
+        wrong["fields"][0][0] = json!("wrong group");
+        assert_ne!(actual, wrong, "{name}");
+        let mut wrong = expected.clone();
+        wrong["index"] = json!("wrong index");
+        assert_ne!(actual, wrong, "{name}");
+        if case.fields.len() > 1 {
+            let mut wrong = expected;
+            wrong["fields"].as_array_mut().unwrap().reverse();
+            assert_ne!(actual, wrong, "{name}");
+        }
+        fields += case.fields.len();
+        indexed += usize::from(case.index.is_string());
+        for hidden in [
+            "ActionSecret",
+            "persona-action",
+            "ViewErr",
+            "beach.jpg",
+            "InjectedRaw",
+            "RawFollowup",
+            "persona-supervision",
+            "persona-view",
+            "fallback",
+            "persona-inline-v1",
+            "opaque-anchor",
+        ] {
+            assert!(!actual.to_string().contains(hidden), "{name}: {hidden}");
+        }
+    }
+    assert_eq!((fields, indexed), (23, 14));
+}
+
+#[test]
+fn refuses_bad_records_without_confusing_them_with_valid_empty_items() {
+    for bad in [
+        "",
+        "{",
+        "null",
+        "42",
+        "[]",
+        "{}",
+        r#"{"item":{},"fields":[],"index":null}"#,
+        r#"["x",1,"text","user","hello",null,null,false,null,null,null,null,null,null]"#,
+        r#"{"id":"x","seq":1,"kind":"text","role":"user","text":"a","text":"b"}"#,
+    ] {
+        assert!(run(bad).is_err(), "{bad}");
+    }
+    let valid = item("user", "text", "words");
+    for key in ["id", "seq", "role", "kind"] {
+        let mut bad = valid.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        assert!(run(&bad.to_string()).is_err(), "missing {key}");
+    }
+    for (key, value) in [
+        ("id", json!(" ")),
+        ("seq", json!(1.5)),
+        ("kind", json!(null)),
+        ("role", json!("")),
+        ("text", json!([])),
+        ("withdrawn", json!(0)),
+        ("from", json!({})),
+        ("client_msg_id", json!(true)),
+        ("injected", json!({})),
+        ("injected", json!(["kind", "line", null])),
+        ("injected", json!({"kind":"followup","line":"x","detail":1})),
+        ("source", json!(["notice"])),
+        ("source", json!({"kind":false})),
+        ("tool_name", json!(5)),
+        ("task", json!(["t", null, null])),
+        ("visualization", json!({"title":[]})),
+    ] {
+        let mut bad = valid.clone();
+        bad[key] = value;
+        assert!(run(&bad.to_string()).is_err(), "{bad}");
+    }
+    let deep = format!(
+        r#"{{"id":"x","seq":2,"kind":"tool_use","role":"assistant","tool_input":{}0{}}}"#,
+        "[".repeat(180),
+        "]".repeat(180)
+    );
+    assert!(run(&deep).is_err());
+    for kind in ["text", "image", "fold", "future_kind"] {
+        let mut empty = item("assistant", kind, "  \n");
+        empty["future_field"] = json!({"title":"not words"});
+        check(&empty, json!([]), None);
+    }
+}
+
+#[test]
+fn hidden_wrappers_never_change_words_disclosures_or_index() {
+    let mut tested = 0;
+    for flags in 0..64 {
+        for payload in ["", r#"{"values":{"answer":"opaque"}}"#, r#"{"html":true,"values":{}}"#] {
+            for words in ["note", "**as typed**", "🌏"] {
+                let mut text = String::new();
+                if flags & 1 != 0 {
+                    text.push_str("<persona-view-errors>opaque\nerror</persona-view-errors>\n");
+                }
+                if flags & 2 != 0 {
+                    text.push_str("[Image #23] <attached_images>\n/opaque.png\n</attached_images>");
+                }
+                if flags & 4 != 0 {
+                    text.push_str(r#"<persona-file path="/opaque/one" name="one"/>"#);
+                }
+                if flags & 8 != 0 {
+                    text.push_str(r#"<persona-context title="Q" url="opaque">body</persona-context>"#);
+                }
+                if flags & 16 != 0 {
+                    text.push_str(&format!("<pasted_content id=\"opaque\">{words}</pasted_content>"));
+                } else {
+                    text.push_str(words);
+                }
+                if !payload.is_empty() {
+                    text.push_str(&format!(
+                        "\n<persona-action view=\"-pages/opaque\" action=\"go\">{payload}</persona-action>"
+                    ));
+                }
+                if flags & 32 != 0 {
+                    text.push_str("\r\n\r\n<!-- persona-inline-v1 [opaque");
+                }
+                let mut fields = vec![["text", words]];
+                if flags & 8 != 0 {
+                    fields.push(["quoted", "Q\nbody"]);
+                }
+                if flags & 4 != 0 {
+                    fields.push(["text", "one"]);
+                }
+                check(&item("user", "text", &text), json!(fields), Some(words));
+                tested += 1;
+            }
+        }
+    }
+    assert_eq!(tested, 576);
+}
+
+#[test]
+fn line_local_markup_pairs_preserve_code_escapes_and_expressions() {
+    let mut tested = 0;
+    for (prefix, visible) in [
+        ("", ""),
+        ("## ", ""),
+        ("> > 1. ", ""),
+        ("- [x] ", ""),
+        ("intro: ", "intro: "),
+    ] {
+        for (left, right) in [
+            ("**", "**"),
+            ("***", "***"),
+            ("*", "*"),
+            ("_", "_"),
+            ("__", "__"),
+            ("~~", "~~"),
+            ("**", ""),
+            ("", "**"),
+        ] {
+            for (source, plain) in [
+                ("word", "word"),
+                ("`**kw`", "**kw"),
+                ("`` a ` b ``", "a ` b"),
+                (r"\*x\*", "*x*"),
+                ("[link](target)", "link"),
+                ("中🌏", "中🌏"),
+            ] {
+                for (tail, expected_tail) in [
+                    ("", ""),
+                    ("\n2 ** 3 a**b", "\n2 ** 3 a**b"),
+                    ("\n**first\nsecond**", "\nfirst\nsecond"),
+                    ("\n~~~lang\n**literal**\n~~~", "\n**literal**"),
+                ] {
+                    let markdown = format!("{prefix}{left}{source}{right}{tail}");
+                    let expected = format!("{visible}{plain}{expected_tail}");
+                    check(
+                        &item("assistant", "text", &markdown),
+                        json!([["text", markdown]]),
+                        Some(&expected),
+                    );
+                    tested += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(tested, 960);
+}
+
+#[test]
+fn ordered_groups_and_index_eligibility_are_independent() {
+    let mut tested = 0;
+    for role in ["user", "assistant", "system"] {
+        for kind in [
+            "text",
+            "thinking",
+            "tool_use",
+            "tool_result",
+            "notice",
+            "recap",
+            "visualization",
+            "image",
+            "future",
+        ] {
+            for flags in 0..32 {
+                let mut message = item(role, kind, "**body**");
+                message["tool_name"] = json!("run");
+                message["tool_input"] = json!(["one", false, {"hidden": [null, 1, "two"]}]);
+                message["visualization"] = json!({"title":"header","path":"hidden"});
+                if flags & 1 != 0 {
+                    message["task"] = json!({"title":"T", "detail":"D", "status":"done"});
+                }
+                if flags & 2 != 0 {
+                    message["from"] = json!("peer");
+                }
+                if flags & 4 != 0 {
+                    message["source"] = json!({"kind":"future"});
+                }
+                if flags & 8 != 0 {
+                    message["injected"] = json!({"kind":"system", "line":"line", "detail":"detail"});
+                }
+                if flags & 16 != 0 {
+                    message["withdrawn"] = json!(true);
+                }
+                let mut fields = match kind {
+                    "text" if role == "user" && flags & 8 != 0 => vec![["event", "line\ndetail"]],
+                    "text" => vec![["text", "**body**"]],
+                    "thinking" => vec![["thinking", "**body**"]],
+                    "tool_use" => vec![
+                        ["tool_input", "**body**"],
+                        ["tool_name", "run"],
+                        ["tool_input", "one\ntwo"],
+                    ],
+                    "tool_result" => vec![["tool_output", "**body**"]],
+                    "notice" | "recap" => vec![["event", "**body**"]],
+                    "visualization" => vec![["event", "header"]],
+                    _ => vec![],
+                };
+                if flags & 1 != 0 && !fields.is_empty() {
+                    fields.push(["event", "T\nD\ndone"]);
+                }
+                if flags & 16 != 0 {
+                    fields.clear();
+                }
+                let index = match (kind, role, flags & 30) {
+                    ("text", "user", 0) => Some("**body**"),
+                    ("text", "assistant", 0..=14) => Some("body"),
+                    _ => None,
+                };
+                check(&message, json!(fields), index);
+                tested += 1;
+            }
+        }
+    }
+    assert_eq!(tested, 864);
+}
+
+#[test]
+fn keeps_wire_order_ignores_keys_and_groups_quotes_before_files() {
+    let raw = r#"{"id":"x","seq":1,"role":"assistant","kind":"tool_use","tool_input":{"z":["A",{"k":"B"},false,2.5],"a":{"last":"C","first":"D"}}}"#;
+    assert_eq!(
+        run(raw).unwrap(),
+        json!({"fields":[["tool_input","A\nB\nC\nD"]],"index":null})
+    );
+    let text = concat!(
+        r#"<persona-file path="/private/file"/>"#,
+        r#"<persona-context title="A &amp; B">one</persona-context>"#,
+        r#"<persona-file name="second" path="/private/other"></persona-file>"#,
+        r#"<persona-context title="&#x43;">two</persona-context>"#,
+        r#"<persona-context kind="skill-instructions">hidden</persona-context>"#,
+        r#"<persona-context kind="compaction-recovery">hidden</persona-context>"#
+    );
+    check(
+        &item("user", "text", text),
+        json!([
+            ["quoted", "A & B\none"],
+            ["quoted", "C\ntwo"],
+            ["text", "file"],
+            ["text", "second"]
+        ]),
+        None,
+    );
+    for (author, index) in [("user", Some("hello")), ("manager", None)] {
+        let text = format!(
+            r#"<persona-context kind="message-source">{{"author":"{author}","kind":"notice"}}</persona-context>hello"#
+        );
+        check(&item("user", "text", &text), json!([["text", "hello"]]), index);
+    }
+    let literal = "note\n<persona-action view=\"v\" action=\"a\">{\"html\":false}</persona-action>";
+    check(&item("user", "text", literal), json!([["text", literal]]), Some("note"));
+    let middle = format!("{literal}\nmore");
+    check(&item("user", "text", &middle), json!([["text", middle]]), Some(&middle));
+}
+
+#[test]
+fn card_fences_use_only_readable_top_level_text() {
+    for fence in ["```", "~~~~", "`````"] {
+        for end in ["\n", "\r", "\r\n"] {
+            for (language, label) in [("Persona-View extra", "fallback"), ("persona-card", "title")] {
+                let text = format!(
+                    "a{end}{fence}{language}{end}{{\"title\":\"title\",\"fallback\":\"fallback\"}}{end}{fence}{end}b"
+                );
+                check(
+                    &item("assistant", "text", &text),
+                    json!([["text", format!("a{end}{label}{end}b")]]),
+                    Some(&format!("a{end}{label}\nb")),
+                );
+            }
+        }
+    }
+    check(
+        &item(
+            "assistant",
+            "text",
+            "```persona-view\n{\"fallback\":\"**word**\",\"secret\":",
+        ),
+        json!([["text", "**word**"]]),
+        Some("word"),
+    );
+    // i18n-ignore: literal sdk/go/wire placeholder, not localized UI text.
+    check(
+        &item(
+            "assistant",
+            "text",
+            "```persona-view\n{\"nested\":{\"fallback\":\"hidden\"}}\n```",
+        ),
+        json!([]),
+        Some("〔卡片〕\n"),
+    );
+    let example = "````md\n```persona-view\nexample\n```\n````";
+    check(
+        &item("assistant", "text", example),
+        json!([["text", example]]),
+        Some("```persona-view\nexample\n```"),
+    );
+    let text = format!("```persona-view\n{}\n```", json!({"fallback":"🌏".repeat(2001)}));
+    let label = "🌏".repeat(2000);
+    check(
+        &item("assistant", "text", &text),
+        json!([["text", label]]),
+        Some(&format!("{label}\n")),
+    );
+}
+
+#[test]
+fn plain_text_edges_are_not_commonmark_or_case_folded() {
+    for (source, expected) in [
+        ("**a **b** c**; ***both***; ***cut", "a b c; both; cut"),
+        ("x**2 and **word**", "x**2 and word"),
+        ("*unpaired and `unpaired", "*unpaired and `unpaired"),
+        ("**1. Ready `config.json`**", "1. Ready config.json"),
+        ("2 * 3 * 4 snake_case_name ~1~2", "2 * 3 * 4 snake_case_name ~1~2"),
+        ("`**kwargs` and `a\\*b`", "**kwargs and a*b"),
+        ("__A__ __B__ _C_ _D_", "A B C D"),
+        ("[a `x`](url) ![Alt](url) [B][1] <mailto:x>", "a x Alt B mailto:x"),
+        (
+            "   ~~~code\n**literal**\n~~\n# still code",
+            "**literal**\n~~\n# still code",
+        ),
+        ("a\0\u{f0000} **`\u{e02a}`**", "a\0\u{f0000} \u{e02a}"),
+        ("  No markup  ", "  No markup  "),
+    ] {
+        check(
+            &item("assistant", "text", source),
+            json!([["text", source]]),
+            Some(expected),
+        );
+    }
+    check(
+        &item("assistant", "text", "---\n```lang\n```"),
+        json!([["text", "---\n```lang\n```"]]),
+        None,
+    );
+}

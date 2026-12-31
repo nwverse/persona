@@ -21,6 +21,10 @@ export function hostSessionSearch(input) {
   return project(12, 'session_search', input);
 }
 
+export function hostChatSearch(input) {
+  return project(12, 'chat_search', input);
+}
+
 function project(command, kind, input) {
   if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   const payload = Buffer.from(JSON.stringify({kind, input: JSON.parse(input)}));

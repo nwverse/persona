@@ -2,3 +2,6 @@
 //! values remain confined to this module as they are in Apple's `LegacyNames` / `HubNaming`.
 
 pub(crate) const CONTEXT_TAGS: [&str; 2] = ["persona-context", "jarvis-context"];
+
+#[cfg(feature = "chat-search")]
+pub(crate) const FILE_TAGS: [&str; 2] = ["persona-file", "jarvis-file"];
