@@ -14,7 +14,7 @@ on the next ask, all on the main actor. It is now prepared off it against the li
 in (`TodoStore.landPrepared`); a list or views changed meanwhile are prepared again on the main actor, as before.
 
 `.contextMenu` content runs in the body holding it, so a sidebar row's Delete… worked out every conversation
-protection for each row it drew. The menu is built by a view of its own, and the rows drawn in one turn of the main actor
+protection for each row it drew. The menu and its preview are built by a view of their own (`SidebarDeferredContent`), and the rows drawn in one turn of the main actor
 share one `AssistantConversationRemoval`, which works the protections out once per assistant and only for a row whose
 own facts allow deletion; the confirmation asks `canDeleteAssistantConversation` again.
 
