@@ -431,6 +431,38 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(test_cmd[test_cmd.index("-p") + 1], str(smb.DEFAULT_SINGLE_MODULE_OVERLAP_GO_PROCS))
             self.assertIn("-ldflags=-w", test_cmd)
 
+    def test_module_build_phase_split_runs_only_requested_step_with_phase_procs(self):
+        with tempfile.TemporaryDirectory(prefix="persona-smb-phase-") as tmp_str:
+            root = Path(tmp_str)
+            server_dir = root / "server"
+            for mod in ("alpha", "beta"):
+                p = server_dir / "internal/modules" / mod / "module.json"
+                p.parent.mkdir(parents=True)
+                p.write_text("{}", encoding="utf-8")
+
+            seen = []
+
+            def fake_run(cmd, cwd=None, stdout=None, stderr=None, text=None, env=None):
+                seen.append(cmd)
+                return mock.Mock(returncode=0, stdout="ok\n")
+
+            prev_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                clean_env = {k: v for k, v in os.environ.items() if not k.startswith("CI_SERVER_MODULE_")}
+                with mock.patch.object(smb.subprocess, "run", side_effect=fake_run), \
+                        mock.patch.dict(os.environ, clean_env, clear=True):
+                    self.assertEqual(smb.main(["--shard", "1/2", "--phase", "build", "--skip-archguard"]), 0)
+                    self.assertEqual(smb.main(["--shard", "1/2", "--phase", "test", "--skip-archguard"]), 0)
+            finally:
+                os.chdir(prev_cwd)
+
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(seen[0][:2], ["go", "build"])
+            self.assertEqual(seen[0][seen[0].index("-p") + 1], str(smb.DEFAULT_PHASE_GO_PROCS))
+            self.assertEqual(seen[1][:2], ["go", "test"])
+            self.assertEqual(seen[1][seen[1].index("-p") + 1], str(smb.DEFAULT_PHASE_GO_PROCS))
+
     def test_module_build_cli_shard_and_archguard_only_modes(self):
         with tempfile.TemporaryDirectory(prefix="persona-smb-shard-") as tmp_str:
             root = Path(tmp_str)
@@ -510,26 +542,29 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(sorted(split_rows), sorted(full_non_module))
             self.assertEqual(len({row[0] for row in split_rows}), len(split_rows))
 
-            for idx in range(1, 4):
+            for idx in range(1, 7):
                 vet_rows = trace(f"build-vet-{idx}")
                 self.assertEqual(len(vet_rows), 1)
-                self.assertEqual(vet_rows[0][0], f"Server vet ({idx}/3)")
-                self.assertIn(f"server-vet.py --shard {idx}/3", vet_rows[0][2])
+                self.assertEqual(vet_rows[0][0], f"Server vet ({idx}/6)")
+                self.assertIn(f"server-vet.py --shard {idx}/6", vet_rows[0][2])
 
             win_build_rows = trace("build-windows")
             self.assertEqual(len(win_build_rows), 1)
             self.assertEqual(win_build_rows[0][0], "Windows node build")
             self.assertIn("GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...", win_build_rows[0][2])
-            for idx in range(1, 4):
+            for idx in range(1, 7):
                 wvet_rows = trace(f"build-windows-vet-{idx}")
                 self.assertEqual(len(wvet_rows), 1)
-                self.assertEqual(wvet_rows[0][0], f"Windows node vet ({idx}/3)")
-                self.assertIn(f"server-vet.py --goos windows --goarch amd64 --shard {idx}/3", wvet_rows[0][2])
+                self.assertEqual(wvet_rows[0][0], f"Windows node vet ({idx}/6)")
+                self.assertIn(f"server-vet.py --goos windows --goarch amd64 --shard {idx}/6", wvet_rows[0][2])
 
             for idx in range(1, 11):
                 mod_rows = trace(f"build-modules-{idx}")
                 self.assertEqual(len(mod_rows), 1)
-                self.assertIn(f"--shard {idx}/10 --skip-archguard", mod_rows[0][2])
+                self.assertIn(f"--shard {idx}/10 --phase build --skip-archguard", mod_rows[0][2])
+                mod_test_rows = trace(f"build-modules-test-{idx}")
+                self.assertEqual(len(mod_test_rows), 1)
+                self.assertIn(f"--shard {idx}/10 --phase test --skip-archguard", mod_test_rows[0][2])
             arch_rows = trace("build-archguard")
             self.assertEqual(len(arch_rows), 1)
             self.assertIn("--archguard-only", arch_rows[0][2])
@@ -629,16 +664,17 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             '{"ImportPath":"example/e","GoFiles":["e1.go","e2.go","e3.go","e4.go","e5.go"]}\n'
         )
         pkgs = sv.parse_go_list_json(stream)
-        self.assertEqual(dict(pkgs), {"example/a": 3, "example/b": 4, "example/c": 1, "example/d": 2, "example/e": 5})
+        # Weight = src + 2*test so test-heavy packages (which miss the build-only cache) spread evenly.
+        self.assertEqual(dict(pkgs), {"example/a": 4, "example/b": 7, "example/c": 1, "example/d": 2, "example/e": 5})
 
         buckets = sv.partition_packages(pkgs, 3)
         self.assertEqual(len(buckets), 3)
         flat = [p for b in buckets for p in b]
         self.assertEqual(sorted(flat), ["example/a", "example/b", "example/c", "example/d", "example/e"])
         self.assertEqual(len(flat), len(set(flat)))
-        # LPT assigns weights 5, 4, 3 to buckets 0, 1, 2; then 2 -> bucket 2 (load 5), 1 -> bucket 1 (load 5).
+        # LPT assigns weights 7, 5, 4 -> buckets 0, 1, 2; then 2 -> bucket 2 (6), 1 -> bucket 1 (6).
         weights = dict(pkgs)
-        self.assertEqual([sum(weights[p] for p in b) for b in buckets], [5, 5, 5])
+        self.assertEqual([sum(weights[p] for p in b) for b in buckets], [7, 6, 6])
         # Determinism check.
         self.assertEqual(buckets, sv.partition_packages(list(reversed(pkgs)), 3))
 

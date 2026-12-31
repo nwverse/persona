@@ -17,7 +17,7 @@ assistant_runtime_env_test.go 4
 assistant_runtime_test.go 2
 assistant_supervision_test.go 2
 assistant_tool_search_test.go 1
-assistant_tui_test.go 6
+assistant_tui_entry_test.go 2
 awake_test.go 3
 cindybridge_test.go 1
 claudeauth_test.go 2
@@ -31,7 +31,6 @@ clipboard_test.go 4
 codex_bundled_test.go 1
 codex_catalog_test.go 2
 codex_desktop_effort_test.go 1
-codex_project_root_test.go 1
 codex_session_start_speed_test.go 1
 codex_start_effort_cli_test.go 6
 codex_start_test.go 9
