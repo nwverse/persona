@@ -1487,7 +1487,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		s.nameAgentTabLater(p)
+		s.agentNaming().NameAgentTabLater(p)
 	case assistantwire.EventConversationSent:
 		var p ConversationSent
 		if err := decode(&p); err != nil {

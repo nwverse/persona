@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
@@ -436,7 +437,7 @@ func (s *Service) startChatAgent(ctx context.Context, machine string, params map
 	if err == nil {
 		nameFrom, _ := params["prompt"].(string)
 		requested, _ := params["tab_name"].(string)
-		s.nameAgentTabLater(agentTabNameStart(machine, sess, requested, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(machine, sess, requested, nameFrom))
 	}
 	return sess, err
 }
