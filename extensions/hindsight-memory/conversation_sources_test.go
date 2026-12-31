@@ -258,3 +258,35 @@ func TestConversationSkipUnsupportedID(t *testing.T) {
 		t.Fatal("valid row did not sync independently")
 	}
 }
+
+func TestConversationChunkBudget(t *testing.T) {
+	budget := make(chan int, 1)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req struct {
+			Include struct {
+				Chunks struct {
+					MaxTokens int `json:"max_tokens"`
+				} `json:"chunks"`
+			} `json:"include"`
+		}
+		if r.URL.Path != "/v1/default/banks/example/memories/recall" || json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid recall request")
+		}
+		budget <- req.Include.Chunks.MaxTokens
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"results": []any{}})
+	}))
+	defer s.Close()
+	in := conversationInput{Endpoint: s.URL, Bank: "example", Query: "question"}
+	if _, err := nodeRunner(conversationScript(t))(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	close(budget)
+	if got := <-budget; got != 32768 {
+		t.Fatalf("include.chunks.max_tokens = %d, want 32768", got)
+	}
+}

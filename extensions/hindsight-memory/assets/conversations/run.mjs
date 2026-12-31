@@ -63,7 +63,7 @@ async function recall() {
   const result = await new HindsightClient({ baseUrl: endpoint, maxAttempts: 1 }).recall(bank, query, {
     minScores: access.recall_min_score == null ? undefined : {final: access.recall_min_score},
     types: ['world','experience','observation'], budget: 'mid', maxTokens: 4096,
-    queryTimestamp: new Date().toISOString(), includeChunks: true, includeSourceFacts: true,
+    queryTimestamp: new Date().toISOString(), includeChunks: true, maxChunkTokens: 32768, includeSourceFacts: true,
     ...(scope && {tags: scope.map(tag), tagsMatch: 'any_strict'}),
   })
   const entries = []
