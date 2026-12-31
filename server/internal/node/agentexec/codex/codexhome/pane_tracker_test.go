@@ -14,13 +14,16 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 	var tracker codexhome.PaneTracker
 	t0 := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
 
-	prePane := host.Agent{Agent: "codex", PaneID: "orca:t1:p1", ForegroundPID: 1001}
+	prePane := host.Agent{
+		Agent: "codex", PaneID: "orca:t1:p1", ForegroundPID: 1001,
+		AgentSession: &host.AgentSession{Kind: "id", Value: "old-pre"},
+	}
 	// First scan at node startup: prePane gets zero appearedAt; idlePane has a stale binding.
 	restarted, left := tracker.Observe(
 		[]host.Agent{prePane},
 		map[string]string{"orca:t1:p1": "old-pre", "orca:t2:p1": "stale-closed"},
 		func(string) bool { return false },
-		func(a host.Agent) (int, string) { return a.ForegroundPID, "mark-1001" },
+		func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "mark-1001", time.Time{} },
 		nil,
 		t0,
 	)
@@ -31,31 +34,45 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 		t.Fatal("pre-existing pane must allow older rollouts")
 	}
 
-	// P1-6: Discarded PlanObserve must NOT mutate committed tracker state.
+	// Same confirmed PID + same startMark with transiently missing agent_session is NOT a restart.
+	missingSessPane := host.Agent{Agent: "codex", PaneID: "orca:t1:p1", ForegroundPID: 1001}
+	restarted, _ = tracker.Observe(
+		[]host.Agent{missingSessPane},
+		map[string]string{"orca:t1:p1": "old-pre", "orca:t2:p1": "stale-closed"},
+		func(string) bool { return false },
+		func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "mark-1001", time.Time{} },
+		nil,
+		t0.Add(time.Second),
+	)
+	if len(restarted) != 0 {
+		t.Fatalf("same PID/startMark with transiently missing agent_session falsely triggered restart: %v", restarted)
+	}
+
+	// Discarded PlanObserve must NOT mutate committed tracker state.
 	tStale := t0.Add(2 * time.Second)
 	_, staleRestarted, _ := tracker.PlanObserve(
 		[]host.Agent{{Agent: "codex", PaneID: "orca:t1:p1", ForegroundPID: 9999}},
 		map[string]string{"orca:t1:p1": "old-pre"},
 		func(string) bool { return false },
-		func(a host.Agent) (int, string) { return a.ForegroundPID, "mark-9999" },
+		func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "mark-9999", time.Time{} },
 		nil,
 		tStale,
 	)
-	if !staleRestarted["orca:t1:p1"] {
+	if _, ok := staleRestarted["orca:t1:p1"]; !ok {
 		t.Fatal("expected PlanObserve to detect restart in planned diff")
 	}
 	if !tracker.AppearedAt("orca:t1:p1").IsZero() {
-		t.Fatal("P1-6: uncommitted PlanObserve mutated PaneTracker state")
+		t.Fatal("uncommitted PlanObserve mutated PaneTracker state")
 	}
 
-	// P1-9: Transient empty startMark on the same PID must preserve the last valid startMark,
+	// Transient empty startMark on the same PID must preserve the last valid startMark,
 	// so a later PID reuse with a different startMark still detects quick restart.
 	tMarkMiss := t0.Add(3 * time.Second)
 	restarted, _ = tracker.Observe(
 		[]host.Agent{prePane},
 		map[string]string{"orca:t1:p1": "old-pre", "orca:t2:p1": "stale-closed"},
 		func(string) bool { return false },
-		func(a host.Agent) (int, string) { return a.ForegroundPID, "" }, // transient miss
+		func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "", time.Time{} }, // transient miss
 		nil,
 		tMarkMiss,
 	)
@@ -67,38 +84,46 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 		[]host.Agent{prePane},
 		map[string]string{"orca:t1:p1": "old-pre", "orca:t2:p1": "stale-closed"},
 		func(string) bool { return false },
-		func(a host.Agent) (int, string) { return a.ForegroundPID, "mark-reused" },
+		func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "mark-reused", time.Time{} },
 		nil,
 		tMarkReused,
 	)
-	if !restarted["orca:t1:p1"] {
-		t.Fatal("P1-9: transient empty startMark wiped prior startMark and missed PID reuse restart")
+	if replaced, ok := restarted["orca:t1:p1"]; !ok || replaced != "old-pre" {
+		t.Fatalf("transient empty startMark wiped prior startMark or wrong replacedID: %v", restarted)
 	}
 
-	// Scan with a brand-new pane orca:t3:p1 and reopened orca:t2:p1.
+	// Scan with a brand-new pane orca:t3:p1 (with real process start time tightening appearedAt)
+	// and reopened orca:t2:p1.
 	t1 := t0.Add(10 * time.Second)
+	procStarted := t0.Add(8 * time.Second)
 	newPane := host.Agent{Agent: "codex", PaneID: "orca:t3:p1", ForegroundPID: 2001}
 	reopenedPane := host.Agent{Agent: "codex", PaneID: "orca:t2:p1", ForegroundPID: 2002}
 	restarted, left = tracker.Observe(
 		[]host.Agent{prePane, newPane, reopenedPane},
 		map[string]string{"orca:t1:p1": "old-pre", "orca:t2:p1": "stale-closed"},
 		func(string) bool { return false },
-		func(a host.Agent) (int, string) {
+		func(a host.Agent) (int, string, time.Time) {
 			if a.PaneID == "orca:t1:p1" {
-				return a.ForegroundPID, "mark-reused"
+				return a.ForegroundPID, "mark-reused", time.Time{}
 			}
-			return a.ForegroundPID, "mark-new"
+			if a.PaneID == "orca:t3:p1" {
+				return a.ForegroundPID, "mark-new", procStarted
+			}
+			return a.ForegroundPID, "mark-new", time.Time{}
 		},
 		nil,
 		t1,
 	)
-	if len(left) != 0 || !restarted["orca:t2:p1"] || restarted["orca:t3:p1"] {
+	if _, ok := restarted["orca:t2:p1"]; len(left) != 0 || !ok {
 		t.Fatalf("unexpected restart/left: restarted=%v left=%v", restarted, left)
 	}
-	// P1-9: Older thread created before prior scan (tMarkReused) is rejected even if mtime is now;
-	// zero creation timestamp is rejected; fresh rollout created after prior scan is allowed.
-	if tracker.AllowRolloutGuess("orca:t3:p1", "old-thread", tMarkReused.Add(-time.Second)) {
-		t.Fatal("new Codex pane allowed guessing rollout created before pane appeared")
+	if _, ok := restarted["orca:t3:p1"]; ok {
+		t.Fatalf("brand-new pane flagged as restart: %v", restarted)
+	}
+	// Rollout created between prior scan (tMarkReused=t0+4s) and real procStarted (t0+8s)
+	// must be rejected because procStartTime tightened appearedAt.
+	if tracker.AllowRolloutGuess("orca:t3:p1", "peer-before-start", t0.Add(6*time.Second)) {
+		t.Fatal("new Codex pane allowed guessing peer rollout created before its process started")
 	}
 	if tracker.AllowRolloutGuess("orca:t3:p1", "unknown-ts", time.Time{}) {
 		t.Fatal("new Codex pane allowed guessing rollout with unknown creation timestamp")
@@ -106,11 +131,11 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 	if tracker.AllowRolloutGuess("orca:t2:p1", "stale-closed", t1.Add(time.Second)) {
 		t.Fatal("reopened pane allowed re-claiming its excluded previous session")
 	}
-	if !tracker.AllowRolloutGuess("orca:t3:p1", "fresh-thread", t1) {
-		t.Fatal("new Codex pane rejected its own fresh rollout")
+	if !tracker.AllowRolloutGuess("orca:t3:p1", "fresh-thread", procStarted) {
+		t.Fatal("new Codex pane rejected its own fresh rollout at procStarted")
 	}
 
-	// P1-8: Atomic Commit stores both guessed rows and unknown-identity sessions.
+	// Atomic Commit stores both guessed rows and unknown-identity sessions, exposed atomically via Provenance().
 	upd, _, _ := tracker.PlanObserve([]host.Agent{newPane}, nil, nil, nil, nil, t1.Add(time.Second))
 	tracker.Commit(upd, map[string]string{"orca:t3:p1": "fresh-thread"}, map[string]string{"w1:p9": "live-unknown"})
 	if !tracker.IsGuessed("orca:t3:p1", "fresh-thread") || tracker.IsGuessed("orca:t3:p1", "other") {
@@ -118,6 +143,10 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 	}
 	if got := tracker.UnknownIdentitySessions(); !slices.Equal(got, []string{"live-unknown"}) {
 		t.Fatalf("UnknownIdentitySessions = %v, want [live-unknown]", got)
+	}
+	guessedSnap, unknownSnap := tracker.Provenance()
+	if guessedSnap["orca:t3:p1"] != "fresh-thread" || unknownSnap["w1:p9"] != "live-unknown" {
+		t.Fatalf("Provenance = (%v, %v)", guessedSnap, unknownSnap)
 	}
 }
 
@@ -136,7 +165,7 @@ func TestPaneTrackerRapidInvariants(t *testing.T) {
 				initAgents = append(initAgents, host.Agent{Agent: "codex", PaneID: p, ForegroundPID: 100})
 			}
 		}
-		upd, _, _ := tracker.PlanObserve(initAgents, nil, nil, func(a host.Agent) (int, string) { return a.ForegroundPID, "start-100" }, nil, now)
+		upd, _, _ := tracker.PlanObserve(initAgents, nil, nil, func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, "start-100", time.Time{} }, nil, now)
 		tracker.Commit(upd, nil, nil)
 		for p := range startupPanes {
 			if !tracker.AppearedAt(p).IsZero() {
@@ -161,7 +190,7 @@ func TestPaneTrackerRapidInvariants(t *testing.T) {
 			for _, p := range panes {
 				beforeApp[p] = tracker.AppearedAt(p)
 			}
-			u, _, _ := tracker.PlanObserve(agents, nil, nil, func(a host.Agent) (int, string) { return a.ForegroundPID, marks[a.PaneID] }, nil, now)
+			u, _, _ := tracker.PlanObserve(agents, nil, nil, func(a host.Agent) (int, string, time.Time) { return a.ForegroundPID, marks[a.PaneID], time.Time{} }, nil, now)
 			commit := rapid.Bool().Draw(rt, "commit")
 			if !commit {
 				// Discarded plan MUST leave every tracked appearedAt unchanged.

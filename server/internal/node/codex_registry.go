@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
@@ -78,6 +79,7 @@ type codexRegistry struct {
 	rejectLog          *codexdaemon.RejectLog // endpoint -> refused handshakes not yet logged (codex_windows_send.go)
 	exits              *codexdaemon.ExitBook  // pane-exited daemon threads awaiting background unsubscribe
 	daemonRestarts     map[string]time.Time   // canonical home -> last idle restart attempt, under mu
+	reportMu           sync.Mutex             // serializes codex.inventory reports to hub
 	report             func(proto.CodexConfig)
 	// kept: answers of owners that Codex has not confirmed yet (codex_remote_asks_shim.go); a resident's outlast this Node.
 	kept *codexask.KeptAnswers
@@ -256,6 +258,8 @@ func (n *Node) rememberCodex() {
 	if r == nil {
 		return
 	}
+	r.reportMu.Lock()
+	defer r.reportMu.Unlock()
 	r.mu.Lock()
 	if !r.handed {
 		r.held = true
@@ -1700,6 +1704,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
 	resolveCodexHierarchy(out)
 	codexdesktop.SlotSessions(out)
+	codexhierarchy.ClearSpacesFor(out, n.codices.exits.IsExited)
 	saved := make(map[string]proto.Session, len(out)+len(suppressed))
 	for id, last := range previous {
 		if cdx.rolloutFacts().homeUnavailable(sources[id].home) || cdx.rowUnavailable(id) || suppressed[id] {
@@ -1747,6 +1752,9 @@ func (r *codexRegistry) publishQuestionSources(seq uint64, pass *codexRound, row
 	}
 	unknown := make(map[string]bool)
 	for id, src := range r.desktopAsks {
+		if r.exits != nil && r.exits.IsExited(id) {
+			continue
+		}
 		if pass.rolloutFacts().homeUnavailable(src.home) || pass.rowUnavailable(id) {
 			sources[id], unknown[id] = src, true
 		}

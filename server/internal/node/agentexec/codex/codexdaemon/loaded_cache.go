@@ -2,6 +2,7 @@ package codexdaemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"time"
@@ -102,14 +103,21 @@ func ListLoadedThreads(ctx context.Context, call func(ctx context.Context, metho
 	seen := map[string]bool{}
 	for {
 		var page struct {
-			Data       []string `json:"data"`
-			NextCursor *string  `json:"nextCursor"`
+			Data       json.RawMessage `json:"data"`
+			NextCursor *string         `json:"nextCursor"`
 		}
 		p := loadedListParams{Limit: 100, Cursor: cursor}
 		if err := call(ctx, "thread/loaded/list", p, &page); err != nil {
 			return nil, err
 		}
-		ids = append(ids, page.Data...)
+		if len(page.Data) == 0 {
+			return nil, errors.New("app-server thread/loaded/list response missing data field")
+		}
+		var pageIDs []string
+		if err := json.Unmarshal(page.Data, &pageIDs); err != nil {
+			return nil, err
+		}
+		ids = append(ids, pageIDs...)
 		if page.NextCursor == nil || *page.NextCursor == "" {
 			return ids, nil
 		}

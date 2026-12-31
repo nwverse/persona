@@ -92,9 +92,7 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
+	var page struct{ Items []proto.Item }
 	b, _ := json.Marshal(out)
 	if err := json.Unmarshal(b, &page); err != nil {
 		t.Fatal(err)
@@ -107,5 +105,18 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	}
 	if len(texts) != 2 || texts[1] != "再看一下主分支" {
 		t.Fatalf("user messages %q", texts)
+	}
+	// Post-startup non-Herdr pane refuses older rollout after mtime bump, then claims fresh rollout.
+	bump, nonHerdr, fresh, codexDir := time.Now().Add(2*time.Second), pane("orca:t9:p1", "", proto.StatusIdle), "0a000000-0000-4000-8000-000000000006", filepath.Join(home, ".codex")
+	_ = os.Chtimes(rolloutPath(codexDir, otherNew), bump, bump)
+	if n.setAgents([]host.Agent{resumed, nonHerdr}); n.panes.View().Session("orca:t9:p1") != "" {
+		t.Fatalf("non-Herdr pane claimed older rollout after mtime bump: %s", n.panes.View().Session("orca:t9:p1"))
+	}
+	freshPath := filepath.Join(codexDir, "sessions", bump.Format("2006"), bump.Format("01"), bump.Format("02"), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl")
+	_ = os.MkdirAll(filepath.Dir(freshPath), 0o755)
+	_ = os.WriteFile(freshPath, []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644)
+	expireRollouts(codexDir, false)
+	if n.setAgents([]host.Agent{resumed, nonHerdr}); n.panes.View().AgentsSnapshot()[fresh].PaneID != "orca:t9:p1" {
+		t.Fatalf("non-Herdr pane did not claim fresh rollout: %q", n.panes.View().AgentsSnapshot()[fresh].PaneID)
 	}
 }

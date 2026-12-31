@@ -97,18 +97,20 @@ func (p *WorkerPool) Enqueue(ctx context.Context, ids []string, fn func(id strin
 	p.mu.Unlock()
 	for range start {
 		go func() {
-			defer func() {
+			for {
 				p.mu.Lock()
-				p.book.Finish()
-				p.mu.Unlock()
-			}()
-			for ctx.Err() == nil {
-				p.mu.Lock()
-				id, ok := p.book.Pop()
-				p.mu.Unlock()
-				if !ok {
+				if ctx.Err() != nil {
+					p.book.Finish()
+					p.mu.Unlock()
 					return
 				}
+				id, ok := p.book.Pop()
+				if !ok {
+					p.book.Finish()
+					p.mu.Unlock()
+					return
+				}
+				p.mu.Unlock()
 				fn(id)
 			}
 		}()

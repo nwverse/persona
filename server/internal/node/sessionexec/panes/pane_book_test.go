@@ -251,7 +251,7 @@ func TestCommitScanReleasesBindingsWithReleaseAndWithReleaseIdle(t *testing.T) {
 	stalePlan := NewScanPlan(staleView, staleView.Epoch(), 0, map[string]host.Agent{}, nil, AgyScan{}).
 		WithReleaseIdle("w1:p1", "sess-1").
 		WithOnRelease(func(string, string) { staleReleased++ }).
-		WithOnCommit(func() { staleCommitted = true })
+		WithOnCommit(func(View) { staleCommitted = true })
 	if outcome := b.CommitScan(g, stalePlan); outcome != ScanStale {
 		t.Fatalf("stale scan outcome = %v, want ScanStale", outcome)
 	}
@@ -260,24 +260,37 @@ func TestCommitScanReleasesBindingsWithReleaseAndWithReleaseIdle(t *testing.T) {
 	}
 
 	// Committed scan with WithReleaseIdle (drops idle w1:p1, skips mid-start w1:p3),
-	// WithRelease (always drops matching w1:p2), WithDropManualWait, WithOnRelease, and WithOnCommit.
+	// WithRelease (always drops matching w1:p2), WithDropManualWait (exact instance + onRelease),
+	// WithRestoreWait (atomic inside CommitScan), WithPreserveManual (keeps unknown-identity manual),
+	// and WithOnCommit receiving the committed View.
 	mw := testWait("wait-old", "w1:p5", true)
 	waitManually(&b, g, mw)
+	b.Bind(g, "w1:p6", "wait-restored")
+	rw := testWait("wait-restored", "w1:p6", true)
+	keptManual := testWait("wait-unknown", "w1:p7", true)
+	waitManually(&b, g, keptManual)
+	b.Promote(g, keptManual, "thread-unknown", testBegan)
 	v := b.View()
 	var released [][2]string
+	var committedView View
 	committed := false
 	plan := NewScanPlan(v, v.Epoch(), 0, map[string]host.Agent{}, nil, AgyScan{}).
-		WithDropManualWait("w1:p5").
+		WithDropManualWait(mw).
+		WithRestoreWait(rw).
+		WithPreserveManual("w1:p7").
 		WithReleaseIdle("w1:p1", "sess-1").
 		WithRelease("w1:p2", "sess-2").
 		WithReleaseIdle("w1:p3", "sess-3").
 		WithOnRelease(func(pane, sess string) { released = append(released, [2]string{pane, sess}) }).
-		WithOnCommit(func() { committed = true })
+		WithOnCommit(func(cv View) {
+			committed = true
+			committedView = cv
+		})
 	if outcome := b.CommitScan(g, plan); outcome != ScanCommitted {
 		t.Fatalf("scan outcome = %v", outcome)
 	}
-	if !committed {
-		t.Fatal("WithOnCommit did not run on ScanCommitted")
+	if !committed || committedView.Wait("w1:p6") != rw {
+		t.Fatal("WithOnCommit did not run with committed view containing restored wait")
 	}
 	if got := b.View().Session("w1:p1"); got != "" {
 		t.Fatalf("WithReleaseIdle did not clear idle w1:p1 binding: %q", got)
@@ -291,8 +304,12 @@ func TestCommitScanReleasesBindingsWithReleaseAndWithReleaseIdle(t *testing.T) {
 	if b.View().Wait("w1:p5") != nil || b.View().Session("w1:p5") != "" {
 		t.Fatalf("WithDropManualWait did not clear manual wait on w1:p5")
 	}
-	if !slices.Equal(released, [][2]string{{"w1:p1", "sess-1"}, {"w1:p2", "sess-2"}}) {
-		t.Fatalf("onRelease reported %v, want w1:p1 and w1:p2", released)
+	if got := b.View().Session("w1:p7"); got != "thread-unknown" {
+		t.Fatalf("WithPreserveManual failed to preserve unknown-identity manual binding: %q", got)
+	}
+	wantReleased := [][2]string{{"w1:p5", "wait-old"}, {"w1:p1", "sess-1"}, {"w1:p2", "sess-2"}}
+	if !slices.Equal(released, wantReleased) {
+		t.Fatalf("onRelease reported %v, want %v", released, wantReleased)
 	}
 }
 
@@ -337,9 +354,9 @@ func TestPaneBookCommitScanRapidInvariants(t *testing.T) {
 				before := b.View().Session(p)
 				onCommitRan := false
 				plan := NewScanPlan(v, v.Epoch(), 0, map[string]host.Agent{}, nil, AgyScan{}).
-					WithDropManualWait(p).
+					WithDropManualWait(v.Wait(p)).
 					WithReleaseIdle(p, before).
-					WithOnCommit(func() { onCommitRan = true })
+					WithOnCommit(func(View) { onCommitRan = true })
 				out := b.CommitScan(g, plan)
 				if stale {
 					if out != ScanStale || onCommitRan {

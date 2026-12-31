@@ -49,28 +49,26 @@ type PaneTracker struct {
 // PlanObserve computes the next PaneTracker state against the current host scan
 // without mutating t. Call Commit only if PaneBook.CommitScan commits this scan.
 //
-// On the first scan, already-present Codex panes get a zero appearedAt (they
-// existed before the node started). Subsequent appearances — including a new
-// Codex in a reopened pane or a quick restart detected by PID/start/reported
-// identity change — record appearedAt (bounded by the previous scan time so a
-// rollout created between scans is not falsely rejected, while rollouts created
-// before the prior scan are always rejected) and are reported in restarted when
-// an earlier binding on that pane must not carry over.
+// restarted maps each restarted pane ID to the replaced session ID (or "" when
+// none was known). When pidOf supplies a real process start time later than the
+// prior scan, appearedAt is tightened to that start time. A transiently missing
+// agent_session on the same confirmed PID/startMark is NOT treated as a restart.
 func (t *PaneTracker) PlanObserve(
 	codex []host.Agent,
 	allBound map[string]string,
 	starting func(pane string) bool,
-	pidOf func(host.Agent) (int, string),
+	pidOf func(host.Agent) (int, string, time.Time),
 	heard map[string]bool,
 	now time.Time,
-) (update PaneUpdate, restarted map[string]bool, left []string) {
+) (update PaneUpdate, restarted map[string]string, left []string) {
 	type sample struct {
-		pane     string
-		pid      int
-		pidStart string
-		reported string
-		starting bool
-		bound    string
+		pane      string
+		pid       int
+		pidStart  string
+		startTime time.Time
+		reported  string
+		starting  bool
+		bound     string
 	}
 	samples := make([]sample, 0, len(codex))
 	current := make(map[string]bool, len(codex))
@@ -80,17 +78,19 @@ func (t *PaneTracker) PlanObserve(
 		}
 		current[a.PaneID] = true
 		pid, start := 0, ""
+		var startTime time.Time
 		if pidOf != nil {
-			pid, start = pidOf(a)
+			pid, start, startTime = pidOf(a)
 		}
 		isStarting := starting != nil && starting(a.PaneID)
 		samples = append(samples, sample{
-			pane:     a.PaneID,
-			pid:      pid,
-			pidStart: start,
-			reported: a.SessionID(),
-			starting: isStarting,
-			bound:    allBound[a.PaneID],
+			pane:      a.PaneID,
+			pid:       pid,
+			pidStart:  start,
+			startTime: startTime,
+			reported:  a.SessionID(),
+			starting:  isStarting,
+			bound:     allBound[a.PaneID],
 		})
 	}
 	idleStarting := make(map[string]bool, len(allBound))
@@ -116,9 +116,15 @@ func (t *PaneTracker) PlanObserve(
 		nextIdle = map[string]string{}
 	}
 
-	appeared := now
+	baseAppeared := now
 	if !prevScan.IsZero() && prevScan.Before(now) {
-		appeared = prevScan
+		baseAppeared = prevScan
+	}
+	appearedFor := func(startTime time.Time) time.Time {
+		if !startTime.IsZero() && startTime.After(baseAppeared) {
+			return startTime
+		}
+		return baseAppeared
 	}
 
 	if first {
@@ -148,13 +154,13 @@ func (t *PaneTracker) PlanObserve(
 				excluded := ""
 				if !s.starting && s.bound != "" && nextIdle[s.pane] == s.bound {
 					if restarted == nil {
-						restarted = map[string]bool{}
+						restarted = map[string]string{}
 					}
-					restarted[s.pane] = true
+					restarted[s.pane] = s.bound
 					excluded = s.bound
 				}
 				nextPanes[s.pane] = trackedCodexPane{
-					appearedAt: appeared,
+					appearedAt: appearedFor(s.startTime),
 					pid:        s.pid,
 					pidStart:   s.pidStart,
 					reported:   s.reported,
@@ -165,23 +171,24 @@ func (t *PaneTracker) PlanObserve(
 			}
 			pidChanged := prev.pid > 0 && s.pid > 0 &&
 				(s.pid != prev.pid || (prev.pidStart != "" && s.pidStart != "" && s.pidStart != prev.pidStart))
-			reportedChanged := prev.reported != "" && s.reported != prev.reported
+			sameConfirmedProc := prev.pid > 0 && s.pid > 0 && !pidChanged
+			reportedChanged := prev.reported != "" && s.reported != prev.reported && (!sameConfirmedProc || s.reported != "")
 			if (pidChanged || reportedChanged) && !s.starting {
 				excluded := prev.reported
 				if excluded == "" {
 					excluded = s.bound
 				}
 				nextPanes[s.pane] = trackedCodexPane{
-					appearedAt: appeared,
+					appearedAt: appearedFor(s.startTime),
 					pid:        s.pid,
 					pidStart:   s.pidStart,
 					reported:   s.reported,
 					excludedID: excluded,
 				}
 				if restarted == nil {
-					restarted = map[string]bool{}
+					restarted = map[string]string{}
 				}
-				restarted[s.pane] = true
+				restarted[s.pane] = excluded
 				continue
 			}
 			// Preserve the last valid startMark when a transient read misses it for the same PID.
@@ -251,10 +258,10 @@ func (t *PaneTracker) Observe(
 	codex []host.Agent,
 	allBound map[string]string,
 	starting func(pane string) bool,
-	pidOf func(host.Agent) (int, string),
+	pidOf func(host.Agent) (int, string, time.Time),
 	heard map[string]bool,
 	now time.Time,
-) (restarted map[string]bool, left []string) {
+) (restarted map[string]string, left []string) {
 	update, restarted, left := t.PlanObserve(codex, allBound, starting, pidOf, heard, now)
 	t.mu.Lock()
 	guessed := t.guessed
@@ -291,12 +298,6 @@ func (t *PaneTracker) AppearedAt(pane string) time.Time {
 // AllowRolloutGuessWith checks whether a rollout with session ID candidateID
 // and creation timestamp createdAt may be guessed for pane against update (or
 // committed state when update is invalid).
-//
-// A pre-startup pane (appearedAt.IsZero()) may use legacy fallback matching.
-// A post-startup or restarted pane MUST have a known createdAt that is not
-// before appearedAt, and may never re-claim the session it just replaced —
-// file mtime alone is never sufficient because appending to an older thread
-// updates mtime without creating a new thread.
 func (t *PaneTracker) AllowRolloutGuessWith(update PaneUpdate, pane, candidateID string, createdAt time.Time) bool {
 	var state trackedCodexPane
 	if update.valid {
@@ -347,6 +348,17 @@ func (t *PaneTracker) IsGuessed(pane, id string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.guessed[pane] == id
+}
+
+// Provenance returns a single-lock snapshot of both guessed and
+// temporarily-unknown-identity pane maps.
+func (t *PaneTracker) Provenance() (guessed, unknown map[string]string) {
+	if t == nil {
+		return nil, nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.guessed), maps.Clone(t.unknownIdentity)
 }
 
 // UnknownIdentitySessions returns sorted session IDs whose pane is still

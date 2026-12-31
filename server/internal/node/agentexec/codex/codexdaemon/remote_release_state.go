@@ -13,20 +13,28 @@ import (
 // lock around them). Zero value is ready to use.
 type RemoteReleaseState struct {
 	loadedIDs        map[string]bool
+	loadedSeq        uint64
 	loadedFresh      bool
 	sendReservations map[string]int
 }
 
-// SetLoaded records the authoritative thread/loaded/list set from a completed refresh.
-func (s *RemoteReleaseState) SetLoaded(ids map[string]bool) {
+// SetLoaded records the authoritative thread/loaded/list set from a completed
+// refresh of sequence seq, rejecting older out-of-order refresh snapshots.
+func (s *RemoteReleaseState) SetLoaded(seq uint64, ids map[string]bool) bool {
+	if seq < s.loadedSeq {
+		return false
+	}
+	s.loadedSeq = seq
 	s.loadedIDs = ids
 	s.loadedFresh = true
+	return true
 }
 
 // ClearLoaded clears loaded-list authority when a connection closes.
 func (s *RemoteReleaseState) ClearLoaded() {
 	s.loadedFresh = false
 	s.loadedIDs = nil
+	s.loadedSeq = 0
 }
 
 // HasLoaded reports whether raw is in the latest complete loaded list.
@@ -61,25 +69,28 @@ func (s *RemoteReleaseState) ReleaseReservation(raw string) {
 // Reserved reports whether raw currently has an active send/rewind reservation.
 func (s *RemoteReleaseState) Reserved(raw string) bool { return s.sendReservations[raw] > 0 }
 
-// ThreadIdle reports whether a thread has no active turn, status or send reservation.
-func (s *RemoteReleaseState) ThreadIdle(raw, status, turn string, startingPersona bool) bool {
-	return turn == "" && !startingPersona && status != proto.StatusWorking && status != proto.StatusBlocked && !s.Reserved(raw)
+// ThreadIdle reports whether a thread has no active turn, status, pending
+// post-exit phone plan/interaction, or send reservation.
+func (s *RemoteReleaseState) ThreadIdle(raw, status, turn string, startingPersona, hasPhonePlan, hasPhoneAsk bool) bool {
+	return turn == "" && !startingPersona && !hasPhonePlan && !hasPhoneAsk &&
+		status != proto.StatusWorking && status != proto.StatusBlocked && !s.Reserved(raw)
 }
 
 // ThreadReleasable reports whether an exited thread is either idle or blocked
-// solely by stale non-phone interaction cards from before pane exit.
-func (s *RemoteReleaseState) ThreadReleasable(raw, status, turn, personaTurn string, startingPersona, hasAsk bool) bool {
-	if s.Reserved(raw) || startingPersona || turn != "" || status == proto.StatusWorking {
+// solely by stale pre-exit (non-phone) interaction cards from before pane exit.
+// A pending post-exit phone plan or ask always blocks background release until settled.
+func (s *RemoteReleaseState) ThreadReleasable(raw, status, turn, personaTurn string, startingPersona, hasStaleAsk, hasPhonePlan, hasPhoneAsk bool) bool {
+	if s.Reserved(raw) || startingPersona || turn != "" || hasPhonePlan || hasPhoneAsk || status == proto.StatusWorking {
 		return false
 	}
 	if status == proto.StatusBlocked {
-		return personaTurn == "" && hasAsk
+		return personaTurn == "" && hasStaleAsk
 	}
 	return true
 }
 
-// CanDismissStaleAsks reports whether exit cleanup may clear asks/plans for raw
-// without touching an active phone-initiated turn.
+// CanDismissStaleAsks reports whether exit cleanup may clear pre-exit asks/plans
+// for raw without touching an active phone-initiated turn.
 func (s *RemoteReleaseState) CanDismissStaleAsks(raw, personaTurn string, startingPersona bool) bool {
 	return !s.Reserved(raw) && !startingPersona && personaTurn == ""
 }

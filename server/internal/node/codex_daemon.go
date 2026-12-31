@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -31,12 +31,9 @@ const (
 	codexJoinRetryMax = 5 * time.Minute
 )
 
-func codexThreadIdle(t remoteThread) bool {
-	return t.turn == "" && !t.startingPersonaTurn && t.status != proto.StatusWorking && t.status != proto.StatusBlocked
-}
-
 func (n *Node) codexExitedIdle(id string, t remoteThread) bool {
-	return n.codices != nil && n.codices.exits.IsExited(id) && codexThreadIdle(t)
+	return n.codices != nil && n.codices.exits.IsExited(id) &&
+		codexdaemon.ThreadIsIdle(t.status, t.turn, t.startingPersonaTurn, t.plan != nil && t.plan.phoneTurn)
 }
 
 func (n *Node) codexThreadServerInfo(id string) (serverID, home string) {
@@ -142,28 +139,17 @@ func (n *Node) observeCodexExits() []string {
 	if n == nil || n.codices == nil {
 		return nil
 	}
-	var ids []string
-	live := map[string]codexdaemon.LiveThread{}
-	for id, a := range n.panes.View().Agents() {
-		// A botmux pane alone does not trigger a join because botmux delivers its own messages;
-		// guessed fallback rows never trigger joins or exit releases.
-		if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux &&
-			!isCodexWaitID(id) && !n.codexPanes.IsGuessed(a.PaneID, id) {
-			ids = append(ids, id)
-			sid, home := n.codexThreadServerInfo(id)
-			live[id] = codexdaemon.NewLiveThread(sid, home)
-		}
+	view := n.panes.View()
+	guessed, unknown := n.codexPanes.Provenance()
+	return n.observeCodexExitsWith(view, guessed, unknown)
+}
+
+func (n *Node) observeCodexExitsWith(view panes.View, guessed, unknown map[string]string) []string {
+	if n == nil || n.codices == nil {
+		return nil
 	}
-	// Preserve known threads whose pane still runs Codex according to the terminal host
-	// but whose identity lookup transiently timed out or hit a busy slot.
-	for _, id := range n.codexPanes.UnknownIdentitySessions() {
-		if _, ok := live[id]; !ok {
-			sid, home := n.codexThreadServerInfo(id)
-			live[id] = codexdaemon.NewLiveThread(sid, home)
-		}
-	}
-	now := n.codices.exits.Now()
-	if newlyExited := n.codices.exits.Observe(live, now, n.codexThreadServerInfo); len(newlyExited) > 0 {
+	ids, live := codexdaemon.CollectLiveCodexThreads(view.Agents(), guessed, unknown, isCodexWaitID, n.codexThreadServerInfo)
+	if newlyExited := n.codices.exits.Observe(live, n.codices.exits.Now(), n.codexThreadServerInfo); len(newlyExited) > 0 {
 		forgot := false
 		n.codices.mu.Lock()
 		for _, id := range newlyExited {

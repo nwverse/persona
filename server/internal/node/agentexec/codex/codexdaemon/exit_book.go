@@ -62,6 +62,9 @@ type exitEntry struct {
 	home         string
 	releasedGen  string
 	busy         bool
+	activeToken  uint64
+	transientSeq uint64
+	startTrans   uint64
 	fails        int
 	nextRetry    time.Time
 }
@@ -69,9 +72,13 @@ type exitEntry struct {
 // ExitBook tracks pane-observed Codex daemon threads across pane exit grace,
 // remembered-join forgetting, transient phone re-joins, reconnects during grace
 // expiry, and bounded background unsubscribe retries until confirmed unloaded.
+// Monotonic per-thread exit tombstones survive NoteUnloaded and Prune so a
+// stale pre-exit join fence can never persist config.Joined afterwards.
 type ExitBook struct {
 	mu           sync.Mutex
+	seq          uint64
 	entries      map[string]*exitEntry
+	tombstones   map[string]uint64 // monotonic per-thread exit/prune fence surviving entry deletion
 	grace        time.Duration
 	unsubTimeout time.Duration
 	retryBase    time.Duration
@@ -83,6 +90,7 @@ type ExitBook struct {
 func NewExitBook() *ExitBook {
 	return &ExitBook{
 		entries:      map[string]*exitEntry{},
+		tombstones:   map[string]uint64{},
 		grace:        DefaultExitGrace,
 		unsubTimeout: DefaultUnsubscribeTimeout,
 		retryBase:    DefaultUnsubscribeRetry,
@@ -142,6 +150,15 @@ func (b *ExitBook) UnsubscribeTimeout() time.Duration {
 	return d
 }
 
+func (b *ExitBook) bumpFenceLocked(id string) uint64 {
+	b.seq++
+	if b.tombstones == nil {
+		b.tombstones = map[string]uint64{}
+	}
+	b.tombstones[id] = b.seq
+	return b.seq
+}
+
 // Observe reconciles the set of Codex threads currently running in confirmed
 // live panes at now, returning thread IDs that just crossed the exit grace
 // period and must have any remembered join forgotten immediately.
@@ -157,11 +174,11 @@ func (b *ExitBook) Observe(live map[string]LiveThread, now time.Time, lookup fun
 		}
 		e := b.entries[id]
 		if e == nil {
-			e = &exitEntry{}
+			e = &exitEntry{epoch: b.tombstones[id]}
 			b.entries[id] = e
 		}
 		if e.exited {
-			e.epoch++
+			e.epoch = b.bumpFenceLocked(id)
 		}
 		e.live = true
 		e.missingSince = time.Time{}
@@ -224,7 +241,7 @@ func (b *ExitBook) Observe(live map[string]LiveThread, now time.Time, lookup fun
 		}
 		if now.Sub(e.missingSince) >= grace {
 			e.exited = true
-			e.epoch++
+			e.epoch = b.bumpFenceLocked(id)
 			newlyExited = append(newlyExited, id)
 		}
 	}
@@ -243,36 +260,43 @@ func (b *ExitBook) IsExited(id string) bool {
 	return e != nil && e.exited && !e.live
 }
 
-// JoinFence captures whether id is currently exited and its exit-transition
-// epoch when a join starts. Pass the returned epoch to CanRememberJoin before
-// persisting config.Joined so a join started before grace expiry cannot write
-// back a forgotten join after grace expires.
-func (b *ExitBook) JoinFence(id string) (exited bool, epoch uint64) {
+// Epoch returns id's current monotonic exit/prune fence generation.
+func (b *ExitBook) Epoch(id string) uint64 {
 	if b == nil || id == "" {
-		return false, 0
+		return 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	e := b.entries[id]
-	if e == nil {
-		return false, 0
-	}
-	return e.exited && !e.live, e.epoch
+	return b.tombstones[id]
 }
 
-// CanRememberJoin reports whether a join started at fenceEpoch may still
-// persist config.Joined for id.
-func (b *ExitBook) CanRememberJoin(id string, fenceEpoch uint64) bool {
+// JoinFence captures whether id is currently exited and its monotonic fence
+// generation BEFORE acquiring a join queue slot. Because tombstones survive
+// NoteUnloaded and Prune, CanRememberJoin rejects stale pre-exit fences even
+// after the entry has been unloaded or pruned.
+func (b *ExitBook) JoinFence(id string) (exited bool, fence uint64) {
+	if b == nil || id == "" {
+		return false, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	return e != nil && e.exited && !e.live, b.tombstones[id]
+}
+
+// CanRememberJoin reports whether a join started with fence may still persist
+// config.Joined for id.
+func (b *ExitBook) CanRememberJoin(id string, fence uint64) bool {
 	if b == nil || id == "" {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.entries[id]
-	if e == nil {
-		return true
+	if e != nil && e.exited && !e.live {
+		return false
 	}
-	return (!e.exited || e.live) && e.epoch == fenceEpoch
+	return b.tombstones[id] == fence
 }
 
 // Tracked reports whether id is currently present in the exit book.
@@ -288,17 +312,18 @@ func (b *ExitBook) Tracked(id string) bool {
 
 // PlanRelease inspects all exited threads (calling inspect outside the lock)
 // and returns the sorted IDs currently due for background thread/unsubscribe.
-// Threads whose app-server is not ready (e.g., reconnecting during grace expiry)
-// are retained rather than dropped.
+// Threads whose app-server is not ready or whose authoritative loaded list
+// still names the thread are retained rather than dropped.
 func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home string) ReleaseTarget) []string {
 	type probe struct {
 		id, serverID, home string
+		epoch              uint64
 	}
 	b.mu.Lock()
 	var probes []probe
 	for id, e := range b.entries {
 		if e.exited && !e.live {
-			probes = append(probes, probe{id: id, serverID: e.serverID, home: e.home})
+			probes = append(probes, probe{id: id, serverID: e.serverID, home: e.home, epoch: e.epoch})
 		}
 	}
 	b.mu.Unlock()
@@ -314,7 +339,7 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 	var due []string
 	for i, p := range probes {
 		e := b.entries[p.id]
-		if e == nil || !e.exited || e.live {
+		if e == nil || !e.exited || e.live || e.epoch != p.epoch {
 			continue
 		}
 		t := results[i]
@@ -323,7 +348,7 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 				e.serverID = t.serverID
 			}
 			if !t.idle {
-				// Active turn (e.g., transient phone message): release again once idle.
+				// Active turn or pending post-exit phone plan/ask: release again once idle.
 				e.releasedGen = ""
 				continue
 			}
@@ -333,15 +358,14 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 			continue
 		}
 		if t.stillLoaded || !t.serverReady {
-			// Retain tracking across app-server disconnects/reconnects or failed
-			// thread/read calls while thread/loaded/list still names the thread.
 			if !t.serverReady {
 				e.releasedGen = ""
 			}
 			continue
 		}
-		// Confirmed unloaded on a ready server (or no server exists for this home).
+		// Confirmed unloaded on a ready server.
 		if !e.busy {
+			b.bumpFenceLocked(p.id)
 			delete(b.entries, p.id)
 		}
 	}
@@ -349,42 +373,49 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 	return due
 }
 
-// StartRelease claims id for one background unsubscribe attempt on currentGen.
-// Both periodic scans and event triggers pass currentGen so duplicate idle
-// events never re-run unsubscribe for a generation that was already released.
-func (b *ExitBook) StartRelease(id, currentGen string, now time.Time) bool {
+// StartRelease claims id for one background unsubscribe attempt on currentGen
+// and returns a per-attempt token for EndRelease. Both periodic scans and event
+// triggers pass currentGen so duplicate idle events never re-run unsubscribe.
+func (b *ExitBook) StartRelease(id, currentGen string, now time.Time) (uint64, bool) {
 	if b == nil || id == "" {
-		return false
+		return 0, false
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.entries[id]
 	if e == nil || !e.exited || e.live || e.busy {
-		return false
+		return 0, false
 	}
 	if currentGen != "" && e.releasedGen == currentGen {
-		return false
+		return 0, false
 	}
 	if !e.nextRetry.IsZero() && now.Before(e.nextRetry) {
-		return false
+		return 0, false
 	}
+	b.seq++
 	e.busy = true
-	return true
+	e.activeToken = b.seq
+	e.startTrans = e.transientSeq
+	return e.activeToken, true
 }
 
-// EndRelease records the outcome of one background unsubscribe attempt.
-func (b *ExitBook) EndRelease(id, generation string, err error, now time.Time) {
+// EndRelease records the outcome of the release attempt identified by token.
+// If NoteTransientJoin ran concurrently (advancing transientSeq), EndRelease
+// releases busy without marking generation released so the thread still
+// releases again once the transient phone turn becomes idle.
+func (b *ExitBook) EndRelease(id, generation string, token uint64, err error, now time.Time) {
 	if b == nil || id == "" {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.entries[id]
-	if e == nil {
+	if e == nil || (token != 0 && e.activeToken != token) {
 		return
 	}
 	e.busy = false
-	if !e.exited || e.live {
+	e.activeToken = 0
+	if !e.exited || e.live || e.transientSeq != e.startTrans {
 		return
 	}
 	if err == nil {
@@ -404,8 +435,9 @@ func (b *ExitBook) EndRelease(id, generation string, err error, now time.Time) {
 	e.nextRetry = now.Add(Backoff(e.fails, base, maxWait, DefaultJitter))
 }
 
-// NoteTransientJoin clears prior release completion for an exited thread when
-// the phone transiently joins it for a new turn, so it releases again once idle.
+// NoteTransientJoin clears prior release completion and invalidates any
+// in-flight release completion token for an exited thread when a client
+// transiently joins it, so it releases again once idle.
 func (b *ExitBook) NoteTransientJoin(id string) {
 	if b == nil || id == "" {
 		return
@@ -416,24 +448,40 @@ func (b *ExitBook) NoteTransientJoin(id string) {
 		e.releasedGen = ""
 		e.fails = 0
 		e.nextRetry = time.Time{}
+		e.transientSeq++
 	}
 }
 
 // NoteUnloaded removes an exited thread once a ready app-server refresh confirms
 // the thread is no longer loaded.
 func (b *ExitBook) NoteUnloaded(id string) {
+	b.NoteUnloadedFenced(id, "", 0)
+}
+
+// NoteUnloadedFenced removes an exited thread only if its owning serverID and
+// exit epoch still match the refresh snapshot that confirmed absence.
+func (b *ExitBook) NoteUnloadedFenced(id, serverID string, expectedEpoch uint64) {
 	if b == nil || id == "" {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if e := b.entries[id]; e != nil && e.exited && !e.live && !e.busy {
-		delete(b.entries, id)
+	e := b.entries[id]
+	if e == nil || !e.exited || e.live || e.busy {
+		return
 	}
+	if serverID != "" && e.serverID != "" && e.serverID != serverID {
+		return
+	}
+	if expectedEpoch != 0 && e.epoch != expectedEpoch {
+		return
+	}
+	b.bumpFenceLocked(id)
+	delete(b.entries, id)
 }
 
 // Prune removes entries belonging to explicitly removed Codex homes or server
-// IDs while preserving entries for other homes across temporary disconnects.
+// IDs while preserving tombstones and entries for other homes.
 func (b *ExitBook) Prune(shouldRemoveHome func(string) bool, serverIDs map[string]bool) {
 	if b == nil {
 		return
@@ -443,6 +491,7 @@ func (b *ExitBook) Prune(shouldRemoveHome func(string) bool, serverIDs map[strin
 	for id, e := range b.entries {
 		if (e.home != "" && shouldRemoveHome != nil && shouldRemoveHome(e.home)) ||
 			(e.serverID != "" && serverIDs[e.serverID]) {
+			b.bumpFenceLocked(id)
 			delete(b.entries, id)
 		}
 	}
@@ -450,16 +499,20 @@ func (b *ExitBook) Prune(shouldRemoveHome func(string) bool, serverIDs map[strin
 
 // EvaluateServerReadiness checks whether the app-server(s) relevant to
 // (serverID, home) are currently ready. When serverID is known, readiness
-// requires that exact server to be ready; otherwise every configured or active
-// server for home must be ready.
+// requires that exact server to be ready; otherwise at least one matching
+// server must exist in serverHomes and every matching server must be ready.
 func EvaluateServerReadiness(serverID, home string, readyByID map[string]bool, serverHomes map[string]string) bool {
 	if serverID != "" {
 		return readyByID[serverID]
 	}
+	matched := 0
 	for id, h := range serverHomes {
-		if (home == "" || h == home) && !readyByID[id] {
-			return false
+		if home == "" || h == home {
+			matched++
+			if !readyByID[id] {
+				return false
+			}
 		}
 	}
-	return true
+	return matched > 0
 }

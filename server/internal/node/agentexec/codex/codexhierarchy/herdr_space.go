@@ -39,7 +39,46 @@ type normalizedHerdrSpace struct {
 	space HerdrSpace
 	dir   string
 	key   string
-	broad bool
+}
+
+// ClearSpace removes workspace placement fields from a session.
+func ClearSpace(s *proto.Session) {
+	s.SpaceID, s.SpaceKind, s.SpaceName, s.SpaceIndex, s.ParentSpaceID, s.SpaceRole = "", "", "", 0, "", 0
+}
+
+// ClearSpacesFor clears workspace placement fields on every session in list
+// matching pred.
+func ClearSpacesFor(list []proto.Session, pred func(string) bool) {
+	if pred == nil {
+		return
+	}
+	for i := range list {
+		if pred(list[i].SessionID) {
+			ClearSpace(&list[i])
+		}
+	}
+}
+
+// HasUnplacedRunningCodexRoot reports whether list contains at least one
+// eligible unplaced running Codex root session without resolving any filesystem paths.
+func HasUnplacedRunningCodexRoot(list []proto.Session, excluded func(sessionID string) bool) bool {
+	for i := range list {
+		s := &list[i]
+		if s.Agent != "codex" || s.Assistant || s.IsSubagent {
+			continue
+		}
+		if s.SpaceID != "" || s.WorkspaceID != "" || s.PaneID != "" {
+			continue
+		}
+		if !isRunningCodexStatus(s.Status) {
+			continue
+		}
+		if excluded != nil && excluded(s.SessionID) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // AssociateHerdrSpaces places running, otherwise unplaced Codex root sessions
@@ -84,12 +123,14 @@ func AssociateHerdrSpaces(
 			continue
 		}
 		key := folderKey(dir)
-		broad := filepath.Dir(dir) == dir || (homeKey != "" && key == homeKey)
+		// Never associate with filesystem root (/) or $HOME (exact or prefix match).
+		if filepath.Dir(dir) == dir || (homeKey != "" && key == homeKey) {
+			continue
+		}
 		candidates = append(candidates, normalizedHerdrSpace{
 			space: sp,
 			dir:   dir,
 			key:   key,
-			broad: broad,
 		})
 	}
 	if len(candidates) == 0 {
@@ -114,13 +155,9 @@ func AssociateHerdrSpaces(
 		if dir == "" {
 			continue
 		}
-		sessionKey := folderKey(dir)
 		bestLen, bestIdx, bestCount := -1, -1, 0
 		for ci, cand := range candidates {
 			if !localpath.Within(dir, cand.dir) {
-				continue
-			}
-			if cand.broad && sessionKey != cand.key {
 				continue
 			}
 			depth := len(cand.key)
@@ -168,6 +205,10 @@ func propagateAssociatedHerdrSpaces(list []proto.Session, associatedRoots map[st
 	for i := range list {
 		s := &list[i]
 		if s.Agent != "codex" || s.Assistant || !s.IsSubagent {
+			continue
+		}
+		// Never overwrite explicit terminal/workspace/Orca placement on a Codex sub-session.
+		if s.SpaceID != "" || s.WorkspaceID != "" || s.PaneID != "" {
 			continue
 		}
 		visited := map[string]bool{s.SessionID: true}

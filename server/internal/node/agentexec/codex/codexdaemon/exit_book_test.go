@@ -2,6 +2,7 @@ package codexdaemon_test
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -69,13 +70,14 @@ func TestExitBookGraceFlapReleaseTransientAndUnload(t *testing.T) {
 	}
 
 	// Simulate timeout/unanswered unsubscribe: retains exited state and backs off.
-	if !b.StartRelease(id, "gen1", now) {
+	tok, ok := b.StartRelease(id, "gen1", now)
+	if !ok {
 		t.Fatal("StartRelease failed")
 	}
-	if b.StartRelease(id, "gen1", now) {
+	if _, ok := b.StartRelease(id, "gen1", now); ok {
 		t.Fatal("concurrent StartRelease succeeded while busy")
 	}
-	b.EndRelease(id, "gen1", context.DeadlineExceeded, now)
+	b.EndRelease(id, "gen1", tok, context.DeadlineExceeded, now)
 	if !b.IsExited(id) {
 		t.Fatal("failed unsubscribe cleared exited mark")
 	}
@@ -94,14 +96,15 @@ func TestExitBookGraceFlapReleaseTransientAndUnload(t *testing.T) {
 	if len(due) != 1 || due[0] != id {
 		t.Fatalf("did not retry after backoff: %v", due)
 	}
-	if !b.StartRelease(id, "gen1", now) {
+	tok, ok = b.StartRelease(id, "gen1", now)
+	if !ok {
 		t.Fatal("StartRelease after backoff failed")
 	}
-	b.EndRelease(id, "gen1", nil, now)
+	b.EndRelease(id, "gen1", tok, nil, now)
 
 	// Same generation, still loaded and idle: both PlanRelease AND direct event-driven
-	// StartRelease must reject duplicate unsubscribe on already-released gen1 (P1-5).
-	if b.StartRelease(id, "gen1", now.Add(time.Second)) {
+	// StartRelease must reject duplicate unsubscribe on already-released gen1.
+	if _, ok := b.StartRelease(id, "gen1", now.Add(time.Second)); ok {
 		t.Fatal("event-driven StartRelease bypassed releasedGen dedup on gen1")
 	}
 	due = b.PlanRelease(now.Add(time.Second), func(string, string, string) codexdaemon.ReleaseTarget {
@@ -113,17 +116,54 @@ func TestExitBookGraceFlapReleaseTransientAndUnload(t *testing.T) {
 
 	// Phone sends a message later -> transient join clears releasedGen -> once idle, releases again.
 	b.NoteTransientJoin(id)
+	// Concurrent transient join during an in-flight release invalidates its completion token
+	// so EndRelease clears busy without marking releasedGen.
+	inFlightTok, ok := b.StartRelease(id, "gen1", now.Add(2*time.Second))
+	if !ok {
+		t.Fatal("StartRelease after NoteTransientJoin failed")
+	}
+	b.NoteTransientJoin(id)
+	b.EndRelease(id, "gen1", inFlightTok, nil, now.Add(2*time.Second))
 	due = b.PlanRelease(now.Add(2*time.Second), func(string, string, string) codexdaemon.ReleaseTarget {
 		return codexdaemon.NewReleaseTarget(true, "srv1", "gen1", true, true, true)
 	})
 	if len(due) != 1 || due[0] != id {
-		t.Fatalf("transient phone turn did not re-arm release once idle: %v", due)
+		t.Fatalf("transient phone turn overlapping release did not re-arm release once idle: %v", due)
 	}
 
-	// Once confirmed unloaded on a ready server, tracking is cleaned up.
-	b.NoteUnloaded(id)
+	// Once confirmed unloaded on a ready server, tracking is cleaned up,
+	// AND tombstones keep rejecting the pre-exit JoinFence even if the thread reappears.
+	b.NoteUnloadedFenced(id, "srv1", b.Epoch(id))
 	if b.IsExited(id) || b.Tracked(id) {
 		t.Fatal("unloaded thread remained tracked")
+	}
+	if b.CanRememberJoin(id, fenceEpoch) {
+		t.Fatal("stale pre-exit JoinFence allowed remember after NoteUnloadedFenced")
+	}
+	b.Observe(map[string]codexdaemon.LiveThread{id: codexdaemon.NewLiveThread("srv1", "/codex")}, now.Add(3*time.Second), nil)
+	if b.CanRememberJoin(id, fenceEpoch) {
+		t.Fatal("stale pre-exit JoinFence allowed remember after thread reappeared")
+	}
+}
+
+func TestLoadedListValidationAndReadinessGuards(t *testing.T) {
+	// Missing data field in thread/loaded/list must return an error, never empty list.
+	_, err := codexdaemon.ListLoadedThreads(context.Background(), func(_ context.Context, _ string, _, reply any) error {
+		return json.Unmarshal([]byte(`{}`), reply)
+	})
+	if err == nil {
+		t.Fatal("ListLoadedThreads accepted response missing data field")
+	}
+
+	// Empty serverHomes with unknown serverID must NOT vacuously report ready.
+	if codexdaemon.EvaluateServerReadiness("", "/codex-a", map[string]bool{}, map[string]string{}) {
+		t.Fatal("EvaluateServerReadiness reported ready on empty serverHomes")
+	}
+	if codexdaemon.EvaluateServerReadiness("", "/codex-a", map[string]bool{"srv2": true}, map[string]string{"srv2": "/codex-b"}) {
+		t.Fatal("EvaluateServerReadiness reported ready with no matching home")
+	}
+	if !codexdaemon.EvaluateServerReadiness("", "/codex-a", map[string]bool{"srv1": true}, map[string]string{"srv1": "/codex-a"}) {
+		t.Fatal("EvaluateServerReadiness failed to report ready when matching server is ready")
 	}
 }
 
@@ -221,18 +261,21 @@ func TestExitBookRapidInvariants(t *testing.T) {
 		gens := []string{"gen1", "gen2"}
 
 		var (
-			live         bool
-			seen         bool
-			missingSince time.Time
-			exited       bool
-			busy         bool
-			releasedGen  string
-			fences       []uint64
+			live              bool
+			seen              bool
+			missingSince      time.Time
+			exited            bool
+			busy              bool
+			releaseTok        uint64
+			tokenInvalidated  bool
+			releasedGen       string
+			liveFences        []uint64
+			invalidatedFences []uint64
 		)
 
-		steps := rapid.IntRange(15, 60).Draw(rt, "steps")
+		steps := rapid.IntRange(20, 70).Draw(rt, "steps")
 		for range steps {
-			op := rapid.IntRange(0, 7).Draw(rt, "op")
+			op := rapid.IntRange(0, 8).Draw(rt, "op")
 			now = now.Add(time.Duration(rapid.IntRange(0, 6).Draw(rt, "dt")) * time.Second)
 			switch op {
 			case 0: // Observe live
@@ -240,6 +283,11 @@ func TestExitBookRapidInvariants(t *testing.T) {
 				seen, live, exited, missingSince, releasedGen = true, true, false, time.Time{}, ""
 				if b.IsExited(id) {
 					rt.Fatalf("live thread reported exited")
+				}
+				for _, ep := range invalidatedFences {
+					if b.CanRememberJoin(id, ep) {
+						rt.Fatalf("invalidated fence %d allowed remember after reappear", ep)
+					}
 				}
 			case 1: // Observe absent
 				got := b.Observe(nil, now, nil)
@@ -258,12 +306,13 @@ func TestExitBookRapidInvariants(t *testing.T) {
 					if len(got) != 1 || got[0] != id {
 						rt.Fatalf("expected newlyExited=[%s], got %v", id, got)
 					}
-					for _, ep := range fences {
+					invalidatedFences = append(invalidatedFences, liveFences...)
+					liveFences = nil
+					for _, ep := range invalidatedFences {
 						if b.CanRememberJoin(id, ep) {
 							rt.Fatalf("old fence epoch %d still allowed remember after exit", ep)
 						}
 					}
-					fences = nil
 				}
 			case 2: // Capture JoinFence while live
 				ex, ep := b.JoinFence(id)
@@ -271,7 +320,7 @@ func TestExitBookRapidInvariants(t *testing.T) {
 					rt.Fatalf("JoinFence exited=%v, model=%v", ex, exited)
 				}
 				if !ex && seen {
-					fences = append(fences, ep)
+					liveFences = append(liveFences, ep)
 				}
 			case 3: // PlanRelease with reconnect or stillLoaded -> must NEVER drop exited tracking
 				stillLoaded := rapid.Bool().Draw(rt, "stillLoaded")
@@ -290,13 +339,15 @@ func TestExitBookRapidInvariants(t *testing.T) {
 				}
 			case 4: // StartRelease on gen
 				gen := gens[rapid.IntRange(0, len(gens)-1).Draw(rt, "gen")]
-				started := b.StartRelease(id, gen, now)
+				tok, started := b.StartRelease(id, gen, now)
 				if started {
 					if !exited || live || busy || releasedGen == gen {
 						rt.Fatalf("StartRelease violated guard: exited=%v live=%v busy=%v releasedGen=%q gen=%q",
 							exited, live, busy, releasedGen, gen)
 					}
 					busy = true
+					releaseTok = tok
+					tokenInvalidated = false
 				}
 			case 5: // EndRelease
 				if busy {
@@ -306,24 +357,47 @@ func TestExitBookRapidInvariants(t *testing.T) {
 					if failed {
 						err = context.DeadlineExceeded
 					}
-					b.EndRelease(id, gen, err, now)
+					b.EndRelease(id, gen, releaseTok, err, now)
 					busy = false
-					if exited && !live && !failed {
+					if exited && !live && !failed && !tokenInvalidated {
 						releasedGen = gen
 					}
+					tokenInvalidated = false
 				}
 			case 6: // NoteTransientJoin
 				b.NoteTransientJoin(id)
 				if exited && !live {
 					releasedGen = ""
+					if busy {
+						tokenInvalidated = true
+					}
 				}
-			case 7: // NoteUnloaded
-				b.NoteUnloaded(id)
+			case 7: // NoteUnloadedFenced
+				b.NoteUnloadedFenced(id, "srv1", b.Epoch(id))
 				if exited && !live && !busy {
 					seen, exited, missingSince, releasedGen = false, false, time.Time{}, ""
+					invalidatedFences = append(invalidatedFences, liveFences...)
+					liveFences = nil
 				}
 				if busy && exited && !b.Tracked(id) {
-					rt.Fatalf("NoteUnloaded deleted busy entry")
+					rt.Fatalf("NoteUnloadedFenced deleted busy entry")
+				}
+				for _, ep := range invalidatedFences {
+					if b.CanRememberJoin(id, ep) {
+						rt.Fatalf("invalidated fence %d allowed remember after NoteUnloadedFenced", ep)
+					}
+				}
+			case 8: // Prune matching server
+				if !busy {
+					b.Prune(nil, map[string]bool{"srv1": true})
+					seen, live, exited, missingSince, releasedGen = false, false, false, time.Time{}, ""
+					invalidatedFences = append(invalidatedFences, liveFences...)
+					liveFences = nil
+					for _, ep := range invalidatedFences {
+						if b.CanRememberJoin(id, ep) {
+							rt.Fatalf("invalidated fence %d allowed remember after Prune", ep)
+						}
+					}
 				}
 			}
 		}

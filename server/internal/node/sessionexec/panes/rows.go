@@ -43,14 +43,16 @@ type ScanPlan struct {
 	agents          map[string]host.Agent
 	onList          map[string]bool
 	relabels        []relabel
-	dropManualWaits []string
+	restoreWaits    []*Wait
+	dropManualWaits []*Wait
 	releases        []paneRelease
+	preserveManuals map[string]bool
 	aliases         []newAlias
 	waits           []*Wait
 	heard           []heardOf
 	agy             AgyScan
 	onRelease       func(pane, session string)
-	onCommit        func()
+	onCommit        func(View)
 }
 
 // NewScanPlan starts the plan of the scan of merge gen (0: of none), begun at epoch and judged by v. It replaces the
@@ -83,27 +85,51 @@ func (p ScanPlan) WithReleaseIdle(pane, session string) ScanPlan {
 	return p
 }
 
-// WithDropManualWait drops pane's manual waiting row on commit unless pane is
-// currently mid-start. It runs before releases and new manual waits.
-func (p ScanPlan) WithDropManualWait(pane string) ScanPlan {
-	if pane != "" {
-		p.dropManualWaits = append(p.dropManualWaits, pane)
+// WithRestoreWait atomically restores w inside CommitScan if its pane is still
+// bound to w.ID() with no wait attached yet.
+func (p ScanPlan) WithRestoreWait(w *Wait) ScanPlan {
+	if w != nil {
+		p.restoreWaits = append(p.restoreWaits, w)
 	}
 	return p
 }
 
+// WithDropManualWait drops the exact manual waiting row w on commit unless its
+// pane is currently mid-start, invoking onRelease when cleared. It runs before
+// releases and new manual waits.
+func (p ScanPlan) WithDropManualWait(w *Wait) ScanPlan {
+	if w != nil && w.Manual() {
+		p.dropManualWaits = append(p.dropManualWaits, w)
+	}
+	return p
+}
+
+// WithPreserveManual keeps pane's manual binding across CommitScan's Manuals()
+// sweep (used when identity lookup transiently timed out while the host still
+// confirms the agent is running in pane).
+func (p ScanPlan) WithPreserveManual(pane string) ScanPlan {
+	if pane == "" {
+		return p
+	}
+	if p.preserveManuals == nil {
+		p.preserveManuals = map[string]bool{}
+	}
+	p.preserveManuals[pane] = true
+	return p
+}
+
 // WithOnRelease registers a callback invoked inside CommitScan for each
-// (pane, session) binding that plan.releases actually cleared. Callbacks must
-// not acquire locks that wrap PaneBook.
+// (pane, session) binding that plan.releases or plan.dropManualWaits cleared.
+// Callbacks must not acquire locks that wrap PaneBook.
 func (p ScanPlan) WithOnRelease(fn func(pane, session string)) ScanPlan {
 	p.onRelease = fn
 	return p
 }
 
 // WithOnCommit registers a callback invoked atomically under PaneBook's lock
-// right before CommitScan publishes the new state (only when ScanCommitted).
+// right before CommitScan publishes the new View (only when ScanCommitted).
 // Callbacks must only touch leaf locks.
-func (p ScanPlan) WithOnCommit(fn func()) ScanPlan {
+func (p ScanPlan) WithOnCommit(fn func(View)) ScanPlan {
 	p.onCommit = fn
 	return p
 }
@@ -159,16 +185,28 @@ func (b *PaneBook) CommitScan(grants GrantSweep, plan ScanPlan) ScanOutcome {
 	s := b.edit()
 	s.commitMerge(plan.gen)
 	s.sweepAgy(plan.agents, plan.agy)
-	for _, pane := range plan.dropManualWaits {
-		if s.Starting(pane) {
+	for _, w := range plan.restoreWaits {
+		r := s.rows[w.pane]
+		if r.wait == nil && r.session == w.id {
+			r.wait = w
+			s.put(w.pane, r)
+		}
+	}
+	for _, w := range plan.dropManualWaits {
+		if s.Starting(w.pane) {
 			continue
 		}
-		r := s.rows[pane]
-		if r.wait != nil && r.wait.Manual() {
+		r := s.rows[w.pane]
+		if r.wait == w && r.wait.Manual() {
 			oldID := r.wait.id
 			r.wait = nil
-			s.put(pane, r)
-			s.releaseIf(grants, pane, oldID)
+			s.put(w.pane, r)
+			if s.Session(w.pane) == oldID {
+				s.releaseIf(grants, w.pane, oldID)
+				if plan.onRelease != nil {
+					plan.onRelease(w.pane, oldID)
+				}
+			}
 		}
 	}
 	for _, r := range plan.releases {
@@ -197,7 +235,7 @@ func (b *PaneBook) CommitScan(grants GrantSweep, plan ScanPlan) ScanOutcome {
 		s.aliases = with(s.aliases, a.old, a.alias)
 	}
 	for pane, thread := range (View{s}).Manuals() {
-		if plan.agents[thread].PaneID != pane {
+		if plan.agents[thread].PaneID != pane && !plan.preserveManuals[pane] {
 			s.dropManual(grants, pane)
 		}
 	}
@@ -213,9 +251,10 @@ func (b *PaneBook) CommitScan(grants GrantSweep, plan ScanPlan) ScanOutcome {
 	}
 	s.agents, s.onList, s.lastPanes = plan.agents, plan.onList, last
 	s.judged++
-	grants.Sweep(View{s})
+	committed := View{s}
+	grants.Sweep(committed)
 	if plan.onCommit != nil {
-		plan.onCommit()
+		plan.onCommit(committed)
 	}
 	return ScanCommitted
 }

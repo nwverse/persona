@@ -346,6 +346,9 @@ func (n *Node) desktopCodexAskSources(only string) map[string]codexSource {
 		n.codices.mu.Lock()
 		defer n.codices.mu.Unlock()
 		for id, src := range n.codices.desktopAsks {
+			if n.codices.exits != nil && n.codices.exits.IsExited(id) {
+				continue
+			}
 			if only == "" || id == only {
 				sources[id] = src
 			}

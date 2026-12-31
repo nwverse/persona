@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +35,8 @@ var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
 
 type remotePlan struct {
 	item, turn, text string
+	phoneTurn        bool
+	exitEpoch        uint64
 	cancel           context.CancelFunc
 }
 
@@ -103,6 +104,8 @@ type remoteThread struct {
 type remoteAsk struct {
 	cancel              context.CancelFunc
 	thread, interaction string
+	phoneTurn           bool
+	exitEpoch           uint64
 }
 
 type codexRemote struct {
@@ -217,7 +220,7 @@ func (c *codexRemote) run() {
 	target, client, err := codexdaemon.ValidateEndpoint(c.spec.Endpoint)
 	if err != nil {
 		diag := codexDiagEndpointInvalid
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
+		if codexdaemon.ControlSocketGone(c.spec.Endpoint, c.spec.Home) {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -234,7 +237,7 @@ func (c *codexRemote) run() {
 			}
 		}
 		diag := codexDiagUnreachable
-		if c.spec.Endpoint == codexhome.ControlEndpoint(c.spec.Home) && codexdaemon.SocketGone(c.spec.Home, nil) != nil {
+		if codexdaemon.ControlSocketGone(c.spec.Endpoint, c.spec.Home) {
 			diag = codexDiagSocketGone
 		}
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, diag)
@@ -268,24 +271,13 @@ func (c *codexRemote) run() {
 			}
 		}
 	}()
-	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Second)
-	var init struct {
-		CodexHome  string          `json:"codexHome"`
-		UserAgent  json.RawMessage `json:"userAgent"`
-		PlatformOs json.RawMessage `json:"platformOs"`
-	}
-	err = wire.Call(ctx, "initialize", map[string]any{"clientInfo": map[string]any{"name": "persona", "title": "Persona", "version": c.n.Version}, "capabilities": map[string]any{"experimentalApi": true}}, &init)
-	cancel()
+	userAgent, platformOs, homeMismatch, err := codexdaemon.Handshake(c.ctx, wire.Call, wire.Send, c.n.Version, c.spec.Home, c.n.home, canonicalCodexHome)
 	if err != nil {
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagHandshakeFailed)
 		return
 	}
-	if init.CodexHome != "" && canonicalCodexHome(init.CodexHome, c.n.home) != c.spec.Home {
+	if homeMismatch {
 		c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagHomeMismatch)
-		return
-	}
-	if err = wire.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized", "params": map[string]any{}}); err != nil {
-		c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagHandshakeFailed)
 		return
 	}
 	if err = c.refresh(); err != nil {
@@ -293,7 +285,7 @@ func (c *codexRemote) run() {
 		return
 	}
 	c.mu.Lock()
-	c.userAgent, c.platformOs = init.UserAgent, init.PlatformOs
+	c.userAgent, c.platformOs = userAgent, platformOs
 	c.ready = true
 	c.mu.Unlock()
 	c.n.codices.setRemoteDiag(c.spec.Endpoint, codexDiagNone)
@@ -304,14 +296,7 @@ func (c *codexRemote) run() {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		cfg := c.n.codexInventory()
-		var rejoin []string
-		for id, instance := range cfg.Joined {
-			if instance == c.spec.ID && !c.n.codices.exits.IsExited(id) {
-				rejoin = append(rejoin, id)
-			}
-		}
-		if len(rejoin) > 0 {
+		if rejoin := codexdaemon.RejoinIDs(c.n.codexInventory().Joined, c.spec.ID, c.n.codices.exits.IsExited); len(rejoin) > 0 {
 			c.enqueueBackgroundJoins(rejoin)
 		}
 		select {
@@ -376,7 +361,7 @@ func (c *codexRemote) enqueueBackgroundJoins(ids []string) {
 			return
 		}
 		jctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
-		err = c.join(jctx, id, false)
+		err = c.joinWithMode(jctx, id, false, true)
 		cancel()
 		c.n.cx.joins.End(id, err, time.Now(), codexJoinRetry, codexJoinRetryMax)
 		if err != nil {
@@ -396,23 +381,34 @@ func (c *codexRemote) reserveSend(raw string) func() {
 	return c.release.ReserveWith(&c.mu, raw)
 }
 
-func (c *codexRemote) hasThreadAskLocked(thread string) bool {
+func (c *codexRemote) askFlagsLocked(thread string) (hasStale, hasPhone bool) {
 	for _, ask := range c.asks {
 		if ask.thread == thread {
-			return true
+			if ask.phoneTurn {
+				hasPhone = true
+			} else {
+				hasStale = true
+			}
 		}
 	}
-	return false
+	return hasStale, hasPhone
+}
+
+func (c *codexRemote) threadIdleLocked(t remoteThread) bool {
+	_, hasPhoneAsk := c.askFlagsLocked(t.id)
+	return c.release.ThreadIdle(t.id, t.status, t.turn, t.startingPersonaTurn, t.plan != nil && t.plan.phoneTurn, hasPhoneAsk)
 }
 
 func (c *codexRemote) threadIdle(t remoteThread) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.release.ThreadIdle(t.id, t.status, t.turn, t.startingPersonaTurn)
+	return c.threadIdleLocked(t)
 }
 
 func (c *codexRemote) threadReleasableLocked(t remoteThread) bool {
-	return c.release.ThreadReleasable(t.id, t.status, t.turn, t.personaTurn, t.startingPersonaTurn, c.hasThreadAskLocked(t.id))
+	hasStale, hasPhoneAsk := c.askFlagsLocked(t.id)
+	return c.release.ThreadReleasable(t.id, t.status, t.turn, t.personaTurn, t.startingPersonaTurn,
+		hasStale, t.plan != nil && t.plan.phoneTurn, hasPhoneAsk)
 }
 
 func (c *codexRemote) threadReleasable(t remoteThread) bool {
@@ -425,19 +421,21 @@ func (c *codexRemote) drainExitedAsksLocked(raw string, t *remoteThread) (cancel
 	if !c.release.CanDismissStaleAsks(raw, t.personaTurn, t.startingPersonaTurn) {
 		return nil, false
 	}
-	if t.plan != nil {
+	// Never cancel a valid post-exit phone-turn plan or approval card.
+	if t.plan != nil && !t.plan.phoneTurn {
 		t.plan.stop()
 		t.plan = nil
 		cleared = true
 	}
 	for key, ask := range c.asks {
-		if ask.thread == raw {
+		if ask.thread == raw && !ask.phoneTurn {
 			delete(c.asks, key)
 			cancelAsks = append(cancelAsks, ask)
 			cleared = true
 		}
 	}
-	if t.status == proto.StatusBlocked && t.turn == "" && len(cancelAsks) > 0 {
+	_, hasPhoneAsk := c.askFlagsLocked(raw)
+	if t.status == proto.StatusBlocked && t.turn == "" && len(cancelAsks) > 0 && !hasPhoneAsk {
 		t.status = proto.StatusIdle
 	}
 	if cleared {
@@ -467,13 +465,15 @@ func (c *codexRemote) dismissExitedStaleInteractions(id string) {
 	c.mu.Lock()
 	t, loaded := c.threads[src.thread]
 	var cancelAsks []*remoteAsk
-	var cleared bool
+	var cleared, hasPhone bool
 	if loaded {
 		cancelAsks, cleared = c.drainExitedAsksLocked(src.thread, &t)
+		_, hasPhoneAsk := c.askFlagsLocked(src.thread)
+		hasPhone = hasPhoneAsk || (t.plan != nil && t.plan.phoneTurn) || !c.release.CanDismissStaleAsks(src.thread, t.personaTurn, t.startingPersonaTurn)
 	}
 	c.mu.Unlock()
 	c.notifyDismissedAsks(cancelAsks)
-	if loaded && cleared {
+	if loaded && cleared && !hasPhone {
 		c.n.cx.forgetChildApprovals(c, id)
 		c.n.listPolicy.Suggestions().DropNative(id)
 		c.n.notifyCodex()
@@ -483,30 +483,36 @@ func (c *codexRemote) dismissExitedStaleInteractions(id string) {
 func (c *codexRemote) enqueueBackgroundReleases(ids []string) {
 	c.releasePool.Enqueue(c.ctx, ids, func(id string) {
 		exits := c.n.codices.exits
-		if !exits.StartRelease(id, c.generation, exits.Now()) {
+		token, ok := exits.StartRelease(id, c.generation, exits.Now())
+		if !ok {
 			return
 		}
 		uctx, cancel := context.WithTimeout(c.ctx, exits.UnsubscribeTimeout())
-		released, err := c.unsubscribeIdle(uctx, id)
+		_, err := c.unsubscribeIdle(uctx, id, token)
 		cancel()
-		if released || err != nil {
-			exits.EndRelease(id, c.generation, err, exits.Now())
-		} else {
-			exits.EndRelease(id, "", nil, exits.Now())
-		}
 		if err != nil && c.ctx.Err() == nil {
 			c.n.logf("codex %s: releasing exited thread on app-server %s failed: %v", id, c.spec.ID, err)
 		}
 	})
 }
 
-func (c *codexRemote) unsubscribeIdle(ctx context.Context, id string) (bool, error) {
+func (c *codexRemote) unsubscribeIdle(ctx context.Context, id string, token uint64) (bool, error) {
+	exits := c.n.codices.exits
 	releaseJoin, err := c.joins.Enter(ctx, id)
 	if err != nil {
+		exits.EndRelease(id, c.generation, token, err, exits.Now())
 		return false, err
 	}
 	defer releaseJoin()
-	if !c.n.codices.exits.IsExited(id) {
+	settled := false
+	settle := func(gen string, rerr error) {
+		if !settled {
+			settled = true
+			exits.EndRelease(id, gen, token, rerr, exits.Now())
+		}
+	}
+	defer settle("", nil)
+	if !exits.IsExited(id) {
 		return false, nil
 	}
 	src, ok := c.n.codexSource(id)
@@ -520,7 +526,7 @@ func (c *codexRemote) unsubscribeIdle(ctx context.Context, id string) (bool, err
 		return false, nil
 	}
 	cancelAsks, _ := c.drainExitedAsksLocked(src.thread, &t)
-	if !c.release.ThreadIdle(t.id, t.status, t.turn, t.startingPersonaTurn) {
+	if !c.threadIdleLocked(t) {
 		c.mu.Unlock()
 		c.notifyDismissedAsks(cancelAsks)
 		return false, nil
@@ -538,6 +544,7 @@ func (c *codexRemote) unsubscribeIdle(ctx context.Context, id string) (bool, err
 			c.threads[src.thread] = cur
 		}
 		c.mu.Unlock()
+		settle(c.generation, err)
 		return false, err
 	}
 	c.mu.Lock()
@@ -548,6 +555,7 @@ func (c *codexRemote) unsubscribeIdle(ctx context.Context, id string) (bool, err
 		c.queues.Forget(id)
 	}
 	c.mu.Unlock()
+	settle(c.generation, nil)
 	c.n.notifyCodex()
 	return true, nil
 }
@@ -562,22 +570,19 @@ func (s remoteThreadStatus) sessionStatus() string {
 }
 
 type remoteThreadData struct {
-	ID             string          `json:"id"`
-	Name           string          `json:"name"`
-	Model          string          `json:"model"`
-	Effort         string          `json:"reasoningEffort"` // configured now; null (unset) reads as ""
-	Preview        string          `json:"preview"`
-	Cwd            string          `json:"cwd"`
-	Path           string          `json:"path"`
-	HistoryMode    string          `json:"historyMode"`
-	ParentThreadID string          `json:"parentThreadId"`
-	Ephemeral      bool            `json:"ephemeral"`
-	Source         json.RawMessage `json:"source"`
-	Turns          []struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	} `json:"turns"`
-	Status remoteThreadStatus `json:"status"`
+	ID             string                    `json:"id"`
+	Name           string                    `json:"name"`
+	Model          string                    `json:"model"`
+	Effort         string                    `json:"reasoningEffort"` // configured now; null (unset) reads as ""
+	Preview        string                    `json:"preview"`
+	Cwd            string                    `json:"cwd"`
+	Path           string                    `json:"path"`
+	HistoryMode    string                    `json:"historyMode"`
+	ParentThreadID string                    `json:"parentThreadId"`
+	Ephemeral      bool                      `json:"ephemeral"`
+	Source         json.RawMessage           `json:"source"`
+	Turns          []codexdaemon.TurnSummary `json:"turns"`
+	Status         remoteThreadStatus        `json:"status"`
 }
 
 func (d remoteThreadData) CodexThreadID() string { return d.ID }
@@ -598,6 +603,12 @@ func (c *codexRemote) refresh() error {
 	wait, budget := cmp.Or(c.readWait, codexReadWait), cmp.Or(c.refreshWait, codexRefreshWait)
 	c.refreshSeq++
 	snapSeq := c.refreshSeq
+	beforeEpochs := make(map[string]uint64, len(c.threads))
+	for _, t := range c.threads {
+		if t.publicID != "" {
+			beforeEpochs[t.publicID] = c.n.codices.exits.Epoch(t.publicID)
+		}
+	}
 	c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(c.ctx, budget)
 	defer cancel()
@@ -655,46 +666,13 @@ func (c *codexRemote) refresh() error {
 	}
 	c.readOrder(reads)
 	c.mu.Unlock()
-	type read struct {
-		data remoteThreadData
-		err  error
-		// cut: not asked, or not answered before the refresh's own time ran out; says nothing about the thread.
-		cut bool
-		// asked: its thread/read went out, answered or not.
-		asked bool
-	}
-	results := make([]read, len(reads))
-	for i := range results {
-		results[i].cut = true
-	}
-	work := make(chan int)
-	var wg sync.WaitGroup
-	for range min(codexReadWorkers, len(reads)) {
-		wg.Go(func() {
-			for i := range work {
-				if ctx.Err() != nil {
-					continue
-				}
-				var reply struct {
-					Thread remoteThreadData `json:"thread"`
-				}
-				rctx, rcancel := context.WithTimeout(ctx, wait)
-				err := c.wire.Call(rctx, "thread/read", map[string]any{"threadId": reads[i], "includeTurns": false}, &reply)
-				rcancel()
-				results[i] = read{data: reply.Thread, err: err, cut: err != nil && ctx.Err() != nil, asked: true}
-			}
-		})
-	}
-dispatch:
-	for i := range reads {
-		select {
-		case work <- i:
-		case <-ctx.Done():
-			break dispatch
+	results := codexdaemon.ReadBatchConcurrently(ctx, reads, codexReadWorkers, wait, func(rctx context.Context, raw string) (remoteThreadData, error) {
+		var reply struct {
+			Thread remoteThreadData `json:"thread"`
 		}
-	}
-	close(work)
-	wg.Wait()
+		err := c.wire.Call(rctx, "thread/read", map[string]any{"threadId": raw, "includeTurns": false}, &reply)
+		return reply.Thread, err
+	})
 	// Backoff counts from when the reads ended: a refresh that waited out a slow read is followed by the next at once.
 	ended := time.Now()
 	failed, cut, timedOut, settled := 0, 0, map[string]bool{}, map[string]bool{}
@@ -705,17 +683,17 @@ dispatch:
 	for i, raw := range reads {
 		t := known[raw]
 		r := results[i]
-		readEnded[raw], readCut[raw] = r.asked && !r.cut, r.asked && r.cut
-		if r.cut || r.err != nil {
+		readEnded[raw], readCut[raw] = r.Asked && !r.Cut, r.Asked && r.Cut
+		if r.Cut || r.Err != nil {
 			// Still loaded, just not read this time (a slow or failed call): keep the last copy and its asks.
-			if r.cut {
+			if r.Cut {
 				cut++
 			} else {
 				if failed == 0 {
-					firstErr = r.err
+					firstErr = r.Err
 				}
 				failed++
-				timedOut[raw] = errors.Is(r.err, context.DeadlineExceeded)
+				timedOut[raw] = errors.Is(r.Err, context.DeadlineExceeded)
 				settled[raw] = !timedOut[raw]
 			}
 			if t.id != "" {
@@ -724,7 +702,7 @@ dispatch:
 			continue
 		}
 		settled[raw] = true
-		d := r.data
+		d := r.Data
 		// Ephemeral threads are Codex's own background jobs (a title, say): no rollout, never resumable, and they stay
 		// loaded as "active" after they finish. Not a conversation, so not a session; and since a thread is ephemeral
 		// or not from its creation, not read again while it stays loaded (codexSeen).
@@ -766,24 +744,11 @@ dispatch:
 				t.status = proto.StatusIdle
 			}
 		}
-		for _, turn := range d.Turns {
-			if turn.Status == "inProgress" && turn.ID != t.ended {
-				t.turn = turn.ID
-			}
-		}
-		if len(d.Turns) > 0 && t.turn == "" && d.Status.Type != "active" {
-			t.interrupted = d.Turns[len(d.Turns)-1].Status == "interrupted"
-		}
+		t.turn, t.interrupted = codexdaemon.ResolveTurns(d.Turns, t.ended, d.Status.Type, t.turn, false, t.interrupted)
 		next[raw] = t
 	}
 	if failed > 0 || cut > 0 {
-		timeouts := 0
-		for _, ok := range timedOut {
-			if ok {
-				timeouts++
-			}
-		}
-		c.n.logf("codex %s: thread/read failed for %d of %d threads (%d timed out, %d not read in time, %d waiting after a timeout, %d ephemeral skipped): %v", c.spec.ID, failed, len(reads), timeouts, cut, waiting, ephemeral, cmp.Or(firstErr, ctx.Err()))
+		c.n.logf("%s", codexdaemon.FormatReadFailures(c.spec.ID, len(reads), failed, cut, waiting, ephemeral, timedOut, firstErr, ctx.Err()))
 	}
 	c.mu.Lock()
 	for raw, at := range c.discardedStarts {
@@ -840,14 +805,7 @@ dispatch:
 			t.pinnedSeq = 0
 			t.ready = nil
 		}
-		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
-			if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
-				t.externalTurn = true
-			}
-		} else {
-			t.externalTurn = false
-			t.personaTurn = ""
-		}
+		t.personaTurn, t.externalTurn = codexdaemon.ResolveExternalTurn(t.status, t.turn, t.personaTurn, t.startingPersonaTurn, t.externalTurn)
 		next[raw] = t
 	}
 	// A local start after this snapshot owns the first turn and its settings. A cold resume also
@@ -881,12 +839,12 @@ dispatch:
 		}
 	}
 	c.threads = next
-	c.release.SetLoaded(loadedSet)
+	appliedLoaded := c.release.SetLoaded(snapSeq, loadedSet)
 	c.mu.Unlock()
 	for _, t := range gone { // no longer loaded: an effort still waiting for its next turn is not for a later one
 		c.n.dropCodexPending(t.publicID, c.generation, t.id)
-		if !loadedSet[t.id] {
-			c.n.codices.exits.NoteUnloaded(t.publicID)
+		if appliedLoaded && !loadedSet[t.id] {
+			c.n.codices.exits.NoteUnloadedFenced(t.publicID, c.spec.ID, beforeEpochs[t.publicID])
 		}
 	}
 	return nil
@@ -1146,30 +1104,10 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 		t.files = map[string][]string{}
 	}
 	if !eventsArrived {
-		t.status = proto.StatusDone
-		if d.Status.Type == "active" {
-			t.status = proto.StatusWorking
-		}
-		if slices.Contains(d.Status.ActiveFlags, "waitingOnApproval") || slices.Contains(d.Status.ActiveFlags, "waitingOnUserInput") {
-			t.status = proto.StatusBlocked
-		}
+		t.status = d.Status.sessionStatus()
 	}
-	for _, turn := range d.Turns {
-		if turn.Status == "inProgress" && turn.ID != t.ended && t.turn == "" {
-			t.turn = turn.ID
-		}
-	}
-	if len(d.Turns) > 0 && t.turn == "" && d.Status.Type != "active" {
-		t.interrupted = d.Turns[len(d.Turns)-1].Status == "interrupted"
-	}
-	if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
-		if !t.startingPersonaTurn && (t.personaTurn == "" || (t.turn != "" && t.turn != t.personaTurn)) {
-			t.externalTurn = true
-		}
-	} else {
-		t.externalTurn = false
-		t.personaTurn = ""
-	}
+	t.turn, t.interrupted = codexdaemon.ResolveTurns(d.Turns, t.ended, d.Status.Type, t.turn, true, t.interrupted)
+	t.personaTurn, t.externalTurn = codexdaemon.ResolveExternalTurn(t.status, t.turn, t.personaTurn, t.startingPersonaTurn, t.externalTurn)
 	t.revision++
 	c.threads[src.thread] = t
 	c.mu.Unlock()
@@ -1188,13 +1126,29 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 }
 
 func (c *codexRemote) join(ctx context.Context, id string, remember bool) error {
+	return c.joinWithMode(ctx, id, remember, false)
+}
+
+func (c *codexRemote) joinWithMode(ctx context.Context, id string, remember, autoBackground bool) error {
+	// Capture exit fence BEFORE waiting on the per-thread queue so a join that
+	// began before grace expiry cannot write back config.Joined afterwards.
+	exitedBeforeQueue, fence := c.n.codices.exits.JoinFence(id)
+	if autoBackground && exitedBeforeQueue {
+		return nil
+	}
+	if exitedBeforeQueue {
+		remember = false
+	}
 	releaseJoin, err := c.joins.Enter(ctx, id)
 	if err != nil {
 		return err
 	}
 	defer releaseJoin()
-	exitedAtStart, fenceEpoch := c.n.codices.exits.JoinFence(id)
-	if exitedAtStart {
+	exitedAtHead, fenceAtHead := c.n.codices.exits.JoinFence(id)
+	if autoBackground && exitedAtHead {
+		return nil
+	}
+	if exitedAtHead || fenceAtHead != fence {
 		remember = false
 	}
 	owner, t, err := c.n.codexOwnerCtx(ctx, id)
@@ -1261,14 +1215,7 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		if m := firstNonEmpty(reply.Model(), reply.Thread().Model); m != "" {
 			current.model, current.effort = m, firstNonEmpty(reply.Effort(), reply.Thread().Effort)
 		}
-		for _, turn := range reply.Thread().Turns {
-			if turn.Status == "inProgress" && turn.ID != current.ended {
-				current.turn = turn.ID
-			}
-		}
-		if len(reply.Thread().Turns) > 0 && current.turn == "" && reply.Thread().Status.Type != "active" {
-			current.interrupted = reply.Thread().Turns[len(reply.Thread().Turns)-1].Status == "interrupted"
-		}
+		current.turn, current.interrupted = codexdaemon.ResolveTurns(reply.Thread().Turns, current.ended, reply.Thread().Status.Type, current.turn, false, current.interrupted)
 		c.threads[t.id] = current
 	}
 	c.mu.Unlock()
@@ -1277,16 +1224,21 @@ func (c *codexRemote) join(ctx context.Context, id string, remember bool) error 
 		c.checkPermissionSupport(ctx, current)
 	}
 	if remember && ok {
+		c.mu.Lock()
+		stillJoined := c.ready && c.threads[t.id].joined
+		c.mu.Unlock()
 		remembered := false
-		c.n.codices.mu.Lock()
-		if c.n.codices.exits.CanRememberJoin(id, fenceEpoch) {
-			if c.n.codices.config.Joined == nil {
-				c.n.codices.config.Joined = map[string]string{}
+		if stillJoined {
+			c.n.codices.mu.Lock()
+			if c.n.codices.remotes[c.spec.ID] == c && c.n.codices.exits.CanRememberJoin(id, fence) {
+				if c.n.codices.config.Joined == nil {
+					c.n.codices.config.Joined = map[string]string{}
+				}
+				c.n.codices.config.Joined[id] = c.spec.ID
+				remembered = true
 			}
-			c.n.codices.config.Joined[id] = c.spec.ID
-			remembered = true
+			c.n.codices.mu.Unlock()
 		}
-		c.n.codices.mu.Unlock()
 		if remembered {
 			c.n.rememberCodex()
 		}
@@ -1610,22 +1562,7 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	if !ready {
 		return
 	}
-	var ev struct {
-		ThreadID  string          `json:"threadId"`
-		TurnID    string          `json:"turnId"`
-		ItemID    string          `json:"itemId"`
-		Delta     string          `json:"delta"`
-		RequestID json.RawMessage `json:"requestId"`
-		Turn      struct {
-			ID     string          `json:"id"`
-			Status string          `json:"status"`
-			Error  json.RawMessage `json:"error"`
-		} `json:"turn"`
-		Item       codexdaemon.RemoteEventItem `json:"item"`
-		Settings   codex.SettingsEvent         `json:"threadSettings"`
-		Status     remoteThreadStatus          `json:"status"`
-		ThreadName *string                     `json:"threadName"`
-	}
+	var ev codexdaemon.RemoteNotification
 	if json.Unmarshal(m.Params, &ev) != nil {
 		return
 	}
@@ -1669,7 +1606,7 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 	}
 	switch m.Method {
 	case "thread/status/changed":
-		t.status = ev.Status.sessionStatus()
+		t.status = codexdaemon.SessionStatus(ev.Status.Type, ev.Status.ActiveFlags)
 		if t.status == proto.StatusWorking || t.status == proto.StatusBlocked {
 			t.archived = false
 			t.interrupted = false
@@ -1880,7 +1817,14 @@ func (c *codexRemote) message(m agentexec.CodexMessage) {
 			if !c.finished[key] {
 				c.finished[key] = true
 				t.plan.stop()
-				t.plan = &remotePlan{item: ev.Item.ID, turn: firstNonEmpty(ev.TurnID, t.turn), text: ev.Item.Text}
+				phonePlan := !t.externalTurn && (t.personaTurn != "" || t.startingPersonaTurn || c.release.Reserved(t.id))
+				t.plan = &remotePlan{
+					item:      ev.Item.ID,
+					turn:      firstNonEmpty(ev.TurnID, t.turn),
+					text:      ev.Item.Text,
+					phoneTurn: phonePlan,
+					exitEpoch: c.n.codices.exits.Epoch(t.publicID),
+				}
 			}
 		}
 		delete(t.files, ev.Item.ID)
@@ -1999,7 +1943,7 @@ func (t *remoteThread) markLiveItemCompleted(id string) {
 }
 
 func (c *codexRemote) maybeSampleThread(t remoteThread, turnID string, turnOK bool) {
-	if !turnOK || t.id == "" || t.publicID == "" || turnID == "" || t.parent != "" || t.archived || t.provisional || !t.joined || t.plan != nil {
+	if !turnOK || t.id == "" || t.publicID == "" || turnID == "" || t.parent != "" || t.archived || t.provisional || !t.joined || t.plan != nil || c.n.codices.exits.IsExited(t.publicID) {
 		return
 	}
 	c.mu.Lock()

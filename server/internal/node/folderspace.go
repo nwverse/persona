@@ -82,16 +82,17 @@ func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Age
 			break
 		}
 	}
-	if len(workspaces) == 0 {
+	isExited := func(id string) bool {
+		return n.codices != nil && n.codices.exits.IsExited(id)
+	}
+	codexhierarchy.ClearSpacesFor(list, isExited)
+	if len(workspaces) == 0 || !codexhierarchy.HasUnplacedRunningCodexRoot(list, isExited) {
 		return
 	}
 	herdrSpaces := make([]codexhierarchy.HerdrSpace, 0, len(workspaces))
 	for _, w := range workspaces {
 		herdrSpaces = append(herdrSpaces, codexhierarchy.NewHerdrSpace(w.kind, w.space.ID, w.space.Label, w.space.Cwd, w.space.ParentID, w.space.Number))
 	}
-	// Reuse the node's TTL-cached physical directory lookup (n.workspaceDirs)
-	// with a per-call memo map so the hot session-list path never does uncached
-	// synchronous EvalSymlinks/Stat calls.
 	memo := make(map[string]string, len(herdrSpaces)+4)
 	resolveCached := func(p string) string {
 		if dir, ok := memo[p]; ok {
@@ -101,9 +102,8 @@ func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Age
 		memo[p] = dir
 		return dir
 	}
-	codexhierarchy.AssociateHerdrSpaces(list, herdrSpaces, n.home, resolveCached, func(id string) bool {
-		return n.codices != nil && n.codices.exits.IsExited(id)
-	})
+	codexhierarchy.AssociateHerdrSpaces(list, herdrSpaces, n.home, resolveCached, isExited)
+	codexhierarchy.ClearSpacesFor(list, isExited)
 }
 
 func placeInFolders(list []proto.Session, workspaces []folderWorkspace, def string, physical func(string) string,
