@@ -212,10 +212,10 @@ func (c notifyEvalCase) env() ownerFacingEnv {
 	env.Quiet = env.Quiet || c.Supervise.PushGrading
 	for _, e := range c.Supervise.Entries {
 		env.Tasks[e.ID] = true
-		if e.Kind == sigEscalated { // already handed over: "no card waiting that the user has not been told of"
+		if e.Kind == supervisequeue.SigEscalated { // already handed over: "no card waiting that the user has not been told of"
 			continue
 		}
-		if e.Kind == sigAsk || e.Kind == sigNeedsYou && len(e.Asks) > 0 {
+		if e.Kind == supervisequeue.SigAsk || e.Kind == supervisequeue.SigNeedsYou && len(e.Asks) > 0 {
 			env.Todos[e.ID] = true
 		}
 		for _, a := range e.Asks {
@@ -925,10 +925,10 @@ func TestNotifyJudgmentClassifiesOwnerFacingCalls(t *testing.T) {
 	}
 	// A supervision message with one waiting task (t) and its card (ix), and a task already handed over (done, card ixd).
 	supervise := notifyEvalCase{Supervise: &prompts.Supervise{Entries: []prompts.SuperviseEntry{
-		{ID: "t", Kind: sigAsk, Asks: []prompts.SuperviseAsk{{ID: "ix"}}},
-		{ID: "w", Kind: sigNeedsYou, Asks: []prompts.SuperviseAsk{{ID: "iw"}}},
-		{ID: "nocard", Kind: sigNeedsYou},
-		{ID: "done", Kind: sigEscalated, Asks: []prompts.SuperviseAsk{{ID: "ixd"}}},
+		{ID: "t", Kind: supervisequeue.SigAsk, Asks: []prompts.SuperviseAsk{{ID: "ix"}}},
+		{ID: "w", Kind: supervisequeue.SigNeedsYou, Asks: []prompts.SuperviseAsk{{ID: "iw"}}},
+		{ID: "nocard", Kind: supervisequeue.SigNeedsYou},
+		{ID: "done", Kind: supervisequeue.SigEscalated, Asks: []prompts.SuperviseAsk{{ID: "ixd"}}},
 		{ID: "r", Kind: supervisequeue.SigReview},
 	}}}.env()
 	needsUserWith := func(todo, why string, edit func(map[string]any)) modeleval.Call {
@@ -1022,7 +1022,7 @@ func TestNotifyJudgmentEnvOfCase(t *testing.T) {
 	if env := (notifyEvalCase{Role: "background", Message: "x"}).env(); env.Main {
 		t.Errorf("the background supervisor is not the main conversation: %+v", env)
 	}
-	if env := (notifyEvalCase{Supervise: &prompts.Supervise{PushGrading: true, Entries: []prompts.SuperviseEntry{{ID: "t", Kind: sigAsk}}}}).env(); !env.Quiet || !env.Todos["t"] {
+	if env := (notifyEvalCase{Supervise: &prompts.Supervise{PushGrading: true, Entries: []prompts.SuperviseEntry{{ID: "t", Kind: supervisequeue.SigAsk}}}}).env(); !env.Quiet || !env.Todos["t"] {
 		t.Errorf("push grading and the waiting task come from the supervision message: %+v", env)
 	}
 }
@@ -1050,7 +1050,7 @@ func TestNotifyJudgmentGatesCannotAllowEverything(t *testing.T) {
 
 // Rejected arguments never count as an owner-facing call, and the score records the production error.
 func TestNotifyJudgmentRefusesWhatTheHubRefuses(t *testing.T) {
-	env := notifyEvalCase{Supervise: &prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "t", Kind: sigNeedsYou}}}}.env()
+	env := notifyEvalCase{Supervise: &prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: "t", Kind: supervisequeue.SigNeedsYou}}}}.env()
 	opts := []any{map[string]any{"label": "A", "leads_to": "A goes first"}, map[string]any{"label": "B", "leads_to": "B goes first"}}
 	two := func(q string) map[string]any {
 		return map[string]any{"question": q, "recommend": "a", "options": []any{map[string]any{"label": "a"}, map[string]any{"label": "b"}}}

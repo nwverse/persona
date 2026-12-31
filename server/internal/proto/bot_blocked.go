@@ -46,9 +46,12 @@ type SessionsBotsRequest struct {
 	Sessions []wireids.SessionID `json:"sessions"`
 }
 
-// SessionsBots are those that are a bot's chats. One that is not among them is nobody's, or the computer does not know it any more.
+// SessionsBots reports ownership from the computer's book. Unknown explicitly withdraws a previous
+// ownerless answer for a recorded chat. An omitted session leaves the previous answer intact.
 type SessionsBots struct {
-	Chats []SessionOfBot `json:"chats"`
+	Chats   []SessionOfBot      `json:"chats"`
+	Nobodys []wireids.SessionID `json:"nobodys,omitempty"`
+	Unknown []wireids.SessionID `json:"unknown,omitempty"`
 }
 
 // SessionOfBot is a chat of a bot: the folder it works in and the bot's own, "" when that is not known.

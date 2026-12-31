@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 
 	"slices"
@@ -18,7 +20,7 @@ var codexNativeQueueCache codexqueue.NativeCache
 
 // codexNativeQueueItemsIn is what waits in the queue of home for each thread, its texts and our message ids, cached by the
 // DB and WAL stamps.
-func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]string, clientIDs map[string][]string, hasDB bool, err error) {
+func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]string, clientIDs map[string][]string, internal map[string]int, hasDB bool, err error) {
 	var db string
 	if pass != nil {
 		if names, err := pass.dirNames(home); err == nil {
@@ -27,8 +29,8 @@ func codexNativeQueueItemsIn(home string, pass *listFS) (texts map[string][]stri
 	} else {
 		db = codexqueue.LatestDB(home)
 	}
-	return codexNativeQueueCache.ReadDB(home, db, codexAppDBRefresh, func(db string) string {
-		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexSQLiteStamp()
+	return codexNativeQueueCache.ReadDB(home, db, appdb.Refresh, func(db string) string {
+		return db + ";" + fileStamp(db) + fileStamp(db+"-wal") + codexhistory.SQLiteStamp()
 	}, querySQLite)
 }
 
@@ -149,7 +151,7 @@ func (n *Node) codexStillQueued(gone codexqueue.Candidate) (inQueue, readable bo
 	if gone.Home() == "" || gone.ThreadID() == "" {
 		return false, false
 	}
-	_, clientIDs, hasDB, err := codexNativeQueueItemsIn(gone.Home(), nil)
+	_, clientIDs, _, hasDB, err := codexNativeQueueItemsIn(gone.Home(), nil)
 	if err != nil || !hasDB {
 		return false, false
 	}

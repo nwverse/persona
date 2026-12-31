@@ -3,18 +3,18 @@ package persona.platform.shortcuts
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import persona.core.contracts.FeedItem
-import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.AssistantInboxDraft
 import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.tasks.Asker
 
 /**
  * What the main conversation's Needs you is made of besides its sessions and cards (#23995): the selected hub group's
  * to-dos, plans and conversation feeds (the tasks store the chat page reads), the cards put off for later, the Inbox's
  * reply drafts, whether the hub folds sessions into a hierarchy, the to-dos restored from Shelved on this device, and
- * the owner's muted sessions and spaces with the rows of the sessions whose cards were passed up to the owner.
+ * the owner's muted sessions and spaces with what is known of the sessions whose cards were passed up to the owner.
  * [MainChatWidget] feeds them to the same projection as the in-app tray ([persona.core.domain.tasks.trayNeedsYou]).
  */
 data class MainChatTray(
@@ -26,7 +26,8 @@ data class MainChatTray(
     val hierarchy: Boolean = false,
     val restored: Map<String, Long> = emptyMap(),
     val mutes: AgentPreferences = AgentPreferences(),
-    val askers: List<Session> = emptyList(),
+    /** What is known of who asked ([persona.core.domain.tasks.TasksStore.askers]); null until what was kept of it is read. */
+    val askers: Map<SessionKey, Asker>? = emptyMap(),
 )
 
 /** Where [MainChatTray] comes from: the app wires it to the selected group's tasks store and Inbox. */

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -86,7 +87,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	if procOrigin == "" && !execution.OriginKnown && id != "" {
 		procOrigin = n.assistantOrigin(id)
 	}
-	visitor := execution.Visitor || n.isVisitorSession(id)
+	visitor := execution.Visitor || n.sessionFlags().Visitor(id)
 	var visitorID string
 	if visitor && !resume && execution.StartupContext != nil {
 		visitorID = sessionassistant.NewIDFrom(execution.StartupContext)
@@ -107,10 +108,10 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	startup := codexThreadOptions{mode: mode}
 	var writePolicy proto.AssistantWriteBoundary
-	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).codexLimit()
-	startup.compactPrompt = n.assistantCompactInstructions(id)
+	startup.compactLimit = n.assistantCompactionPolicy(launcher, cwd, "", execution).CodexLimit()
+	startup.compactPrompt = n.CompactInstructions(id)
 	if procOrigin != originInbox && !visitor {
-		writePolicy = n.launchWritePolicy(context.Background(), id, execution)
+		writePolicy = n.writes().Launch(context.Background(), id, execution.Execution)
 	}
 	args := n.codexAssistantArgs(key, !writePolicy.IsZero())
 	if visitor {
@@ -144,7 +145,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	cmd.Env = identity.Environment(cmd.Env, gateEnv...)
 	cmd.Env = identity.Environment(cmd.Env, modelswitch.ModelSourceEnvironment(sourceSession(assistantModelSource(execution), id), n.bin)...)
 	if agent == "codex" {
-		cmd, err = n.confineCodexStart(writePolicy, cwd, cmd)
+		cmd, err = n.writes().ConfineCodex(writePolicy, cwd, cmd, n.codexHome())
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +154,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	msysCmdLine(cmd)
 	processExecution := execution
 	processExecution.StartupContext = nil // a live or resident process must never keep the completed RPC's context
-	if processExecution.IsRouter() || n.isRouterSession(id) {
+	if processExecution.IsRouter() || n.sessionFlags().Router(id) {
 		processExecution.SessionProfile = assistantwire.SessionProfileRouter
 	}
 	p, err := n.startPrepared(context.Background(), id, cwd, launcher, nodeassistant.NewLaunch(agentexec.ProcessStart{Agent: agent, Cmd: cmd,
@@ -253,10 +254,12 @@ func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life
 type w123bCodexCommandDeps struct{ n *Node }
 
 func (d w123bCodexCommandDeps) BaseEnv() []string {
-	return withoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
+	return modelswitch.WithoutEnv(os.Environ(), []string{categoriesEnv, categoriesFileEnv})
 }
-func (d w123bCodexCommandDeps) ClearEnv(env, clear []string) []string { return withoutEnv(env, clear) }
-func (d w123bCodexCommandDeps) NodeDir() string                       { return d.n.dir }
+func (d w123bCodexCommandDeps) ClearEnv(env, clear []string) []string {
+	return modelswitch.WithoutEnv(env, clear)
+}
+func (d w123bCodexCommandDeps) NodeDir() string { return d.n.dir }
 func (d w123bCodexCommandDeps) LauncherForScript(name string) string {
 	return d.n.launcherForScript(name)
 }
@@ -267,12 +270,18 @@ func (d w123bCodexCommandDeps) CodexCatalog(l proto.ManagedLauncher) string {
 	catalog, _ := d.n.codexCatalogFor(l)
 	return catalog
 }
-func (d w123bCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string { return managedEnv(l) }
-func (d w123bCodexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []string, model string, env []string, catalog string) []string {
-	return managedLaunchArgv("codex", args, provider.Args, provider.CodexProvider, model, env, catalog)
+func (d w123bCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string {
+	return launchers.ManagedEnv(l)
 }
-func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string { return envClearFor(l) }
-func (d w123bCodexCommandDeps) OtherSpelling(key string) []string            { return otherSpelling(key) }
+func (d w123bCodexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []string, model string, env []string, catalog string) []string {
+	return launchers.ManagedLaunchArgv("codex", args, provider.Args, provider.CodexProvider, model, env, catalog)
+}
+func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string {
+	return modelswitch.EnvClearFor(l)
+}
+func (d w123bCodexCommandDeps) OtherSpelling(key string) []string {
+	return modelswitch.OtherSpelling(key)
+}
 func (d w123bCodexCommandDeps) ShellEnvCarriers(assignments []string) (args, env []string) {
 	return codexstart.ShellEnvCarriers(assignments)
 }

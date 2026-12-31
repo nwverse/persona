@@ -6,12 +6,18 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/knowledge-history"
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -25,12 +31,59 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// Link only the importer. The knowledge tests provide their own connector ports.
+// Register an in-test stub matching the retired built-in's manifest and 426 step
+// contract so TestHistoryWakeWithoutMarketPostgres verifies the upgrade-required
+// host boundary without linking a bundled server/extensions/knowledge-history copy.
 func init() {
 	const id = knowledgeuihost.ModuleID
+	manifest, err := os.ReadFile("../../modules/all/retired_manifests/knowledge-history.json")
+	if err != nil {
+		panic(err)
+	}
+	locales := map[string][]byte{}
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		raw, err := os.ReadFile(filepath.Join("../../../../extensions/knowledge-history/l10n", lang+".json"))
+		if err != nil {
+			panic(err)
+		}
+		locales[lang] = raw
+	}
+	runStub := func(ctx context.Context, _ string) error {
+		if len(os.Args) > 1 && os.Args[1] == "manifest" {
+			_, err := os.Stdout.Write(manifest)
+			return err
+		}
+		ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		mux := http.NewServeMux()
+		mux.HandleFunc("POST /step", func(out http.ResponseWriter, _ *http.Request) {
+			out.WriteHeader(http.StatusUpgradeRequired)
+		})
+		prog := ext.Program{ID: id, Version: "1.0.0", Manifest: manifest, HTTP: mux}
+		serveHTTP, err := ext.BindHTTP(ctx, ext.Env().Socket, prog.HTTP)
+		if err != nil {
+			return err
+		}
+		httpDone := make(chan error, 1)
+		go func() {
+			httpDone <- serveHTTP()
+			stop()
+		}()
+		rpcDone := make(chan error, 1)
+		go func() { rpcDone <- ext.Serve(ctx, os.Stdin, os.Stdout, prog) }()
+		select {
+		case <-ctx.Done():
+		case err = <-rpcDone:
+			if errors.Is(err, io.EOF) {
+				err = nil
+			}
+		}
+		stop()
+		return errors.Join(err, <-httpDone)
+	}
 	builtinext.RegisterStandard(builtinext.StandardExtension{
-		Module: id, Subcommand: id, Manifest: kbhistory.Manifest, Locales: kbhistory.Locales,
-		Run: kbhistory.Run, EnabledByDefault: true,
+		Module: id, Subcommand: id, Manifest: manifest, Locales: locales,
+		Run: runStub, EnabledByDefault: true,
 	})
 }
 

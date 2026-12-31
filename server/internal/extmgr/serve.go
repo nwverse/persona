@@ -30,6 +30,8 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
+	"github.com/nwverse/persona/server/internal/extmgr/invokehttp"
+	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
 	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -262,6 +264,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.notificationCategoryRoutes(api)
 	h.speechSetupRoutes(api)
 	h.textLookupRoutes(api)
+	h.peopleLookupRoutes(api)
 	h.messagingRoutes(api)
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
@@ -271,6 +274,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.mapTileRoutes(api)
 	h.larkDocsRoutes(api)        // a Feishu document for the native reader, through lark-cli (lark_docs.go)
 	h.aggregateCursorRoutes(api) // read-only, off unless assistant.aggregate_cursor is on
+	skydive.RegisterRoutes(api, h.skydive())
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	api.HandleFunc("POST /api/v1/telemetry/web", h.postWebTelemetry) // the web app's own timings (web_telemetry.go)
 	// the apps' Sentry SDK envelopes, forwarded to the operator's backend (sdk_envelope.go)
@@ -754,6 +758,12 @@ func (h *Manager) authorize(a extwire.Authorize) extwire.Authorized {
 	}
 	p := e.principal()
 	out := extwire.Authorized{Extension: p.Extension, Name: p.Name, Scopes: p.Scopes}
+	if h.extensions != nil {
+		if ok, handled, scope := invokehttp.Authorize(h.extensions.reg, e.extension, a.Method, a.Path); handled {
+			out.OK, out.Scope = ok, scope
+			return out
+		}
+	}
 	if dotSegment(a.Path) {
 		// A "." or ".." segment, escaped or not, is no route's: a decoded path (an older hub) would be cleaned onto
 		// another route than the one the escaped path is served on (#5182).

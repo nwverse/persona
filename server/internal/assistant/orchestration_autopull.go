@@ -13,9 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/autopull"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -226,7 +228,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 		}
 		machine := s.conversationMachineWithSettings(ctx, cfg, id)
 		c, ok := s.session(ctx, machine, id)
-		_, present := s.ownersPresent(now)[id]
+		_, present := s.relays.Presence(now)[id]
 		idle := machine != "" && !present && autopull.LeaderSessionStatus(c, ok) == "" && !autopull.RecoveryBusy(c, now)
 		return machine, c, idle && !s.autopullLeaderPolicyBlocked(ctx, machine, id) &&
 			s.autopullRelayStatus(ctx, machine, id) == ""
@@ -295,7 +297,7 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 	}
 	return s.autopull.SweepRecovery(ctx, s.store(), now, cfg.Main, inspect, func(r autopull.Recovery, to, text, once string) (bool, bool, bool) {
 		machine, c, ok := recipient(to)
-		msg := relayMsg{From: superviseTool, FromTitle: superviseTool, Tool: superviseTool, Text: text, Internal: true, At: now.UTC(), OnceID: once}
+		msg := relay.Message{From: relay.SuperviseTool, FromTitle: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: text, Internal: true, At: now.UTC(), OnceID: once}
 		if owner, _ := inspect(r); !ok || !r.StillOwnedBy(owner, to) || s.autopullPendingCards(r).HasSession(to) ||
 			s.directRelayBlocked(ctx, machine, c, true, to, msg) || !s.autopull.Current(r) {
 			return false, true, false
@@ -304,11 +306,11 @@ func (s *Service) recoverSupervisor(ctx context.Context, cfg Settings, now time.
 	})
 }
 
-func (s *Service) quietSupervisorRelay(ctx context.Context, machine, to string, msg *relayMsg, quiet bool) (bool, bool, bool) {
+func (s *Service) quietSupervisorRelay(ctx context.Context, machine, to string, msg *relay.Message, quiet bool) (bool, bool, bool) {
 	var uncertain bool
 	delivered, suppressed := s.autopull.Relay(s.autopullCanonMachine(machine), to, quiet, msg.At, func() (bool, bool, bool) {
 		held, err := s.tryDirectRelayWithHold(ctx, machine, to, msg)
-		uncertain = relayInDoubt(err) || errors.Is(err, errSupervisionRelayUnconfirmed)
+		uncertain = supervisequeue.RelayInDoubt(err) || errors.Is(err, errSupervisionRelayUnconfirmed)
 		return err == nil && !held, held || relaySuppressed(err), uncertain
 	})
 	return delivered, suppressed, uncertain
@@ -396,7 +398,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 	qSnap := autopull.FleetQuota(ctx, s.models(), s.canonical, now, sessionsByMachine)
 
 	pending := s.autopullPendingCards()
-	present := s.ownersPresent(now)
+	present := s.relays.Presence(now)
 	quietWindow, inQuietHours := autopullInQuietHours(cfg, now)
 	replenishMaxPerTick := s.autopull.ReplenishMaxPerTickLimit()
 
@@ -451,10 +453,10 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 		idle.Count(classified.openCount, len(classified.ready))
 		if len(classified.ready) > 0 {
 			previews := autopullTodoPreviews(classified.ready, boostOn)
-			msg := relayMsg{
-				From:      superviseTool,
-				FromTitle: superviseTool,
-				Tool:      superviseTool,
+			msg := relay.Message{
+				From:      relay.SuperviseTool,
+				FromTitle: relay.SuperviseTool,
+				Tool:      relay.SuperviseTool,
 				Text:      autopull.FormatWakeText(dir.name, previews, active, capLimit, quietWindow, inQuietHours),
 				Internal:  true,
 				At:        now.UTC(),
@@ -487,7 +489,7 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			}
 			s.autopull.RecordWake(dir.id, now)
 			if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
-				if inQuietHours && !relayInDoubt(err) {
+				if inQuietHours && !supervisequeue.RelayInDoubt(err) {
 					s.clearAutopullQuietTurn(dir.machine, dir.id)
 				}
 				s.logf("autopull: wake %s on %s failed: %v", short(dir.id), dir.machine, err)
@@ -545,10 +547,10 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			sweep.RecordSkip(dir.id, assistantwire.SelfCheckAutopullTickCap)
 			continue
 		}
-		msg := relayMsg{
-			From:      superviseTool,
-			FromTitle: superviseTool,
-			Tool:      superviseTool,
+		msg := relay.Message{
+			From:      relay.SuperviseTool,
+			FromTitle: relay.SuperviseTool,
+			Tool:      relay.SuperviseTool,
 			Text:      autopull.FormatReplenishWakeText(dir.name, preview, s.autopullDirectionLessons(ctx, dir), quietWindow, inQuietHours),
 			Internal:  true,
 			At:        now.UTC(),
@@ -572,11 +574,11 @@ func (s *Service) directionTick(ctx context.Context, idleOnly bool) int {
 			break
 		}
 		s.autopull.RecordWake(dir.id, now)
-		if err == nil || errors.Is(err, errSupervisionRelayUnconfirmed) || relayInDoubt(err) {
+		if err == nil || errors.Is(err, errSupervisionRelayUnconfirmed) || supervisequeue.RelayInDoubt(err) {
 			s.autopull.RecordReplenishWake(ctx, s.store(), s.logf, dir.id, now)
 		}
 		if err != nil && !errors.Is(err, errSupervisionRelayUnconfirmed) {
-			if !relayInDoubt(err) {
+			if !supervisequeue.RelayInDoubt(err) {
 				if inQuietHours {
 					s.clearAutopullQuietTurn(dir.machine, dir.id)
 				}
@@ -845,10 +847,10 @@ func (s *Service) autopullRelayStatus(ctx context.Context, machine, dirID string
 	if s.runtimeWithoutSupervisionPolicy(ctx, machine, dirID) {
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
-	if waiting, ok := s.relayWaitingFor(dirID); !ok || waiting {
+	if waiting, ok := s.relays.WaitingFor(dirID); !ok || waiting {
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
-	if s.relayReplacing(dirID) || s.relayHasUnresolvedSupervision(dirID) || s.logicalHistory().DirectionClearInProgress(ctx, machine, dirID) {
+	if s.relays.IsReserved(dirID) || s.relays.Unresolved(dirID) || s.logicalHistory().DirectionClearInProgress(ctx, machine, dirID) {
 		return assistantwire.SelfCheckAutopullLeaderBusy
 	}
 	if st := s.store(); st != nil {
@@ -1186,7 +1188,7 @@ func (s *Service) autopullStatusWithOldestReady(ctx context.Context, until time.
 	sessionsByMachine, sessionReadOK := s.autopullMachineSessions(sctx, devices)
 	headroomByMachine := s.autopullMachineHeadroomMap(sctx, admCfg, devices, sessionsByMachine, sessionReadOK)
 	pending := s.autopullPendingCards()
-	present := s.ownersPresent(until)
+	present := s.relays.Presence(until)
 	qSnap := autopull.FleetQuota(sctx, s.models(), s.canonical, until, sessionsByMachine)
 	var liveQuotaDetail *assistantwire.SelfCheckAutopullQuotaLimitDetail
 	hasLiveQuota, hasLiveWakeable, hasUnknownDir := false, false, out.Unknown

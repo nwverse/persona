@@ -227,6 +227,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `lark_token_providers` (version 1) | `lark_tokens.` | `id`, `name` (1–80 characters: what the bot's settings list), `kinds` (1–2 of `feishu`, `lark`, each once) | Process speaks the protocol; several extensions may declare the same cloud | The access tokens of the user's Feishu / Lark apps instead of the App Secret, for the apps whose token source is the contribution: asked by the manager only (`lark_tokens.tenant`, `lark_tokens.user`, `lark_tokens.endpoint`), each answer held to the schema and each call recorded on it; the install page says it gets the authorization codes and refresh tokens of the accounts the user connects, and the kinds are in the permission digest; see [lark-token-providers.md](lark-token-providers.md) |
 | `repository_providers` (version 1, #10330) | `repo.` | `id`, `name` (1–80 characters: what the catalog and a to-do's repositories call the source), `hosts` (1–16 exact lowercase host names, no IP address; `github.com`, `gitlab.com` and the other hosts the built-in providers read only for the official `github` and `gitlab` packages; or `config:<field>`, the host of the address in that setting, #38391), `link_kinds?` (`[{kind: issue / pull_request, label}]`, each kind once, a label of 1–24 characters; only relabels), `capabilities?` (`["pr_status"]`: it answers `repo.pr_status`, #11584) | Process speaks the protocol; a host another installed extension claims (even one that is off), or one host in two items, fails the install | A code-hosting source for **Settings › Repositories** and a to-do's repositories and links on its hosts, asked by the manager only (`repo.parse`, `repo.check`, `repo.link`, the optional `repo.describe` and `repo.pr_status`; `schema/extension/repository.schema.json`), each answer re-checked; the install page lists its hosts, and they are in the permission digest |
 | `text_lookup` (version 1, #10977) | `text_lookup.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `languages?` (only `["en"]`; omitted means `["en"]`) | Process speaks the protocol | A dictionary the apps ask for a word the user taps (`text_lookup.state`, `text_lookup.lookup`, `text_lookup.save`, `text_lookup.remove`); see "Looking up a word" below |
+| `people_lookup` (version 1, #51808) | `people_lookup.` | `id` (`^[a-z0-9][a-z0-9_-]{0,63}$`), `name?` (1–80 characters), `prefixes?` (1–8 distinct `^[a-z0-9][a-z0-9_-]{0,31}$` explicit source prefixes for `persona://person/<prefix>/<id>`) | Process speaks the protocol | Domain-neutral exact person resolution for inline person pills and profile cards (`people_lookup.resolve`, `people_lookup.card`; `schema/extension/people_lookup.schema.json`); see "Looking up people" below |
 | `memory_sources` (version 1, #13532, #13586) | `memory.` | `id`, `name` (1–80 characters, not only spaces, no control characters: what settings call the source); one per extension | Process speaks the protocol | The extension's memory, entry by entry: the manager reads it with `memory.entries` (`schema/extension/memory.schema.json`) and grades each entry by scene itself, and stops delivering the extension's own text outlets directly; the install page says so, the permission digest does not change; see "Memory sources" below |
 | `outbound` (version 1) | `outbound.` | `id` (`^[a-z][a-z0-9_-]{0,31}$`), `name?` (1–80 characters), `surfaces` (1–2 unique of `message` / `document`) | Process speaks the protocol | Domain-neutral outbound hook (`outbound.prepare`, `outbound.observe`; `schema/extension/outbound.schema.json`): prepares candidate outbound text and observes delivery for its declared surfaces while the hub keeps the visible-write airlock and fails open on absence, timeout or invalid output |
 | `disk_offload` (version 1, #14576) | `offload.` | `id`, `name` (1–40 characters: the disk map offers "Offload to <name>"), `kinds?` (1–3 of `file`, `dir`, `app`, each once; omitted means `file`, `dir`), `restore?` (items can be brought back) | Process speaks the protocol | A provider for a computer's disk usage map: the map lists the enabled contributions, draws what the provider already holds of that computer beside the local map (`offload.inventory`), and, after the user confirmed and the computer's own protection rules agreed to every path, starts an offload or restore (`offload.run`, followed with `offload.job`, the optional `offload.cancel`; `schema/extension/offload.schema.json`). Asked by the manager only, each answer held to the schema; see "Disk offload" below |
@@ -258,6 +259,23 @@ The apps do not call the program. They call the manager, and any of the user's d
 | DELETE | `/api/v1/text-lookup/words/{word}` | — | `{saved}` |
 
 The hub lists the feature `text_lookup`. When the dictionary comes or goes (the extension is installed, removed, enabled or disabled, or its contribution is switched) and when a save or remove succeeds, the manager sends `text_lookup_changed` with no fields; clients then read `GET /api/v1/text-lookup` again.
+
+### Looking up people (#51808)
+
+A `people_lookup` contribution resolves exact, unambiguous person identifiers found in message text (such as `` `handle` ``, `@handle`, or explicit `persona://person/<prefix>/<id>` links) into inline person pills (avatar + display `name`) and click-to-open profile cards. The manager aggregates all enabled, compatible, running providers in deterministic order (extension id, then contribution id), caches positive results (5 minutes) and negative misses (45 seconds) with in-flight coalescing, and rewrites every provider `avatar_ref` into the safe `/api/v1/avatars/{source}/{value}` proxy path:
+
+- `people_lookup.resolve` `{contribution, queries, ui_lang?}` → `{matches: [{query, id, name, handle?, subtitle?, avatar_ref?, url?, source_label?, card_fields?: [{label, value}], actions?: [{kind, label, url?, value?, messaging_source?, user_id?}], has_card?}]}`. At most 30 queries per batch; providers must return only exact unique hits (no fuzzy guesses).
+- `people_lookup.card` `{contribution, id, ui_lang?}` → `{found, id?, name?, handle?, subtitle?, avatar_ref?, url?, source_label?, card_fields?, actions?}` for on-demand profile card detail.
+
+Only devices with full credentials may call the manager routes (no extension scope opens them):
+
+| Method | Path | Body | Answer |
+| --- | --- | --- | --- |
+| GET | `/api/v1/people-lookup/state` | — | `{available, providers: [{extension, contribution, name, prefixes?}]}` |
+| POST | `/api/v1/people-lookup/resolve` | `{queries: string[], source?}` | `{matches: [{query, extension, contribution, id, name, handle?, subtitle?, avatar_url?, url?, source_label, card_fields?, actions?, has_card?}]}` |
+| POST | `/api/v1/people-lookup/card` | `{extension, contribution, id}` | `{found, extension?, contribution?, id?, name?, handle?, subtitle?, avatar_url?, url?, source_label?, card_fields?, actions?}` |
+
+The hub lists the feature `people_lookup`. When any `people_lookup` provider is installed, removed, enabled, disabled, or its contribution switched, the manager clears its lookup cache and sends `people_lookup_changed` with no fields so clients refresh `GET /api/v1/people-lookup/state`.
 
 ### Code intelligence for the file viewer
 
@@ -1333,9 +1351,9 @@ The schema is `schema/extension/assistant.schema.json`; the Go SDK has them as `
   (`user`, `channel`, `inbox`, `task`, `spawned`, `lark_agent`, `extension`; what the hub cannot tell is `user`), `title` is empty while
   it has none, `main` marks the main conversation. The optional `space` is the non-main space slug of a space
   conversation; the main conversation and direction-leader conversations omit it because their space coordinate is
-  empty. The optional `space_domain` carries the explicitly configured memory domain of `space` (`work`, `life`,
-  `health`, or `general`), or `health` for the built-in `health` space; it is omitted when `space` has no explicit
-  domain configured, when `space` is empty, or on older hubs. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
+  empty. The optional `space_domain` carries the Hub-resolved memory domain of `space` (`work`, `life`,
+  `health`, or `general`): the explicitly configured domain when set, `health` for the built-in `health` space, and
+  `work` for all other named spaces; it is omitted when `space` is empty or on older hubs. The optional `project` is the bound knowledge-base project slug of a direction-leader conversation (the same
   binding used for leader project memory), omitted elsewhere. These are the authoritative coordinates for memory
   applicability `space` / `project` nodes; `task` remains that logical-root conversation `id`. `since` stays required.
 - **Batch places**: `assistant.session_places` resolves up to 200 raw ids without enumerating conversations. Empty ids
@@ -3077,14 +3095,28 @@ CLI: `personad extension contributions <id>` (list), `personad extension contrib
 - **Disabling or uninstalling something depended on**: while enabled extensions still depend on it, `PUT …/-/enabled {enabled: false}` and `DELETE …/-/` return 409 `{code: "has_dependents", dependents: [{id, name}], error}`;
   with `cascade` (`{"enabled": false, "cascade": true}`, `?cascade=1`) they are disabled first (only disabled, not uninstalled along with it). The admin UI endpoints work the same way (`cascade` in the request body). Circular dependencies are not supported (the second one can't be installed).
 
-**Exported extension points** `exports: {extension_points: [{id, version, description?, schema?}]}`: an extension opens its own extension points for other extensions to contribute to.
+**Exported extension points** `exports: {extension_points: [{id, version, description?, invoke_http?, schema?}]}`: an extension opens its own extension points for other extensions to contribute to.
 
 - The contributor writes `contributes["<exporter id>.<extension point id>"]: [{id, …}]`; each item is an object with an `id` (`a-z0-9_-`, at most 64), globally unique within that extension point (like the hub's own extension points). Listing the exporter in `depends` is optional: registering at its point is itself optional. Write `depends` only when the whole extension cannot run without the exporter. Without `depends`, an exporter that is not installed, is disabled or not ready, has no such point, or rejects an item against its schema does not block the contributor: the contributor starts normally and that registration is simply not delivered. The registration takes effect automatically when the exporter is installed, enabled or upgraded, and stops being delivered when it is disabled or uninstalled, without restarting the contributor; switching the exporter off does not ask `has_dependents` for an optional registration. With `depends`, those same conditions are hard-dependency problems and the contributor is `needs_setup`, exactly as before.
 - `schema` is the JSON Schema for each item (the config subset, and it must declare a string `id`): when the owner is in `depends`, an item that doesn't match or a missing extension point makes the contributor `needs_setup` with the reason stated; without `depends`, the offending registration is omitted from the exporter's `contributions_to_me` instead.
 - The exporter gets, in `initialize`'s `contributions_to_me`, all contributions to it from extensions that are enabled and whose dependency graph, config and secrets are all usable (`{<extension point id>: [{extension, item}]}`); while the exporter itself isn't ready, contributions aren't exposed either. Both initialization and change events use a stable registry snapshot, and changes in transitive dependencies trigger updates too. When things change later (install, upgrade, toggle, config / secrets, turning off a single item, uninstall), the hub sends the event
-  `extension.contributions_changed {contributions_to_me}`. The hub doesn't relay calls between them: to call the other side, use each one's HTTP, or the hub API (scope `extensions.call:<id>`, see "Permissions").
+  `extension.contributions_changed {contributions_to_me}`. To call another extension's own HTTP, use the hub API (scope `extensions.call:<id>`, see "Permissions"); an `invoke_http` point additionally allows its owner to POST to a path a contributor registered (see "Invoking a registered endpoint" below).
 - Contributing to another extension's extension point adds a line "Provides content to other extensions" to the "It can" list shown before install. These contributions can be turned off individually like any other (`<exporter>.<extension point>/<id>`).
 - Types generated from the schema keep the hub's built-in extension points strongly typed and preserve custom extension-point keys as opaque JSON (`Contributes.AdditionalProperties` in Go, index-signature fields in TypeScript, and additional-property maps in Swift and Kotlin). Nested JSON round-trips without losing custom fields, and additional properties cannot overwrite built-in fields. Opaque storage does not bypass the exporter's schema, dependency or permission checks.
+
+**Invoking a registered endpoint (`invoke_http`)**. An exported point can set `"invoke_http": true`. A contribution to that point then names its own endpoint with `"invoke_path": "/outbound/send"`, a plain path the contributor chooses (there is no reserved URL prefix). `invoke_path` is a reserved field name on a contribution item of an exported extension point: whenever it is present, the item is treated as a registered endpoint from the contributor's own manifest, independently of whether the point owner is installed or the capability is switched on. The owner calls it with the ordinary extension-token request:
+
+```http
+POST /api/v1/extensions/<contributor id><invoke_path>
+Authorization: Bearer <the owner extension's per-run token>
+```
+
+- The platform decides from the live registrations on every call: the caller must be the point owner, both extensions must be enabled and ready, the registration must be effective, the method must be `POST`, there must be no query string, and the path must match the registered path verbatim. Multiple valid registrations are all callable; the platform does not choose one or require uniqueness.
+- The path format is enforced when the manifest is validated: it starts with `/`, contains only lowercase letters, digits, `-`, `_` and `/`, has no empty or `.` segments and no trailing slash, and never starts with `/-/`, `/api`, `/web-bundles`, `/health`, `/transcription/` or `/meeting-audio/`. Invoke registration applies only to the Hub-side program; HTTP entry points served on a connected computer node are not registered endpoints.
+- A registered `invoke_path` is closed to every other caller, whatever the spelling (escapes, case, dot segments, doubled slashes, adjacent subpaths): other extensions, full-access devices and even holders of `extensions.call:<contributor id>` are refused before the request reaches the program. While a registration is switched off, its extension is disabled or uninstalled, or the owner is unavailable, the path stays closed.
+- Before the request is handed to the contributor, a refusal or failure to start (not registered, no longer effective, `BeginHTTP` failure, or the registration's program was not ready or changed while starting) answers HTTP `409` with `code: "extension_not_called"`. The owner treats that code as "nothing ran". The code is reserved for the Hub reporting that it never delivered the request, so a contributor's own endpoint must not return it; if a contributor does, the Hub forwards that response unchanged and the contributor is responsible for what it claims. Once forwarding has started, later proxy errors keep their normal codes.
+- The owner receives its usual per-run extension token with an empty scope list and sandbox access to the hub host; that token opens no route except valid registered endpoints. The owner's install screen shows one explanatory line for `invoke_http`, but it is deliberately not part of the consent digest, so adding the capability does not force owners to reconfirm. A contributor's new or changed `invoke_path` is part of its permission summary and digest and asks for confirmation again on upgrade; extensions without such a registration keep a byte-identical summary.
+- The manager compares the live registrations once when the exporter process becomes ready and delivers the difference if one was missed between `initialize` and session attach; it does not poll. Authorization is rechecked on every call and again after the contributor's start wait, before the proxy forwards.
 
 **Extension packs** `extension_pack: [{id, market?, version?}]`: an extension with only members and no `runtime` / `contributes` / settings / secrets / permissions / dependencies / exports.
 
@@ -4400,7 +4432,7 @@ writing the file is the whole interface.
 ## MCP servers
 
 An extension contributes `mcp_servers`: when the computer running the assistant has a certain command-line tool (usually the MCP server bundled with the upstream tool the extension corresponds to), the node attaches it as
-one more MCP server when it starts the **Claude assistant**, with tool names `mcp__<id>__<tool>` (`node/assistant_mcp.go`; only for the Claude assistant, not attached to Codex or runtime assistants). It is purely declarative; the extension does not need to run a process.
+one more MCP server when it starts the **Claude assistant**, with tool names `mcp__<id>__<tool>` (`node/assistant/mcp_mounts.go`; only for the Claude assistant, not attached to Codex or runtime assistants). It is purely declarative; the extension does not need to run a process.
 
 | Field | Meaning |
 | --- | --- |
@@ -7272,9 +7304,9 @@ Once the built-in is removed, hubs without the extension have no Telegram connec
 
 ## GitHub: from hub to extension (#2830)
 
-The built-in GitHub connector and the signed official package now run the same standard program
-(`server/extensions/github`, #31852). An upgrade or rollback stops and drains the current program
-before starting the next one. Disabling the module or the installation leaves the connector stopped.
+The GitHub connector runs as the signed official standalone package (`extensions/github`, #31852, #51770).
+An upgrade or rollback stops and drains the current program before starting the next one. Disabling the
+module or the installation leaves the connector stopped.
 See [Core and modules](../architecture/core-and-modules.md) for the build tags and registration.
 
 The Manager owns the selected source (`github_auth`) and the existing

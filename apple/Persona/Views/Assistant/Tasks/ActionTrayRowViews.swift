@@ -87,16 +87,212 @@ private enum ActionTrayFormatting {
     }
 }
 
+/// Pure presentation rules for rendering the 28pt `CodingAgentAvatar` and compact `ProgressAgentMetaLine` on
+/// bottom In Progress tray rows (`ActionTrayInProgressTaskRowView` and `ActionTrayAgentRowView`), matching Web's
+/// `ProgressTaskRow` and `RunningAgentRow`.
+nonisolated enum ActionTrayProgressLook {
+    /// Resolves `ProgressAgentMeta` for an In Progress task row without touching `AppModel.allSessions`.
+    static func taskMeta(
+        todo: TodoItem,
+        status: AssistantEntries.Status,
+        lead: Session?,
+        planned: PlanTask?,
+        showsRoles: Bool,
+        roleLabel: String? = nil,
+        machine: Machine? = nil
+    ) -> ProgressAgentMeta {
+        let suppressed = status == .done || todo.effectiveDoneAt != nil || todo.isCancelled
+        let linkedAgent = todo.agents.first(where: { $0.isActive && ($0.startError ?? "").isEmpty })
+            ?? todo.agents.first(where: { ($0.startError ?? "").isEmpty })
+            ?? todo.agents.first
+        let hasAgent = lead != nil || linkedAgent != nil
+        let plannedMachine = planned.flatMap {
+            let trimmed = $0.machine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty || trimmed.lowercased() == "auto" ? nil : trimmed
+        }
+        let machineID = lead?.effectiveMachineID
+            ?? linkedAgent.flatMap { $0.machineID.isEmpty ? nil : $0.machineID }
+            ?? plannedMachine
+        let agentKind = DispatchedTasks.reportedAgent(linkedAgent?.agent)
+            ?? DispatchedTasks.reportedAgent(planned?.resolved?.agent)
+            ?? DispatchedTasks.reportedAgent(planned?.resolved?.runtime)
+        let launcher = [planned?.resolved?.launcher, planned?.dispatch?.launcher, planned?.launcher]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let preset = planned?.resolved == nil ? planned?.dispatch?.tier : planned?.resolved?.preset
+        let displayRole: String? = {
+            guard showsRoles else { return nil }
+            if let explicit = roleLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+                return explicit
+            }
+            if let name = planned?.resolved?.presetDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                return "@" + name
+            }
+            if let handle = preset?.trimmingCharacters(in: .whitespacesAndNewlines), !handle.isEmpty {
+                return "@" + handle
+            }
+            return nil
+        }()
+        let activeAt: Date? = {
+            let candidates: [Date?] = [
+                lead?.activityAt,
+                lead?.updatedAt,
+                hasAgent ? linkedAgent?.releasedAt : nil,
+                hasAgent ? todo.updatedAt : nil,
+                hasAgent ? linkedAgent?.linkedAt : nil,
+            ]
+            return candidates.compactMap { $0 }.first(where: \.isMeaningful)
+        }()
+        return ProgressAgentMeta.resolve(
+            session: lead,
+            agent: agentKind,
+            launcher: launcher,
+            roleLabel: displayRole,
+            showsRoles: showsRoles,
+            machineID: machineID,
+            machineName: machine?.title,
+            machineOnline: machine?.online,
+            activeAt: activeAt,
+            hasAgent: hasAgent,
+            suppressed: suppressed
+        )
+    }
+
+    /// Resolves `ProgressAgentMeta` for a standalone running Agent row in the bottom In Progress tray.
+    static func agentMeta(
+        agent: DockAgent,
+        session: Session?,
+        machine: Machine? = nil
+    ) -> ProgressAgentMeta {
+        let activeAt = [session?.activityAt, session?.updatedAt, agent.since]
+            .compactMap { $0 }
+            .first(where: \.isMeaningful)
+        let machineID = session?.effectiveMachineID ?? agent.key.machineID
+        return ProgressAgentMeta.resolve(
+            session: session,
+            machineID: machineID,
+            machineName: machine?.title,
+            machineOnline: machine?.online,
+            activeAt: activeAt,
+            hasAgent: true,
+            suppressed: false
+        )
+    }
+
+    /// Whether an In Progress task row upgrades its leading mark to a 28pt `CodingAgentAvatar`.
+    /// Finished, cancelled, reviewing, stopped/failed, non-agent, and plain not-started rows keep their clean status marks.
+    static func showsTaskAvatar(
+        todo: TodoItem,
+        status: AssistantEntries.Status,
+        isStarting: Bool,
+        reviewing: Bool,
+        meta: ProgressAgentMeta
+    ) -> Bool {
+        guard meta.avatarModel != nil else { return false }
+        if todo.effectiveDoneAt != nil || todo.isCancelled || status == .done || reviewing { return false }
+        if status == .failed || status == .interrupted { return false }
+        if status == .notStarted && !isStarting { return false }
+        return true
+    }
+
+    /// Whether a standalone running Agent row upgrades its leading mark to a 28pt `CodingAgentAvatar`.
+    static func showsAgentAvatar(meta: ProgressAgentMeta) -> Bool {
+        meta.avatarModel != nil
+    }
+
+    /// Top-trailing `StatusDot` overlay for an In Progress task row's `CodingAgentAvatar`.
+    static func taskAvatarStatus(
+        status: AssistantEntries.Status,
+        activityActive: Bool,
+        isStarting: Bool
+    ) -> CodingAgentAvatar.Status {
+        if activityActive || status == .working {
+            return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+        }
+        switch status {
+        case .working:
+            return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+        case .needsYou:
+            return .init(state: .needsYou, size: Theme.Size.dot, waiting: false, justFinished: false)
+        case .waiting, .usageLimit:
+            return .init(state: .working, size: Theme.Size.dot, waiting: true, justFinished: false)
+        case .notStarted:
+            return .init(state: isStarting ? .working : .offline, size: Theme.Size.dot, waiting: false, justFinished: false)
+        case .unread:
+            return .init(state: .unread, size: Theme.Size.dot, waiting: false, justFinished: true)
+        case .done:
+            return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: true)
+        case .interrupted, .failed:
+            return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: false, error: true)
+        case .followUp:
+            return .init(state: .idle, size: Theme.Size.dot, waiting: false, justFinished: false)
+        }
+    }
+
+    /// Accessibility identifier preserved on the leading mark so UI tests (`action-tray.working-mark`,
+    /// `action-tray.waiting-mark`, `action-tray.starting-mark`, `action-tray.limit-mark`) keep matching.
+    static func taskMarkIdentifier(
+        inNeedsYou: Bool,
+        status: AssistantEntries.Status,
+        activityActive: Bool,
+        isStarting: Bool
+    ) -> String? {
+        if !inNeedsYou && (activityActive || status == .working) { return "action-tray.working-mark" }
+        switch status {
+        case .waiting: return "action-tray.waiting-mark"
+        case .usageLimit: return "action-tray.limit-mark"
+        case .interrupted: return "action-tray.interrupted-mark"
+        case .notStarted: return isStarting ? "action-tray.starting-mark" : "action-tray.not-started-mark"
+        default: return nil
+        }
+    }
+
+    static func agentAvatarStatus(
+        isWaiting: Bool,
+        activityActive: Bool,
+        backgroundWaiting: Bool,
+        state: AgentState
+    ) -> CodingAgentAvatar.Status {
+        if isWaiting {
+            return .init(state: .needsYou, size: Theme.Size.dot, waiting: false, justFinished: false)
+        }
+        if activityActive || !backgroundWaiting {
+            return .init(state: .working, size: Theme.Size.dot, waiting: false, justFinished: false)
+        }
+        return .init(state: state, size: Theme.Size.dot, waiting: backgroundWaiting, justFinished: false)
+    }
+
+    static func agentMarkIdentifier(
+        isWaiting: Bool,
+        activityActive: Bool,
+        backgroundWaiting: Bool
+    ) -> String {
+        if !isWaiting && (activityActive || !backgroundWaiting) {
+            return "action-tray.working-mark"
+        }
+        return backgroundWaiting ? "action-tray.waiting-mark" : "action-tray.state-mark"
+    }
+}
+
 private enum ActionTrayMark {
     case ask
     case verifyDot
     case needsYou
     case task(inNeedsYou: Bool, status: AssistantEntries.Status, state: TaskState, activityActive: Bool, starting: Bool)
+    case taskAvatar(model: CodingAgentAvatarModel, status: CodingAgentAvatar.Status, dimmed: Bool, markID: String?)
     case agent(isWaiting: Bool, activityActive: Bool, backgroundWaiting: Bool, state: AgentState)
+    case agentAvatar(model: CodingAgentAvatarModel, status: CodingAgentAvatar.Status, markID: String)
     case plan
     case message(isMail: Bool)
     case finished(fresh: Bool)
     case shelved
+
+    var columnWidth: CGFloat {
+        switch self {
+        case .taskAvatar, .agentAvatar: Theme.Size.wellXS
+        default: Theme.Size.markM
+        }
+    }
 }
 
 private struct ActionTrayMarkView: View {
@@ -134,6 +330,8 @@ private struct ActionTrayMarkView: View {
             } else {
                 TaskMark(state: state)
             }
+        case .taskAvatar(let model, let status, let dimmed, let markID):
+            avatarView(model: model, status: status, dimmed: dimmed, markID: markID)
         case .agent(let isWaiting, let activityActive, let backgroundWaiting, let state):
             if !isWaiting && (activityActive || !backgroundWaiting) {
                 WorkingIndicator().accessibilityIdentifier("action-tray.working-mark")
@@ -141,6 +339,8 @@ private struct ActionTrayMarkView: View {
                 StatusDot(state: state, size: Theme.Size.dotL, waiting: backgroundWaiting)
                     .accessibilityIdentifier(backgroundWaiting ? "action-tray.waiting-mark" : "action-tray.state-mark")
             }
+        case .agentAvatar(let model, let status, let markID):
+            avatarView(model: model, status: status, dimmed: false, markID: markID)
         case .plan:
             ThemedIcon(Theme.Icon.taskPlan).font(Theme.Font.labelStrong).foregroundStyle(Theme.accent)
         case .message(let isMail):
@@ -155,6 +355,34 @@ private struct ActionTrayMarkView: View {
             ThemedIcon(Theme.Icon.disclosure).font(Theme.Font.labelStrong).foregroundStyle(.tertiary)
         }
     }
+
+    @ViewBuilder private func avatarView(model: CodingAgentAvatarModel, status: CodingAgentAvatar.Status,
+                                         dimmed: Bool, markID: String?) -> some View {
+        let ring = StyleSpec.current.usesGlass ? Theme.groupedCard : Theme.card
+        let avatar = CodingAgentAvatar(
+            model: model,
+            side: Theme.Size.wellXS,
+            ringColor: ring,
+            status: status,
+            decorative: true
+        )
+        .opacity(dimmed ? 0.75 : 1)
+        if let markID {
+            let spoken: String = {
+                if markID == "action-tray.starting-mark" { return String(localized: "Starting [Task Views d14c3a]") }
+                if status.error { return AgentViewWords.error }
+                if status.justFinished { return StateName.justFinished.text }
+                if status.state == .working && status.waiting { return AgentViewWords.backgroundWaiting }
+                return status.state.label
+            }()
+            avatar
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(spoken)
+                .accessibilityIdentifier(markID)
+        } else {
+            avatar
+        }
+    }
 }
 
 /// Non-generic wrapper around `TaskRowLine` so tray rows never leak nested mark generics into parent types.
@@ -167,6 +395,7 @@ private struct ActionTrayLineView: View {
     var subtitleLines: Int? = 1
     var trail: TaskRowTrail = .open
     var activity: AssistantTrayActivity = .init()
+    var agentMeta: ProgressAgentMeta? = nil
     let mark: ActionTrayMark
 
     var body: some View {
@@ -179,6 +408,8 @@ private struct ActionTrayLineView: View {
             subtitleLines: subtitleLines,
             trail: trail,
             activity: activity,
+            markWidth: mark.columnWidth,
+            agentMeta: agentMeta,
             mark: { ActionTrayMarkView(kind: mark) }
         )
     }
@@ -194,6 +425,8 @@ private struct ActionTrayOpeningHeader: View {
     var subtitleTint: Color? = nil
     var subtitleLines: Int? = 1
     var keepsSubtitle: Bool = false
+    var activity: AssistantTrayActivity = .init()
+    var agentMeta: ProgressAgentMeta? = nil
     let mark: ActionTrayMark
     @Binding var expanded: Set<String>
     @Binding var drawn: Set<String>
@@ -229,6 +462,8 @@ private struct ActionTrayOpeningHeader: View {
                 subtitleTint: subtitleTint,
                 subtitleLines: subtitleLines,
                 trail: isOpen ? .expanded : .folded,
+                activity: activity,
+                agentMeta: agentMeta,
                 mark: mark
             )
         }
@@ -243,6 +478,7 @@ private struct ActionTrayActionsView: View {
     let todo: TodoItem
     let status: AssistantEntries.Status
     let lead: Session?
+    var markWidth: CGFloat = Theme.Size.markM
     @Binding var removing: TodoItem?
 
     private var store: TasksStore { .shared }
@@ -253,7 +489,7 @@ private struct ActionTrayActionsView: View {
         let resume = !invalid && (status == .interrupted || status == .usageLimit && lead.map { !$0.usageLimitContinues } == true)
         if retry {
             HStack(spacing: Theme.Space.s) {
-                Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
+                Color.clear.scaledFrame(width: markWidth, height: 0).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.Space.s) {
                     if let task = store.planTask(todo) { TaskShellQuestion(todo: todo, task: task) }
                     TaskRetryButtons(todo: todo, idPrefix: "action-tray", remove: { store.askRemove(todo, pending: $removing) })
@@ -266,7 +502,7 @@ private struct ActionTrayActionsView: View {
             let busy = store.busyRetries.contains(todo.id)
             HStack(spacing: Theme.Space.s) {
                 // under the words: as wide as the row's mark and the gap after it
-                Color.clear.scaledFrame(width: Theme.Size.markM, height: 0).accessibilityHidden(true)
+                Color.clear.scaledFrame(width: markWidth, height: 0).accessibilityHidden(true)
                 if resume {
                     Button { Task { await store.retry(todo) } } label: {
                         Text("Continue").lineLimit(1)
@@ -1040,9 +1276,10 @@ private struct ActionTrayInProgressTaskRowView: View {
     private var store: TasksStore { .shared }
 
     var body: some View {
+        let model = AppModel.shared
         let lead = store.leadSession(todo)
-        let children = AppModel.shared.assistantShown != nil
-            ? store.todos.values.filter { AppModel.shared.sameManager($0.manager, todo.manager) }
+        let children = model.assistantShown != nil
+            ? store.todos.values.filter { model.sameManager($0.manager, todo.manager) }
             : Array(store.todos.values)
         let steps = RowSteps(todo: todo, lead: lead, children: children, state: { store.state($0) }, usageLimit: status == .usageLimit)
         let said = placementWait ?? ActionTrayFormatting.subtitle(todo, status: status, lead: lead, activity: activity, starting: isStarting, store: store)
@@ -1051,7 +1288,71 @@ private struct ActionTrayInProgressTaskRowView: View {
         let detailWord = activity.isActive && status == .waiting
             ? StateName.working.text
             : ActionTrayFormatting.detail(todo, status: status, agents: agents, starting: isStarting, store: store)
-        let mark = ActionTrayMark.task(inNeedsYou: open == .needsYou, status: status, state: state, activityActive: activity.isActive, starting: isStarting)
+        let planned = store.planTask(todo)
+        let showsRoles = model.collaborationRolesEnabled
+        let roleLabel: String? = {
+            guard showsRoles else { return nil }
+            if let display = planned?.resolved?.presetDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines), !display.isEmpty {
+                return "@" + display
+            }
+            let handle = (planned?.resolved == nil ? planned?.dispatch?.tier : planned?.resolved?.preset)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let handle, !handle.isEmpty else { return nil }
+            if let role = model.modelRoles.catalog?.roles[handle] {
+                let name = role.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return "@" + name }
+            }
+            return "@" + handle
+        }()
+        let linkedMachine = (todo.agents.first(where: { $0.isActive && ($0.startError ?? "").isEmpty })
+            ?? todo.agents.first(where: { ($0.startError ?? "").isEmpty })
+            ?? todo.agents.first)?.machineID
+        let plannedMachine = planned.flatMap {
+            let trimmed = $0.machine.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty || trimmed.lowercased() == "auto" ? nil : trimmed
+        }
+        let targetMachineID = lead?.effectiveMachineID
+            ?? linkedMachine.flatMap { $0.isEmpty ? nil : $0 }
+            ?? plannedMachine
+        let machine = targetMachineID.flatMap { model.machine(model.hubRef($0)) }
+        let agentMeta = ActionTrayProgressLook.taskMeta(
+            todo: todo,
+            status: status,
+            lead: lead,
+            planned: planned,
+            showsRoles: showsRoles,
+            roleLabel: roleLabel,
+            machine: machine
+        )
+        let reviewing = AssistantEntries.saysSupervisorReview(todo, status: status, now: .now)
+        let showsAvatar = ActionTrayProgressLook.showsTaskAvatar(
+            todo: todo,
+            status: status,
+            isStarting: isStarting,
+            reviewing: reviewing,
+            meta: agentMeta
+        )
+        let mark: ActionTrayMark = if showsAvatar, let avatarModel = agentMeta.avatarModel {
+            .taskAvatar(
+                model: avatarModel,
+                status: ActionTrayProgressLook.taskAvatarStatus(
+                    status: status,
+                    activityActive: activity.isActive,
+                    isStarting: isStarting
+                ),
+                dimmed: agentMeta.avatarDimmed,
+                markID: ActionTrayProgressLook.taskMarkIdentifier(
+                    inNeedsYou: open == .needsYou,
+                    status: status,
+                    activityActive: activity.isActive,
+                    isStarting: isStarting
+                )
+            )
+        } else {
+            .task(inNeedsYou: open == .needsYou, status: status, state: state, activityActive: activity.isActive, starting: isStarting)
+        }
+        let shownMeta = agentMeta.isEmpty ? nil : agentMeta
+        let markWidth = mark.columnWidth
         if steps.opens {
             let isOpen = expanded.contains(rowID)
             VStack(alignment: .leading, spacing: 0) {
@@ -1064,6 +1365,8 @@ private struct ActionTrayInProgressTaskRowView: View {
                     subtitleTint: status == .failed || status == .interrupted ? Theme.danger : nil,
                     subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
                     keepsSubtitle: true,
+                    activity: activity,
+                    agentMeta: shownMeta,
                     mark: mark,
                     expanded: $expanded,
                     drawn: $drawn,
@@ -1071,9 +1374,9 @@ private struct ActionTrayInProgressTaskRowView: View {
                 )
                 if drawn.contains(rowID) {
                     VStack(alignment: .leading, spacing: 0) {
-                        RolePipelineMiniRailIfPresent(todo: todo, status: status)
-                        ActionTrayActionsView(todo: todo, status: status, lead: lead, removing: $removing)
-                        RowStepsView(steps: steps, onOpenTask: {
+                        RolePipelineMiniRailIfPresent(todo: todo, status: status, markWidth: markWidth)
+                        ActionTrayActionsView(todo: todo, status: status, lead: lead, markWidth: markWidth, removing: $removing)
+                        RowStepsView(steps: steps, markWidth: markWidth, onOpenTask: {
                             open = nil
                             TaskNavigationRouter.shared.openTask(todo.id)
                         }, onOpenSubtask: { sub in
@@ -1106,14 +1409,15 @@ private struct ActionTrayInProgressTaskRowView: View {
                         subtitleLines: TurnErrorReason.invalid(lead) ? nil : 1,
                         trail: .open,
                         activity: activity,
+                        agentMeta: shownMeta,
                         mark: mark
                     )
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("action-tray.task")
                 .contextMenu { TaskRemoveMenuItem(todo: todo, state: state, pending: $removing) }
-                RolePipelineMiniRailIfPresent(todo: todo, status: status)
-                ActionTrayActionsView(todo: todo, status: status, lead: lead, removing: $removing)
+                RolePipelineMiniRailIfPresent(todo: todo, status: status, markWidth: markWidth)
+                ActionTrayActionsView(todo: todo, status: status, lead: lead, markWidth: markWidth, removing: $removing)
             }
         }
     }
@@ -1124,6 +1428,37 @@ private struct ActionTrayAgentRowView: View {
     @Binding var open: ActionTray?
 
     var body: some View {
+        let model = AppModel.shared
+        // Single-session cell lookup (never `allSessions`, AllSessionsReadersTests).
+        let session = model.sessionWithLine(agent.key)
+        let machineRef = session?.executionMachineRef ?? agent.key.machineRef
+        let machine = model.machine(machineRef)
+        let agentMeta = ActionTrayProgressLook.agentMeta(agent: agent, session: session, machine: machine)
+        let mark: ActionTrayMark = if ActionTrayProgressLook.showsAgentAvatar(meta: agentMeta),
+                                      let avatarModel = agentMeta.avatarModel {
+            .agentAvatar(
+                model: avatarModel,
+                status: ActionTrayProgressLook.agentAvatarStatus(
+                    isWaiting: agent.isWaiting,
+                    activityActive: agent.activity.isActive,
+                    backgroundWaiting: agent.backgroundWaiting,
+                    state: agent.state
+                ),
+                markID: ActionTrayProgressLook.agentMarkIdentifier(
+                    isWaiting: agent.isWaiting,
+                    activityActive: agent.activity.isActive,
+                    backgroundWaiting: agent.backgroundWaiting
+                )
+            )
+        } else {
+            .agent(isWaiting: agent.isWaiting, activityActive: agent.activity.isActive, backgroundWaiting: agent.backgroundWaiting, state: agent.state)
+        }
+        let activityLine: String? = {
+            guard !agent.activity.isActive else { return nil }
+            let raw = session?.activitySummary ?? session?.activity
+            let cleaned = Fmt.plain(raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? nil : cleaned
+        }()
         Button {
             open = nil
             TaskNavigationRouter.shared.detailAgent = agent.key
@@ -1132,9 +1467,11 @@ private struct ActionTrayAgentRowView: View {
                 title: agent.title,
                 detail: agent.isWaiting ? StateName.needsYou.text : (agent.backgroundWaiting && !agent.activity.isActive ? StateName.taskWaiting.text : StateName.working.text),
                 tint: agent.isWaiting ? AgentState.needsYou.tone.text : nil,
+                subtitle: activityLine,
                 trail: .open,
                 activity: agent.activity,
-                mark: .agent(isWaiting: agent.isWaiting, activityActive: agent.activity.isActive, backgroundWaiting: agent.backgroundWaiting, state: agent.state)
+                agentMeta: agentMeta.isEmpty ? nil : agentMeta,
+                mark: mark
             )
         }
         .buttonStyle(.plain)

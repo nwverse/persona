@@ -13,7 +13,6 @@ any judges cursor 3
 session.close judges codex 1
 session.interrupt judges cursor 1
 session.send calls agentexec/claude 3
-session.send calls agentexec/codex 1
 session.send calls agentexec/cursor 1
 session.send judges agy 1
 session.send judges claude 17
@@ -23,15 +22,15 @@ session.send judges traex 2
 session.start calls agentexec/claude 1
 session.start calls agentexec/cursor 1
 session.start judges agy 5
-session.start judges claude 7
-session.start judges codex 4
+session.start judges claude 6
+session.start judges codex 3
 session.start judges codex-app 1
 session.start judges cursor 4
 session.start judges herdr 1
 session.start judges herdr-core 1
 session.start judges omp 4
 session.start judges opencode 1
-session.start judges orca 2
+session.start judges orca 1
 session.start judges pi 2
 session.start judges pi-web 1
 session.start judges t3code 2

@@ -16,14 +16,14 @@ import (
 
 // The settings book contains dispatches created before A2A. New dispatches
 // retain the same start method and task card, and are tracked by the A2A row.
-func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask, bool, error) {
+func (s *Service) dispatchTasks(ctx context.Context, ref a2ahop.Ref) ([]dispatchTask, bool, error) {
 	tasks := s.dispatched(ctx)
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		return tasks, false, nil
 	}
-	cfg := s.a2aConfig(ctx)
-	if !s.a2aToolAllowed(ctx, cfg, ref) {
+	cfg := s.a2aHop.A2AConfig(ctx)
+	if !s.a2aHop.A2AToolAllowed(ctx, cfg, ref) {
 		return tasks, false, nil
 	}
 	caller := a2aSessionCaller(ref)
@@ -33,7 +33,7 @@ func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask
 	}
 	child := false
 	for _, row := range rows {
-		task, err := decodeA2A(&row, nil)
+		task, err := a2ahop.DecodeA2A(&row, nil)
 		if err != nil {
 			return nil, false, err
 		}
@@ -43,7 +43,7 @@ func (s *Service) dispatchTasks(ctx context.Context, ref a2aRef) ([]dispatchTask
 		if task.Target() == ref {
 			child = true
 		}
-		if task.Owner == caller.Owner && s.a2aTaskVisible(ctx, cfg, caller, task) {
+		if task.Owner == caller.Owner && s.a2aHop.A2ATaskVisible(ctx, cfg, caller, task) {
 			tasks = append(tasks, dispatchTask{FromMachine: ref.Machine, FromSession: ref.Session, Machine: task.TargetMachine,
 				Session: task.TargetSession, Cwd: cmp.Or(task.Launch.Worktree, task.Launch.CWD), Title: task.Launch.Title, At: task.Created, a2a: task})
 		}
@@ -55,11 +55,11 @@ type dispatchA2AStart = a2ahop.DispatchStart
 
 // admitDispatchA2A delegates dispatch_start deduplication, capacity/stop-loss/budget admission,
 // and atomic A2A task creation to the single a2ahop engine admission boundary.
-func (s *Service) admitDispatchA2A(ctx context.Context, from a2aRef, target, requestID, prompt string, launch a2aLaunch, now time.Time, refused error, surface string) (*dispatchA2AStart, bool, error) {
+func (s *Service) admitDispatchA2A(ctx context.Context, from a2ahop.Ref, target, requestID, prompt string, launch a2ahop.Launch, now time.Time, refused error, surface string) (*dispatchA2AStart, bool, error) {
 	return s.a2aHop.AdmitDispatch(ctx, from, target, requestID, prompt, launch, now, refused, surface)
 }
 
-func (s *Service) checkDispatchCapacity(ctx context.Context, from a2aRef, now time.Time, surface string) error {
+func (s *Service) checkDispatchCapacity(ctx context.Context, from a2ahop.Ref, now time.Time, surface string) error {
 	tasks, child, err := s.dispatchTasks(ctx, from)
 	if err != nil {
 		return err
@@ -106,11 +106,11 @@ func (s *Service) finishDispatchA2A(ctx context.Context, start *dispatchA2AStart
 	s.a2aHop.FinishDispatch(ctx, start, session, attempted, launchErr)
 }
 
-func dispatchA2AStatus(t *a2aTask) string {
+func dispatchA2AStatus(t *a2ahop.Task) string {
 	return dispatchlimit.A2AStatus(t.State, t.Disconnected, relaypriority.A2ATerminal(t.State))
 }
 
-func dispatchA2AResult(task *a2aTask, head string) string {
+func dispatchA2AResult(task *a2ahop.Task, head string) string {
 	latest := ""
 	for i := len(task.Events) - 1; i >= 0; i-- {
 		if e := task.Events[i]; e.Kind == "status" && e.State == task.State && e.Text != "" {
@@ -121,13 +121,13 @@ func dispatchA2AResult(task *a2aTask, head string) string {
 	return dispatchlimit.A2AResult(task.ID, task.State, task.Events[0].Delivery, latest, head)
 }
 
-func (s *Service) readDispatchA2A(ctx context.Context, from a2aRef, task *a2aTask, wait time.Duration) (string, error) {
-	st, err := s.a2aStore()
+func (s *Service) readDispatchA2A(ctx context.Context, from a2ahop.Ref, task *a2ahop.Task, wait time.Duration) (string, error) {
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		return "", err
 	}
 	c := a2aSessionCaller(from)
-	cfg := s.a2aConfig(ctx)
+	cfg := s.a2aHop.A2AConfig(ctx)
 	deadline := time.Now().Add(wait)
 	for dispatchA2AStatus(task) == "working" && time.Now().Before(deadline) {
 		select {
@@ -135,7 +135,7 @@ func (s *Service) readDispatchA2A(ctx context.Context, from a2aRef, task *a2aTas
 			return "", ctx.Err()
 		case <-time.After(min(dispatchPoll, time.Until(deadline))):
 		}
-		task, err = s.a2aGet(ctx, st, cfg, c, task.ID)
+		task, err = s.a2aHop.A2AGet(ctx, st, cfg, c, task.ID)
 		if err != nil {
 			return "", err
 		}

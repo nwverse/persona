@@ -188,17 +188,20 @@ func (j journeyTodo) DTO() any {
 
 // todoJourneyInput builds a journey snapshot, with lifecycle and graph when lifecycleAndGraph and visible neighbors when extension.
 func (s *Service) todoJourneyInput(ctx context.Context, todo Todo, lifecycleAndGraph, extension bool) (journey.Input, error) {
+	todo.Agents = s.taskRunLinks(ctx, todo.Agents)
 	return taskWorkspaceOf(s).JourneyInput(ctx, journeyTodo{t: todo}, lifecycleAndGraph, extension)
 }
 func (h taskWorkspaceHost) TaskNow(ctx context.Context, id string, full bool) (workspace.TraceTask, bool, error) {
 	if !full {
 		todo, ok := h.s.todoNow(id)
+		todo.Agents = h.s.taskRunLinks(ctx, todo.Agents)
 		return journeyTodo{t: todo}, ok, nil
 	}
 	todo, ok, err := h.s.todo(ctx, id)
 	if !ok || err != nil {
 		return nil, ok, err
 	}
+	todo.Agents = h.s.taskRunLinks(ctx, todo.Agents)
 	todo.Supervision = todo.Supervision.View()
 	projectCriterionReviews(&todo)
 	todo.Delivery = currentDelivery(todo)
@@ -240,7 +243,7 @@ func (h taskWorkspaceHost) AskWaiting(ctx context.Context, task workspace.TraceT
 	ask, readable, found := s.accept.Read(todo.ID)
 	question, questionFound, questionErr := askround.FindAskTodoRecordChecked(ctx, s, &s.askTodos, todo.ID)
 	waiting, cannotWaiting, since := false, false, time.Time{}
-	if found && (ask.Open(taskFacts(todo)) || ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot && ask.AcceptedAt.IsZero() && ask.Waits(taskFacts(todo), s.settings(ctx).Permissions.SavedPolicy(), false) || ask.Blocked() && todo.DoneAt == nil && !ask.Stale(taskFacts(todo)) || s.accept.OutsideWaits(todo.ID)) {
+	if found && (ask.Open(taskFacts(todo)) || ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot && ask.AcceptedAt.IsZero() && ask.Waits(taskFacts(todo), s.settings(ctx).Permissions.SavedPolicy(), false) || ask.BlockedWaits(askTaskFacts(ctx, s, todo, &ask)) || s.accept.OutsideWaits(todo.ID)) {
 		waiting, since, cannotWaiting = true, ask.AskedAt, found && ask.Conclusion && ask.Outcome == acceptance.OutcomeCannot
 	}
 	if !waiting && questionErr == nil && questionFound && todo.DoneAt == nil && !question.ByDefault && question.AnsweredAt.IsZero() && question.DroppedAt.IsZero() && !question.Held(time.Now()) {

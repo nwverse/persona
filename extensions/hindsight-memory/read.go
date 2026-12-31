@@ -69,18 +69,6 @@ type candidate struct {
 	Mentioned  string      `json:"mentioned_at,omitempty"`
 }
 
-func (b *bank) readMemory(ctx context.Context, id string) (providerMemory, error) {
-	var m providerMemory
-	if !providerIDPattern.MatchString(id) {
-		return m, invalid("Invalid memory ID.")
-	}
-	err := b.client.request(ctx, http.MethodGet, b.path+"/memories/"+id, nil, &m)
-	if err == nil && m.ID != id {
-		err = errConflict
-	}
-	return m, err
-}
-
 func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
 	// Scope, partition and visibility are the hard boundary; the topic check
@@ -359,188 +347,6 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	return result, nil
 }
 
-type inspectRequest struct {
-	access
-	Kind           string `json:"kind"`
-	ID             string `json:"id"`
-	IncludeHistory bool   `json:"include_history,omitempty"`
-}
-
-type inspectResult struct {
-	Memory   *candidate        `json:"memory,omitempty"`
-	Document *providerDocument `json:"document,omitempty"`
-	Source   *sourceRef        `json:"source,omitempty"`
-	Model    *providerModel    `json:"mental_model,omitempty"`
-	Revision uint64            `json:"revision,omitempty"`
-	History  json.RawMessage   `json:"history,omitempty"`
-}
-
-func (e *engine) inspect(ctx context.Context, p inspectRequest) (inspectResult, error) {
-	var out inspectResult
-	if err := p.access.validate(); err != nil {
-		return out, err
-	}
-	if !providerIDPattern.MatchString(p.ID) {
-		return out, invalid("Invalid inspect ID.")
-	}
-	ctx, cancel := e.deadline(ctx)
-	defer cancel()
-	b, err := e.openBank(ctx, p.partition, false)
-	if err != nil {
-		return out, err
-	}
-	defer b.close()
-	if err := b.reconcileRetain(ctx, false); err != nil {
-		return out, err
-	}
-	if err := b.readable(); err != nil {
-		return out, err
-	}
-	if !b.state.Created {
-		return out, errDenied
-	}
-	var historyPath string
-	switch p.Kind {
-	case "document":
-		d, ok := b.state.Documents[p.ID]
-		if !ok || d.Purged || !p.access.permits(d.Scope, d.Visibility) {
-			return out, errDenied
-		}
-		if d.Uncommitted {
-			// A failed write can leave partial data. Denying it would tell
-			// the host that there is nothing to purge.
-			return out, errConflict
-		}
-		doc, err := b.readDocument(ctx, d)
-		if err != nil {
-			return out, err
-		}
-		out.Document, out.Source, out.Revision = &doc, &d.Source, d.Source.Revision
-		historyPath = "/documents/" + p.ID + "/history"
-	case "memory":
-		m, err := b.readMemory(ctx, p.ID)
-		if err != nil {
-			return out, err
-		}
-		facts := map[string]providerMemory{}
-		for _, id := range m.parents() {
-			fact, err := b.readMemory(ctx, id)
-			if err != nil {
-				return out, err
-			}
-			facts[id] = fact
-		}
-		c, ok := b.candidate(p.access, m, facts)
-		if !ok {
-			return out, errDenied
-		}
-		out.Memory = &c
-	case "mental_model":
-		m, ok := b.state.Models[p.ID]
-		if !ok || !p.access.permits(m.Scope, m.Visibility) {
-			return out, errDenied
-		}
-		if m.Generation != b.state.Generation {
-			return out, errBusy
-		}
-		model, err := b.readModel(ctx, m)
-		if err != nil {
-			return out, err
-		}
-		if model.Stale {
-			return out, errBusy
-		}
-		out.Model, out.Revision = &model, m.Revision
-		historyPath = "/mental-models/" + p.ID + "/history"
-	default:
-		return out, invalid("Unknown inspect kind.")
-	}
-	if p.IncludeHistory && historyPath != "" {
-		if err := b.client.request(ctx, http.MethodGet, b.path+historyPath, nil, &out.History); err != nil {
-			return inspectResult{}, err
-		}
-	}
-	return out, nil
-}
-
-type mutateRequest struct {
-	access
-	OperationID string `json:"operation_id"`
-	ID          string `json:"id"`
-	Expected    string `json:"expected_revision"`
-	Action      string `json:"action"`
-	Text        string `json:"text,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-}
-
-func (e *engine) mutate(ctx context.Context, p mutateRequest) (receipt, error) {
-	if err := p.access.validate(); err != nil {
-		return receipt{}, err
-	}
-	if !providerIDPattern.MatchString(p.ID) || p.Expected == "" || !validCoordinate(p.OperationID) || (p.Action != "edit" && p.Action != "invalidate") || (p.Action == "edit" && (strings.TrimSpace(p.Text) == "" || len(p.Text) > 4096)) || len(p.Reason) > 512 {
-		return receipt{}, invalid("Mutate requires a fact, expected revision, operation ID, and edit or invalidate action.")
-	}
-	ctx, cancel := e.deadline(ctx)
-	defer cancel()
-	b, err := e.openBank(ctx, p.partition, true)
-	if err != nil {
-		return receipt{}, err
-	}
-	defer b.close()
-	key := p.OperationID
-	p.OperationID = ""
-	fingerprint := digest(p)
-	if saved, ok := b.state.Receipts[key]; ok {
-		if !p.access.permits(saved.Scope, saved.Visibility) || saved.Fingerprint != fingerprint {
-			return receipt{}, errConflict
-		}
-		return saved.Result, nil
-	}
-	if b.state.Rebuild || !b.state.Created {
-		return receipt{}, errBusy
-	}
-	if in := b.state.Intent; in != nil && (in.ID != key || in.Fingerprint != fingerprint) {
-		return receipt{}, errBusy
-	}
-	m, err := b.readMemory(ctx, p.ID)
-	if err != nil {
-		return receipt{}, err
-	}
-	// On retry, an already invalidated fact still needs its ownership checked.
-	check := m
-	check.State = "valid"
-	d, ok := b.factDocument(p.access, check)
-	if !ok {
-		return receipt{}, errDenied
-	}
-	alreadyApplied := (p.Action == "edit" && m.Text == p.Text && m.State != "invalidated") || (p.Action == "invalidate" && m.State == "invalidated")
-	if b.state.Intent == nil {
-		if m.State == "invalidated" || b.memoryRevision(m, []sourceRef{d.Source}) != p.Expected {
-			return receipt{}, errConflict
-		}
-		if err := b.begin(&intent{Kind: "mutate", ID: key, Fingerprint: fingerprint, Scope: d.Scope, Visibility: d.Visibility, DocumentID: m.DocumentID}); err != nil {
-			return receipt{}, err
-		}
-	} else if !alreadyApplied && b.memoryRevision(m, []sourceRef{d.Source}) != p.Expected {
-		return b.pending("mutation_conflict"), nil
-	}
-	if !alreadyApplied {
-		patch := map[string]string{"text": p.Text}
-		if p.Action == "invalidate" {
-			patch = map[string]string{"state": "invalidated", "reason": p.Reason}
-		}
-		if err := b.client.request(ctx, http.MethodPatch, b.path+"/memories/"+p.ID, patch, nil); err != nil {
-			return b.pending("mutation"), nil
-		}
-		m, err = b.readMemory(ctx, p.ID)
-		if err != nil || (p.Action == "edit" && (m.Text != p.Text || m.State == "invalidated")) || (p.Action == "invalidate" && m.State != "invalidated") {
-			return b.pending("mutation_readback"), nil
-		}
-	}
-	b.state.Generation++
-	return b.finish(receipt{DocumentID: d.Source.documentID(), Revision: d.Source.Revision, Verified: []string{"mutation_readback"}})
-}
-
 // entriesInteractiveTimeout bounds one interactive memory.entries read on the
 // adapter side. The host applies its own scene deadline (2s for automatic
 // recall), so this ceiling stays above it and never cuts a read short. Measured Hindsight embedding itself is fast
@@ -593,13 +399,6 @@ func (a entriesAnswer) MarshalJSON() ([]byte, error) {
 		plain
 		Entries []labeledEntry `json:"entries"`
 	}{plain(a), entries})
-}
-
-// entries keeps the v1 entry point used by the live integration test and
-// direct callers; the RPC handler goes through answerEntries with the envelope.
-func (e *engine) entries(ctx context.Context, p wire.MemoryEntriesParams) (wire.MemoryEntriesResult, error) {
-	answer, err := e.answerEntries(ctx, entriesEnvelope{MemoryEntriesParams: p})
-	return answer.MemoryEntriesResult, err
 }
 
 // Legacy v1 requests have no task or actor grant. Explicit project coordinates
@@ -673,10 +472,12 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var extra <-chan []labeledEntry
+	var revocation uint64
 	deadline, _ := ctx.Deadline()
 	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
 	defer stop()
-	if spaceID == "main" {
+	if spaceID == "main" && cfg.conversations != nil {
+		revocation = cfg.conversations.revocation.Load()
 		extra = cfg.conversations.lookup(extraCtx, env)
 	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
@@ -739,13 +540,14 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		entries[i].Rank = 1000 - i
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.Forget, cfg.RecallMinScore})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore, revocation})
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}
 	if p.After != "" {
 		n, err := strconv.Atoi(offset)
-		if err != nil || version != fingerprint || n < 1 || n >= len(entries) {
+		if err != nil || version != fingerprint || n < 1 || n >= len(entries) ||
+			(cfg.conversations != nil && spaceID == "main" && revocation != cfg.conversations.revocation.Load()) {
 			return out, invalid("Memory cursor is invalid or stale.")
 		}
 		start = n

@@ -1,5 +1,7 @@
 # Lessons: extension settings lifecycle
 
+- An uninstall receipt is not proof of legacy data ownership (#51181). A disabled stop shell must not inherit the compiled built-in's owner bit; a default-on Mail successor's verified true bit survives another uninstall, while default-off slots keep their rowless uninstall contract. Test these through Registry and PostgreSQL, including global mail visibility, same-process reinstall and secret writes.
+
 - A historical package can match its signed checksum and still report the wrong version
   at initialization (#51114). Exercise the published package selected by the released Hub.
   A source build with an overlaid manifest only tests the code being built today.
@@ -378,6 +380,10 @@
 - A stable sort can hide a tie when the user asks for a short ranking
   (#49987). Count the omitted entries tied with the last visible row before
   truncating. Test both a shared lead and a tie below a unique leader.
+
+- A change ranking keeps only the requested rows as it reads groups in
+  arbitrary order (#51798). Count a displaced row if it still ties with
+  the last row. Clear the count when a larger change moves the cutoff.
 
 - A rolling seven-day leader can have no usage since Monday's budget reset
   (#49235). Share the start of the week with the budget and check the total

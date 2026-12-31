@@ -355,3 +355,30 @@ class MessagingTest(unittest.TestCase):
         self.api(upload + "thread.txt&client_id=attach-thread-1&reply_to=m1&thread=1", b"thread")
         self.assertEqual((calls[-1][2], calls[-1][3], calls[-1][4]), ("m1", (), {"reply_in_thread": True}))
         self.assertEqual(len(calls), 4)
+
+    def test_open_direct_chat(self):
+        self.c.store.set_name("u_a", "Alice")
+        # Read-only device cannot POST users/{id}/chat.
+        self.api("users/u_a/chat", {}, 403, "read_only")
+        # Full device opens or finds the 1:1 direct chat and seeds local store metadata.
+        opened = self.api("users/u_a/chat", {})
+        self.assertEqual(opened, {"conversation_id": "c_u_a"})
+        row = self.c.store.chat("c_u_a")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["kind"], "dm")
+        self.assertEqual(row["name"], "Alice")
+        # Empty POST body (as sent by PersonCardPopover) also works.
+        conn = http.client.HTTPConnection("local")
+        conn.sock = socket.socket(socket.AF_UNIX)
+        conn.sock.connect(self.path)
+        with conn.sock:
+            conn.request("POST", PREFIX + "users/u_a/chat", b"",
+                         {"X-Persona-Role": "full", "X-Persona-Device": "test", "Content-Length": "0"})
+            res = conn.getresponse()
+            body = json.loads(res.read())
+        self.assertEqual(res.status, 200)
+        self.assertEqual(body, {"conversation_id": "c_u_a"})
+        # Invalid user id fails with 400; backend failure maps to 502.
+        self.api("users/bad$id/chat", {}, 400)
+        self.backend.create_chat = Mock(side_effect=RuntimeError("boom"))
+        self.api("users/u_a/chat", {}, 502)

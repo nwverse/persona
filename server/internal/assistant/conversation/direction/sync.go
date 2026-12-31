@@ -91,7 +91,7 @@ func (o *Owner) Sync(ctx context.Context, at time.Time, main string, leaders []s
 		if d.ConversationOnly {
 			d.ConversationOnly, changed = false, true
 		}
-		if d.Project == "" && d.By == ByAssistant && projects[id] != "" { // never one the owner filed
+		if d.Project == "" && !d.ProjectExplicit && d.By == ByAssistant && projects[id] != "" { // never one the owner filed or explicitly unbound
 			d.Project, changed = projects[id], true
 		}
 	}

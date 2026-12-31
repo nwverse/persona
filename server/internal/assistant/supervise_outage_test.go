@@ -146,11 +146,11 @@ func newOutageSupervisedService(t *testing.T, st Store) (*Service, *fakeHub, *ou
 	return s, f, d, todo
 }
 
-func pendingOutageSignal(s *Service, todoID string) (superviseSignal, bool) {
+func pendingOutageSignal(s *Service, todoID string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[todoID+"|"+sigOutageRecovery]
+	g, ok := b.pending[todoID+"|"+supervisequeue.SigOutageRecovery]
 	return g, ok
 }
 
@@ -201,9 +201,9 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 
 	// Reach recovery point and deliver one coalesced recovery digest.
 	s.supervise.mu.Lock()
-	cur := s.supervise.pending[todo.ID+"|"+sigOutageRecovery]
+	cur := s.supervise.pending[todo.ID+"|"+supervisequeue.SigOutageRecovery]
 	cur.NotBefore = time.Now().Add(-time.Millisecond)
-	s.supervise.pending[todo.ID+"|"+sigOutageRecovery] = cur
+	s.supervise.pending[todo.ID+"|"+supervisequeue.SigOutageRecovery] = cur
 	s.supervise.mu.Unlock()
 	d.setCapacity(proto.CapacitySnapshot{CheckedAt: time.Now(), Providers: []proto.ProviderCapacity{{
 		Provider: "claude", Accounts: 2, Available: 1,
@@ -215,7 +215,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 	for _, want := range []string{
 		todo.ID,
 		todo.Title,
-		"signal=" + sigOutageRecovery,
+		"signal=" + supervisequeue.SigOutageRecovery,
 		"coalesced 3 suppressed signal(s)",
 		"2 interrupted",
 		"1 unjudged",
@@ -248,7 +248,7 @@ func TestOutageCoalescesInterruptedAndUnjudgedIntoOneRecoveryDigest(t *testing.T
 	s.sendDigest(ctx)
 	waitFor(t, "second distinct outage recovery digest", func() bool { return len(f.notices()) == 2 })
 	msg2 := entryLine(f.notices()[1])
-	failSupervisionIf(t, !strings.Contains(msg2, "signal="+sigOutageRecovery) || !strings.Contains(msg2, "coalesced 2 suppressed signal(s)"), "second outage digest unexpected:\n%s", msg2)
+	failSupervisionIf(t, !strings.Contains(msg2, "signal="+supervisequeue.SigOutageRecovery) || !strings.Contains(msg2, "coalesced 2 suppressed signal(s)"), "second outage digest unexpected:\n%s", msg2)
 }
 
 func secondOutageTask(t *testing.T, s *Service, first Todo, title, prompt, why string) Todo {
@@ -345,7 +345,7 @@ func TestOutageHoldPreservesOwnerDecisionAndUnrelatedFailures(t *testing.T) {
 	})
 	// Still must NOT have delivered the held claude outage recovery digest.
 	for _, n := range f.notices() {
-		failSupervisionIf(t, strings.Contains(n, "signal="+sigOutageRecovery), "outage recovery digest leaked before recovery:\n%s", n)
+		failSupervisionIf(t, strings.Contains(n, "signal="+supervisequeue.SigOutageRecovery), "outage recovery digest leaked before recovery:\n%s", n)
 	}
 }
 
@@ -411,7 +411,7 @@ func TestOutageWithoutRecoveryMetadataFallsBackToBoundedPath(t *testing.T) {
 				t.Fatal("unexpected outage hold")
 			}
 			waitFor(t, "fallback interrupted delivery", func() bool { return len(f.notices()) == 1 })
-			if !strings.Contains(f.notices()[0], "signal="+sigInterrupted) {
+			if !strings.Contains(f.notices()[0], "signal="+supervisequeue.SigInterrupted) {
 				t.Fatalf("expected normal interrupted fallback, got:\n%s", f.notices()[0])
 			}
 		})
@@ -430,7 +430,7 @@ func TestOutageWithoutRecoveryMetadataFallsBackToBoundedPath(t *testing.T) {
 		requireSupervisionEqual(t, len(f.notices()), 0, "expected 0 immediate notices while paused, got %d")
 		waitFor(t, "paused recovery digest delivered once Until passes", func() bool { return len(f.notices()) == 1 })
 		msg := entryLine(f.notices()[0])
-		failSupervisionIf(t, !strings.Contains(msg, "signal="+sigOutageRecovery) || !strings.Contains(msg, "coalesced 1 suppressed signal(s)"), "unexpected paused recovery digest:\n%s", msg)
+		failSupervisionIf(t, !strings.Contains(msg, "signal="+supervisequeue.SigOutageRecovery) || !strings.Contains(msg, "coalesced 1 suppressed signal(s)"), "unexpected paused recovery digest:\n%s", msg)
 	})
 
 	t.Run("ai PausedError with past Until falls back immediately", func(t *testing.T) {
@@ -479,7 +479,7 @@ func TestOutageHoldUsesGatewayRetryAtRecoveryMetadata(t *testing.T) {
 	}
 	waitFor(t, "gateway outage recovery digest", func() bool { return len(f.notices()) == 1 })
 	msg := entryLine(f.notices()[0])
-	failSupervisionIf(t, !strings.Contains(msg, "signal="+sigOutageRecovery) || !strings.Contains(msg, "coalesced 2 suppressed signal(s)"), "unexpected gateway recovery digest:\n%s", msg)
+	failSupervisionIf(t, !strings.Contains(msg, "signal="+supervisequeue.SigOutageRecovery) || !strings.Contains(msg, "coalesced 2 suppressed signal(s)"), "unexpected gateway recovery digest:\n%s", msg)
 }
 
 func TestOutageHoldPersistsAcrossRestartAndSeparatesPerTaskDigests(t *testing.T) {
@@ -583,7 +583,7 @@ func TestTaskInterruptedNotice(t *testing.T) {
 func TestTaskInterruptedNoticeMissingAgent(t *testing.T) {
 	s, f, _, todo := newOutageSupervisedService(t, newOutagePlanStore())
 	ctx := t.Context()
-	g := superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Machine: "mac", Session: todo.Agents[0].SessionID, At: time.Now()}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigInterrupted, Machine: "mac", Session: todo.Agents[0].SessionID, At: time.Now()}
 	f.mu.Lock()
 	f.devices = append(f.devices, Device{ID: "mac", Name: "Studio", Online: true, Reachable: true})
 	f.mu.Unlock()

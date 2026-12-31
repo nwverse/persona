@@ -333,13 +333,13 @@
 
 - A GitHub number or a saved PR reference is not proof of this task's delivery (#8248). Confirm numbered references through issue metadata, then distinguish an explicit task-owned final closeout PR artifact from ordinary links, documents, quotes and earlier turns. Never promote unproven reference history after removing an issue-as-PR record: a related, unmerged PR can create the same acceptance deadlock without returning 404. A completed non-PR closeout must explicitly say merge/deploy are not applicable before clearing a contaminated delivery; genuine explicit PRs still pass the merge/deployment gate. Do not treat missing evidence or a masked permission 404 as proof of absence. Persist correction before publishing it, and keep item-level misses out of unrelated PR checks' outage cooldown.
 
-- A presence window is not an owner-turn guarantee (#6394). The two-minute `ownerPresentFor` hold and the
-  five-minute `relayDecisionMax` cap let queued relayed/decision messages start new rounds behind the owner's back
+- A presence window is not an owner-turn guarantee (#6394). The two-minute `relay.Timing.Present` hold and the
+  five-minute `relay.Timing.Decision` cap let queued relayed/decision messages start new rounds behind the owner's back
   once the window expires, even while the owner is still waiting on their own round. Keep the ranked queue and the
-  presence window, but add an in-memory per-conversation gate armed when the owner speaks (`relayBook.ownerTurns`)
+  presence window, but add an in-memory per-conversation gate armed when the owner speaks (`relay.Ledger.ownerTurns`)
   that holds every rank until a session list shows the round stopped. Give it two safety releases — a short
-  `ownerTurnStartWait` when the round is never seen working (refused send, dropped conversation) and a hard
-  `ownerTurnMax` once seen working but never stopped — and make an expired gate return immediately rather than fall
+  `relay.Timing.Start` when the round is never seen working (refused send, dropped conversation) and a hard
+  `relay.Timing.MaxTurn` once seen working but never stopped — and make an expired gate return immediately rather than fall
   back onto the presence window, or the cap is not authoritative. The gate is memory-only on purpose: a restart
   degrades to the persisted presence window. Update the time-window tests by shortening the new limits in lockstep
   with the presence timers instead of waiting real minutes.
@@ -1379,7 +1379,7 @@ A session list pushed in that gap could drain the old one's queue into it (found
 conversation archived moments later and no longer the background supervisor, so its `task_review` of a main-chat task
 would be refused, and a message queued before a manager restart, whose signals were not in memory, would leave the queue
 as delivered instead of moving to the replacement. A check that a resource is free is only good while the lock it was read under is held:
-mark the conversation as being replaced under that same lock (`relayBook.replacing`), have every drain and every direct
+mark the conversation as being replaced under that same lock (`relay.Ledger.retiring`), have every drain and every direct
 delivery respect the mark (the direct ones queue), and clear it only where what waited has moved or the replacement
 failed, draining it again then (`TestNothingGoesIntoABackgroundSupervisorBeingReplaced`).
 
@@ -2309,3 +2309,20 @@ ended the chain. The next connection could start an attempt of the same chain in
   done. A newer message that came in between has already cancelled whatever it found, and does not look again.
 - To hold such a gap open in a test, keep a lock the second step needs, or act from the line it logs. No seam in the product
   is needed.
+
+## A retained input has a public conversation and a physical owner (#51723)
+
+A logical conversation's root `(machine, session)` never changes, but its active segment does. Three stores keep
+different keys: manager-kept records live in one session-keyed book and carry the machine that refused them, Agent-held
+rows live under the physical machine and native session, and logical queue rows are keyed by the public root. After a
+move, looking up either of the first two by the root id can miss the record; copying its stale machine into the
+`SessionView` also makes fleet decoration discard an otherwise correct bubble.
+
+- Resolve retained records through the logical segment index before merging them into a root, and keep the root's
+  `MachineID` on that view. If an old record names the public session but a machine no longer present in the segment
+  list, bind it only when that session id identifies exactly one live root; never guess between same-named roots.
+- Owner actions must update the book key that actually holds the message. A Retry sends to the currently `Active()`
+  physical segment, while Delete removes the stored copy and publishes so the derived `input_delivery_failed` block
+  clears after the last failure.
+- Merging segment copies is not permission to discard `waiting` records. Only a terminal failure with no logical
+  `reason` produces `input_delivery_failed`; ordinary `receipt_expired` queue rows keep their existing semantics.

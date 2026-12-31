@@ -60,7 +60,7 @@ func TestRuntimeAgentsOnly(t *testing.T) {
 	}
 
 	indexRows := func() {
-		list := h.shown("demo", m.sessions)
+		list := h.deletions().Shown("demo", m.sessions)
 		h.sessionsMu.Lock()
 		defer h.sessionsMu.Unlock()
 		h.indexSessionsLocked("demo", list, encodeSessions(list))
@@ -249,10 +249,10 @@ func TestRuntimeExactLookupFullRow(t *testing.T) {
 	m.mu.Lock()
 	m.sessions[0].Status = proto.StatusOffline
 	m.mu.Unlock()
-	h.deleted.mu.Lock()
-	h.deleted.loaded, h.deleted.m = true, map[string]time.Time{"demo/" + full.SessionID: time.Now().UTC()}
-	h.deleted.byMachine = notesByMachine(h.deleted.m)
-	h.deleted.mu.Unlock()
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	if err := h.deletions().Note(t.Context(), "demo", full.SessionID, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	h.sessionsChanged(m)
 	if page := runtimePage(t, h, q); page.Total != 0 || len(page.Sessions) != 0 {
 		t.Fatalf("deleted row exposed: %+v", page)
@@ -611,7 +611,7 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 	}
 	var ref sessionlist.Index
 	index := func() {
-		list := h.shown("demo", h.decorated(m))
+		list := h.deletions().Shown("demo", h.decorated(m))
 		enc := encodeSessions(list)
 		h.sessionsMu.Lock()
 		h.indexSessionsLocked("demo", list, enc)
@@ -805,10 +805,10 @@ func TestReindexKeptMatchesDecorated(t *testing.T) {
 	m := newMachine(h, MachineConfig{ID: "demo"})
 	h.machines, h.byID["demo"] = []*Machine{m}, m
 	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	h.deleted.mu.Lock()
-	h.deleted.loaded, h.deleted.m = true, map[string]time.Time{"demo/s03": base.Add(time.Hour)}
-	h.deleted.byMachine = notesByMachine(h.deleted.m)
-	h.deleted.mu.Unlock()
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	if err := h.deletions().Note(t.Context(), "demo", "s03", base.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
 	rows := func() []proto.Session {
 		var out []proto.Session
 		for i := range 8 {
@@ -862,7 +862,7 @@ func TestReindexKeptMatchesDecorated(t *testing.T) {
 	} {
 		before := [2]string{got.Revision(), ref.Revision()}
 		step.do()
-		list := h.shown("demo", h.decorated(m))
+		list := h.deletions().Shown("demo", h.decorated(m))
 		ref.Replace("demo", fullIndexItems("demo", list, encodeSessions(list)))
 		if a, b := got.Items(ids), ref.Items(ids); !reflect.DeepEqual(a, b) {
 			t.Fatalf("%s: the index differs from the full computation\nkept: %+v\nfull: %+v", step.name, a, b)

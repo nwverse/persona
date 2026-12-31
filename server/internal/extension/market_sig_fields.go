@@ -161,6 +161,7 @@ var catalogItemTypes = map[string]reflect.Type{
 	"web_surfaces":         reflect.TypeFor[WebSurfaceItem](),
 	"cloud_hosts":          reflect.TypeFor[CloudHostItem](),
 	"text_lookup":          reflect.TypeFor[TextLookupItem](),
+	"people_lookup":        reflect.TypeFor[PeopleLookupItem](),
 	"code_intelligence":    reflect.TypeFor[CodeIntelligenceItem](),
 	"terminal_sessions":    reflect.TypeFor[wire.TerminalSessionItem](),
 	"outbound":             reflect.TypeFor[wire.OutboundItem](),

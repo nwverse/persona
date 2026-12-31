@@ -692,10 +692,13 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setUrgentRelay},
 		s.offByDefaultBoolSetting("assistant.relay_no_interrupt_owner_turn", "assistant-settings_tool.change_relay_no_interrupt_owner_turn", getSet, func(v *Settings) **bool { return &v.RelayNoInterruptOwnerTurn }),
 		{Setting: settings.ManagerEntry(settings.RelayMaxHopsKey, getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.settings(ctx).relayHopLimit()), nil },
+			get: func(ctx context.Context) (string, error) {
+				profile := s.settings(ctx)
+				return fmt.Sprint(autonomy.EffectiveRelayMaxHops(profile.Permissions.SavedPolicy(), profile.RelayMaxHops)), nil
+			},
 			set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 				profile := s.settings(ctx)
-				prepared, err := settings.PrepareRelayMaxHops(raw, profile.RelayMaxHops, autonomy.RelayMaxHops(profile.Permissions.SavedPolicy(), relayMaxHops), s.store() != nil,
+				prepared, err := settings.PrepareRelayMaxHops(raw, profile.RelayMaxHops, autonomy.RelayMaxHops(profile.Permissions.SavedPolicy(), autonomy.DefaultRelayMaxHops), s.store() != nil,
 					func(profile *Settings) *int { return &profile.RelayMaxHops }, s.updatePreparedSetting, s.settingsChanged)
 				return s.preparedOwnChange(ctx, prepared), err
 			}},
@@ -1030,7 +1033,7 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 			return ctx, s.prefs.profile.PrepareBatchProfile(ctx, req, s.store, withProfileDigest, s.logf, errAssistantSettingsUnread)
 		},
 		func(ctx context.Context, action, key string, value json.RawMessage) error {
-			return s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: value})
+			return s.checkPersonaSettingLocation(ctx, call, personaSettingsInput{Action: action, Key: key, Value: assistantwire.RawPayload(value)})
 		},
 		func(ctx context.Context) (map[string]bool, map[string]settings.TrustHome, error) {
 			if s.store() == nil {
@@ -1164,7 +1167,7 @@ func (s *Service) managedSettingTool(ctx context.Context, call ToolCall, a perso
 		return fail(err)
 	}
 	if found {
-		text, err := s.ownSettingActionExact(ctx, call, setting, a.Action, a.Value, execution)
+		text, err := s.ownSettingActionExact(ctx, call, setting, a.Action, a.Value.Raw(), execution)
 		if err != nil {
 			return proto.TextResult(err.Error(), true), true
 		}
@@ -1341,7 +1344,7 @@ func (s *Service) setCapabilityPinning(ctx context.Context, raw json.RawMessage)
 	if before == after {
 		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-capabilities.pinning_unchanged")}, nil
 	}
-	undo := personaSettingsInput{Action: "set", Key: settings.CapabilityPinningKey, Value: reversibleSettingJSON(restore)}
+	undo := personaSettingsInput{Action: "set", Key: settings.CapabilityPinningKey, Value: assistantwire.RawPayload(reversibleSettingJSON(restore))}
 	apply := func(ctx context.Context) (string, error) {
 		p, err := s.fleet.telemetry.CommitPinEdit(ctx, edit, s.capabilitySensitivity, func() tooltelemetry.Catalog { return s.capabilityCatalog(ctx) })
 		if errors.Is(err, tooltelemetry.ErrPinsChanged) {

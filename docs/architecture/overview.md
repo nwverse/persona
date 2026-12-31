@@ -277,7 +277,7 @@ is not automatically served. Disabling a module retains its data.
 | Machine / node | [`node/`](../../server/internal/node/), [`link/`](../../server/internal/link/), [`nodeclient/`](../../server/internal/nodeclient/) |
 | Session hosting | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go); headless paths in [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
 | Agent engine | Node adapters above and [`integrations/`](../../integrations/); engine selection follows the [launcher contract](../integrations/launchers.md) |
-| Models / tools | [`node/launcherenv.go`](../../server/internal/node/launcherenv.go), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+| Models / tools | [`node/machineops/launchers/launcherenv.go`](../../server/internal/node/machineops/launchers/launcherenv.go), [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
 The hub transports/authenticates/routes; managers own business state and can run
 separately. Node RPC can use Persona Link or other supported paths. Containers
@@ -401,8 +401,8 @@ also deliver real values into an Agent environment.
 | Proposed responsibility | Existing source boundary to extend |
 | --- | --- |
 | Owning control-plane services | [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) |
-| Node and sandbox | [`node/managed.go`](../../server/internal/node/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
-| Scoped proxies and tool processes | [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+| Node and sandbox | [`node/machineops/launchers/managed.go`](../../server/internal/node/machineops/launchers/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
+| Scoped proxies and tool processes | [`node/larkgate/gate_proxy.go`](../../server/internal/node/larkgate/gate_proxy.go), [`node/assistant/mcp_mounts.go`](../../server/internal/node/assistant/mcp_mounts.go), [`mcpserver/`](../../server/internal/mcpserver/) |
 
 **Current:** the opt-in Agent sandbox masks selected secrets. Linux retains
 network, PID visibility, host HOME and development tools; macOS uses its documented
@@ -416,7 +416,7 @@ Sources: [Agent sandbox and limitations](../server/agent-sandbox.md),
 [command-gate proxy](../../server/internal/node/larkgate/gate_proxy.go),
 [secret handoff](../../server/internal/node/secgate/secrets/handoff.go),
 [channel credentials](../../server/internal/assistant/models/execution_channel_credentials.go)
-and [MCP configuration](../../server/internal/node/assistant_mcp.go).
+and [MCP configuration](../../server/internal/node/assistant/mcp_mounts.go).
 
 **[P]:** sign task-bound profiles for engine/model, MCP/tools, skills, pinned
 hooks, network targets, credential scopes and isolation level. Keep owner secrets

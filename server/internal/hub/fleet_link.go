@@ -64,6 +64,13 @@ func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.Int
 }
 
 func init() {
+	handleTypedBus(assistantwire.FleetSessionsPageMethod, "fleet.sessions_page: ", func(h *Hub, _ context.Context, c *busConn, page assistantwire.FleetSessionsPage) (ack assistantwire.FleetSessionsProgress, err error) {
+		err = errBusOffline
+		h.withOwnedFleetMachine(c, page.MachineID, func(m *Machine, epoch *byte) {
+			ack, err = m.fleetList.Page(epoch, c.managerID(), page, h.fleetPublisher(c, m, epoch))
+		})
+		return ack, err
+	})
 	handleBusEvent(assistantwire.EventFleetSessions, (*Hub).busFleetSessions)
 	handleBusEvent(assistantwire.EventFleetSessionsPatch, (*Hub).busFleetSessionsPatch)
 	handleBusEvent(assistantwire.EventFleetArchived, (*Hub).busFleetArchived)
@@ -331,11 +338,6 @@ func (h *Hub) fleetLiveOf() (FleetState, FleetStats, string) {
 	return live.State, live.Stats, from
 }
 
-// cardAnswerGrace is how much longer than a card's expiry the hub waits for the manager's answer about it. The manager
-// ends an expired card itself and records how it ended; its answer should not lose to the hub's deadline over a slow
-// write or two clocks a little apart.
-const cardAnswerGrace = 30 * time.Second
-
 // callAssistantAsIs uses the caller's deadline, if any, for a typed assistant call.
 func callAssistantAsIs[P, R any](ctx context.Context, a assistantRemote, method buswire.Method[P, R], params P) (R, error) {
 	caller := managerBusCaller{id: a.to(ctx), call: a.h.callBusAsIs}
@@ -348,7 +350,7 @@ func callAssistantAsIs[P, R any](ctx context.Context, a assistantRemote, method 
 // nothing can be asked: a dismiss.
 //
 // The hub waits as long as the card lives, not callBus's two minutes, which withdrew a card good for fifteen (#5907):
-// until its expiry and cardAnswerGrace more, or, with no expiry given, for the manager's own wait for a card (its
+// until its expiry and httpauth.CardAnswerGrace more, or, with no expiry given, for the manager's own wait for a card (its
 // manager.json hook_timeout_minutes). When the hub stops first (its caller went away, the grace ran out), the manager
 // withdraws the card (serveBus's Cancels).
 func (h *Hub) waitInteraction(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
@@ -357,7 +359,7 @@ func (h *Hub) waitInteraction(ctx context.Context, ix proto.Interaction) (proto.
 	}
 	if !ix.ExpiresAt.IsZero() {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, ix.ExpiresAt.Add(cardAnswerGrace))
+		ctx, cancel = context.WithDeadline(ctx, ix.ExpiresAt.Add(httpauth.CardAnswerGrace))
 		defer cancel()
 	}
 	r, err := callAssistantAsIs(ctx, h.asstOf(h.machineOwner(ix.MachineID)), assistantwire.FleetAskMethod,
@@ -775,7 +777,7 @@ func (h *Hub) deletedSessionsRetry(id string) {
 func (h *Hub) deletedSessionsEvent() (assistantwire.FleetDeletedSessions, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	snap, ok := h.deletedSnapshot(ctx)
+	snap, ok := h.deletions().Snapshot(ctx)
 	if !ok {
 		return assistantwire.FleetDeletedSessions{}, false
 	}

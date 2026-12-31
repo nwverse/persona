@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -313,9 +314,9 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 		}
 		heldAt, _ := cardbooktest.RungHeld(t, &e.s.fleet.cards, ix.ID)
 
-		wake := cardWake{
+		wake := relay.CardWake{
 			To: "lead1",
-			Msg: relayMsg{
+			Msg: relay.Message{
 				Card:       ix.ID,
 				CardRouted: true,
 				At:         heldAt,
@@ -657,7 +658,7 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			Ix:    routedIx,
 			Route: cardbooktest.HeldBy(e.todo.ID, "server", []string{"server"}, []string{"conv1"}, now),
 		})
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: routedIx.ID})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs", Card: routedIx.ID})
 
 		// 2. Unrouted internal permission found via newestTaskCard (empty msg.Card): must hand to reviewer, not push.
 		internalIx := proto.Interaction{
@@ -666,14 +667,14 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			CreatedAt: now.Add(time.Second), ExpiresAt: now.Add(time.Hour),
 		}
 		pendCard(e.s, cardbooktest.Card{Ix: internalIx})
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs"})
 		e.noticeWith("conv1", "interaction_id="+internalIx.ID)
 
 		// A newer internal question nobody reviewed waits in the app: it never rings, and does not hide the card below.
 		unreviewed := proto.Interaction{ID: "ix_quiet_unreviewed", MachineID: "mac", SessionID: "worker-2", Kind: proto.IxQuestion, ToolName: "ask_user",
 			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`), CreatedAt: now.Add(3 * time.Second), ExpiresAt: now.Add(time.Hour)}
 		pendCard(e.s, cardbooktest.Card{Ix: unreviewed})
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: unreviewed.ID})
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs", Card: unreviewed.ID})
 
 		// 3. Genuine six-class outward permission on quiet task still pushes classified when notice refused.
 		outwardIx := proto.Interaction{
@@ -682,7 +683,7 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 			CreatedAt: now.Add(2 * time.Second), ExpiresAt: now.Add(time.Hour),
 		}
 		pendCard(e.s, cardbooktest.Card{Ix: outwardIx})
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"}) // an older manager's notice: no card named
+		e.s.quietNoticeRefused(context.Background(), relay.Message{From: e.todo.ID, State: "needs"}) // an older manager's notice: no card named
 		waitFor(t, "quiet refused outward permission pushed", func() bool { return e.pushesOf(outwardIx.ID) == 1 })
 		waitFor(t, "quiet refused outward recorded as outbound_write", func() bool {
 			return cardsToday(t, e.s)[cardOutboundWrite].N == 1

@@ -3,6 +3,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = "web/src/views/ConversationActions.tsx"
 PUBLISHER = "server/internal/extmgr/builtin_ui.go"
 MANIFEST = "integrations/example/persona-extension.json"
-CACHE_MONITOR = "server/extensions/cache-monitor/manifest.json"
+CACHE_MONITOR = "extensions/cache-monitor/persona-extension.json"
+LEGACY_CACHE_MONITOR = "server/extensions/cache-monitor/manifest.json"
 CATALOG = parity.CATALOG
 
 
@@ -45,6 +47,22 @@ def find_catalog_entry(doc, region_id, entry_id):
                 if entry["id"] == entry_id:
                     return region, entry
     raise KeyError((region_id, entry_id))
+
+
+def pin_sidebar_badge(swift):
+    badge = "core/navigation.conversation-row-direction-badge"
+    enums = parity.blocks(r"\benum\s+\w+[^{]*\{", ratchet.source_without_comments(swift))
+    # Count declarations before swift_cases merges duplicate case names.
+    case = re.compile(r'\bcase\s+\w+\s*=\s*"' + re.escape(badge) + '"')
+    owners = [(match, body) for match, body in enums for _ in case.finditer(body)]
+    if len(owners) != 1:
+        raise ValueError(f"Expected one case for {badge}, found {len(owners)}")
+    match, body = owners[0]
+    default = "var defaultVisibility: UIPlacementVisibility { .hidden }"
+    if body.count(default) != 1:
+        raise ValueError(f"Expected one hidden default for {badge}")
+    start = match.end() + body.index(default)
+    return swift[:start] + default.replace(".hidden", ".pinned") + swift[start + len(default):]
 
 
 class GuardTests(unittest.TestCase):
@@ -631,10 +649,12 @@ class GuardTests(unittest.TestCase):
                 self.assertTrue(any(scope in problem and entry in problem for problem in problems), problems)
 
     def test_web_entry_comments_do_not_hide_the_next_declaration(self):
-        path = "web/src/views/tasks/tasks-direction-okr-placements.ts"
+        # The direction-okr collection entry was retired with PR A; exercise the same
+        # comment-before-declaration parse guard on another hidden Web entry (panorama).
+        path = "web/src/views/tasks/tasks-board-toolbar-placements.ts"
         source = (ROOT / path).read_text(encoding="utf-8")
-        entry = "module/task-workspace/direction-okr-collection"
-        target = "    [TASKS_DIRECTION_OKR_COLLECTION]:"
+        entry = "module/task-workspace/panorama"
+        target = "    [TASKS_PANORAMA]:"
         self.assertEqual(source.count(target), 1)
         commented = source.replace(
             target,
@@ -645,10 +665,13 @@ class GuardTests(unittest.TestCase):
         self.assertIn((entry, "hidden"),
                       [(entry_id, default.default_visibility)
                        for region, entry_id, default in declarations
-                       if region == "core/tasks.direction-okr"])
+                       if region == "core/tasks.board-toolbar"])
 
-        changed = commented.replace('"hidden" as UIPlacementVisibility',
-                                    '"pinned" as UIPlacementVisibility')
+        changed = commented.replace(
+            '[TASKS_PANORAMA]: { defaultVisibility: "hidden" as UIPlacementVisibility }',
+            '[TASKS_PANORAMA]: { defaultVisibility: "pinned" as UIPlacementVisibility }',
+            1,
+        )
         sources = {p: (ROOT / p).read_text(encoding="utf-8") for p in ratchet.parity_paths(ROOT)}
         problems = ratchet.parity_failures({**sources, path: changed})
         self.assertTrue(any(entry in problem and "pinned" in problem for problem in problems), problems)
@@ -801,15 +824,33 @@ class GuardTests(unittest.TestCase):
                 'web("core/navigation.conversation-row-direction-badge", hidden)',
                 'hostedPlacement("core/navigation.conversation-row-direction-badge", hidden, "web", "ios", "macos")')
         self.assertEqual(problems(swift), [])
-        for declaration, before, after, entry in (
-            (override, "pinned", "hidden", "agents.directory-search"),
-            ("public var defaultVisibility: UIPlacementVisibility { .hidden }\n    public var isHostedOnMac: Bool { true }",
-             "hidden", "pinned", "conversation-row-direction-badge"),
+        hidden_override = swift.replace(override, override.replace(".pinned", ".hidden"), 1)
+        for mutated, before, after, entry in (
+            (hidden_override, "pinned", "hidden", "agents.directory-search"),
+            (pin_sidebar_badge(swift), "hidden", "pinned", "conversation-row-direction-badge"),
         ):
             with self.subTest(entry=entry):
-                drift = problems(swift.replace(declaration, declaration.replace(before, after), 1))
+                drift = problems(mutated)
                 message = f"{entry} releases {before} but the client defaults to {after}"
                 self.assertTrue(any("macos:regular" in p and message in p for p in drift), drift)
+
+    def test_sidebar_badge_mutation_requires_one_target(self):
+        badge = '''enum Sidebar: String, SecondaryPlacementAction {
+    case directionBadge = "core/navigation.conversation-row-direction-badge"
+    public var defaultVisibility: UIPlacementVisibility { .hidden }
+    public var isHostedOnMac: Bool { true }
+}
+'''
+        earlier = badge.replace("Sidebar", "Earlier").replace("conversation-row-direction-badge", "other")
+        self.assertEqual(pin_sidebar_badge(earlier + badge), earlier + badge.replace(".hidden", ".pinned"))
+        action = '    case directionBadge = "core/navigation.conversation-row-direction-badge"\n'
+        duplicate = badge.replace(action, action * 2)
+        for source in (earlier, badge + badge.replace("Sidebar", "Duplicate"), duplicate,
+                       badge.replace(action, action + action.replace("directionBadge", "copy"))):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, "Expected one case"):
+                pin_sidebar_badge(source)
+        with self.assertRaisesRegex(ValueError, "Expected one hidden default"):
+            pin_sidebar_badge(earlier + badge.replace(".hidden", ".more"))
 
     def test_native_secondary_registry_and_web_runtime_bindings_are_checked(self):
         self.replace(parity.APPLE_SECONDARY, 'self == .search || self == .filters', 'self == .search')
@@ -946,6 +987,18 @@ class GuardTests(unittest.TestCase):
                 code, out = self.run_guard()
                 self.assertNotEqual(code, 0)
                 self.assertIn(f"overview_card/cache-monitor/{expected}", out)
+
+    def test_legacy_cache_monitor_copy_is_accepted_while_present_and_removable(self):
+        self.write(LEGACY_CACHE_MONITOR, (ROOT / CACHE_MONITOR).read_text(encoding="utf-8"))
+        self.git("init", "-qb", "main")
+        base = self.commit("Keep both canonical and legacy cache-monitor manifests")
+        code, out = self.run_guard()
+        self.assertEqual(code, 0, out)
+        (self.root / LEGACY_CACHE_MONITOR).unlink()
+        code, out = self.run_guard()
+        self.assertEqual(code, 0, out)
+        failures, _, _ = changed_ratchets.check(self.root, base, self.commit("Retire legacy server/extensions/cache-monitor"))
+        self.assertEqual(failures, [])
 
     def test_shipped_manifest_cards_and_grouped_navigation_are_visible(self):
         self.git("init", "-qb", "main")

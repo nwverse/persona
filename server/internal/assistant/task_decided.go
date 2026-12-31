@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
@@ -83,11 +84,11 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 		if err != nil {
 			return "", err
 		}
-		if quote == nil || quoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
+		if quote == nil || relayfold.QuoteExcerpt(quote.Text, oneLine(a.Said)) == "" {
 			return "", errors.New("said must quote the owner's verified message")
 		}
 		s.keepQuote(ctx, self, *quote)
-		proof.SourceMessage = ownerChatDecisionPrefix + quoteReference(quote)
+		proof.SourceMessage = ownerChatDecisionPrefix + quote.Reference()
 	}
 	ctx = context.WithValue(ctx, ownerChatDecisionContextKey{}, proof)
 	// The decision it answers: a recurring check's goes to the supervisor, not the Agent (checkDecided), and the reply

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -38,13 +39,6 @@ import (
 //
 // The clock: a brief past max(expect_minutes × 3, a day) since it was handed out (or since its latest scope change)
 // with no end raises one overdue signal to its supervisor, recorded in the log; a scope change starts the clock again.
-
-// sigOverdue: the task's brief passed its clock with no end (briefClock).
-const sigOverdue = "overdue"
-
-// sigEstimateDue: an explicit expect_minutes checkpoint reached 1x, or an automatic (learned / system_default)
-// estimate reached its bounded high-floor overrun checkpoint (briefClock, briefs.TaskBrief.EstimateCheckpointAt).
-const sigEstimateDue = "estimate_due"
 
 const (
 	briefCompletionReport = "report_to_supervisor"
@@ -674,14 +668,14 @@ func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) 
 		return
 	}
 	if key, minutes, due := brief.EstimateDueAtNow(now); due && s.estimateDueCurrent(t, brief, key, false) {
-		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
+		s.signalAgain(ctx, supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
 	}
 }
 
 // estimateDueTold persists accepted delivery for every supervisor route (conversation, direct leader, resumed leader).
-func (s *Service) estimateDueTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) estimateDueTold(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigEstimateDue {
+		if g.Kind != supervisequeue.SigEstimateDue {
 			continue
 		}
 		brief, ok := s.tbriefs.OfTodo(s, g.Todo)
@@ -707,7 +701,7 @@ func (s *Service) clearEstimateDue(todoID string) {
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	delete(b.pending, todoID+"|"+sigEstimateDue)
+	delete(b.pending, todoID+"|"+supervisequeue.SigEstimateDue)
 	b.mu.Unlock()
 }
 
@@ -716,8 +710,8 @@ func (s *Service) clearOverdue(todoID string) {
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
-	delete(b.pending, todoID+"|"+sigOverdue)
-	s.forgetSupervisePending(todoID + "|" + sigOverdue)
+	delete(b.pending, todoID+"|"+supervisequeue.SigOverdue)
+	s.forgetSupervisePending(todoID + "|" + supervisequeue.SigOverdue)
 	b.mu.Unlock()
 	s.clearEstimateDue(todoID)
 }
@@ -751,7 +745,7 @@ func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 		return
 	}
 	s.todosChanged(ctx)
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigOverdue, Key: brief.ID + "@" + clock.UTC().Format(time.RFC3339),
+	s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigOverdue, Key: brief.ID + "@" + clock.UTC().Format(time.RFC3339),
 		Minutes: int(now.Sub(clock).Minutes()), At: now})
 }
 

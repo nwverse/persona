@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestBookNoteClosedAndPersonaID(t *testing.T) {
@@ -424,6 +425,85 @@ func TestBookAndClosedRowBotMarks(t *testing.T) {
 	}
 	if row := ClosedRow(mustEntry(t, reloaded, "plain-1")); row.Bot != nil {
 		t.Fatalf("reloaded non-bot row carried bot: %+v", row.Bot)
+	}
+}
+
+// That a chat was seen to be nobody's stands, as whose chat it is does, also when the bots are not read. A bot that it is seen to be of ends
+// it for good. The first word of it is written with the next Flush, however short the last was ago: the manager is told to ask then.
+func TestBookNotesNobodysChats(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chats.json")
+	b, now := OpenBook(path), time.Unix(1_700_000_000, 0)
+	written := func() bool { e, _ := OpenBook(path).Entry("chat"); return e.Nobodys }
+	chat := Entry{Orca: "chat", Agent: "codex", Cwd: "/work/site"}
+	note := func(nobodys bool, bot, name string) Entry {
+		now = now.Add(time.Second)
+		e := chat
+		e.Nobodys, e.BotID, e.Bot = nobodys, orcawire.BotID(bot), name
+		e = b.Note(e, now)
+		b.Flush(now, false)
+		return e
+	}
+	if e := note(false, "", ""); e.Nobodys {
+		t.Errorf("one that nothing is known of: %+v", e)
+	}
+	b.Flush(now, true)
+	if e := note(true, "", ""); !e.Nobodys || !written() {
+		t.Errorf("seen to be nobody's: %+v, written %t", e, written())
+	}
+	if e := note(false, "", ""); !e.Nobodys {
+		t.Errorf("while the bots are not read: %+v", e)
+	}
+	chat.OwnershipChecked = true
+	if e := note(false, "", ""); e.Nobodys || written() {
+		t.Errorf("uncertain after a fresh check: %+v", e)
+	}
+	if e := note(true, "", ""); !e.Nobodys || !written() {
+		t.Errorf("confirmed again: %+v", e)
+	}
+	if e := note(true, "", "Helper"); e.Nobodys || written() {
+		t.Errorf("in a bot's workspace: %+v", e)
+	}
+	if e := note(true, "b1", "Helper"); e.Nobodys {
+		t.Errorf("a bot's: %+v", e)
+	}
+	if e := mustEntry(t, OpenBook(path), "chat"); e.BotID != "b1" || e.Nobodys {
+		t.Errorf("manager read before the new ownership was flushed: %+v", e)
+	}
+	if e := note(true, "", ""); e.Nobodys || e.BotID != "b1" {
+		t.Errorf("once a bot's: %+v", e)
+	}
+}
+
+// A chat that was seen to be nobody's is a bot's once Orca has it among the bot's, also when it is not open any more. Orca's lists make no
+// other chat of the book another.
+func TestABotIsGivenAChat(t *testing.T) {
+	path, now := filepath.Join(t.TempDir(), "chats.json"), time.Unix(1_700_000_000, 0)
+	b := OpenBook(path)
+	for _, e := range []Entry{{Orca: "nobodys", Nobodys: true}, {Orca: "stays", Nobodys: true}, {Orca: "unsaid"}, {Orca: "of-second", BotID: "b2", Bot: "Second"}} {
+		e.Agent, e.Cwd = "codex", "/work/site"
+		b.Note(e, now)
+	}
+	b.Flush(now, true)
+	chats := map[string]proto.BotRef{"nobodys": {ID: "b1", Name: "Helper"}, "unsaid": {ID: "b1", Name: "Helper"}, "of-second": {ID: "b1", Name: "Helper"}, "not-listed": {ID: "b1"}}
+	b.Flush(time.Now(), true) // just now: the word of it is not to wait
+	told := 0
+	tell := func() {
+		if told++; told == 1 && mustEntry(t, OpenBook(path), "nobodys").Nobodys {
+			t.Error("the manager is told before it is written")
+		}
+	}
+	for i, step := range []struct {
+		chats map[string]proto.BotRef
+		told  int
+	}{{map[string]proto.BotRef{}, 0}, {chats, 1}, {chats, 1}, {nil, 2}} {
+		if b.OfBots(step.chats, tell); told != step.told {
+			t.Errorf("step %d: the manager is told %d times, want %d", i, told, step.told)
+		}
+	}
+	for orca, want := range map[string]Entry{"nobodys": {BotID: "b1", Bot: "Helper"}, "stays": {Nobodys: true}, "unsaid": {}, "of-second": {BotID: "b2", Bot: "Second"}} {
+		if e := mustEntry(t, OpenBook(path), orca); e.BotID != want.BotID || e.Bot != want.Bot || e.Nobodys != want.Nobodys || e.Seen != now.UnixMilli() {
+			t.Errorf("%s: %+v, want %+v", orca, e, want)
+		}
 	}
 }
 

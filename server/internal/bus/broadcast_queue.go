@@ -310,7 +310,7 @@ func BroadcastCoalesceKey(typ string, canonical []byte) string {
 		"health_intake", "health_strength", "health_items", "saved_agent_searches",
 		"workspace_board", "workspace_board_settings", "assistant_labs_seen", "model_profile",
 		"resources", "agents.prefs", "agents.triage", "mail_accounts",
-		"text_lookup_changed", "code_intelligence_changed", "inbox":
+		"text_lookup_changed", "people_lookup_changed", "code_intelligence_changed", "inbox":
 		return typ
 	case "assistant_message_reactions", "assistant_settings", "assistant_tray", "conversation_topics", "timeline_highlights", "direction_offer",
 		"assistant_view", "assistant_view_block", "assistant_view_action", "task_plan", "file_transfer",

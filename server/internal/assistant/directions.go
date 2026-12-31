@@ -138,6 +138,7 @@ func (e leaderEvents) LeaderChanged(ev assistantwire.LeaderChangedEvent) {
 // directionsSync compares the leaders with their records and tells the extensions what changed (Owner.Sync).
 func (s *Service) directionsSync(ctx context.Context) {
 	s.directions().Began()
+	s.reconcileDirectionProjects(ctx)
 	if !s.todosLoaded() {
 		return // the projects come from the todos: the next publish after they load compares again
 	}
@@ -190,6 +191,48 @@ func (s *Service) directionsSync(ctx context.Context) {
 	}
 	if changed {
 		go s.publish(context.WithoutCancel(ctx)) // the snapshot carries the records (SessionView.Direction)
+	}
+}
+
+// reconcileDirectionProjects converges the conversation-project book with direction records for rows written before
+// they were synchronized (#32649): an explicit book binding wins and marks the record explicit; an owner-filed project
+// the book lacks is backfilled into it. The hub's task-majority inference is never copied into the book.
+func (s *Service) reconcileDirectionProjects(ctx context.Context) {
+	host := convProjectHost{s}
+	book := map[string]string{}
+	if err := s.convProjects.Each(ctx, host.Store(), func(id, _, project string) {
+		book[id] = project
+	}); err != nil {
+		s.logf("read conversation projects: %v", err)
+		return
+	}
+	records, loaded := s.directions().All(ctx)
+	if !loaded {
+		return
+	}
+	now := time.Now().UTC()
+	for id, d := range records {
+		if d.Outside != nil {
+			continue // outside directions have no Persona conversation the book keys
+		}
+		if slug, ok := book[id]; ok {
+			if d.Project != slug || !d.ProjectExplicit {
+				if _, err := s.directions().SetProject(ctx, id, slug); err != nil && !errors.Is(err, directionowner.ErrNoDirection) {
+					s.logf("reconcile direction project %s: %v", id, err)
+				}
+			}
+			continue
+		}
+		if d.Project == "" || d.By != directionowner.ByUser {
+			continue
+		}
+		machine := d.MachineID
+		if machine == "" {
+			machine = s.directionMachineNow(ctx, id)
+		}
+		if _, err := s.convProjects.Set(ctx, host.Store(), machine, id, d.Project, titleByUser, now); err != nil {
+			s.logf("backfill conversation project for %s: %v", id, err)
+		}
 	}
 }
 

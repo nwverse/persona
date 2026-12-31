@@ -443,7 +443,7 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 // did not reach the Agent, or was not seen to (cause: why).
 func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice string, cause error, hasImages ...bool) bool {
 	l := s.botLang(ctx)
-	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
+	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
 		Detail: i18n.T(l, agentdelivery.HandoffText(cause), i18n.Args{"decision": clip(oneLine(choice), 200), "error": decisionNotDeliveredReason(cause, l)})}
 	if len(hasImages) > 0 && hasImages[0] {
 		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(askedAt)
@@ -454,15 +454,15 @@ func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedA
 }
 
 // queueHandoff reports that the supervisor was told of g, will be told of it, also after a restart, or is not to be.
-func (s *Service) queueHandoff(ctx context.Context, g superviseSignal) bool {
+func (s *Service) queueHandoff(ctx context.Context, g supervisequeue.Signal) bool {
 	return s.handoffSuppressedOrTold(ctx, g) || s.signalReplacing(nil, g) ||
-		s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) || s.handoffSuppressedOrTold(ctx, g)
+		s.store() != nil && s.supervisePendingDurably([]supervisequeue.Signal{g}) || s.handoffSuppressedOrTold(ctx, g)
 }
 
 // withdrawDecisionHandoff takes back an unconfirmed answer handed to the supervisor: its Agent has it after all. One
 // the supervisor was told of already is followed by a word saying so. False: it could not be saved, try again later.
 func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedAt time.Time, choice string) bool {
-	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
+	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
 	if !s.handoffSuppressedOrTold(ctx, g) {
 		return s.retractSuperviseSignal(g)
 	}
@@ -471,14 +471,14 @@ func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedA
 	return s.queueHandoff(ctx, g)
 }
 
-func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {
+func (s *Service) handoffSuppressedOrTold(ctx context.Context, g supervisequeue.Signal) bool {
 	t, known := s.todoNow(g.Todo)
 	if !s.supervisionAllowed(ctx, g) || known && s.reporterStopped(ctx, t.Origin) {
 		return true
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	told := b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key
+	told := b.sent[g.ID()] == g.Key || b.taken[g.ID()] == g.Key
 	b.mu.Unlock()
 	if told {
 		return true

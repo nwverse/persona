@@ -161,8 +161,12 @@ func checkShortcut(s ShortcutItem) error {
 		if s.UI != "" || len(s.Params) > 0 {
 			return fmt.Errorf("shortcut %s: a quick action has no page or legacy params", s.ID)
 		}
-		if !slices.Contains(wire.QuickInputKinds, q.InputKind) {
-			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(wire.QuickInputKinds, ", "))
+		if !q.InputKind.Valid() {
+			kinds := make([]string, len(wire.QuickInputKinds))
+			for i, k := range wire.QuickInputKinds {
+				kinds[i] = string(k)
+			}
+			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(kinds, ", "))
 		}
 		if q.Audience != wire.QuickAudienceFull && q.Audience != wire.QuickAudienceAnswer {
 			return fmt.Errorf("shortcut %s: quick audience is full or answer", s.ID)
@@ -1126,6 +1130,16 @@ var Points = map[string]Point{
 		}
 		return id, nil
 	}},
+	// people_lookup: a provider that resolves exact person identifiers in message text into inline person pills
+	// and profile cards (people_lookup.resolve / card, people_lookup.schema.json; docs/extensions/extensions.md
+	// "Looking up people").
+	"people_lookup": {Name: "people_lookup", Namespace: "people_lookup", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a PeopleLookupItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkPeopleLookup(a)
+	}},
 	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
 	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
 	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").
@@ -1245,7 +1259,7 @@ var Points = map[string]Point{
 		if err := strict(raw, &item); err != nil {
 			return "", err
 		}
-		id := item.ID
+		id := string(item.ID)
 		if !idPattern.MatchString(id) {
 			return id, fmt.Errorf("outbound id %q: 1-32 chars of a-z0-9_- starting with a letter or digit", id)
 		}

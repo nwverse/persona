@@ -2,7 +2,7 @@
   "feishu-oncall": {
     "en": {
       "name": "Feishu On-Call",
-      "description": "Route Feishu incidents to Persona, review evidence and deliver follow-up cards.",
+      "description": "Triage alerts and requests that mention the bot in Feishu groups. Track each incident and share findings and key evidence in a card in the original chat.",
       "tags": [
         "Feishu",
         "On-call",
@@ -11,7 +11,7 @@
     },
     "ja": {
       "name": "Feishu オンコール",
-      "description": "Feishu のアラートを Persona に送り、調査結果を確認してカードで返信します。",
+      "description": "Feishu グループのアラートやボット宛てのメンションを受け取り、問題ごとに調査の進捗を追跡します。調査結果と主な根拠は元のグループにカードで共有できます。",
       "tags": [
         "Feishu",
         "オンコール",
@@ -21,16 +21,16 @@
   },
   "rsi-collect": {
     "en": {
-      "name": "RSI Collect",
-      "description": "Archive troubleshooting logs from selected group chats after redacting credentials.",
+      "name": "Trace Collector",
+      "description": "Collect troubleshooting traces from selected group chats, including messages and tool calls. Redact detected credentials and archive traces on demand or on a schedule for later review.",
       "tags": [
         "Troubleshooting",
         "Archives"
       ]
     },
     "ja": {
-      "name": "RSI Collect",
-      "description": "選択したグループチャットの調査ログから認証情報を除いてアーカイブします。",
+      "name": "トレース収集ツール",
+      "description": "指定したグループの会話やツール呼び出しなど、調査の記録を収集します。検出した認証情報をマスクし、振り返りのために手動または定期的に保存できます。",
       "tags": [
         "トラブルシューティング",
         "アーカイブ"

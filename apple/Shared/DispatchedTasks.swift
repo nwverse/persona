@@ -22,6 +22,8 @@ nonisolated enum DispatchedTasks {
         var conversation: String? = nil
         /// The Agent this card opens. Empty while the card still stands for the task.
         var machineID: String? = nil
+        /// The computer a started plan targeted before its Agent session arrived.
+        var plannedMachine: String? = nil
         var sessionID: String? = nil
         /// The Agent row's title, used until the session has one of its own.
         var agentTitle: String? = nil
@@ -277,11 +279,13 @@ nonisolated enum DispatchedTasks {
                                  coveredTodoURL: parsed.url)
                 }
                 let preset = task.resolved == nil ? task.dispatch?.tier : task.resolved?.preset
+                let plannedMachine = nonBlank(task.machine).flatMap { $0.lowercased() == "auto" ? nil : $0 }
                 let run = planRun(of: task, in: plan, since: item.at, plans: plans, known: { titleOf($0) != nil }, madeBy: madeBy)
                 return Entry(id: "plan:\(plan.id):\(index)", todoID: run.todoID,
                              title: run.todoID.flatMap(titleOf) ?? task.title,
                              wake: task.continues?.isEmpty == false ? "continuation" : nil,
                              error: task.error, placementWait: task.placementWait, quotaNote: task.error == nil ? task.dispatch?.quotaNote : nil, conversation: item.conversation,
+                             plannedMachine: plannedMachine,
                              role: roleName(preset: preset, displayName: task.resolved?.presetDisplayName),
                              agent: reportedAgent(task.resolved?.agent) ?? reportedAgent(task.resolved?.runtime),
                              launcher: nonBlank(task.resolved?.launcher) ?? nonBlank(task.dispatch?.launcher) ?? nonBlank(task.launcher),

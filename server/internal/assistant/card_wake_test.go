@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -48,7 +49,7 @@ func TestCardWakeOwnerAnswerRetriesThenNeedsYou(t *testing.T) {
 
 	e.f.setItems(cardWakeInput(first), placeholder, cardWakeInput(retry), placeholder)
 	e.s.assistantTurnSettled(ctx, "server", "conv1")
-	e.s.recoverCardWakes(ctx, "server", sess)
+	e.s.recoverCardWakes(ctx, "server", sess, false)
 	id := "todo_ask_followup_" + ix.ID
 	if _, ok := e.s.todoAsks(ctx)[id]; !ok {
 		t.Fatalf("review of the unhandled answer is missing from Needs you: %s", id)
@@ -128,9 +129,8 @@ func TestCardWakeOwnerAnswerTextConfirmationDoesNotRetryOrEscalate(t *testing.T)
 			if _, ok := e.s.todoAsks(ctx)[id]; ok {
 				t.Fatalf("text confirmation unexpectedly escalated to Needs you: %s", id)
 			}
-			e.s.relays.mu.Lock()
-			wake := e.s.relays.st.CardWakes[firstID]
-			e.s.relays.mu.Unlock()
+			rs := relayNow(t, e.s)
+			wake := rs.CardWakes[firstID]
 			if !wake.Done {
 				t.Fatal("text confirmation did not retire the card wake")
 			}
@@ -184,14 +184,14 @@ func TestCardWakeOwnerAnswerNoOutputRetriesAndEscalatesWithContext(t *testing.T)
 		TurnErrorKind: proto.TurnErrorNoOutput,
 	}
 	e.f.setItems(cardWakeInput(first))
-	e.s.recoverCardWakes(ctx, "server", silentSess)
+	e.s.recoverCardWakes(ctx, "server", silentSess, false)
 	retry := e.noticeIn("lead1", "previous turn left this card unhandled")
 	if !strings.Contains(retry, "Add it") || prompts.RelayMessageID(retry) != firstID+"-retry" {
 		t.Fatalf("retry lost the answer or its distinct delivery ID: %s", retry)
 	}
 
 	e.f.setItems(cardWakeInput(first), cardWakeInput(retry))
-	e.s.recoverCardWakes(ctx, "server", silentSess)
+	e.s.recoverCardWakes(ctx, "server", silentSess, false)
 	if got := len(e.f.noticesTo("lead1")); got != 2 {
 		t.Fatalf("got %d wakeups, want original plus one retry", got)
 	}
@@ -250,19 +250,18 @@ func TestCardWakeSupervisorRetriesThenReleasesPendingCard(t *testing.T) {
 			ix := askPermission("ix_pending_reviewer", "standalone-agent")
 			if kind == proto.IxQuestion {
 				ix = askQuestion(ix.ID, ix.SessionID)
-				ix.ToolName = "ask_user"
+				ix.ToolName, ix.ToolInput = "ask_user", []byte(`{"decision_scope":"internal"}`)
 			}
 			e.leaveCardUnhandled(ix, "conv1", "interaction_id="+ix.ID)
 			waitFor(t, "original card visible and answerable", func() bool {
 				v, ok := e.s.fleet.cards.View(ix.ID)
 				return ok && !v.Routed() && v.Told() && !v.Ix().Delegating
 			})
-			if e.pushesOf(ix.ID) != 0 || e.lastShown(ix.ID).Delegating {
-				t.Fatal("the original card must be answerable in the app without an external push")
+			shown := e.lastShown(ix.ID)
+			if e.pushesOf(ix.ID) != 0 || shown.Delegating || kind == proto.IxQuestion && (shown.Delegate == nil || shown.Delegate.Reason == "") {
+				t.Errorf("released: delegating=%t delegate=%+v pushes=%d", shown.Delegating, shown.Delegate, e.pushesOf(ix.ID))
 			}
-			if got := len(e.f.noticesTo("conv1")); got != 2 {
-				t.Fatalf("got %d wakeups, want original plus one retry", got)
-			}
+			requireSupervisionEqual(t, len(e.f.noticesTo("conv1")), 2, "got %d wakeups, want original plus one retry")
 		})
 	}
 }
@@ -270,7 +269,7 @@ func TestCardWakeSupervisorRetriesThenReleasesPendingCard(t *testing.T) {
 func TestCardWakeOnlyUsesItsOwnTurnAndSkipsPossibleActions(t *testing.T) {
 	e := newRouteEnv(t, nil, false)
 	ctx := context.Background()
-	original := relayMsg{From: "ix_action", FromTitle: "Question", Tool: askAnswerTool, Owner: true, At: time.Now(), Text: "The owner chose A."}
+	original := relay.Message{From: "ix_action", FromTitle: "Question", Tool: relay.AskAnswerTool, Owner: true, At: time.Now(), Text: "The owner chose A."}
 	if err := e.s.deliverRelay(ctx, "server", "conv1", original); err != nil {
 		t.Fatal(err)
 	}
@@ -289,9 +288,8 @@ func TestCardWakeOnlyUsesItsOwnTurnAndSkipsPossibleActions(t *testing.T) {
 	if len(queuedRelays(e.s, "conv1")) != 0 {
 		t.Fatal("the hub retried despite a possible action")
 	}
-	e.s.relays.mu.Lock()
-	wake := e.s.relays.st.CardWakes[relayMsgID("conv1", original)]
-	e.s.relays.mu.Unlock()
+	rs := relayNow(t, e.s)
+	wake := rs.CardWakes[relay.MessageID("conv1", original)]
 	if !wake.Done {
 		t.Fatal("the possible action did not retire the wake")
 	}
@@ -326,9 +324,8 @@ func TestCardWakeResolvedCardDoesNotRetry(t *testing.T) {
 	answerOf(t, done)
 	e.f.setItems(cardWakeInput(first), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "No response requested."})
 	e.s.assistantTurnSettled(ctx, "server", "conv1")
-	e.s.relays.mu.Lock()
-	wake := e.s.relays.st.CardWakes[prompts.RelayMessageID(first)]
-	e.s.relays.mu.Unlock()
+	rs := relayNow(t, e.s)
+	wake := rs.CardWakes[prompts.RelayMessageID(first)]
 	if !wake.Done || len(queuedRelays(e.s, "conv1")) != 0 {
 		t.Fatal("an already resolved card was not retired")
 	}
@@ -352,11 +349,11 @@ func TestCardWakeFollowupCopyLocalesAndFallback(t *testing.T) {
 		convs[1].Title = "Daily reminders"
 	})
 	ctx := context.Background()
-	wake := cardWake{
+	wake := relay.CardWake{
 		To: "lead1",
-		Msg: relayMsg{
+		Msg: relay.Message{
 			From:         "ix_ctx",
-			Tool:         askAnswerTool,
+			Tool:         relay.AskAnswerTool,
 			Owner:        true,
 			CardQuestion: "Add tomorrow's event to reminders?",
 			CardAnswer:   "Add it.",
@@ -446,9 +443,9 @@ func TestCardWakeFollowupCopyLocalesAndFallback(t *testing.T) {
 		}),
 		OwnerAnswer: true,
 	})
-	legacyWake := cardWake{
+	legacyWake := relay.CardWake{
 		To:  "lead1",
-		Msg: relayMsg{From: "ix_legacy", Tool: askAnswerTool, Owner: true, CardRetried: true, Text: legacyText},
+		Msg: relay.Message{From: "ix_legacy", Tool: relay.AskAnswerTool, Owner: true, CardRetried: true, Text: legacyText},
 	}
 	legacyTitle, legacyDetails := e.s.cardWakeFollowupCopy(ctx, i18n.En, "server", sess, legacyWake, turnread.CardAnswerNoReply)
 	if !strings.Contains(legacyTitle, "Merge the release PR now? / Tag it?") {
@@ -461,9 +458,9 @@ func TestCardWakeFollowupCopyLocalesAndFallback(t *testing.T) {
 	}
 
 	// Unnamed non-main chat without Q/A uses generic title and unnamed chat label without empty lines.
-	bareWake := cardWake{
+	bareWake := relay.CardWake{
 		To:  "conv_unknown",
-		Msg: relayMsg{From: "ix_bare", Tool: askAnswerTool, Owner: true, Text: "The owner chose A."},
+		Msg: relay.Message{From: "ix_bare", Tool: relay.AskAnswerTool, Owner: true, Text: "The owner chose A."},
 	}
 	bareTitle, bareDetails := e.s.cardWakeFollowupCopy(ctx, i18n.En, "server", proto.Session{SessionID: "conv_unknown"}, bareWake, turnread.CardAnswerNoReply)
 	if bareTitle != "Review the answer Persona did not act on" {

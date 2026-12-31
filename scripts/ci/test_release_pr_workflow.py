@@ -151,7 +151,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("required: true", workflow)
         self.assertEqual(yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]["android"]["with"]["commit"], "${{ github.sha }}")
         self.assertIn("ref: ${{ inputs.commit || github.sha }}", workflow)
-        self.assertIn("lane: [lint-core-module, lint-feature-heavy, lint-feature-other, lint-app, lint-platform-spacepro, build-apk, build-guards, test-feature-chat, test-feature-settings, test-feature-assistant-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]", workflow)
+        self.assertIn("lane: [lint-core-module, lint-feature-chat, lint-feature-settings, lint-feature-other, lint-app, lint-platform, lint-spacepro, build-apk, build-guards, test-feature-chat-shots, test-feature-chat-core, test-feature-settings, test-feature-assistant, test-feature-agents, test-feature-other, test-core-hub, test-core-other, test-modules, test-app-debug, test-app-release, test-platform-spacepro, core-alone-test, core-alone-lint, hub-edition-core-only, hub-edition-full]", workflow)
+        self.assertIn("'lint-platform': 'verified',", release)
+        self.assertIn("'lint-spacepro': 'verified',", release)
+        self.assertNotIn("'lint-platform-spacepro'", release)
         self.assertIn("android-source-receipt-${{ inputs.commit || github.sha }}-${{ matrix.lane }}-${{ github.run_id }}-${{ github.run_attempt }}", workflow)
         self.assertIn("JOB_STATUS: ${{ job.status }}", workflow)
         self.assertIn("scripts/ci/android_result.py bind", workflow)
@@ -1091,7 +1094,8 @@ else:
 
                     stub_bin = root / "stub-bin"
                     stub_bin.mkdir()
-                    for cmd in ("bash", "cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh"):
+                    (stub_bin / "bash").symlink_to(bash_exe)
+                    for cmd in ("cat", "chmod", "cp", "dirname", "env", "grep", "mkdir", "sh"):
                         found = shutil.which(cmd)
                         self.assertIsNotNone(found, f"missing host command {cmd}")
                         (stub_bin / cmd).symlink_to(found)

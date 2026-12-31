@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 vi.mock("../styles.css?raw", () => ({ default: "" }));
 import { extensionThemeTokens } from "./apply-extension-theme";
-import { contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST, pageToken } from "./extension-theme";
+import { contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST } from "./extension-theme";
+import { pageToken } from "./page-token";
 import { ACCENT_PRESETS, accentTokens, PRESET_COLORS, REPLY_HIGHLIGHTS } from "./look";
 import { COLORS } from "../lib/extension-ui-v6";
 import { BUILTIN_PAGE_COLORS } from "../lib/sidebar-icons";
@@ -462,11 +463,22 @@ describe.each(VARIANTS)("%s %s tone contrast", (scheme, tone) => {
     expect(status).toContain(light ? "--status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas))" : "--status-idle: var(--ink-3)");
     const unread = light ? "#218653" : t.green;
     const arc = light ? "#bf600e" : t.orange;
+    const waiting = light ? "#915400" : "#dda152";
     expect(status).toContain(`--status-unread: ${light ? unread : "var(--green)"};`);
     expect(status).toContain(`--status-arc: ${light ? arc : "var(--status-working)"};`);
-    for (const [role, color] of Object.entries({ idle, unread, arc, chevron: mix(t.canvas, t["ink-3"], 0.8) })) {
+    expect(status).toContain(`--status-waiting: ${waiting};`);
+    for (const [role, color] of Object.entries({ idle, unread, arc, waiting, chevron: mix(t.canvas, t["ink-3"], 0.8) })) {
       expect(contrast(color, t.canvas), role).toBeGreaterThanOrEqual(3);
     }
+    // The waiting clock must stay clearly legible on every background (including text labels) and visually separate from the grey idle dot.
+    for (const bg of BACKGROUNDS) {
+      expect(contrast(waiting, t[bg]), `waiting on ${bg}`).toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
+    }
+    const waitingChroma = Math.max(...channels(waiting)) - Math.min(...channels(waiting));
+    const idleChroma = Math.max(...channels(idle)) - Math.min(...channels(idle));
+    expect(waitingChroma - idleChroma, "waiting chroma above idle").toBeGreaterThanOrEqual(80);
+    expect(rgbDistance(waiting, idle), "waiting distance from idle").toBeGreaterThanOrEqual(75);
+    expect(rgbDistance(waiting, arc), "waiting distinct from active arc").toBeGreaterThanOrEqual(30);
     expect(contrast(t["ink-2"], t.field), "count").toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
     expect(contrast(t["accent-ink"], t.inset), "file disclosure").toBeGreaterThanOrEqual(MIN_TEXT_CONTRAST);
   });

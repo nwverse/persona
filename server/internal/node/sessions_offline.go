@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/lazyre"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -144,7 +145,7 @@ func (n *Node) scanOffline() []proto.Session {
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)
 	for _, p := range files {
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		if !validID(id) || n.isRoundFork(id) {
+		if !validID(id) || n.processes.RoundParent(n.state, id) != "" {
 			continue
 		}
 		st, err := os.Stat(p)
@@ -255,7 +256,7 @@ func (n *Node) scanOffline() []proto.Session {
 		s := proto.Session{
 			SessionID: id, Title: title, Cwd: cwd, Status: proto.StatusOffline, Model: n.shownModel(id, m.model),
 			Agent: "claude", AgentSurface: m.surface,
-			Subagents: subagentsInPass(id, subagentDirectory(c.path), nil, n.backgroundScan(c.path)),
+			Subagents: subagentlife.List(id, subagentlife.Directory(c.path), nil, n.subagentRunning(c.path)),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 			Goal: m.goal, Plan: m.plan,
 		}

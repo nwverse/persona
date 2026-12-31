@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,7 +47,7 @@ func (s *Service) agyReaderSpace(ctx context.Context, machine, recipient string)
 	return runSpace(row), true
 }
 
-func (s *Service) agyUnlinkedDetail(ctx context.Context, t Todo, panes []turns.UnlinkedPane, machine, recipient string) string {
+func (s *Service) agyUnlinkedDetail(ctx context.Context, t Todo, panes []supervisequeue.UnlinkedPane, machine, recipient string) string {
 	lang := s.lang(ctx)
 	shortReason := i18n.T(lang, checkReasonAgyUnlinked)
 	space, ok := s.agyReaderSpace(ctx, machine, recipient)
@@ -98,7 +98,7 @@ func (s *Service) agyUnlinkedDetail(ctx context.Context, t Todo, panes []turns.U
 }
 
 // agyCandidates are the listed panes in dir and space that no other to-do holds.
-func (s *Service) agyCandidates(ref turns.UnlinkedPane, dir, space string, list []proto.Session, held []SessionRef) []string {
+func (s *Service) agyCandidates(ref supervisequeue.UnlinkedPane, dir, space string, list []proto.Session, held []SessionRef) []string {
 	taken := map[string]bool{}
 	for _, r := range held {
 		if r.MachineID == "" || s.sameMachine(r.MachineID, ref.MachineID) {

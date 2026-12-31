@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,8 +44,8 @@ func unlinkedPaneFixture(t *testing.T, locale string) (*Service, *fakeHub, Todo,
 func unlinkedSupervisorMessage(t *testing.T, s *Service, todoID string) string {
 	t.Helper()
 	g, _ := pendingSuperviseSignal(s, todoID, supervisequeue.SigUnjudged)
-	message := s.agyRelayText(context.Background(), "server", "conv1", relayMsg{
-		Tool: superviseTool, Text: g.Detail, Signals: encodeDigestSignals([]superviseSignal{g}),
+	message := s.agyRelayText(context.Background(), "server", "conv1", relay.Message{
+		Tool: relay.SuperviseTool, Text: g.Detail, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}),
 	})
 	var block struct {
 		XMLName xml.Name `xml:"persona-context"`
@@ -337,10 +338,10 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 		Agents:      []TodoAgent{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked, Cwd: pane.Cwd, Agent: pane.Agent}}}
 	putTodo(s, todo)
 	reason := i18n.T(s.lang(ctx), checkReasonAgyUnlinked)
-	g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,
-		Unlinked: []turns.UnlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
+	g := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigUnjudged, Detail: reason,
+		Unlinked: []supervisequeue.UnlinkedPane{{MachineID: "box", SessionID: pane.SessionID, LinkedAt: linked}}}
 	const otherContext = `<persona-context kind="context" title="another notice">Original context.</persona-context>`
-	msg := relayMsg{From: superviseTool, Tool: superviseTool, Text: otherContext + "\n" + reason, Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now()}
+	msg := relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: otherContext + "\n" + reason, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{g}), At: time.Now()}
 	if rendered := s.agyRelayText(ctx, machine, root, msg); !strings.Contains(rendered, candidate.SessionID) {
 		t.Fatalf("fixture did not resolve the candidate for the original recipient: %s", rendered)
 	}
@@ -386,7 +387,7 @@ func TestAgyUnlinkedLogicalSwitchQueuesOnlyShortReason(t *testing.T) {
 		received = p.Text
 		return map[string]bool{"ok": true}, nil
 	})
-	if err := s.drainLogicalInput(ctx, st, c); err != nil {
+	if err := s.logicalHistory().DrainLogicalInput(ctx, st, c); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(received, reason) || !strings.Contains(received, otherContext) || strings.Contains(received, candidate.SessionID) {

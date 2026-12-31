@@ -723,8 +723,8 @@ func TestInboxMailBodyPreservesUnknownAccount(t *testing.T) {
 		Params: json.RawMessage(`{"account_id":"none","uid":1,"mailbox":"INBOX","readable":true}`),
 	})
 	var unknown interface{ Code() string }
-	if !handled || !errors.As(err, &unknown) || unknown.Code() != "mail_account_unknown" ||
-		err.Error() != i18n.T(i18n.En, "mail-errors.account_unknown", i18n.Args{"account": "none"}) {
+	const want = `The mail account "none" isn't connected to this assistant any more.`
+	if !handled || !errors.As(err, &unknown) || unknown.Code() != "mail_account_unknown" || err.Error() != want {
 		t.Fatalf("mail body: handled=%v, error=%T %v; want UnknownAccountError naming none", handled, err, err)
 	}
 }
@@ -737,7 +737,7 @@ func TestMailRouteUnknownAccountLocalized(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/mail/messages/none/1", nil)
 	req.Header.Set("Accept-Language", string(i18n.Ja))
 	code, body := callReq(t, h.routes(), req, h.cfg.Token)
-	want := i18n.T(i18n.Ja, "mail-errors.account_unknown", i18n.Args{"account": "none"})
+	const want = "メールアカウント「none」はこのアシスタントに接続されていません。"
 	if code != http.StatusNotFound || body["code"] != "mail_account_unknown" || body["error"] != want {
 		t.Fatalf("%d %v; want 404 mail_account_unknown %q", code, body, want)
 	}

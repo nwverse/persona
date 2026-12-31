@@ -586,9 +586,10 @@ body {
 /* ── Persona additions ──────────────────────────────────── */
 /* The Unread / Just finished dot is the documented state color (DESIGN_SYSTEM.md "Agent state colors", StatusPalette
    .unread.dot, #27865): light --green is a text green, too dark to tell from the idle dot at mark size. Dark keeps
-   --green, which already reads clearly against --ink-3. */
-[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: color-mix(in srgb, var(--status-working) 55%, var(--ink-3)); --status-arc: #bf600e; --status-unread: #218653; --status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas)); --neutral-bubble: #e8e8ed; --term-magenta: #8b31a3; --term-cyan: #0a6877; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
-[data-terminal-scheme="dark"], .dark { --status-arc: var(--status-working); --status-unread: var(--green); --status-idle: var(--ink-3); --neutral-bubble: #222226; --term-magenta: #d896ec; --term-cyan: #5ac3d1; --term-bg: #141517; --term-fg: #e6e7e9; }
+   --green, which already reads clearly against --ink-3. --status-waiting is a distinct amber-gold so the 12 px clock
+   stands cleanly apart from the grey idle dot in both schemes while staying quieter than the spinning working arc. */
+[data-terminal-scheme="light"], :root { --status-working: var(--orange); --status-waiting: #915400; --status-arc: #bf600e; --status-unread: #218653; --status-idle: color-mix(in srgb, var(--ink-3) 78%, var(--canvas)); --neutral-bubble: #e8e8ed; --term-magenta: #8b31a3; --term-cyan: #0a6877; --term-bg: #1b1c1f; --term-fg: #e6e7e9; }
+[data-terminal-scheme="dark"], .dark { --status-waiting: #dda152; --status-arc: var(--status-working); --status-unread: var(--green); --status-idle: var(--ink-3); --neutral-bubble: #222226; --term-magenta: #d896ec; --term-cyan: #5ac3d1; --term-bg: #141517; --term-fg: #e6e7e9; }
 
 /* Tones (#19395, src/ui/tone.ts): each scheme's neutral palette, chosen separately for light and dark. They apply to the
    page; terminals with their own scheme keep the base palettes above. --tone-canvas / --tone-page are what frosted glass
@@ -1169,8 +1170,9 @@ body {
 .dark { --project-other: #4bbfcc; }
 /* The user's own messages: iOS Agents' pale blue (apple/Shared/Design/Styles/Glass.swift, ColorSpec.blue, #2672);
    a message relayed from another conversation and a tool's inline detail keep the neutral gray. */
-@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); }
+@theme inline { --color-user-bubble: var(--user-bubble); --color-neutral-bubble: var(--neutral-bubble); --color-status-waiting: var(--status-waiting); --color-status-working: var(--status-working); }
 @keyframes breathe{0%,to{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(.82)}}
+@keyframes bg-pulse{0%,to{opacity:.95}50%{opacity:.42}}
 @keyframes slide-up{0%{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
 /* a Feishu message a Pin jumped to: lit, then gone */
 @keyframes pin-flash{0%,35%{opacity:.9}to{opacity:0}}
@@ -1886,15 +1888,22 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark[data-shape="wait"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; }
 .status-mark[data-shape="wait"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
 .status-mark[data-shape="wait"] > svg { width: 100%; height: 100%; }
+.status-mark[data-shape="bg"] { --mark-clock-size: var(--mark-clock); display: inline-flex; width: var(--mark-clock-size); height: var(--mark-clock-size); margin: calc((var(--mark-size) - var(--mark-clock-size)) / 2); color: var(--mark-color); border-radius: 0; animation: bg-pulse 2.4s ease-in-out infinite; }
+.status-mark[data-shape="bg"][data-size="sm"] { --mark-clock-size: var(--mark-clock-sm); }
+.status-mark[data-shape="bg"] > svg { width: 100%; height: 100%; }
 .status-mark[data-shape="arc"] { width: var(--mark-spin-size); height: var(--mark-spin-size); margin: calc((var(--mark-size) - var(--mark-spin-size)) / 2); color: var(--status-arc); border-radius: 0; will-change: transform; --busy-cycles: 100; animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite; }
-.status-mark.sidebar-persona-orbit[data-shape="arc"] {
-  --mark-color: var(--orange);
+.status-mark.sidebar-persona-orbit[data-shape="arc"],
+.status-mark.sidebar-persona-orbit[data-shape="bg"] {
   --mark-spin-size: var(--sidebar-persona-orbit);
   position: absolute;
   inset: calc((100% - var(--sidebar-persona-orbit)) / 2);
+  width: var(--mark-spin-size);
+  height: var(--mark-spin-size);
   margin: 0;
   pointer-events: none;
 }
+.status-mark.sidebar-persona-orbit[data-shape="arc"] { --mark-color: var(--orange); }
+.status-mark.sidebar-persona-orbit[data-shape="bg"] { color: var(--mark-color); border-radius: 9999px; }
 .status-mark.sidebar-persona-orbit[data-orbit-shape="tile"] {
   --mark-spin-size: var(--sidebar-tile-orbit, 24px);
   inset: calc((100% - var(--mark-spin-size)) / 2);
@@ -1905,6 +1914,13 @@ select:not([multiple], [size], .appearance-none) {
   animation: none;
   mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   mask-composite: exclude;
+}
+.status-mark.sidebar-persona-orbit[data-orbit-shape="tile"][data-shape="bg"] {
+  padding: 0;
+  overflow: visible;
+  mask: none;
+  box-shadow: inset 0 0 0 1.5px var(--mark-color);
+  animation: bg-pulse 2.4s ease-in-out infinite;
 }
 .sidebar-tile-orbit-track {
   position: absolute;

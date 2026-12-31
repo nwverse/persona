@@ -136,17 +136,6 @@ type scheduledDispatchTracker struct {
 	busyErr      error
 	busyMachine  string
 	busySession  string
-	// manualRequestID is the module's durable admission identity for an
-	// on-demand owned run; it rides the occurrence to the slot consumer.
-	manualRequestID string
-	// eventKey is the module's durable admission identity for an event-triggered
-	// owned run; it rides the occurrence to the slot consumer. eventName is the
-	// granted source the scheduler verified under the task lock.
-	eventKey  string
-	eventName string
-	// runID overrides the random run id so a retried manual request keeps one
-	// stable occurrence identity and one artifact id.
-	runID string
 }
 
 // scheduledDispatchPlan is the outcome of validating an unclaimed pending dispatch against live schedule state.
@@ -243,7 +232,8 @@ func (s *Component) scheduledDispatchDecision(ctx context.Context, w DelayedWait
 	_, recorded := findScheduledOccurrenceRun(sc.Runs, d)
 	sc.Mu.Unlock()
 
-	if !found || recorded || !cur.supportedMode() {
+	if !found || recorded || cur.hasModuleOwner() || !cur.supportedMode() {
+		// A frozen module task's pending dispatch is dropped without a run or skip record.
 		return scheduledDispatchPlan{}, nil
 	}
 	if !cur.occurrenceStart(!d.RunManual && cur.Calendar()).Equal(d.StartedAt) {

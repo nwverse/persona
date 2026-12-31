@@ -146,13 +146,13 @@ func (c *client) socketSubscribed(machine, sid string) bool {
 func (h *Hub) extensionResume(w http.ResponseWriter, m *Machine, id string) (checked, ok bool) {
 	if _, listed := m.session(id); listed {
 		if !h.publicSessionForControl(m, id) {
-			writeErr(w, http.StatusNotFound, errDeleteUnknown)
+			writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 			return false, false
 		}
 		return false, true
 	}
-	if _, deleted := h.deletedAt(m.cfg.ID)[id]; deleted {
-		writeErr(w, http.StatusNotFound, errDeleteUnknown)
+	if _, deleted := h.deletions().For(m.cfg.ID).Lookup(id); deleted {
+		writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 		return false, false
 	}
 	if m.announces(nodeproto.ResumeOutsideHealth) {
@@ -165,7 +165,7 @@ func (h *Hub) extensionResume(w http.ResponseWriter, m *Machine, id string) (che
 		writeErrorBody(w, http.StatusServiceUnavailable, body)
 		return false, false
 	}
-	writeErr(w, http.StatusNotFound, errDeleteUnknown)
+	writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 	return false, false
 }
 
@@ -187,7 +187,7 @@ func (h *Hub) extensionReadable(next http.HandlerFunc) http.HandlerFunc {
 					return
 				}
 				if !ok || spaceSession(&s) {
-					writeErr(w, http.StatusNotFound, errDeleteUnknown) // "No such session"
+					writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown) // "No such session"
 					return
 				}
 			}
@@ -202,7 +202,7 @@ func (h *Hub) extensionControllable(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if restrictedAgentData(r) {
 			if m := h.localMachine(r.PathValue("mid")); m != nil && !h.publicSessionForControl(m, r.PathValue("sid")) {
-				writeErr(w, http.StatusNotFound, errDeleteUnknown)
+				writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 				return
 			}
 		}
@@ -213,7 +213,7 @@ func (h *Hub) extensionControllable(next http.HandlerFunc) http.HandlerFunc {
 func (h *Hub) publicSessionForControl(m *Machine, id string) bool {
 	s, ok := m.session(id)
 	return ok && !spaceSession(&s) && !s.HiddenByDirectory() && !s.IsDeleted() &&
-		!sessionHiddenByDeletion(s, h.deletedAt(m.cfg.ID))
+		!h.deletions().For(m.cfg.ID).Hides(s)
 }
 
 // toldTo is what r's token reads of the to-dos on rows, cards and chats: about no to-do it may not be told of by name for an

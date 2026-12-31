@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -58,13 +59,13 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		return errors.New("Codex did not attest the expected home")
 	}
 	if native && !resume && n.codices != nil &&
-		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
+		(home == "" || n.sessionScope != nil && !nodeassistant.SameScopePath(home, n.sessionScope.codex)) {
 		return errors.New("Codex did not attest an eligible home")
 	}
 	if err := c.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, managedEnv, c.Call)
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, launchers.ManagedEnv, c.Call)
 	if err != nil {
 		return err
 	}
@@ -91,7 +92,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
 	mainCodex := !c.Process().StartedWith().Visitor && native && execution.IsMain && c.Process().Origin() != originInbox
-	writeBoundary := mainCodex && n.codexBoundaryApplies(ctx, c.Process().StartedWith().WritePolicy)
+	writeBoundary := mainCodex && n.writes().CodexApplies(ctx, c.Process().StartedWith().WritePolicy)
 	if native {
 		var config map[string]any
 		if c.Process().StartedWith().Visitor {
@@ -126,7 +127,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	}
 	if writeBoundary && !codexModeIsReadOnly(mode) {
 		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
-		roots, err := n.codexBoundaryRoots(ctx, true, cwd, c.Process().StartedWith().WritePolicy)
+		roots, err := n.writes().CodexRoots(ctx, true, cwd, c.Process().StartedWith().WritePolicy)
 		if err != nil {
 			return err
 		}
@@ -287,7 +288,7 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	st, _ := n.state.Get(id)
-	if mode != "" && (st.DispatchReadonly() || st.IsSubagent() || st.Guest() != nil || st.Visitor() || st.Origin() == originInbox || n.isRouterSession(id) || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode())) {
+	if mode != "" && (st.DispatchReadonly() || st.IsSubagent() || st.Guest() != nil || st.Visitor() || st.Origin() == originInbox || n.sessionFlags().Router(id) || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode())) {
 		return nodeassistant.CodexPermissionUnavailable(ctx)
 	}
 	if p.NativeCodex() == nil || !p.Alive() {
@@ -301,7 +302,7 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 
 // codexMainBarred: the main conversation's write boundary leaves no permission mode to pick.
 func (n *Node) codexMainBarred(ctx context.Context, execution modelswitch.Execution, st record.View, p *nodeassistant.Process) bool {
-	return (execution.IsMain || st.IsMain()) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)
+	return (execution.IsMain || st.IsMain()) && n.writes().CodexApplies(ctx, p.StartedWith().WritePolicy)
 }
 
 // assistantCodexSend is what a message to Codex changes on the node of its process while it goes in.
@@ -337,7 +338,7 @@ func (e assistantCodexSend) AdmitTurn(ctx context.Context, c *nodeassistant.Code
 		return nodeassistant.CodexGrant{}, nodeassistant.ErrOriginBusy
 	}
 	_, main := n.writeBoundaryMain(id)
-	boundary := native && (main || execution.IsMain) && c.Process().Origin() != originInbox && n.codexBoundaryApplies(ctx, start.WritePolicy)
+	boundary := native && (main || execution.IsMain) && c.Process().Origin() != originInbox && n.writes().CodexApplies(ctx, start.WritePolicy)
 	if boundary {
 		if err := c.AttestBoundaryHook(ctx, n.codexBoundaryCommand(c.StartedWith().Key), thread); err != nil {
 			return nodeassistant.CodexGrant{}, err
@@ -353,7 +354,7 @@ func (e assistantCodexSend) GrantStart(ctx context.Context, c *nodeassistant.Cod
 	if !boundary || codexModeIsReadOnly(mode) { // a read-only turn writes nothing: no roots to look up
 		return effort, nil, nil
 	}
-	roots, err := n.codexBoundaryRoots(ctx, true, start.Cwd, start.WritePolicy)
+	roots, err := n.writes().CodexRoots(ctx, true, start.Cwd, start.WritePolicy)
 	if err != nil || len(roots) == 0 {
 		return effort, nil, err
 	}
@@ -379,7 +380,7 @@ func (n *Node) codexCompacted(c *nodeassistant.CodexConn) {
 	manual := c.Process().CodexCompactionEnded()
 	c.CompactedInTurn(manual) // whether it made room, the next request says (assistant_codex_compaction_loop.go)
 	if manual {
-		n.compactionEnded(c.Process().ID(), "")
+		n.compactions().EndCompaction(c.Process().ID(), "")
 	}
 }
 

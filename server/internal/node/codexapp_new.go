@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -65,7 +66,7 @@ var (
 		if p := codexAppCLIOnDisk(); p != "" {
 			return p, nil
 		}
-		return agentExecutable("codex")
+		return agentPrograms.Lookup("codex", localShell, bundledCodexCLI)
 	}
 
 	// bundledCodexCLI is the Codex CLI a desktop app bundles on a Mac, "" when there is none (a variable: tests use
@@ -100,7 +101,7 @@ func codexAppCLIOnDisk() string {
 	if p := bundledCodexCLI(); p != "" {
 		return p
 	}
-	return agentExecutableOnDisk("codex")
+	return agentPrograms.OnDisk("codex")
 }
 
 // Prefer Codex's own bundle, then the older ChatGPT bundle. Keep discovery shared with queue delivery.
@@ -158,7 +159,12 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 		return nil, refusal("desktop_scope_unavailable", "Desktop sessions are unavailable in a scoped node.", nil)
 	}
 	home := n.codexHome()
-	projectID, err := parseCodexDesktopProjectID(home, p.DesktopProjectID)
+	projectID, err := codexdesktop.ParseProjectID(home, p.DesktopProjectID,
+		func(h string) string { return canonicalCodexHome(h, "") },
+		func(h, id string) string { return codexDesktopProjectID(h, id) },
+		func(h string) (codexdesktop.ProjectSnapshot, error) {
+			return codexDesktopProjectSnapshot(h)
+		})
 	if err != nil {
 		return nil, err
 	}
@@ -272,10 +278,10 @@ func (n *Node) sendCreatedCodexApp(ctx context.Context, id, text string, images 
 	}
 	refs, err := assistantskills.References(text)
 	if err != nil {
-		return true, skillSelectionError(err)
+		return true, localext.SelectionError(err)
 	}
 	if len(refs) > 0 {
-		return true, skillSelectionError(assistantskills.ErrReference)
+		return true, localext.SelectionError(assistantskills.ErrReference)
 	}
 	src, known := n.codexSource(id)
 	if !known {

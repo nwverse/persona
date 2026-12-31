@@ -5,35 +5,35 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tui"
+
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSupervisionRPC) }
 
-// A Persona conversation's queue (#4342). A message to a headless claude that is busy waits in Claude Code's own
-// queue until its next step takes it in (mid-turn) or its turn ends. Its transcript notes the wait with no words
-// (queue-operation enqueue without content, unlike a terminal's), so the node follows its stdout instead: every user
-// message goes in with an id of the node's, and Claude Code's command_lifecycle says what became of that id
-// (queued, started, cancelled, completed). The ones queued and not started yet are the session's Queued, shown above
-// the composer as an Agent's typed-ahead input is (proto.Session.Queued).
-//
-// The queue strip's actions reach them over stream-json, not keys (an Agent's are keys in its pane, queue.go):
-//   - take back, delete, move: cancel_async_message drops a waiting message by its id (cancelled false: it was
-//     taken in meanwhile, and stays where it went); moved ones are written again in the new order, with new ids.
-//   - send now: an interrupt with send_now, Claude Code's own send-now: the waiting messages reach the model at once,
-//     whatever the turn was doing goes to the background or stops ("stopped"), and they start the next request.
-//
-// Measured on Claude Code 2.1.322. One that sends no command_lifecycle shows no queue, as before; one without these
-// control requests answers them with an error, which the strip shows.
+// A headless Claude conversation (#4342) follows command_lifecycle: the transcript enqueue has no text.
+// Over stream-json (Claude Code 2.1.322), cancel_async_message takes back a waiting command by id.
+// A move writes fresh command ids but keeps the delivery ids. Send now interrupts the current action
+// with send_now, stopping it or moving it to the background so the queued inputs can start.
 
 // queueNews is what the node does as a queue changes: it lists the sessions, and reads an unsure outcome again.
 type queueNews struct{ n *Node }
 
-func (q queueNews) QueueChanged()                 { q.n.notifySessions() }
-func (q queueNews) QueueChangesSoon()             { q.n.notifySessionsSoon() }
-func (q queueNews) QueueUncertain(id string)      { q.n.scheduleTUIInputReports(id) }
-func (q queueNews) QueueJournal(id string) string { return tuisubmit.QueuePath(q.n.tuiInputPath(id)) }
+func (q queueNews) QueueChangesSoon()        { q.n.notifySessionsSoon() }
+func (q queueNews) QueueUncertain(id string) { tui.ScheduleReports(q.n.serveCtx, id) }
+func (q queueNews) QueueJournal(id string) string {
+	return tuisubmit.QueuePath(tui.InputPath(q.n.dir, id))
+}
+
+func (q queueNews) QueueChanged(id string, withdrawn []wireids.ClientMsgID) {
+	for _, clientID := range withdrawn {
+		q.n.echoes.MarkQueuedStatus(id, string(clientID), false, time.Now())
+	}
+	q.n.notifySessions()
+}
 
 func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, expected []string) (proto.QueueEdit, error) {
 	return n.assistantEditQueueRevision(ctx, id, keep, expected, "")

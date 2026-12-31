@@ -123,9 +123,9 @@ def node_commands():
 
 
 # Standard programs that expose a connector and its account route on first start.
-ALWAYS_CONNECTORS = {"github": "github", "mail": "mail"}
+ALWAYS_CONNECTORS = {}
 # Built-in modules registered as standard extensions that add a built-in extension row in /api/v1/extensions.
-MODULE_EXTENSIONS = {"imessage": "imessage", "mail": "mail", "volc": "volc"}
+MODULE_EXTENSIONS = {}
 
 _REGISTER_STANDARD_RE = re.compile(
     r"builtinext\.RegisterStandard\(\s*builtinext\.StandardExtension\{([^}]*)\}\s*\)",
@@ -136,7 +136,7 @@ _STANDARD_MODULE_LITERAL_RE = re.compile(r'\bModule:\s*"([a-z0-9-]+)"')
 
 # A route the manager serves for a module (not the kernel's hub_routes), by module id: answered (not 404)
 # while it is there, 404 once it is gone.
-MODULE_ROUTES = {"mail": "/api/v1/mail/accounts", "recording": "/api/v1/recordings"}
+MODULE_ROUTES = {"recording": "/api/v1/recordings"}
 
 
 # Modules whose module.<id> flag only an extension that claimed them announces (healthhost.ProjectModuleFeatures). The

@@ -30,6 +30,7 @@ Needs Go, Docker (DOCKER names another client, e.g. a wrapper), git and Python 3
 import argparse
 import concurrent.futures
 import datetime
+import gzip
 import hashlib
 import http.server
 import json
@@ -60,10 +61,30 @@ CORE_TAG = "persona_core_only"
 ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine()]
 PLAT = f"linux-{ARCH}"
 MIN_SHM_FREE_BYTES = 2 * 1024 * 1024 * 1024
+MIN_STORED_GZIP_FREE_BYTES = 5 * 1024 * 1024 * 1024
+MIN_WARM_GOCACHE_FILES = 1000
+
+
+def _gocache_is_warm(gocache):
+    """Return True when GOCACHE already holds a restored build cache (>= 1,000 entries under two-hex buckets)."""
+    if not gocache or not gocache.is_dir():
+        return False
+    count = 0
+    try:
+        for bucket in gocache.iterdir():
+            if len(bucket.name) != 2 or not bucket.is_dir():
+                continue
+            for _ in bucket.iterdir():
+                count += 1
+                if count >= MIN_WARM_GOCACHE_FILES:
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def _make_work_dir():
-    """Place the disposable ~500 MB package/site tree on /dev/shm when >= 2 GiB is free to avoid CI disk io_psi stalls."""
+    """Place the disposable package/site tree on /dev/shm when >= 2 GiB is free to avoid CI disk io_psi stalls."""
     shm = Path("/dev/shm")
     if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
         try:
@@ -72,6 +93,29 @@ def _make_work_dir():
         except OSError:
             pass
     return Path(tempfile.mkdtemp(prefix="persona-core-install-"))
+
+
+def _default_gzip_level(work):
+    """Choose stored-gzip (-0) for this disposable loopback harness when >= 5 GiB is free, else -1."""
+    configured = os.environ.get("PERSONA_CI_GZIP_LEVEL")
+    if configured is not None and configured != "":
+        return configured
+    try:
+        if shutil.disk_usage(work).free >= MIN_STORED_GZIP_FREE_BYTES:
+            return "-0"
+    except OSError:
+        pass
+    return "-1"
+
+
+def _gzip_file(binary, level):
+    """Write `<binary>.gz` using RFC 1952 stored blocks for level 0/-0 or `gzip -n <level>` otherwise."""
+    if level in ("0", "-0"):
+        with open(binary, "rb") as fin, open(str(binary) + ".gz", "wb") as raw:
+            with gzip.GzipFile(filename="", mode="wb", compresslevel=0, mtime=0, fileobj=raw) as fout:
+                shutil.copyfileobj(fin, fout, 1 << 20)
+        return
+    must(["gzip", "-n", level, "-k", str(binary)], 300, "gzip")
 
 
 class Failed(Exception):
@@ -190,39 +234,47 @@ def build_packages(work, env, update_url):
     full.mkdir(parents=True)
     full_env = dict(env, CGO_ENABLED="0", GOOS="linux", GOARCH=ARCH)
     core_env = dict(env, LDFLAGS=ldflags)
+    # Give concurrent full + core Go builds generous GC headroom so compiler/linker workers spend less time in GC
+    # without touching output bytes, unless the caller pinned GOGC explicitly.
+    full_env.setdefault("GOGC", "400")
+    core_env.setdefault("GOGC", "400")
 
-    # Build the full edition (publish.sh's go build line) first so every shared non-module Go package populates
-    # GOCACHE before core_edition.sh compiles the core-tagged binaries (running both `go build`s concurrently
-    # duplicates shared package compilation and increased build_packages from ~162s to ~213s in run 52925845915).
-    # Passing all ./cmd/<program> targets to one `go build -o <dir>/` invocation shares the Go package graph load and
-    # links every binary in parallel; full gzip/manifest then overlaps with core compilation.
+    # Warm only the shared non-module Go packages when GOCACHE is cold (e.g. a brand-new runner with no restored
+    # `core-other` cache) so concurrent full + core builds do not compile ~2,000 shared packages twice. When the
+    # `core-other` GOCACHE is already populated (>= 256 MB, every normal PR/main run), launch full + core builds
+    # immediately in parallel: the 97% shared packages are already cached, so skipping the serial `go list -export`
+    # saves 40-75s of wall-clock latency while both editions compile their few changed packages and link concurrently.
     stage = work / "full/stage"
     stage.mkdir(parents=True)
-    gzip_level = os.environ.get("PERSONA_CI_GZIP_LEVEL", "-1")
+    gzip_level = _default_gzip_level(work)
 
-    t_full_start = time.monotonic()
-    must(["go", "build", "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
-          *(f"./cmd/{program}" for program in PROGRAMS)],
-         900, "build full edition programs", cwd=SERVER, env=full_env)
-    full_build_s = time.monotonic() - t_full_start
-    for program in PROGRAMS:
-        shutil.move(str(stage / program), str(full / f"{program}-{PLAT}"))
+    gocache = Path(env.get("GOCACHE") or "")
+    warm_s = 0.0
+    if not _gocache_is_warm(gocache):
+        t_warm_start = time.monotonic()
+        must(["go", "list", "-tags", tags, "-trimpath", "-export", "-deps",
+              *(f"./cmd/{program}" for program in PROGRAMS)],
+             900, "warm shared Go package exports", cwd=SERVER, env=full_env)
+        warm_s = time.monotonic() - t_warm_start
 
-    # Pack both editions in parallel: core_edition.sh pack verifies the core binaries and cross-checks full/bin
-    # (never modifying full), while pack_full gzips the full binaries and writes full/latest.json. Pass an empty
-    # full-manifest path only after pack_full writes full/latest.json; instead, pack_full overlaps with build_core,
-    # and once build_core finishes, pack_core runs right away with full already packed.
-    def pack_full():
+    def build_and_pack_full():
+        t0 = time.monotonic()
+        must(["go", "build", "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
+              *(f"./cmd/{program}" for program in PROGRAMS)],
+             900, "build full edition programs", cwd=SERVER, env=full_env)
+        build_s = time.monotonic() - t0
+        for program in PROGRAMS:
+            shutil.move(str(stage / program), str(full / f"{program}-{PLAT}"))
         t1 = time.monotonic()
         binaries = sorted(full.iterdir())
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(binaries)) as gz_pool:
-            list(gz_pool.map(lambda binary: must(["gzip", "-n", gzip_level, "-k", str(binary)], 300, "gzip"), binaries))
+            list(gz_pool.map(lambda binary: _gzip_file(binary, gzip_level), binaries))
         host = str(full / f"personad-{PLAT}")
         # Informal CI install harness (v0.0.0-ci-* packages), not a release path:
         # it does not run `personad release policy-check` or publish.sh's gates.
         must([host, "release", "manifest", "--dir", str(full), "--version", version, "--build", build, "--commit", commit,
               "--out", str(full / "latest.json")], 300, "the full manifest", cwd=ROOT, env=env)
-        return time.monotonic() - t1
+        return build_s, time.monotonic() - t1
 
     def build_core():
         t0 = time.monotonic()
@@ -233,20 +285,20 @@ def build_packages(work, env, update_url):
 
     def pack_core():
         t_core_pack = time.monotonic()
-        # Use fast gzip compression inside this disposable local-loopback CI harness (default release packing keeps -9).
+        # Use fast/stored gzip compression inside this disposable local-loopback CI harness (release packing keeps -9).
         pack_env = dict(env, PERSONA_CORE_GZIP_LEVEL=gzip_level)
         must([str(ROOT / "scripts/release/core_edition.sh"), "pack", str(core), version, build, commit, "release", str(full)],
              600, "pack the core edition", cwd=ROOT, env=pack_env)
         return time.monotonic() - t_core_pack
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        pack_future = pool.submit(pack_full)
+        full_future = pool.submit(build_and_pack_full)
         core_future = pool.submit(build_core)
+        full_build_s, full_pack_s = full_future.result()
         core_build_s = core_future.result()
-        full_pack_s = pack_future.result()
     core_pack_s = pack_core()
-    print(f"build_packages timing: full_build={full_build_s:.1f}s full_pack={full_pack_s:.1f}s "
-          f"core_build={core_build_s:.1f}s core_pack={core_pack_s:.1f}s", flush=True)
+    print(f"build_packages timing: warm={warm_s:.1f}s full_build={full_build_s:.1f}s full_pack={full_pack_s:.1f}s "
+          f"core_build={core_build_s:.1f}s core_pack={core_pack_s:.1f}s gzip={gzip_level}", flush=True)
     # One flat directory, as the site serves it (hardlink .gz files instead of copying ~150 MB across the same fs).
     site = work / "site"
     (site / "dl").mkdir(parents=True)
@@ -334,7 +386,14 @@ def core_names(paths):
 
 
 def full_names(paths):
-    return [p for p in paths if p.startswith("/dl/") and not p.rsplit("/", 1)[-1].startswith("core-")]
+    # android.json is the edition-neutral mobile app manifest that the hub's background self-update loop
+    # (`UpdateFirstCheck = 1m`) polls beside core-latest.json; it is not a full-edition server artifact.
+    return [
+        p for p in paths
+        if p.startswith("/dl/")
+        and not p.rsplit("/", 1)[-1].startswith("core-")
+        and p.rsplit("/", 1)[-1] != "android.json"
+    ]
 
 
 # --- machines --------------------------------------------------------------------------------------------------------
@@ -602,11 +661,12 @@ def main():
                 check(sha256(got) == core_hub_hashes[program], f"the installed {program} is not the core edition's build")
                 check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
-                list(vpool.map(_verify_core_program, HUB_PROGRAMS))
-            version = core.must("~/.persona/bin/personad version -v", "personad version")
-            check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
-                  f"personad version -v: {version!r}")
+            def _verify_core_binaries_and_version():
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+                    list(vpool.map(_verify_core_program, HUB_PROGRAMS))
+                version = core.must("~/.persona/bin/personad version -v", "personad version")
+                check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
+                      f"personad version -v: {version!r}")
 
             def wait_hello_features(machine, seconds=30):
                 def probe():
@@ -621,27 +681,41 @@ def main():
                     return feats if "modules" in feats else None
                 return wait_for("the hello modules marker", seconds, probe)
 
-            health = json.loads(r.stdout.splitlines()[0])
-            features = set(health.get("features") or [])
-            if "modules" not in features:
-                # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
-                # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
-                features = wait_hello_features(core, 30)
-            check("modules" in features, "the hello lacks the modules marker")
-            built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
-            module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
-            check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
-            client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
-            logs.append(f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})")
-            logs.append(browser_sign_in(core))
-            mark = site.mark()
-            node = pair_node(core, head, node_blocks, release, work, env)
-            asked = site.since(mark, client_ip=core.ip)
-            check(not full_names(asked), f"the core node install asked for a full edition file: {full_names(asked)}")
-            check(f"/dl/core-persona-node-{PLAT}.gz" in asked and f"/dl/core-persona-link-{PLAT}.gz" in asked
-                  and f"/dl/{release['version']}/core-manifest.json" in asked,
-                  f"the core node install asked for {asked}")
-            logs.append(f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link")
+            def _verify_hello():
+                health = json.loads(r.stdout.splitlines()[0])
+                features = set(health.get("features") or [])
+                if "modules" not in features:
+                    # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
+                    # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
+                    features = wait_hello_features(core, 30)
+                check("modules" in features, "the hello lacks the modules marker")
+                built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
+                module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
+                check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
+                client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
+                return f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})"
+
+            def _pair_core_node():
+                node_mark = site.mark()
+                node = pair_node(core, head, node_blocks, release, work, env)
+                node_asked = site.since(node_mark, client_ip=core.ip)
+                check(not full_names(node_asked), f"the core node install asked for a full edition file: {full_names(node_asked)}")
+                check(f"/dl/core-persona-node-{PLAT}.gz" in node_asked and f"/dl/core-persona-link-{PLAT}.gz" in node_asked
+                      and f"/dl/{release['version']}/core-manifest.json" in node_asked,
+                      f"the core node install asked for {node_asked}")
+                return f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link"
+
+            # Binary verification, hello feature check, browser sign-in, and node pairing are independent once the
+            # core hub passes its documented checks; only _pair_core_node hits the local package site.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as cpool:
+                bin_f = cpool.submit(_verify_core_binaries_and_version)
+                hello_f = cpool.submit(_verify_hello)
+                signin_f = cpool.submit(browser_sign_in, core)
+                node_f = cpool.submit(_pair_core_node)
+                bin_f.result()
+                logs.append(hello_f.result())
+                logs.append(signin_f.result())
+                logs.append(node_f.result())
             logs.append("core edition: installed by the document, hub and manager run, modules: loaded none")
             return head, logs
 

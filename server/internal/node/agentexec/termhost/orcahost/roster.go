@@ -314,7 +314,7 @@ func (chats botChats) describe(b *proto.OrcaBot, space string, sessions map[stri
 	b.AgentLabel = agentLabel(b.Agent)
 	for _, c := range chats.bySpace[space] {
 		changed = max(changed, c.rev)
-		switch state := botStateOfStatus(orcaChatStatus(*c.row)); state {
+		switch state := botStateOfStatus(string(orcaChatStatus(*c.row))); state {
 		case proto.OrcaBotStateBlocked:
 			b.State = proto.OrcaBotStateBlocked
 			blocked = append(blocked, botWait{chat: c.orca, OrcaBotWaiting: proto.OrcaBotWaiting{ID: proto.OrcaRef(proto.OrcaWaitingChat + c.orca),
@@ -382,9 +382,10 @@ func botStateOfStatus(status string) proto.OrcaBotState {
 // botsTold is what the bots looked like when the manager was last told to read them: what their chats said, by Home Chat
 // (tellBots), and what their own list said (tellItems).
 type botsTold struct {
-	mu    sync.Mutex
-	chats map[string]proto.OrcaBot
-	list  string
+	nobodys map[string]bool // by Persona session, whether an open chat was seen to be no bot's (tellNobodys)
+	mu      sync.Mutex
+	chats   map[string]proto.OrcaBot
+	list    string
 	// open are the chats open in the bots' home folders, by Orca session, and listed those of them worktree.ps lists.
 	open, listed map[string]bool
 }
@@ -415,6 +416,24 @@ func (b *Bridge) botChatsMoved(trees []Worktree) bool {
 func (m *botChatMeta) botHome(w Worktree) bool {
 	_, _, known := m.folderBot(w.Path)
 	return w.BotHome || known
+}
+
+// tellNobodys asks the manager to recheck ownership when the book gains or withdraws
+// an ownerless answer. A chat missing from this refresh says nothing.
+func (b *Bridge) tellNobodys(nobodys map[string]bool) {
+	news := false
+	b.told.mu.Lock()
+	if b.told.nobodys == nil {
+		b.told.nobodys = map[string]bool{}
+	}
+	for session, is := range nobodys {
+		news = news || is != b.told.nobodys[session]
+		b.told.nobodys[session] = is
+	}
+	b.told.mu.Unlock()
+	if news {
+		b.local.BotsChanged(nil)
+	}
 }
 
 // tellBots has the manager read the bots again when what their chats say of them is not what it was at the last call: a
@@ -474,7 +493,7 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 		}
 	}
 	if moved || !maps.EqualFunc(before, now, func(a, b proto.OrcaBot) bool { return reflect.DeepEqual(a, b) }) {
-		b.local.BotsChanged()
+		b.local.BotsChanged(nil)
 	}
 }
 
@@ -493,6 +512,6 @@ func (b *Bridge) tellItems(bots []proto.OrcaBot, waiting map[string]bool) {
 	b.told.list = said.String()
 	b.told.mu.Unlock()
 	if changed {
-		b.local.BotsChanged()
+		b.local.BotsChanged(nil)
 	}
 }
