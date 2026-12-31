@@ -787,6 +787,26 @@ describe("the end of a block, with the row of the chat from before", () => {
       expect([reads, lists.length, sent]).toEqual([1, 0, []]);
     });
 
+  it("has the card back with a list that has its chat, when the hub's cards could not be read", async () => {
+    push({ type: "interaction", interaction: blocked });
+    exact = async () => rowsOf(chat("side"));
+    // the open card is on its way, the question after it finds nobody
+    let first: undefined | (() => void), failed = 0;
+    const has = answers;
+    answers = (path, init) => (path !== "/interactions" ? has(path, init) : first ? (failed++, json(502, { error: "away" })) : new Promise<Response>((r) => { first = () => r(json(200, { interactions: [card] })); }));
+    push({ type: "interaction", interaction: card });
+    await wait();
+    says_["a refusal of its chat"]();
+    first!();
+    await wait();
+    expect([failed, await listed(), says(), shut("side")]).toEqual([1, [card.id], false, true]);
+    answers = has;
+    pending = [card];
+    push({ type: "sessions", machine_id: "m1", sessions: [chat("side")] });
+    await wait();
+    expect([await listed(), says(), shut("side")]).toEqual([[card.id], true, false]);
+  });
+
   it("does not go round with a hub that says that the card is open and refuses its chat all the same", async () => {
     exact = async () => rowsOf(chat("side"));
     pending = [card];

@@ -74,18 +74,16 @@ function closeCards(of: (ix: Interaction) => boolean) {
     if (!of(ix)) continue;
     voidRead(chatOfCard(ix)); // no list may have the chat, and then nothing but its card says whose it is
     const closed = ix.bot?.blocked, over = waits.get(ix.id) === 0;
-    // the card is open, or its open copy is on its way: only the hub's cards can say that this is no late word on the block before
-    ask ||= Boolean(ix.bot) && (!closed || over);
-    if (!closed) waits.delete(ix.id);
-    else if (over) {
-      waits.set(ix.id, CHANGES);
+    if (!closed || over) {
+      // the card is open, or its open copy is on its way: only the hub's cards can say that this is no late word on the block before
+      ask ||= Boolean(ix.bot);
+      waits.delete(ix.id);
       closedCards.add(ix.id);
     }
     if (closed && (ix.bot!.name || !closedCards.has(ix.id) || !saidOf.has(chatOfCard(ix)))) {
       if (over || doubted.has(chatOfCard(ix))) changeInteraction(ix.id, ix); // nothing new to show, but newer than a list of cards that is on its way
       continue;
     }
-    closedCards.add(ix.id);
     changeInteraction(ix.id, { ...ix, bot: keptBot(ix) });
   }
 }
