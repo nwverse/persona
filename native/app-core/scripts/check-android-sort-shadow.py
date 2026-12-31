@@ -14,6 +14,8 @@ SHADOW_SYMBOLS = {
     "persona_core_project_entries": "Assistant entries C replay",
     "Java_persona_core_rustcore_NativeBridge_projectSessionSearch": "session search replay",
     "persona_core_project_session_search": "session search C replay",
+    "Java_persona_core_rustcore_NativeBridge_projectInbox": "Inbox replay",
+    "persona_core_project_inbox": "Inbox C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
