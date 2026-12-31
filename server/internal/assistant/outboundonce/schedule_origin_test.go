@@ -42,6 +42,41 @@ func TestScheduledOriginWritesParentTasksThroughSharedBoundary(t *testing.T) {
 	}
 }
 
+func TestScheduleTaskOwnsTodoReusesTaskOwnershipAndPrivacyChecks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("verified origin owns the parent todo", func(t *testing.T) {
+		w := scheduledWorld(t)
+		if !w.gate().ScheduleTaskOwnsTodo(ctx, "home", "run", "parent") {
+			t.Fatal("verified schedule origin was rejected for an owned parent todo")
+		}
+	})
+
+	t.Run("supervision transfer removes origin authority", func(t *testing.T) {
+		w := scheduledWorld(t)
+		w.taskOwners["parent"] = map[string]bool{"main": false}
+		if w.gate().ScheduleTaskOwnsTodo(ctx, "home", "run", "parent") {
+			t.Fatal("old schedule origin retained authority after supervision transfer")
+		}
+	})
+
+	t.Run("restricted target todo is rejected", func(t *testing.T) {
+		w := scheduledWorld(t)
+		w.tasks["parent"] = NewTask(true, true, "main", nil, nil)
+		if w.gate().ScheduleTaskOwnsTodo(ctx, "home", "run", "parent") {
+			t.Fatal("restricted target todo was allowed through schedule origin")
+		}
+	})
+
+	t.Run("missing provenance is rejected", func(t *testing.T) {
+		w := scheduledWorld(t)
+		delete(w.originFor, "run")
+		if w.gate().ScheduleTaskOwnsTodo(ctx, "home", "run", "parent") {
+			t.Fatal("missing schedule provenance was accepted")
+		}
+	})
+}
+
 func TestScheduledOriginCreatesParentScopedTasks(t *testing.T) {
 	for _, tool := range []string{"task_create", "todo_create"} {
 		t.Run(tool, func(t *testing.T) {

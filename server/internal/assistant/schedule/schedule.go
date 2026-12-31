@@ -1786,6 +1786,21 @@ type RoutinePage interface {
 	Edited(ctx context.Context)
 }
 
+func routineEditChangesExecution(prompt string, executionMachineID, launcher, model, effort, tier *string) bool {
+	return prompt != "" || executionMachineID != nil || launcher != nil || model != nil || effort != nil || tier != nil
+}
+
+func routineCallerMatchesOrigin(machine, self string, task Task) bool {
+	if task.OriginSessionID != "" {
+		return task.OriginMachineID == machine && task.OriginSessionID == self
+	}
+	if task.RunSessionID != "" {
+		return task.RunMachineID == machine && task.RunSessionID == self
+	}
+	// Legacy tasks have no creator or run conversation provenance; they carry no origin privilege to preserve.
+	return true
+}
+
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
 func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
 	var a struct {
@@ -2092,6 +2107,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 		if requiresOwner(old) {
 			sc.Mu.Unlock()
 			return "", ErrTaskSelectionsOwner
+		}
+		if routineEditChangesExecution(a.Prompt, a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier) &&
+			!routineCallerMatchesOrigin(machine, self, old) {
+			sc.Mu.Unlock()
+			return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
 		}
 		candidate, err = applyRoutineArgs(ctx, old, false, now, mayBeMain)
 		sc.Mu.Unlock()

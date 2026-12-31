@@ -17,6 +17,7 @@ type persistedOriginRecord struct {
 	Origin    string `json:"origin"`
 	Ref       string `json:"ref"`
 	By        string `json:"by"`
+	Ext       string `json:"ext"`
 	Visitor   bool   `json:"visitor"`
 	DM        string `json:"dm"`
 }
@@ -58,7 +59,7 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 				continue
 			}
 			claimsRun = true
-			if run.OriginMachineID != "" || run.OriginSessionID != "" {
+			if run.OriginMachineID != "" && run.OriginSessionID != "" && run.OriginSessionID != self {
 				runOrigins[[2]string{run.OriginMachineID, run.OriginSessionID}] = struct{}{}
 			}
 		}
@@ -83,9 +84,8 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 		return "", "", false
 	}
 	record, ok := ledger[self]
-	if !ok || record.Origin != originTaskKind || record.By != "start" ||
-		record.Ref != task.ID || record.Visitor || record.DM != "" ||
-		(record.MachineID != "" && record.MachineID != machine) {
+	if !ok || record.Origin != originTaskKind || record.By != "start" || record.Ext != "" ||
+		record.Ref != task.ID || record.Visitor || record.DM != "" || record.MachineID != machine {
 		return "", "", false
 	}
 

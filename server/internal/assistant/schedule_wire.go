@@ -565,14 +565,11 @@ func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, machine, se
 		return false
 	}
 	t = h.s.withBrief(t)
-	supervises := func(who string) bool {
-		return t.Origin == who || t.Supervision.Supervisor == who || h.s.isMain(ctx, who) || h.s.backgroundSupervises(ctx, who, t) || h.s.mayReviewForLeader(ctx, who, t)
-	}
-	if supervises(self) {
+	if t.Origin == self || t.Supervision.Supervisor == self || h.s.isMain(ctx, self) ||
+		h.s.backgroundSupervises(ctx, self, t) || h.s.mayReviewForLeader(ctx, self, t) {
 		return true
 	}
-	_, originSession, verified := h.s.outboundGate().ScheduleTaskOrigin(ctx, machine, self)
-	return verified && supervises(originSession)
+	return h.s.outboundGate().ScheduleTaskOwnsTodo(ctx, machine, self, id)
 }
 
 func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {

@@ -3,6 +3,7 @@ package schedule
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -104,6 +105,8 @@ func TestTaskOriginForRunFailsClosed(t *testing.T) {
 				{RefID: "t1", MachineID: "srv", SessionID: "run-1", OriginMachineID: "home", OriginSessionID: "main"},
 				{RefID: "t1", MachineID: "srv", SessionID: "run-1", OriginMachineID: "home", OriginSessionID: "other"},
 			}, taskOriginLedger("t1", "start", "srv", false), "srv"},
+		{"extension-opened origin", base, nil, `{"run-1":{"machine_id":"srv","origin":"task","ref":"t1","by":"start","ext":"extension"}}`, "srv"},
+		{"empty recorded machine", base, nil, `{"run-1":{"machine_id":"","origin":"task","ref":"t1","by":"start"}}`, "srv"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,6 +156,19 @@ type originCreationHost struct{ Host }
 func (originCreationHost) SelfSpace(context.Context, string) (string, bool) { return "", true }
 func (originCreationHost) IsInternalScheduleCaller(context.Context, string, string) bool {
 	return false
+}
+
+func TestToolScheduleRoutineRejectsForeignPromptEdit(t *testing.T) {
+	f := newFakeHubST().withMachine()
+	h := newTestServiceSK(t, f)
+	h.host = originCreationHost{Host: h.host}
+	setTasks(h, Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
+		Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "main"})
+	_, err := h.ToolScheduleRoutine(context.Background(), "server", "other",
+		json.RawMessage(`{"id":"rt1","prompt":"new prompt"}`))
+	if err == nil || !strings.Contains(err.Error(), "creating conversation") {
+		t.Fatalf("foreign routine prompt edit err=%v, want authorization error", err)
+	}
 }
 
 func TestToolScheduleFollowupStampsImmutableCreatorOrigin(t *testing.T) {
