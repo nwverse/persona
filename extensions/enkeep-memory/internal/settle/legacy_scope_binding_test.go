@@ -76,6 +76,20 @@ func TestLegacyProjectAndReachReadSameBoolean(t *testing.T) {
 	}
 }
 
+func TestExplicitProjectCorrectionStillNarrowsReviewedScope(t *testing.T) {
+	in := legacyProjectTestInput()
+	gamma := Place{System: SystemPersona, Project: "project-gamma"}
+	in.Corrections = []ApplicabilityCorrection{
+		{ID: "exclude-all", At: "2026-12-30", Type: ApplicabilityNotHere, Dimension: CorrectionDimensionPlace, All: true},
+		{ID: "restore-gamma", At: "2026-12-30", Type: ApplicabilityHereToo, Dimension: CorrectionDimensionPlace, Place: &gamma},
+	}
+	app := ComputeApplicability(in)
+	if !app.Place.ExcludeAll || app.Place.Value != TriLimited || len(app.Place.LimitedTo) != 1 ||
+		app.Place.LimitedTo[0].Project != "project-gamma" {
+		t.Fatalf("explicit HereToo narrowing was lost: %+v", app.Place)
+	}
+}
+
 func TestHotMemberUsesTopLevelReviewAndOwnProtection(t *testing.T) {
 	group := entry.ClaimGroup{K: entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeProject, N: "proj-alpha"}}}}
 	claims := &entry.Claims{G: []entry.ClaimGroup{group}}
