@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -183,41 +184,137 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 	return buttons, note, usedAppURL
 }
 
-// MatchExplicitOption matches an owner's chat reply against a decision's options
-// by letter ("A", "B", "B."), 1-based option number ("1", "2", "2."), or exact
-// option label (via MatchOption). Free-text feedback returns -1.
-func MatchExplicitOption(text string, options []assistantwire.TodoDecisionOption) int {
-	if len(options) == 0 {
-		return -1
-	}
-	labels := make([]string, len(options))
-	for i, o := range options {
-		labels[i] = o.Label
-	}
-	if i := MatchOption(text, labels, true); i >= 0 {
-		return i
-	}
+// ExplicitOptionMatch distinguishes no match, a unique option match, and an
+// ambiguous reply (multiple normalized labels match, or a letter/number/label
+// resolves to different options).
+type ExplicitOptionMatch uint8
+
+const (
+	MatchNone ExplicitOptionMatch = iota
+	MatchUnique
+	MatchAmbiguous
+)
+
+func parseUnsignedOptionIndex(text string, n int) (int, bool) {
 	trimmed := strings.TrimRight(strings.TrimSpace(text), ".)、。")
-	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(options) {
-		return n - 1
+	if len(trimmed) == 0 {
+		return -1, false
+	}
+	val := 0
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < '0' || c > '9' {
+			return -1, false
+		}
+		val = val*10 + int(c-'0')
+		if val > n {
+			return -1, false
+		}
+	}
+	if val < 1 {
+		return -1, false
+	}
+	return val - 1, true
+}
+
+// MatchExplicitOptionStatus matches an owner's chat reply against a decision's
+// options by letter ("A", "B", "B."), strict unsigned 1-based option number
+// ("1", "2", "2."), or normalized full label, explicitly separating MatchNone,
+// MatchUnique, and MatchAmbiguous.
+func MatchExplicitOptionStatus(text string, options []assistantwire.TodoDecisionOption) (int, ExplicitOptionMatch) {
+	if len(options) == 0 {
+		return -1, MatchNone
+	}
+	normalize := func(s string) string {
+		return strings.Map(func(r rune) rune {
+			if unicode.IsSpace(r) || unicode.IsPunct(r) {
+				return -1
+			}
+			return r
+		}, s)
+	}
+	answer := normalize(text)
+	if answer == "" {
+		return -1, MatchNone
+	}
+	chosen := -1
+	matches := 0
+	addCandidate := func(idx int) {
+		if chosen == idx {
+			return
+		}
+		chosen = idx
+		matches++
+	}
+	if len(answer) == 1 {
+		c := answer[0]
+		if c >= 'a' && c <= 'z' {
+			c -= 'a' - 'A'
+		}
+		if c >= 'A' && int(c-'A') < len(options) {
+			addCandidate(int(c - 'A'))
+		}
+	}
+	for i, o := range options {
+		if normalize(o.Label) == answer {
+			addCandidate(i)
+		}
+	}
+	if idx, ok := parseUnsignedOptionIndex(text, len(options)); ok {
+		addCandidate(idx)
+	}
+	switch {
+	case matches == 0:
+		return -1, MatchNone
+	case matches == 1:
+		return chosen, MatchUnique
+	default:
+		return -1, MatchAmbiguous
+	}
+}
+
+// MatchExplicitOption returns the uniquely matched option index, or -1 if none
+// matched or the reply is ambiguous.
+func MatchExplicitOption(text string, options []assistantwire.TodoDecisionOption) int {
+	if idx, status := MatchExplicitOptionStatus(text, options); status == MatchUnique {
+		return idx
 	}
 	return -1
 }
 
-// ExplicitOptionLabel returns the matched option's label, or "" if none matched.
+// ExplicitOptionLabel returns the uniquely matched option's label, or "" if
+// none matched or the reply is ambiguous.
 func ExplicitOptionLabel(text string, options []assistantwire.TodoDecisionOption) string {
-	if i := MatchExplicitOption(text, options); i >= 0 {
-		return options[i].Label
+	if idx, status := MatchExplicitOptionStatus(text, options); status == MatchUnique {
+		return options[idx].Label
 	}
 	return ""
 }
 
-// ReplyMatchesInAppOption reports whether an owner's chat reply explicitly
-// picks a GrantsExecute option by letter ("B"), option number ("2"), or full
-// option label ("Apply fix"). Free-text feedback returns false.
+// ReplyMatchesInAppOption reports whether an owner's chat reply uniquely picks
+// a GrantsExecute option.
 func ReplyMatchesInAppOption(text string, options []assistantwire.TodoDecisionOption) bool {
-	i := MatchExplicitOption(text, options)
-	return i >= 0 && OptionNeedsInAppConfirm(options[i])
+	idx, status := MatchExplicitOptionStatus(text, options)
+	return status == MatchUnique && OptionNeedsInAppConfirm(options[idx])
+}
+
+// ResolveCardReply evaluates a chat reply against a decision's options inside
+// the operation lock. It returns refuseMsg when the reply is ambiguous or picks
+// a GrantsExecute option, resolvedText when it uniquely picks a non-writable
+// option, or matched=false for free-text replies.
+func ResolveCardReply(l i18n.Lang, text string, options []assistantwire.TodoDecisionOption) (resolvedText, refuseMsg string, matched bool) {
+	idx, status := MatchExplicitOptionStatus(text, options)
+	switch status {
+	case MatchAmbiguous:
+		return "", i18n.T(l, "assistant-reports.verdict_decide_hint_none"), true
+	case MatchUnique:
+		if OptionNeedsInAppConfirm(options[idx]) {
+			return "", i18n.T(l, "assistant-reports.execution_confirm_in_app"), true
+		}
+		return options[idx].Label, "", true
+	default:
+		return "", "", false
+	}
 }
 
 // BatchOutcomeToast chooses the toast kind and text for a Feishu batch confirm
@@ -283,6 +380,26 @@ func BatchIneligibleReasonKey(whyOwner, recommend string, options []assistantwir
 	default:
 		return "assistant-reports.batch_reason_manual"
 	}
+}
+
+// BatchItemLinks picks the summary-row link for an individual-review batch item
+// (preferring the to-do page for writable in-app confirmation items) and omits
+// that same URL from the collapsible detail when the item is already shown inline.
+func BatchItemLinks(reasonKey, taskLink, evidenceLink string, inlineShown bool) (rowLink, detailTaskLink, detailEvidenceLink string) {
+	rowLink = evidenceLink
+	if rowLink == "" || (reasonKey == "assistant-reports.execution_confirm_in_app" && taskLink != "") {
+		rowLink = taskLink
+	}
+	detailTaskLink, detailEvidenceLink = taskLink, evidenceLink
+	if inlineShown {
+		if detailTaskLink == rowLink {
+			detailTaskLink = ""
+		}
+		if detailEvidenceLink == rowLink {
+			detailEvidenceLink = ""
+		}
+	}
+	return rowLink, detailTaskLink, detailEvidenceLink
 }
 
 // BatchResultReason formats a failed batch decision item's reason, preserving

@@ -481,12 +481,44 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 			if ReplyMatchesInAppOption(reply, options) != options[pick].GrantsExecute {
 				rt.Fatalf("ReplyMatchesInAppOption(%q) != GrantsExecute (%v)", reply, options[pick].GrantsExecute)
 			}
-			// True free-text sentence must never match an explicit option.
-			free := "Please check staging metrics before deciding tomorrow."
-			if MatchExplicitOption(free, options) != -1 || ReplyMatchesInAppOption(free, options) {
-				rt.Fatalf("free text %q unexpectedly matched an explicit option", free)
+			// True free-text sentence and signed/zero numbers must never match an explicit option.
+			for _, nonMatch := range []string{"Please check staging metrics before deciding tomorrow.", "+1", "-1", "0", "+2"} {
+				if idx, st := MatchExplicitOptionStatus(nonMatch, options); idx != -1 || st != MatchNone {
+					rt.Fatalf("%q unexpectedly matched: idx=%d status=%v", nonMatch, idx, st)
+				}
 			}
 		})
+	})
+
+	t.Run("MatchExplicitOptionStatus distinguishes MatchAmbiguous and rejects signed or zero numbers", func(t *testing.T) {
+		if idx, st := MatchExplicitOptionStatus("2", []assistantwire.TodoDecisionOption{{Label: "2"}, {Label: "2."}}); idx != -1 || st != MatchAmbiguous {
+			t.Fatalf(`["2","2."] + "2" = (%d, %v), want (-1, MatchAmbiguous)`, idx, st)
+		}
+		if idx, st := MatchExplicitOptionStatus("Approve", []assistantwire.TodoDecisionOption{
+			{Label: "Hold"},
+			{Label: "Approve", GrantsExecute: true},
+			{Label: "Approve!"},
+		}); idx != -1 || st != MatchAmbiguous {
+			t.Fatalf(`["Hold","Approve","Approve!"] + "Approve" = (%d, %v), want (-1, MatchAmbiguous)`, idx, st)
+		}
+		if idx, st := MatchExplicitOptionStatus("2", []assistantwire.TodoDecisionOption{{Label: "2"}, {Label: "Other"}}); idx != -1 || st != MatchAmbiguous {
+			t.Fatalf(`["2","Other"] + "2" = (%d, %v), want (-1, MatchAmbiguous)`, idx, st)
+		}
+		if idx, st := MatchExplicitOptionStatus("A", []assistantwire.TodoDecisionOption{{Label: "B"}, {Label: "A"}}); idx != -1 || st != MatchAmbiguous {
+			t.Fatalf(`["B","A"] + "A" = (%d, %v), want (-1, MatchAmbiguous)`, idx, st)
+		}
+		opts := []assistantwire.TodoDecisionOption{{Label: "Hold"}, {Label: "Publish"}}
+		for _, signed := range []string{"+1", "-1", "0", "+2", "-2"} {
+			if idx, st := MatchExplicitOptionStatus(signed, opts); idx != -1 || st != MatchNone {
+				t.Fatalf("%q = (%d, %v), want (-1, MatchNone)", signed, idx, st)
+			}
+		}
+		if resolved, refuse, ok := ResolveCardReply(i18n.En, "B", opts); !ok || refuse != "" || resolved != "Publish" {
+			t.Fatalf("ResolveCardReply(B) = (%q, %q, %v), want (Publish, '', true)", resolved, refuse, ok)
+		}
+		if _, refuse, ok := ResolveCardReply(i18n.En, "2", []assistantwire.TodoDecisionOption{{Label: "2"}, {Label: "2."}}); !ok || refuse == "" {
+			t.Fatalf("ResolveCardReply ambiguous = (refuse=%q, ok=%v), want non-empty refusal", refuse, ok)
+		}
 	})
 
 	t.Run("rapid property test for batch reason priority and multi-item toast invariants", func(t *testing.T) {

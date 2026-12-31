@@ -54,8 +54,10 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 		return false // acceptReply refuses the option; a question must repeat the displayed label verbatim
 	}
 	if !question {
-		if ask.IsDecision() && (decisionformat.MatchExplicitOption(text, ask.Options) >= 0 || ask.Check != "") {
-			return false
+		if ask.IsDecision() {
+			if _, status := decisionformat.MatchExplicitOptionStatus(text, ask.Options); status != decisionformat.MatchNone || ask.Check != "" {
+				return false
+			}
 		}
 		if passWords.MatchString(text) && (!ask.IsDecision() || ask.Recommend != "") {
 			return false
@@ -129,14 +131,11 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
 		return true
 	}
-	explicitOpt := ""
+	explicitIdx, explicitStatus := -1, decisionformat.MatchNone
 	if ask.IsDecision() {
-		explicitOpt = decisionformat.ExplicitOptionLabel(text, ask.Options)
+		explicitIdx, explicitStatus = decisionformat.MatchExplicitOptionStatus(text, ask.Options)
 	}
-	// "OK" to a decision with nothing recommended takes nothing: it is their answer, and goes on as one.
-	// An explicit option (letter, number, or exact label) takes precedence over passWords so a label like
-	// "Approve" on option B never gets misrouted to accept recommended option A.
-	if explicitOpt == "" && passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
+	if explicitStatus == decisionformat.MatchNone && passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
 		// Approval on a pre-reopen card is answered but neither accepts nor reopens; a gone todo keeps old behavior.
 		if ok {
 			if a, asks := s.accept.Ask(id); asks && a.Stale(taskFacts(t)) { // CardTask read the asks
@@ -164,7 +163,8 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		return true
 	}
-	if ask.IsDecision() && ask.Check != "" && explicitOpt != "" {
+	if ask.IsDecision() && ask.Check != "" && explicitStatus == decisionformat.MatchUnique {
+		explicitOpt := ask.Options[explicitIdx].Label
 		result, err := s.chooseOption(decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ask.AskedAt.UTC().Format(timeKeyLayout), explicitOpt)
 		switch {
 		case errors.Is(err, acceptance.ErrStore):
@@ -185,9 +185,16 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		return true
 	}
-	// The shared text path locks the task and records replies that need no Agent relay.
 	if ask.IsDecision() && (ask.OutsideID != "" || ask.Check != "") {
-		result, err := s.answerDecisionText(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), text)
+		if explicitStatus == decisionformat.MatchAmbiguous {
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.verdict_decide_hint_none"))
+			return true
+		}
+		replyText := text
+		if ask.OutsideID != "" && explicitStatus == decisionformat.MatchUnique && !decisionformat.OptionNeedsInAppConfirm(ask.Options[explicitIdx]) {
+			replyText = ask.Options[explicitIdx].Label
+		}
+		result, err := s.answerDecisionText(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), replyText)
 		switch {
 		case errors.Is(err, acceptance.ErrStore):
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
@@ -241,13 +248,13 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			}
 			return true
 		}
-		if decisionformat.ReplyMatchesInAppOption(text, current.Options) {
-			turn.End()
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.execution_confirm_in_app"))
-			return true
-		}
-		if matched := decisionformat.ExplicitOptionLabel(text, current.Options); matched != "" {
-			text = matched
+		if matchedText, refuse, matched := decisionformat.ResolveCardReply(l, text, current.Options); matched {
+			if refuse != "" {
+				turn.End()
+				s.chat().Note(ctx, larkhost.Target{}, messageID, refuse)
+				return true
+			}
+			text = matchedText
 		}
 	}
 	if manualTerminalAnswer(&current, text, t.Agents) {

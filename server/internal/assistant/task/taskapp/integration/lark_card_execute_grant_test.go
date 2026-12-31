@@ -1406,6 +1406,141 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 			}
 			e.assertAskStillOpen(askedAt, 0)
 		})
+
+		// Ambiguous replies and signed numbers must never fall through to PassPattern or record a decision.
+		for _, tc := range []struct {
+			name    string
+			reply   string
+			rec     string
+			check   string
+			options []map[string]any
+		}{
+			{
+				name:  "ambiguous 2 vs 2. on normal decision records nothing",
+				reply: "2",
+				rec:   "2",
+				options: []map[string]any{
+					{"label": "2", "leads_to": "Option 2"},
+					{"label": "2.", "leads_to": "Option 2 dot", "grants_execute": true},
+				},
+			},
+			{
+				name:  "ambiguous 2 vs 2. on periodic check records nothing",
+				reply: "2",
+				rec:   "2",
+				check: "daily_check",
+				options: []map[string]any{
+					{"label": "2", "leads_to": "Option 2"},
+					{"label": "2.", "leads_to": "Option 2 dot", "grants_execute": true},
+				},
+			},
+			{
+				name:  "ambiguous Approve vs Approve! does not accept Hold via PassPattern",
+				reply: "Approve",
+				rec:   "Hold",
+				options: []map[string]any{
+					{"label": "Hold", "leads_to": "Stay read-only"},
+					{"label": "Approve", "leads_to": "Apply fix", "grants_execute": true},
+					{"label": "Approve!", "leads_to": "Apply urgent fix"},
+				},
+			},
+			{
+				name:  "signed +1 is not treated as option 1",
+				reply: "+1",
+				rec:   grantResearchChoice,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, cardID, askedAt := newLarkGrantEnv(t, decisionSeed{recommend: tc.rec, options: tc.options})
+				if tc.check != "" {
+					e.editStoredAsk(func(ask map[string]any) { ask["check"] = tc.check })
+				}
+				sendReply(e, cardID, "om_reply_ambig_"+tc.name, tc.reply)
+				if tc.reply != "+1" {
+					waitUntil(t, "ambiguous reply note sent", func() bool {
+						e.hub.mu.Lock()
+						defer e.hub.mu.Unlock()
+						return len(e.hub.notes) > 0
+					})
+				} else {
+					waitUntil(t, "signed +1 routed as discussion", func() bool {
+						e.hub.mu.Lock()
+						defer e.hub.mu.Unlock()
+						return len(e.hub.sends) > 0
+					})
+				}
+				e.assertAskStillOpen(askedAt, 0)
+			})
+		}
+
+		// Outside non-writable decision replying "B" must expand to option B's display label ("Publish").
+		t.Run("outside non-writable decision reply B expands to Publish", func(t *testing.T) {
+			e, _, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
+			rev := false
+			rawReq, err := json.Marshal(w.OutsideDecisionRequest{
+				Ref:           "nightly-r5-check",
+				Title:         "Publish nightly build?",
+				Background:    "Checks passed.",
+				WhyOwner:      "only_owner_knows",
+				Recommend:     "Hold",
+				CostOfWaiting: "Next nightly waits.",
+				Reversible:    &rev,
+				Options: []w.OutsideDecisionOption{
+					{Label: "Publish", LeadsTo: "Users receive build"},
+					{Label: "Hold", LeadsTo: "No build goes out"},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/decisions", strings.NewReader(string(rawReq)))
+			req.Header.Set(assistant.RoleHeader, "extension")
+			req.Header.Set(w.ExtensionHeader, "nightly")
+			rec := httptest.NewRecorder()
+			e.svc.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("raise outside decision HTTP %d: %s", rec.Code, rec.Body.String())
+			}
+			var raised w.OutsideDecisionReply
+			if err := json.Unmarshal(rec.Body.Bytes(), &raised); err != nil || raised.Decision == nil {
+				t.Fatalf("decode outside decision: %v %s", err, rec.Body.String())
+			}
+			const outCardID = "om_card_outside_r5"
+			var asks map[string]map[string]any
+			if ok, err := e.store.Setting(t.Context(), "assistant.acceptance", &asks); err != nil || !ok || asks[string(raised.Decision.AskTodoID)] == nil {
+				t.Fatalf("missing outside ask %s: ok=%v err=%v", raised.Decision.AskTodoID, ok, err)
+			}
+			asks[string(raised.Decision.AskTodoID)]["message_id"] = outCardID
+			asks[string(raised.Decision.AskTodoID)]["messages"] = []any{outCardID}
+			if err := e.store.PutSetting(t.Context(), "assistant.acceptance", asks); err != nil {
+				t.Fatal(err)
+			}
+			e.svc = newService(assistant.Options{Hub: e.hub, Store: func() assistant.Store { return e.store }, Logf: safeTestLogf(t)})
+			t.Cleanup(e.svc.Close)
+			sendReply(e, outCardID, "om_reply_outside_B", "B")
+			waitUntil(t, "outside decision answered", func() bool {
+				pollReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/decisions/"+string(raised.Decision.ID), nil)
+				pollReq.Header.Set(assistant.RoleHeader, "extension")
+				pollReq.Header.Set(w.ExtensionHeader, "nightly")
+				pollRec := httptest.NewRecorder()
+				e.svc.ServeHTTP(pollRec, pollReq)
+				var polled w.OutsideDecisionReply
+				_ = json.Unmarshal(pollRec.Body.Bytes(), &polled)
+				return polled.Decision != nil && polled.Decision.State == w.OutsideDecisionAnswered
+			})
+			pollReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/decisions/"+string(raised.Decision.ID), nil)
+			pollReq.Header.Set(assistant.RoleHeader, "extension")
+			pollReq.Header.Set(w.ExtensionHeader, "nightly")
+			pollRec := httptest.NewRecorder()
+			e.svc.ServeHTTP(pollRec, pollReq)
+			var polled w.OutsideDecisionReply
+			if err := json.Unmarshal(pollRec.Body.Bytes(), &polled); err != nil || polled.Decision == nil || polled.Decision.Answer == nil {
+				t.Fatalf("poll outside decision: %v %s", err, pollRec.Body.String())
+			}
+			if got := polled.Decision.Answer.Text; got != "Publish" {
+				t.Fatalf("outside decision Answer.Text = %q (Option=%q), want %q", got, polled.Decision.Answer.Option, "Publish")
+			}
+		})
 	})
 
 	t.Run("real posted Feishu card with publicURL emits exactly one deduplicated open_url button", func(t *testing.T) {
