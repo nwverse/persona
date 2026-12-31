@@ -7,6 +7,10 @@
       "id"
     ],
     "properties": {
+      "depth": {
+        "type": "string",
+        "description": "Owner time: quick or deep. Empty clears."
+      },
       "id": {
         "type": "string"
       },

@@ -69,6 +69,7 @@ func (s *Service) toolTodo(ctx context.Context, machine, self, name string, args
 
 // ---- reading ----
 
+// toolTodoListFor supports compatibility tests for ordinary lists only. Views require a caller machine.
 func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.RawMessage) (string, error) {
 	return s.listTodoTool(ctx, "", self, args)
 }
@@ -79,18 +80,18 @@ func (s *Service) listTodoTool(ctx context.Context, machine, self string, args j
 	if err != nil {
 		return "", err
 	}
-	if a.View != "" {
+	if a.View() != "" {
 		if !s.isMain(ctx, self) || !s.canReadPersonalMemory(ctx, machine, self) {
 			return "", errors.New("attention views require the main conversation")
 		}
 		board := briefTaskPort{s: s}.BoardRows(ctx, string(s.botLang(ctx)), s.webBase(ctx), now)
 		open := briefTodoPort{s: s}.OpenProgressTodos(ctx)
-		return cmp.Or(briefingadapt.AttentionSummary(s.attentionNow(ctx), now.In(loc), board, open, a.View, a.Depth, a.Limit, true), `{"attention":{}}`), nil
+		return cmp.Or(briefingadapt.AttentionSummary(s.attentionNow(ctx), now.In(loc), board, open, a.View(), a.Depth(), a.Limit(), true), `{"attention":{}}`), nil
 	}
-	status, kind, convID, waitingKind := a.Status, a.Kind, string(a.ConversationID), a.WaitingKind
-	before, after, q := a.Before, a.After, a.Query
+	convID := a.Conversation()
+	withAgents, filterAgents := a.AgentFilter()
 	project := ""
-	if p := strings.TrimSpace(a.Project); p != "" {
+	if p := a.Project(); p != "" {
 		slug, err := s.todoProject(ctx, p)
 		if err != nil {
 			return "", err
@@ -99,28 +100,22 @@ func (s *Service) listTodoTool(ctx context.Context, machine, self string, args j
 	}
 
 	list, err := projectBookRows(ctx, &s.todos, nil, func(t *Todo) bool {
-		return (a.Depth == "" || a.Depth == t.Depth) && !(status == "open" && t.DoneAt != nil && t.StartError == "" || status == "done" && t.DoneAt == nil) &&
-			(project == "" || t.Project == project) && (waitingKind == "" || t.WaitingKind == waitingKind) &&
-			(kind == "" || (kind == db.KindConcern) == t.IsConcern()) && (t.ItemType != db.ItemTypePersonal || !isOutwardReader(ctx)) // the owner's own: not a visitor's
+		return a.MatchesRow(t.Depth, t.WaitingKind, t.DoneAt != nil, t.StartError != "", t.IsConcern()) &&
+			(project == "" || t.Project == project) &&
+			(t.ItemType != db.ItemTypePersonal || !isOutwardReader(ctx)) // the owner's own: not a visitor's
 	}, formatOwnedTodo)
 	if err != nil {
 		return "", err
 	}
 	list = slices.DeleteFunc(list, func(t Todo) bool {
 		by, hasDue := t.DueBy(loc)
-		if (!before.IsZero() || !after.IsZero()) && !hasDue || !before.IsZero() && by.After(before) || !after.IsZero() && by.Before(after) {
-			return true
-		}
-		if a.Overdue && !t.Overdue(now, loc) {
-			return true
-		}
-		if a.WithAgents != nil && *a.WithAgents != todoHasAgents(t) {
+		if !a.MatchesDue(by, hasDue) || a.OverdueOnly() && !t.Overdue(now, loc) || filterAgents && withAgents != todoHasAgents(t) {
 			return true
 		}
 		if convID != "" && !s.todoMatchesConversation(ctx, t, convID) {
 			return true
 		}
-		return q != "" && !strings.Contains(strings.ToLower(t.Title+"\n"+t.Notes), q)
+		return !a.MatchesText(t.Title, t.Notes)
 	})
 	sortTodosByDue(list, loc, prioritizeOwnerRequestsOf(s.settings(ctx)))
 
@@ -131,8 +126,8 @@ func (s *Service) listTodoTool(ctx context.Context, machine, self string, args j
 	lifecycle := askround.ToolLifecycle(ctx, s, &s.askTodos)
 	fmt.Fprintf(&b, "%d to-do(s), times in %s:\n", len(list), loc)
 	for i, t := range list {
-		if i == a.Limit {
-			fmt.Fprintf(&b, "… and %d more: filter, or raise limit (at most 200).\n", len(list)-a.Limit)
+		if i == a.Limit() {
+			fmt.Fprintf(&b, "… and %d more: filter, or raise limit (at most 200).\n", len(list)-a.Limit())
 			break
 		}
 		b.WriteString("- " + todoLine(t, now, loc) + "\n")
@@ -616,8 +611,8 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	if err != nil {
 		return "", err
 	}
-	e := db.TodoEdit{ExpectedUpdatedAt: expected}
-	changed := false
+	e := db.TodoEdit{ExpectedUpdatedAt: expected, Depth: a.Depth.Edit()}
+	changed := e.Depth != nil
 	for _, f := range []struct {
 		name string
 		raw  json.RawMessage
@@ -634,7 +629,6 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 		{"notes", a.Notes, func(v string) error { v = strings.TrimSpace(v); e.Notes = &v; return nil }},
 		{"due", a.Due, func(v string) error { e.SetDue = true; return schedule.SetToolDue(&e, v, now, loc) }},
 		{"remind", a.Remind, func(v string) error { e.SetRemind = true; return schedule.SetToolRemind(&e, v, now, loc) }},
-		{"depth", a.Depth, func(v string) error { e.Depth = &v; return assistantwire.ValidateDepth(v) }},
 		{"priority", a.Priority, func(v string) error { pr, err := todoPriority(v); e.Priority = &pr; return err }},
 		{"project", a.Project, func(v string) error { return s.setTodoProject(ctx, &v, &e) }},
 		{"audience", a.Audience, func(v string) error { aud, err := todoAudience(v); e.Audience = &aud; return err }},
@@ -685,7 +679,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 	e.PartOf, e.After = links.PartOf, links.After
 	changed = changed || !pieces.empty()
 	if !a.SourceCheck() && !changed && !a.TransferSupervision && a.OutwardReply == nil {
-		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
+		return "", errors.New(tododir.NotSaved(tododir.UnknownArgs(args, a)) + "nothing to change: give title, notes, due, remind, depth, priority, project, audience, direction_id, conversation_id, waiting_kind, waiting_on, part_of, after, transfer_supervision or outward_reply")
 	}
 	if err := taskapp.ValidateWaitingEdit(t.WaitingKind, t.WaitingOn, e); err != nil {
 		return "", err

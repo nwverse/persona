@@ -8,6 +8,13 @@
       "verdict"
     ],
     "properties": {
+      "depth": {
+        "type": "string",
+        "enum": [
+          "quick",
+          "deep"
+        ]
+      },
       "links": {
         "type": "array",
         "maxItems": 4,
@@ -237,8 +244,7 @@
         "type": "string"
       },
       "recheck_url_if_approval_required": {
-        "type": "string",
-        "description": "job URL"
+        "type": "string"
       },
       "link": {
         "type": "string"
@@ -364,7 +370,7 @@
         "properties": {
           "reason": {
             "type": "string",
-            "description": "why override a failed review"
+            "description": "override reason"
           }
         }
       },

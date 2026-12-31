@@ -23,6 +23,14 @@
         "questions"
       ],
       "properties": {
+        "depth": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "deep"
+          ],
+          "description": "Owner time: minutes or focused work."
+        },
         "todo_id": {
           "type": "string"
         },
@@ -4310,6 +4318,13 @@
         "verdict"
       ],
       "properties": {
+        "depth": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "deep"
+          ]
+        },
         "links": {
           "type": "array",
           "maxItems": 4,
@@ -4539,8 +4554,7 @@
           "type": "string"
         },
         "recheck_url_if_approval_required": {
-          "type": "string",
-          "description": "job URL"
+          "type": "string"
         },
         "link": {
           "type": "string"
@@ -4666,7 +4680,7 @@
           "properties": {
             "reason": {
               "type": "string",
-              "description": "why override a failed review"
+              "description": "override reason"
             }
           }
         },
@@ -5480,6 +5494,22 @@
     "input_schema": {
       "type": "object",
       "properties": {
+        "depth": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "deep"
+          ],
+          "description": "Owner time: minutes or focused work."
+        },
+        "view": {
+          "type": "string",
+          "enum": [
+            "decisions",
+            "digest"
+          ],
+          "description": "Main only: pending cards or scheduled attention summary. Only depth and limit apply."
+        },
         "status": {
           "type": "string",
           "enum": [
@@ -5572,6 +5602,14 @@
         "title"
       ],
       "properties": {
+        "depth": {
+          "type": "string",
+          "enum": [
+            "quick",
+            "deep"
+          ],
+          "description": "Owner time: minutes or focused work."
+        },
         "title": {
           "type": "string",
           "description": "One-line task in user's language."
@@ -5755,6 +5793,10 @@
         "id"
       ],
       "properties": {
+        "depth": {
+          "type": "string",
+          "description": "Owner time: quick or deep. Empty clears."
+        },
         "id": {
           "type": "string"
         },
