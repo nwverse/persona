@@ -7290,6 +7290,31 @@ function LazyChatEmptyState(props: { assistant?: boolean; personaName: string; c
 // right end the side panels' buttons (Background tasks, Team, Files), the terminal view, and ⋯. The state is said above the
 // composer (the running status bar) and in the sidebar, the git branch in the composer footer, the model is the composer's
 // pill, the permission mode the composer's picker; the rest is in ⋯ and Session info.
+const SPATIAL_READY_OBSERVER_OPTIONS: MutationObserverInit = {
+  attributes: true,
+  attributeFilter: ["data-spatial-ready"],
+};
+
+function useSpatialReady(enabled: boolean): boolean {
+  const [spatialReady, setSpatialReady] = useState(
+    () => enabled && typeof document !== "undefined" && document.documentElement.dataset.spatialReady === "true",
+  );
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") {
+      setSpatialReady(false);
+      return;
+    }
+    const rootEl = document.documentElement;
+    const sync = () => setSpatialReady(rootEl.dataset.spatialReady === "true");
+    sync();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(rootEl, SPATIAL_READY_OBSERVER_OPTIONS);
+    return () => observer.disconnect();
+  }, [enabled]);
+  return spatialReady;
+}
+
 export const Header = memo(function Header({
   session,
   locateTarget,
@@ -7535,22 +7560,7 @@ export const Header = memo(function Header({
   const mainId = useStore((s) => s.assistant?.main);
   const assistantPick = useMemo(() => ({ background_supervisor: bgSupervisor, main: mainId }), [bgSupervisor, mainId]);
   const showSpatialWindow = fixed.controls.has("open-spatial") && Boolean(isAgentMenu && session && isSpatialUi());
-  const [spatialReady, setSpatialReady] = useState(
-    () => typeof document !== "undefined" && document.documentElement.dataset.spatialReady === "true",
-  );
-  useEffect(() => {
-    if (!showSpatialWindow || typeof document === "undefined") {
-      setSpatialReady(false);
-      return;
-    }
-    const rootEl = document.documentElement;
-    const sync = () => setSpatialReady(rootEl.dataset.spatialReady === "true");
-    sync();
-    if (typeof MutationObserver === "undefined") return;
-    const observer = new MutationObserver(sync);
-    observer.observe(rootEl, { attributes: true, attributeFilter: ["data-spatial-ready"] });
-    return () => observer.disconnect();
-  }, [showSpatialWindow]);
+  const spatialReady = useSpatialReady(showSpatialWindow);
   const panelVisible = ownPanel && (!layout.maximized || narrow);
   const terminalVisible = showTerminal && view === "term";
   const backToChat = () => {
