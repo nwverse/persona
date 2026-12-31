@@ -9,7 +9,8 @@ import { setRosterDefault } from "../../lib/manager-choice";
 import { KnowledgeTopicsSwitch } from "../settings/KnowledgeTopics";
 import { EntryDetail } from "./KBDetail";
 import { KnowledgeMap, measureAt, textWidth } from "./KnowledgeMap";
-import { setTextSize, TEXT_SCALES } from "../../ui/look";
+import { setTextSize } from "../../ui/look";
+import { TEXT_SCALES } from "../../ui/text-scale-factor";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 type Request = { url: string; init: RequestInit; resolve: (value: Response) => void };

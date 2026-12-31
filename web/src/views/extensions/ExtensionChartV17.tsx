@@ -15,7 +15,7 @@ import { ChartFrame, ChartSeriesTable, LABEL_H, plotHeight } from "./ChartFrame"
 import { useTween } from "../../ui/motion";
 import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
-import { useTextScale } from "../../ui/look";
+import { useTextScale } from "../../ui/text-scale-factor";
 
 /** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
 const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;

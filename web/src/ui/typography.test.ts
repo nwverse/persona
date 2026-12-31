@@ -5,7 +5,7 @@ import postcss, { parse, type ChildNode, type Container, type Rule } from "postc
 import { describe, expect, it } from "vitest";
 import { textScale } from "../lib/text-scale";
 import { FONT_FALLBACKS, SERIF_LATIN_RANGE, SERIF_PROSE_CSS } from "./font-preference";
-import { TEXT_SCALES } from "./look";
+import { TEXT_SCALES } from "./text-scale-factor";
 
 const initial = readFileSync("src/styles.css", "utf8");
 const deferred = readFileSync("src/ui/font-assets/faces.css", "utf8");

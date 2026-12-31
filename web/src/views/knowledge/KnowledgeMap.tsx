@@ -24,7 +24,7 @@ import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { onSegmentKey } from "../../ui/Segmented";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { useTextScale } from "../../ui/look";
+import { useTextScale } from "../../ui/text-scale-factor";
 import { currentKBScope } from "./cache";
 import { giveContext } from "../link/handoff";
 import { ErrorBox } from "./KBList";
