@@ -57,8 +57,6 @@ export interface FinishedItem { kind: "task"; key: string; card: TaskCardMetadat
 
 export interface AssistantEntries {
   needsYou: NeedsYouItem[];
-  /** Owner decisions in this conversation held for the briefing. */
-  canWaitCount?: number;
   /** Completed tasks accepted by their supervisor awaiting optional owner verification (`user_check`): visible with
    *  one-click Pass/Accept in a calm secondary tray, without inflating the urgent red Needs you count. */
   verify: Extract<NeedsYouItem, { kind: "task" }>[];
@@ -403,18 +401,7 @@ export function conversationHandedOutIds(conversation: string, cards: readonly T
   return ids;
 }
 
-export interface ConversationTaskScope {
-  conversation: string;
-  isMain: boolean;
-  todos: readonly Todo[];
-  deferred: Record<string, unknown>;
-  slotIds: ReadonlySet<string | undefined>;
-  byTodo: ReadonlyMap<string, Todo>;
-  openOf: ReturnType<typeof openByView>;
-  canCarry: (todo: Todo) => boolean;
-}
-
-export function assistantEntries(input: AssistantEntriesInput, canWaitTodos?: (scope: ConversationTaskScope) => readonly Todo[]): AssistantEntries {
+export function assistantEntries(input: AssistantEntriesInput): AssistantEntries {
   const { conversation, main, backgroundSupervisor, feed } = input;
   const owns = (owner: string | undefined) => !input.manager || sameManager(owner, input.manager);
   const todos = input.manager ? input.todos.filter((t) => owns(t.manager)) : input.todos;
@@ -712,9 +699,6 @@ export function assistantEntries(input: AssistantEntriesInput, canWaitTodos?: (s
   const runningRoots = trayTaskRoots([...running, ...shelvedItems], todos);
   return {
     needsYou: needsYouFiltered,
-    ...(canWaitTodos && { canWaitCount: canWaitTodos({
-      conversation, isMain, todos, deferred: input.deferred ?? {}, slotIds, byTodo, openOf, canCarry,
-    }).length }),
     verify: verify.sort(newest).map((row) => row.item),
     running,
     runningRoots,

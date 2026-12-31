@@ -131,7 +131,7 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   );
   const rowDisplay = useConversationRowDisplay();
   const result = directPending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
-  const description = [t("sidebar.persona_main"), busy && treeEnabled ? stateName("working") : waits && stateName("bg_waiting"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
+  const description = [t("sidebar.persona_main"), (waits || busy && treeEnabled) && stateName(waits ? "bg_waiting" : "working"), result && t("sidebar.unseen_result")].filter(Boolean).join(" · ");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));

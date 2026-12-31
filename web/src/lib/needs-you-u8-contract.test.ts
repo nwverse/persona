@@ -739,11 +739,7 @@ describe("U8 needs-you cross-surface conservation contract (Web)", () => {
       view: { phase: "needs_you", section: "can_wait", reason: "can_wait", rank: 0 },
       ask: { outcome: "decide", verdict: "Pick later", asked_at: AT, for_briefing: true },
     };
-    const canWaitCount = (todos: Todo[]) => assistantEntries({
-      conversation: D1, main: MAIN, todos, sessions: [], interactions: [], plans: {}, feed: [], now: NOW,
-    }, conversationCanWaitTodos).canWaitCount;
-    expect(canWaitCount([parent, step])).toBe(0);
-    expect(canWaitCount([parent, step, { ...step, id: "standalone", part_of: undefined }])).toBe(1);
+    expect(conversationCanWaitTodos({ conversation: D1, main: MAIN, todos: [parent, step] })).toEqual([]);
     const status = computeConversationSubtaskStatuses({
       todos: [parent, step], knownConversationIds: new Set([D1]), mainId: MAIN, now: NOW,
     }).get(D1);

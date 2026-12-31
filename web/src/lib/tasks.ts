@@ -141,28 +141,6 @@ export function taskFailed(n: TaskNote): boolean {
   return n.status === "failed" || (n.exit_code ?? 0) !== 0;
 }
 
-/** "Background command" / "Monitor event" / "Monitor ended" / "Subagent". */
-export function taskLabel(n: TaskNote): string {
-  switch (n.kind) {
-    case "shell":
-      return t("lib-tasks.kind_shell");
-    case "monitor":
-      return n.status === "event" ? t("lib-tasks.monitor_event") : t("lib-tasks.monitor_ended");
-    case "agent":
-      return t("lib-tasks.kind_agent");
-  }
-  return t("lib-tasks.kind_task");
-}
-
-/** The call's description when we know the call, else what the notice says (a Monitor event: the event's first line). */
-export function taskSubject(n: TaskNote, description?: string): string {
-  if (n.kind === "monitor" && n.status === "event" && n.detail) {
-    const line = firstLine(n.detail);
-    if (line) return line;
-  }
-  return description || n.title || "";
-}
-
 /** How long it ran, short: "40s", "5m", "2h 5m". */
 export function took(s: number): string {
   if (s < 60) return t("lib-tasks.took_seconds", { count: s });
@@ -197,10 +175,6 @@ export function wakeSummary(item: Item): { text: string; failed: boolean } {
   const failed = rest.includes("fail") || rest.includes("error") || (code ? Number(code[1]) !== 0 : false);
   const state = failed ? t("lib-tasks.wake_failed") : rest.includes("kill") || rest.includes("stop") ? t("lib-tasks.wake_stopped") : rest.includes("complet") ? t("lib-tasks.wake_completed") : t("lib-tasks.wake_updated");
   return { text: t("lib-tasks.wake_summary", { kind, state, subject: m[2] }), failed };
-}
-
-function firstLine(s: string): string {
-  return s.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
 }
 
 // ── the session's /loop and background tasks ──

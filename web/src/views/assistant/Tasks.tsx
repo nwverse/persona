@@ -722,7 +722,7 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   useEffect(() => { if (todosLoaded) tellHubOfKeptRestores(); }, [todosLoaded]);
   const excludeDirectionTasks = useUILab("main_tray_exclude_directions", manager);
   const own = useMemo(
-    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, now: Date.now() }, conversationCanWaitTodos),
+    () => assistantEntries({ conversation, main, backgroundSupervisor, manager, todos, sessions: answeredSessions(sessionRows, interactions, answered), interactions, plans, feed, cards: metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, now: Date.now() }),
     // eslint-disable-next-line react-hooks/exhaustive-deps -- tick: re-read the clock once a minute
     [conversation, main, backgroundSupervisor, manager, todos, sessionRows, interactions, answered, plans, feed, metadata, deferred, lookup, restored, clearedFinished, excludeDirectionTasks, tick],
   );
@@ -801,7 +801,9 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   const parkedCount = useMemo(() => new Set(parkedTaskRoots(entries.parked, todos).values()).size, [entries.parked, todos]);
   // Open owner decisions held for the briefing (Can wait): listed low-emphasis, counted separately and never in Needs you (U8).
   // Uses the tray's manager scope and effective conversation membership, excluding steps an open parent carries.
-  const canWaitCount = own.canWaitCount ?? 0;
+  const canWaitCount = useMemo(() => conversationCanWaitTodos({
+    conversation, main, manager, todos, deferred, cards: metadata, feed, plans,
+  }).length, [conversation, main, manager, todos, deferred, metadata, feed, plans]);
   // the Inbox items handed to this conversation that still want a write-back (#24989): the same list the Wrap up
   // chips drew over the composer, now the Wrap up entry's own, so the capsule row is the one row of entries
   const scope = useScope("installed");

@@ -96,14 +96,9 @@ const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
         const title = filedSessionTitle(s, live, t("direction-sessions.agent_fallback"));
         const standing = filedSessionStanding(s, live?.state);
         const waiting = standing.dot === "working" && (live ? isPureBackgroundWait(live) : s.background_waiting);
-        const word = standing.kind === "state" ? stateName(waiting ? "waiting" : standing.state) : "";
-        const tone = standing.kind === "state"
-          ? standing.state === "needs_you"
-            ? "text-status-needs-ink"
-            : standing.state === "working" && !waiting
-              ? "text-orange"
-              : "text-ink-3"
-          : "text-ink-3";
+        const state = standing.kind === "state" && (waiting ? "waiting" : standing.state);
+        const word = state ? stateName(state) : "";
+        const tone = state === "needs_you" ? "text-status-needs-ink" : state === "working" ? "text-orange" : "text-ink-3";
         return (
           <a
             key={key}

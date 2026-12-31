@@ -357,6 +357,7 @@ export function ConversationAgentRow({ session, queuedTask, needsYou, alignDirec
   const ref = useMemo(() => reg(key), [reg, key]);
   const state = session ? (needsYou ? "needs_you" : activityOf(session)) : (queuedTask!.state === "needs_you" ? "needs_you" : "idle");
   const waiting = !!session && state === "working" && isPureBackgroundWait(session);
+  const shownState = waiting ? "waiting" : state;
   const title = session ? sessionTitle(session) : queuedTask!.title;
   const queuedState = queuedTask ? directionStateName(queuedTask.state, queuedTask.wait_kind) : "";
   const queuedTone = queuedTask ? DIRECTION_STATE_TONE[queuedTask.state] : "";
@@ -392,7 +393,7 @@ export function ConversationAgentRow({ session, queuedTask, needsYou, alignDirec
         </span>
         <span className="min-w-0 flex-1 truncate">{title}</span>
         {session ? (
-          <span className={cx("shrink-0 whitespace-nowrap text-submeta", state === "working" && !waiting ? "text-orange" : state === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(waiting ? "waiting" : state)}</span>
+          <span className={cx("shrink-0 whitespace-nowrap text-submeta", shownState === "working" ? "text-orange" : shownState === "needs_you" ? "text-status-needs-ink" : "text-ink-3")}>{stateName(shownState)}</span>
         ) : (
           <span data-task-state={queuedTask!.state} className={cx("shrink-0 whitespace-nowrap text-[11px] font-semibold", queuedTone)}>{queuedState}</span>
         )}
