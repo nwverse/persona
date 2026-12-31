@@ -25,10 +25,12 @@ export function isOutwardCard(ix: Interaction): boolean {
  *
  * A truncated preview without a complete editable draft blocks Allow even when attachments exist. A complete
  * preview with no text but a subject and/or attachments shows them and can be allowed. A complete preview with no
- * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward message card with
- * neither a preview nor a non-blank editable draft is a missing body too; a non-message outward write (a tainted
- * command, deploy or other owner action) and an exact owner proposal show their full command or operation instead
- * and are not blocked. A card without a preview and without an editable draft keeps its existing behavior.
+ * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward card with neither a
+ * preview nor a non-blank editable draft is missing its body too and blocks Allow by default: only an exact owner
+ * proposal (which shows its complete arguments unclipped) and an un-gated built-in non-message outward write (a
+ * tainted shell command, device control or browser run with no message metadata) stay approvable, since they show
+ * their full command or operation instead. A card without a preview and without an editable draft that is not an
+ * outward card keeps its existing behavior.
  */
 export interface OutboundBodyReview {
   /** Canonical preview body; null when the preview has no non-blank text. */
@@ -53,27 +55,46 @@ function trimmed(value: string | undefined | null): string | null {
   return text ? text : null;
 }
 
-/** True when the card carries outbound message content: an outward message channel, an editable draft field (even
- *  blank), sender choices, a frozen draft digest or a voice-lint report. Other outward writes carry none of these. */
-function hasMessageContent(ix: Interaction): boolean {
-  return outwardMessageChannel(ix.tool_name)
-    || typeof ix.editable_text === "string"
+/** Built-in non-message outward writes: tainted shell commands, device control and browser runs. Every other
+ *  outward card (gated Lark titles, MCP connectors, outward channels or unknown tools) requires a message body. */
+const NON_MESSAGE_OUTWARD_TOOL_NAMES = [
+  "bash", "exec_command", "shell", "computer_state", "computer_run", "browser_run", "browser_fetch_download", "iphone_do",
+];
+const NON_MESSAGE_OUTWARD_TOOLS: ReadonlySet<string> = new Set(NON_MESSAGE_OUTWARD_TOOL_NAMES);
+
+/** True when the card carries outbound message metadata: an editable draft field (even blank), sender choices, a
+ *  default or frozen sender, a frozen draft digest or a voice-lint report. */
+function hasOutboundMessageMetadata(ix: Interaction): boolean {
+  return typeof ix.editable_text === "string"
     || (ix.sender_options?.length ?? 0) > 0
     || trimmed(ix.default_sender) !== null
     || trimmed(ix.draft_sha256) !== null
     || (ix.lint_report !== undefined && ix.lint_report !== null);
 }
 
-/** Exact owner proposals show their complete arguments unclipped (mirrors server ask_cards.go). */
+/** Exact owner proposals show their complete arguments unclipped (mirrors server ask_cards.go). A blank editable
+ *  draft string is still message metadata, so it fails closed instead. */
 function isExactOwnerProposal(ix: Interaction): boolean {
-  return ix.owner_proposal === true && trimmed(ix.approval_batch_id) !== null;
+  return ix.owner_proposal === true
+    && typeof ix.editable_text !== "string"
+    && (trimmed(ix.approval_batch_id) !== null || trimmed(ix.tool_name)?.toLowerCase() === "propose_external_actions");
+}
+
+/** A built-in non-message outward write shows its full command, and must carry neither a gated command (which can
+ *  be a degraded gated Lark send) nor any outbound message metadata. */
+function isNonMessageOutwardWrite(ix: Interaction): boolean {
+  const tool = trimmed(ix.tool_name)?.toLowerCase();
+  return (ix.gated_command === undefined || ix.gated_command === null)
+    && !hasOutboundMessageMetadata(ix)
+    && tool !== undefined
+    && NON_MESSAGE_OUTWARD_TOOLS.has(tool);
 }
 
 export function outboundBodyReview(ix: Interaction): OutboundBodyReview | null {
   const preview = ix.message_preview;
   const hasEditableDraft = trimmed(ix.editable_text) !== null;
   if (!preview && !hasEditableDraft) {
-    if (!isOutwardCard(ix) || isExactOwnerProposal(ix) || !hasMessageContent(ix)) return null;
+    if (!isOutwardCard(ix) || isExactOwnerProposal(ix) || isNonMessageOutwardWrite(ix)) return null;
     return {
       body: null,
       subject: null,

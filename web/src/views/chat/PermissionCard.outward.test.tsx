@@ -124,7 +124,7 @@ describe("an outward message's preview on its approval card", () => {
     expect(block.querySelector("[data-message-preview-blocked]")).not.toBeNull();
   });
 
-  it("blocks an empty preview with no subject or attachments, fails closed without a preview on a message card, and allows a non-message outward command", async () => {
+  it("blocks an empty preview with no subject or attachments, fails closed without a preview unless it is a built-in non-message outward command", async () => {
     await draw({ ...send, message_preview: {} });
     expect(preview()?.querySelector("[data-message-preview-blocked]")).not.toBeNull();
     expect(preview()?.querySelector("[data-message-preview-body]")).toBeNull();
@@ -132,7 +132,14 @@ describe("an outward message's preview on its approval card", () => {
     await draw({ ...plain, tool_name: "message_send" });
     expect(preview()?.querySelector("[data-message-preview-blocked]")?.textContent).toBe(t("approval-action.message_preview_missing"));
     expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(true);
+    // A gated Lark title ("Chat") with a gated_command and an unknown outward tool stay blocked by default.
     await draw(plain);
+    expect(preview()?.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(true);
+    await draw({ ...plain, tool_name: "remote_vcs", gated_command: undefined });
+    expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(true);
+    // An un-gated built-in non-message outward write shows its full command and allows.
+    await draw({ ...plain, tool_name: "Bash", gated_command: undefined, tool_input: { command: "git push origin main" } });
     expect(preview()).toBeNull();
     expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(false);
     await draw({ ...plain, outward_write: false, tool_name: "Bash", tool_input: { command: "git status" } });

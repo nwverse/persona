@@ -196,12 +196,27 @@ it("shows subject, body and attachment names together when the message has text"
 });
 
 describe("non-message outward writes and exact owner proposals", () => {
-  it("allows a tainted shell command outward write with no message preview", async () => {
+  it("allows a taint pivot shell outward write with no gated command or message metadata, even when review is required", async () => {
+    for (const tool_name of ["Bash", "exec_command", "shell"]) {
+      api.calls.length = 0;
+      show({
+        id: `ix_taint_${tool_name}`, tool_name, outward_write: true, decision_class: "outward", requires_review: true,
+        summary: "Tainted session (external content) requested shell pivot: git push origin main",
+        tool_input: { command: "git push origin main" },
+      });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+      expect(allowButton().disabled).toBe(false);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([{ allow: true }]);
+    }
+  });
+
+  it("allows a built-in device control outward write with no gated command or message metadata", async () => {
     show({
-      id: "ix_taint", tool_name: "Bash", outward_write: true, decision_class: "outward",
-      summary: "Tainted session (external content) requested remote_vcs pivot: git push origin main",
-      tool_input: { command: "git push origin main" },
-      gated_command: { risk: "write", references: ["git"], line_count: 1 },
+      id: "ix_computer_run", tool_name: "computer_run", outward_write: true, decision_class: "outward",
+      summary: "Run the device action", tool_input: { action: "tap" },
     });
     await flush();
     expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
@@ -225,6 +240,28 @@ describe("non-message outward writes and exact owner proposals", () => {
     act(() => reply.click());
     await flush();
     expect(api.calls.at(-1)).toMatchObject({ text: "approve", approval_reply_to: "ix_owner" });
+
+    api.calls.length = 0;
+    show({
+      id: "ix_owner_tool", tool_name: "propose_external_actions", outward_write: true, owner_proposal: true,
+      summary: "Exact owner proposal", no_hand_back: true,
+    });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+    expect(allowButton().disabled).toBe(false);
+  });
+
+  it("still blocks an exact owner proposal that carries a blank editable draft string", async () => {
+    show({
+      id: "ix_owner_blank", tool_name: "propose_external_actions", outward_write: true, owner_proposal: true,
+      editable_text: "   ", approval_batch_id: "batch_1", summary: "Exact owner proposal", no_hand_back: true,
+    });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+    expect(allowButton().disabled).toBe(true);
+    act(() => allowButton().click());
+    await flush();
+    expect(api.calls).toEqual([]);
   });
 
   it("still blocks a real message card missing a preview and a non-blank draft", async () => {
@@ -237,6 +274,56 @@ describe("non-message outward writes and exact owner proposals", () => {
       act(() => allowButton().click());
       await flush();
       expect(api.calls).toEqual([]);
+    }
+  });
+
+  it("blocks a degraded gated Lark card without a preview", async () => {
+    for (const tool_name of ["飞书", "Bash"]) { // i18n-ignore: server-supplied gated command title
+      api.calls.length = 0;
+      show({
+        id: `ix_lark_${tool_name}`, tool_name, outward_write: true, decision_class: "outward",
+        summary: "Send a message to a Lark chat",
+        gated_command: { risk: "write", references: ["lark"], line_count: 1 },
+      });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([]);
+    }
+  });
+
+  it("blocks a generic MCP outward connector and an unknown outward write without a preview", async () => {
+    for (const tool_name of ["mcp__feishu__send_message", "mcp__slack__post_message", "remote_vcs"]) {
+      api.calls.length = 0;
+      show({ id: `ix_connector_${tool_name}`, tool_name, outward_write: true, decision_class: "outward" });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([]);
+    }
+  });
+
+  it("blocks a built-in non-message outward write that carries a blank draft or message metadata", async () => {
+    for (const tool_name of ["Bash", "computer_run"]) {
+      for (const extra of [
+        { editable_text: "   " },
+        { sender_options: [{ key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" as const }] },
+        { default_sender: "larkcli:bot" },
+        { draft_sha256: "abc123" },
+      ]) {
+        api.calls.length = 0;
+        show({ id: `ix_meta_${tool_name}`, tool_name, outward_write: true, summary: "Outward write", ...extra });
+        await flush();
+        expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+        expect(allowButton().disabled).toBe(true);
+        act(() => allowButton().click());
+        await flush();
+        expect(api.calls).toEqual([]);
+      }
     }
   });
 });

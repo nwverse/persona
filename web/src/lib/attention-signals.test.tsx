@@ -494,7 +494,7 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       localStorage.setItem(key, "0");
       setConfirmationEnabled(false);
       try {
-        const tainted = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } };
+        const tainted = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, requires_review: true, tool_input: { command: "git push origin main" } };
         await show([session("a", "working")]);
         await show([session("a", "needs_you")], [tainted]);
         await act(async () => {});

@@ -80,16 +80,79 @@ describe("outboundBodyReview", () => {
     }
   });
 
-  it("does not require a message preview for a non-message outward write", () => {
+  it("blocks a degraded gated Lark card without a preview, whether titled as a gate or as Bash", () => {
+    for (const tool_name of ["飞书", "Bash"]) { // i18n-ignore: server-supplied gated command title
+      for (const ix of [
+        { ...base, tool_name, outward_write: true, gated_command: { risk: "write" as const, references: ["lark"], line_count: 1 } },
+        { ...base, tool_name, outward_write: true, gated_command: { risk: "unknown" as const, line_count: 3 } },
+      ]) {
+        const r = outboundBodyReview(ix);
+        expect(r?.blocked).toBe(true);
+        expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+        expect(outboundApprovalAllowed(ix)).toBe(false);
+        expect(isOutwardCard(ix)).toBe(true);
+      }
+    }
+  });
+
+  it("blocks a generic MCP outward connector without a preview", () => {
+    for (const tool_name of ["mcp__feishu__send_message", "mcp__slack__post_message", "mcp__mail__send"]) {
+      const ix: Interaction = { ...base, tool_name, outward_write: true, decision_class: "outward" };
+      const r = outboundBodyReview(ix);
+      expect(r?.blocked).toBe(true);
+      expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+      expect(outboundApprovalAllowed(ix)).toBe(false);
+      expect(isOutwardCard(ix)).toBe(true);
+    }
+  });
+
+  it("blocks an unknown outward_write tool without a preview by default", () => {
+    for (const tool_name of ["remote_vcs", "github_comment", "computer_run_extra", "custom_deploy"]) {
+      const ix: Interaction = { ...base, tool_name, outward_write: true };
+      const r = outboundBodyReview(ix);
+      expect(r?.blocked).toBe(true);
+      expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+      expect(outboundApprovalAllowed(ix)).toBe(false);
+    }
+  });
+
+  it("does not require a message preview for a built-in non-message outward write", () => {
+    for (const tool_name of ["Bash", "exec_command", "shell", "computer_state", "computer_run", "browser_run", "browser_fetch_download", "iphone_do"]) {
+      for (const ix of [
+        { ...base, tool_name, outward_write: true },
+        { ...base, tool_name, outward_write: true, requires_review: true },
+      ]) {
+        expect(outboundBodyReview(ix)).toBeNull();
+        expect(outboundApprovalAllowed(ix)).toBe(true);
+        expect(isOutwardCard(ix)).toBe(true);
+      }
+    }
     for (const ix of [
-      { ...base, tool_name: "Bash", outward_write: true },
       { ...base, tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } },
-      { ...base, tool_name: "remote_vcs", outward_write: true },
       { ...base, tool_name: "Bash", outward_write: true, decision_class: "outward" },
+      { ...base, tool_name: " bash ", outward_write: true },
     ]) {
       expect(outboundBodyReview(ix)).toBeNull();
       expect(outboundApprovalAllowed(ix)).toBe(true);
-      expect(isOutwardCard(ix)).toBe(true);
+    }
+  });
+
+  it("fails closed for a built-in non-message outward write with a blank draft string or any message metadata", () => {
+    for (const tool_name of ["Bash", "computer_run"]) {
+      for (const extra of [
+        { editable_text: "   \n\t" },
+        { editable_text: "" },
+        { sender_options: [{ key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" as const }] },
+        { default_sender: "larkcli:bot" },
+        { draft_sha256: "abc123" },
+        { lint_report: { lang: "en" as const, soft_hints: [{ code: "EN_MSG_FILLER" as const, msg: "Filler phrase" }] } },
+      ]) {
+        const ix: Interaction = { ...base, tool_name, outward_write: true, ...extra };
+        const r = outboundBodyReview(ix);
+        expect(r?.blocked).toBe(true);
+        expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+        expect(outboundApprovalAllowed(ix)).toBe(false);
+      }
     }
   });
 
@@ -99,6 +162,8 @@ describe("outboundBodyReview", () => {
       { ...base, tool_name: "message_send", owner_proposal: true, approval_batch_id: "batch_1", outward_write: true },
       { ...base, tool_name: "Bash", owner_proposal: true, approval_batch_id: "batch_1", outward_write: true },
       { ...base, owner_proposal: true, approval_batch_id: " batch_1 ", outward_write: true },
+      { ...base, tool_name: "propose_external_actions", owner_proposal: true, outward_write: true },
+      { ...base, tool_name: " propose_external_actions ", owner_proposal: true, outward_write: true },
     ]) {
       expect(outboundBodyReview(ix)).toBeNull();
       expect(outboundApprovalAllowed(ix)).toBe(true);
@@ -106,6 +171,15 @@ describe("outboundBodyReview", () => {
     }
     expect(outboundBodyReview({ ...base, tool_name: "message_send", owner_proposal: true, outward_write: true })?.reasonKey).toBe("approval-action.message_preview_missing");
     expect(outboundBodyReview({ ...base, tool_name: "message_send", owner_proposal: true, approval_batch_id: "  ", outward_write: true })?.blocked).toBe(true);
+    for (const ix of [
+      { ...base, owner_proposal: true, approval_batch_id: "batch_1", editable_text: "   ", outward_write: true },
+      { ...base, tool_name: "propose_external_actions", owner_proposal: true, editable_text: "", outward_write: true },
+    ]) {
+      const r = outboundBodyReview(ix);
+      expect(r?.blocked).toBe(true);
+      expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
+      expect(outboundApprovalAllowed(ix)).toBe(false);
+    }
   });
 
   it("does not gate decision_class alone or ordinary preview-less cards", () => {

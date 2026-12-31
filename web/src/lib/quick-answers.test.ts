@@ -96,8 +96,10 @@ describe("quickAnswers (#4090, as iOS's 需要你 cards)", () => {
 
   it("keeps quick Deny only for tainted shell outward writes, exact owner proposals and previewless message cards", () => {
     for (const card of [
-      ix({ tool_name: "Bash", outward_write: true, decision_class: "outward", tool_input: { command: "git push origin main" } }),
+      ix({ tool_name: "Bash", outward_write: true, requires_review: true, decision_class: "outward", tool_input: { command: "git push origin main" } }),
       ix({ tool_name: "remote_vcs", outward_write: true }),
+      ix({ tool_name: "mcp__feishu__send_message", outward_write: true }),
+      ix({ tool_name: "飞书", outward_write: true, gated_command: { risk: "write", line_count: 1 } }), // i18n-ignore: server-supplied gated command title
       ix({ tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1", owner_approval_phrases: ["approve"] }),
       ix({ tool_name: "larkx_send", outward_write: true }),
       ix({ tool_name: "mail_send", outward_write: true }),
