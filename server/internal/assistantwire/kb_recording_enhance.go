@@ -2,7 +2,6 @@ package assistantwire
 
 import (
 	"github.com/nwverse/persona/server/internal/buswire"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -82,9 +81,9 @@ type KBReadRecordingAudioResult struct {
 	Held            [][2]float64     `json:"held"`
 	NextFromSeconds *float64         `json:"next_from_seconds,omitempty"`
 	// Day-audio staging only: present while a day recording's staging window is active, omitted for meetings.
-	AudioUploadComplete proto.OptionalBool `json:"audio_upload_complete,omitzero"`
-	AudioSealedAt       string             `json:"audio_sealed_at,omitempty"`
-	AudioUntil          string             `json:"audio_until,omitempty"`
+	AudioUploadComplete *OptionalBool `json:"audio_upload_complete,omitempty"`
+	AudioSealedAt       string        `json:"audio_sealed_at,omitempty"`
+	AudioUntil          string        `json:"audio_until,omitempty"`
 }
 
 // KBAckRecordingAudioParams echoes the complete held snapshot in seconds.
