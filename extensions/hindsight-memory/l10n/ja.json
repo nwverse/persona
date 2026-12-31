@@ -5,7 +5,8 @@
   "configuration": {
     "conversation_enabled": {"title": "会話を同期して検索"},
     "conversation_bank": {"title": "会話専用バンク名"},
-    "allowed_projects": {"title": "許可するプロジェクト"},
+    "allowed_projects": {"title": "許可するプロジェクト（* ですべて）"},
+    "excluded_projects": {"title": "除外するプロジェクト"},
     "conversation_ids": {"title": "同期する会話 ID（空欄ですべての対象会話）"},
     "forget_conversations": {"title": "削除して除外する会話"},
     "endpoint": {"title": "Hindsight サービス URL", "description": "HTTPS のサービスオリジン、または数値のループバック HTTP アドレス。"},

@@ -70,9 +70,17 @@ func TestTierClaudeMDFollowUpQuestions(t *testing.T) {
 					}
 				}
 				// The work guide moves task routing out of the shared instructions.
-				const routing = "Main: clarify task direction only if ambiguity affects next steps."
-				if wantRouting := !workGuide; strings.Contains(got, routing) != wantRouting {
-					t.Errorf("%s lang=%q workGuide=%v: unexpected direction clarification rule", tier, lang, workGuide)
+				for _, rule := range []string{
+					"Main: route to a matching direction.",
+					"Ask only if ambiguity affects handling.",
+					"`direction_name`: short, no date/type.",
+				} {
+					if want := !workGuide; strings.Contains(got, rule) != want {
+						t.Errorf("%s lang=%q workGuide=%v: want %q present=%v", tier, lang, workGuide, rule, want)
+					}
+				}
+				if strings.Contains(got, "Use `persona-work` as needed") != workGuide {
+					t.Errorf("%s lang=%q workGuide=%v: unexpected work guide reference", tier, lang, workGuide)
 				}
 				if !strings.Contains(got, "不可逆操作须明确批准，禁到期自动执行。") {
 					t.Errorf("%s lang=%q workGuide=%v lost explicit irreversible approval", tier, lang, workGuide)

@@ -231,6 +231,52 @@ class PeopleLookupTest(unittest.TestCase):
             release_slow.set()
             t.join(timeout=1.0)
 
+    def test_backend_search_exception_is_not_negatively_cached(self):
+        now = [1000.0]
+
+        class FlakyBackend(FixtureBackend):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def search(self, query):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("transient rate limit")
+                return [
+                    {
+                        "type": "user",
+                        "id": "u_flaky",
+                        "title": "Flaky User",
+                        "handle": "flaky_user",
+                    }
+                ]
+
+        backend = FlakyBackend()
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(os.path.join(tmp, "larkx.db"))
+            conn = Connector(backend, store, FakeHub())
+            conn._signed_in = True
+            lookup = PeopleLookup(conn, clock=lambda: now[0])
+
+            # First call fails transiently -> miss, but must NOT populate the 60s negative cache.
+            res1 = lookup.resolve({"contribution": "larkx", "queries": ["@flaky_user"]})
+            self.assertEqual(res1["matches"], [])
+            self.assertEqual(backend.calls, 1)
+
+            # Immediate retry at the exact same clock timestamp must re-query and resolve cleanly.
+            res2 = lookup.resolve({"contribution": "larkx", "queries": ["@flaky_user"]})
+            self.assertEqual(len(res2["matches"]), 1)
+            self.assertEqual(res2["matches"][0]["id"], "u_flaky")
+            self.assertEqual(res2["matches"][0]["name"], "Flaky User")
+            self.assertEqual(backend.calls, 2)
+
+            # Positive result is now cached.
+            res3 = lookup.resolve({"contribution": "larkx", "queries": ["@flaky_user"]})
+            self.assertEqual(len(res3["matches"]), 1)
+            self.assertEqual(backend.calls, 2)
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

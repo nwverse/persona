@@ -1,4 +1,4 @@
-package imessage
+package main
 
 import (
 	"context"
@@ -9,6 +9,7 @@ import (
 
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona-extensions/extensions/imessage/internal/hubconn"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -93,7 +94,7 @@ func TestMachineNameResolverRapidSingleflight(t *testing.T) {
 		close(release)
 		wg.Wait()
 		close(results)
-		wantName := sanitizeDisplayName(name)
+		wantName := hubconn.SanitizeDisplayName(name)
 		for got := range results {
 			if got != wantName {
 				rt.Fatalf("resolved name = %q, want %q", got, wantName)

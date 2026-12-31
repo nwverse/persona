@@ -1,4 +1,4 @@
-package reader
+package imessage
 
 import (
 	"context"
@@ -62,7 +62,7 @@ func TestNamesRapidSingleflight(t *testing.T) {
 		release := make(chan struct{})
 		var calls atomic.Int32
 		r := &Reader{
-			home: t.TempDir(),
+			Home: t.TempDir(),
 			loadContactsHook: func(ctx context.Context, _, _ string) (*contacts, error) {
 				if calls.Add(1) == 1 {
 					close(started)
@@ -112,7 +112,7 @@ func TestNamesRapidSingleflight(t *testing.T) {
 		var calls2 atomic.Int32
 		var underlyingCanceled atomic.Bool
 		r2 := &Reader{
-			home: t.TempDir(),
+			Home: t.TempDir(),
 			loadContactsHook: func(ctx context.Context, _, _ string) (*contacts, error) {
 				calls2.Add(1)
 				close(started2)
@@ -163,7 +163,7 @@ func TestNamesRapidSingleflight(t *testing.T) {
 		started3 := make(chan struct{})
 		aborted := make(chan struct{})
 		r3 := &Reader{
-			home: t.TempDir(),
+			Home: t.TempDir(),
 			loadContactsHook: func(ctx context.Context, _, _ string) (*contacts, error) {
 				close(started3)
 				<-ctx.Done()
@@ -198,7 +198,7 @@ func TestNamesRapidSingleflight(t *testing.T) {
 
 		// A non-cancellation failure falls back to an empty book and clears the loader.
 		r4 := &Reader{
-			home: t.TempDir(),
+			Home: t.TempDir(),
 			loadContactsHook: func(context.Context, string, string) (*contacts, error) {
 				return nil, errors.New("missing address book")
 			},

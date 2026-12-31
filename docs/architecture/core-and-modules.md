@@ -422,12 +422,13 @@ settings, computer login diagnostics and PR check snapshots.
 The extension has its own Go module. Run `GOWORK=off GOPROXY=off go test -race -count=1 ./...` from its directory.
 `TestStandardExtensionsArePortable` checks standalone modules that the server's `./...` pattern skips.
 
-For people reading Messages on one selected Mac, the built-in and the verified official package use
-the same read-only Manager program and Darwin reader in `server/extensions/imessage`. The tagged composition
-roots register the standard program and its local handler. The Manager uses the connector protocol and
-`server/internal/imessagewire` for owner pages. It never imports the reader. The host preserves the
-`module.imessage` flag, the settings target and the original consent for the built-in. Only the package
-requires installation of a leased program and approval of its added permissions.
+For people reading Messages on one selected Mac, the verified official standalone package in
+`extensions/imessage` provides the read-only Manager program and Darwin leased node reader
+(the duplicate bundled copy was retired in #51770). The tagged composition
+root keeps `messagesMetadata` (`module.imessage` and Settings target) so older nodes and host switches stay
+compatible without linking the reader. The Manager uses the connector protocol and
+`server/internal/imessagewire` for owner pages. It never imports the reader. Only the package
+requires installation of a leased program and approval of its permissions.
 
 The host checks provenance and the exact reader contract before a package can take the reserved slot.
 It resolves the selected Mac and migrates the old `imessage.machine` setting once. On a change of Mac or
@@ -438,9 +439,9 @@ or hiding the Inbox source stops content reads without changing the owner's save
 taking away their Messages view. See `docs/extensions/extensions.md` ("Programs running on computers").
 
 Older Managers can call either `connector.*` or `plugin.node.call`. The node routes both to the live lease
-when present. Otherwise `server/internal/node/imessageport` forwards to `imessage.ServeLocal` and preserves
-the RPC error codes. With `persona_without_imessage` or `persona_core_only`, neither command graph links
-the extension. The node can accept an official handoff but advertises no built-in Messages reader.
+when present. Without a live lease (or with `persona_without_imessage` / `persona_core_only`),
+`server/internal/node/imessageport` has no bundled fallback and answers as a computer without Messages.
+The node still announces `builtin_handoffs: ["imessage"]` to accept an official package lease.
 Without an active installation the Manager exposes no connector and returns 404 on `/api/v1/imessage`.
 
 The `lark` module (#13404) runs in the manager process under the extension host. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
@@ -474,10 +475,10 @@ needs in its own terms:
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
 - optional terminal engines (Tern, Rex) use [in-process drivers](../integrations/engines.md#optional-terminal-drivers).
-  The standalone Go module in `server/extensions/engines-extra` contains the two portable CLI clients.
-  Their trusted host adapters stay in `server/internal/modules/engines-extra`. The node composition root
+  Their standard-library CLI clients (`rexcli`, `terncli`) and trusted host adapters (`rexhost`, `ternhost`)
+  live together under `server/internal/modules/engines-extra`. The node composition root
   (`server/internal/modules/all/node/enginesextra.go`) registers both through `server/internal/node/engineport`.
-  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on either directory.
+  With `persona_without_engines_extra` or `persona_core_only`, no server command depends on the module.
   Herdr and Orca belong to Core in every build.
 
 The hub relays the default manager's effective extra-engine switch to connected computers through `node.configure`.

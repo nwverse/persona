@@ -607,7 +607,7 @@ func WeatherExtension() {}`),
 // than matching arbitrary prose or payload fields. iPhone, Feishu, and retired
 // built-ins remain tracked so legacy host glue stays frozen.
 func businessIDs(t *testing.T) []string {
-	ids := []string{"iphone", "feishu", "github"}
+	ids := []string{"iphone", "feishu", "github", "imessage"}
 	for _, pattern := range []string{"extensions/*/manifest.json", modulesDir + "/*/module.json"} {
 		files, err := filepath.Glob(filepath.Join(serverDir, pattern))
 		if err != nil {
