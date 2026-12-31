@@ -24,20 +24,8 @@ fun Project.configureReturnValueChecks() {
         "-Xwarning-level=RETURN_VALUE_NOT_USED:error",
         "-Xwarning-level=RETURN_VALUE_NOT_USED_COERCION:error",
     )
-    // Opt-in multi-threaded Kotlin JVM IR backend codegen for high-core CI runners (#52100); local builds keep
-    // Kotlin's default single-threaded codegen. Validate strictly so an invalid override fails fast.
-    val backendThreads = providers.gradleProperty("persona.kotlinBackendThreads").orNull?.trim()?.takeIf { it.isNotEmpty() }
-    val backendArgs = if (backendThreads != null) {
-        val parsed = backendThreads.toIntOrNull()
-        require(parsed != null && parsed in 1..16) {
-            "persona.kotlinBackendThreads must be an integer between 1 and 16 (got '$backendThreads')"
-        }
-        listOf("-Xbackend-threads=$parsed")
-    } else {
-        emptyList()
-    }
     extensions.configure(HasConfigurableKotlinCompilerOptions::class.java) {
-        compilerOptions.freeCompilerArgs.addAll(listOf("-Xreturn-value-checker=check") + errors + backendArgs)
+        compilerOptions.freeCompilerArgs.addAll(listOf("-Xreturn-value-checker=check") + errors)
     }
 }
 

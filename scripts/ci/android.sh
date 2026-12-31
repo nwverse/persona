@@ -37,7 +37,6 @@ usage() {
     'ANDROID_CI_TEST_FORK_EVERY: optional Robolectric Test forkEvery override for tasks with forkEvery > 1 (default from module).' \
     'ANDROID_CI_TEST_MAX_HEAP: optional Test maxHeapSize override such as 2048m or 2g (default from module).' \
     'ANDROID_CI_TEST_JVM_CPUS: optional -XX:ActiveProcessorCount bound per forked Test JVM (default JVM).' \
-    'ANDROID_CI_KOTLIN_BACKEND_THREADS: optional Kotlin JVM -Xbackend-threads override 1..16 (default Kotlin).' \
     'ANDROID_CI_LINT_IN_PROCESS: optional android.experimental.runLintInProcess override true|false (default AGP).' \
     'ANDROID_CI_LINT_HEAP_SIZE: optional android.experimental.lint.heapSize override such as 4g (default AGP).' \
     'ANDROID_CI_GRADLE_JVMARGS: optional override for -Dorg.gradle.jvmargs (default from android/gradle.properties).' \
@@ -115,11 +114,6 @@ fi
 if [[ -n ${ANDROID_CI_TEST_JVM_CPUS:-} ]]; then
   [[ ${ANDROID_CI_TEST_JVM_CPUS} =~ ^[1-9][0-9]*$ ]] || fail 'ANDROID_CI_TEST_JVM_CPUS must be a positive integer'
   GRADLE_JVM_OVERRIDES+=("-Ppersona.testJvmCpus=${ANDROID_CI_TEST_JVM_CPUS}")
-fi
-if [[ -n ${ANDROID_CI_KOTLIN_BACKEND_THREADS:-} ]]; then
-  [[ ${ANDROID_CI_KOTLIN_BACKEND_THREADS} =~ ^[1-9][0-9]*$ && ${ANDROID_CI_KOTLIN_BACKEND_THREADS} -le 16 ]] ||
-    fail 'ANDROID_CI_KOTLIN_BACKEND_THREADS must be an integer between 1 and 16'
-  GRADLE_JVM_OVERRIDES+=("-Ppersona.kotlinBackendThreads=${ANDROID_CI_KOTLIN_BACKEND_THREADS}")
 fi
 if [[ -n ${ANDROID_CI_LINT_IN_PROCESS:-} ]]; then
   [[ ${ANDROID_CI_LINT_IN_PROCESS} == true || ${ANDROID_CI_LINT_IN_PROCESS} == false ]] ||

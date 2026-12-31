@@ -40,15 +40,15 @@ jobs:
       # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst; up to 3 pods per 32C node) need bounded per-pod
       # worker and JVM processor counts so 3 concurrent Android pods do not thrash 32 host cores with 30-thread GC/JIT
       # pools (#52100). Keep Gradle workers at 10, Robolectric test forks at 6 with -XX:ActiveProcessorCount=2 (recycling
-      # every 80 classes under a 2 GiB heap), Kotlin JVM backend codegen at 4 threads (-Xbackend-threads=4) with an
-      # 8-core daemon cap, and out-of-process 4g Android Lint workers (runLintInProcess=false so AGP 9.5 honors
-      # lint.heapSize and isolates per-component CoreApplicationEnvironment / GC heaps).
+      # every 80 classes under a 2 GiB heap), an 8-core Gradle/Kotlin daemon cap (keeping Kotlin JVM codegen on its
+      # default single-threaded backend for determinism and remote build-cache reuse), and out-of-process 4g Android
+      # Lint workers (runLintInProcess=false so AGP 9.5 honors lint.heapSize and isolates per-component
+      # CoreApplicationEnvironment / GC heaps).
       ANDROID_CI_MAX_WORKERS: '10'
       ANDROID_CI_TEST_FORKS: '6'
       ANDROID_CI_TEST_FORK_EVERY: '80'
       ANDROID_CI_TEST_MAX_HEAP: '2048m'
       ANDROID_CI_TEST_JVM_CPUS: '2'
-      ANDROID_CI_KOTLIN_BACKEND_THREADS: '4'
       ANDROID_CI_LINT_IN_PROCESS: 'false'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -XX:ActiveProcessorCount=8 -Dfile.encoding=UTF-8'

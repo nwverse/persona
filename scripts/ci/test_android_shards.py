@@ -220,7 +220,6 @@ class ShardTests(unittest.TestCase):
         self.assertIn("ANDROID_CI_TEST_FORK_EVERY:", workflow)
         self.assertIn("ANDROID_CI_TEST_MAX_HEAP:", workflow)
         self.assertIn("ANDROID_CI_TEST_JVM_CPUS:", workflow)
-        self.assertIn("ANDROID_CI_KOTLIN_BACKEND_THREADS:", workflow)
         self.assertIn("ANDROID_CI_LINT_IN_PROCESS:", workflow)
         self.assertIn("ANDROID_CI_LINT_HEAP_SIZE:", workflow)
         self.assertIn("android/build-logic/build/reports/profile/", workflow)
@@ -432,7 +431,6 @@ class ShellLaneTests(unittest.TestCase):
         self.env.pop("ANDROID_CI_TEST_FORK_EVERY", None)
         self.env.pop("ANDROID_CI_TEST_MAX_HEAP", None)
         self.env.pop("ANDROID_CI_TEST_JVM_CPUS", None)
-        self.env.pop("ANDROID_CI_KOTLIN_BACKEND_THREADS", None)
         self.env.pop("ANDROID_CI_LINT_IN_PROCESS", None)
         self.env.pop("ANDROID_CI_LINT_HEAP_SIZE", None)
         result = self.run_lane("--lane", "lint-feature-chat")
@@ -445,13 +443,12 @@ class ShellLaneTests(unittest.TestCase):
                 "-Ppersona.testForkEvery=",
                 "-Ppersona.testMaxHeapSize=",
                 "-Ppersona.testJvmCpus=",
-                "-Ppersona.kotlinBackendThreads=",
                 "-Pandroid.experimental.runLintInProcess=",
                 "-Pandroid.experimental.lint.heapSize=",
             ))
             for call in self.calls() for arg in call
         ))
-        # High-memory CI runners can override daemon heaps, test forks/recycling/heap/CPUs, Kotlin backend threads,
+        # High-memory CI runners can override daemon heaps, test forks/recycling/heap/CPUs,
         # and out-of-process lint heap via environment variables.
         self.env["ANDROID_CI_GRADLE_JVMARGS"] = "-Xmx12g -Xss2m -Dfile.encoding=UTF-8"
         self.env["ANDROID_CI_KOTLIN_JVMARGS"] = "-Xmx10g -Xss2m"
@@ -459,7 +456,6 @@ class ShellLaneTests(unittest.TestCase):
         self.env["ANDROID_CI_TEST_FORK_EVERY"] = "80"
         self.env["ANDROID_CI_TEST_MAX_HEAP"] = "2048m"
         self.env["ANDROID_CI_TEST_JVM_CPUS"] = "2"
-        self.env["ANDROID_CI_KOTLIN_BACKEND_THREADS"] = "4"
         self.env["ANDROID_CI_LINT_IN_PROCESS"] = "false"
         self.env["ANDROID_CI_LINT_HEAP_SIZE"] = "3g"
         for lane in (
@@ -482,7 +478,6 @@ class ShellLaneTests(unittest.TestCase):
                     self.assertIn("-Ppersona.testForkEvery=80", call)
                     self.assertIn("-Ppersona.testMaxHeapSize=2048m", call)
                     self.assertIn("-Ppersona.testJvmCpus=2", call)
-                    self.assertIn("-Ppersona.kotlinBackendThreads=4", call)
                     self.assertIn("-Pandroid.experimental.runLintInProcess=false", call)
                     self.assertIn("-Pandroid.experimental.lint.heapSize=3g", call)
         # Invalid overrides fail closed before launching Gradle.
@@ -491,7 +486,6 @@ class ShellLaneTests(unittest.TestCase):
             ("ANDROID_CI_TEST_FORK_EVERY", "0"),
             ("ANDROID_CI_TEST_MAX_HEAP", "2gb"),
             ("ANDROID_CI_TEST_JVM_CPUS", "0"),
-            ("ANDROID_CI_KOTLIN_BACKEND_THREADS", "17"),
             ("ANDROID_CI_LINT_IN_PROCESS", "yes"),
             ("ANDROID_CI_LINT_HEAP_SIZE", "abc"),
         ):
