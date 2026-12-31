@@ -1065,3 +1065,43 @@ it("reconciles the reply warning when the current launcher's aliases arrive", as
     act(() => resetModelListsForTests());
   }
 });
+
+describe("explicit account restrictions in ChatView (#51866)", () => {
+  it.each([
+    'API Error: 429 {"error":{"type":"account_suspended"}}',
+    'API Error: 503 {"error":{"code":"account_disabled"}}',
+  ])("hides Retry while preserving draft, selected model, and pending receipts for %s", async (raw) => {
+    captured.session = {
+      ...IDLE,
+      assistant: true,
+      launcher: "example-launcher",
+      model: "example-model",
+      model_pick: { launcher: "example-launcher", model: "example-model" },
+      turn_error: raw,
+      turn_error_kind: "transient",
+      turn_error_code: "account_restricted",
+      undelivered: [{ id: "undeliv-1", text: "Queued follow-up", state: "waiting", at: "2026-12-31T16:00:00Z" }],
+    };
+    transcript.items = [msg("u1", 1, "user", "Check account"), msg("e1", 2, "assistant", raw)];
+    await draw(true);
+    await waitFor(() => expect(banner()).not.toBeNull());
+    expect(banner()!.textContent).toContain("该账号已被停用或受限");
+    expect(button(banner(), "重试")).toBeUndefined();
+    expect(button(banner(), "修复")).toBeUndefined();
+    expect(button(banner(), "重新发送")).toBeUndefined();
+
+    // Draft remains editable and intact while the account-restricted banner is shown.
+    const textarea = host.querySelector("textarea")!;
+    expect(textarea).not.toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    act(() => {
+      setter.call(textarea, "Keep my unsent draft");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(textarea.value).toBe("Keep my unsent draft");
+    // Selected model and pending receipt remain intact on the session and UI.
+    expect(captured.session.model_pick).toEqual({ launcher: "example-launcher", model: "example-model" });
+    expect(host.textContent).toContain("Queued follow-up");
+    expect(bodies).toHaveLength(0);
+  });
+});

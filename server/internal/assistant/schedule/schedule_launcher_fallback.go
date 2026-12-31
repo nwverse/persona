@@ -102,6 +102,7 @@ func isLauncherFallbackTurnFailure(sess proto.Session, sessionCode, textCode, te
 	for _, code := range [...]string{sessionCode, textCode, rawCode} {
 		switch code {
 		case proto.TurnErrorImagesTooLarge,
+			proto.TurnErrorAccountRestricted,
 			proto.TurnErrorMediaBudgetExceeded,
 			proto.TurnErrorContextTooLong,
 			proto.TurnErrorContextStalled,

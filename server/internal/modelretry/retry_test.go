@@ -440,3 +440,46 @@ func TestWaitAndWaitRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestAccountRestricted(t *testing.T) {
+	for _, text := range []string{
+		`API Error: 429 {"error":{"type":"account_suspended"}}`,
+		`API Error: 503 {"error":{"code":"account_disabled"}}`,
+		`API Error: 429 {"type":"error","error":{"type":"account_suspended","message":"Suspended"}}`,
+		`API Error: 503 {"error":{"code":503,"status":"ACCOUNT_DISABLED"}}`,
+		`{"error":{"type":"account_suspended"}}`,
+		`{"type":"response.failed","response":{"error":{"code":"account_disabled"}}}`,
+		`API Error: 503 {"error":{"code":"account_disabled","message":"no eligible upstream account"}}`,
+	} {
+		if !AccountRestricted(text) {
+			t.Errorf("AccountRestricted(%q) = false, want true", text)
+		}
+		if !PermanentClientError(text) || !Permanent(text) {
+			t.Errorf("Permanent(%q) = false, want true", text)
+		}
+		if Temporary(text) || UpstreamServerError(text) || GatewayOrUpstreamFailure(text) || AccountExhausted(text) {
+			t.Errorf("account restriction remained retryable/upstream: %q", text)
+		}
+	}
+	for _, text := range []string{
+		"API Error: 429 Too Many Requests",
+		"API Error: 503 temporarily unavailable",
+		`API Error: 503 {"error":{"code":"no_account","message":"no eligible upstream account"}}`,
+		`API Error: 429 {"error":{"type":"rate_limit_error","message":"account_suspended docs"}}`,
+		`The test checked account_suspended and account_disabled.`,
+		`grep: fixture.json:1: {"error":{"code":"account_disabled"}}`,
+		`{"status":"ok","code":"account_disabled"}`,
+	} {
+		if AccountRestricted(text) {
+			t.Errorf("AccountRestricted(%q) = true, want false", text)
+		}
+	}
+	for _, sample := range []string{
+		"API Error: 429 Too Many Requests",
+		`API Error: 503 {"error":{"code":"no_account","message":"no eligible upstream account"}}`,
+	} {
+		if allocs := testing.AllocsPerRun(100, func() { _ = AccountRestricted(sample) }); allocs != 0 {
+			t.Fatalf("AccountRestricted(%q) allocated %v per call, want 0", sample, allocs)
+		}
+	}
+}

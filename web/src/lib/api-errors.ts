@@ -46,6 +46,147 @@ export const CONTEXT_STALLED_CODE = "context_stalled";
 
 export const RUNTIME_STEP_DESYNC_CODE = "runtime_step_desync";
 
+/** Explicit upstream account suspension or disablement reported in a structured API error envelope (#51866). */
+export const ACCOUNT_RESTRICTED_CODE = "account_restricted";
+
+const ACCOUNT_RESTRICTION_TOKENS = new Set([
+  "account_suspended",
+  "account_disabled",
+  "account_banned",
+  "account_deactivated",
+  "account_terminated",
+  "account_blocked",
+  "account_locked",
+  "account_restricted",
+  "organization_suspended",
+  "organization_disabled",
+  "user_suspended",
+  "user_disabled",
+  "billing_account_suspended",
+  "billing_account_disabled",
+  "consumer_suspended",
+]);
+
+const API_ERROR_ENVELOPE_PREFIXES = [
+  "api error",
+  // i18n-ignore: hub notice prefix
+  "api 错误",
+  "http ",
+  "http/",
+  "status",
+  "error",
+  "upstream",
+  "gateway",
+  "request ",
+  "unexpected status",
+  "post ",
+  "get ",
+  "data:",
+];
+
+function normalizeAccountRestrictionToken(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const s = raw.trim();
+  if (!s || s.length > 48) return null;
+  const normalized = s.toLowerCase().replace(/-/g, "_");
+  return /^[a-z0-9_]+$/.test(normalized) ? normalized : null;
+}
+
+function isAccountRestrictionToken(raw: unknown): boolean {
+  const token = normalizeAccountRestrictionToken(raw);
+  return token !== null && ACCOUNT_RESTRICTION_TOKENS.has(token);
+}
+
+function hasAPIErrorEnvelopePrefix(prefix: string): boolean {
+  if (prefix.length > 200 || /[\r\n]/.test(prefix)) return false;
+  const p = prefix.replace(/^⚠\uFE0F?\s*/, "").trim().toLowerCase();
+  if (!p) return true;
+  if (API_ERROR_ENVELOPE_PREFIXES.some((m) => p.startsWith(m))) return true;
+  return /^[45]\d{2}(?:[^a-z0-9_]|$)/.test(p);
+}
+
+function extractLeadingJSONObject(s: string, start: number): Record<string, unknown> | null {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < s.length; i++) {
+    const ch = s[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        try {
+          const parsed: unknown = JSON.parse(s.slice(start, i + 1));
+          return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function errorValueHasAccountRestriction(v: unknown, depth: number): boolean {
+  if (depth > 4 || v === null || v === undefined) return false;
+  if (typeof v === "string") return isAccountRestrictionToken(v);
+  if (typeof v === "object" && !Array.isArray(v)) {
+    return errorObjectHasAccountRestriction(v as Record<string, unknown>, depth);
+  }
+  return false;
+}
+
+function errorObjectHasAccountRestriction(obj: Record<string, unknown>, depth: number): boolean {
+  if (depth > 4) return false;
+  for (const field of ["type", "code", "status", "reason", "error_code", "subcode"] as const) {
+    if (isAccountRestrictionToken(obj[field])) return true;
+  }
+  if ("error" in obj && errorValueHasAccountRestriction(obj.error, depth + 1)) return true;
+  if (Array.isArray(obj.details)) {
+    for (const item of obj.details) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      for (const field of ["reason", "code", "type", "status"] as const) {
+        if (isAccountRestrictionToken(rec[field])) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Whether text carries a structured API error envelope explicitly reporting an account suspension or disablement
+ *  (matching server/internal/modelretry.AccountRestricted). Ignores ordinary prose and tool output. */
+export function accountRestrictedError(text?: string | null): boolean {
+  const s = text ?? "";
+  const brace = s.indexOf("{");
+  if (brace < 0) return false;
+  const prefix = s.slice(0, brace).trim();
+  if (prefix && !hasAPIErrorEnvelopePrefix(prefix)) return false;
+  const root = extractLeadingJSONObject(s, brace);
+  if (!root) return false;
+  if ("error" in root && errorValueHasAccountRestriction(root.error, 1)) return true;
+  if (root.response && typeof root.response === "object" && !Array.isArray(root.response)) {
+    const resp = root.response as Record<string, unknown>;
+    if ("error" in resp && errorValueHasAccountRestriction(resp.error, 1)) return true;
+  }
+  if (typeof root.type === "string" && root.type.trim().toLowerCase() === "error") {
+    if (errorObjectHasAccountRestriction(root, 1)) return true;
+  }
+  if (prefix) return errorObjectHasAccountRestriction(root, 1);
+  return false;
+}
+
 const RUNTIME_STEP_DESYNC_RE =
   /^agent executor error: expected (?:pending )?tool step at index \d+, got (?:status cortex_step_status_[a-z_]+|cortex_step_type_[a-z_]+)(?:\s+\(not run: [\w.:-]{1,80}(?:,\s*[\w.:-]{1,80}){0,7}\))?$/i;
 
@@ -213,6 +354,7 @@ export function safeguardsError(text?: string): boolean {
 }
 
 function fixCode(s: string, status?: number): string | undefined {
+  if (accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
   if (safeguardsError(s)) return "safeguards";
   if ((status === 400 || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
@@ -317,6 +459,7 @@ export function parseRetryAPIError(text?: string): APIErrorInfo | null {
 
 function explain(s: string, status?: number): [string, boolean | undefined] {
   if (unrecoverableError(s)) return [t("lib-api-errors.conversation_invalid"), false];
+  if (accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
   if (agyQuotaLimit(s)) return [t("lib-usage-limit.short"), false];
   if (fixCode(s, status) === "safeguards") return [t("lib-api-errors.safeguards"), false];
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];

@@ -1007,6 +1007,15 @@ describe("withSessionTurnError", () => {
     expect(noOut[1].kind === "apiError" && noOut[1].info.reason).toBe("This turn had no output");
 
     expect(withSessionTurnError(base, { turn_error: "Stopped in the agent", turn_error_kind: "user_stopped" })).toBe(base);
+
+    for (const raw of [
+      'API Error: 429 {"error":{"type":"account_suspended"}}',
+      'API Error: 503 {"error":{"code":"account_disabled"}}',
+    ]) {
+      const restricted = withSessionTurnError(base, { turn_error: raw, turn_error_kind: "transient" });
+      expect(restricted[1].kind === "apiError" && restricted[1].info.code).toBe("account_restricted");
+      expect(restricted[1].kind === "apiError" && restricted[1].info.transient).toBe(false);
+    }
   });
 
   it("does not mark a normally completed answer cut when a no_output error follows", () => {
