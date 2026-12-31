@@ -24,6 +24,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/proxyproto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -148,7 +149,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 			c.helloAck(heartbeatConfig{Interval: 30, PongTimeout: 3})
 			synctest.Wait()
 			synctest.Sleep(2 * time.Second)
-			if err := <-done; !errors.Is(err, errDeviceSessionPongTimeout) {
+			if err := <-done; !errors.Is(err, httpauth.ErrDeviceSessionPongTimeout) {
 				t.Fatal(err)
 			}
 			cancel()
