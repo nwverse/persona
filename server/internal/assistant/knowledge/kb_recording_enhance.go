@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -143,11 +144,10 @@ func (c *Component) kbReadRecordingAudioRPC(ctx context.Context, p assistantwire
 	if err != nil {
 		return nil, c.kbRecordingEnhancementError(method, err)
 	}
-	var audioComplete *bool
+	var audioComplete proto.OptionalBool
 	var audioSealedAt, audioUntil string
 	if !staging.Until.IsZero() {
-		complete := staging.UploadComplete
-		audioComplete = &complete
+		audioComplete = proto.BoolOf(staging.UploadComplete)
 		audioUntil = staging.Until.UTC().Format(time.RFC3339Nano)
 		if staging.UploadComplete && !staging.SealedAt.IsZero() {
 			audioSealedAt = staging.SealedAt.UTC().Format(time.RFC3339Nano)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -175,7 +176,7 @@ func TestKBReadRecordingAudioRPCPaging(t *testing.T) {
 		got.Format != "pcm_s16le" || got.SampleRate != 16000 || got.Channels != 1 || got.NextFromSeconds == nil {
 		t.Fatalf("audio result: %+v", got)
 	}
-	if got.AudioUploadComplete == nil || !*got.AudioUploadComplete || got.AudioSealedAt == "" || got.AudioUntil == "" {
+	if got.AudioUploadComplete != proto.BoolTrue || got.AudioSealedAt == "" || got.AudioUntil == "" {
 		t.Fatalf("day staging result: %+v", got)
 	}
 	if f.readFrom != 0.5 {
@@ -198,7 +199,7 @@ func TestKBReadRecordingAudioRPCPaging(t *testing.T) {
 	if got.Bytes != 0 || got.Data != "" || got.NextFromSeconds == nil || *got.NextFromSeconds != 1 {
 		t.Fatalf("gap result: %+v", got)
 	}
-	if got.AudioUploadComplete != nil || got.AudioSealedAt != "" || got.AudioUntil != "" {
+	if got.AudioUploadComplete != proto.BoolUnset || got.AudioSealedAt != "" || got.AudioUntil != "" {
 		t.Fatalf("non-day staging fields were not omitted: %+v", got)
 	}
 }
