@@ -70,7 +70,7 @@ func TestClaimSupersededFastPathAndCondGrouping(t *testing.T) {
 	rNoLimited := readClaims(buildClaims(t,
 		obsSpec{key: entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: true}, unit: "chats/synth-sup-3", day: "2026-12-01", rows: []entry.ClaimCoord{mainRow()}},
 		obsSpec{key: entry.ClaimKey{Ss: entry.ClaimStated, D: true}, unit: "chats/synth-sup-4", day: "2026-12-05", chg: true, rows: []entry.ClaimCoord{wsRow("project-alpha")}},
-	), ClaimsContext{ID: "synth-sup-nolim"}, true)
+	), ClaimsContext{ID: "synth-sup-nolim"}, true, nil)
 	if got := claimSuperseded(rNoLimited, sessBeta, now15); got != nil {
 		t.Fatalf("claimSuperseded without TriLimited direct group = %v, want nil", got)
 	}
@@ -81,7 +81,7 @@ func TestClaimSupersededFastPathAndCondGrouping(t *testing.T) {
 		obsSpec{key: entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: true}, sit: "when reviewing documentation", unit: "chats/synth-sup-c2", day: "2026-12-01", rows: []entry.ClaimCoord{mainRow()}},
 		obsSpec{key: entry.ClaimKey{Sc: scProject("project-alpha"), Ss: entry.ClaimStated, D: true}, sit: "when deploying release builds", unit: "chats/synth-sup-c3", day: "2026-12-05", chg: true, rows: []entry.ClaimCoord{wsRow("project-alpha")}},
 	)
-	rMultiCond := readClaims(cMultiCond, ClaimsContext{ID: "synth-sup-cond", KnownProjects: []string{"project-alpha"}}, true)
+	rMultiCond := readClaims(cMultiCond, ClaimsContext{ID: "synth-sup-cond", KnownProjects: []string{"project-alpha"}}, true, nil)
 	var deployCond string
 	for _, g := range rMultiCond.Groups {
 		if g.App.Place.Value == TriLimited {
@@ -678,7 +678,7 @@ func TestFoldForWireOnlineVsFullSelfCheckParity(t *testing.T) {
 	rSupRootWithExt := readClaims(buildClaims(t,
 		obsSpec{key: entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: true}, sit: "sup root", unit: "threads/synth-sre1", day: "2026-12-01", rows: []entry.ClaimCoord{{S: "legacy-chat"}}},
 		obsSpec{key: entry.ClaimKey{Sc: scProject("project-a"), Ss: entry.ClaimStated, D: true}, sit: "sup root", unit: "chats/synth-sre2", day: "2026-12-05", chg: true, rows: []entry.ClaimCoord{wsRow("project-a")}},
-	), ClaimsContext{ID: "synth-sup-root-ext", KnownProjects: []string{"project-a"}}, true)
+	), ClaimsContext{ID: "synth-sup-root-ext", KnownProjects: []string{"project-a"}}, true, nil)
 	for i := range rSupRootWithExt.Groups {
 		if rSupRootWithExt.Groups[i].App.Place.Value == TriLimited {
 			rSupRootWithExt.Groups[i].App.Place.LimitedTo = []Place{{System: SystemPersona}}
@@ -858,7 +858,7 @@ func TestFoldForWireOnlineVsFullSelfCheckParity(t *testing.T) {
 			reading: readClaims(buildClaims(t,
 				obsSpec{key: entry.ClaimKey{Sc: scGlobal(), Ss: entry.ClaimStated, D: true}, unit: "chats/synth-p12a", day: "2026-12-01", rows: []entry.ClaimCoord{mainRow()}},
 				obsSpec{key: entry.ClaimKey{Sc: scProject("project-alpha"), Ss: entry.ClaimStated, D: true}, unit: "chats/synth-p12b", day: "2026-12-05", chg: true, rows: []entry.ClaimCoord{wsRow("project-alpha")}},
-			), ClaimsContext{ID: "synth-p12", KnownProjects: []string{"project-alpha"}}, true),
+			), ClaimsContext{ID: "synth-p12", KnownProjects: []string{"project-alpha"}}, true, nil),
 			now: now15,
 		},
 		{

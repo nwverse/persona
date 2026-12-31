@@ -5,7 +5,6 @@ package schema
 
 import (
 	"encoding/json"
-	"strings"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 )

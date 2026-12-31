@@ -396,7 +396,7 @@ func TestClaimsSupersessionDefaultOff(t *testing.T) {
 }
 
 func TestClaimsSupersessionOn(t *testing.T) {
-	on := func(c *entry.Claims) ClaimsReading { return readClaims(c, ClaimsContext{ID: "synth-s"}, true) }
+	on := func(c *entry.Claims) ClaimsReading { return readClaims(c, ClaimsContext{ID: "synth-s"}, true, nil) }
 
 	r := on(supersessionClaims(t, true, "", "", true))
 	expectMatch(t, "beta superseded", r, sessProject("project-beta", now15), want{shown: false})
@@ -849,7 +849,7 @@ func TestFoldSupersessionIsRecordedAsWider(t *testing.T) {
 	if off.Where.Mode != WireModeAny || len(off.Inexact) != 0 {
 		t.Fatalf("switch off: %+v", off)
 	}
-	on := FoldForWire(readClaims(supersessionClaims(t, true, "", "", true), ClaimsContext{ID: "synth-s"}, true), nil, now15, false)
+	on := FoldForWire(readClaims(supersessionClaims(t, true, "", "", true), ClaimsContext{ID: "synth-s"}, true, nil), nil, now15, false)
 	foldNoViolation(t, "switch on", on)
 	if on.Where.Mode != WireModeAny || !hasReason(on.Inexact, FoldInexactWider) {
 		t.Fatalf("switch on: %+v", on)
