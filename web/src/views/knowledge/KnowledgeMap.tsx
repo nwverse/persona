@@ -19,7 +19,6 @@ import { exportName, topicTreeMarkdown } from "../../lib/kb-map-export";
 import { navigate } from "../../lib/router";
 import { onHubEvent } from "../../lib/store";
 import { kbTopicTree, subscribeKbTopicTree } from "../../lib/labs-kb-topic-tree-store";
-import { scaledPx, textScaleNow } from "../../lib/text-scale";
 import { Button, copyText, cx, IconButton, Menu, PageLoading } from "../../ui/atoms";
 import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
@@ -30,6 +29,15 @@ import { giveContext } from "../link/handoff";
 import { ErrorBox } from "./KBList";
 import { Card, SectionTitle, TonePill } from "./KBParts";
 import { captureProjectScope, isSameProjectScope, moveProject, nodeMenu, ProjectHome, TreeRootPanel, useMilestoneControl, useTreeData, type ProjectScope } from "./ProjectTree";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+/** The page's text size (--text-scale) as a number, for text measured in script; 1 at "Standard". */
+function textScaleNow(): number {
+  if (typeof window === "undefined") return 1;
+  const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--text-scale"));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
 
 const TONE = { accent: "var(--accent)", green: "var(--green)", orange: "var(--orange)" } as const;
 const tint = (c: string, p: number) => `color-mix(in srgb, ${c} ${p}%, var(--surface))`;

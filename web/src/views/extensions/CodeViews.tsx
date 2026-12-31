@@ -26,7 +26,9 @@ import { useImage } from "./ViewBody6";
 import { nativeIcon } from "../../ui/ExtensionNative";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
 import "./code-view.css";
-import { scaledPx } from "../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 /** What a code component needs from the page: to send an action with values, and which one is under way. */
 export interface CodeHandlers {

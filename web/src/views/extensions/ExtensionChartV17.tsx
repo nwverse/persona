@@ -15,7 +15,15 @@ import { ChartFrame, ChartSeriesTable, LABEL_H, plotHeight } from "./ChartFrame"
 import { useTween } from "../../ui/motion";
 import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
-import { scaledPx, textScaleNow } from "../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+/** The page's text size (--text-scale) as a number, for text measured in script; 1 at "Standard". */
+function textScaleNow(): number {
+  if (typeof window === "undefined") return 1;
+  const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--text-scale"));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
 
 const FONT = 10.5;
 /** FONT as drawn in the page's text size (scaledPx), for measuring labels to fit. */

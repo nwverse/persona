@@ -9,7 +9,9 @@ import { hm, isEmpty, nearest, runs, scale, timeAt, timeTicks, yAxis, type Detai
 import { cx } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { useWidth } from "../../lib/use-width";
-import { scaledPx } from "../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 export interface ChartSeries {
   name: string;

@@ -29,7 +29,9 @@ import { Button, cx, Loading } from "../../ui/atoms";
 import { formatDate, t } from "../../i18n";
 import { useWidth } from "../../lib/use-width";
 import { namedLauncher, providerIdNote, providerLabel, providerTitle, useProviderNames } from "../../lib/provider-names";
-import { scaledPx } from "../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 const H = 150;
 const HIT_H = 84;

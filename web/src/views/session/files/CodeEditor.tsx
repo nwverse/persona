@@ -10,7 +10,9 @@ import { useEffect, useRef } from "react";
 import { t } from "../../../i18n";
 import { lexLine, type Lang, type LexState, type TokenKind } from "../../../lib/files-syntax";
 import { TOKEN_CLASS } from "./file-data";
-import { scaledPx } from "../../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
 
 const marks = Object.fromEntries(Object.entries(TOKEN_CLASS).map(([kind, cls]) => [kind, Decoration.mark({ class: cls })])) as Record<TokenKind, Decoration>;
 

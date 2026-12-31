@@ -24,7 +24,15 @@ import { useWidth } from "../../lib/use-width";
 import { dragAxis } from "../../lib/drawer";
 import { annotationText, isV17Chart } from "../../lib/extension-chart-v17";
 import { lazyPage } from "../../lib/lazy-page";
-import { scaledPx, textScaleNow } from "../../lib/text-scale";
+
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+/** The page's text size (--text-scale) as a number, for text measured in script; 1 at "Standard". */
+function textScaleNow(): number {
+  if (typeof window === "undefined") return 1;
+  const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--text-scale"));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
 
 // UI v17's engine (reference bands and lines, mixed kinds, a right axis, gaps) draws only the charts that use one of
 // those fields, which few do: a chunk of its own, fetched when the first such chart draws, so the idle tier
