@@ -1,0 +1,458 @@
+package curate
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+)
+
+func TestH01_TrimEvidenceNeverEvictsLiveEvidenceAndSurvivesPurge(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+
+	text := "Project Cedar uses Postgres for state."
+	id := EntryID(entry.World, entry.Action, text, "")
+	liveEv := entry.Evidence{
+		Source:  entry.SrcChat,
+		Ref:     "chats/live-dm",
+		Day:     "2026-08-15",
+		N:       1,
+		Speaker: "Owner",
+		Who:     entry.WhoSelf,
+		Quote:   text,
+	}
+	liveEntry := &entry.Entry{
+		ID:       id,
+		Facet:    entry.World,
+		Grain:    entry.Action,
+		Text:     text,
+		Status:   entry.Stable,
+		Count:    2,
+		First:    "2026-08-01",
+		Last:     "2026-08-15",
+		Evidence: []entry.Evidence{liveEv},
+	}
+	cl, err := entry.LegacyClaimsWithEvidence(liveEntry, liveEntry.Evidence, entry.ClaimBirthChannel(liveEntry))
+	if err != nil || cl == nil {
+		t.Fatalf("build initial live claims: %v", err)
+	}
+	cl.SetSeen(liveEntry.Evidence)
+	liveEntry.Claims = cl
+
+	st.Lock()
+	st.PutNewEntry(liveEntry)
+
+	// Merge 65 distinct EraHistory evidence sightings (> maxEvidence=60) via ObserveHistoryLocked.
+	histEntries := make([]*entry.Entry, 0, 65)
+	for i := 1; i <= 65; i++ {
+		day := fmt.Sprintf("2025-%02d-%02d", ((i-1)/28)+1, ((i-1)%28)+1)
+		histEntries = append(histEntries, &entry.Entry{
+			ID:     id,
+			Facet:  entry.World,
+			Grain:  entry.Action,
+			Text:   text,
+			Status: entry.Candidate,
+			Count:  0,
+			First:  day,
+			Last:   day,
+			Evidence: []entry.Evidence{{
+				Source:  entry.SrcChat,
+				Ref:     "chats/hist-dm",
+				Day:     day,
+				N:       i,
+				Speaker: "Owner",
+				Who:     entry.WhoSelf,
+				Quote:   text,
+				Era:     entry.EraHistory,
+			}},
+		})
+	}
+	if _, err := c.ObserveHistoryLocked(histEntries, "history-h01"); err != nil {
+		st.Unlock()
+		t.Fatalf("ObserveHistoryLocked: %v", err)
+	}
+
+	got := st.S.Entries[id]
+	if got == nil {
+		st.Unlock()
+		t.Fatalf("live entry %s disappeared after history merge", id)
+	}
+	gotEv := st.S.EntryEvidence(got)
+	if len(gotEv) != maxEvidence {
+		st.Unlock()
+		t.Fatalf("len(Evidence) = %d, want maxEvidence=%d", len(gotEv), maxEvidence)
+	}
+	hasLive := false
+	histCount := 0
+	for _, ev := range gotEv {
+		if ev.Era == entry.EraHistory {
+			histCount++
+		} else if ev.Ref == liveEv.Ref && ev.Day == liveEv.Day && ev.N == liveEv.N {
+			hasLive = true
+		}
+	}
+	if !hasLive {
+		st.Unlock()
+		t.Fatalf("H01 violation: live evidence row was evicted by %d history rows", histCount)
+	}
+	if got.Status != entry.Stable || got.Count != 2 || got.Last != "2026-08-15" {
+		st.Unlock()
+		t.Fatalf("live entry invariants damaged: status=%q count=%d last=%q", got.Status, got.Count, got.Last)
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("st.Save: %v", err)
+	}
+	st.Unlock()
+
+	// Now run history-purge: the live entry, its live evidence, Count, and Claims MUST survive intact!
+	st.Lock()
+	purgeRep := history.PurgeHistoryEraEntries(st.S.Entries)
+	st.Unlock()
+	if purgeRep.PurgedEntries != 0 {
+		t.Fatalf("H01 violation: PurgeHistoryEraEntries purged %d live entry(ies), want 0", purgeRep.PurgedEntries)
+	}
+	if purgeRep.KeptMixed != 1 {
+		t.Fatalf("PurgeHistoryEraEntries KeptMixed = %d, want 1", purgeRep.KeptMixed)
+	}
+
+	st.Lock()
+	defer st.Unlock()
+	after := st.S.Entries[id]
+	if after == nil {
+		t.Fatalf("H01 violation: live entry %s deleted by history-purge", id)
+	}
+	afterEv := st.S.EntryEvidence(after)
+	if len(afterEv) != 1 || afterEv[0].Era != "" || afterEv[0].Ref != liveEv.Ref || afterEv[0].Day != liveEv.Day {
+		t.Fatalf("live evidence corrupted after purge: %+v", afterEv)
+	}
+	if after.Status != entry.Stable || after.Count != 2 || after.Last != "2026-08-15" {
+		t.Fatalf("live entry metadata corrupted after purge: status=%q count=%d last=%q", after.Status, after.Count, after.Last)
+	}
+	if after.Claims == nil {
+		t.Fatalf("live entry Claims lost after purge")
+	}
+	if ok, reason := after.Claims.ReadableFor(afterEv); !ok {
+		t.Fatalf("live entry Claims unreadable after purge: %s", reason)
+	}
+}
+
+func TestH05_MultiDayPartialVerifyFailureTriggersNeedsBisect(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+	port := c.HistoryDailyPipeline()
+
+	lines := []norm.Line{
+		{N: 1, Speaker: "Owner", Body: "Project Cedar uses Postgres for state."},
+		{N: 2, Speaker: "Owner", Body: "Project Cedar runs in harbor-west."},
+	}
+	shown := map[int]bool{1: true, 2: true}
+	who := map[int]string{1: entry.WhoSelf, 2: entry.WhoSelf}
+	lineDay := map[int]string{1: "2025-01-10", 2: "2025-01-11"}
+	lineOrigN := map[int]int{1: 1, 2: 1}
+
+	baseReq := history.DailyVerifyRequest{
+		Chat:       "chats/h05-dm",
+		ChatName:   "H05 DM",
+		Kind:       "dm",
+		Source:     "synth-im",
+		Entity:     "chats",
+		Day:        "2025-01-11",
+		Language:   "en",
+		NowRFC:     "2026-12-01T00:00:00Z",
+		OwnerNames: []string{"Owner"},
+		Projects:   []schema.Entity{{ID: "projects/proj-cedar", Type: "project", Name: "Project Cedar"}},
+		Lines:      lines,
+		Shown:      shown,
+		Who:        who,
+		LineDay:    lineDay,
+		LineOrigN:  lineOrigN,
+	}
+
+	// Case 1: Day 1 fact passes, Day 2 fact cites a non-existent quote -> MUST set NeedsBisect=true!
+	reqPartial := baseReq
+	reqPartial.RawAnswer = `{
+	  "facts": [
+	    {
+	      "claim": "Project Cedar uses Postgres for state.",
+	      "about": "projects/proj-cedar",
+	      "when": "2025-01-10",
+	      "kind": "decision",
+	      "moment": "kb_lookup",
+	      "impact": "report Project Cedar database choice",
+	      "impact_object": "Project Cedar",
+	      "domain": "work",
+	      "confidence": "high",
+	      "evidence": [{"n": 1, "quote": "Project Cedar uses Postgres for state.", "speaker": "Owner"}]
+	    },
+	    {
+	      "claim": "Project Cedar runs in harbor-moon.",
+	      "about": "projects/proj-cedar",
+	      "when": "2025-01-11",
+	      "kind": "status",
+	      "moment": "kb_lookup",
+	      "impact": "report Project Cedar region",
+	      "impact_object": "Project Cedar",
+	      "domain": "work",
+	      "confidence": "high",
+	      "evidence": [{"n": 2, "quote": "fabric quote missing from line", "speaker": "Owner"}]
+	    }
+	  ],
+	  "observations": []
+	}`
+	resPartial, err := port.VerifyAndProject(reqPartial)
+	if err != nil {
+		t.Fatalf("VerifyAndProject partial: %v", err)
+	}
+	if len(resPartial.Entries) != 1 || resPartial.Rejected != 1 {
+		t.Fatalf("partial verify entries=%d rejected=%d, want 1/1", len(resPartial.Entries), resPartial.Rejected)
+	}
+	if !resPartial.NeedsBisect {
+		t.Fatalf("H05 violation: NeedsBisect=false on multi-day partial verification failure")
+	}
+
+	// Case 2: Legitimate empty response -> NeedsBisect MUST remain false.
+	reqEmpty := baseReq
+	reqEmpty.RawAnswer = `{"facts": [], "observations": []}`
+	resEmpty, err := port.VerifyAndProject(reqEmpty)
+	if err != nil {
+		t.Fatalf("VerifyAndProject empty: %v", err)
+	}
+	if resEmpty.NeedsBisect {
+		t.Fatalf("H05 violation: legitimate empty multi-day output must not trigger NeedsBisect")
+	}
+
+	// Case 3: NonReal-only items -> NeedsBisect MUST remain false.
+	reqNonReal := baseReq
+	reqNonReal.RawAnswer = `{"facts": [{"ctx": "hypothetical", "claim": "Maybe use SQLite"}], "observations": []}`
+	resNonReal, err := port.VerifyAndProject(reqNonReal)
+	if err != nil {
+		t.Fatalf("VerifyAndProject non-real: %v", err)
+	}
+	if resNonReal.NonRealFiltered != 1 || resNonReal.NeedsBisect {
+		t.Fatalf("H05 violation: non-real filtered=%d NeedsBisect=%v, want 1/false", resNonReal.NonRealFiltered, resNonReal.NeedsBisect)
+	}
+}
+
+func TestH06_ObserveHistoryLockedWithPreStageAtomicOnStageFailure(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	beforeSize := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		beforeSize = fi.Size()
+	}
+
+	text := "Project Pine deploys to harbor-east."
+	id := EntryID(entry.World, entry.Action, text, "")
+	incoming := []*entry.Entry{{
+		ID:     id,
+		Facet:  entry.World,
+		Grain:  entry.Action,
+		Text:   text,
+		Status: entry.Candidate,
+		Count:  0,
+		First:  "2025-04-01",
+		Last:   "2025-04-01",
+		Evidence: []entry.Evidence{{
+			Source:  entry.SrcChat,
+			Ref:     "chats/pine-dm",
+			Day:     "2025-04-01",
+			N:       1,
+			Speaker: "Owner",
+			Who:     entry.WhoSelf,
+			Quote:   text,
+			Era:     entry.EraHistory,
+		}},
+	}}
+
+	stageErr := errors.New("simulated StageHistoryEntries disk full")
+	st.Lock()
+	written, err := c.ObserveHistoryLockedWithPreStage(incoming, "history-h06", func(staged []*entry.Entry) error {
+		if len(staged) != 1 || staged[0].ID != id {
+			t.Fatalf("unexpected staged slice: %+v", staged)
+		}
+		return stageErr
+	})
+	entriesAfter := len(st.S.Entries)
+	st.Unlock()
+
+	if !errors.Is(err, stageErr) {
+		t.Fatalf("err = %v, want %v", err, stageErr)
+	}
+	if len(written) != 0 {
+		t.Fatalf("written = %d, want 0 on preStage failure", len(written))
+	}
+	if entriesAfter != 0 {
+		t.Fatalf("H06 violation: st.S.Entries mutated (%d entries) despite preStage failure", entriesAfter)
+	}
+	afterSize := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		afterSize = fi.Size()
+	}
+	if afterSize != beforeSize {
+		t.Fatalf("H06 violation: events.jsonl grew from %d to %d bytes despite preStage failure", beforeSize, afterSize)
+	}
+}
+
+func TestH07_HistoryMergePreservesUnreadableAndRejectedClaims(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+
+	// Entry A: Claims with intentionally stale/mismatched Seen (ReadableFor == false).
+	textA := "Project Maple runs Go 1.24."
+	idA := EntryID(entry.World, entry.Action, textA, "")
+	evA := []entry.Evidence{{
+		Source:  entry.SrcChat,
+		Ref:     "chats/maple-dm",
+		Day:     "2026-07-10",
+		N:       1,
+		Speaker: "Owner",
+		Who:     entry.WhoSelf,
+		Quote:   textA,
+	}}
+	entA := &entry.Entry{
+		ID:       idA,
+		Facet:    entry.World,
+		Grain:    entry.Action,
+		Text:     textA,
+		Status:   entry.Stable,
+		Count:    1,
+		First:    "2026-07-10",
+		Last:     "2026-07-10",
+		Evidence: evA,
+	}
+	claimsA, err := entry.LegacyClaimsWithEvidence(entA, evA, entry.ClaimBirthChannel(entA))
+	if err != nil || claimsA == nil {
+		t.Fatalf("build claimsA: %v", err)
+	}
+	// Stamp Seen with mismatched evidence so ReadableFor(evA) is strictly false!
+	claimsA.SetSeen([]entry.Evidence{{Source: entry.SrcChat, Ref: "chats/other", Day: "2020-01-01", N: 99, Quote: "stale"}})
+	if ok, _ := claimsA.ReadableFor(evA); ok {
+		t.Fatalf("test setup error: expected claimsA to be unreadable against evA")
+	}
+	entA.Claims = claimsA
+
+	// Entry B: Claims explicitly marked Rejected.
+	textB := "Project Maple builds on Linux."
+	idB := EntryID(entry.World, entry.Action, textB, "")
+	evB := []entry.Evidence{{
+		Source:  entry.SrcChat,
+		Ref:     "chats/maple-dm",
+		Day:     "2026-07-11",
+		N:       2,
+		Speaker: "Owner",
+		Who:     entry.WhoSelf,
+		Quote:   textB,
+	}}
+	entB := &entry.Entry{
+		ID:       idB,
+		Facet:    entry.World,
+		Grain:    entry.Action,
+		Text:     textB,
+		Status:   entry.Stable,
+		Count:    1,
+		First:    "2026-07-11",
+		Last:     "2026-07-11",
+		Evidence: evB,
+	}
+	claimsB, err := entry.LegacyClaimsWithEvidence(entB, evB, entry.ClaimBirthChannel(entB))
+	if err != nil || claimsB == nil {
+		t.Fatalf("build claimsB: %v", err)
+	}
+	claimsB.Reject()
+	entB.Claims = claimsB
+
+	st.Lock()
+	defer st.Unlock()
+	st.PutNewEntry(entA)
+	st.PutNewEntry(entB)
+
+	incoming := []*entry.Entry{
+		{
+			ID:     idA,
+			Facet:  entry.World,
+			Grain:  entry.Action,
+			Text:   textA,
+			Status: entry.Candidate,
+			Count:  0,
+			First:  "2025-02-01",
+			Last:   "2025-02-01",
+			Evidence: []entry.Evidence{{
+				Source:  entry.SrcChat,
+				Ref:     "chats/maple-dm",
+				Day:     "2025-02-01",
+				N:       5,
+				Speaker: "Owner",
+				Who:     entry.WhoSelf,
+				Quote:   textA,
+				Era:     entry.EraHistory,
+			}},
+		},
+		{
+			ID:     idB,
+			Facet:  entry.World,
+			Grain:  entry.Action,
+			Text:   textB,
+			Status: entry.Candidate,
+			Count:  0,
+			First:  "2025-02-02",
+			Last:   "2025-02-02",
+			Evidence: []entry.Evidence{{
+				Source:  entry.SrcChat,
+				Ref:     "chats/maple-dm",
+				Day:     "2025-02-02",
+				N:       6,
+				Speaker: "Owner",
+				Who:     entry.WhoSelf,
+				Quote:   textB,
+				Era:     entry.EraHistory,
+			}},
+		},
+	}
+	if _, err := c.ObserveHistoryLocked(incoming, "history-h07"); err != nil {
+		t.Fatalf("ObserveHistoryLocked: %v", err)
+	}
+
+	gotA := st.S.Entries[idA]
+	gotAEv := st.S.EntryEvidence(gotA)
+	if len(gotAEv) != 2 {
+		t.Fatalf("expected history evidence merged into entA, got %d rows", len(gotAEv))
+	}
+	if gotA.Claims == nil {
+		t.Fatalf("entA Claims disappeared")
+	}
+	if ok, _ := gotA.Claims.ReadableFor(gotAEv); ok {
+		t.Fatalf("H07 violation: unreadable Claims on entA were re-blessed as readable by history merge")
+	}
+
+	gotB := st.S.Entries[idB]
+	if gotB.Claims == nil || !gotB.Claims.Rejected() {
+		t.Fatalf("H07 violation: Rejected Claims on entB were cleared by history merge: %+v", gotB.Claims)
+	}
+}

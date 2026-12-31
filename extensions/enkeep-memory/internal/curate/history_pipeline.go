@@ -121,11 +121,21 @@ type rawFactV2Envelope struct {
 
 func isAnchorOrQuoteReject(code string) bool {
 	switch code {
-	case verify.AnchorNotFound, verify.OutOfScope, verify.QuoteNotFound, verify.QuoteWrongLine:
+	case verify.AnchorNotFound, verify.OutOfScope, verify.QuoteNotFound, verify.QuoteWrongLine, verify.QuoteWrongSpeaker, verify.NoEvidence:
 		return true
 	default:
 		return false
 	}
+}
+
+func canonicalHistoryEntryID(e *entry.Entry) string {
+	if e == nil {
+		return ""
+	}
+	if dk := entry.ToolErrorKey(e); dk != "" {
+		return "t-" + dk
+	}
+	return EntryID(e.Facet, e.Grain, e.Text, e.Person)
 }
 
 func storeEvidenceDaySpan(ev []store.Evidence, fallback string) (string, string) {
@@ -292,6 +302,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 	}
 
 	anchorRejs := 0
+	parseRejs := 0
 	for _, rawFact := range head.Facts {
 		trimmed := bytes.TrimSpace(rawFact)
 		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -306,6 +317,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		var it schema.Item
 		if err := json.Unmarshal(trimmed, &it); err != nil {
 			res.Rejected++
+			parseRejs++
 			continue
 		}
 		ev, rej, flags := w.Item(it)
@@ -340,7 +352,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		evKept := factEvidence(ev, false)
 		firstDay, lastDay := storeEvidenceDaySpan(evKept, req.Day)
 		we := c.worldEntry(u, k, w, it, evKept, flags, sens)
-		we.ID = EntryID(we.Facet, we.Grain, we.Text, we.Person)
+		we.ID = canonicalHistoryEntryID(we)
 		we.Status = entry.Candidate
 		we.Count = 0
 		we.First = firstDay
@@ -382,6 +394,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		var o schema.Observation
 		if err := json.Unmarshal(trimmed, &o); err != nil {
 			res.Rejected++
+			parseRejs++
 			continue
 		}
 		r := c.checkObservation(w, u, k, "", o, lang)
@@ -405,7 +418,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 			continue
 		}
 		applyExtractV2(r.e, nv)
-		r.e.ID = EntryID(r.e.Facet, r.e.Grain, r.e.Text, r.e.Person)
+		r.e.ID = canonicalHistoryEntryID(r.e)
 		r.e.Status = entry.Candidate
 		r.e.Count = 0
 		r.e.First = r.firstDay
@@ -416,9 +429,11 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		res.Entries = append(res.Entries, r.e)
 	}
 
-	// Signal clean bisect when a multi-day pack yielded zero surviving entries despite
-	// non-empty model items and at least one anchor/quote line-mapping rejection.
-	if len(req.LineDay) > 0 && len(res.Entries) == 0 && (res.Observations+res.Facts) > res.NonRealFiltered && anchorRejs > 0 {
+	// H05: on a multi-day composite pack, ANY citation-mapping/anchor/quote or item
+	// parse failure (even if another day in the same pack succeeded) must trigger
+	// date-bisect retry before marking any day done. Legitimate empty responses or
+	// NonReal-only items leave anchorRejs==0 and parseRejs==0 so they do not bisect.
+	if len(req.LineDay) > 0 && (anchorRejs > 0 || parseRejs > 0) {
 		res.NeedsBisect = true
 	}
 	return res, nil
@@ -442,6 +457,15 @@ func (a *historyDailyPipelineAdapter) ObserveHistory(_ context.Context, entries 
 // cross-ID protection and strict lazy hydration before merging so serve-mode
 // lazy fields are never dropped.
 func (c *Curator) ObserveHistoryLocked(entries []*entry.Entry, runID string) ([]*entry.Entry, error) {
+	return c.ObserveHistoryLockedWithPreStage(entries, runID, nil)
+}
+
+// ObserveHistoryLockedWithPreStage performs all read-only validation, cold/lazy
+// checks, and target entry pre-computation BEFORE invoking preStage(staged). If
+// preStage (typically Store.StageHistoryEntries) returns an error, neither
+// st.S.Entries nor events.jsonl is mutated (H06 atomic staging). Only after
+// preStage succeeds are the mutations committed through Curator.Observe.
+func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID string, preStage func(staged []*entry.Entry) error) ([]*entry.Entry, error) {
 	if c == nil || c.St == nil || c.St.S == nil {
 		return nil, errors.New("curate: ObserveHistoryLocked requires an initialized store")
 	}
@@ -465,10 +489,13 @@ func (c *Curator) ObserveHistoryLocked(entries []*entry.Entry, runID string) ([]
 		if len(ev) == 0 {
 			continue
 		}
-		id := EntryID(e.Facet, e.Grain, e.Text, e.Person)
-		if dk := entry.ToolErrorKey(e); dk != "" {
-			id = "t-" + dk
+		if tombstoned(st.S, e.Facet, e.Text, e.Person) {
+			continue
 		}
+		if st.S.SecondaryObservation(e) || blockedUntrustedAgentAuthority(st.S, e) {
+			continue
+		}
+		id := canonicalHistoryEntryID(e)
 		if store.IsEntrySuppressedByTombstones(e, id, st.S.WrongLineages) ||
 			store.IsEntrySuppressedByTombstones(e, id, pendingTombstones) {
 			continue
@@ -530,33 +557,105 @@ func (c *Curator) ObserveHistoryLocked(entries []*entry.Entry, runID string) ([]
 		}
 	}
 
-	written := make([]*entry.Entry, 0, len(candidates))
-	seenWritten := make(map[string]int, len(candidates))
+	// Phase 1: preflight every surviving candidate (lazy hydration + cold lookup)
+	// and assemble pre-stage snapshots on clones without mutating state or events.
+	type readyCandidate struct {
+		entry    *entry.Entry
+		targetID string
+	}
+	ready := make([]readyCandidate, 0, len(candidates))
+	stagedByID := make(map[string]*entry.Entry, len(candidates))
+	var stagedOrder []string
 	for i, e := range candidates {
 		if blocked[i] {
 			continue
 		}
-		id := EntryID(e.Facet, e.Grain, e.Text, e.Person)
-		if dk := entry.ToolErrorKey(e); dk != "" {
-			id = "t-" + dk
+		id := canonicalHistoryEntryID(e)
+		if c.wrongLineageBlocks(e, id, true) {
+			continue
 		}
+		var base *entry.Entry
 		if ex := st.S.Entries[id]; ex != nil {
-			if isProtected(ex) {
+			if isProtected(ex) || c.wrongLineageBlocks(ex, id, true) {
 				continue
 			}
-			if _, herr := st.HydrateEntryFullStrictLocked(id); herr != nil {
+			fullEx, herr := st.HydrateEntryFullStrictLocked(id)
+			if herr != nil {
 				return nil, fmt.Errorf("hydrate existing entry %s before Curator.Observe: %w", id, herr)
 			}
+			base = fullEx
 		} else if st.HasColdTier() && !st.ColdLoaded() {
 			coldOld, ok, cerr := st.LookupColdOnly(id)
 			if cerr != nil {
 				return nil, fmt.Errorf("lookup cold entry %s before Curator.Observe: %w", id, cerr)
 			}
-			if ok && coldOld != nil && isProtected(coldOld) {
-				continue
+			if ok && coldOld != nil {
+				if isProtected(coldOld) || c.wrongLineageBlocks(coldOld, id, true) {
+					continue
+				}
+				base = coldOld
+			}
+		} else if entry.ToolErrorKey(e) == "" {
+			if twin := overlapTwin(st.S, e); twin != nil {
+				if isProtected(twin) || c.wrongLineageBlocks(twin, twin.ID, true) {
+					continue
+				}
+				fullTwin, herr := st.HydrateEntryFullStrictLocked(twin.ID)
+				if herr != nil {
+					return nil, fmt.Errorf("hydrate overlap twin %s before Curator.Observe: %w", twin.ID, herr)
+				}
+				base = fullTwin
+				id = twin.ID
 			}
 		}
-		gotID := c.Observe(e.Clone(), runID)
+
+		// Build a dry preview snapshot for durable staging before any state/event mutation.
+		preview := stagedByID[id]
+		if preview == nil {
+			if base != nil {
+				preview = base.Clone()
+			} else {
+				preview = e.Clone()
+				preview.ID = id
+				preview.Status = entry.Candidate
+				preview.Count = 0
+				stagedOrder = append(stagedOrder, id)
+				stagedByID[id] = preview
+				ready = append(ready, readyCandidate{entry: e, targetID: id})
+				continue
+			}
+			stagedOrder = append(stagedOrder, id)
+		}
+		// Merge onto the detached preview clone using the same mergeSighting/Claims rules
+		// without touching c.fastObsSink, c.claimsReread, or any store/event state.
+		_, maxDay := evidenceDaySpan(candEvs[i])
+		cPreview := &Curator{St: c.St}
+		mergeSightingDeltaCoreWithOpts(cPreview, preview, e.Clone(), maxDay, true, c.applicabilityMergeMode(), false, true, runID, claimObserveOpts{})
+		stagedByID[id] = preview
+		ready = append(ready, readyCandidate{entry: e, targetID: id})
+	}
+	if len(ready) == 0 {
+		return nil, nil
+	}
+
+	// Phase 2: durable pre-staging BEFORE touching st.S.Entries or events.jsonl.
+	if preStage != nil {
+		staged := make([]*entry.Entry, 0, len(stagedOrder))
+		for _, id := range stagedOrder {
+			if snap := stagedByID[id]; snap != nil {
+				staged = append(staged, snap)
+			}
+		}
+		if err := preStage(staged); err != nil {
+			return nil, err
+		}
+	}
+
+	// Phase 3: apply through Curator.Observe now that staging is durable.
+	written := make([]*entry.Entry, 0, len(ready))
+	seenWritten := make(map[string]int, len(ready))
+	for _, rc := range ready {
+		gotID := c.Observe(rc.entry.Clone(), runID)
 		if gotID == "" {
 			continue
 		}

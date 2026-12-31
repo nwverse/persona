@@ -340,6 +340,7 @@ var (
 func (w *Window) datesOff(claim, when string, ev []store.Evidence) bool {
 	var text strings.Builder
 	var evDays []string
+	var relDays []string
 	for _, e := range ev {
 		_, l, _ := w.LineFor(e)
 		text.WriteString(l.Body)
@@ -351,12 +352,18 @@ func (w *Window) datesOff(claim, when string, ev []store.Evidence) bool {
 		if d != "" && !slices.Contains(evDays, d) {
 			evDays = append(evDays, d)
 		}
+		if d != "" && relative.MatchString(l.Body) && !slices.Contains(relDays, d) {
+			relDays = append(relDays, d)
+		}
 	}
 	if len(evDays) == 0 && w.Day != "" {
 		evDays = []string{w.Day}
 	}
 	matchesEvDay := func(d string) bool {
 		return slices.Contains(evDays, d)
+	}
+	nearRelDay := func(d string, days int) bool {
+		return slices.ContainsFunc(relDays, func(evDay string) bool { return near(d, evDay, days) })
 	}
 	nearEvDay := func(d string, days int) bool {
 		return slices.ContainsFunc(evDays, func(evDay string) bool { return near(d, evDay, days) })
@@ -371,8 +378,8 @@ func (w *Window) datesOff(claim, when string, ev []store.Evidence) bool {
 		if matchesEvDay(d) || strings.Contains(norm.Q(cited), norm.Q(d)) {
 			continue
 		}
-		// "next Wednesday" can become a date, but only one near the day it was said.
-		if relative.MatchString(cited) && nearEvDay(d, 14) {
+		// "next Wednesday" can become a date, but only one near the day of the line that said it.
+		if len(relDays) > 0 && nearRelDay(d, 14) {
 			continue
 		}
 		return true

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 )
 
@@ -56,6 +57,24 @@ type RawEntry struct {
 	// quote) pairs verified against LineBody during live extraction so zero-model
 	// replay can confirm quote-to-line verification without storing raw line bodies.
 	VerifiedQuotes []string `json:"verified_quotes,omitempty"`
+	// PipelineVersion records the shared daily pipeline prompt+ruleset version
+	// (e.g. "daily/25@rules/5") when this archive row was produced through
+	// DailyPipeline (verify.Window + curate). Empty on legacy archives, which
+	// continue to replay through ProjectUnitWithOptions (h3- IDs).
+	PipelineVersion string `json:"pipeline_version,omitempty"`
+	// VerifiedEntries stores the exact verify.Window + curate-verified entries
+	// (preserving curate.EntryID, Era=history, Candidate, Count=0, cross-day
+	// evidence rows, and Supply-added evidence rows) so zero-model replay
+	// (shadow->pilot, crash recovery, and history-replay) restores the exact
+	// verified projection without re-admitting rejected raw items or switching IDs.
+	VerifiedEntries []*entry.Entry `json:"verified_entries,omitempty"`
+	// SourceDays lists every contributing calendar day (YYYY-MM-DD, sorted unique)
+	// from the composite pack and cross-day verified evidence rows so privacy policy
+	// changes re-evaluate ALL contributing days fail-closed.
+	SourceDays []string `json:"source_days,omitempty"`
+	// SourceLineWho stores verified per-line speaker attribution keyed by
+	// "YYYY-MM-DD#N" for cross-day evidence rows whose day differs from RawEntry.Day.
+	SourceLineWho map[string]string `json:"source_line_who,omitempty"`
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.
@@ -107,18 +126,22 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 	if err := enc.Encode(e); err != nil {
 		return err
 	}
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	if _, err := gz.Write(line.Bytes()); err != nil {
+		_ = gz.Close()
+		return err
+	}
+	// Closing the member flushes its trailer into gzBuf so the file receives
+	// one complete self-contained gzip member in a single O_APPEND write.
+	if err := gz.Close(); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	gz := gzip.NewWriter(f)
-	if _, err := gz.Write(line.Bytes()); err != nil {
-		_ = gz.Close()
-		_ = f.Close()
-		return err
-	}
-	// Closing the member flushes its trailer; the next append starts a new member.
-	if err := gz.Close(); err != nil {
+	if _, err := f.Write(gzBuf.Bytes()); err != nil {
 		_ = f.Close()
 		return err
 	}

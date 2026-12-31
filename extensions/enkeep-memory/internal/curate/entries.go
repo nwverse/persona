@@ -512,7 +512,19 @@ func mergeSightingDeltaCoreWithOpts(c *Curator, old, e *entry.Entry, day string,
 		if c != nil {
 			reread = c.claimsReread
 		}
-		claimsBase, claimsFroze, claimsSkip = prepareHostClaimsForMutation(old, reread)
+		// H07: when merging history-era evidence onto an entry that already carries
+		// Claims, preserve Rejected state and never re-bless previously unreadable or
+		// mismatched Claims by refreshing Seen.
+		if allHistoryEvidenceRows(e.Evidence) && old.Claims != nil {
+			if old.Claims.Rejected() {
+				claimsSkip = true
+			} else if ok, _ := old.Claims.ReadableFor(old.Evidence); !ok {
+				claimsSkip = true
+			}
+		}
+		if !claimsSkip {
+			claimsBase, claimsFroze, claimsSkip = prepareHostClaimsForMutation(old, reread)
+		}
 	}
 	prevEvLen := len(old.Evidence)
 	prevFirst, prevLast := old.First, old.Last
@@ -702,12 +714,50 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	recountOwn(old)
 }
 
-// trimEvidence keeps the newest maxEvidence lines (Count remembers the sightings whose lines went).
+// trimEvidence keeps up to maxEvidence lines (Count remembers sightings whose lines went).
+// Live (non-history) evidence rows are NEVER evicted by EraHistory rows so historical
+// backfill can never turn a mixed-era live entry into an all-history entry that
+// history-purge would delete.
 func trimEvidence(ev []entry.Evidence) []entry.Evidence {
 	if len(ev) <= maxEvidence {
 		return ev
 	}
-	return slices.Clone(ev[len(ev)-maxEvidence:])
+	var liveIdx, histIdx []int
+	for i := range ev {
+		if ev[i].Era == entry.EraHistory {
+			histIdx = append(histIdx, i)
+		} else {
+			liveIdx = append(liveIdx, i)
+		}
+	}
+	if len(liveIdx) == 0 || len(histIdx) == 0 {
+		return slices.Clone(ev[len(ev)-maxEvidence:])
+	}
+	keep := make([]bool, len(ev))
+	keepLive := liveIdx
+	if len(keepLive) > maxEvidence {
+		keepLive = keepLive[len(keepLive)-maxEvidence:]
+	}
+	for _, idx := range keepLive {
+		keep[idx] = true
+	}
+	rem := maxEvidence - len(keepLive)
+	if rem > 0 {
+		keepHist := histIdx
+		if len(keepHist) > rem {
+			keepHist = keepHist[len(keepHist)-rem:]
+		}
+		for _, idx := range keepHist {
+			keep[idx] = true
+		}
+	}
+	out := make([]entry.Evidence, 0, maxEvidence)
+	for i := range ev {
+		if keep[i] {
+			out = append(out, ev[i])
+		}
+	}
+	return out
 }
 
 // occurrences are the distinct (unit, day) of an entry's own evidence.

@@ -511,35 +511,47 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 	}
 	s.observeExternalSaveLocked(st)
 
-	// Entries produced through the shared daily pipeline port are ingested via
-	// Curator.Observe (assigning curate.EntryID, enforcing tombstones/LiveDelta/
-	// cold-tier non-resurrection, Candidate/Era=history/Count=0, newer-Last
-	// preservation, Claims updates, and v2 event logging), then staged for
-	// crash recovery and batched checkpoint persistence.
+	// Entries produced through the shared daily pipeline port are pre-staged
+	// BEFORE Curator.Observe mutates st.S.Entries or events.jsonl (H06), so a
+	// staging failure leaves zero half-committed state or event-log mutations.
 	if p.ViaDailyPipeline && s.a != nil && s.a.c != nil {
 		runID := "history-" + strings.TrimSpace(p.Item.Day)
 		if runID == "history-" {
 			runID = "history"
 		}
-		written, err := s.a.c.ObserveHistoryLocked(p.Entries, runID)
+		var stagedSizes []int64
+		written, err := s.a.c.ObserveHistoryLockedWithPreStage(p.Entries, runID, func(staged []*entry.Entry) error {
+			sizes := make([]int64, len(staged))
+			for i, e := range staged {
+				b, merr := json.Marshal(e)
+				if merr != nil {
+					return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+				}
+				sizes[i] = int64(len(b))
+			}
+			if serr := st.StageHistoryEntries(staged); serr != nil {
+				return fmt.Errorf("stage observed history entries: %w", serr)
+			}
+			stagedSizes = sizes
+			return nil
+		})
 		if err != nil {
 			return err
 		}
 		if len(written) == 0 {
 			return nil
 		}
-		sizes := make([]int64, len(written))
-		for i, e := range written {
-			b, merr := json.Marshal(e)
-			if merr != nil {
-				return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+		if len(stagedSizes) == 0 {
+			stagedSizes = make([]int64, len(written))
+			for i, e := range written {
+				b, merr := json.Marshal(e)
+				if merr != nil {
+					return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+				}
+				stagedSizes[i] = int64(len(b))
 			}
-			sizes[i] = int64(len(b))
 		}
-		if err := st.StageHistoryEntries(written); err != nil {
-			return fmt.Errorf("stage observed history entries: %w", err)
-		}
-		for _, sz := range sizes {
+		for _, sz := range stagedSizes {
 			s.pendingBytes += sz
 			if s.flushing {
 				s.lateBytes += sz

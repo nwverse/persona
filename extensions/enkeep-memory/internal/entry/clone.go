@@ -114,3 +114,20 @@ func (e *Entry) Clone() *Entry {
 	}
 	return &cp
 }
+
+// CloneAsHistoryCandidate returns a deep copy of e with history-lane
+// invariants enforced: Candidate status, Count=0, and EraHistory stamped on
+// every evidence row. Intended for restoring freshly archived/verified history
+// projections before store ingestion.
+func (e *Entry) CloneAsHistoryCandidate() *Entry {
+	cp := e.Clone()
+	if cp == nil {
+		return nil
+	}
+	cp.Status = Candidate
+	cp.Count = 0
+	for i := range cp.Evidence {
+		cp.Evidence[i].Era = EraHistory
+	}
+	return cp
+}

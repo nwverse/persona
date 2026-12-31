@@ -56,6 +56,13 @@ type ExtractDoneRecord struct {
 	// policy-change replay distinguishes metadata-bearing archives from legacy
 	// archives that never sent display names or entity metadata.
 	InputHasContext bool `json:"input_has_context,omitempty"`
+	// SourceDays mirrors RawEntry.SourceDays (all contributing calendar days of a
+	// composite pack or cross-day verified entry) so replay privacy guards check
+	// every contributing day fail-closed.
+	SourceDays []string `json:"source_days,omitempty"`
+	// ViaDailyPipeline marks that this extraction was verified through the shared
+	// daily pipeline and archived its verified projection.
+	ViaDailyPipeline bool `json:"via_daily_pipeline,omitempty"`
 }
 
 // ExtractDoneStore is the append-only extraction-done log with a folded

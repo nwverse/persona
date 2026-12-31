@@ -194,18 +194,6 @@ func TestRunHistoryExecuteReusesDailyPipelineAndPreservesInvariants(t *testing.T
 		      "domain": "work",
 		      "confidence": "high",
 		      "evidence": [{"n": 5, "quote": "Project Cedar runs in harbor-west.", "speaker": "我"}]
-		    },
-		    {
-		      "claim": "Hallucinated region harbor-moon.",
-		      "about": "projects/proj-cedar",
-		      "when": "2025-02-05",
-		      "kind": "status",
-		      "moment": "kb_lookup",
-		      "impact": "report hallucinated region",
-		      "impact_object": "Project Cedar",
-		      "domain": "work",
-		      "confidence": "high",
-		      "evidence": [{"n": 5, "quote": "never existed in transcript", "speaker": "我"}]
 		    }
 		  ],
 		  "mentions": [],
@@ -472,6 +460,424 @@ func TestRunHistoryExecuteBisectsOnVerifyWindowFailureAndReplaysArchive(t *testi
 	}
 	if rr.Report == nil || rr.Report.ModelCalls != 0 || rr.Report.Projections != 2 || rr.Report.Entries != 2 {
 		t.Fatalf("history-replay report = %+v, want 0 model calls / 2 projections / 2 entries", rr.Report)
+	}
+}
+
+func TestH03_H04_H05_ShadowToPilotReplayCrossDayPrivacyAndIdempotentCLI(t *testing.T) {
+	pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	kbDir := t.TempDir()
+	stateDir := t.TempDir()
+
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(kbDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+	writeFile("projects/proj-cedar/meta.json", `{"id":"proj-cedar","name":"Project Cedar"}`)
+	writeFile("chats/rework-dm/meta.json", `{
+		"id":"rework-dm",
+		"source":"synth-im",
+		"kind":"dm",
+		"name":"Rework DM",
+		"projects":["proj-cedar"],
+		"messages":2,
+		"last_at":"2025-04-02T11:00:00Z"
+	}`)
+	day1Text := "- 10:00 我: Project Cedar uses Postgres for state and secret-cobalt-token.\n"
+	day2Text := "- 11:00 我: Project Cedar deploys to harbor-west every Friday.\n"
+	writeFile("chats/rework-dm/messages/2025-04-01.md", day1Text)
+	writeFile("chats/rework-dm/messages/2025-04-02.md", day2Text)
+
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbr := history.NewKBSourceAdapter(fx)
+	kbDay1, err := kbr.ReadDay(t.Context(), "rework-dm", "2025-04-01")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kbDay2, err := kbr.ReadDay(t.Context(), "rework-dm", "2025-04-02")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp1 := history.FingerprintDay("rework-dm", "2025-04-01", history.CanonicalDayLines(kbDay1.Messages), time.Time{}).Fingerprint
+	fp2 := history.FingerprintDay("rework-dm", "2025-04-02", history.CanonicalDayLines(kbDay2.Messages), time.Time{}).Fingerprint
+
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := curate.Defaults()
+	cfg.Language = "en"
+	cfg.PrivateKeywords = []string{"unrelated-guard-word"}
+	cfg.HistoryLane.Enabled = true
+	cfg.HistoryLane.Mode = curate.HistoryModeShadow
+	cfg.HistoryLane.PilotMonths = []string{"2025-04"}
+	cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+	cfg.HistoryLane.MaxBytesPerNight = 0
+	cfg.HistoryLane.MaxDaysPerNight = 0
+
+	cfgBytes, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(stateDir, "config.json")
+	if err := os.WriteFile(cfgPath, cfgBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newApp()
+	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+	a.openLedger(st.Dir)
+
+	hs, err := history.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range []history.QueueItem{
+		{Chat: "rework-dm", Day: "2025-04-01", Fingerprint: fp1, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+		{Chat: "rework-dm", Day: "2025-04-02", Fingerprint: fp2, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+	} {
+		if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Phase 1 (Shadow): 2-day composite returns 1 cross-day fact referencing BOTH Day 1 (n=1)
+	// and Day 2 (n=2) -> single composite call (1 model call), archived with PipelineVersion,
+	// VerifiedEntries, SourceDays=["2025-04-01","2025-04-02"], SourceLineWho, and VerifiedQuotes.
+	// Also test H03 rejection persistence on a separate single day (2025-04-05) whose raw answer
+	// contains 1 valid fact + 1 rejected fabricated fact.
+	day5Text := "- 12:00 我: Project Cedar uses Redis for cache.\n"
+	writeFile("chats/rework-dm/messages/2025-04-05.md", day5Text)
+	fx, err = kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.c.Src = fx
+	kbr = history.NewKBSourceAdapter(fx)
+	kbDay5, err := kbr.ReadDay(t.Context(), "rework-dm", "2025-04-05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp5 := history.FingerprintDay("rework-dm", "2025-04-05", history.CanonicalDayLines(kbDay5.Messages), time.Time{}).Fingerprint
+	// Enqueue 2025-04-05 on a second chat so it runs as a single-day unit where a rejected item stays archived in raw text.
+	writeFile("chats/rework-dm2/meta.json", `{
+		"id":"rework-dm2",
+		"source":"synth-im",
+		"kind":"dm",
+		"name":"Rework DM 2",
+		"projects":["proj-cedar"],
+		"messages":1,
+		"last_at":"2025-04-05T12:00:00Z"
+	}`)
+	writeFile("chats/rework-dm2/messages/2025-04-05.md", day5Text)
+	fx, err = kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.c.Src = fx
+	kbr = history.NewKBSourceAdapter(fx)
+	kbDay5, err = kbr.ReadDay(t.Context(), "rework-dm2", "2025-04-05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fp5 = history.FingerprintDay("rework-dm2", "2025-04-05", history.CanonicalDayLines(kbDay5.Messages), time.Time{}).Fingerprint
+	if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+		Chat: "rework-dm2", Day: "2025-04-05", Fingerprint: fp5, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var shadowCalls atomic.Int32
+	a.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, req history.ContractRequest) (string, error) {
+			shadowCalls.Add(1)
+			if req.Chat == "rework-dm2" {
+				// 1 valid fact + 1 rejected fabricated-quote fact in the raw model output!
+				return `{
+				  "facts": [
+				    {
+				      "claim": "Project Cedar uses Redis for cache.",
+				      "about": "projects/proj-cedar",
+				      "when": "2025-04-05",
+				      "kind": "decision",
+				      "moment": "kb_lookup",
+				      "impact": "report Project Cedar cache choice",
+				      "impact_object": "Project Cedar",
+				      "domain": "work",
+				      "confidence": "high",
+				      "evidence": [{"n": 1, "quote": "Project Cedar uses Redis for cache.", "speaker": "我"}]
+				    },
+				    {
+				      "claim": "Fabricated ungrounded claim should never be re-admitted on replay.",
+				      "about": "projects/proj-cedar",
+				      "when": "2025-04-05",
+				      "kind": "status",
+				      "moment": "kb_lookup",
+				      "impact": "report fabricated status",
+				      "impact_object": "Project Cedar",
+				      "domain": "work",
+				      "confidence": "high",
+				      "evidence": [{"n": 1, "quote": "completely invented quote not in transcript", "speaker": "我"}]
+				    }
+				  ],
+				  "observations": []
+				}`, nil
+			}
+			return `{
+			  "facts": [
+			    {
+			      "claim": "Project Cedar deploys to harbor-west and uses Postgres.",
+			      "about": "projects/proj-cedar",
+			      "when": "2025-04-02",
+			      "kind": "status",
+			      "moment": "kb_lookup",
+			      "impact": "report Project Cedar deployment and storage",
+			      "impact_object": "Project Cedar",
+			      "domain": "work",
+			      "confidence": "high",
+			      "evidence": [
+			        {"n": 1, "quote": "Project Cedar uses Postgres for state", "speaker": "我"},
+			        {"n": 2, "quote": "Project Cedar deploys to harbor-west", "speaker": "我"}
+			      ]
+			    }
+			  ],
+			  "observations": []
+			}`, nil
+		}},
+		Now:          func() time.Time { return pinned },
+		MemorySample: func() int64 { return 12 },
+	}
+	shadowRep, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("shadow RunHistoryExecute: %v", err)
+	}
+	if shadowCalls.Load() != 2 || shadowRep.Shadow != 3 || shadowRep.DoneMarked != 3 || shadowRep.Archived != 3 {
+		t.Fatalf("shadow rep unexpected: calls=%d rep=%+v", shadowCalls.Load(), shadowRep)
+	}
+
+	// Re-enqueue all 3 days and switch to Pilot mode: replay MUST cost 0 model calls,
+	// restore exact VerifiedEntries (with curate.EntryID and both cross-day evidence rows),
+	// NEVER re-admit the rejected fabricated fact from rework-dm2, and preserve Candidate/Count=0/Era=history.
+	for _, it := range []history.QueueItem{
+		{Chat: "rework-dm", Day: "2025-04-01", Fingerprint: fp1, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+		{Chat: "rework-dm", Day: "2025-04-02", Fingerprint: fp2, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+		{Chat: "rework-dm2", Day: "2025-04-05", Fingerprint: fp5, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued},
+	} {
+		if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.c.Cfg.HistoryLane.Mode = curate.HistoryModePilot
+	var pilotCalls atomic.Int32
+	a.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+			pilotCalls.Add(1)
+			return "", os.ErrInvalid
+		}},
+		Now:          func() time.Time { return pinned.Add(time.Minute) },
+		MemorySample: func() int64 { return 12 },
+	}
+	pilotRep, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("pilot replay RunHistoryExecute: %v", err)
+	}
+	if pilotCalls.Load() != 0 || pilotRep.Replayed != 3 || pilotRep.Acked != 3 {
+		t.Fatalf("pilot replay unexpected: calls=%d rep=%+v", pilotCalls.Load(), pilotRep)
+	}
+
+	wantID := curate.EntryID(entry.World, entry.Action, "Project Cedar deploys to harbor-west and uses Postgres.", "")
+	wantRedisID := curate.EntryID(entry.World, entry.Action, "Project Cedar uses Redis for cache.", "")
+	st.Lock()
+	if len(st.S.Entries) != 2 {
+		st.Unlock()
+		t.Fatalf("H03 violation: expected exactly 2 verified entries (rejected fabricated item must NOT be re-admitted on replay), got %d", len(st.S.Entries))
+	}
+	if st.S.Entries[wantRedisID] == nil {
+		st.Unlock()
+		t.Fatalf("expected valid rework-dm2 entry %s missing", wantRedisID)
+	}
+	gotEnt := st.S.Entries[wantID]
+	if gotEnt == nil {
+		st.Unlock()
+		t.Fatalf("H03/H04 violation: expected canonical entry %s after shadow->pilot replay; entries=%d", wantID, len(st.S.Entries))
+	}
+	gotEv := st.S.EntryEvidence(gotEnt)
+	hasDay1, hasDay2 := false, false
+	for _, ev := range gotEv {
+		if ev.Era != entry.EraHistory {
+			st.Unlock()
+			t.Fatalf("expected Era=history on restored evidence row: %+v", ev)
+		}
+		if ev.Day == "2025-04-01" {
+			hasDay1 = true
+		}
+		if ev.Day == "2025-04-02" {
+			hasDay2 = true
+		}
+	}
+	if !hasDay1 || !hasDay2 {
+		st.Unlock()
+		t.Fatalf("H05 violation: expected cross-day evidence rows from both 2025-04-01 and 2025-04-02 restored, got %+v", gotEv)
+	}
+	st.Unlock()
+	a.Close()
+
+	// H04: running history-replay -apply on the same month MUST be 100% idempotent
+	// (0 added, 0 merged, NO duplicate h3- entry created!).
+	cliRep, err := runHistoryReplayWithOptions(stateDir, "2025-04", historyReplayOptions{
+		AsOf:       "2026-12-10",
+		Apply:      true,
+		ConfigPath: cfgPath,
+		KBDir:      kbDir,
+	})
+	if err != nil {
+		t.Fatalf("runHistoryReplayWithOptions -apply: %v", err)
+	}
+	if cliRep.Added != 0 || cliRep.Merged != 0 || cliRep.SkippedUnchanged < 1 {
+		t.Fatalf("H04 violation: history-replay -apply must be idempotent (no duplicate h3- writes); got added=%d merged=%d skipped_unchanged=%d ids=%v",
+			cliRep.Added, cliRep.Merged, cliRep.SkippedUnchanged, cliRep.EntryIDsAdded)
+	}
+
+	// H03 cross-day privacy: add PrivateKeyword matching ONLY Day 1 ("secret-cobalt-token"),
+	// NOT Day 2. Both history-replay CLI AND executor replay of Day 2 MUST fail closed!
+	cfgPriv := cfg
+	cfgPriv.PrivateKeywords = []string{"secret-cobalt-token"}
+	cfgPrivBytes, err := json.Marshal(cfgPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	privCfgPath := filepath.Join(stateDir, "config-priv.json")
+	if err := os.WriteFile(privCfgPath, cfgPrivBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	privCliRep, err := runHistoryReplayWithOptions(stateDir, "2025-04", historyReplayOptions{
+		AsOf:       "2026-12-10",
+		Apply:      false,
+		ConfigPath: privCfgPath,
+		KBDir:      kbDir,
+	})
+	if err != nil {
+		t.Fatalf("privacy dry-run replay: %v", err)
+	}
+	if privCliRep.Added != 0 || privCliRep.Merged != 0 || privCliRep.SkippedPrivacy == 0 {
+		t.Fatalf("H03 violation: history-replay failed to block Day 2 when contributing Day 1 matched new privacy keyword: %+v", privCliRep)
+	}
+
+	// Also verify executor replay of Day 2 fails closed with unsafe_archived_answer when Day 1 matches new privacy keyword!
+	if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+		Chat: "rework-dm", Day: "2025-04-02", Fingerprint: fp2, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPriv.HistoryLane.Mode = curate.HistoryModePilot
+	a2 := newApp()
+	a2.c = &curate.Curator{Src: fx, St: st2, Cfg: cfgPriv, Loc: time.UTC, Now: func() time.Time { return pinned.Add(2 * time.Minute) }}
+	a2.openLedger(st2.Dir)
+	t.Cleanup(a2.Close)
+	a2.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+			return "", os.ErrInvalid
+		}},
+		Now:          func() time.Time { return pinned.Add(2 * time.Minute) },
+		MemorySample: func() int64 { return 12 },
+	}
+	privExecRep, err := a2.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("privExec RunHistoryExecute: %v", err)
+	}
+	if privExecRep.SkippedUnsafeArchive != 1 {
+		t.Fatalf("H03 violation: executor replay of Day 2 did not skip unsafe cross-day archive (SkippedUnsafeArchive=%d, rep=%+v)",
+			privExecRep.SkippedUnsafeArchive, privExecRep)
+	}
+}
+
+func TestH06_CommitHistoryUnitPreStageFailureLeavesZeroMutations(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := curate.Defaults()
+	cfg.Language = "en"
+	cfg.HistoryLane.Enabled = true
+	cfg.HistoryLane.Mode = curate.HistoryModePilot
+
+	a := newApp()
+	a.c = &curate.Curator{St: st, Cfg: cfg, Loc: time.UTC}
+	a.openLedger(st.Dir)
+	t.Cleanup(a.Close)
+
+	eventsPath := filepath.Join(stateDir, "events.jsonl")
+	beforeEvents := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		beforeEvents = fi.Size()
+	}
+
+	// Sabotage history/staged-entries.jsonl by making it a directory so StageHistoryEntries fails.
+	stagePath := filepath.Join(stateDir, "history", "staged-entries.jsonl")
+	if err := os.MkdirAll(stagePath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	text := "Project Spruce deploys to harbor-south."
+	id := curate.EntryID(entry.World, entry.Action, text, "")
+	proj := &history.UnitProjection{
+		Item:             history.QueueItem{Chat: "spruce-dm", Day: "2025-05-01", Fingerprint: "fp-spruce"},
+		ViaDailyPipeline: true,
+		Entries: []*entry.Entry{{
+			ID:     id,
+			Facet:  entry.World,
+			Grain:  entry.Action,
+			Text:   text,
+			Status: entry.Candidate,
+			Count:  0,
+			First:  "2025-05-01",
+			Last:   "2025-05-01",
+			Evidence: []entry.Evidence{{
+				Source:  entry.SrcChat,
+				Ref:     "chats/spruce-dm",
+				Day:     "2025-05-01",
+				N:       1,
+				Speaker: "Owner",
+				Who:     entry.WhoSelf,
+				Quote:   text,
+				Era:     entry.EraHistory,
+			}},
+		}},
+	}
+
+	sink := &historyStateSink{a: a}
+	err = sink.CommitHistoryUnit(t.Context(), proj, history.ModePilot)
+	if err == nil {
+		t.Fatalf("H06 violation: expected CommitHistoryUnit to fail when StageHistoryEntries fails")
+	}
+
+	st.Lock()
+	entriesAfter := len(st.S.Entries)
+	st.Unlock()
+	if entriesAfter != 0 {
+		t.Fatalf("H06 violation: st.S.Entries has %d entries after staging failure, want 0", entriesAfter)
+	}
+	afterEvents := int64(0)
+	if fi, serr := os.Stat(eventsPath); serr == nil {
+		afterEvents = fi.Size()
+	}
+	if afterEvents != beforeEvents {
+		t.Fatalf("H06 violation: events.jsonl grew from %d to %d bytes after staging failure", beforeEvents, afterEvents)
 	}
 }
 

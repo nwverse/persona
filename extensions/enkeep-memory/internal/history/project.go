@@ -148,6 +148,7 @@ type UnitProjection struct {
 	ViaDailyPipeline bool               `json:"-"`
 	KBMeta           *KBMeta            `json:"-"`
 	KBDay            *KBDay             `json:"-"`
+	SourceKBDays     map[string]*KBDay  `json:"-"`
 	AnswerBytes      int                `json:"answer_bytes"`
 	Observations     int                `json:"observations"`
 	Facts            int                `json:"facts,omitempty"`
