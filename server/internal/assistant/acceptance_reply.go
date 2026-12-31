@@ -146,6 +146,8 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		if result, err := s.acceptTry(ownerPassContext(s, decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		} else if errors.Is(err, acceptance.ErrRoundOver) {
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
 		} else if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
 		} else if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before saying it again
@@ -164,11 +166,14 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	}
 	if ask.IsDecision() && ask.Check != "" {
 		if option := exactDecisionOption(text, ask.Options); option != "" {
-			// Chat-text option replies do not inspect a card's outbound preview; fail closed.
-			result, err := s.chooseOption(approvaldurable.WithoutCompositeOneShot(ctx), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
+			result, err := s.chooseOption(decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
 			switch {
 			case errors.Is(err, acceptance.ErrStore):
 				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+			case errors.Is(err, decisionformat.ErrConfirmInApp):
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			case errors.Is(err, acceptance.ErrRoundOver):
+				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
 			case err != nil:
 				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
 			case !result.taken:
@@ -201,13 +206,23 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		return true
 	}
 	turn := s.accept.BeginTurn(id)
-	t, ok = s.todoNow(id)
+	t, ok, loadErr := s.todo(ctx, id)
+	if loadErr != nil {
+		turn.End()
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		return true
+	}
 	if !ok {
 		turn.End()
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_gone"))
 		return true
 	}
-	current, present := s.accept.Ask(id)
+	current, readable, present := s.accept.Read(id)
+	if !readable {
+		turn.End()
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		return true
+	}
 	if !present || !current.AskedAt.Equal(ask.AskedAt) || current.Stale(taskFacts(t)) ||
 		current.IsDecision() && (!current.AcceptedAt.IsZero() || current.Ended(taskFacts(t), "") || !current.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision)) {
 		turn.End()
@@ -221,7 +236,16 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		if err != nil {
 			turn.End()
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			if errors.Is(err, acceptance.ErrRoundOver) {
+				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+			} else {
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			}
+			return true
+		}
+		if decisionformat.ReplyMatchesInAppOption(text, current.Options) {
+			turn.End()
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.execution_confirm_in_app"))
 			return true
 		}
 	}
@@ -484,7 +508,7 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	return result, err
 }
 func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
-	if !byDefault && !askedAt.IsZero() {
+	if !byDefault && !askedAt.IsZero() && !decisionformat.ConfirmInAppOnly(ctx) {
 		if result, found, err := s.replayDecisionAnswer(ctx, id, askedAt.Format(timeKeyLayout), ""); found {
 			return result, err
 		}
@@ -507,9 +531,6 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	a, ok, err := s.accept.Passable(ctx, id, askedAt, card, byDefault, taskFacts(t))
 	if err != nil || !ok {
 		return acceptResult{}, err
-	}
-	if decisionformat.ConfirmInAppOnly(ctx) && a.IsDecision() && grantsByPress(a.Options, a.Recommend) {
-		return acceptResult{}, decisionformat.ErrConfirmInApp
 	}
 	verifying := func() bool {
 		return t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck || a.PassPending(taskFacts(t)))
@@ -552,6 +573,9 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	if a.IsDecision() {
 		if err := s.checkDecisionID(ctx, id, a); err != nil {
 			return acceptResult{}, err
+		}
+		if decisionformat.ConfirmInAppOnly(ctx) && grantsByPress(a.Options, a.Recommend) {
+			return acceptResult{}, decisionformat.ErrConfirmInApp
 		}
 	}
 	if manualTerminalRecommendation(&a, t.Agents) {

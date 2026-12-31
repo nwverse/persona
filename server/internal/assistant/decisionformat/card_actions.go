@@ -183,6 +183,92 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 	return buttons, note, usedAppURL
 }
 
+// ReplyMatchesInAppOption reports whether an owner's chat reply explicitly
+// picks a GrantsExecute option by letter ("B"), option number ("2"), or full
+// option label ("Apply fix"). Free-text feedback returns false.
+func ReplyMatchesInAppOption(text string, options []assistantwire.TodoDecisionOption) bool {
+	if len(options) == 0 {
+		return false
+	}
+	labels := make([]string, len(options))
+	for i, o := range options {
+		labels[i] = o.Label
+	}
+	if i := MatchOption(text, labels, true); i >= 0 {
+		return OptionNeedsInAppConfirm(options[i])
+	}
+	trimmed := strings.TrimRight(strings.TrimSpace(text), ".)、。")
+	if n, err := strconv.Atoi(trimmed); err == nil && n >= 1 && n <= len(options) {
+		return OptionNeedsInAppConfirm(options[n-1])
+	}
+	return false
+}
+
+// BatchOutcomeToast chooses the toast kind and text for a Feishu batch confirm
+// response. When every item fails with the in-app confirmation message, that
+// exact localized message is returned rather than a generic count.
+func BatchOutcomeToast(l i18n.Lang, succeeded, failed int, statuses []int, errTexts []string) (kind, text string) {
+	switch {
+	case succeeded > 0 && failed == 0:
+		return "success", i18n.T(l, "assistant-reports.batch_result_all_ok", i18n.Args{"count": succeeded})
+	case succeeded > 0 && failed > 0:
+		return "warning", i18n.T(l, "assistant-reports.batch_result_partial", i18n.Args{"ok": succeeded, "failed": failed})
+	default:
+		allStale := len(statuses) > 0
+		for _, st := range statuses {
+			if st != 409 && st != 404 {
+				allStale = false
+				break
+			}
+		}
+		if allStale {
+			return "info", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": failed})
+		}
+		confirmMsg := i18n.T(l, "assistant-reports.execution_confirm_in_app")
+		allConfirmInApp := len(errTexts) > 0
+		for _, msg := range errTexts {
+			if msg != confirmMsg {
+				allConfirmInApp = false
+				break
+			}
+		}
+		if allConfirmInApp {
+			return "warning", confirmMsg
+		}
+		return "warning", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": failed})
+	}
+}
+
+// BatchIneligibleReasonKey chooses the localized explanation key for why an
+// open decision is excluded from one-click batch confirmation. Options whose
+// recommendation grants writable execution take priority over other reasons so
+// the owner is always directed to confirm in the Persona app.
+func BatchIneligibleReasonKey(whyOwner, recommend string, options []assistantwire.TodoDecisionOption, reversible, hasVisual, manualTerminal bool) string {
+	why := strings.TrimSpace(whyOwner)
+	switch {
+	case RecommendNeedsInAppConfirm(recommend, options):
+		return "assistant-reports.execution_confirm_in_app"
+	case why == "irreversible":
+		return "assistant-reports.batch_reason_irreversible"
+	case why == "visible_to_others":
+		return "assistant-reports.batch_reason_visible"
+	case why == "only_owner_knows":
+		return "assistant-reports.batch_reason_owner_knows"
+	case why == "acceptance":
+		return "assistant-reports.batch_reason_acceptance"
+	case strings.TrimSpace(recommend) == "":
+		return "assistant-reports.batch_reason_no_recommend"
+	case !reversible:
+		return "assistant-reports.batch_reason_not_reversible"
+	case hasVisual:
+		return "assistant-reports.batch_reason_visual_evidence"
+	case manualTerminal:
+		return "assistant-reports.batch_reason_manual"
+	default:
+		return "assistant-reports.batch_reason_manual"
+	}
+}
+
 // BatchResultReason formats a failed batch decision item's reason, preserving
 // the localized in-app confirmation message over generic status buckets.
 func BatchResultReason(l i18n.Lang, status int, errText string, clipFn func(string, int) string) string {

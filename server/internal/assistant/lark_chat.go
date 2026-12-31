@@ -379,6 +379,9 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
 	}
+	if errors.Is(err, acceptance.ErrRoundOver) {
+		return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
+	}
 	if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
 	}

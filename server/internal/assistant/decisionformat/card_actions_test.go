@@ -381,4 +381,87 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("BatchIneligibleReasonKey prioritizes GrantsExecute over irreversible and visible_to_others", func(t *testing.T) {
+		writableOpts := []assistantwire.TodoDecisionOption{
+			{Label: "Allow", GrantsExecute: true},
+			{Label: "Hold"},
+		}
+		for _, why := range []string{"irreversible", "visible_to_others", "only_owner_knows", "acceptance", "priority"} {
+			got := BatchIneligibleReasonKey(why, "Allow", writableOpts, true, true, true)
+			if got != "assistant-reports.execution_confirm_in_app" {
+				t.Fatalf("why=%q writable recommend: got %q, want execution_confirm_in_app", why, got)
+			}
+		}
+		nonWritable := []assistantwire.TodoDecisionOption{{Label: "Allow"}, {Label: "Hold"}}
+		if got := BatchIneligibleReasonKey("irreversible", "Allow", nonWritable, true, false, false); got != "assistant-reports.batch_reason_irreversible" {
+			t.Fatalf("non-writable irreversible = %q", got)
+		}
+		if got := BatchIneligibleReasonKey("visible_to_others", "Allow", nonWritable, true, false, false); got != "assistant-reports.batch_reason_visible" {
+			t.Fatalf("non-writable visible_to_others = %q", got)
+		}
+	})
+
+	t.Run("ReplyMatchesInAppOption catches letters, numbers, and labels while keeping free text unaffected", func(t *testing.T) {
+		options := []assistantwire.TodoDecisionOption{
+			{Label: "Keep reading only"},
+			{Label: "Apply fix on server", GrantsExecute: true},
+		}
+		for _, match := range []string{"B", "b", "B.", "2", "2.", "Apply fix on server", "  Apply fix on server. "} {
+			if !ReplyMatchesInAppOption(match, options) {
+				t.Fatalf("ReplyMatchesInAppOption(%q) = false, want true", match)
+			}
+		}
+		for _, nonMatch := range []string{"A", "1", "Keep reading only", "Let's check staging in 2 hours", "B looks risky, let's wait"} {
+			if ReplyMatchesInAppOption(nonMatch, options) {
+				t.Fatalf("ReplyMatchesInAppOption(%q) = true, want false", nonMatch)
+			}
+		}
+	})
+
+	t.Run("BatchOutcomeToast returns exact in-app message when all items fail for writable confirmation", func(t *testing.T) {
+		confirmMsg := i18n.T(i18n.En, "assistant-reports.execution_confirm_in_app")
+		kind, text := BatchOutcomeToast(i18n.En, 0, 2, []int{500, 500}, []string{confirmMsg, confirmMsg})
+		if kind != "warning" || text != confirmMsg {
+			t.Fatalf("all-writable 2-item batch toast = (%q, %q), want (warning, %q)", kind, text, confirmMsg)
+		}
+		kind, text = BatchOutcomeToast(i18n.En, 1, 1, []int{200, 500}, []string{"", confirmMsg})
+		if kind != "warning" || !strings.Contains(text, "1") {
+			t.Fatalf("mixed batch toast = (%q, %q), want partial warning", kind, text)
+		}
+	})
+
+	t.Run("rapid property test for batch reason priority and multi-item toast invariants", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			why := rapid.SampledFrom([]string{"", "priority", "irreversible", "visible_to_others", "only_owner_knows", "acceptance"}).Draw(rt, "why")
+			grants := rapid.Bool().Draw(rt, "grants")
+			reversible := rapid.Bool().Draw(rt, "reversible")
+			hasVisual := rapid.Bool().Draw(rt, "hasVisual")
+			manual := rapid.Bool().Draw(rt, "manual")
+			opts := []assistantwire.TodoDecisionOption{
+				{Label: "optA", GrantsExecute: grants},
+				{Label: "optB"},
+			}
+			key := BatchIneligibleReasonKey(why, "optA", opts, reversible, hasVisual, manual)
+			if grants && key != "assistant-reports.execution_confirm_in_app" {
+				rt.Fatalf("grants=true must always prioritize execution_confirm_in_app, got %q (why=%q)", key, why)
+			}
+			if !grants && key == "assistant-reports.execution_confirm_in_app" {
+				rt.Fatalf("grants=false must never return execution_confirm_in_app")
+			}
+
+			confirmMsg := i18n.T(i18n.En, "assistant-reports.execution_confirm_in_app")
+			n := rapid.IntRange(1, 5).Draw(rt, "batchN")
+			statuses := make([]int, n)
+			errs := make([]string, n)
+			for i := range n {
+				statuses[i] = 500
+				errs[i] = confirmMsg
+			}
+			kind, toast := BatchOutcomeToast(i18n.En, 0, n, statuses, errs)
+			if kind != "warning" || toast != confirmMsg {
+				rt.Fatalf("n=%d all-confirm-in-app toast = (%q, %q), want (warning, %q)", n, kind, toast, confirmMsg)
+			}
+		})
+	})
 }

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 
@@ -97,29 +96,7 @@ func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
 	if a == nil {
 		return "assistant-reports.batch_reason_manual"
 	}
-	why := strings.TrimSpace(a.WhyOwner)
-	switch {
-	case grantsByPress(a.Options, a.Recommend):
-		return "assistant-reports.execution_confirm_in_app"
-	case why == whyIrreversible:
-		return "assistant-reports.batch_reason_irreversible"
-	case why == whyVisible:
-		return "assistant-reports.batch_reason_visible"
-	case why == whyOnlyOwnerKnow:
-		return "assistant-reports.batch_reason_owner_knows"
-	case why == whyAcceptance:
-		return "assistant-reports.batch_reason_acceptance"
-	case strings.TrimSpace(a.Recommend) == "":
-		return "assistant-reports.batch_reason_no_recommend"
-	case !a.Reversible:
-		return "assistant-reports.batch_reason_not_reversible"
-	case a.VisualEvidence.HasAny():
-		return "assistant-reports.batch_reason_visual_evidence"
-	case manualTerminalRecommendation(a, t.Agents):
-		return "assistant-reports.batch_reason_manual"
-	default:
-		return "assistant-reports.batch_reason_manual"
-	}
+	return decisionformat.BatchIneligibleReasonKey(a.WhyOwner, a.Recommend, a.Options, a.Reversible, a.VisualEvidence.HasAny(), manualTerminalRecommendation(a, t.Agents))
 }
 
 type batchDecisionEntry struct {
@@ -736,27 +713,11 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 }
 
 func batchDecisionOutcomeToast(l i18n.Lang, resp batchDecisionResponse) (kind, text string) {
-	switch {
-	case resp.Succeeded > 0 && resp.Failed == 0:
-		return "success", i18n.T(l, "assistant-reports.batch_result_all_ok", i18n.Args{"count": resp.Succeeded})
-	case resp.Succeeded > 0 && resp.Failed > 0:
-		return "warning", i18n.T(l, "assistant-reports.batch_result_partial", i18n.Args{"ok": resp.Succeeded, "failed": resp.Failed})
-	default:
-		allStale := len(resp.Results) > 0
-		for _, r := range resp.Results {
-			if r.Status != http.StatusConflict && r.Status != http.StatusNotFound {
-				allStale = false
-				break
-			}
-		}
-		if allStale {
-			return "info", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
-		}
-		if len(resp.Results) == 1 && resp.Results[0].Error == i18n.T(l, "assistant-reports.execution_confirm_in_app") {
-			return "warning", resp.Results[0].Error
-		}
-		return "warning", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
+	statuses, errs := make([]int, len(resp.Results)), make([]string, len(resp.Results))
+	for i, r := range resp.Results {
+		statuses[i], errs[i] = r.Status, r.Error
 	}
+	return decisionformat.BatchOutcomeToast(l, resp.Succeeded, resp.Failed, statuses, errs)
 }
 
 func batchDecisionResultReason(l i18n.Lang, r batchDecisionResult) string {
