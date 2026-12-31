@@ -5,7 +5,7 @@ use std::cell::LazyCell;
 
 use serde::Deserialize;
 
-use super::{Context, Query, Record, Time, markdown, valid_machine};
+use super::{Context, Query, Record, Time, markdown, valid_machine, web_whitespace};
 use crate::agent_view_wire::{AgentPhase, AgentReason, AgentView};
 use crate::ids_wire::{MachineID, SessionID};
 use crate::state::{AgentState, LegacySession, infer_view};
@@ -113,11 +113,6 @@ fn base(path: &str) -> &str {
     }
 }
 
-// ECMAScript trim includes the byte-order mark, but not NEXT LINE.
-fn web_trim(s: &str) -> &str {
-    s.trim_matches(|c: char| c == '\u{feff}' || (c != '\u{85}' && c.is_whitespace()))
-}
-
 // Web's SHELL_PROMPT_TITLE on an already trimmed title. A space or tab after the colon
 // must therefore have text after it; only '/' and '~' can stand on their own.
 fn shell_prompt(title: &str) -> bool {
@@ -190,8 +185,12 @@ impl Session {
         if self.bot.as_ref().is_some_and(|bot| bot.untitled) {
             return "";
         }
-        let title = web_trim(self.title.as_deref().unwrap_or_default());
-        let tab = web_trim(self.slot_name.as_deref().unwrap_or_default());
+        let title = self.title.as_deref().unwrap_or_default().trim_matches(web_whitespace);
+        let tab = self
+            .slot_name
+            .as_deref()
+            .unwrap_or_default()
+            .trim_matches(web_whitespace);
         let kind = self
             .space_kind
             .as_deref()
@@ -375,7 +374,7 @@ impl Runtime {
 pub(super) fn cli_alias(raw: &str) -> &str {
     let key = raw
         .chars()
-        .filter(|&c| !c.is_whitespace() && !matches!(c, '.' | '_' | '-' | '\u{feff}'));
+        .filter(|&c| !web_whitespace(c) && !matches!(c, '.' | '_' | '-'));
     if key.clone().eq("traex".chars()) || key.eq("traecli".chars()) {
         "traex"
     } else {

@@ -530,6 +530,21 @@ fn web_compat_seen_done_rows_and_untitled_chats_do_not_gain_a_tab_or_unread_stat
 }
 
 #[test]
+fn web_compat_query_and_title_trim_the_same_characters() {
+    for (space, plain_score) in [(" ", 105), ("\u{3000}", 105), ("\u{feff}", 105), ("\u{85}", 85)] {
+        let title = format!("{space}Orchard Grove");
+        let mut row = json!({"machine_id":"m", "session_id":"s", "status":"working", "title":title});
+        let query = format!("{space}orch");
+        let checks = [(query.as_str(), 105), ("orch", plain_score)];
+        check_row(&row, &checks);
+        row["title"] = json!("user@host:~/work");
+        row["slot_id"] = json!("tab");
+        row["slot_name"] = json!(title);
+        check_row(&row, &checks);
+    }
+}
+
+#[test]
 fn web_compat_tab_promotion_preserves_the_displaced_title_as_location_evidence() {
     // sessionTitle with preferTab off: space_kind overrides host; neither ID is trimmed.
     for (kind, host, supported) in [
