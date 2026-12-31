@@ -812,6 +812,8 @@ class Connector:
         # History may wait on the network independently of sends. Authentication
         # transitions take both locks in this order so no call spans two logins.
         self._history_lock = threading.RLock()
+        self._next_doc_request = 0.0
+        self._doc_cursor = 0
         self._restore_cancel = threading.Event()
         self.messaging = False
         self._account_id = ""
@@ -7053,11 +7055,72 @@ class Connector:
 
     # items (docs / wiki / calendar discovery for Persona knowledge base)
 
+    def _collect_doc_bodies(self, candidates, generation, account, forgotten):
+        from . import docs
+
+        def before_request():
+            time.sleep(max(0, self._next_doc_request - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._generation_active(generation, account):
+                raise TimeoutError
+            self._next_doc_request = time.monotonic() + 0.3
+            return remaining
+
+        if not account or not self._history_lock.acquire(blocking=False):
+            return
+        guard = docs.collection_guard.set(before_request)
+        try:
+            end = time.monotonic() + 5
+            left = 4
+            # Rotate even after errors so inaccessible hits cannot starve the rest.
+            start = self._doc_cursor % (len(candidates) or 1)
+            for index, (entry, updated) in enumerate(candidates[start:] + candidates[:start], start):
+                if not left or max(time.monotonic(), self._next_doc_request) >= end:
+                    break
+                if not self._generation_active(generation, account) or self.store.forgotten() != forgotten:
+                    break
+                try:
+                    link = docs.parse_doc_url(entry.get("url"))
+                    if link["token"] != entry["id"]:
+                        continue
+                    key = "doc_version:" + hashlib.sha256((account + ":" + entry["id"]).encode()).hexdigest()
+                    if float(self.store.get_meta(key, "-1")) >= updated:
+                        continue
+                    self._doc_cursor = index + 1
+                    left -= 1
+                    deadline = min(end, time.monotonic() + 2)
+                    raw = self.read_document(link["url"])
+                    if not (raw.get("authority") or {}).get("copy", True):
+                        continue
+                    body = docs.to_markdown(raw, include_title=False, include_image_urls=False)
+                    partial = raw.get("partial") or len(body) > 100_000
+                    body = body[:100_000]
+                    data = body.encode()
+                    if data:
+                        entry.update(content=body, body_hash=hashlib.sha256(data).hexdigest(),
+                                     body_bytes=len(data), body_state="truncated" if partial else "complete",
+                                     body_fetched_at=rfc3339(time.time()))
+                    if self._generation_active(generation, account) and self.store.forgotten() == forgotten:
+                        self.store.set_meta(key, updated)
+                except docs.DocError as exc:
+                    if exc.status == 429:
+                        self._next_doc_request = time.monotonic() + 60
+                        break
+                    if exc.status == 401:
+                        break
+                except Exception as exc:
+                    self._log("collecting doc body failed: %s" % type(exc).__name__)
+        finally:
+            docs.collection_guard.reset(guard)
+            self._history_lock.release()
+
     def items_list(self, _):
         """Return recent Feishu cloud docs, Wiki and calendar items for Persona's knowledge base."""
         if not self._signed_in:
             return {"items": []}
-        items = []
+        generation, me = self._account_gen, self._account_id
+        forgotten = self.store.forgotten()
+        items, candidates = [], []
         search_fn = getattr(self.backend, "search_docs", None)
         if search_fn:
             try:
@@ -7065,7 +7128,6 @@ class Connector:
             except Exception as e:
                 self._log("listing doc items failed: %s" % type(e).__name__)
                 res = {}
-            me = str(self._account_id or "")
             seen = set()
             for h in res.get("hits") or []:
                 token = str(h.get("token") or "").strip()
@@ -7092,10 +7154,15 @@ class Connector:
                 if signals:
                     entry["signals"] = signals
                 items.append(entry)
+                if h.get("doc_type", "doc") in ("doc", "docx", "wiki"):
+                    candidates.append((entry, _parse_float(h.get("update_at"))))
+            self._collect_doc_bodies(candidates, generation, me, forgotten)
         try:
             items.extend(self._calendar_items())
         except Exception as e:
             self._log("listing calendar items failed: %s" % type(e).__name__)
+        if not self._generation_active(generation, me) or self.store.forgotten() != forgotten:
+            return {"items": []}
         return {"items": items}
 
     def _calendar_items(self):

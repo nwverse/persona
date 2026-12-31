@@ -3960,6 +3960,105 @@ class CalendarTest(unittest.TestCase):
                 self.c.tools_call({"name": "larkx_calendar_events", "args": {}})
             self.assertEqual(ctx.exception.code, code)
 
+    def doc_hits(self, *kinds):
+        hits = [{"token": "document%03d" % i, "title": "Title", "update_at": self.NOW,
+                 "url": "https://team.feishu.cn/%s/document%03d" % (kind, i)}
+                for i, kind in enumerate(kinds)]
+        self.backend.search_docs = mock.Mock(return_value={"hits": hits})
+        return hits
+
+    @staticmethod
+    def raw_doc(text, partial=False):
+        return {"root_id": "root", "title": "Title", "partial": partial, "blocks": {
+            "root": {"data": {"type": "page", "children": ["p"]}},
+            "p": {"data": {"type": "text", "_runs": [{"kind": "text", "text": text}]}}}}
+
+    def test_doc_body_isolates_failures_and_unsupported_links(self):
+        from larkx_persona.docs import DocError
+        hits = self.doc_hits("sheets", "file", "base", "docx", "wiki", "wiki", "docx", "wiki", "docx", "wiki")
+        hits[5]["doc_type"] = "sheet"
+        hits[3]["url"] = hits[3]["url"].replace("team.feishu.cn", "example.org")
+        hits[4]["url"] = hits[4]["url"] + "x"
+        self.backend.read_document = mock.Mock(side_effect=[
+            DocError(403, "denied", ""), DocError(404, "deleted", ""), TimeoutError(), self.raw_doc("**body**")])
+        items = self.c.items_list({})["items"]
+        self.assertEqual(self.backend.read_document.call_args_list, [mock.call(h["url"]) for h in hits[6:]])
+        self.assertTrue(all("content" not in item for item in items[:-1]))
+        self.assertEqual(items[-1]["content"], "**body**")
+        self.assertEqual(items[-1]["body_state"], "complete")
+
+    def test_doc_body_versions_are_account_scoped(self):
+        hit, = self.doc_hits("docx")
+        self.backend.read_document = mock.Mock(side_effect=[self.raw_doc(s) for s in ("one", "two", "three")])
+        first = self.c.items_list({})["items"][0]
+        self.assertEqual(first["content"], "one")
+        hit["last_open_at"] = self.NOW + 10
+        self.assertNotIn("content", self.c.items_list({})["items"][0])
+        hit["update_at"] -= 1
+        self.assertNotIn("content", self.c.items_list({})["items"][0])
+        hit["update_at"] += 2
+        second = self.c.items_list({})["items"][0]
+        self.assertNotEqual(first["body_hash"], second["body_hash"])
+        self.c._account_id = "another"
+        self.assertEqual(self.c.items_list({})["items"][0]["content"], "three")
+        self.assertEqual(self.backend.read_document.call_count, 3)
+
+    def test_doc_body_bounds_and_empty(self):
+        self.doc_hits("docx", "wiki", "docs", "docx")
+        self.backend.read_document = mock.Mock(side_effect=[
+            self.raw_doc("文" * 110000), self.raw_doc("part", True), self.raw_doc(""),
+            dict(self.raw_doc("private"), authority={"copy": False})])
+        big, part, empty, denied = self.c.items_list({})["items"]
+        self.assertEqual((big["body_bytes"], big["content"]), (300000, "文" * 100000))
+        self.assertEqual(big["body_state"], "truncated")
+        self.assertEqual(part["body_state"], "truncated")
+        self.assertNotIn("content", empty)
+        self.assertNotIn("content", denied)
+
+    def test_doc_body_real_timeout_and_permission_revocation(self):
+        from larkx_persona.real import RealBackend
+        from larkx_persona import docs
+        import requests
+
+        self.doc_hits("docx", "docx", "docx")
+        backend = RealBackend.__new__(RealBackend)
+        backend._auth = mock.Mock(cookies={}, csrf_token="")
+        self.backend.read_document = backend.read_document
+        page = mock.Mock(status_code=200)
+        page.json.return_value = {"code": 0, "data": {"block_map": {
+            "document001": {"data": {"type": "page", "children": ["p"]}},
+            "p": {"data": {"type": "text", "_runs": [{"kind": "text", "text": "secret"}]}}}}}
+        with mock.patch("requests.get", side_effect=[requests.Timeout(), page, mock.Mock(status_code=429)]) as get, \
+                mock.patch("requests.post", return_value=mock.Mock(status_code=403)) as post:
+            items = self.c.items_list({})["items"]
+        self.assertEqual((get.call_count, post.call_count), (3, 1))
+        self.assertTrue(all(0 < call.kwargs["timeout"] <= 2 for call in get.call_args_list))
+        self.assertTrue(all("content" not in entry for entry in items))
+        self.assertIsNone(docs.collection_guard.get())
+
+    def test_doc_body_rotation_and_rate_limit(self):
+        from larkx_persona.docs import DocError
+        self.doc_hits(*(["docx"] * 6))
+        self.backend.read_document = mock.Mock(side_effect=[DocError(403, "denied", "")] * 4 + [
+            self.raw_doc("five"), DocError(429, "limited", "")])
+        self.assertEqual(len(self.c.items_list({})["items"]), 6)
+        self.assertEqual(self.backend.read_document.call_count, 4)
+        self.assertEqual(self.c.items_list({})["items"][4]["content"], "five")
+        self.c.items_list({})
+        self.assertEqual(self.backend.read_document.call_count, 6)
+
+    def test_doc_body_discards_inflight_forget_or_account_change(self):
+        self.doc_hits("docx")
+        for attr in ("forgotten", "generation"):
+            def change(url):
+                if attr == "forgotten":
+                    self.c.store.set_meta("forgotten", "1")
+                else:
+                    self.c._account_gen += 1
+                return self.raw_doc("stale")
+            self.backend.read_document = change
+            self.assertEqual(self.c.items_list({})["items"], [])
+
     def test_items_list_adds_events_and_meetings_after_docs(self):
         now = self.NOW
         all_events = self.window_events()
