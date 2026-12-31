@@ -502,11 +502,105 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 		if sends != 0 || starts != 0 {
 			t.Fatalf("incomplete alias listing allowed blind RPC: sends=%d starts=%d", sends, starts)
 		}
-		// Once session listing is complete again, Resend succeeds against the active aliased target.
+		// Complete listing with two live sessions both claiming active member "wrk00001" must also
+		// hold the blocked card open and refuse Resend (not 409 ask_stale, 0 sends/starts).
+		ambig1 := proto.Session{SessionID: "wrk_current", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}}
+		ambig1.SetAliases([]string{env.session})
+		ambig2 := proto.Session{SessionID: "wrk_another", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}}
+		ambig2.SetAliases([]string{env.session})
+		env.hub.setSessions("box",
+			ambig1, ambig2,
+			proto.Session{SessionID: "wrk_helper", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusWorking, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}},
+		)
+		if row := fetchBlockedTodoRow(t, reloaded2, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("ambiguous complete alias inventory prematurely cleared blocked card: %+v", row)
+		}
+		if code, resp := resumeHTTPJSON(t, reloaded2, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusBadGateway {
+			t.Fatalf("resend under ambiguous complete alias inventory = %d %s, want 502 accept_not_taken", code, resp)
+		}
+		env.hub.mu.Lock()
+		sends, starts = len(env.hub.sends), len(env.hub.starts)
+		env.hub.mu.Unlock()
+		if sends != 0 || starts != 0 {
+			t.Fatalf("ambiguous complete alias inventory allowed blind RPC: sends=%d starts=%d", sends, starts)
+		}
+		// Restore unique session listing and verify Resend succeeds against the active aliased target.
+		env.hub.setSessions("box",
+			aliasedSess,
+			proto.Session{SessionID: "wrk_helper", MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusWorking, UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true}},
+		)
 		if code, resp := resumeHTTPJSON(t, reloaded2, http.MethodPost,
 			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
 			map[string]any{"option": "Compact"}); code != http.StatusOK {
 			t.Fatalf("resend to active aliased target failed: %d %s", code, resp)
+		}
+	})
+
+	t.Run("LegacyUnmigratedJSONWithoutPriorAgentsSnapshotKeepsCardOpen", func(t *testing.T) {
+		env := setupDecisionReplyImageEnv(t)
+		const helperID = "wrk_legacy_helper"
+		now := time.Now().UTC()
+		env.hub.setSessions("box",
+			proto.Session{SessionID: env.session, MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now, Capabilities: &proto.SessionCapabilities{Send: true}},
+			proto.Session{SessionID: helperID, MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-time.Minute), Capabilities: &proto.SessionCapabilities{Send: true}},
+		)
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("link pre-answer helper H: %d %s", code, body)
+		}
+		env.hub.mu.Lock()
+		env.hub.refuseSend = &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}
+		env.hub.mu.Unlock()
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusLocked {
+			t.Fatalf("blocked answer = %d %s, want 423", code, body)
+		}
+		// Strip probe_link_session, prior_agents, and prior_agents_known to reproduce a pre-upgrade baseline Ask JSON.
+		rawAcc, ok := env.store.Raw("assistant.acceptance")
+		if !ok {
+			t.Fatal("missing assistant.acceptance")
+		}
+		var rawMap map[string]map[string]any
+		if err := json.Unmarshal(rawAcc, &rawMap); err != nil {
+			t.Fatal(err)
+		}
+		delete(rawMap[env.todoID], "prior_agents")
+		delete(rawMap[env.todoID], "prior_agents_known")
+		if ans, _ := rawMap[env.todoID]["answer_receipt"].(map[string]any); ans != nil {
+			delete(ans, "probe_link_session")
+		}
+		if err := env.store.PutSetting(t.Context(), "assistant.acceptance", rawMap); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := newService(assistant.Options{Hub: env.hub, Store: func() assistant.Store { return env.store }, Logf: t.Logf})
+		t.Cleanup(reloaded.Close)
+		// Release target A and refresh historical helper H; legacy card must conservatively stay open and refuse Resend to A.
+		if code, body := resumeHTTPJSON(t, reloaded, http.MethodDelete, "/api/v1/todos/"+env.todoID+"/agents/box/"+env.session, nil); code != http.StatusOK {
+			t.Fatalf("release A: %d %s", code, body)
+		}
+		if code, body := resumeHTTPJSON(t, reloaded, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("refresh H: %d %s", code, body)
+		}
+		if row := fetchBlockedTodoRow(t, reloaded, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("legacy unmigrated ask cleared prematurely after refreshing H: %+v", row)
+		}
+		env.hub.mu.Lock()
+		env.hub.refuseSend = nil
+		env.hub.sends = nil
+		env.hub.starts = nil
+		env.hub.mu.Unlock()
+		if code, resp := resumeHTTPJSON(t, reloaded, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusBadGateway {
+			t.Fatalf("resend on legacy ask with released A = %d %s, want 502", code, resp)
+		}
+		env.hub.mu.Lock()
+		sends, starts := len(env.hub.sends), len(env.hub.starts)
+		env.hub.mu.Unlock()
+		if sends != 0 || starts != 0 {
+			t.Fatalf("legacy resend targeted released A: sends=%d starts=%d", sends, starts)
 		}
 	})
 

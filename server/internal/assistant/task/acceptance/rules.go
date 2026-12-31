@@ -94,7 +94,13 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 				match = j
 			}
 		}
-		if match < 0 || ambiguous {
+		if ambiguous {
+			if out[i].ReleasedAt == nil && out[i].DismissedAt == nil {
+				t.aliasInventoryIncomplete = true
+			}
+			continue
+		}
+		if match < 0 {
 			continue
 		}
 		row := sessions[match]
@@ -330,8 +336,10 @@ func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) b
 // BlockedSupersededByContinuation reports that a's blocked target session is no longer active on t
 // and a newer active continuation session (linked after the decision was answered, without a start error,
 // and not already active and healthy when the answer was recorded) has taken over the task (#51106).
+// Pre-upgrade asks persisted without PriorAgentsKnown stay open conservatively so a refreshed pre-answer
+// helper cannot clear them.
 func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
-	if !a.Blocked() || !t.known || len(t.agents) == 0 {
+	if !a.Blocked() || !a.PriorAgentsKnown || !t.known || len(t.agents) == 0 {
 		return false
 	}
 	answerAt := cmp.Or(a.AcceptedAt, a.AskedAt)

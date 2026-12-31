@@ -71,11 +71,7 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 		return acceptResult{}, found, err
 	}
 	_, _, imgDigest := taskapp.DecisionReplyImagesFromContext(ctx)
-	fullText := ""
-	if len(rawText) > 0 {
-		fullText = rawText[0]
-	}
-	res, err := agentdelivery.ReplayDecision(&s.decisionSends, id, a.AskedAt, a.Answer, a.Recommend, choice, fullText, imgDigest, a.Blocked(), errAnswerRecorded(a), errDecisionOption,
+	res, err := agentdelivery.ReplayDecision(&s.decisionSends, id, a.AskedAt, a.Answer, a.Recommend, choice, agentdelivery.FirstText(rawText...), imgDigest, a.Blocked(), errAnswerRecorded(a), errDecisionOption,
 		func(mode string) error { return permconfirm.CheckReplayExecutionMode(ctx, mode) },
 		func() error {
 			if err := s.userDecided(ctx, id, a.AskedAt); err != nil && !errors.Is(err, db.ErrTodoStateConflict) {
@@ -119,7 +115,12 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	if err := permconfirm.CheckReplayExecutionMode(ctx, row.ExecutionMode); err != nil {
 		return acceptResult{}, "", err
 	}
-	at := decisionNow()
+	s.todos.writing.Lock()
+	if latest, ok := s.todoNow(id); ok {
+		cur = latest
+	}
+	priorAgents, at := acceptance.PriorAgentsOf(taskFacts(cur)), decisionNow()
+	s.todos.writing.Unlock()
 	successor, _ := ctx.Value(successorRuntimeKey{}).(string)
 	storedImgs, _, imgDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	imagesKey := taskapp.DecisionReplyAskKey(a.AskedAt)
@@ -137,7 +138,7 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 					return nil
 				}
 				return s.tasks.replyImages.Save(ctx, s.store(), id, imagesKey, images)
-			}, acceptance.PriorAgentsOf(taskFacts(cur))...)
+			}, priorAgents...)
 			return r, first, err
 		},
 		func(r db.TodoDecisionRow, first bool) error {

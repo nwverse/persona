@@ -489,7 +489,7 @@ func (b *Book) RecordAnswer(ctx context.Context, decisions interface {
 	}
 	next := *cur
 	next.AcceptedAt, next.Chosen, next.OptionTaken = row.CreatedAt, row.Choice, receipt.Answer != ""
-	next.Response, next.TextDelivery, next.Answer, next.PriorAgents, next.prepared = "", "", new(*receipt), slices.Clone(priorAgents), nil
+	next.Response, next.TextDelivery, next.Answer, next.PriorAgents, next.PriorAgentsKnown, next.prepared = "", "", new(*receipt), slices.Clone(priorAgents), true, nil
 	next.Unsettled = b.replaced.Saving(task, asked, next.AcceptedAt, receipt)
 	stored, first, err := agentdelivery.CommitAnswer(ctx, decisions, row, &next, func() error {
 		b.asks[task] = &next

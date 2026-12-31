@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
 
@@ -606,6 +607,7 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 		a.MachineID, a.SessionID = probeMid, cmp.Or(linkSid, probeSid)
 		a.AcceptedAt = answered
 		a.PriorAgents = prior
+		a.PriorAgentsKnown = true
 		a.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery:          "blocked",
 			Choice:            "A",
@@ -672,6 +674,45 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 			}
 		})
 	}
+
+	// Real WithSessionAliases: two live sessions both claiming active member "old" must mark uncertainty,
+	// holding the blocked card open and refusing Resend (never 409 ask_stale).
+	t.Run("with_session_aliases_multi_session_claim_holds_card_and_blocks_resend", func(t *testing.T) {
+		sCur := proto.Session{MachineID: "box", SessionID: "current"}
+		sCur.SetAliases([]string{"old"})
+		sOther := proto.Session{MachineID: "box", SessionID: "another"}
+		sOther.SetAliases([]string{"old"})
+		ask := mkBlocked("box", "current", "", time.Time{}, time.Time{})
+		task := NewTask(nil, nil, "").WithAgents([]AgentLink{
+			{MachineID: "box", SessionID: "old", LinkedAt: base},
+			{MachineID: "box", SessionID: "helper", LinkedAt: contAt},
+		}).WithSessionAliases("box", []proto.Session{sCur, sOther}, true)
+		if !ask.BlockedWaits(task) || ask.BlockedTargetReleased(task) || ask.BlockedReplayErr(task, true, errStale, errReleased) != errReleased || ask.BlockedGuard(task) {
+			t.Fatalf("ambiguous inventory was not fail-safe: waits=%v released=%v err=%v guard=%v",
+				ask.BlockedWaits(task), ask.BlockedTargetReleased(task), ask.BlockedReplayErr(task, true, errStale, errReleased), ask.BlockedGuard(task))
+		}
+	})
+
+	// Real legacy baseline JSON (no probe_link_session, no prior_agents, no prior_agents_known) must
+	// conservatively keep the blocked card open when A is released and historical helper H is refreshed.
+	t.Run("legacy_json_without_prior_agents_known_keeps_card_open", func(t *testing.T) {
+		raw := []byte(`{"conclusion":true,"outcome":"decide","machine_id":"box","session_id":"s1","asked_at":"2026-12-30T10:01:00Z","accepted_at":"2026-12-30T10:02:00Z","chosen":"A","answer_receipt":{"delivery":"blocked","choice":"A","answer":"A","decision_asked_at":"2026-12-30T10:01:00Z","probe_machine":"box","probe_session":"s1"}}`)
+		var legacy Ask
+		if err := json.Unmarshal(raw, &legacy); err != nil {
+			t.Fatalf("unmarshal legacy ask: %v", err)
+		}
+		if legacy.PriorAgentsKnown || len(legacy.PriorAgents) != 0 {
+			t.Fatalf("unexpected prior snapshot on legacy ask: known=%v prior=%+v", legacy.PriorAgentsKnown, legacy.PriorAgents)
+		}
+		task := NewTask(nil, nil, "").WithAgents([]AgentLink{
+			{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter},
+			{MachineID: "box", SessionID: "h1", LinkedAt: contAt},
+		})
+		if !legacy.BlockedWaits(task) || !legacy.BlockedTargetReleased(task) || legacy.BlockedReplayErr(task, true, errStale, errReleased) != errReleased {
+			t.Fatalf("legacy ask without prior snapshot cleared prematurely: waits=%v released=%v err=%v",
+				legacy.BlockedWaits(task), legacy.BlockedTargetReleased(task), legacy.BlockedReplayErr(task, true, errStale, errReleased))
+		}
+	})
 }
 
 func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
@@ -740,14 +781,16 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 
 		ask := decision(asked)
 		ask.MachineID, ask.SessionID, ask.AcceptedAt = targetMid, targetSid, answered
+		priorKnown := rapid.Bool().Draw(rt, "priorAgentsKnown")
 		var prior []assistantwire.SessionRef
-		if rapid.Bool().Draw(rt, "withPriorAgents") {
+		if priorKnown && rapid.Bool().Draw(rt, "withPriorAgents") {
 			prior = []assistantwire.SessionRef{{MachineID: "box", SessionID: "s1"}}
 			if rapid.Bool().Draw(rt, "priorHelperS2") {
 				prior = append(prior, assistantwire.SessionRef{MachineID: "box", SessionID: "s2"})
 			}
 		}
 		ask.PriorAgents = prior
+		ask.PriorAgentsKnown = priorKnown
 		ask.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery: "blocked", Choice: "A", Answer: "A", DecisionAskedAt: asked,
 			ProbeMachine: targetMid, ProbeSession: probeSid, ProbeLinkSession: linkSid,
@@ -759,6 +802,9 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 		}
 
 		waits := ask.BlockedWaits(task)
+		if !priorKnown && !waits {
+			rt.Fatalf("legacy ask without PriorAgentsKnown cleared unexpectedly")
+		}
 		released := ask.BlockedTargetReleased(task)
 		uncertain := ask.blockedTargetUncertain(task)
 		replayErr := ask.BlockedReplayErr(task, true, errStale, errReleased)
