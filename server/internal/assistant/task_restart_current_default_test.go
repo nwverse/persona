@@ -226,7 +226,9 @@ func TestContinuationRetryFollowsTheCurrentDefault(t *testing.T) {
 // the task's own launch in the plan, not that default.
 func TestAnEarlierTrysSwapIsNotALaterTrysDefault(t *testing.T) {
 	s, f := defaultsHub(t) // Model configuration › Agents runs gateway (gw-model, high), which box has and l4 lacks
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Effort: "max"}, true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max"}, true
+	})
 	ctx := context.Background()
 	task := defaultsTask()
 	task.Machine, task.Cwd = "l4", "/home/me/code/app"
@@ -902,8 +904,8 @@ func TestPolicyPresetKeepsAssignmentPermissionForTaskSpawn(t *testing.T) {
 			s, f := restartHub(t)
 			setSettings(t, s, func(v *Settings) { v.Permissions = savedtest.Mode(v.Permissions, "acceptEdits") })
 			saveTier(t, s, "deep", models.ModelTier{Launcher: c.presetLauncher})
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Presets: []PresetChoice{{Name: "deep"}}, By: "Example"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Presets: []models.PresetChoice{{Name: "deep"}}, By: "Example"}, true
 			})
 			setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.other", Model: "model-zero"})
 			var extra map[string]any

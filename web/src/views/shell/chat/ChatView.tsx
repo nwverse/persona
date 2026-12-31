@@ -30,7 +30,7 @@ import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { escapeHint, runShortcut, useEscapeMode } from "../../../lib/shortcuts";
 import { useEscapeInterrupt } from "../../../lib/escape-interrupt";
 import { openLink } from "../../../lib/links";
-import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
+import { closePanel, directoryPanelKey, getPanel, openPanel, panelOwner, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, hasBackgroundWork, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, toggleBackgroundPanel, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
@@ -647,6 +647,8 @@ function panelBelongsToAgent(panel: Panel | null, mid: string, sid: string): boo
   if (panel?.kind === "subagent") {
     return (panel.parentMid ?? panel.mid) === mid && (panel.parentSid ?? splitSubagentLink(panel.sid)?.parent) === sid;
   }
+  const owner = panelOwner(panel);
+  if (owner) return owner.mid === mid && owner.sid === sid;
   return Boolean(panel && panel.kind !== "agent" && "sid" in panel && panel.mid === mid && panel.sid === sid);
 }
 
@@ -5758,7 +5760,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
+      <RunningStatusBar mid={mid} sid={sid} session={session} manager={skillManager} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
         showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
         items={assistantSpeedShown ? tr.items : undefined}

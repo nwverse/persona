@@ -1755,7 +1755,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), res.Session.SessionID, startTaint, time.Now())
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
-		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
 		resolved.Todo, resolved.Workdir = task.ID, finalCwd
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
@@ -1982,7 +1982,7 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(m.ID), sess.SessionID, autonomy.ContentTaintFromContext(ctx), time.Now())
 		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
-		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
 		return fmt.Sprintf("Started on %s in %s: session %s (the start took longer than the wait; the session was "+
 			"confirmed %s), a task of this conversation (its card is in the conversation; %s).%s",

@@ -368,8 +368,8 @@ func TestExplicitTierOnAnUnreadableLauncherListIsNotRefused(t *testing.T) {
 // removed between selection and the fit.
 func TestStartDefaultsPresetTierMissingLauncherIsRefused(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
-	s.startCandidates = stubCandidateSource{rows: map[string]startCandidate{
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
+	s.startCandidates = stubCandidateSource{rows: map[string]models.Candidate{
 		"deep": {Name: "deep", Launcher: "gateway", Agent: "codex", Available: true},
 	}}
 	task := defaultsTask()
