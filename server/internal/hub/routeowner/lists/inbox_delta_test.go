@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"encoding/json"
@@ -219,7 +219,7 @@ func FuzzMergedInboxSince(f *testing.F) {
 			got := httptest.NewRecorder()
 			r := httptest.NewRequest("GET", "/api/v1/inbox?sources=all&since=0", nil)
 			if !answerSince(got, r, "items", ids, func(w http.ResponseWriter, r *http.Request, id string) {
-				w.(*bufferedWriter).localize = &inboxLocalize{forms: &forms, slot: inboxSlot{route: r.URL.Path, manager: id, lang: i18n.En}}
+				w.(*Buffer).localize = &inboxLocalize{forms: &forms, slot: inboxSlot{route: r.URL.Path, manager: id, lang: i18n.En}}
 				_, _ = w.Write(bodies[slices.Index(ids, id)])
 			}) {
 				t.Fatal("unexpected fallback")

@@ -68,7 +68,7 @@ It also rules out writing a second indexer inside Persona. This plan answers how
 - The hub answers only its own routes (`docs/server/architecture.md` ("The hub is only a communication center"),
   `server/internal/hub/testdata/hub_routes_allowed.txt`, guarded by `server/internal/hub/architecture_guard_test.go`).
   A search route is business logic, so it belongs to the manager and the hub relays it.
-- With several managers, `mergeList` (`server/internal/hub/ownership_lists.go`) asks each one and merges lists, one
+- With several managers, `Reader.Merge` (`server/internal/hub/routeowner/lists/ownership_lists.go`) asks each one and merges lists, one
   after the other; `pagedLists` leaves the merging to the apps.
 - `Machine.reachable` tells whether a call would go out at all; `Machine.hasCapability` tells an older node; failed
   and slow calls are logged with method, result and duration (`server/internal/devices/calllog.go`).

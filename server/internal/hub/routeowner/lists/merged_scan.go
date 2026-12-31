@@ -1,10 +1,11 @@
-package hub
+package lists
 
 import (
 	"bytes"
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/jsoncut"
 	"github.com/nwverse/persona/server/internal/hub/todoids"
 )
@@ -28,31 +29,28 @@ type jsonMember struct {
 // scannedItem is one item of a list and how it is written with its manager.
 type scannedItem struct {
 	raw   []byte
-	shape itemShape
+	shape uint8
 	id    []byte // the exact "id" string's bytes, or a todoids sentinel
 }
 
-type itemShape uint8
-
+// How to stamp each item without changing its encoding.
 const (
-	itemSlow  itemShape = iota // stampManager, then encoding/json
-	itemAsIs                   // not an object: written as it is
-	itemStamp                  // an object without "manager": written with it put first
+	itemSlow  uint8 = iota // stampManager, then encoding/json
+	itemAsIs               // not an object: written as it is
+	itemStamp              // an object without "manager": written with it put first
 )
 
-// scanUse says what writeMerged does with an answer.
-type scanUse uint8
-
+// How writeMerged consumes the scan of a single answer.
 const (
-	scanMerge  scanUse = iota // merge its scan
-	scanSkip                  // leave it out: not JSON, or not an object (null included)
-	scanDecode                // only decoding reads it right: the whole merge goes to writeDecoded
+	scanMerge  uint8 = iota // merge its scan
+	scanSkip                // leave it out: not JSON, or not an object (null included)
+	scanDecode              // only decoding reads it right: the whole merge goes to writeDecoded
 )
 
 // scanAnswer cuts body as writeDecoded reads it. It decodes (scanDecode) when a top-level key is escaped, outside
 // printable ASCII, one of '<', '>', '&' or given twice (how a map keeps and sorts such keys is decoding's to say),
 // and when the list is neither an array nor null.
-func scanAnswer(body []byte, key string) (answerScan, scanUse) {
+func scanAnswer(body []byte, key string) (answerScan, uint8) {
 	var s answerScan
 	if !json.Valid(body) {
 		return s, scanSkip
@@ -146,7 +144,7 @@ func scanItems(b []byte, at int, out []scannedItem, todoIDs bool) ([]scannedItem
 
 // scanItem is the end of the item at b[i] and its shape: an object is stamped unless a key is escaped (it may read
 // "manager") or is "manager", or anything in it is not written as it is. When todoIDs, ids reads its top-level id.
-func scanItem(b []byte, i int, todoIDs bool) (int, itemShape, []byte) {
+func scanItem(b []byte, i int, todoIDs bool) (int, uint8, []byte) {
 	var id []byte
 	if b[i] != '{' {
 		end, asIs := jsoncut.Value(b, i)
@@ -170,7 +168,7 @@ func scanItem(b []byte, i int, todoIDs bool) (int, itemShape, []byte) {
 	for {
 		ke, escaped, encodes := jsoncut.String(b, j)
 		key := b[j+1 : ke-1]
-		if escaped || encodes || string(key) == ManagerQuery {
+		if escaped || encodes || string(key) == assistantwire.ManagerQuery {
 			shape = itemSlow
 		}
 		if b[ke] != ':' {
@@ -205,13 +203,13 @@ func scanItem(b []byte, i int, todoIDs bool) (int, itemShape, []byte) {
 // scannedAnswer is an answer's scan with how the merge uses it.
 type scannedAnswer struct {
 	s   answerScan
-	use scanUse
+	use uint8
 }
 
 // scannedTodoIDs are the ids of a todos list's items as scanItem read them, and whether that is all
 // decodedTodoIDs would read: not when a top-level key could be the list or an item's id is ambiguous, and not for
 // an answer that needs decoding.
-func scannedTodoIDs(s answerScan, use scanUse) ([][]byte, bool) {
+func scannedTodoIDs(s answerScan, use uint8) ([][]byte, bool) {
 	switch use {
 	case scanSkip: // no JSON object (null decodes to no todos, the rest do not decode)
 		return nil, true

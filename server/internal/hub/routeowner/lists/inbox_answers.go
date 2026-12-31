@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"bytes"
@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/jsoncut"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -28,7 +29,7 @@ import (
 // has moved:
 //
 //   - the request: its path and query (the query's keys sorted), its caller's role, its language, and the managers it
-//     asks, in order (listManagers);
+//     asks, in order (Managers);
 //   - each manager's inbox generation, and a global one. A manager's moves when it tells the apps {"type":"inbox"}
 //     (relayBroadcastFrom, before they get the push), and before and after any request that is no GET or HEAD passes
 //     to it (relayHTTP, relayTo): a client that changed something and then lists sees what it changed. The global one
@@ -37,7 +38,7 @@ import (
 // An answer fetched while a generation moved is not kept. Requests that come while the same one is being fetched
 // wait for it, each as long as its own context lets it, and fetch for themselves when it did not come out a 2xx from
 // every manager. A request that names a manager, an extension's (it is its manager's) and one with a body go the way
-// they went (mergeList). What is kept is the status, the merge's own headers and its bytes, none of what the
+// they went (Merge). What is kept is the status, the merge's own headers and its bytes, none of what the
 // middleware set (X-Request-Id, Cache-Control), and the bytes gzipped once for the first request that takes gzip:
 // those go out with the headers gzipResponses would have set, and it passes them as they are (gzip.go).
 //
@@ -65,8 +66,6 @@ type inboxAnswerKey struct {
 
 // inboxAnswers are the merged inbox answers kept, and the ones being fetched.
 type inboxAnswers struct {
-	off bool // tests: every request fetches its own (as inboxAnswerTTL 0)
-
 	mu     sync.Mutex
 	global uint64
 	gens   map[string]uint64 // manager id -> its inbox generation
@@ -214,7 +213,7 @@ func (c *inboxAnswers) drop(k inboxAnswerKey) {
 
 // gzipped is a's bytes gzipped, made by the first request that asks and then counted against the bounds while a is
 // kept. The same bytes gzipResponses would have written for it: one gzip writer of its pool, the body in one Write.
-func (c *inboxAnswers) gzipped(a *inboxAnswer) []byte {
+func (c *inboxAnswers) gzipped(a *inboxAnswer, gzipWriters *sync.Pool) []byte {
 	a.gzOnce.Do(func() {
 		var b bytes.Buffer
 		gz := gzipWriters.Get().(*gzip.Writer)
@@ -237,53 +236,54 @@ func (c *inboxAnswers) gzipped(a *inboxAnswer) []byte {
 	return a.gz
 }
 
-// mergedInbox answers the merged inbox list: what mergeList answers, reused while it holds (see the top of the file).
-func (h *Hub) mergedInbox(w http.ResponseWriter, r *http.Request, key string, ask func(w http.ResponseWriter, r *http.Request, id string)) {
-	if sinceAsked(r) { // only what changed since a merged list the app holds (inbox_delta.go)
+// Inbox answers the merged inbox list: what Merge answers, reused while it holds (see the top of the file).
+func (h Reader) Inbox(w http.ResponseWriter, r *http.Request, key string, ask func(w http.ResponseWriter, r *http.Request, id string)) {
+	if h.sinceAsked(r) { // only what changed since a merged list the app holds (inbox_delta.go)
 		h.mergedInboxSince(w, r, key, ask)
 		return
 	}
-	c := &h.inboxAnswers
-	if inboxAnswerTTL <= 0 || c.off || r.Method != http.MethodGet || r.ContentLength != 0 {
-		h.mergeList(w, r, key, ask)
+	c := &h.state.inboxAnswers
+	if inboxAnswerTTL <= 0 || r.Method != http.MethodGet || r.ContentLength != 0 {
+		h.Merge(w, r, key, ask)
 		return
 	}
 	query, err := url.ParseQuery(r.URL.RawQuery)
-	named, nerr := impliedManager(r)
-	if err != nil || nerr != nil || named != "" || principalOf(r.Context()).Role == roleExtension {
-		h.mergeList(w, r, key, ask)
+	named, nerr := h.selector.Implied(r)
+	role, _, extension := h.host.Caller(r)
+	if err != nil || nerr != nil || named != "" || extension {
+		h.Merge(w, r, key, ask)
 		return
 	}
-	ids := h.listManagers(r.Context())
+	ids := h.Managers(r.Context())
 	k := inboxAnswerKey{
-		path: r.URL.Path, query: query.Encode(), role: principalOf(r.Context()).Role, lang: h.requestLang(r),
+		path: r.URL.Path, query: query.Encode(), role: role, lang: h.host.Language(r),
 		managers: strings.Join(ids, "\n") + "\n",
 	}
 	kept, call, leader := c.join(k, ids, time.Now())
 	switch {
 	case kept != nil:
-		c.write(w, r, kept)
+		h.write(w, r, kept)
 		return
 	case leader:
-		c.write(w, r, h.leadInbox(r, key, k, ids, call, ask))
+		h.write(w, r, h.leadInbox(r, key, k, ids, call, ask))
 		return
 	}
 	select {
 	case <-call.done:
 		if call.ans.shared {
-			c.write(w, r, call.ans)
+			h.write(w, r, call.ans)
 			return
 		}
 	case <-r.Context().Done():
 	}
-	c.write(w, r, h.mergedAnswer(r, key, ids, ask))
+	h.write(w, r, h.mergedAnswer(r, key, ids, ask))
 }
 
 // leadInbox fetches call's answer and finishes call with it. When the fetch panics, call is finished with an answer
 // nobody shares, so the requests waiting for it fetch for themselves rather than wait out their contexts on a call that
 // never ends, and the panic goes on to recoverPanics as it would have without the reuse.
-func (h *Hub) leadInbox(r *http.Request, key string, k inboxAnswerKey, ids []string, call *inboxCall, ask func(w http.ResponseWriter, r *http.Request, id string)) *inboxAnswer {
-	c := &h.inboxAnswers
+func (h Reader) leadInbox(r *http.Request, key string, k inboxAnswerKey, ids []string, call *inboxCall, ask func(w http.ResponseWriter, r *http.Request, id string)) *inboxAnswer {
+	c := &h.state.inboxAnswers
 	finished := false
 	defer func() {
 		if !finished {
@@ -296,20 +296,20 @@ func (h *Hub) leadInbox(r *http.Request, key string, k inboxAnswerKey, ids []str
 	return a
 }
 
-// mergedAnswer is what mergeList writes when it asks ids (none named, no body), as one answer. The managers are not
+// mergedAnswer is what Merge writes when it asks ids (none named, no body), as one answer. The managers are not
 // sent the request's If-None-Match: the merged list's validator is the hub's (write), and a manager's 304 would leave
 // its items out of the merge.
-func (h *Hub) mergedAnswer(r *http.Request, key string, ids []string, ask func(w http.ResponseWriter, r *http.Request, id string)) *inboxAnswer {
-	out := newBufferedWriter()
-	if len(ids) == 0 { // listManagers always has the default; as mergeList, should it not
-		writeErrCode(out, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, errAssistantOffline)
+func (h Reader) mergedAnswer(r *http.Request, key string, ids []string, ask func(w http.ResponseWriter, r *http.Request, id string)) *inboxAnswer {
+	out := NewBuffer()
+	if len(ids) == 0 { // Managers always has the default; as Merge, should it not
+		apierr.WriteCode(out, http.StatusServiceUnavailable, assistantwire.CodeAssistantOffline, i18n.Err("hub-assistant_link.offline"))
 		return &inboxAnswer{status: out.status, header: out.header, body: out.body.Bytes()}
 	}
 	shared := true
 	answers := make([]listAnswer, 0, len(ids))
 	for _, id := range ids {
-		bw := newBufferedWriter()
-		asked := withBody(r, nil) // a copy of r's headers
+		bw := NewBuffer()
+		asked := WithBody(r, nil) // a copy of r's headers
 		asked.Header.Del("If-None-Match")
 		ask(bw, asked, id)
 		if bw.busDecodeFailed {
@@ -332,16 +332,16 @@ func (h *Hub) mergedAnswer(r *http.Request, key string, ids []string, ask func(w
 // Each request gets its own copy of the headers (the layers outside add to them). A shared answer goes gzipped, from
 // its gzipped copy, to a request that gzipResponses would have compressed it for; to one that sent If-None-Match it
 // goes with its tag, or as a 304 when that is the tag sent (with the headers the 200 would have had, no body).
-func (c *inboxAnswers) write(w http.ResponseWriter, r *http.Request, a *inboxAnswer) {
+func (h Reader) write(w http.ResponseWriter, r *http.Request, a *inboxAnswer) {
 	hd := w.Header()
 	for k, v := range a.header {
 		hd[k] = slices.Clone(v)
 	}
-	gz := a.shared && gzipWanted(r) && gzipsAs(a.status, hd, a.body)
+	gz := a.shared && h.gzipWanted(r) && gzipsAs(a.status, hd, a.body)
 	if inm := r.Header.Values("If-None-Match"); len(inm) > 0 && a.shared && a.status == http.StatusOK {
 		tag := a.etag()
 		hd.Set("ETag", tag)
-		if tagMatches(inm, tag) {
+		if TagMatches(inm, tag) {
 			hd.Del("Content-Length")
 			if gz {
 				hd.Add("Vary", "Accept-Encoding")
@@ -352,7 +352,7 @@ func (c *inboxAnswers) write(w http.ResponseWriter, r *http.Request, a *inboxAns
 	}
 	body := a.body
 	if gz {
-		body = c.gzipped(a)
+		body = h.state.inboxAnswers.gzipped(a, h.writers)
 		hd.Del("Content-Length")
 		hd.Set("Content-Encoding", "gzip")
 		hd.Add("Vary", "Accept-Encoding")
@@ -380,8 +380,8 @@ func (a *inboxAnswer) etag() string {
 	return a.tag
 }
 
-// tagMatches: an If-None-Match (its values, each a list) names tag by weak comparison, or is "*".
-func tagMatches(values []string, tag string) bool {
+// TagMatches: an If-None-Match (its values, each a list) names tag by weak comparison, or is "*".
+func TagMatches(values []string, tag string) bool {
 	opaque := strings.TrimPrefix(tag, "W/")
 	for _, v := range values {
 		for _, t := range strings.Split(v, ",") {
@@ -395,15 +395,15 @@ func tagMatches(values []string, tag string) bool {
 }
 
 // gzipsAs: gzipWriter would compress a whole body written at once with status and headers h
-// (gzipWriter.compressible, and gzipMinSize bytes or more).
+// (gzipWriter.compressible, and webasset.MinSize bytes or more).
 func gzipsAs(status int, h http.Header, body []byte) bool {
 	switch {
 	case status < 200, status == http.StatusNoContent, status == http.StatusNotModified,
 		status == http.StatusPartialContent, h.Get("Content-Encoding") != "", h.Get("Content-Range") != "",
-		len(h.Values("Set-Cookie")) > 0, len(body) < gzipMinSize:
+		len(h.Values("Set-Cookie")) > 0, len(body) < webasset.MinSize:
 		return false
 	}
-	if n, err := strconv.Atoi(h.Get("Content-Length")); err == nil && n < gzipMinSize {
+	if n, err := strconv.Atoi(h.Get("Content-Length")); err == nil && n < webasset.MinSize {
 		return false
 	}
 	ct := h.Get("Content-Type")

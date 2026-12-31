@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"encoding/json"
@@ -12,7 +12,7 @@ import (
 )
 
 func TestTodoBoardWireFixtures(t *testing.T) {
-	raw, err := os.ReadFile("../../../spec/fixtures/todo-board/cases.json")
+	raw, err := os.ReadFile("../../../../../spec/fixtures/todo-board/cases.json")
 	if err != nil {
 		t.Fatal(err)
 	}

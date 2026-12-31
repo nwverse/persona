@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"cmp"
@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -60,25 +61,25 @@ func todoRevisionOfAnswers(answers []listAnswer) (string, bool) {
 	return `W/"tr1-hub-` + hex.EncodeToString(sum[:16]) + `"`, true
 }
 
-// mergeTodoRevision answers the pushed web read without asking any manager for GET /todos. A 304 proves that every
+// TodoRevision answers the pushed web read without asking any manager for GET /todos. A 304 proves that every
 // manager's write counter and stable view classes match those of the full answer where the client got its token.
 // Unsupported or temporarily unavailable managers fail closed with 409; the web then uses the original full read.
-func (h *Hub) mergeTodoRevision(w http.ResponseWriter, r *http.Request) {
-	ids, body, ok := h.mergedAsk(w, r)
+func (h Reader) TodoRevision(w http.ResponseWriter, r *http.Request) {
+	ids, body, ok := h.Participants(w, r)
 	if !ok {
 		return
 	}
 	answers := make([]listAnswer, 0, len(ids))
 	for _, id := range ids {
-		bw := newBufferedWriter()
-		asked := withBody(r, body)
+		bw := NewBuffer()
+		asked := WithBody(r, body)
 		asked.Header.Del("If-None-Match") // the merged validator, not one manager's, decides the client's 304
-		h.forwardHTTP(bw, asked, id)
+		h.host.Forward(bw, asked, id)
 		answers = append(answers, listAnswer{id: id, status: cmp.Or(bw.status, http.StatusOK), header: bw.header, body: bw.body.Bytes()})
 	}
 	tag, complete := todoRevisionOfAnswers(answers)
 	if !complete {
-		writeErrCode(w, http.StatusConflict, "todo_revision_unavailable", errors.New("every manager must provide a current to-do revision"))
+		apierr.WriteCode(w, http.StatusConflict, "todo_revision_unavailable", errors.New("every manager must provide a current to-do revision"))
 		return
 	}
 	hd := w.Header()
@@ -86,7 +87,7 @@ func (h *Hub) mergeTodoRevision(w http.ResponseWriter, r *http.Request) {
 	hd.Set("ETag", tag)
 	hd.Set(assistantwire.TodoRevisionHeader, tag)
 	writeSeq := setTodoWriteSeqHeader(hd, answers)
-	if lines := r.Header.Values("If-None-Match"); len(lines) > 0 && tagMatches(lines, tag) {
+	if lines := r.Header.Values("If-None-Match"); len(lines) > 0 && TagMatches(lines, tag) {
 		hd.Del("Content-Length")
 		w.WriteHeader(http.StatusNotModified)
 		return

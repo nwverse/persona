@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
+	"github.com/nwverse/persona/server/internal/hub/routeowner/lists"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps/phonefallback"
@@ -131,12 +132,7 @@ type Hub struct {
 	pins        *Pins      // pinned spaces / agents; loaded from settings on first use
 	deletedSend sync.Mutex // one send of the hub's deleted-session notes to the managers at a time (fleet_link.go)
 
-	todoOwnersMu sync.RWMutex
-	todoOwners   map[string]string // todo id -> manager id
-	todoAnswers  todoAnswers       // manager-tagged to-do lists, revalidated on each read
-
-	inboxForms   inboxForms   // the inbox lists' items as localized lately (inbox_forms.go)
-	inboxAnswers inboxAnswers // the merged inbox answer, reused while no manager's inbox moved (inbox_answers.go)
+	listReads lists.State // manager-stamped reads and their learned to-do owners
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
@@ -197,8 +193,8 @@ type Hub struct {
 
 	// askVia replaces fleet.ask in tests that play the manager (waitInteraction).
 	askVia func(context.Context, proto.Interaction) (proto.Resolution, error)
-	// prepared owns hub-side retained settings handles (prepared_settings.go).
-	prepared preparedSettings
+	// prepared owns hub-side retained settings handles (httpauth/prepared_settings.go).
+	prepared httpauth.PreparedSettings
 	// reported is what the manager told of the nodes' interactions and the fleet (fleet_link.go).
 	reported fleetCache
 
@@ -212,8 +208,8 @@ type Hub struct {
 	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
 	userLocale atomic.Value
 	langs      userLangs
-	apps       clientApps  // the apps' versions as they last said (client_apps.go)
-	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
+	apps       clientApps                // the apps' versions as they last said (client_apps.go)
+	deleted    sessioncache.DeletionBook // conversations taken out of the apps' lists (sessioncache/deleted_sessions.go)
 
 	secret          secretState                         // secretkey.go
 	devtok          devTokens                           // device token lookups (devicetokens.go)

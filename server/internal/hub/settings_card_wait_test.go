@@ -18,9 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A persona_settings change is a card good for fifteen minutes. The hub waited for it through callBus, whose two
@@ -72,8 +74,11 @@ func playManager(t *testing.T, h *Hub, answer rpc.Handler) *playedManager {
 		}
 		switch {
 		case r.UserAllowed():
-			text, err := h.applyPreparedSetting(ctx, assistantwire.AssistantID, in.Interaction.ID, r)
-			return approval.Outcome{Text: text}, err
+			out, err := h.prepared.Apply(ctx, assistantwire.AssistantID, assistantwire.FleetApprovalApply{InteractionID: wireids.InteractionID(in.Interaction.ID), Resolution: r})
+			if out.Stale {
+				return nil, approval.ErrStale
+			}
+			return approval.Outcome{Text: out.Text}, err
 		case r.UserDenied():
 			return approval.Outcome{Text: "The user declined the change: nothing changed."}, nil
 		default:
@@ -220,7 +225,7 @@ func hubSettingCard() proto.Interaction {
 // at the production prepared-settings path. It adapts only the result shape;
 // every wait, deadline, cancellation and withdrawal still runs in the hub.
 func waitPreparedSettingForTest(h *Hub, ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
-	out, err := h.waitPreparedSetting(ctx, assistantwire.AssistantID, ix, "",
+	out, err := h.settingCoordinator().Wait(ctx, assistantwire.AssistantID, ix, "",
 		func(context.Context, proto.Resolution) (string, error) { return "applied", nil }, nil)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -360,7 +365,7 @@ func TestHubFleetAskBusWait(t *testing.T) {
 		wantDuration, wantWithdraw time.Duration
 	}{
 		{name: "no expiry", allowAfter: delay, wantDuration: delay},
-		{name: "expiry with grace", expiresAfter: delay, wantDuration: delay + cardAnswerGrace, wantWithdraw: delay + cardAnswerGrace},
+		{name: "expiry with grace", expiresAfter: delay, wantDuration: delay + httpauth.CardAnswerGrace, wantWithdraw: delay + httpauth.CardAnswerGrace},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

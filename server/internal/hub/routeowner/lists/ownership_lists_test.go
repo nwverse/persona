@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"bytes"
@@ -7,21 +7,14 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta/deltatest"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
-
-func TestExtensionsClientCanceledRequestIs499(t *testing.T) {
-	h := newTestHub(t)
-	h.bus.idents = &rosterReadErrorStore{newMemManagerStore()}
-	testGETReadCancellation(t, h, "/api/v1/extensions", http.StatusServiceUnavailable, `code=internal detail="roster read: context canceled"`)
-}
 
 // legacyWriteMerged and legacyStampManager are writeMerged and stampManager as they were before the scan (#2807),
 // with one change: a 2xx body of null is no answer (it panicked, assigning to a nil map). The tests hold the merge to
@@ -84,8 +77,8 @@ func legacyStampManager(item json.RawMessage, id string) json.RawMessage {
 		return item
 	}
 	idJSON, _ := json.Marshal(id)
-	if _, has := fields[ManagerQuery]; has {
-		fields[ManagerQuery] = idJSON
+	if _, has := fields[assistantwire.ManagerQuery]; has {
+		fields[assistantwire.ManagerQuery] = idJSON
 		out, _ := json.Marshal(fields)
 		return out
 	}
@@ -167,37 +160,6 @@ func sameResponse(t *testing.T, what string, got, want *httptest.ResponseRecorde
 		g[max(0, d-60):min(len(g), d+60)], w[max(0, d-60):min(len(w), d+60)])
 }
 
-// inboxBody is an inbox answer of n items made from the mock hub's (scripts/mock/inbox_events.json, their Chinese
-// chain text kept), encoded as the manager encodes it (apierr.WriteJSON: HTML escaped).
-func inboxBody(tb testing.TB, n int) []byte {
-	tb.Helper()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "scripts", "mock", "inbox_events.json"))
-	if err != nil {
-		tb.Fatal(err)
-	}
-	var fixture struct {
-		Items []json.RawMessage `json:"items"`
-	}
-	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Items) == 0 {
-		tb.Fatalf("inbox_events.json: %v", err)
-	}
-	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	items := make([]map[string]any, n)
-	for i := range items {
-		dec := json.NewDecoder(bytes.NewReader(fixture.Items[i%len(fixture.Items)]))
-		dec.UseNumber()
-		if err := dec.Decode(&items[i]); err != nil {
-			tb.Fatal(err)
-		}
-		items[i]["id"] = fmt.Sprintf("%s:seed%05d", items[i]["source"], i)
-		items[i]["updated_at"] = at.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339Nano)
-	}
-	var b bytes.Buffer
-	_ = json.NewEncoder(&b).Encode(map[string]any{"as_of": at.Format(time.RFC3339Nano), "items": items,
-		"triage": map[string]any{"waiting": 3, "reason": "", "sources": []any{}}})
-	return b.Bytes()
-}
-
 func listOf(id string, status int, body string) listAnswer {
 	return listAnswer{id: id, status: status, header: http.Header{"Content-Type": {"application/json; charset=utf-8"}, "X-Kept": {id}}, body: []byte(body)}
 }
@@ -215,7 +177,7 @@ func mergeCases(tb testing.TB) []mergeCase {
 		`{"error":"no such inbox item","items":[{"id":"n:1","source":"s","kind":"k","agent":{"error":"no such inbox item"}}]},` +
 		`{"title":"plain <b>"}` +
 		`],"triage":{"waiting":1,"reason":` + q(zh("assistant-inbox_triage.busy")) + `,"sources":[{"id":"mail","reason":` + q(zh("assistant-inbox_triage.slow")) + `,"read_reason":` + q(zh("inbox-errors.no_item")) + `}]}}`
-	body400 := string(inboxBody(tb, 400))
+	body400 := string(deltatest.InboxBody(tb, "../../../../..", 400))
 	one := func(name, body string) mergeCase {
 		return mergeCase{name, "items", []listAnswer{listOf("assistant", 200, body)}}
 	}
@@ -314,7 +276,7 @@ func TestTodoOwnersMatchDecoding(t *testing.T) {
 				want = append(want, id)
 			}
 		}
-		h := &Hub{}
+		h := &State{}
 		a := listOf("m-a", 200, body)
 		h.noteTodoOwners(&a)
 		got := slices.Sorted(maps.Keys(h.todoOwners))
@@ -346,7 +308,7 @@ func TestWriteMergedNullBody(t *testing.T) {
 // Each localized item is kept for its slot by its bytes, only the latest answer's: a GET after one item changed
 // localizes that one and writes what a cold merge writes; another language or route is a slot of its own.
 func TestInboxFormsKeepTheLatestAnswer(t *testing.T) {
-	body := inboxBody(t, 40)
+	body := deltatest.InboxBody(t, "../../../../..", 40)
 	var v map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
@@ -399,12 +361,12 @@ func TestInboxFormsKeepTheLatestAnswer(t *testing.T) {
 // The merge allocates about its output: 530,152 bytes for these 400 items (477,131 B), where decoding the answer and
 // encoding it again took 7.0 MB. An inbox GET whose items are kept adds the slot's map, 605,368 bytes in all, where
 // localizing the whole answer before merging it took 13.2 MB in en. The bounds are those plus 3%. Run in a process of
-// its own (isolatedSessionAllocation): TotalAlloc counts every goroutine.
+// its own (isolatedListAllocation): TotalAlloc counts every goroutine.
 func TestMergedListAllocation(t *testing.T) {
-	if !isolatedSessionAllocation(t) {
+	if !isolatedListAllocation(t) {
 		return
 	}
-	body := inboxBody(t, 400)
+	body := deltatest.InboxBody(t, "../../../../..", 400)
 	answers := []listAnswer{listOf("assistant", 200, string(body))}
 	forms := &inboxForms{}
 	for _, c := range []struct {
@@ -454,4 +416,23 @@ func FuzzWriteMerged(f *testing.F) {
 			sameResponse(t, "inbox", inboxMerge(&inboxForms{}, i18n.En, "/api/v1/inbox", "items", answers), legacyInboxMerge(i18n.En, "items", answers))
 		}
 	})
+}
+func TestMergeListOneManager(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeMerged(rec, "items", []listAnswer{{id: "assistant", status: 200, header: http.Header{"X-Kept": {"1"}},
+		body: []byte(`{"items":[{"id":"a","n":1},{}],"as_of":"t"}`)}})
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	items := out["items"].([]any)
+	if rec.Header().Get("X-Kept") != "1" || out["as_of"] != "t" || len(items) != 2 ||
+		items[0].(map[string]any)["manager"] != "assistant" || items[0].(map[string]any)["n"] != 1.0 || items[1].(map[string]any)["manager"] != "assistant" {
+		t.Fatalf("merged: %s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	writeMerged(rec, "items", []listAnswer{{id: "assistant", status: 503, body: []byte(`{"code":"assistant_offline"}`)}})
+	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "assistant_offline") {
+		t.Fatalf("offline: %d %s", rec.Code, rec.Body.String())
+	}
 }

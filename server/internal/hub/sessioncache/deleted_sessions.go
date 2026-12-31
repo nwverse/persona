@@ -1,7 +1,8 @@
-package hub
+package sessioncache
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -21,9 +22,10 @@ import (
 // node forgets it. A finished one that is still open (idle, seen) goes too. Running sessions and the assistant's
 // conversations (they archive) cannot be deleted.
 
-const deletedSessionsKey = "sessions.deleted"
+const DeletedSessionsKey = "sessions.deleted"
 
-type deletedBook struct {
+// A DeletionBook holds the recoverable list hides for a hub. Its zero value loads on demand.
+type DeletionBook struct {
 	mu     sync.Mutex
 	loaded bool
 	m      map[string]time.Time // "machine/session id" → when it was deleted, as saved
@@ -32,7 +34,24 @@ type deletedBook struct {
 	byMachine map[string]map[string]time.Time
 }
 
-// notesByMachine is deletedBook.byMachine for the notes m.
+type DeletionStore interface {
+	Setting(context.Context, string, any) (bool, error)
+	PutSetting(context.Context, string, any) error
+}
+
+// Deletions binds the book to the current hub store and its delivery path.
+type Deletions struct {
+	book    *DeletionBook
+	store   DeletionStore
+	logf    func(string, ...any)
+	changed func()
+}
+
+func (b *DeletionBook) Bind(store DeletionStore, logf func(string, ...any), changed func()) Deletions {
+	return Deletions{b, store, logf, changed}
+}
+
+// notesByMachine is DeletionBook.byMachine for the notes m.
 func notesByMachine(m map[string]time.Time) map[string]map[string]time.Time {
 	out := map[string]map[string]time.Time{}
 	for k, t := range m {
@@ -47,14 +66,14 @@ func notesByMachine(m map[string]time.Time) map[string]map[string]time.Time {
 }
 
 // deletedLocked reads the notes once; b.mu is held. A failed read leaves them unloaded (nothing is saved over them).
-func (h *Hub) deletedLocked(ctx context.Context) bool {
-	b := &h.deleted
+func (h Deletions) deletedLocked(ctx context.Context) bool {
+	b := h.book
 	if b.loaded {
 		return true
 	}
 	m := map[string]time.Time{}
 	if h.store != nil {
-		if _, err := h.store.Setting(ctx, deletedSessionsKey, &m); err != nil {
+		if _, err := h.store.Setting(ctx, DeletedSessionsKey, &m); err != nil {
 			h.logf("load deleted sessions: %v", err)
 			return false
 		}
@@ -68,8 +87,8 @@ func (h *Hub) deletedLocked(ctx context.Context) bool {
 
 // deletedAt is when each deleted session of machine was deleted, by session id (nil: none). Read only: it is the
 // book's own map, which nobody changes.
-func (h *Hub) deletedAt(machine string) map[string]time.Time {
-	b := &h.deleted
+func (h Deletions) deletedAt(machine string) map[string]time.Time {
+	b := h.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !h.deletedLocked(context.Background()) {
@@ -92,10 +111,10 @@ func (h *Hub) deletedAt(machine string) map[string]time.Time {
 	return out
 }
 
-// deletedSnapshot returns a copy of all hub deletion notes ("machine/conversation id" → when deleted),
+// Snapshot returns a copy of all hub deletion notes ("machine/conversation id" → when deleted),
 // or false while the settings could not be read.
-func (h *Hub) deletedSnapshot(ctx context.Context) (map[string]time.Time, bool) {
-	b := &h.deleted
+func (h Deletions) Snapshot(ctx context.Context) (map[string]time.Time, bool) {
+	b := h.book
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !h.deletedLocked(ctx) {
@@ -106,18 +125,13 @@ func (h *Hub) deletedSnapshot(ctx context.Context) (map[string]time.Time, bool) 
 	return out, true
 }
 
-// sessionHiddenByDeletion applies the same precedence to normal and archived lists.
-func sessionHiddenByDeletion(s proto.Session, deleted map[string]time.Time) bool {
-	return proto.SessionHiddenByDeletion(s, deleted)
-}
-
-// shown is list (a machine's decorated sessions) without the ones the user deleted: what the apps get. When none is
+// Shown is list (a machine's decorated sessions) without the ones the user deleted: what the apps get. When none is
 // left out, as on most pushes, it is list itself: a session is ~1.4 KB and a busy machine lists 150, so a copy was
 // ~200 KB on every push. list is never changed.
-func (h *Hub) shown(machine string, list []proto.Session) []proto.Session {
+func (h Deletions) Shown(machine string, list []proto.Session) []proto.Session {
 	del := h.deletedAt(machine)
 	hidden := func(s *proto.Session) bool {
-		return s.IsDeleted() || s.Archived && !s.Assistant || sessionHiddenByDeletion(*s, del)
+		return s.IsDeleted() || s.Archived && !s.Assistant || proto.SessionHiddenByDeletion(*s, del)
 	}
 	for i := range list {
 		if !hidden(&list[i]) {
@@ -138,42 +152,28 @@ func (h *Hub) shown(machine string, list []proto.Session) []proto.Session {
 var (
 	errDeleteRunning   = i18n.Err("hub-deleted_sessions.running")
 	errDeleteAssistant = i18n.Err("hub-deleted_sessions.assistant")
-	errDeleteUnknown   = i18n.Err("hub-deleted_sessions.unknown")
+	ErrDeleteUnknown   = i18n.Err("hub-deleted_sessions.unknown")
 	errDeleteHeld      = i18n.Err("hub-deleted_sessions.held")
 )
 
-// deleteSession is DELETE /api/v1/sessions/{mid}/{sid}: take an offline session out of the apps' lists.
-func (h *Hub) deleteSession(w http.ResponseWriter, r *http.Request, m *Machine) {
-	if principalOf(r.Context()).Role != roleFull {
-		writeErr(w, http.StatusForbidden, errors.New("read-only role cannot delete conversations"))
-		return
-	}
-	id := r.PathValue("sid")
-	s, found := h.decoratedSession(m, id)
+// Hide validates the current decorated row before recording a recoverable deletion.
+func (h Deletions) Hide(ctx context.Context, machine string, s proto.Session, found bool) (int, error) {
 	switch {
 	case !found:
-		writeErr(w, http.StatusNotFound, errDeleteUnknown)
-		return
+		return http.StatusNotFound, ErrDeleteUnknown
 	case s.Assistant:
-		writeErr(w, http.StatusBadRequest, errDeleteAssistant)
-		return
+		return http.StatusBadRequest, errDeleteAssistant
 	case s.Starting || s.Status == proto.StatusWorking || (s.Status == proto.StatusBlocked && !s.IsUnanswerableExternalClaude()):
-		writeErr(w, http.StatusConflict, errDeleteRunning)
-		return
+		return http.StatusConflict, errDeleteRunning
 	case holdsMessages(s):
 		// Its computer's manager would send them once the computer is back, and the first would start it again: the
 		// owner deletes those first (#10661).
-		writeErr(w, http.StatusConflict, errDeleteHeld)
-		return
+		return http.StatusConflict, errDeleteHeld
 	}
-	if err := h.noteDeleted(r.Context(), m.cfg.ID, s.ConversationID(), time.Now().UTC()); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
+	if err := h.Note(ctx, machine, s.ConversationID(), time.Now().UTC()); err != nil {
+		return http.StatusInternalServerError, err
 	}
-	h.sessionCache.Invalidate(m.cfg.ID, id)
-	h.listCache.RecentStarts().Forget(m.cfg.ID, id)
-	h.sessionsChanged(m) // the apps get the list without it now
-	writeJSON(w, map[string]any{"ok": true})
+	return http.StatusOK, nil
 }
 
 // holdsMessages: s's row shows messages held for it while its computer is away (proto.UndeliveredMessage.Computer).
@@ -181,14 +181,14 @@ func holdsMessages(s proto.Session) bool {
 	return s.Undelivered != nil && slices.ContainsFunc(*s.Undelivered, func(u proto.UndeliveredMessage) bool { return u.Computer != "" })
 }
 
-// noteDeleted keeps deletion timestamps without expiry. A manager may retain
+// Note keeps deletion timestamps without expiry. A manager may retain
 // an archived/restored snapshot indefinitely, including across its downtime;
 // expiring a tombstone would unexpectedly revive that old conversation.
-func (h *Hub) noteDeleted(ctx context.Context, machine, id string, at time.Time) error {
+func (h Deletions) Note(ctx context.Context, machine, id string, at time.Time) error {
 	if h.store == nil {
 		return errors.New("no database")
 	}
-	b := &h.deleted
+	b := h.book
 	b.mu.Lock()
 	if !h.deletedLocked(ctx) {
 		b.mu.Unlock()
@@ -207,12 +207,28 @@ func (h *Hub) noteDeleted(ctx context.Context, machine, id string, at time.Time)
 	maps.Copy(mine, byMachine[mk])
 	mine[sid] = at
 	byMachine[mk] = mine
-	if err := h.store.PutSetting(ctx, deletedSessionsKey, next); err != nil {
+	if err := h.store.PutSetting(ctx, DeletedSessionsKey, next); err != nil {
 		b.mu.Unlock()
 		return err
 	}
 	b.m, b.byMachine = next, byMachine
 	b.mu.Unlock()
-	h.deletedSessionsChanged()
+	h.changed()
 	return nil
+}
+
+// DeletionView is a read-only view of a single machine's immutable deletion timestamps.
+type DeletionView struct{ notes map[string]time.Time }
+
+func (h Deletions) For(machine string) DeletionView { return DeletionView{h.deletedAt(machine)} }
+
+func (v DeletionView) Lookup(id string) (time.Time, bool) { at, ok := v.notes[id]; return at, ok }
+func (v DeletionView) Hides(row proto.Session) bool {
+	return proto.SessionHiddenByDeletion(row, v.notes)
+}
+func (v DeletionView) LegacyInput(id, owner string, kept []proto.Session, told Told) LegacyMachineInput {
+	return NewLegacyMachineInput(id, owner, kept, v.notes, told)
+}
+func (v DeletionView) ResolveInfo(raw json.RawMessage, callErr error, row proto.Session, listed bool, mid, sid, owner string) (json.RawMessage, error) {
+	return ResolveInfo(raw, callErr, row, listed, mid, sid, owner, v.notes)
 }

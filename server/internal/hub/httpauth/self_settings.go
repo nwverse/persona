@@ -1,4 +1,4 @@
-package hub
+package httpauth
 
 import (
 	"bytes"
@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -41,10 +40,11 @@ func (s selfSetting) catalogEntry() assistantwire.Setting {
 	return assistantwire.Setting{Key: s.key, Title: s.title, About: s.about, Value: s.value, Actions: s.actions()}
 }
 
-// selfCatalog is the hub's own settings as persona_settings lists them.
-func (h *Hub) selfCatalog() []assistantwire.Setting {
+// Catalog is the hub's own settings as persona_settings lists them.
+func (h *SelfSettings) Catalog() []assistantwire.Setting {
+	sort.Slice(h.entries, func(i, j int) bool { return h.entries[i].key < h.entries[j].key })
 	list := []assistantwire.Setting{}
-	for _, s := range h.selfSettings() {
+	for _, s := range h.entries {
 		list = append(list, s.catalogEntry())
 	}
 	return list
@@ -71,19 +71,58 @@ func (s selfSetting) actions() []string {
 	return a
 }
 
-// selfSettings is the registry of the hub's own; the manager's (the inbox's rules, mail, the sources' own rules) are
-// listed beside them (managerSettings).
-func (h *Hub) selfSettings() []selfSetting {
-	var out []selfSetting
-	if h.store != nil {
-		out = append(out, h.blockedClaudeDirsSetting(), h.blockedCodexDirsSetting())
-	}
-	out = h.appendScalarSelfSettings(out, h.store != nil, h.push.Stored())
-	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
-	return out
+// SettingsHost connects the settings catalog to the manager bus and local machine registry.
+type SettingsHost interface {
+	ManagerSettings(context.Context, string) []extwire.Setting
+	ManagerTool(context.Context, string, string, any) (string, error)
+	Computers() []SettingComputer
+	Computer(string) SettingComputer
 }
 
-func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, sessionID string, args json.RawMessage,
+type SettingComputer interface {
+	ID() string
+	Name() string
+	ClaudeDirs(context.Context) ([]string, []proto.ClaudeDir)
+	CodexDirs(context.Context) ([]string, []proto.CodexDir)
+	ReadClaude(context.Context) ([]string, error)
+	ReadCodex(context.Context) ([]string, error)
+	WriteClaude(context.Context, []string) error
+	WriteCodex(context.Context, []string) error
+}
+
+// SelfSettings is assembled per request. Only the coordinator retains pending changes.
+type SelfSettings struct {
+	host        SettingsHost
+	entries     []selfSetting
+	userLang    func() i18n.Lang
+	randomHex   func(int) string
+	coordinator SettingCoordinator
+}
+
+func NewSelfSettings(host SettingsHost, withStore bool, lang func() i18n.Lang, randomHex func(int) string, coordinator SettingCoordinator) *SelfSettings {
+	h := &SelfSettings{host: host, userLang: lang, randomHex: randomHex, coordinator: coordinator}
+	if withStore {
+		h.entries = append(h.entries, h.blockedClaudeDirsSetting(), h.blockedCodexDirsSetting())
+	}
+	return h
+}
+
+func (h *SelfSettings) AddScalar(k, t, a, v string, g func(context.Context) (string, error), fn func(context.Context, json.RawMessage) (string, func(context.Context) (string, error), error)) {
+	h.entries = append(h.entries, selfSetting{key: k, title: t, about: a, value: v, get: g, set: func(c context.Context, r json.RawMessage) (*selfChange, error) {
+		s, ap, err := fn(c, r)
+		if err != nil {
+			return nil, err
+		}
+		sc := &selfChange{summary: s}
+		if ap != nil {
+			sc.apply = func(c context.Context, _ map[string]string) (string, error) { return ap(c) }
+		}
+		return sc, nil
+	}})
+}
+
+// Run resolves a settings tool request and coordinates approval for changes.
+func (h *SelfSettings) Run(ctx context.Context, from, machine, sessionID string, args json.RawMessage,
 	report func(proto.MCPWaitKind)) (string, error) {
 	var a struct {
 		Action string          `json:"action"`
@@ -94,7 +133,7 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("invalid arguments: %w", err)
 	}
-	all := h.selfSettings() // the list is the assistant's (it adds its own: settings.list)
+	all := h.entries // the list is the assistant's (it adds its own: settings.list)
 	var s *selfSetting
 	for i := range all {
 		if all[i].key == a.Key {
@@ -102,9 +141,9 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 		}
 	}
 	if s == nil {
-		for _, ms := range h.managerSettings(ctx, from) { // the caller's (mail, the sources' own rules): it does the change
+		for _, ms := range h.host.ManagerSettings(ctx, from) { // the caller's (mail, the sources' own rules): it does the change
 			if ms.Key == a.Key {
-				return h.managerSettingsTool(ctx, from, a.Action, map[string]any{"machine_id": m.cfg.ID, "session_id": sessionID,
+				return h.host.ManagerTool(ctx, from, a.Action, map[string]any{"machine_id": machine, "session_id": sessionID,
 					"arguments": args})
 			}
 		}
@@ -150,12 +189,12 @@ func (h *Hub) toolPersonaSettings(ctx context.Context, from string, m *Machine, 
 		payload["id"] = a.ID
 	}
 	shown, _ := json.Marshal(payload)
-	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: m.cfg.ID, SessionID: sessionID, Kind: proto.IxPermission,
+	ix := proto.Interaction{ID: "ix_" + h.randomHex(6), MachineID: machine, SessionID: sessionID, Kind: proto.IxPermission,
 		ToolName: "persona_settings", Summary: change.summary, ToolInput: shown, Fields: change.fields, SessionTitle: "Persona",
 		DecisionClass: proto.SettingDecisionClass(s.key, a.Action, len(change.fields) > 0),
 		CreatedAt:     time.Now().UTC(), ExpiresAt: time.Now().Add(15 * time.Minute).UTC()}
 	original := *change
-	out, err := h.waitPreparedSetting(ctx, from, ix, m.cfg.ID+"\x00"+sessionID+"\x00"+s.key,
+	out, err := h.coordinator.Wait(ctx, from, ix, machine+"\x00"+sessionID+"\x00"+s.key,
 		func(ctx context.Context, r proto.Resolution) (string, error) {
 			// Rebuild from current state and execute only that fresh operation. The
 			// closure shown before a question may have captured a stale before/after.
@@ -180,57 +219,21 @@ func orNone(s string) string {
 	return s
 }
 
-// managerSettingsTool hands persona_settings on one of manager id's own settings to it (extwire.HubSettingsTool) and
-// answers what it says. A change is a card the manager shows, waits for (its own fifteen minutes) and then makes; the
-// hub only passes the call on. So it waits as long as its caller does, not callBus's two minutes: those told the
-// assistant the change had failed while the card stayed on the phone and was still applied when approved later
-// (#5907). When the caller stops waiting, so does the manager, which withdraws its card (serveBus's Cancels). Reading
-// (get) shows no card and keeps the two minutes.
-func (h *Hub) managerSettingsTool(ctx context.Context, id, action string, params any) (string, error) {
-	c := h.managerCaller(id)
-	if action != "get" {
-		c.call = h.callBusAsIs
-	}
-	var res struct {
-		Text string `json:"text"`
-	}
-	if err := callExtensionManager(ctx, c, extwire.HubSettingsTool, params, &res); err != nil {
-		return "", err
-	}
-	return res.Text, nil
-}
-
-// managerSettings are the manager's persona_settings entries (none while it is away).
-func (h *Hub) managerSettings(ctx context.Context, id string) []extwire.Setting {
-	if h.busConnOf(id) == nil {
-		return nil
-	}
-	var res struct {
-		Settings []extwire.Setting `json:"settings"`
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := h.extCallTo(ctx, id, extwire.HubSettingsList, map[string]any{}, &res); err != nil {
-		h.logf("settings: the manager's: %v", err)
-	}
-	return res.Settings
-}
-
 // persona_settings agents.blocked_claude_dirs: the Claude Code config directories kept out of Agents, per machine
 // (claudedirs.go). Same as the machine settings page (PUT /api/v1/machines/{mid}/claude-dirs/blocked).
 
-func (h *Hub) blockedClaudeDirsSetting() selfSetting {
-	title, about, value := httpauth.BlockedClaudeDirsMeta(h.userLang())
+func (h *SelfSettings) blockedClaudeDirsSetting() selfSetting {
+	title, about, value := BlockedClaudeDirsMeta(h.userLang())
 	return selfSetting{key: "agents.blocked_claude_dirs", title: title, about: about, value: value,
 		get: h.getBlockedClaudeDirs, add: h.addBlockedClaudeDir, remove: h.removeBlockedClaudeDir}
 }
 
-func (h *Hub) getBlockedClaudeDirs(ctx context.Context) (string, error) {
+func (h *SelfSettings) getBlockedClaudeDirs(ctx context.Context) (string, error) {
 	var b strings.Builder
-	for _, m := range h.machinesNow() {
-		st := m.claudeDirsState(ctx)
-		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.cfg.ID, m.name(), orNone(strings.Join(st.Blocked, ", ")))
-		for _, d := range st.Dirs {
+	for _, m := range h.host.Computers() {
+		blocked, dirs := m.ClaudeDirs(ctx)
+		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.ID(), m.Name(), orNone(strings.Join(blocked, ", ")))
+		for _, d := range dirs {
 			state := "listed"
 			switch {
 			case d.Default:
@@ -247,7 +250,7 @@ func (h *Hub) getBlockedClaudeDirs(ctx context.Context) (string, error) {
 	return b.String(), nil
 }
 
-func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(string) bool, clean func([]string) []string, badHint, msgKey string, read func(*Machine, context.Context) ([]string, error), write func(*Machine, context.Context, []string) error) (*selfChange, error) {
+func (h *SelfSettings) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(string) bool, clean func([]string) []string, badHint, msgKey string, read func(SettingComputer, context.Context) ([]string, error), write func(SettingComputer, context.Context, []string) error) (*selfChange, error) {
 	var a struct {
 		Machine string `json:"machine"`
 		Pattern string `json:"pattern"`
@@ -255,7 +258,7 @@ func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(s
 	if err := json.Unmarshal(v, &a); err != nil {
 		return nil, errors.New(`value must be {"machine", "pattern"}`)
 	}
-	m := h.localMachine(a.Machine)
+	m := h.host.Computer(a.Machine)
 	if m == nil {
 		return nil, fmt.Errorf("no machine %q", a.Machine)
 	}
@@ -268,9 +271,9 @@ func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(s
 		return nil, err
 	}
 	if slices.Contains(now, p) {
-		return &selfChange{summary: p + " is already blocked on " + m.cfg.ID + "."}, nil
+		return &selfChange{summary: p + " is already blocked on " + m.ID() + "."}, nil
 	}
-	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": httpauth.SettingComputerName(m.cfg.ID, m.name()), "path": p}),
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": SettingComputerName(m.ID(), m.Name()), "path": p}),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			now, err := read(m, ctx)
 			if err != nil {
@@ -282,13 +285,13 @@ func (h *Hub) addBlockedDir(ctx context.Context, v json.RawMessage, valid func(s
 			if err := write(m, ctx, now); err != nil {
 				return "", err
 			}
-			return "Blocked " + p + " on " + m.cfg.ID + ".", nil
+			return "Blocked " + p + " on " + m.ID() + ".", nil
 		}}, nil
 }
 
-func (h *Hub) removeBlockedDir(ctx context.Context, id, msgKey string, read func(*Machine, context.Context) ([]string, error), write func(*Machine, context.Context, []string) error) (*selfChange, error) {
+func (h *SelfSettings) removeBlockedDir(ctx context.Context, id, msgKey string, read func(SettingComputer, context.Context) ([]string, error), write func(SettingComputer, context.Context, []string) error) (*selfChange, error) {
 	mid, p, ok := strings.Cut(id, ":")
-	m := h.localMachine(strings.TrimSpace(mid))
+	m := h.host.Computer(strings.TrimSpace(mid))
 	if !ok || m == nil {
 		return nil, fmt.Errorf("remove takes \"<machine id>:<pattern>\", got %q", id)
 	}
@@ -298,9 +301,9 @@ func (h *Hub) removeBlockedDir(ctx context.Context, id, msgKey string, read func
 		return nil, err
 	}
 	if !slices.Contains(now, p) {
-		return nil, fmt.Errorf("%s is not blocked on %s (get lists the patterns)", p, m.cfg.ID)
+		return nil, fmt.Errorf("%s is not blocked on %s (get lists the patterns)", p, m.ID())
 	}
-	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": httpauth.SettingComputerName(m.cfg.ID, m.name()), "path": p}),
+	return &selfChange{summary: i18n.T(h.userLang(), msgKey, i18n.Args{"machine": SettingComputerName(m.ID(), m.Name()), "path": p}),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			now, err := read(m, ctx)
 			if err != nil {
@@ -309,35 +312,35 @@ func (h *Hub) removeBlockedDir(ctx context.Context, id, msgKey string, read func
 			if err := write(m, ctx, slices.DeleteFunc(now, func(s string) bool { return s == p })); err != nil {
 				return "", err
 			}
-			return "Unblocked " + p + " on " + m.cfg.ID + ".", nil
+			return "Unblocked " + p + " on " + m.ID() + ".", nil
 		}}, nil
 }
 
-func (h *Hub) addBlockedClaudeDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
+func (h *SelfSettings) addBlockedClaudeDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
 	return h.addBlockedDir(ctx, v, proto.ValidClaudeDirPattern, proto.CleanClaudeDirPatterns,
 		"a path or glob starting with / or ~/ (on Windows also a drive or share: C:\\…, \\\\server\\share\\…)",
-		"hub-self_settings_claudedirs.block", (*Machine).readBlockedClaudeDirs, (*Machine).setBlockedClaudeDirs)
+		"hub-self_settings_claudedirs.block", SettingComputer.ReadClaude, SettingComputer.WriteClaude)
 }
 
-func (h *Hub) removeBlockedClaudeDir(ctx context.Context, id string) (*selfChange, error) {
-	return h.removeBlockedDir(ctx, id, "hub-self_settings_claudedirs.unblock", (*Machine).readBlockedClaudeDirs, (*Machine).setBlockedClaudeDirs)
+func (h *SelfSettings) removeBlockedClaudeDir(ctx context.Context, id string) (*selfChange, error) {
+	return h.removeBlockedDir(ctx, id, "hub-self_settings_claudedirs.unblock", SettingComputer.ReadClaude, SettingComputer.WriteClaude)
 }
 
 // persona_settings agents.blocked_codex_dirs: the Codex home directories (CODEX_HOME) kept out of Agents, per
 // machine (codex_dirs.go, #24650). Same as PUT /api/v1/machines/{mid}/codex-dirs/blocked.
 
-func (h *Hub) blockedCodexDirsSetting() selfSetting {
-	title, about, value := httpauth.BlockedCodexDirsMeta(h.userLang())
+func (h *SelfSettings) blockedCodexDirsSetting() selfSetting {
+	title, about, value := BlockedCodexDirsMeta(h.userLang())
 	return selfSetting{key: "agents.blocked_codex_dirs", title: title, about: about, value: value,
 		get: h.getBlockedCodexDirs, add: h.addBlockedCodexDir, remove: h.removeBlockedCodexDir}
 }
 
-func (h *Hub) getBlockedCodexDirs(ctx context.Context) (string, error) {
+func (h *SelfSettings) getBlockedCodexDirs(ctx context.Context) (string, error) {
 	var b strings.Builder
-	for _, m := range h.machinesNow() {
-		st := m.codexDirsState(ctx)
-		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.cfg.ID, m.name(), orNone(strings.Join(st.Blocked, ", ")))
-		for _, d := range st.Dirs {
+	for _, m := range h.host.Computers() {
+		blocked, dirs := m.CodexDirs(ctx)
+		fmt.Fprintf(&b, "%s (%s): blocked %s\n", m.ID(), m.Name(), orNone(strings.Join(blocked, ", ")))
+		for _, d := range dirs {
 			state := "listed"
 			switch {
 			case d.Default:
@@ -354,12 +357,12 @@ func (h *Hub) getBlockedCodexDirs(ctx context.Context) (string, error) {
 	return b.String(), nil
 }
 
-func (h *Hub) addBlockedCodexDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
+func (h *SelfSettings) addBlockedCodexDir(ctx context.Context, v json.RawMessage) (*selfChange, error) {
 	return h.addBlockedDir(ctx, v, proto.ValidCodexDirPattern, proto.CleanCodexDirPatterns,
 		"a path or glob starting with /, ~/ or * (on Windows also a drive or share: C:\\…, \\\\server\\share\\…)",
-		"hub-self_settings_codexdirs.block", (*Machine).readBlockedCodexDirs, (*Machine).setBlockedCodexDirs)
+		"hub-self_settings_codexdirs.block", SettingComputer.ReadCodex, SettingComputer.WriteCodex)
 }
 
-func (h *Hub) removeBlockedCodexDir(ctx context.Context, id string) (*selfChange, error) {
-	return h.removeBlockedDir(ctx, id, "hub-self_settings_codexdirs.unblock", (*Machine).readBlockedCodexDirs, (*Machine).setBlockedCodexDirs)
+func (h *SelfSettings) removeBlockedCodexDir(ctx context.Context, id string) (*selfChange, error) {
+	return h.removeBlockedDir(ctx, id, "hub-self_settings_codexdirs.unblock", SettingComputer.ReadCodex, SettingComputer.WriteCodex)
 }

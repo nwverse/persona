@@ -219,7 +219,7 @@ the system browser opens Microsoft sign-in and authorization → back to the App
 ## Letting Persona add it
 
 The App's "Add Mail Account" page dropped "AI one-tap add" (paste some text for the model to recognize; `POST /api/v1/ai/mail-account` is gone too). Now you just tell Persona
-"add a mail account for me": the assistant adds it through `mail.accounts` of `persona_settings` (`hub/self_settings.go`, assistant only), a card on the phone asks the user for the password / authorization code,
+"add a mail account for me": the assistant adds it through `mail.accounts` of `persona_settings` (`hub/httpauth/self_settings.go`, assistant only), a card on the phone asks the user for the password / authorization code,
 and after confirmation the hub connects once with `AddAccount` before saving, the same path as the App's form. The password never passes through the model or enters the chat; the interaction history only stores `<redacted>`.
 Cards that need input have no quick-allow button in the notification; the watch and Siri prompt you to fill it in on the iPhone; an approval missing required fields doesn't consume the card. Gmail can still only be signed in from the App.
 

@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"bytes"
@@ -26,20 +26,21 @@ func inboxOmitsFolded(q url.Values) bool {
 }
 
 // sinceAsked says whether r is a merged inbox request with `since`: no manager named, not an extension's, no body.
-func sinceAsked(r *http.Request) bool {
+func (h Reader) sinceAsked(r *http.Request) bool {
 	q := r.URL.Query()
 	if r.Method != http.MethodGet || r.ContentLength != 0 || !q.Has("since") || q.Get("source") != "" || q.Get("source_label") != "" {
 		return false
 	}
-	named, err := impliedManager(r)
-	return err == nil && named == "" && principalOf(r.Context()).Role != roleExtension
+	named, err := h.selector.Implied(r)
+	_, _, extension := h.host.Caller(r)
+	return err == nil && named == "" && !extension
 }
 
-func (h *Hub) mergedInboxSince(w http.ResponseWriter, r *http.Request, key string, ask func(w http.ResponseWriter, r *http.Request, id string)) {
-	if ids := h.listManagers(r.Context()); len(ids) > 0 && answerSince(w, r, key, ids, ask) {
+func (h Reader) mergedInboxSince(w http.ResponseWriter, r *http.Request, key string, ask func(w http.ResponseWriter, r *http.Request, id string)) {
+	if ids := h.Managers(r.Context()); len(ids) > 0 && answerSince(w, r, key, ids, ask) {
 		return
 	}
-	h.mergeList(w, sinceSet(r, nil), key, ask)
+	h.Merge(w, sinceSet(r, nil), key, ask)
 }
 
 // sinceSet is r without a body, asking with since (none when nil).
@@ -50,7 +51,7 @@ func sinceSet(r *http.Request, since *string) *http.Request {
 	} else {
 		q.Set("since", *since)
 	}
-	r2 := withBody(r, nil)
+	r2 := WithBody(r, nil)
 	r2.URL.RawQuery = q.Encode()
 	return r2
 }
@@ -68,17 +69,17 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 			held = map[string]string{ids[0]: "0"}
 		} else {
 			q.Del("first")
-			r = withBody(r, nil)
+			r = WithBody(r, nil)
 			r.URL.RawQuery = q.Encode()
 		}
 	}
 	started := time.Now()
 	var relay time.Duration
 	answers := make([]listAnswer, len(ids))
-	var bw *bufferedWriter
+	var bw *Buffer
 	heads, delta := inboxdelta.Collect(ids, held, func(i int, since string) (assistantwire.InboxSinceHead, bool) {
 		id := ids[i]
-		bw = newBufferedWriter()
+		bw = NewBuffer()
 		start := time.Now()
 		ask(bw, sinceSet(r, &since), id)
 		relay += time.Since(start)
@@ -122,7 +123,7 @@ func answerSince(w http.ResponseWriter, r *http.Request, key string, ids []strin
 	})
 	if base == nil {
 		// Unusual keys or list shapes need the original decoding semantics.
-		merged := newBufferedWriter()
+		merged := NewBuffer()
 		writeDecoded(merged, key, answers, set)
 		var top map[string]json.RawMessage
 		if merged.status != http.StatusOK || json.Unmarshal(merged.body.Bytes(), &top) != nil || top == nil {

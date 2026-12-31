@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"bytes"
@@ -21,14 +21,14 @@ type todoAnswerShape struct {
 	lang                         i18n.Lang
 }
 
-func (h *Hub) todoAnswerShape(r *http.Request) todoAnswerShape {
-	query, err := url.ParseQuery(relayQuery(r.URL.RawQuery))
+func (h Reader) todoAnswerShape(r *http.Request) todoAnswerShape {
+	query, err := url.ParseQuery(h.host.RelayQuery(r.URL.RawQuery))
 	if err != nil {
 		return todoAnswerShape{} // malformed queries still go to the manager as sent
 	}
-	p := principalOf(r.Context())
-	return todoAnswerShape{path: r.URL.EscapedPath(), query: query.Encode(), role: p.Role,
-		extension: p.Extension, lang: h.requestLang(r)}
+	role, extension, _ := h.host.Caller(r)
+	return todoAnswerShape{path: r.URL.EscapedPath(), query: query.Encode(), role: role,
+		extension: extension, lang: h.host.Language(r)}
 }
 
 // todoAnswers keeps each manager's tagged representations. Only that manager's 304 for the sent tag can reuse one.
@@ -170,13 +170,13 @@ func isTodoManagerTag(tag string) bool {
 	return true
 }
 
-func (h *Hub) askTodoList(w http.ResponseWriter, r *http.Request, id string, shape todoAnswerShape, gen uint64,
+func (h Reader) askTodoList(w http.ResponseWriter, r *http.Request, id string, shape todoAnswerShape, gen uint64,
 	ask func(http.ResponseWriter, *http.Request, string)) (listAnswer, bool) {
 	r.Header.Del("If-None-Match") // the client's validator belongs to the merged list
-	c := &h.todoAnswers
+	c := &h.state.todoAnswers
 	var tag string
 	if shape.path != "" {
-		if conn := h.busConnOf(id); conn != nil && conn.tokenRevoked.Load() {
+		if h.host.Revoked(id) {
 			shape = todoAnswerShape{}
 		} else {
 			tag = c.get(id, shape).tag
@@ -185,7 +185,7 @@ func (h *Hub) askTodoList(w http.ResponseWriter, r *http.Request, id string, sha
 			}
 		}
 	}
-	bw := newBufferedWriter()
+	bw := NewBuffer()
 	ask(bw, r, id)
 	if !bw.busDecodeFailed && bw.status == http.StatusNotModified && tag != "" {
 		if kept := c.get(id, shape); kept.tag == tag {
@@ -193,9 +193,9 @@ func (h *Hub) askTodoList(w http.ResponseWriter, r *http.Request, id string, sha
 			return listAnswer{id: id, status: http.StatusOK, header: bw.header, body: kept.body, scanned: kept.scanned}, true
 		}
 		// The entry was evicted or replaced while the request was on the wire.
-		r = withBody(r, nil)
+		r = WithBody(r, nil)
 		r.Header.Del("If-None-Match")
-		bw = newBufferedWriter()
+		bw = NewBuffer()
 		ask(bw, r, id)
 	}
 	if bw.writeBusDecodeFailure(w) {

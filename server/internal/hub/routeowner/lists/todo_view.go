@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"cmp"
@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/todoids"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -21,74 +22,54 @@ import (
 // communication center"). Clients order a merged list by rank, then manager, then id: the hub does not rank again.
 
 const (
-	// featureTodoView: every row of GET /api/v1/todos carries `view`, the list `counts`, and GET /api/v1/todos/{id}
-	// answers one row so (docs/protocol/protocol.md, the to-dos rows).
-	featureTodoView = assistantwire.CapabilityTodoView
-	// featureTodoRevision: GET /api/v1/todos/revision answers the pushed read's cheap merged validator.
-	featureTodoRevision = assistantwire.CapabilityTodoRevision
-	// featureTodoPlaces: GET /api/v1/todos/places answers the To-dos sidebar's places with the counts.
-	featureTodoPlaces = assistantwire.CapabilityTodoPlaces
-	// featureTodoAsks: POST /api/v1/todos/{id}/asks/{ask}/answer answers a to-do's own asks by their view's ids
-	// (#10465), with a receipt under X-Persona-Op-Id (todo_receipts.go).
-	featureTodoAsks = assistantwire.CapabilityTodoAsks
-	// featureTodoTimeline: GET /api/v1/todos/{id}/timeline answers a to-do's conversation, and GET /api/v1/todos/{id}
-	// carries the rounds the paper shows, its results and what changed since the owner looked (#10465).
-	featureTodoTimeline = assistantwire.CapabilityTodoTimeline
-	// featureTodoImages: POST /api/v1/todos persists images and serves their private bytes (#11084). A hub-wide flag
-	// cannot promise image creation for only some managers, so an older or offline one hides the picker.
-	featureTodoImages = assistantwire.CapabilityTodoImages
-	// todoRevisionRoute is the pushed read's cheap validator, answered by every manager and merged (mergeTodoRevision).
-	todoRevisionRoute = "GET /api/v1/todos/revision"
-	// todoPlacesRoute is answered by every manager the to-dos list merges, joined (mergeTodoPlaces).
-	todoPlacesRoute = "GET /api/v1/todos/places"
+	// TodoRevisionRoute is the pushed read's cheap validator, answered by every manager and merged (TodoRevision).
+	TodoRevisionRoute = "GET /api/v1/todos/revision"
+	// TodoPlacesRoute is answered by every manager the to-dos list merges, joined (TodoPlaces).
+	TodoPlacesRoute = "GET /api/v1/todos/places"
 )
 
-// todoViewFeatures are todo_view and todo_places, each while every manager whose to-dos the list merges (listManagers)
-// is connected and names it in its hello: a hub-wide feature cannot promise the view for part of the list, so an older
-// or offline manager hides it until it is ready, and clients keep their own rules until then.
-func (h *Hub) todoViewFeatures() []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+// Features advertises a capability only if every manager whose lists the
+// client may read supports it. Keep the declaration order and the same groups
+// of roster reads during rolling upgrades.
+func Features(h Reader) []string {
+	out := []string{}
 	view, places := true, true
-	for _, id := range h.listManagers(ctx) {
-		view = view && h.archiveManagerHas(id, assistantwire.CapabilityTodoView) == http.StatusOK
-		places = places && h.archiveManagerHas(id, assistantwire.CapabilityTodoPlaces) == http.StatusOK
+	for _, id := range h.featureManagers() {
+		view = view && h.host.Capability(id, assistantwire.CapabilityTodoView) == http.StatusOK
+		places = places && h.host.Capability(id, assistantwire.CapabilityTodoPlaces) == http.StatusOK
 	}
-	switch {
-	case view && places:
-		return []string{featureTodoView, featureTodoPlaces}
-	case view:
-		return []string{featureTodoView}
-	case places:
-		return []string{featureTodoPlaces}
+	if view {
+		out = append(out, assistantwire.CapabilityTodoView)
 	}
-	return nil
-}
-
-func (h *Hub) allManagersFeature(capabilities ...string) []string {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	managers := h.listManagers(ctx)
-	var out []string
-	for _, capability := range capabilities {
-		if !slices.ContainsFunc(managers, func(id string) bool { return h.archiveManagerHas(id, capability) != http.StatusOK }) {
+	if places {
+		out = append(out, assistantwire.CapabilityTodoPlaces)
+	}
+	// Each to-do feature gets its own roster read and timeout. An older
+	// manager could ignore an image or reject the answer to an ask.
+	for _, feature := range []string{assistantwire.CapabilityTodoRevision, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityTodoDecisionLater, assistantwire.CapabilityTodoAsks, assistantwire.CapabilityTodoTimeline, assistantwire.CapabilityTodoImages} {
+		if h.allSupport(h.featureManagers(), feature) {
+			out = append(out, feature)
+		}
+	}
+	managers := h.featureManagers()
+	for _, capability := range []string{assistantwire.CapabilityPlanPermissionPreview, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages} {
+		if h.allSupport(managers, capability) {
 			out = append(out, capability)
 		}
 	}
 	return out
 }
 
-// todoRevisionFeatures promises the cheap merged read only when every manager has it. Otherwise the web sends no extra
-// probe at all and keeps the original full-list refresh throughout a rolling upgrade.
-func (h *Hub) todoRevisionFeatures() []string { return h.allManagersFeature(featureTodoRevision) }
-func (h *Hub) todoListNotesFeatures() []string {
-	return h.allManagersFeature(assistantwire.CapabilityTodoListNotes)
+func (h Reader) featureManagers() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return h.Managers(ctx)
 }
-func (h *Hub) todoRelatedConversationFeatures() []string {
-	return h.allManagersFeature(assistantwire.CapabilityTodoRelatedConversation)
-}
-func (h *Hub) todoDecisionLaterFeatures() []string {
-	return h.allManagersFeature(assistantwire.CapabilityTodoDecisionLater)
+
+func (h Reader) allSupport(managers []string, capability string) bool {
+	return !slices.ContainsFunc(managers, func(id string) bool {
+		return h.host.Capability(id, capability) != http.StatusOK
+	})
 }
 
 // A manager can downgrade after hello. Pass its rejection through so the client retries the complete fleet.
@@ -110,22 +91,7 @@ func writeUnsupportedTodoNotes(w http.ResponseWriter, answers []listAnswer) bool
 	return false
 }
 
-// todoAsksFeatures is todo_asks while every manager whose to-dos the list merges is connected and names it, as
-// todoViewFeatures lists the view's: an answer goes to the manager that holds the to-do, and a client that answers
-// through the route before every manager has it would get 404 for the others' asks.
-func (h *Hub) todoAsksFeatures() []string { return h.allManagersFeature(featureTodoAsks) }
-
-// todoTimelineFeatures is todo_timeline while every manager whose to-dos the list merges is connected and names it, as
-// todoViewFeatures has todo_view: a hub-wide feature cannot promise a to-do's history for part of the list, so an older
-// or offline manager hides it until it is ready, and clients draw no conversation, results or recap until then.
-func (h *Hub) todoTimelineFeatures() []string { return h.allManagersFeature(featureTodoTimeline) }
-
-// todoImageFeatures is todo_images only while every manager whose to-dos the list merges is connected and names it.
-// An older manager would ignore the additive images field and create an image-less to-do, so the Web offers no picker
-// in that case. It does not gate reading metadata or bytes that a capable manager already stored.
-func (h *Hub) todoImageFeatures() []string { return h.allManagersFeature(featureTodoImages) }
-
-// todoListSums are the members of a merged to-dos list the hub adds up over its answers (mergeList, before the list's
+// todoListSums are the members of a merged to-dos list the hub adds up over its answers (Merge, before the list's
 // validator is taken): counts, closed cursors and the optional todos_v2 boards and shared blockers.
 func todoListSums(answers []listAnswer) map[string]json.RawMessage {
 	var counts, blockers []json.RawMessage
@@ -398,7 +364,7 @@ func mergedMember(a *listAnswer, key, name string) (json.RawMessage, bool) {
 	return nil, false
 }
 
-// mergeTodoPlaces answers GET /api/v1/todos/places from the managers a merged list asks (mergedAsk): each place that
+// TodoPlaces answers GET /api/v1/todos/places from the managers a merged list asks (Participants): each place that
 // is no project (All To-dos, Today, Upcoming, and any fixed place a newer manager adds) once by id, its needs_you added
 // up; then each manager's projects as it lists them, stamped with it, the default's first (a project is its manager's
 // knowledge base's: two managers' project:<slug> are two places); and the counts added up as the list's are
@@ -407,8 +373,8 @@ func mergedMember(a *listAnswer, key, name string) (json.RawMessage, bool) {
 // dropped. A manager without the route (an older one answers 404 or 405) adds nothing, nor does one that gives no
 // places. When none gives places: the first other failure as it is (503 assistant_offline, say), else 404 as a hub
 // without the route.
-func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
-	ids, body, ok := h.mergedAsk(w, r)
+func (h Reader) TodoPlaces(w http.ResponseWriter, r *http.Request) {
+	ids, body, ok := h.Participants(w, r)
 	if !ok {
 		return
 	}
@@ -420,10 +386,10 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 	var top map[string]json.RawMessage
 	var fixed []joined
 	var own, counts []json.RawMessage
-	var failed *bufferedWriter
+	var failed *Buffer
 	for _, id := range ids {
-		bw := newBufferedWriter()
-		h.forwardHTTP(bw, withBody(r, body), id)
+		bw := NewBuffer()
+		h.host.Forward(bw, WithBody(r, body), id)
 		bw.status = cmp.Or(bw.status, http.StatusOK)
 		var ans map[string]json.RawMessage
 		var places []json.RawMessage
@@ -458,7 +424,7 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 				fixed[i].needsYou += n
 				continue
 			}
-			delete(pl, ManagerQuery) // a place of every manager's is no one manager's
+			delete(pl, assistantwire.ManagerQuery) // a place of every manager's is no one manager's
 			fixed = append(fixed, joined{id: head.ID, place: pl, needsYou: n})
 		}
 	}
@@ -477,12 +443,12 @@ func (h *Hub) mergeTodoPlaces(w http.ResponseWriter, r *http.Request) {
 		if c, ok := todoids.Sum(counts); ok {
 			top["counts"] = c
 		}
-		writeJSON(w, top)
+		apierr.WriteJSON(w, top)
 	case failed != nil:
 		copyHeader(w.Header(), failed.header)
 		w.WriteHeader(failed.status)
 		_, _ = w.Write(failed.body.Bytes())
 	default:
-		writeErr(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
+		apierr.Write(w, http.StatusNotFound, errors.New(http.StatusText(http.StatusNotFound)))
 	}
 }

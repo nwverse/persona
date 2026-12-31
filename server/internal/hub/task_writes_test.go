@@ -125,7 +125,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	if got := taskHTTP(t, mux, http.MethodPost, core, h.cfg.Token, personal, createOp, title, http.StatusConflict); !strings.Contains(got, "op_id_reused") {
 		t.Fatalf("a different Manager reused the receipt: %s", got)
 	}
-	h.noteTodoOwner("shared", personal)
+	h.listReads.NoteTodoOwner("shared", personal)
 	const path = "/api/v1/tasks/shared"
 	got := taskHTTP(t, mux, http.MethodPatch, path+"?manager="+team, extensionToken, "", "", `{"title":"Updated"}`, http.StatusOK)
 	if !strings.Contains(got, `"manager":"`+team+`"`) || !strings.Contains(got, `"role":"extension"`) || personalCalls.Load() != 1 {
@@ -174,7 +174,7 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		t.Fatalf("Inbox link did not reach the selected Manager: %s", got)
 	}
 	taskHTTP(t, mux, http.MethodPost, inboxPath, extensionToken, team, "", linkInbox, http.StatusForbidden)
-	h.noteTodoOwner("restored-team", team)
+	h.listReads.NoteTodoOwner("restored-team", team)
 	if got := taskHTTP(t, mux, http.MethodPut, "/api/v1/tasks/restored-team/restored", h.cfg.Token, "", "", "{}", http.StatusOK); !strings.Contains(got, `"manager":"`+team+`"`) {
 		t.Fatalf("restore did not reach owner %s: %s", team, got)
 	}

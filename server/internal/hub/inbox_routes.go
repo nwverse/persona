@@ -23,18 +23,19 @@ import (
 func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 	// An item is its manager's: the request names it (the manager its list stamped on it), else the default.
 	relay := func(w http.ResponseWriter, r *http.Request) { h.forwardOwned(w, r, h.byRequest) }
+	reader := h.lists()
 	for _, pattern := range assistantwire.InboxRoutes {
-		// The lists are localized item by item as they are merged (forwardInboxList).
+		// The lists are localized item by item as they are merged (ForwardInbox).
 		if key, ok := mergedLists[pattern]; ok { // the list: every manager's items
 			if pattern == "GET /api/v1/inbox" { // fetched again by every app at each push: reused (inbox_answers.go)
-				api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergedInbox(w, r, key, h.forwardInboxList) })
+				api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Inbox(w, r, key, reader.ForwardInbox) })
 				continue
 			}
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardInboxList) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Merge(w, r, key, reader.ForwardInbox) })
 			continue
 		}
 		if key, ok := pagedLists[pattern]; ok { // the done items' history: one manager's page, its items stamped
-			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.pagedList(w, r, key, h.forwardInboxList) })
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { reader.Page(w, r, key, reader.ForwardInbox) })
 			continue
 		}
 		if pattern == "GET /api/v1/inbox/{id}/senders" {

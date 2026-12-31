@@ -1,10 +1,11 @@
-package hub
+package lists
 
 import (
 	"bytes"
 	"net/http"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/hub/inboxdelta/deltatest"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -13,7 +14,7 @@ import (
 //	go test ./internal/hub/ -run '^$' -bench 'WriteMerged|MergedInbox' -benchmem
 
 func BenchmarkWriteMerged(b *testing.B) {
-	answers := []listAnswer{listOf("assistant", http.StatusOK, string(inboxBody(b, 400)))}
+	answers := []listAnswer{listOf("assistant", http.StatusOK, string(deltatest.InboxBody(b, "../../../../..", 400)))}
 	for _, c := range []struct {
 		name  string
 		merge func(http.ResponseWriter, string, []listAnswer)
@@ -30,7 +31,7 @@ func BenchmarkWriteMerged(b *testing.B) {
 // A GET of the inbox: the old pipeline (the relay localizing the whole answer, then the merge), and the merge
 // localizing item by item with nothing kept, with every item kept, and with one item changed since the last GET.
 func BenchmarkMergedInbox(b *testing.B) {
-	body := inboxBody(b, 400)
+	body := deltatest.InboxBody(b, "../../../../..", 400)
 	other := bytes.Replace(body, []byte(`seed00007"`), []byte(`seed99999"`), 1)
 	if bytes.Equal(other, body) {
 		b.Fatal("no item to change")

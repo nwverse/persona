@@ -931,6 +931,7 @@ go server/internal/hub/reviewshares/reviewsections core
 go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
 go server/internal/hub/routeowner core
+go server/internal/hub/routeowner/lists core
 go server/internal/hub/routeowner/routeownertest core
 go server/internal/hub/routeowner/setuproutestest core
 go server/internal/hub/sessioncache core

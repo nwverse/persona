@@ -1,4 +1,4 @@
-package hub
+package lists
 
 import (
 	"bytes"
@@ -46,7 +46,7 @@ type inboxLocalize struct {
 	slot  inboxSlot
 }
 
-// inboxForms keeps the inbox list items' localized forms (Hub.inboxForms); the zero value is ready.
+// inboxForms keeps the inbox list items' localized forms (State.inboxForms); the zero value is ready.
 type inboxForms struct {
 	mu    sync.Mutex
 	seeds [2]maphash.Seed
@@ -65,40 +65,45 @@ type inboxKey [2]uint64
 
 // inboxForm is what an item reads as when localized.
 type inboxForm struct {
-	changed bool      // InboxJSON changes it
-	form    []byte    // changed: InboxJSON's; else InboxReencoded's once an answer needed it, nil before
-	shape   itemShape // form's
+	changed bool   // InboxJSON changes it
+	form    []byte // changed: InboxJSON's; else InboxReencoded's once an answer needed it, nil before
+	shape   uint8  // form's
 }
 
-// inboxListRaw marks a request on one of the inbox's lists asked by forwardInboxList: relayHTTP leaves a 2xx answer
+// inboxListRaw marks a request on one of the inbox's lists asked by ForwardInbox: relayHTTP leaves a 2xx answer
 // as the manager gave it and says so in kept.
 type inboxListRaw struct{ kept bool }
 
 type inboxListRawKey struct{}
 
-func inboxListRawOf(r *http.Request) *inboxListRaw {
+// KeepInboxRaw hands successful list localization to the item merge.
+func KeepInboxRaw(r *http.Request, status int) bool {
 	raw, _ := r.Context().Value(inboxListRawKey{}).(*inboxListRaw)
-	return raw
+	if raw == nil || status >= http.StatusMultipleChoices {
+		return false
+	}
+	raw.kept = true
+	return true
 }
 
-// forwardInboxList is forwardHTTP for the inbox's lists (mergedLists, pagedLists), asked into a bufferedWriter: a 2xx
+// ForwardInbox is forwardHTTP for the inbox's lists (mergedLists, pagedLists), asked into a Buffer: a 2xx
 // answer is kept as its manager gave it, for writeMerged to localize item by item; any other is localized as before.
-func (h *Hub) forwardInboxList(w http.ResponseWriter, r *http.Request, id string) {
-	bw, ok := w.(*bufferedWriter)
-	l := h.requestLang(r)
+func (h Reader) ForwardInbox(w http.ResponseWriter, r *http.Request, id string) {
+	bw, ok := w.(*Buffer)
+	l := h.host.Language(r)
 	if !ok || !i18n.Valid(l) {
-		h.forwardHTTP(w, r, id)
+		h.host.Forward(w, r, id)
 		return
 	}
 	raw := &inboxListRaw{}
-	h.forwardHTTP(w, r.WithContext(context.WithValue(r.Context(), inboxListRawKey{}, raw)), id)
+	h.host.Forward(w, r.WithContext(context.WithValue(r.Context(), inboxListRawKey{}, raw)), id)
 	if raw.kept {
-		bw.localize = &inboxLocalize{forms: &h.inboxForms, slot: inboxSlot{route: r.URL.Path, manager: id, lang: l}}
+		bw.localize = &inboxLocalize{forms: &h.state.inboxForms, slot: inboxSlot{route: r.URL.Path, manager: id, lang: l}}
 	}
 }
 
 // rawScan shares a single validated scan across cursor, source and row processing.
-func (a *listAnswer) rawScan(key string) (answerScan, scanUse) {
+func (a *listAnswer) rawScan(key string) (answerScan, uint8) {
 	if a.scanned == nil {
 		s, use := scanAnswer(a.body, key)
 		a.scanned = &scannedAnswer{s: s, use: use}
@@ -107,7 +112,7 @@ func (a *listAnswer) rawScan(key string) (answerScan, scanUse) {
 }
 
 // scan cuts a as writeDecoded reads it, localized first when its relay left that to the merge.
-func (a *listAnswer) scan(key string) (answerScan, scanUse) {
+func (a *listAnswer) scan(key string) (answerScan, uint8) {
 	s, use := a.rawScan(key)
 	if a.localize == nil || use != scanMerge {
 		return s, use
