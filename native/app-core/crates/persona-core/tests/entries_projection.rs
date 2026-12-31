@@ -67,18 +67,10 @@ fn assert_unique(actual: &Value) {
 #[test]
 fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
-    assert_eq!(manifest.as_object().unwrap().len(), 3);
+    assert_eq!(manifest.as_object().unwrap().len(), 2);
     let mut names = HashSet::new();
-    for (file, count) in [
-        ("cases.json", 52),
-        ("tray/cases.json", 10),
-        ("entries_regressions.json", 10),
-    ] {
-        let doc = if file == "entries_regressions.json" {
-            serde_json::from_str(include_str!("../../../tests/entries_regressions.json")).unwrap()
-        } else {
-            read(file)
-        };
+    for (file, count) in [("cases.json", 62), ("tray/cases.json", 10)] {
+        let doc = read(file);
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
         assert_eq!(cases.len(), count);
@@ -100,6 +92,90 @@ fn exact_manifest_and_complete_entries() {
         }
     }
     assert_eq!(names.len(), 72);
+}
+
+/// Exhaustive finite model, independent of the projection's status, time and bucket helpers. The tray
+/// first distinguishes resumed turns from stopped ones. Only an acceptance that still stands can close
+/// a stopped task. Seen controls freshness, not membership; stale background metadata cannot reopen it.
+#[test]
+fn bounded_acceptance_precedence_and_age_windows() {
+    const REVIEW: &str = "2026-11-10T09:00:00Z";
+    let clocks = [
+        // now, still within the review day, inactive for at least 48 hours
+        ("2026-11-11T08:59:59.999Z", true, false),
+        ("2026-11-11T09:00:00Z", false, false),
+        ("2026-11-11T09:00:00.001Z", false, false),
+        ("2026-11-12T08:59:59.999Z", false, false),
+        ("2026-11-12T09:00:00Z", false, true),
+        ("2026-11-12T09:00:00.001Z", false, true),
+    ];
+    let receipts = [
+        (None, true),
+        (Some("2026-11-10T08:59:59.999Z"), true),
+        (Some(REVIEW), false),
+        (Some("2026-11-10T09:00:00.001Z"), false),
+    ];
+    let mut checked = 0;
+    for (state, verdict, accepted) in [
+        ("accepted", "accepted", true),
+        ("accepted", "rework", false),
+        ("rework", "accepted", false),
+        ("rework", "rework", false),
+    ] {
+        for (turn, resumed) in [("idle", false), ("unread", false), ("working", true), ("waiting", true)] {
+            for (live, residual) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut input = json!({
+                    "main": "main", "conversation": "main", "feed": [], "plans": {}, "interactions": [],
+                    "todos": [{"id":"t", "title":"Check the result", "origin":"main",
+                        "created_at":"2026-11-08T06:00:00Z", "updated_at":"2026-11-10T08:00:00Z",
+                        "agents":[{"machine_id":"m", "session_id":"s"}],
+                        "supervision":{"state":state, "supervisor":"main", "reviews":[
+                            {"verdict":"accepted", "at":"2026-11-10T07:00:00Z"},
+                            {"verdict":verdict, "at":REVIEW}]}}],
+                    "sessions":[{"machine_id":"m", "session_id":"s", "state":turn,
+                        "updated_at":"2026-11-10T08:00:00Z"}]
+                });
+                if turn == "waiting" {
+                    input["sessions"][0]["state"] = json!("idle");
+                    input["sessions"][0]["work"] = json!({"phase":"blocked", "on":"external"});
+                }
+                if residual {
+                    input["sessions"][0]["background_working"] = json!(true);
+                    input["sessions"][0]["background_tasks_count"] = json!(2);
+                }
+                if live {
+                    input["todos"][0]["delivery"] = json!({"state":"live", "at":"2026-11-10T08:30:00Z"});
+                }
+                for (seen, fresh) in receipts {
+                    input["todos"][0]["seen_at"] = json!(seen);
+                    for (now, in_day, inactive) in clocks {
+                        input["now"] = json!(now);
+                        let got = result(&input).unwrap();
+                        let closed = accepted && !resumed;
+                        let finished = closed && in_day;
+                        let shelved = !accepted && inactive && turn == "idle" && !live && !residual;
+                        let running = !closed && !shelved;
+                        for (list, visible) in [
+                            ("running", running),
+                            ("shelved", shelved),
+                            ("finished", finished),
+                            ("finished_new", finished && fresh),
+                        ] {
+                            let want = if visible { json!(["task:t"]) } else { json!([]) };
+                            assert_eq!(got.get(list).unwrap_or(&json!([])), &want, "{list}: {input}");
+                        }
+                        assert_eq!(got["needs_you"], json!([]), "{input}");
+                        assert_eq!(got["tray"]["running"]["n"], usize::from(running), "{input}");
+                        assert_eq!(got["tray"]["finished"]["n"], usize::from(finished && fresh), "{input}");
+                        assert_eq!(got["activity"]["task:t"].is_object(), running && residual, "{input}");
+                        assert_unique(&got);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 1_536);
 }
 
 #[test]
