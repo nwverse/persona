@@ -113,9 +113,7 @@ func program(client *http.Client) ext.Program {
 				e.conversations = nil
 			}
 			if nextClient != nil && slices.Contains(in.Granted.Hub, "assistant.read") && key == "" {
-				local := cfg
-				local.Endpoint = nextClient.base
-				e.conversations = startConversations(ctx, local, nextDir, hub)
+				e.conversations = startConversations(ctx, cfg, nextClient.base, nextDir, hub)
 			}
 			e.cfg = cfg
 			e.dir = nextDir

@@ -44,19 +44,19 @@ type conversations struct {
 	input  conversationInput
 	run    func(context.Context, conversationInput) ([]labeledEntry, error)
 	seen   map[string]wire.AssistantConversation
+	recent bool
 	cancel context.CancelFunc
 }
 
-func startConversations(ctx context.Context, c config, dir string, h conversationHub) *conversations {
-	u, parseErr := url.Parse(c.Endpoint)
+func startConversations(ctx context.Context, c config, endpoint, dir string, h conversationHub) *conversations {
+	u, parseErr := url.Parse(endpoint)
 	exe, exeErr := os.Executable()
 	if !c.Enabled || !c.ConversationEnabled || !spacePattern.MatchString(c.ConversationBank) || parseErr != nil || !localEndpoint(u.Hostname()) || exeErr != nil {
 		return nil
 	}
-	script := filepath.Join(filepath.Dir(exe), "..", "assets", "conversations", "run.mjs")
 	ctx, cancel := context.WithCancel(ctx)
-	bridge := &conversations{cancel: cancel, run: nodeRunner(script), input: conversationInput{
-		RecallMinScore: c.RecallMinScore, Endpoint: c.Endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
+	bridge := &conversations{cancel: cancel, run: nodeRunner(filepath.Join(filepath.Dir(exe), "../assets/conversations/run.mjs")), input: conversationInput{
+		RecallMinScore: c.RecallMinScore, Endpoint: endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
 		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
 	}}
 	go func() {
@@ -126,8 +126,8 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 }
 
 func (c *conversations) sync(ctx context.Context, h conversationHub) error {
-	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: c.seen == nil, Limit: 200}
-	if c.seen != nil {
+	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: !c.recent, Limit: 200}
+	if c.recent {
 		p.Since = time.Now().UTC().Add(-7*24*time.Hour + 5*time.Minute).Format(time.RFC3339)
 	}
 	current, err := c.inventory(ctx, h, p)
@@ -136,6 +136,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 	}
 	in := c.input
 	in.Rows = []conversationRow{}
+	complete := true
 	for id, r := range current {
 		if old, ok := c.seen[id]; ok && old.Project == r.Project && old.Updated.Equal(r.Updated) {
 			continue
@@ -144,8 +145,12 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		p := wire.AssistantMessagesParams{ID: id}
 		for {
 			page, err := h.AssistantMessages(ctx, p)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if err != nil {
-				return err
+				complete = false
+				break
 			}
 			for _, m := range page.Messages {
 				historical := m.Origin == "" && (m.SenderKind == "" || m.SenderKind == "human")
@@ -155,6 +160,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 				}
 			}
 			if page.NextSeq == nil {
+				in.Rows = append(in.Rows, row)
 				break
 			}
 			if p.AfterSeq != nil && *page.NextSeq <= *p.AfterSeq {
@@ -162,7 +168,6 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 			}
 			p.AfterSeq = page.NextSeq
 		}
-		in.Rows = append(in.Rows, row)
 	}
 	if len(in.Rows) > 0 {
 		latest, err := c.inventory(ctx, h, p)
@@ -177,6 +182,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 	if _, err = c.run(ctx, in); err != nil {
 		return err
 	}
+	c.recent = complete
 	if c.seen == nil {
 		c.seen = make(map[string]wire.AssistantConversation)
 	}

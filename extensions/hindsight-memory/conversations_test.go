@@ -145,7 +145,7 @@ func TestConversationAccessBoundary(t *testing.T) {
 	if c.lookup(t.Context(), p) != nil {
 		t.Fatal("outward")
 	}
-	if startConversations(t.Context(), config{Enabled: true, Endpoint: "http://127.0.0.1:1", ConversationBank: "sample"}, t.TempDir(), nil) != nil {
+	if startConversations(t.Context(), config{Enabled: true, ConversationBank: "sample"}, "http://127.0.0.1:1", t.TempDir(), nil) != nil {
 		t.Fatal("default on")
 	}
 }
@@ -351,5 +351,88 @@ func TestConversationInventoryWindow(t *testing.T) {
 	checkRecent()
 	if err != nil || len(h.requests) != 4 || len(sent) != 1 || len(sent[0].Messages) != 2 || c.seen[old.ID] != active {
 		t.Fatalf("reactivation: %v", err)
+	}
+}
+
+type interruptedMessages struct {
+	conversationFixture
+	offline bool
+	cancel  context.CancelFunc
+	full    []bool
+}
+
+func (h *interruptedMessages) AssistantConversations(_ context.Context, p wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error) {
+	full := p.IncludeArchived && p.Since == "1970-01-01T00:00:00Z"
+	h.full = append(h.full, full)
+	rows := h.rows
+	if !full {
+		rows = rows[1:]
+	}
+	return wire.AssistantConversationsResult{Items: rows}, nil
+}
+
+func (h *interruptedMessages) AssistantMessages(ctx context.Context, p wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error) {
+	if p.ID == "cold" && p.AfterSeq != nil && h.offline {
+		if h.cancel != nil {
+			h.cancel()
+		}
+		return wire.AssistantMessagesResult{}, errors.New("machine offline")
+	}
+	return h.conversationFixture.AssistantMessages(ctx, p)
+}
+
+func TestConversationInterruptedMessages(t *testing.T) {
+	h := &interruptedMessages{offline: true, conversationFixture: conversationFixture{
+		rows: []wire.AssistantConversation{
+			{ID: "cold", Origin: "user", Project: "atlas", Updated: time.Now().Add(-9 * 24 * time.Hour)},
+			{ID: "active", Origin: "user", Project: "atlas", Updated: time.Now()},
+		},
+		messages: []wire.AssistantMessage{{Role: "user", Text: "first"}, {Role: "user", Text: "second"}},
+	}}
+	var batches []conversationInput
+	c := conversations{input: conversationInput{Projects: []string{"atlas"}, Forget: []string{"removed"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) {
+		batches = append(batches, in)
+		return nil, nil
+	}}
+	check := func(id string, full bool) {
+		t.Helper()
+		h.full = nil
+		batches = nil
+		err := c.sync(t.Context(), h)
+		if err != nil || len(batches) != 1 || !reflect.DeepEqual(batches[0].Forget, c.input.Forget) {
+			t.Fatalf("batch or cleanup lost: %d, %v", len(batches), err)
+		}
+		for _, v := range h.full {
+			if v != full {
+				t.Fatalf("wrong inventory window: %v", h.full)
+			}
+		}
+		rows := batches[0].Rows
+		if id == "" {
+			if len(rows) != 0 {
+				t.Fatal("partial or unchanged snapshot submitted")
+			}
+		} else if len(rows) != 1 || rows[0].ID != id || !reflect.DeepEqual(rows[0].Messages, h.messages) {
+			t.Fatalf("expected only the complete %s snapshot", id)
+		}
+	}
+	check("active", true)
+	check("", true)
+	if _, ok := c.seen["cold"]; ok || c.seen["active"] != h.rows[1] {
+		t.Fatal("advanced the wrong snapshot")
+	}
+	h.offline = false
+	check("cold", true)
+	check("", false)
+	if c.seen["cold"] != h.rows[0] {
+		t.Fatal("cold snapshot never caught up")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	h.cancel, h.offline = cancel, true
+	c = conversations{input: c.input, run: c.run}
+	batches = nil
+	if err := c.sync(ctx, h); !errors.Is(err, context.Canceled) || len(batches) != 0 || len(c.seen) != 0 {
+		t.Fatalf("cancellation did not abort the pass: %v", err)
 	}
 }

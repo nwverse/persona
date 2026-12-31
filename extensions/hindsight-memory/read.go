@@ -669,16 +669,12 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var extra <-chan []labeledEntry
-	var extraCtx context.Context
+	deadline, _ := ctx.Deadline()
+	extraCtx, stop := context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
+	defer stop()
 	if spaceID == "main" && e.mu != nil {
 		e.mu.RLock()
-		if c := e.conversations; c != nil {
-			var stop context.CancelFunc
-			deadline, _ := ctx.Deadline()
-			extraCtx, stop = context.WithTimeout(ctx, min(1500*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
-			defer stop()
-			extra = c.lookup(extraCtx, env)
-		}
+		extra = e.conversations.lookup(extraCtx, env)
 		e.mu.RUnlock()
 	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
