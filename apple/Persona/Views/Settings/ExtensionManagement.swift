@@ -221,29 +221,29 @@ nonisolated struct ExtensionRetainedDataConflict: Identifiable, Equatable, Senda
 /// Accurate copy for uninstall choices across Market detail and Extension settings (#30447, #50017).
 enum ExtensionUninstallText {
     static var baseSummary: String {
-        String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Sign in and grant access again after reinstalling. Appointments and scheduled tasks won’t be restored.")
+        String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Appointments and scheduled tasks won’t be restored.")
     }
 
     static func dataOutcome(keepData: Bool) -> String {
         keepData
-            ? String(localized: "Files and non-sensitive preferences can be reused. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).")
+            ? String(localized: "Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).")
             : String(localized: "All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.")
     }
 
     static func confirmationMessage(isPack: Bool, memberNames: [String], keepData: Bool) -> String {
         guard isPack else {
             return keepData
-                ? String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. Files and non-sensitive preferences stay reusable; saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).")
-                : String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.")
+                ? String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Sign in and enter API keys again after reinstalling. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and their managed unlock keys stay for the owner to reconnect in the web admin console (/admin).")
+                : String(localized: "Uninstalling stops the extension, removes its connectors, revokes access and deletes login credentials and API keys. Appointments and scheduled tasks won’t be restored. All extension data, saved records, managed unlock keys and backups will be permanently deleted and cannot be recovered.")
         }
         if memberNames.isEmpty {
             return keepData
-                ? String(localized: "Pack Only keeps its members. Everything also uninstalls them. Files and non-sensitive preferences stay reusable; saved records and managed unlock keys stay for the owner to reconnect in /admin.")
+                ? String(localized: "Pack Only keeps its members. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin.")
                 : String(localized: "Pack Only keeps its members. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups.")
         }
         let names = ExtensionText.list(memberNames)
         return keepData
-            ? String(localized: "Members: \(names). Pack Only keeps them. Everything also uninstalls them while files and non-sensitive preferences stay reusable; saved records and managed unlock keys await owner reconnection in /admin.")
+            ? String(localized: "Members: \(names). Pack Only keeps them. Everything also uninstalls them. Business data and ordinary preferences can be kept. Sign-in credentials and API keys are cleared and must be entered again after reinstalling. Saved records and managed unlock keys stay for the owner to reconnect in /admin.")
             : String(localized: "Members: \(names). Pack Only keeps them. Everything also uninstalls them and permanently deletes their data, saved records, managed unlock keys and backups.")
     }
 

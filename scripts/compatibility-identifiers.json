@@ -1335,6 +1335,14 @@
       "path_tokens": [],
       "external_refs": []
     },
+    "server/internal/extension/compose_link_test.go": {
+      "reason": "Exact legacy quick-prompt URL fixture preserves the previous protocol generation.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
+    },
     "server/internal/extmgr/compose_link_test.go": {
       "reason": "Exact legacy quick-prompt URL fixture preserves the previous protocol generation.",
       "tokens": [

@@ -856,6 +856,7 @@ go server/internal/extmgr/owneraction core
 go server/internal/extmgr/peoplelookup core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
+go server/internal/extmgr/recovery core
 go server/internal/extmgr/resultjson core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core

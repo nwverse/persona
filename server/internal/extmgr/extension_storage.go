@@ -10,10 +10,10 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/recovery"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type businessStorage interface {
@@ -37,14 +37,6 @@ func (ps *extensions) storageScope(p *extension.Extension, run string) (storage.
 	return storage.Scope{Plugin: p.Record.StorageKey(), PublicID: p.Record.ID, InstalledAt: p.Record.InstalledAt, UpdatedAt: p.Record.UpdatedAt, Run: run, Granted: p.Record.Granted.Storage, Secrets: p.Record.Granted.Secrets}, nil
 }
 
-func storeError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	code, key, _ := storage.Classify(err)
-	return &rpc.Error{Code: code, Message: i18n.T(i18n.From(ctx), "extension-storage."+key)}
-}
-
 func (ps *extensions) storageBackend() (businessStorage, error) {
 	if ps.h == nil {
 		return nil, storage.ErrUnavailable
@@ -65,11 +57,11 @@ func (ps *extensions) storageCall(ctx context.Context, p *extension.Extension, m
 func (ps *extensions) execStorageCall(ctx context.Context, p *extension.Extension, run, method string, params json.RawMessage) (any, error) {
 	backend, err := ps.storageBackend()
 	if err != nil {
-		return nil, storeError(ctx, err)
+		return nil, storage.CallError(ctx, err)
 	}
 	scope, err := ps.storageScope(p, run)
 	if err != nil || scope.Granted == nil {
-		return nil, storeError(ctx, storage.ErrDenied)
+		return nil, storage.CallError(ctx, storage.ErrDenied)
 	}
 	var checkScope func(context.Context, storage.Scope) error
 	if checker, ok := backend.(businessStorageScopeChecker); ok {
@@ -85,7 +77,7 @@ func (ps *extensions) execStorageCall(ctx context.Context, p *extension.Extensio
 		return backend.ExtensionStorage(c, s, init, u)
 	}
 	value, err := storage.RunCall(ctx, &ps.storageGate, scope, method, params, checkScope, runRead, runWrite)
-	return value, storeError(ctx, err)
+	return value, storage.CallError(ctx, err)
 }
 
 // storageStart binds the run in the same initialize attempt before any guest
@@ -241,4 +233,41 @@ func (h *Manager) restoreStorage(w http.ResponseWriter, r *http.Request, require
 func writeStorageHTTPError(w http.ResponseWriter, r *http.Request, err error) {
 	code, key, status := storage.Classify(err)
 	writeExtensionResponseError(w, r, status, code, i18n.Err("extension-storage."+key))
+}
+
+func (h *Manager) displayNameRecovery() *recovery.Handler {
+	backend, _ := h.store.(recovery.Store)
+	var registry recovery.Registry
+	if h.extensions != nil && h.extensions.reg != nil {
+		registry = h.extensions.reg
+	}
+	return recovery.NewHandler(mailID, backend, registry, h.withMailNameRuntime)
+}
+
+func (h *Manager) withMailNameRuntime(ctx context.Context, restore func() error) error {
+	ps := h.extensions
+	ps.packageMu.Lock()
+	defer ps.packageMu.Unlock()
+	current := ps.runtimeAt(mailID)
+	hadProcess := current != nil && current.proc != nil
+	if hadProcess {
+		ps.finishBeforeRestart(ctx, mailID, current)
+	}
+	unlockRuntime := ps.lockRuntime(mailID)
+	defer unlockRuntime()
+	current = ps.runtimeAt(mailID)
+	hadProcess = current != nil && current.proc != nil
+	ch := h.connectorChange(mailID)
+	ch.mu.Lock()
+	if hadProcess {
+		current.stop()
+	}
+	err := restore()
+	ch.mu.Unlock()
+	if hadProcess {
+		// The runtime lock excludes a newer runtime. Rebuild only the process we stopped; a previously absent or
+		// inactive Mail installation stays inactive until its normal sign-in/enable flow starts it.
+		ps.applyRuntime(ps.storageRuntimeContext(), mailID, nil)
+	}
+	return err
 }
