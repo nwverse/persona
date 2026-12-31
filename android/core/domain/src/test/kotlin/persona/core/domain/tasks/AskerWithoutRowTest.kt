@@ -242,10 +242,13 @@ class AskerWithoutRowTest {
             next.hub.managerUp = true; next.hub.put(Session("box", "h")); next.hint()
             assertEquals(listOf("box-h"), next.shown)
         }
-        val disk = Disk()
-        lost(Session("box", "h"), disk = disk).close()
-        assertEquals("nothing that could keep one out", null, disk.kept)
-        assertEquals("it was shown before; whether it still may be is asked", listOf("(box-h)"), Phone(this, SimHub().apply { managerUp = false }, disk).apply { card("h"); open() }.shown)
+        for ((space, kept) in listOf(null to null, "yard" to 1)) {
+            val disk = Disk()
+            lost(Session("box", "h", spaceName = space), disk = disk).close()
+            assertEquals("only what could keep one out", kept, disk.kept?.size)
+            val next = Phone(this, SimHub().apply { managerUp = false }, disk).apply { card("h"); open() }
+            assertEquals("it was shown before; whether it still may be is asked", listOf("(box-h)"), next.shown)
+        }
     }
 
     /** For the moment it takes to read the disk nothing is listed: one of them may be known to be hidden. */
