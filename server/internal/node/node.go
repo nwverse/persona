@@ -46,7 +46,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -565,13 +564,9 @@ type Node struct {
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (firstprompt.go).
 	dialogWait sync.WaitGroup
-	// media: the screen-share module's per-node live-video / Phone Screen / RFB-login service (screenport). It is nil
-	// in a build without the module; screenMedia() additionally returns nil when the hub switched it off, so a live
-	// screen then runs as the plain relayed 5900 stream. The login registry, busy count and Phone Screen sessions now
-	// live in internal/modules/screen-share/nodescreen behind this port.
+	// Native media owns login, video and Phone Screen helpers. Only native RFB can authorize them.
 	media screenport.Media
-	// links: the screen sessions (#6398, screenlink): a live screen whose phone asked for one has its RFB and video
-	// streams as channels of one session, so they can move between routes without losing a byte.
+	// Screen sessions (#6398) share the same transport for native and owner-selected RFB sources.
 	links machineops.ScreenLinks
 	// inputs: pixel scrolling (#7775, machineops/inputhelper): on a Mac, each paired 5900 stream is read for the phone's scroll
 	// records, which go to Persona Input. The RFB record parser is the screen-share module's InputWrap; without it the
@@ -759,9 +754,7 @@ func New(version string, args ...any) (*Node, error) {
 	}
 	// Persona Screen/Phone Screen wiring (the macOS video helper starter, Phone Screen cluster and leftover restore)
 	// happens inside the screen-share module's Service.New when this is macOS; the node core only supplies the host.
-	// Screen sessions (#6398), from the screen-share module (internal/node/screenport): with direct routes, a listener
-	// on this computer's LAN and Tailscale addresses, only while a session is live, and never when the macOS firewall
-	// would ask about it. Without the module a live screen is the plain relayed stream.
+	// Screen sessions (#6398) own direct routes only while live. Without the module the relay stays plain.
 	if newLinks := screenport.New(); newLinks != nil {
 		n.links.Set(newLinks(n.logger.Printf))
 	}
@@ -880,7 +873,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.tunnels = n.newTunnels()
 	defer n.tunnels.Close()
 	defer n.preview.Close()
-	defer n.endScreenLinks()
+	defer n.links.Set(nil)
 	defer n.streams.CloseAll()
 	defer n.mfUploads.AbortAll()
 	defer n.archiveStreams.CloseAll()
@@ -1875,10 +1868,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.restoreModel(ctx, p.SessionID)
 	}
 	if method == "session.focus" {
-		if focusbox.Available && os.Getenv("PERSONA_FOCUS_LAB_DIR") != "" {
-			if v, err := n.privateChat(p.SessionID).Control(params); err == nil {
-				return v, nil
-			}
+		var req struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(params, &req) == nil && req.Action == "status" && p.SessionID != "" {
+			return struct {
+				Session  string      `json:"session"`
+				Enabled  bool        `json:"enabled"`
+				Revision string      `json:"revision"`
+				Rows     [0]struct{} `json:"rows"`
+				Bound    bool        `json:"bound"`
+			}{
+				Session:  p.SessionID,
+				Revision: "unbound",
+			}, nil
 		}
 		return nil, refusal("codex_read_only", "Private outbox unavailable or changed.", nil)
 	}
@@ -2079,6 +2082,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		list, incomplete := n.sessionListWithCompleteness(ctx, true)
 		visible, filterCounts := n.visibleSessionsWithCounts(list)
 		n.inventory.RememberProbe(visible, incomplete, time.Now())
+		visible = n.inventory.ForManager(visible)
 		// The node no longer refuses an update while conversations are busy — every session is held by a
 		// detached session host and handed over at the exit. The legacy Hub deployment path still decodes
 		// update_busy from older nodes; the current session_host_v1 flow does not read it.
@@ -2341,10 +2345,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return proto.SessionEchoStatus{State: check.state}, nil
 	case "session.send", proto.MethodSessionSendUnseen:
 		var opts sendOpts
-		parseErr := json.Unmarshal(params, &opts)
-		if result, handled, err := n.focusHold(method, p.SessionID, p.Text, opts, parseErr != nil || p.ContentTaint.Active() || p.ClearContentTaint || len(p.Images) > 0 || p.Interject || (p.Steer != nil && *p.Steer), params); handled {
-			return result, err
-		}
+		_ = json.Unmarshal(params, &opts)
 		// Every owner channel (Web/iOS/Android/channel) sends normal messages through
 		// session.send. A non-answer-again send clears any guard left by a lost answer_again
 		// result, including echo-dedup/unseen-retry returns (#33624 R3-B1).
@@ -3218,6 +3219,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
+			if nodeassistant.HasExpectedUnconfirmed(params) {
+				return proto.QueueEdit{}, nodeassistant.QueueChangedRefusal()
+			}
 			return n.assistantEditQueueRevision(ctx, p.SessionID, a.Keep, a.Expected, a.Revision)
 		}
 		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
@@ -3681,53 +3685,6 @@ func (n *Node) herdrVersion(ctx context.Context) string {
 
 var sleepCtx = hooks.SleepContext
 
-func (n *Node) privateChat(id string) focusbox.Client {
-	src, ok := n.codexSource(id)
-	return focusbox.NewClient(id, src.home, src.thread, ok,
-		func() bool {
-			return n.sessionScope == nil && !n.codexBlocked(id) && rolloutUUID(src.thread) && codexDesktopChat(src)
-		},
-		func() bool { return n.hasSessionContentTaint(id) }).
-		WithHistory(func(home string) string {
-			return codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
-		}, readSQLiteJSON).
-		WithQueue(func() string {
-			if !codexDesktopChat(codexSource{home: src.home, thread: src.thread, path: rolloutPath(src.home, src.thread)}) {
-				return ""
-			}
-			return codexdesktop.CodexDesktopQueueCLI(src.home)
-		},
-			func(ctx context.Context) bool { return n.codexDesktopQueuePaused(ctx, src) },
-			func(ctx context.Context, cli string) (focusbox.Call, func(), error) {
-				s, err := startCodexStdio(ctx, cli, src.home, os.TempDir())
-				if err != nil {
-					return nil, nil, err
-				}
-				return s.call, func() { s.close() }, nil
-			})
-}
-
-func (n *Node) focusHold(method, id, text string, o sendOpts, unsupported bool, params []byte) (any, bool, error) {
-	if os.Getenv("PERSONA_FOCUS_LAB_DIR") == "" {
-		return nil, false, nil
-	}
-	if focusbox.Available {
-		state, handled, err := n.privateChat(id).Intercept(o.ClientMsgID, text, func() bool {
-			return method == "session.send" && o.OwnerInput && ownerInputExact(params) && !unsupported && !o.Steer && !o.CompactIfFull && !o.SwitchNow && !o.ApplySwitch && o.RelayFrom == "" && o.OnceID == ""
-		})
-		if !handled {
-			return nil, false, nil
-		}
-		if err == nil && state == "unknown" {
-			return nil, true, uncertain(errors.New("Previous attempt unconfirmed. Check the private outbox before continuing."))
-		}
-		if err == nil && state != "cancelled" {
-			return map[string]any{"ok": true, "focus_state": state, "waits_on_computer": state == "held", "queued": state == "queued"}, true, nil
-		}
-	}
-	return nil, true, refusal("codex_read_only", "Private outbox unavailable or unsupported request. Nothing submitted.", nil)
-}
-
 // nodeConfigure is node.configure. The fields apply in the order below, one the call does not carry leaves its setting as
 // it is, and a failure stops the rest with the earlier ones applied.
 func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, error) {
@@ -3898,6 +3855,7 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		n.mu.Lock()
 		if n.machineID != c.MachineID {
 			n.terms.RevokeOutput()
+			n.links.SetMachine(wireids.MachineID(c.MachineID))
 			n.machineID = c.MachineID
 		}
 		n.mu.Unlock()

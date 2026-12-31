@@ -7,6 +7,8 @@ import persona.core.rustcore.wire.Config
 import persona.core.rustcore.wire.CoreConfig
 import persona.core.rustcore.wire.Effect
 import persona.core.rustcore.wire.LaunchPatch
+import persona.core.rustcore.wire.SyncCommand
+import persona.core.rustcore.wire.SyncReply
 
 /**
  * The client's side of the shared core. Both calls arrive on the core's worker thread: keep them short and hand work to
@@ -38,6 +40,11 @@ class RustCore private constructor(bytes: ByteArray, host: CoreHost) : AutoClose
     )
 
     fun dispatch(action: Action): Boolean = NativeBridge.dispatch(live(), action.bincodeSerialize())
+
+    /** Start once, then step in order on a serial background executor. Never wait in a worker callback. */
+    fun sync(command: SyncCommand): SyncReply = SyncReply.bincodeDeserialize(
+        checkNotNull(NativeBridge.sync(live(), command.bincodeSerialize())) { "Sync command rejected" },
+    )
 
     /** The chat's changes since the last drain. */
     fun drain(chat: String): ChatPatch = ChatPatch.bincodeDeserialize(
@@ -79,6 +86,8 @@ internal object NativeBridge {
     @JvmStatic external fun create(host: HostBridge, config: ByteArray): Long
 
     @JvmStatic external fun dispatch(handle: Long, action: ByteArray): Boolean
+
+    @JvmStatic external fun sync(handle: Long, command: ByteArray): ByteArray?
 
     @JvmStatic external fun drain(handle: Long, chat: String): ByteArray?
 

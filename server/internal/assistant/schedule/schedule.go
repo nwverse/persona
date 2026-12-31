@@ -91,10 +91,12 @@ type Task struct {
 	PageHeader     string `json:"-"`
 	DirectionTodos string `json:"-"`
 	AgedDecisions  string `json:"-"`
-	// Owner marks a task created through a built-in module schedule slot. It is
-	// persisted for the reverse binding but never projected to clients, and
-	// generic task APIs cannot change the task or its owner.
-	Owner *taskOwner `json:"owner,omitempty"`
+	// Owner is the retained top-level owner marker of a legacy module schedule
+	// task. It is an opaque raw object (including events_from and any future
+	// fields) preserved byte-for-byte across load, save and ordinary list
+	// write-back; its non-nil presence is the only isolation predicate, and it
+	// is distinct from Script.Owner, the string approval identity.
+	Owner *json.RawMessage `json:"owner,omitempty"`
 
 	WorkoutID        string                     `json:"workout_id,omitempty"`
 	ID               string                     `json:"id"`
@@ -4175,7 +4177,7 @@ func (h scheduledRunTurnHost) Session(ctx context.Context, machine, sid string) 
 }
 
 func scheduledTurnWorking(row proto.Session) bool {
-	return !row.Starting && len(row.Queued) == 0 && (row.Status == proto.StatusWorking || row.State == proto.StateWorking && !row.BackgroundWorking)
+	return !row.Starting && !proto.HasQueuedInput(row) && (row.Status == proto.StatusWorking || row.State == proto.StateWorking && !row.BackgroundWorking)
 }
 
 func (h scheduledRunTurnHost) MidTurnTail(ctx context.Context, machine, sid string) ([]proto.Item, bool) {

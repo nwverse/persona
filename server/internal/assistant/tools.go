@@ -415,8 +415,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
+		// KB writes use the separate, more generous infoTagKBWriteBudget (#38389).
 		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
-			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagKBWriteBudget(ctx), !s.noInfoTag)
 			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
 			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text), tagErr)
 		})
@@ -1222,7 +1223,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", errors.New("invalid agent_start arguments; no agent was started")
 		}
-		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes)
+		grant, err := readAccess(s).Grant(ctx, s.canonical(machine), self, true, a.ReadScopes.Raw())
 		if err != nil {
 			return "", err
 		}
@@ -2178,7 +2179,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	asked := prompts.QuestionAskedLater{ID: ix.ID, Internal: cardpolicy.InternalQuestion(ix), Until: ix.ExpiresAt.In(s.location(ctx)).Format("01-02 15:04")}
 	asked.ScopeOmitted = asked.Internal && a.ScopeOmitted // the caller is told how it was read, and can say otherwise
-	if a.Wait != nil && !*a.Wait {
+	if a.Wait == proto.BoolFalse {
 		text, err := s.askLaterStart(ctx, ix)
 		if err == nil && asked.ScopeOmitted {
 			text = prompts.RenderQuestionAskedLater(asked)
