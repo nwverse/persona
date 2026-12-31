@@ -333,7 +333,9 @@ for (const how of ["its card, with all it asks (an older server)", "its card, wi
     await page.waitForTimeout(500);
     await expect(card).toContainText(TITLE);
     await count.hover();
-    await expect(page.locator("[data-sidebar-row-hover-card]")).toContainText(TITLE);
+    // only the bot's row speaks for the bot; a card and a refusal say it of this one chat
+    if (row) await expect(page.locator("[data-sidebar-row-hover-card]")).toContainText(TITLE);
+    else await expect(page.locator("[data-sidebar-row-hover-card]")).toContainText("Needs you");
     expect(await told(page)).toEqual([]);
     expect(await page.content()).not.toContain("Ask Mia first");
     await expect(card.getByRole("button", { name: /Roll back|Submit|Send/ })).toHaveCount(0);
@@ -359,6 +361,89 @@ for (const how of ["its card, with all it asks (an older server)", "its card, wi
     expect(posts).toEqual([]);
   });
 }
+
+// A rule can be about the folder that one chat works in alone: its card or a refusal says so, the bot's row does not. The samples are
+// what the server sends then (docs/web/web.md "Bots kept to Orca"): Orca itself has no such chat to show.
+for (const how of ["its card", "a refusal"] as const) {
+  test(`one chat that is kept to Orca by itself closes alone, told by ${how}, and opens with a list that has it`, async ({ openApp, page }) => {
+    refusals(page);
+    const h = hub(), posts: string[] = [], [studio, attic] = h.state.rows as [Json, Json], all = h.state.chats;
+    const pane = (id: string, sid: string) => ({ id, kind: "pane", target: { mid: "studio", sid } });
+    const split = JSON.stringify({ layout: { kind: "split", id: "r", direction: "horizontal", sizes: [50, 50], children: [pane("p1", "side"), pane("p2", "home")] }, focusedPaneId: "p1", activePreset: "cols-2" });
+    await openApp({ ...h.options, viewport: { width: 1500, height: 860 }, path: "/inbox", storage: { "persona.splitStage.v1": split } });
+    await page.goto(new URL("/split", page.url()).href);
+    const panes = page.locator("[data-split-pane]"), side = panes.first(), home = panes.last(), line = page.locator("[data-bot-question]").first(), row = page.locator("[data-sidebar-column] a:has([data-bot-avatar])").first();
+    await expect(said(page)).toHaveCount(2);
+    // a pane's box is folded until it is used
+    const box = async (pane: typeof side) => { const input = pane.locator("textarea[data-composer-input]"), bar = pane.locator("[data-composer-collapsed-bar]"); await expect(input.or(bar).first()).toBeVisible(); if (!(await input.isVisible())) await bar.click(); return input; };
+    await (await box(side)).fill("half a thought");
+    page.on("request", (r) => { if (r.method() !== "GET" && /\/(messages|chats|resolve)/.test(r.url())) posts.push(r.url()); });
+    h.state.refuse = /\/sessions\/studio\/side\//;
+    h.state.chats = all.filter((c) => c.session_id !== "side");
+    h.state.cards = [{ id: "i1", manager: "assistant", machine_id: "studio", session_id: "side", bot: { id: "b1", name: "Helper", home: false, blocked: true }, kind: "question", created_at: AT, terminal_only: true, answer_in: "orca", questions: [{ question: "Answer it in Orca, on the computer or in its phone app.", multi_select: false, options: [] }], resumable: true, agent: "claude", agent_label: "Claude", card: { card_class: "answer" } }];
+    if (how === "its card") h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
+    else h.state.send!({ type: "error", machine_id: "studio", session_id: "side", backlog: true, incomplete: true, code: "bot_blocked", retryable: false, delivered: "none", error: REFUSED.error });
+    await expect(side.locator("[data-bot-blocked]")).toContainText(TITLE);
+    await expect(side).toContainText("half a thought");
+    await expect(home).toContainText(SAID);
+    await expect(await box(home)).toBeEnabled();
+    await expect(line).toContainText("Open it in Orca"); // the row from before that is in the sidebar still
+    expect((await told(page)).filter((word) => word !== "Login page")).toEqual([]);
+    await row.hover(); // the bot itself is not blocked
+    await expect(page.locator("[data-sidebar-row-hover-card]")).toBeVisible();
+    await expect(page.locator("[data-sidebar-row-hover-card]")).not.toContainText(TITLE);
+    // the bot's row comes without the mark, and names its Home Chat; the list lacks the one chat
+    const now = (over: Json) => { h.state.rows = [{ ...studio, bot: { ...(studio.bot as Json), ask: undefined, waiting: [{ id: "q1", terminalOnly: true }], ...over } }, attic]; h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] }); h.push(); };
+    now({});
+    await page.waitForTimeout(2300); // a list reads once in two seconds at most
+    await expect(page.locator("[data-bot-blocked]")).toHaveCount(1);
+    await expect(home).toContainText(SAID);
+    expect(await told(page)).toEqual([]);
+    // then its bot is blocked as well, and is open again: the one chat still is not
+    now({ blocked: true, sessionId: undefined, chatsAvailable: undefined });
+    await expect(page.locator("[data-bot-blocked]")).toHaveCount(2);
+    now({});
+    await expect(home).toContainText(SAID);
+    await expect(side.locator("[data-bot-blocked]")).toContainText(TITLE);
+    await page.reload();
+    await expect(home).toContainText(SAID);
+    await expect(side.locator("[data-bot-blocked]")).toContainText("half a thought");
+    // a list has it again
+    h.state.refuse = undefined;
+    h.state.chats = all;
+    h.push();
+    await expect(said(page)).toHaveCount(2);
+    await expect(await box(side)).toHaveValue("half a thought");
+    expect(posts).toEqual([]);
+  });
+}
+
+test("a row by hand with the mark and no bot's id is shut by itself, and no chat with it", async ({ openApp, page }) => {
+  const h = hub(), hand = (bot?: Json): Json => ({ id: "bot_hand:endpoint", source: "bot_hand", sessionKey: "endpoint", accountId: "hand", provider: "bot", kind: "bot", title: "Site helper", canSend: !bot, unreadCount: 0, rankTimeMs: NOW - 30_000, previewText: "", ...(bot && { bot }) });
+  const base = h.options.api, own = h.state.rows;
+  let row = hand();
+  h.state.rows = [row, ...own];
+  const api: typeof base = (request) => (decodeURIComponent(request.path).startsWith("/agents/sessions/bot_hand:endpoint") ? { body: request.path.endsWith("/messages") ? { messages: [] } : { session: row } } : base(request));
+  await openApp({ ...h.options, api, viewport: SIZES[0][1], path: "/s/studio/side" });
+  await expect(main(page).getByText(SAID)).toBeVisible();
+  row = hand({ machineId: "studio", status: "idle", needsYou: 0, openItems: 0, blocked: true });
+  h.state.rows = [row, ...own];
+  h.state.send!({ type: "agents", session_ids: ["bot_hand:endpoint"] });
+  const link = page.locator("[data-sidebar-column] a").filter({ hasText: "Site helper" });
+  await expect(link).toBeVisible();
+  await page.waitForTimeout(2300);
+  await expect(notice(page)).toHaveCount(0); // whose chat it is, the row does not say
+  await expect(main(page).getByText(SAID)).toBeVisible();
+  await link.click();
+  await expect(notice(page)).toContainText(TITLE);
+  h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] }); // the bot's own row, which is open
+  await page.waitForTimeout(2300);
+  await expect(notice(page)).toContainText(TITLE);
+  row = hand();
+  h.state.rows = [row, ...own];
+  h.state.send!({ type: "agents", session_ids: ["bot_hand:endpoint"] });
+  await expect(notice(page)).toHaveCount(0);
+});
 
 test("a question without its words is not taken for one of a blocked bot, and its twin keeps its own", async ({ openApp, page }) => {
   const h = hub(), twin = { ...h.card, id: "i2", machine_id: "attic", session_id: "home", session_title: "Backups", questions: [{ question: "Keep the old backup?", header: "", multi_select: false, options: [{ label: "Keep it", description: "" }] }] };
