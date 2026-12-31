@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 
 import ratchet_base
@@ -173,6 +174,48 @@ def check_parity(root):
     return parity_failures({p: (root / p).read_text(encoding="utf-8") for p in sorted(parity_paths(root))})
 
 
+def ordinary_source_bytes(root, rel):
+    """Return file bytes only when rel is an ordinary non-symlink file inside root without symlink parents."""
+    if not rel or os.path.isabs(rel):
+        return None
+    current = root
+    info = None
+    for part in Path(rel).parts:
+        if part in ("", ".", ".."):
+            return None
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            return None
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return None
+    try:
+        return current.read_bytes()
+    except OSError:
+        return None
+
+
+def path_exists_or_symlink(root, rel):
+    """Return True when rel exists on disk or any component below root is a symbolic link."""
+    if not rel or os.path.isabs(rel):
+        return False
+    current = root
+    for part in Path(rel).parts:
+        if part in ("", ".", ".."):
+            return False
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            return True
+    return True
+
+
 def check(root, base_ref=None, update=False):
     baseline = parse_baseline((root / BASELINE_REL).read_text(encoding="utf-8"))
     catalog = slots.Catalog((root / slots.PATH).read_bytes())
@@ -190,19 +233,27 @@ def check(root, base_ref=None, update=False):
             moves = catalog.moves_from(original)
             paths = {path for pair in moves.items() for path in pair if slots.valid_source(path)}
             before = {path: text.encode() for path, text in base.texts(paths).items()}
-            after = {path: (root / path).read_bytes() for path in paths
-                     if (root / path).is_file() and (root / path).resolve() == root.resolve() / path}
+            after = {}
+            for path in paths:
+                data = ordinary_source_bytes(root, path)
+                if data is not None:
+                    after[path] = data
+                elif path in moves and path_exists_or_symlink(root, path):
+                    after[path] = b""
             # losses() proves a retirement by its source at the base and None here, as changed_ratchets.py gives it.
             retired = catalog.retirements_from(original)
             before.update({path: text.encode() for path, text in base.texts(retired).items()})
-            after.update({path: b"" if os.path.lexists(root / path) else None for path in retired})
+            after.update({path: b"" if path_exists_or_symlink(root, path) else None for path in retired})
             removed_paths = {entry[3] for entry in original.entries - catalog.entries
                              if len(entry) == 6 and entry[4] in slots.ROLES}
-            missing_snapshots = removed_paths - before.keys()
-            if missing_snapshots:
-                before.update({path: text.encode() for path, text in base.texts(missing_snapshots).items()})
-                after.update({path: (root / path).read_bytes() for path in missing_snapshots
-                              if (root / path).is_file() and (root / path).resolve() == root.resolve() / path})
+            missing_before = removed_paths - before.keys()
+            if missing_before:
+                before.update({path: text.encode() for path, text in base.texts(missing_before).items()})
+            missing_after = removed_paths - after.keys()
+            for path in missing_after:
+                data = ordinary_source_bytes(root, path)
+                if data is not None:
+                    after[path] = data
             problems.extend(original.losses(catalog, before=before, after=after))
         if BASELINE_REL in previous:
             problems.extend(baseline_raises(parse_baseline(previous[BASELINE_REL]), baseline))

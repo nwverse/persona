@@ -796,11 +796,29 @@ def ui_governance_failures(change):
                 changed.update(ui_merged(change, sorted(retired_paths)))
             removed_paths = {entry[3] for entry in catalogs[0].entries - catalogs[1].entries
                              if len(entry) == 6 and entry[4] in slots.ROLES}
-            missing_snapshots = removed_paths - before.keys()
-            if missing_snapshots:
-                before.update(change.repo.blobs(change.base, sorted(missing_snapshots)))
-                changed.update(ui_merged(change, sorted(missing_snapshots)))
-            failures.extend(catalogs[0].losses(catalogs[1], before=before, after=changed))
+            missing_before = removed_paths - before.keys()
+            if missing_before:
+                before.update(change.repo.blobs(change.base, sorted(missing_before)))
+            missing_after = removed_paths - changed.keys()
+            if missing_after:
+                changed.update(ui_merged(change, sorted(missing_after)))
+            loss_before = {
+                path: (b"" if (change.base, path) in change.repo.symlinks else data)
+                for path, data in before.items()
+            }
+            loss_after = {
+                path: (
+                    b""
+                    if data is not None and (
+                        (change.head, path) in change.repo.symlinks
+                        or (path in change.moved_on and path not in touched
+                            and (change.base, path) in change.repo.symlinks)
+                    )
+                    else data
+                )
+                for path, data in changed.items()
+            }
+            failures.extend(catalogs[0].losses(catalogs[1], before=loss_before, after=loss_after))
             failures.extend(ui_move_failures(change, moves, owners))
             if moves and failures:
                 return failures, notes

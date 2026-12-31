@@ -123,7 +123,7 @@ class MergeBase:
                     continue
                 meta, _, name = record.partition("\t")
                 fields = meta.split()  # mode, type, object id
-                if len(fields) == 3 and fields[1] == "blob":
+                if len(fields) == 3 and fields[0] in ("100644", "100755") and fields[1] == "blob":
                     oids[name] = fields[2]
         if not oids:
             return {}

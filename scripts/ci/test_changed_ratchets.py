@@ -2346,6 +2346,65 @@ class CoreUIGovernanceTests(CommandCase):
         self.commit("Remove the catalog")
         self.assertIn("cannot remove", self.ui()[2])
 
+    def test_stale_slot_cleanup_rejects_missing_and_symlink_sources(self):
+        path = "apple/PersonaWatch/Tools.swift"
+        real = "apple/PersonaWatch/RealTools.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"builders": ["liveTool", "goneTool"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(real, "struct OtherView {}\n"),
+            self.write(path, "struct Tools { func liveTool() {} }\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+
+        # Ordinary files on both sides: stale name cleanup passes.
+        updated = json.loads(json.dumps(base_catalog))
+        updated["slots"][-1]["binding"][path]["builders"] = ["liveTool"]
+        self.write(slots.PATH, json.dumps(updated))
+        self.commit("Drop stale tool symbol")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        # Dropping a live name is refused.
+        live_dropped = json.loads(json.dumps(base_catalog))
+        live_dropped["slots"][-1]["binding"][path]["builders"] = ["goneTool"]
+        self.write(slots.PATH, json.dumps(live_dropped))
+        self.commit("Drop live tool symbol")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("liveTool", error)
+
+        # Missing file at head cannot prove a symbol is stale.
+        self.write(slots.PATH, json.dumps(updated))
+        (self.repo / path).unlink()
+        self.commit("Delete tool host while dropping stale symbol")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("missing or empty slot source", error)
+
+        # Dropping the entire row when head is a symlink (git 120000) cannot prove staleness.
+        dropped = json.loads(json.dumps(base_catalog))
+        dropped["slots"] = [s for s in dropped["slots"] if path not in s.get("binding", {})]
+        self.write(slots.PATH, json.dumps(dropped))
+        (self.repo / path).symlink_to("RealTools.swift")
+        self.commit("Replace tool host with symlink while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Symlink at both base and head (git 120000) must not prove staleness either.
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            (self.repo / path).symlink_to("RealTools.swift"),
+        ))
+        self.git("merge", "-q", "-X", "theirs", "main")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
     def test_native_parse_errors_and_host_conflicts_require_retry(self):
         self.write(native.INDEX, '@Builder phoneHeader() {')
         self.commit("Unbalanced native host")
