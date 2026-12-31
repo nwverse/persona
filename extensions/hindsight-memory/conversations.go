@@ -215,12 +215,3 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}()
 	return ch
 }
-
-func conversationResults(ctx context.Context, ch <-chan []labeledEntry) []labeledEntry {
-	select {
-	case rows := <-ch:
-		return rows
-	case <-ctx.Done():
-		return nil
-	}
-}

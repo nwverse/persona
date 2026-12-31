@@ -178,11 +178,40 @@ func TestConversationByteCursor(t *testing.T) {
 }
 
 func TestConversationDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
-	defer cancel()
-	<-ctx.Done()
-	if len(conversationResults(ctx, make(chan []labeledEntry))) > 0 {
-		t.Fatal("late rows")
+	f, e := newFake(t)
+	e.mu = &sync.RWMutex{}
+	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
+	p := entriesV2Params("", []string{"atlas"}, "question")
+	p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
+	release := make(chan struct{})
+	defer close(release)
+	started := make(chan struct{})
+	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) {
+		close(started)
+		<-release
+		return nil, nil
+	}}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.handleMemory(t.Context(), "entries", raw)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-started:
+		default:
+			t.Fatal("conversation lookup never started")
+		}
+	case <-time.After(entriesInteractiveTimeout):
+		t.Fatal("blocked conversation lookup exceeded the read deadline")
 	}
 }
 

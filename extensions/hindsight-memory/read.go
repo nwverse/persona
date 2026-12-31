@@ -749,7 +749,10 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	entries := []wire.MemoryEntry{}
 	var labels []entryLabels
 	if extra != nil {
-		res.response.extra = conversationResults(extraCtx, extra)
+		select {
+		case res.response.extra = <-extra:
+		case <-extraCtx.Done():
+		}
 	}
 	for _, row := range res.response.extra {
 		entries = append(entries, row.MemoryEntry)
