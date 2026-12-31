@@ -561,7 +561,7 @@ for (const [size, viewport, theme] of SIZES) {
   });
 
   // The row of the asking chat was read as the rule was set, and says hidden. The card without the mark comes first, the list much later.
-  for (const after of ["nothing hides it", "a rule still hides its folder"] as const) test(`the Inbox counts a card through the end of the block, when ${after} (${size})`, async ({ openApp, page }) => {
+  for (const after of ["nothing hides it", "a rule still hides its folder", "a rule hides its folder from then on"] as const) test(`the Inbox counts a card through the end of the block, when ${after} (${size})`, async ({ openApp, page }) => {
     const h = hub(), hides = after !== "nothing hides it", posts: string[] = [], side = h.state.chats[1], open = h.card;
     const ordinary = (sid: string, over: Json = {}): Json => ({ ...h.card, id: `i-${sid}`, session_id: sid, session_title: `Chat ${sid}`, bot: undefined, questions: [{ question: `Ready with ${sid}?`, header: "", multi_select: false, options: [{ label: "Yes", description: "" }] }], ...over });
     const row = (sid: string, over: Json = {}): Json => ({ ...side, session_id: sid, title: `Chat ${sid}`, bot: undefined, ...over });
@@ -595,7 +595,7 @@ for (const [size, viewport, theme] of SIZES) {
     await expect(rows).toHaveCount(5);
     h.block();
     h.state.cards = [h.state.cards[0], ...four.map((sid) => ordinary(sid)), ordinary("away"), ordinary("own"), ordinary("one", { id: "i-copy", mirror_of: "i-one" })];
-    exact = [{ ...side, hidden_by_directory: true }, ...hidden];
+    exact = after.endsWith("from then on") ? hidden : [{ ...side, hidden_by_directory: true }, ...hidden]; // or no row at all, which says as little
     listed = listed.slice(1);
     h.state.send!({ type: "interaction", interaction: h.state.cards[0] });
     h.state.send!({ type: "agents", session_ids: ["bot_studio:endpoint"] });
@@ -617,7 +617,7 @@ for (const [size, viewport, theme] of SIZES) {
     }, [ASK, "Login page"]);
     h.lift();
     h.state.rows = [{ ...h.state.rows[0], bot: { ...(h.state.rows[0].bot as Json), status: "needs_you", needsYou: 1, openItems: 1, waiting: [{ id: "q1", terminalOnly: true }] } }, h.state.rows[1]];
-    if (!hides) exact = hidden; // the hub has no row of it for the first moment, and sends the card again with that
+    exact = hides ? [{ ...side, hidden_by_directory: true }, ...hidden] : hidden; // the hub has no row of it for the first moment, and sends the card again with that
     asked.length = 0;
     h.state.cards = [open, ...h.state.cards.slice(1)];
     h.state.send!({ type: "interaction", interaction: open });

@@ -11,7 +11,8 @@ import { api, enc, onCredentialChange } from "./api";
 import { again, botNews, bots, chatOfCard, closedCards, hearBotNews, keptBot, restoreShut, saidOf, shut, shutChanged, shutKey, waits, type BotNews } from "./bot-shut";
 import { removeStoredValue, storeValue } from "./compatibility";
 import { SESSIONS_LOOKUP_FEATURE } from "./runtime-list";
-import { changeInteraction, getSession, getState, interactionByID, lastCardRow, listenedChats, readCardRow, refresh } from "./store";
+import { SESSIONS_LIST_FEATURE } from "./session-list";
+import { changeInteraction, getSession, getState, interactionByID, listenedChats, readCardRow, refresh } from "./store";
 import type { Interaction } from "./types";
 
 /** Shut chats a list had again, without the mark, while their bot's row still had it: they open with the bot. */
@@ -73,8 +74,8 @@ function closeCards(of: (ix: Interaction) => boolean) {
     changeInteraction(ix.id, { ...ix, bot: keptBot(ix) });
   }
 }
-/** Whether the hub answers for the row of one chat. */
-const answersForOne = () => getState().features.includes(SESSIONS_LOOKUP_FEATURE);
+/** Whether the hub answers for the row of one chat, beside a list with pages. */
+const answersForOne = () => [SESSIONS_LIST_FEATURE, SESSIONS_LOOKUP_FEATURE].every((feature) => getState().features.includes(feature));
 /** The chats whose row was asked for, as a card of theirs is closed here and their bot is open again. */
 const asked = new Set<string>();
 /** Such a chat waits for a row of its own. No page of the list may have it, and where it is not open nobody else asks (BlockedBot). */
@@ -106,14 +107,16 @@ function reopenCards() {
 }
 /** For so many changes of the list at most: then it goes by the row there is, as any card. */
 const CHANGES = 3;
-/** The hub's open copy of a card comes while the last row of its chat says hidden. That row was read in the block, whose rule has it
- *  say so (lib/store.ts cardSessionRow): only the next one says whether a rule hides the folder as well. Until then the card stays as
- *  it is, counted and without a word: opened it would leave the lists and come back, or show what is hidden. The hub has no row for
- *  the first moment, so none is no answer: it is read again when the card comes once more, and with each change of the list. */
+/** The hub's open copy of a closed card comes before any list has its chat again. What this page has of that chat is from the block,
+ *  whose rule can have it say hidden (lib/store.ts cardSessionRow), or have no row at all: only the next one says whether a rule hides
+ *  the folder as well. Until then the card stays as it is, counted and without a word: opened at once it would leave the lists and come
+ *  back, or show what is hidden. The hub has no row for the first moment, so none is no answer: it is read again when the card comes
+ *  once more, and with each change of the list. */
 async function settle(ix: Interaction) {
   const mine = seen, row = await readCardRow(ix.machine_id, ix.session_id);
   if (row && mine === seen && waits.get(ix.id)) settled(ix.id);
 }
+/** The waiting cards are read, and not what came before: that can be a copy from before the block, in an answer that was late. */
 function settled(id: string) {
   waits.set(id, 0);
   closedCards.delete(id);
@@ -217,8 +220,7 @@ function noteCards(cards: readonly Interaction[]) {
       waits.delete(id);
       changed = closeChat(mid, sid, bot.id) || changed;
     } else if (bot && !waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne()) {
-      const row = lastCardRow(mid, sid);
-      if (row?.hidden_by_directory && !row.session_hidden) waits.set(id, CHANGES);
+      if (!getState().sessionSummaries.some((s) => s.session_id === sid && s.machine_id === mid)) waits.set(id, CHANGES);
     }
     if (waits.get(id)) void settle(ix);
   }

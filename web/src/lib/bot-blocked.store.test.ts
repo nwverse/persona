@@ -410,6 +410,28 @@ describe("the end of a block, with the row of the chat from before", () => {
     expect([await listed(), reads]).toEqual([[], 0]);
   });
 
+  // what the server said of the chat in the block was that it has no such row: that is no word on a rule that hides either
+  it("takes it away without a word also when the block left no row of its chat", async () => {
+    exact = async () => rowsOf();
+    push({ type: "interaction", interaction: { ...blocked, id: "ix 3", session_id: "far" } });
+    await wait();
+    const far = { ...card, id: "ix 3", session_id: "far" };
+    pending = [blocked, far];
+    exact = async () => rowsOf(chat("far", { hidden_by_directory: true }));
+    push({ type: "interaction", interaction: far });
+    expect(JSON.stringify(getState().interactions)).not.toContain("Which one?");
+    await wait();
+    expect(await listed()).toEqual([card.id]);
+  });
+
+  it("hears no copy of the card from before the block, in an answer that is late", async () => {
+    pending = [blocked];
+    exact = async () => rowsOf(old());
+    botNews({ cards: [card] });
+    await wait();
+    expect([await listed(), says()]).toEqual([[card.id], false]);
+  });
+
   it("opens with a list that has the chat", async () => {
     exact = async () => rowsOf();
     await lift();
