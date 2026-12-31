@@ -72,6 +72,21 @@ class OrcaOnlyContractTest {
             JsonCodec.decodeFromString<Interaction>(json.replace(""","blocked":true""", "").replace(""""terminal_only":true,""", "")).summary)
     }
 
+    /** A hub that sends no content for such a card and an older one that does: the same card here. It is the mark that says it, never what is missing. */
+    @Test fun aCardWithoutItsContentIsTheSameAsOneWithIt() {
+        val who = """"id":"ix-1","machine_id":"m1","session_id":"side1","kind":"question","created_at":"2030-01-01T00:00:00Z","manager":"main""""
+        val content = ""","session_title":"SECRET","cwd":"/SECRET","summary":"SECRET","questions":[{"question":"SECRET","options":[{"label":"SECRET"}]}]"""
+        fun bot(more: String) = ""","bot":{"id":"b-1","name":"Helper","home":false$more}"""
+        val mark = ""","terminal_only":true,"answer_in":"orca"""" + bot(""","blocked":true""")
+        val bare = JsonCodec.decodeFromString<Interaction>("{$who$mark}")
+        assertEquals(bare, JsonCodec.decodeFromString<Interaction>("{$who$content$mark}"))
+        assertEquals("and as one that was here before the block", bare, JsonCodec.decodeFromString<Interaction>("{$who$content${bot("")}}").inOrcaOnly())
+        assertTrue(bare.isInOrcaOnly && bare.isTerminalOnly)
+        assertEquals("Helper", bare.agentDisplayName)
+        assertFalse("nothing in it and no mark", JsonCodec.decodeFromString<Interaction>("{$who${bot("")}}").isInOrcaOnly)
+        assertFalse("answered elsewhere, but no mark", JsonCodec.decodeFromString<Interaction>("""{$who,"terminal_only":true,"answer_in":"orca"${bot("")}}""").isInOrcaOnly)
+    }
+
     @Test fun aMarkedSessionStaysInTheListWithoutItsWords() {
         val session = JsonCodec.decodeFromString<Session>("""{"machine_id":"m1","session_id":"home1","title":"SECRET","status":"blocked","state":"needs_you","last_text":"SECRET",
             "asks":"SECRET","activity":"SECRET","queued":["SECRET"],"can_fork":true,"pending_interactions":1,"bot":{"id":"b-1","name":"Helper","home":true,"blocked":true}}""")

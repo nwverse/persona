@@ -176,6 +176,20 @@ class OrcaOnlyBookTest {
         }
     }
 
+    /** A bot that is found and entered by hand as well has two rows, and for a moment only one of them says it. */
+    @Test fun oneOfTwoRowsThatSaysItIsEnough() {
+        val byHand = row(blocked = true).copy(id = "by-hand")
+        for (answer in listOf(listOf(byHand, row(blocked = false, chat = "home")), listOf(row(blocked = false, chat = "home"), byHand))) {
+            val book = book()
+            book.read(answer, book.ask())
+            assertEquals(setOf(helper) to setOf(home, side), book.state.bots to book.state.chats)
+            book.read(listOf(row(blocked = true)), book.ask(), setOf("by-hand"))
+            assertEquals("the other row still says it", setOf(helper), book.state.bots)
+            book.read(listOf(row(blocked = false, chat = "home")), book.ask(), setOf("by-hand"))
+            assertTrue(book.state.isEmpty)
+        }
+    }
+
     /**
      * A hub that blocks and unblocks two bots at random. Its pushes come in order, its answers whenever they do, each as the
      * hub was at some moment between question and answer. Whatever overtook what: after the hub's last words both agree.

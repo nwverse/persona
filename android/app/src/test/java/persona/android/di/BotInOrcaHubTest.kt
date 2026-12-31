@@ -43,6 +43,7 @@ import persona.android.PersonaApp
 import persona.core.contracts.BotInOrcaException
 import persona.core.contracts.BotRef
 import persona.core.contracts.GroupKeys
+import persona.core.contracts.Interaction
 import persona.core.contracts.OrcaOnly
 import persona.core.contracts.Resolution
 import persona.core.contracts.Session
@@ -51,6 +52,7 @@ import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBots
 import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.api.InteractionCenter
+import persona.core.contracts.inOrcaOnly
 import persona.core.contracts.isInOrcaOnly
 import persona.core.data.HubCredentials
 import persona.core.data.HubDataStore
@@ -105,6 +107,8 @@ class BotInOrcaHubTest {
         @Volatile var asks = true
         /** The user took the bot off the list: its row is there by its id alone. */
         @Volatile var off = false
+        /** The hub sends no content for a card while its bot is blocked; one before #51007 does. */
+        @Volatile var bare = false
         /** Reading the chat fails for a reason of its own. */
         @Volatile var broken = false
         val asked = CopyOnWriteArrayList<String>()
@@ -115,8 +119,8 @@ class BotInOrcaHubTest {
         fun row(word: String) = """{"machine_id":"studio","session_id":"home","title":"$word title","status":"idle","state":"unread","last_text":"$word words","asks":"$word ask",
             "failure_reason":"$word failure","turn_error":"$word error","start_error":"$word start","activity":"$word step","pending_interactions":1,"updated_at":"2030-01-01T00:00:00Z",
             "work":{"phase":"blocked","on":"user","needs_you":1,"line":"$word line","closeout":{"summary":"$word closeout"}},"undelivered":[{"id":"u-1","text":"$word held"}],"bot":$bot}"""
-        val card get() = """{"id":"ix-1","machine_id":"studio","session_id":"home","kind":"question","created_at":"2030-01-01T00:00:00Z","summary":"Which color?",
-            "questions":[{"question":"Which color?","options":[{"label":"Blue"}]}]${if (blocked) ""","terminal_only":true,"answer_in":"orca"""" else ""},"bot":$bot}"""
+        val card get() = """{"id":"ix-1","machine_id":"studio","session_id":"home","kind":"question","created_at":"2030-01-01T00:00:00Z"${if (blocked && bare) "" else ""","summary":"Which color?",
+            "questions":[{"question":"Which color?","options":[{"label":"Blue"}]}]"""}${if (blocked) ""","terminal_only":true,"answer_in":"orca"""" else ""},"bot":$bot}"""
         private val row get() = (marked ?: blocked).let { blocked -> """{"id":"bot_a:endpoint","title":"Helper","rankTimeMs":5,${if (blocked) "" else """"previewText":"Newest words","""}"bot":{"botId":"b-1","machineId":"studio",
             "status":"needs_you","needsYou":1${if (far && !blocked) ""","chatsAvailable":true""" else ""}${if (blocked) ""","blocked":true,"waiting":[{"id":"q1","terminalOnly":true}]""" else ""","sessionId":"home","waiting":[{"id":"q1","sessionId":"home","ask":"Which color?"}]"""}}}""" }
         fun restart() = sockets.toList().forEach { sockets -= it; it.close(1001, "restarting") }
@@ -127,7 +131,7 @@ class BotInOrcaHubTest {
             dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.requestUrl!!.encodedPath
-                    if ("/sessions/studio/" in path || "/interactions/" in path) asked += "${request.method} $path"
+                    if ("/sessions/studio/" in path || "/interactions" in path) asked += "${request.method} $path"
                     if (far && request.requestUrl!!.queryParameter("session_id") == "far")
                         return json("""{"sessions":[{"machine_id":"studio","session_id":"far","title":"Handover list","status":"idle","state":"idle","bot":{"id":"b-1","name":"Helper"}}]}""")
                     return when (path) {
@@ -324,6 +328,45 @@ class BotInOrcaHubTest {
         until("the block, by the frame alone") { bots.orcaOnly.first() == held }
         until("the open chat shows nothing") { seen.last() == "" }
         assertEquals("the other hub's is another chat", "Which color?", card(mine)?.summary)
+    }
+
+    /** Only that the bot waits and how much is left of a card, in the place of the one that is there, over a lost connection too. */
+    @Test fun aCardWithoutItsContentTakesThePlaceOfTheOneThatIsThere() = phone {
+        val before = interactions.pending.value
+        val open = card(theirs)!!
+        val seen = CopyOnWriteArrayList<List<Interaction>>()
+        val watching = CoroutineScope(Dispatchers.IO).launch { interactions.pending.collect(seen::add) }
+        try {
+            work.bare = true
+            work.blocked = true
+            work.push("""{"type":"interaction","interaction":${work.card}}""")
+            until("it is to read only") { card(theirs) == open.inOrcaOnly() }
+            work.push("""{"type":"agents","session_ids":["bot_a:endpoint"]}""")
+            until("its row says it as well") { row().blocked }
+            assertEquals("each where it was", before.map { it.id to it.createdAt }, interactions.pending.value.map { it.id to it.createdAt })
+            val from = seen.size
+            work.restart()
+            until("it is asked for again") { work.asked.count { it == "GET /api/v1/interactions" } > 1 }
+            until("both are there") { card(theirs) != null && card(mine) != null }
+            delay(300)
+            // One that an older hub, or an answer that is late, still sends with everything in it.
+            work.bare = false
+            work.push("""{"type":"interaction","interaction":${work.card}}""")
+            delay(300)
+            assertEquals(open.inOrcaOnly(), card(theirs))
+            assertFalse("no word of it in between", seen.drop(from).flatten().any { it.sessionKey == theirs && "Which color?" in it.toString() })
+            assertTrue("never twice", seen.all { list -> list.count { it.sessionKey == theirs } <= 1 })
+            assertEquals("it counts as it did", 1 to true, row().let { it.needsYou to it.waitsForYou })
+            val scope = stacks.of(theirs.machineId)!!.data.scope.path
+            until("nor on the disk") { app.noBackupFilesDir.walk().filter { it.isFile && scope in it.path }.none { "Which color?" in it.readText() } }
+            assertEquals("Which color?", card(mine)?.summary)
+            work.blocked = false
+            work.push("""{"type":"interaction","interaction":${work.card}}""")
+            work.push("""{"type":"agents","session_ids":["bot_a:endpoint"]}""")
+            until("the same card, open") { card(theirs) == open }
+            delay(200)
+            assertEquals("nobody answered it", 0, work.posted("interactions/ix-1/resolve"))
+        } finally { watching.cancel() }
     }
 
     // The chat stays in the list, since a refusal, a card, a frame or the bot's row are often first. Whichever says it, no list and no

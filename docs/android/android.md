@@ -695,7 +695,8 @@ offers nothing that would be refused.
   Orca. The draft and the messages that did not go can be read and copied. `HubChatRepository` stops following the chat at once and
   gives out none of what it has; what is on the disk stays. The page follows the bots, so it opens again by itself, with its draft.
 - **Cards** stay with their id, place and count, to read only and without what they ask (`Interaction.inOrcaOnly`, made from the few fields
-  that say which card it is, so a new field stays out by itself). `HubInteractionCenter` refuses every answer before it is sent, however
+  that say which card it is, so a new field stays out by itself). The owner decided that only the hint that the bot waits and the count
+  remain, so a hub may send such a card without its content: it is the same card here as one with it. The mark says it, never what is missing. `HubInteractionCenter` refuses every answer before it is sent, however
   old the screen it was given on. A refused answer is no answer. The hub's next word on a card opens it again, not the bot's row.
   A hub or a computer that starts again meanwhile does not put the card up any more, also not after the block: it goes with the next list and
   is never brought back from what the phone kept, and nothing calls it answered. The bot's row still counts it.

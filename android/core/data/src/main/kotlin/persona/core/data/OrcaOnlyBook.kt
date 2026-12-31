@@ -101,7 +101,8 @@ internal class OrcaOnlyBook(kept: Kept = Kept()) {
             if (blocked) holdBot(ref) else letGo(ref)
         }
         for (id in others) rows[id]?.let { word(it, blocked = false) }
-        for (row in answer) {
+        // A bot can have two rows, one found and one entered by hand, which change one after the other: blocked is the last word of an answer.
+        for (row in answer.sortedBy(AgentBot::blocked)) {
             val ref = row.ref ?: continue
             word(ref, row.blocked)
             if (row.blocked && ref in bots) rows[row.id] = ref
