@@ -645,6 +645,7 @@ class PullRequestBaseTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), extra_commits[-1])
             self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: pruned ", res.stderr)
             self.assertFalse((mirror_alt_clone / ".git/shallow").exists())
             self.assertEqual(
                 set(subprocess.check_output(
@@ -670,12 +671,32 @@ class PullRequestBaseTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), extra_commits[-1])
             self.assertEqual(res.stderr.count("From "), 0, res.stderr)
+            self.assertIn("paths: fetched ", res.stderr)
             self.assertEqual(
                 set(subprocess.check_output(
                     ["git", "-C", str(fallback_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
                 ).split()),
                 {old_merge, vp1, vp0},
             )
+
+    def test_local_mirror_git_helpers_pass_safe_directory_for_cross_uid_runner_mirrors(self):
+        mirror = Path("/var/cache/persona-git/persona.git")
+        cmd = paths._mirror_git_cmd(mirror, "cat-file", "-e", "abc^{commit}")
+        self.assertEqual(cmd[0], "git")
+        self.assertIn(f"safe.directory={mirror}", cmd)
+        self.assertEqual(cmd[-5:], ["-C", str(mirror), "cat-file", "-e", "abc^{commit}"])
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "foo", "GIT_CONFIG_VALUE_0": "bar"}, clear=False):
+            env = paths._env_with_safe_directory(mirror)
+        self.assertEqual(env["GIT_CONFIG_KEY_0"], "foo")
+        self.assertEqual(env["GIT_CONFIG_VALUE_0"], "bar")
+        self.assertEqual(env["GIT_CONFIG_KEY_1"], "safe.directory")
+        self.assertEqual(env["GIT_CONFIG_VALUE_1"], str(mirror))
+        self.assertGreaterEqual(int(env["GIT_CONFIG_COUNT"]), 2)
+
+        # Fail closed when probing a mirror fails (e.g. permission or git error).
+        with mock.patch.object(paths.subprocess, "run", return_value=subprocess.CompletedProcess([], 128, "", "dubious")):
+            self.assertTrue(paths._is_shallow_repo(mirror))
 
 
 class ManualWorkflowTests(unittest.TestCase):
