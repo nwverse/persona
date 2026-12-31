@@ -92,7 +92,7 @@ func (s *Component) PutItems(ctx context.Context, p assistantwire.KBItemsPutPara
 	if err != nil {
 		return assistantwire.KBItemsPutResult{}, kbError(err)
 	}
-	return assistantwire.KBItemsPutResult{Written: res.Written, Updated: res.Updated, Skipped: res.Skipped}, nil
+	return res, nil
 }
 
 func (s *Component) archiveWritePolicy(ctx context.Context, source string, expected *assistantwire.PolicyEpoch) (context.Context, error) {

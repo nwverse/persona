@@ -64,7 +64,7 @@ func TestKBItemsPutGatesAndOwnership(t *testing.T) {
 		if err != nil {
 			t.Fatalf("items.put: %v", err)
 		}
-		if res != (serve.ItemsPutResult{Written: 2, Updated: 1, Skipped: 1}) {
+		if res.Written != 2 || res.Updated != 1 || res.Skipped != 1 || len(res.Conflicts) != 0 || len(res.Rejected) != 0 {
 			t.Fatalf("ack = %+v", res)
 		}
 		got := a.got(assistantwire.MethodKBItemsPut)

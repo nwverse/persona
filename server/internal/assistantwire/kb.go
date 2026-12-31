@@ -35,7 +35,7 @@ const (
 	ConnectorsArchiveMedia = "connectors.archive_media"
 	// ConnectorsItems: {id} → {items: [kbwire.Item]}: a connector's documents, meetings and events (connector.Items).
 	ConnectorsItems = "connectors.items"
-	// ConnectorsDocTitle: {id, url} → {title}: a document's title ("" when the connector cannot tell).
+	// ConnectorsDocTitle: {id, url, account?} → {title}: a document's title ("" when the connector cannot tell).
 	ConnectorsDocTitle = "connectors.doc_title"
 
 	// Importing older history (connector.History; docs/protocol/connector-protocol.md "History"), read-only, for a
@@ -372,12 +372,9 @@ type KBItemsPutParams struct {
 	Items       []kbwire.Item `json:"items"`
 }
 
-// KBItemsPutResult is kb.items_put's durable acknowledgment: the unified ingestion core's counts.
-type KBItemsPutResult struct {
-	Written int `json:"written"`
-	Updated int `json:"updated"`
-	Skipped int `json:"skipped"`
-}
+// KBItemsPutResult is kb.items_put's durable acknowledgment. It is the shared item-write shape so per-entry
+// conflicts reach the connector unchanged.
+type KBItemsPutResult = kbwire.ItemsWriteAck
 
 // KBChatInboxItem is an Inbox item as a knowledge base chat's page lists it (GET /api/v1/kb/chats/{id}, "inbox"):
 // what its row draws, and messages, the rows of the page's recent messages (detail.recent) it holds, each with its day

@@ -23,20 +23,18 @@ import (
 // ItemSource is defined in the contract package kbwire; the old name stays.
 type ItemSource = kbwire.ItemSource
 
-// ingestItemsResult is what one shared item ingestion batch did. It stays unexported: the exported Engine.IngestItems
-// returns it to the assistant knowledge component, which maps the counts onto its own bus result; the package's
-// shrink-only app-exported-record baseline counts exported record types.
-type ingestItemsResult struct {
-	Written int // new items stored
-	Updated int // existing items changed and rewritten
-	Skipped int // items not written: idempotent unchanged, a selection/ownership gate, a stale revision or an expired document
-}
+// ingestItemsResult is the shared acknowledgement shape: written, updated and skipped counts plus per-entry
+// permanent source-isolation conflicts. The exported wire type lives in kbwire so every connector surface exposes
+// exactly the same fields.
+type ingestItemsResult = kbwire.ItemsWriteAck
 
 // IngestItems is the single ingestion core for every connector item. The items.list pull (CollectItems) fetches the
 // batch through the connector's ItemSource and the connector.items.put push hands the batch straight in; both call
 // this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
 // atomic writes have one implementation and cannot diverge between push and pull.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	e.ingestWrites.Lock()
+	defer e.ingestWrites.Unlock()
 	var result ingestItemsResult
 	err := memorypurge.CommitWork(ctx, func() error {
 		var err error
@@ -53,18 +51,35 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 	var res ingestItemsResult
 	now := time.Now().UTC()
 	sel, ret := e.selection(), e.Retention()
-	var aligned itemTokens // built once, on the first item with a canonical key that has no stored copy under its ID
-	for _, w := range items {
+	var aligned itemTokens // built once per kind on the first item that can name a stored record
+	for index, w := range items {
 		it := ItemFromWire(w)
 		it.Source = source
-		old, ok := e.Store.Item(it.Kind, it.ID)
-		if it.CanonicalKey != "" {
+		old, directOK := e.Store.Item(it.Kind, it.ID)
+		ok := directOK
+		aliasTarget := false
+		hasLookupNames := it.CanonicalKey != "" || len(it.Aliases) > 0 || it.URL != ""
+		if !ok && hasLookupNames {
+			// Resolve aliases, canonical-key tokens and links for every request, including one without kid.
+			old, ok = aligned.find(e.Store, &it)
+			aliasTarget = ok
+		}
+		completion := ""
+		if ok || hasLookupNames {
+			var conflict *kbwire.ItemConflict
+			old, completion, conflict = e.admitItemWrite(&aligned, old, &it, source)
+			if conflict != nil {
+				rejectItemWrite(&res, index, conflict)
+				continue
+			}
+			if old != nil && !directOK {
+				ok, aliasTarget = true, true
+			}
+		}
+		if it.CanonicalKey != "" || aliasTarget {
 			// The same content from several sources (the Lark user sync's bindings, the Lark gateway): one item, kept
 			// under the ID and owner it was first stored with (items_canonical.go).
-			if !ok {
-				old, ok = aligned.find(e.Store, &it)
-			}
-			if it.Kind == KindDoc && sel != nil {
+			if it.CanonicalKey != "" && it.Kind == KindDoc && sel != nil {
 				if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read {
 					res.Skipped++
 					continue
@@ -80,7 +95,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				}
 			}
 			if ok {
-				merged, err := e.mergeCanonical(old, &it, source)
+				merged, err := e.mergeCanonical(old, &it, source, completion)
 				if err != nil {
 					return res, err
 				}
@@ -122,11 +137,11 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// An ID alone cannot identify an owner: legacy or colliding items stay
 			// with their original source unless a stored chat proves ownership.
 			owner := e.itemSource(old)
-			if owner != source {
+			if owner != source && !larkLikeSource(source) {
 				res.Skipped++
 				continue
 			}
-			if itemIsHollow(old) && itemIsHollow(&it) {
+			if completion == "" && itemIsHollow(old) && itemIsHollow(&it) {
 				// A canonical record may already list this stub's ID as an alias (the reverse arrival order).
 				// Merge into that survivor instead of updating the hollow file, then deleting it.
 				if canonical, found := aligned.findCanonical(e.Store, &it); found && canonical.ID != old.ID {
@@ -147,7 +162,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			}
 			// A source that sends no revisions (revision 0) still delivers full snapshots: changed event end,
 			// link or calendar metadata must reach the stored item, not be skipped as unchanged.
-			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) &&
+			if completion == "" && !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) &&
 				old.EndAt.Equal(it.EndAt) && old.URL == it.URL && old.Where == it.Where {
 				signals := kbwire.CanonicalSignals(it.Signals)
 				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) { // canonical: a reordering is no change
@@ -165,7 +180,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				}
 				continue
 			}
-			if it.Revision < old.Revision {
+			if it.Revision < old.Revision && completion == "" {
 				// An older revision arrived late: what is stored stays (a source that sends no revisions sends 0 for
 				// every item, so this never holds for it).
 				res.Skipped++
@@ -313,6 +328,10 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 		if !docTitleNeedsFill(it) || strings.TrimSpace(it.URL) == "" || e.itemSource(it) != source {
 			continue
 		}
+		if _, send := e.docTitleLookupAccount(it, source); !send {
+			// An ambiguous or self-only provenance must not produce an accountless lookup broadcast.
+			continue
+		}
 		if sel != nil {
 			if x := sel.Item(source, ItemDoc, it.ID); x != nil && !x.Read { // the user keeps it from being read
 				continue
@@ -334,7 +353,11 @@ func (e *Engine) FillCollectDocTitles(ctx context.Context, src ItemSource, sourc
 		}
 		key := prefix + it.ID
 		n++
-		t := strings.TrimSpace(src.DocTitle(ctx, it.URL))
+		account, send := e.docTitleLookupAccount(it, source)
+		if !send {
+			continue
+		}
+		t := strings.TrimSpace(kbwire.DocTitle(ctx, src, it.URL, account))
 		if ctx.Err() != nil {
 			break
 		}
