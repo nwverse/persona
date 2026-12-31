@@ -252,128 +252,6 @@ nonisolated extension Interaction {
         return Self.nonMessageOutwardTools.contains(tool)
     }
 
-    /// Connector action words that name an outward communication action (server
-    /// `proto.ConnectorVerbDecisionClass` at `server/internal/proto/decision_class.go` plus the communication nouns the
-    /// Web R2 review requires). Any whole word blocks the connector exemption. `review` is intentionally absent: it is
-    /// blocked only at the first or last position (`github_review`, `review_pr`), while a middle modifier such as
-    /// `study_change_review_status` keeps its operation exempt.
-    private static let connectorCommunicationWords: Set<String> = [
-        // DecisionOutward verbs (decision_class.go:189).
-        "send", "reply", "forward", "comment", "publish", "share", "invite", "react",
-        // Communication action/object words.
-        "post", "broadcast", "notify", "announce", "dm", "email", "mail",
-        "message", "msg", "chat", "tweet",
-        // Web R2 communication verbs.
-        "say", "speak", "tell", "ask", "talk", "tts", "followup", "prompt",
-        "push", "alert", "whisper",
-    ]
-
-    /// Write verbs that only become a communication write beside a carrier word.
-    private static let connectorCarrierVerbs: Set<String> = ["write", "pin", "edit"]
-
-    /// Communication carriers: a write/pin/edit action on one of these is an announcement, thread or channel post.
-    private static let connectorCarrierWords: Set<String> = [
-        "thread", "announcement", "notice", "channel", "feed",
-    ]
-
-    /// Opaque proxy/tool-dispatch suffix words. An action whose words after the first all name a generic write/call/
-    /// execution proxy (or that has only one word) does not expose a distinct operation summary and stays blocked.
-    private static let connectorProxyWords: Set<String> = [
-        "write", "call", "invoke", "dispatch", "proxy", "exec", "execute", "run",
-        "launch", "tool", "tools", "action", "actions", "app", "apps", "agent",
-        "agents", "command", "commands", "request", "webhook",
-    ]
-
-    /// Server `connector.gate.card()` truncation marker (`server/internal/connector/gate.go:460`): the summary shown on
-    /// the card was cut at `cardMost` runes, so the full operation description is not visible and Allow must fail closed.
-    /// The marker is matched anywhere, not only at the end: gate.go:708-712 appends the visibility line and notice after
-    /// the truncation suffix. The source uses ASCII Unicode escapes so the CJK marker stays exact without tripping the
-    /// localization scanner.
-    // i18n-ignore: server-generated truncation marker matched structurally, not shipped UI copy.
-    private static let truncatedConnectorSummarySuffix = try! NSRegularExpression(
-        pattern: "\n\n\u{FF08}\u{540E}\u{9762}\u{8FD8}\u{6709} \\d+ \u{5B57}\u{FF0C}\u{5361}\u{7247}\u{53EA}\u{663E}\u{793A}\u{524D} \\d+ \u{5B57}\u{FF09}"
-    )
-
-    /// Split a connector action name into lowercase words at non-alphanumeric separators and camelCase boundaries,
-    /// mirroring `connectorwire.ActionWords` (`server/internal/connectorwire/write_policy.go`).
-    static func connectorActionWords(_ toolName: String) -> [String] {
-        let scalars = Array(toolName.unicodeScalars)
-        func isASCIILetterOrDigit(_ s: Unicode.Scalar) -> Bool {
-            (0x30...0x39).contains(s.value) || (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
-        }
-        var words: [String] = []
-        var current = ""
-        func flush() {
-            guard !current.isEmpty else { return }
-            words.append(current.lowercased())
-            current = ""
-        }
-        for (index, scalar) in scalars.enumerated() {
-            let isUpper = (0x41...0x5A).contains(scalar.value)
-            let isLower = (0x61...0x7A).contains(scalar.value)
-            guard isASCIILetterOrDigit(scalar) else {
-                flush()
-                continue
-            }
-            if isUpper, !current.isEmpty {
-                let last = current.unicodeScalars.last!
-                let lastIsLower = (0x61...0x7A).contains(last.value)
-                let lastIsUpper = (0x41...0x5A).contains(last.value)
-                let nextIsLower = index + 1 < scalars.count
-                    && (0x61...0x7A).contains(scalars[index + 1].value)
-                if lastIsLower || (nextIsLower && lastIsUpper) {
-                    flush()
-                }
-            }
-            current.append(Character(scalar))
-        }
-        flush()
-        return words
-    }
-
-    /// Opaque proxy/tool dispatch action: a single-word name, or a name whose words after the first all describe a
-    /// generic write/call/execution proxy rather than a distinct operation. Such cards do not prove what was written.
-    static func isOpaqueProxyConnectorAction(words: [String]) -> Bool {
-        guard words.count > 1 else { return true }
-        return words.dropFirst().allSatisfy { connectorProxyWords.contains($0) }
-    }
-
-    /// A non-message connector write (for example `monday_create_item` or `github_create_issue`) shows its complete
-    /// operation summary on the card even without a canonical message preview. The exemption is narrow and fail-closed:
-    /// no gated command or message metadata, an ASCII action name that is not an outward channel or communication
-    /// verb, and a non-empty summary that the connector gate did not truncate. Quick approval stays blocked because
-    /// `isOutwardCard` already puts every `outward_write` card into `requiresInput`; this only governs the complete
-    /// card's Allow guard.
-    var isNonMessageConnectorWrite: Bool {
-        guard gatedCommand == nil, !hasOutboundMessageMetadata else { return false }
-        let trimmedTool = toolName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmedTool.isEmpty,
-              trimmedTool.unicodeScalars.allSatisfy(\.isASCII) else { return false }
-        guard !Self.isOutwardMessageChannel(trimmedTool) else { return false }
-
-        let words = Self.connectorActionWords(trimmedTool)
-        if words.contains(where: Self.connectorCommunicationWords.contains) { return false }
-        // `follow_up` splits into two words even when the joined `followup` verb is not present.
-        for index in 0..<max(0, words.count - 1) where words[index] == "follow" && words[index + 1] == "up" {
-            return false
-        }
-        // `review` is an outward review/reply action only at the first or last position; a middle modifier in an
-        // operation name (study_change_review_status) stays an ordinary write.
-        if words.first == "review" || words.last == "review" { return false }
-        let hasWriteVerb = words.contains { Self.connectorCarrierVerbs.contains($0) }
-        let hasCarrierWord = words.contains { Self.connectorCarrierWords.contains($0) }
-        if hasWriteVerb && hasCarrierWord { return false }
-        if Self.isOpaqueProxyConnectorAction(words: words) { return false }
-
-        let trimmedSummary = summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmedSummary.isEmpty else { return false }
-        let range = NSRange(trimmedSummary.startIndex..<trimmedSummary.endIndex, in: trimmedSummary)
-        if Self.truncatedConnectorSummarySuffix.firstMatch(in: trimmedSummary, options: [], range: range) != nil {
-            return false
-        }
-        return true
-    }
-
     /// The single body-completeness rule for the complete approval card. `nil` means this card is not governed as an
     /// outward message card and keeps its own existing rules.
     var outboundMessageReview: OutboundMessageReview? {
@@ -383,13 +261,12 @@ nonisolated extension Interaction {
         guard preview != nil || hasEditable else {
             // Default fail-closed: every outward card without a canonical preview or non-blank editable draft blocks
             // Allow. Only a non-outward card (existing behavior), an exact owner proposal (its full arguments are shown
-            // unclipped), an un-gated built-in non-message outward write (full command/operation shown), and a complete
-            // non-message connector write (full summary shown, not truncated) return nil. `requires_review` is only a
-            // quick-entry floor and never substitutes for the canonical message body.
+            // unclipped), and an un-gated built-in non-message outward write (full command/operation shown) return nil.
+            // `requires_review` is only a quick-entry floor and never substitutes for the canonical message body, and
+            // non-message connector writes stay blocked until the server contract classifies them.
             guard !isOutwardCard
                 || isExactOwnerProposal
-                || isNonMessageOutwardWrite
-                || isNonMessageConnectorWrite else {
+                || isNonMessageOutwardWrite else {
                 return OutboundMessageReview(
                     body: nil, subject: nil, attachments: [], truncated: false,
                     truncationReason: nil, originalRunes: nil,

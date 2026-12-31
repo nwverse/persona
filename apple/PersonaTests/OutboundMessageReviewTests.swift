@@ -368,7 +368,7 @@ struct OutboundMessageReviewTests {
         }
     }
 
-    // MARK: - R4 non-message connector writes with a complete summary
+    // MARK: - U1-V3 fail-closed until the server classifies connector writes
 
     private func connectorInteraction(_ tool: String, summary: String? = "Create an item in the board") throws -> Interaction {
         var summaryField = ""
@@ -383,96 +383,33 @@ struct OutboundMessageReviewTests {
         return try JSON.decoder.decode(Interaction.self, from: Data(json.utf8))
     }
 
-    /// The exact `connector.gate.card()` truncation suffix from server/internal/connector/gate.go:460.
-    private let connectorTruncationSuffix =
-        "\n\n\u{FF08}\u{540E}\u{9762}\u{8FD8}\u{6709} 123 \u{5B57}\u{FF0C}\u{5361}\u{7247}\u{53EA}\u{663E}\u{793A}\u{524D} 400 \u{5B57}\u{FF09}"
-
-    @Test func nonMessageConnectorWriteWithCompleteSummaryAllowsFullCardButNotQuickApproval() throws {
+    @Test func connectorWritesWithoutServerContractFailClosed() throws {
+        // Apple does not mirror Web tool-name heuristics: without a canonical message preview or non-blank editable
+        // draft, every outward card outside the built-in non-message tools stays fail-closed until the server contract
+        // classifies it.
         let tools = [
-            "monday_create_item", "monday_update_status", "jira_create_issue", "linear_create_issue",
-            "notion_append_block", "calendar_create_event", "github_create_issue",
-            // Web R2: a middle `review` modifier and plugin/page writes are ordinary operations.
-            "study_change_review_status", "chatgpt_plugin_install", "notion_write_page",
+            "personaphone_run_task", "personaphone_steer_task", "chatgpt_write", "cursorcloud_launch",
+            "monday_create_item", "monday_update_status",
         ]
         for tool in tools {
-            let ix = try connectorInteraction(tool)
-            #expect(ix.isOutwardCard, "\(tool) is an outward_write card")
-            #expect(ix.isNonMessageConnectorWrite, "\(tool) shows a complete non-message operation summary")
-            #expect(ix.outboundMessageReview == nil, "\(tool) keeps the complete-card Allow path")
-            #expect(ix.outboundApprovalAllowed(Resolution(allow: true)), "\(tool) Allow must be enabled")
-            #expect(ix.outboundApprovalAllowed(Resolution(allow: false)), "\(tool) Deny must remain enabled")
-            #expect(ix.requiresInput, "\(tool) still requires opening the complete card")
-            #expect(!ix.allowsQuickApproval, "\(tool) quick approval stays blocked")
-            #expect(!NotificationActions.answerable(ix.id, action: NotificationActions.allow, among: [ix]))
-            #expect(ApproveFirstIntent.resolution(for: ix) == nil)
-            #expect(PermissionApprovalDraft(interaction: ix).canAllow)
+            for summary in [nil, "", "   ", "Create an item in the board"] as [String?] {
+                let ix = try connectorInteraction(tool, summary: summary)
+                let label = "\(tool) summary \(summary ?? "<missing>")"
+                #expect(ix.isOutwardCard, "\(label) is an outward_write card")
+                #expect(!ix.hasOutboundMessageMetadata, "\(label) carries no message metadata")
+                #expect(!ix.isExactOwnerProposal, "\(label) is not an exact owner proposal")
+                #expect(!ix.isNonMessageOutwardWrite, "\(label) is not a built-in non-message tool")
+                let review = try #require(ix.outboundMessageReview, "\(label) must stay governed by the body gate")
+                #expect(review.isBlocked, "\(label) must fail closed")
+                #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)), "\(label) Allow must be disabled")
+                #expect(ix.outboundApprovalAllowed(Resolution(allow: false)), "\(label) Deny must remain enabled")
+                #expect(ix.requiresInput, "\(label) still requires opening the complete card")
+                #expect(!ix.allowsQuickApproval, "\(label) quick approval stays blocked")
+                #expect(!NotificationActions.answerable(ix.id, action: NotificationActions.allow, among: [ix]))
+                #expect(ApproveFirstIntent.resolution(for: ix) == nil)
+                #expect(!PermissionApprovalDraft(interaction: ix).canAllow)
+            }
         }
-    }
-
-    @Test func connectorWriteWithoutCompleteSummaryBlocks() throws {
-        // gate.go:708-712 appends the visibility line and notice AFTER the card truncation suffix, so the marker must
-        // be matched anywhere in the summary, not only at its end.
-        let appendedFooter = "\n\nWho can see: owners\n\nA notice line."
-        for summary in [
-            nil, "", "   ",
-            "A long description" + connectorTruncationSuffix,
-            "A long description" + connectorTruncationSuffix + appendedFooter,
-        ] {
-            let ix = try connectorInteraction("monday_create_item", summary: summary)
-            #expect(!ix.isNonMessageConnectorWrite, "summary \(summary ?? "<missing>") is not a complete visible description")
-            let review = try #require(ix.outboundMessageReview)
-            #expect(review.isBlocked)
-            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
-            #expect(ix.outboundApprovalAllowed(Resolution(allow: false)))
-        }
-    }
-
-    @Test func communicationAndProxyConnectorActionsAreBlockedEvenWithCompleteSummary() throws {
-        let tools = [
-            "github_comment", "github_review", "review_pr", "gitlab_comment", "jira_comment", "linear_comment",
-            "notion_share", "calendar_invite", "lark_react", "mcp__custom_publish",
-            "slack_send_message", "mcp__custom_write_announcement",
-            // Web R2 communication verbs and opaque proxy/launch dispatch.
-            "chatgpt_write", "homeassistant_say", "cursorcloud_followup", "cursorcloud_launch", "rayneo_push",
-            "app_call_tool",
-        ]
-        for tool in tools {
-            let ix = try connectorInteraction(tool)
-            #expect(!ix.isNonMessageConnectorWrite, "\(tool) names an outward communication or opaque proxy action")
-            #expect(ix.outboundMessageReview?.isBlocked == true, "\(tool) must block the complete-card Allow")
-            #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
-        }
-    }
-
-    @Test func connectorReviewPositionAndOpaqueProxyWordRule() throws {
-        #expect(Interaction.isOpaqueProxyConnectorAction(words: ["chatgpt", "write"]))
-        #expect(Interaction.isOpaqueProxyConnectorAction(words: ["cursorcloud", "launch"]))
-        #expect(Interaction.isOpaqueProxyConnectorAction(words: ["app", "call", "tool"]))
-        #expect(Interaction.isOpaqueProxyConnectorAction(words: ["single"]))
-        #expect(!Interaction.isOpaqueProxyConnectorAction(words: ["monday", "create", "item"]))
-        #expect(!Interaction.isOpaqueProxyConnectorAction(words: ["chatgpt", "plugin", "install"]))
-        #expect(!Interaction.isOpaqueProxyConnectorAction(words: ["notion", "write", "page"]))
-
-        let reviewLast = try connectorInteraction("github_review")
-        #expect(!reviewLast.isNonMessageConnectorWrite)
-        let reviewFirst = try connectorInteraction("review_pr")
-        #expect(!reviewFirst.isNonMessageConnectorWrite)
-        let reviewMiddle = try connectorInteraction("study_change_review_status")
-        #expect(reviewMiddle.isNonMessageConnectorWrite)
-    }
-
-    @Test func nonASCIIConnectorToolNameFailsClosed() throws {
-        let ix = try connectorInteraction("mcp__\u{98DE}\u{4E66}_create")
-        #expect(ix.isOutwardCard)
-        #expect(!ix.isNonMessageConnectorWrite)
-        #expect(ix.outboundMessageReview?.isBlocked == true)
-        #expect(!ix.outboundApprovalAllowed(Resolution(allow: true)))
-    }
-
-    @Test func connectorActionWordsSplitCamelCaseAndSeparators() throws {
-        #expect(Interaction.connectorActionWords("monday_create_item") == ["monday", "create", "item"])
-        #expect(Interaction.connectorActionWords("mcp__customWriteAnnouncement") == ["mcp", "custom", "write", "announcement"])
-        #expect(Interaction.connectorActionWords("GitHubComment") == ["git", "hub", "comment"])
     }
 
     @Test func truncationReasonWithoutOriginalRunesKeepsKnownReason() throws {
