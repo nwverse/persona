@@ -1,16 +1,21 @@
 package integration_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime/debug"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,7 +30,26 @@ type incompleteListHub struct {
 
 type deleteableTodoStore struct {
 	*replyImageTestStore
-	todoGroupCalls atomic.Int64
+	todoGroupCalls             atomic.Int64
+	todoGroupCallsInTakeAnswer atomic.Int64
+	armed                      atomic.Bool
+	sawTaskAgentsList          atomic.Bool
+	onAfterTodoNow             func()
+}
+
+var _ records.WindowStore = (*deleteableTodoStore)(nil)
+
+func (s *deleteableTodoStore) PutCustody(context.Context, db.CustodyRow) error { return nil }
+
+func (s *deleteableTodoStore) Custody(_ context.Context, machine, session string) (*db.CustodyRow, error) {
+	// takeRecordedDecisionAnswer calls taskAgents (DeviceSessionsList) -> todoNow -> checkExecutionMode ->
+	// executionOffer -> todoPredecessor -> resolvedLaunchFor -> Custody -> todos.writing.Lock(). Firing on
+	// Custody after taskAgents's DeviceSessionsList places the delete strictly after pre-lock todoNow
+	// succeeded and before todos.writing.Lock() takes the resident snapshot.
+	if machine == "box" && session == "rev00001" && s.sawTaskAgentsList.Load() && s.onAfterTodoNow != nil && s.armed.CompareAndSwap(true, false) {
+		s.onAfterTodoNow()
+	}
+	return nil, nil
 }
 
 func (s *deleteableTodoStore) DeleteTodo(_ context.Context, id string) error {
@@ -35,25 +59,66 @@ func (s *deleteableTodoStore) DeleteTodo(_ context.Context, id string) error {
 	return nil
 }
 
-func (s *deleteableTodoStore) TodoGroup(ctx context.Context, id string) ([]db.TodoRow, error) {
-	s.todoGroupCalls.Add(1)
+func (s *deleteableTodoStore) TodoSessionHolders(context.Context, string, string) ([]string, error) {
+	return nil, nil
+}
+func (s *deleteableTodoStore) VisitTodoSessionDirs(context.Context, []string, func(string, string, string, string)) error {
+	return nil
+}
+func (s *deleteableTodoStore) LatestClosedTodo(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (s *deleteableTodoStore) TaskBriefWindow(context.Context, time.Time) ([]db.TaskBriefRow, map[string]db.TaskBriefHeader, []db.TaskBriefTodoRow, error) {
+	return nil, map[string]db.TaskBriefHeader{}, nil, nil
+}
+func (s *deleteableTodoStore) TaskBriefsByID(context.Context, []string) ([]db.TaskBriefRow, error) {
+	return nil, nil
+}
+func (s *deleteableTodoStore) TodoDetailsByID(context.Context, []string) ([]db.TodoDetail, error) {
+	return nil, nil
+}
+func (s *deleteableTodoStore) ResidentTodoIDs(context.Context, time.Time) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if row, ok := s.todos[id]; ok {
-		return []db.TodoRow{row}, nil
+	ids := make([]string, 0, len(s.todos))
+	for id := range s.todos {
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+func (s *deleteableTodoStore) TodoGroup(_ context.Context, id string) ([]string, error) {
+	s.todoGroupCalls.Add(1)
+	stack := debug.Stack()
+	if bytes.Contains(stack, []byte("takeRecordedDecisionAnswer")) && !bytes.Contains(stack, []byte("checkExecutionMode")) {
+		s.todoGroupCallsInTakeAnswer.Add(1)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.todos[id]; ok {
+		return []string{id}, nil
 	}
 	return nil, nil
 }
-
-type deleteOnListHub struct {
-	*replyImageHub
-	armed  atomic.Bool
-	onList func()
+func (s *deleteableTodoStore) TodoHistoryPage(context.Context, string, []string, int) ([]string, error) {
+	return nil, nil
+}
+func (s *deleteableTodoStore) ColdTodoCount(context.Context, []string) (int, error) { return 0, nil }
+func (s *deleteableTodoStore) VisitColdTodos(context.Context, time.Time, []string, func(string, int64, time.Time, time.Time, bool)) error {
+	return nil
+}
+func (s *deleteableTodoStore) TodoStagesByID(context.Context, []string, any) error { return nil }
+func (s *deleteableTodoStore) PutTodoStage(context.Context, string, any, map[string]any) error {
+	return nil
 }
 
-func (h *deleteOnListHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
-	if p.Method == assistantwire.DeviceSessionsList && p.Device == "box" && h.onList != nil && h.armed.CompareAndSwap(true, false) {
-		h.onList()
+type deleteAfterTodoNowHub struct {
+	*replyImageHub
+	store *deleteableTodoStore
+}
+
+func (h *deleteAfterTodoNowHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if h.store != nil && h.store.armed.Load() && p.Method == assistantwire.DeviceSessionsList && p.Device == "box" {
+		h.store.sawTaskAgentsList.Store(true)
 	}
 	return h.replyImageHub.DeviceCall(ctx, p)
 }
@@ -663,42 +728,165 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 	})
 
 	t.Run("ConcurrentDeleteDuringAnswerSnapshotDoesNotFallbackToStaleOrDB", func(t *testing.T) {
-		env := setupDecisionReplyImageEnv(t)
-		delStore := &deleteableTodoStore{replyImageTestStore: env.store}
+		now := time.Now().UTC()
+		delStore := &deleteableTodoStore{replyImageTestStore: newReplyImageTestStore()}
+		if err := delStore.PutSetting(t.Context(), models.ModelRecordKey("agent.new"), models.ModelRecord{
+			Revision: 1,
+			Binding:  assistantwire.ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass},
+		}); err != nil {
+			t.Fatalf("seed agent.new: %v", err)
+		}
+		baseHub := &replyImageHub{
+			recentWorkerHub: &recentWorkerHub{resumeFakeHub: newResumeFakeHub()},
+			assistantCh:     make(chan json.RawMessage, 16),
+		}
+		for i := range baseHub.devices {
+			if baseHub.devices[i].ID == "box" {
+				baseHub.devices[i].Home = "/code"
+			}
+		}
+		if err := delStore.PutSetting(t.Context(), "assistant", map[string]any{
+			"machine_id": "server",
+			"main":       "main0001",
+		}); err != nil {
+			t.Fatalf("seed assistant: %v", err)
+		}
+		baseHub.setSessions("server",
+			proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/u/.persona/assistant"},
+		)
+		baseHub.setSessions("box", proto.Session{
+			SessionID: "rev00001", MachineID: "box", Agent: "codex", Launcher: "codex",
+			Cwd: "/code/app", PermissionMode: proto.ModePlan, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now,
+		})
 		var svc *assistant.Service
-		hookHub := &deleteOnListHub{
-			replyImageHub: env.hub,
-			onList: func() {
-				// Delete the todo after the answer route's initial read and before the writing-lock resident snapshot.
+		var todoID string
+		var deletedCode int
+		delStore.onAfterTodoNow = func() {
+			// Delete on a separate goroutine strictly after takeRecordedDecisionAnswer's pre-lock todoNow(id)
+			// succeeded and before todos.writing.Lock() takes the resident snapshot (isolating DELETE's own stack).
+			done := make(chan int, 1)
+			go func() {
 				rec := httptest.NewRecorder()
-				svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/todos/"+env.todoID, nil))
-			},
+				svc.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/todos/"+todoID, nil))
+				done <- rec.Code
+			}()
+			deletedCode = <-done
+		}
+		hookHub := &deleteAfterTodoNowHub{
+			replyImageHub: baseHub,
+			store:         delStore,
 		}
 		svc = newService(assistant.Options{Hub: hookHub, Store: func() assistant.Store { return delStore }, Logf: t.Logf})
 		t.Cleanup(svc.Close)
-		// Warm the todo into resident memory before triggering the answer + concurrent delete interleaving.
-		if code, body := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos", nil); code != http.StatusOK {
-			t.Fatalf("warm todos: %d %s", code, body)
+
+		if _, err := runToolOn(t, svc, "server", "main0001", "agent_send", map[string]any{
+			"machine": "box", "session_id": "rev00001", "text": "Review code",
+			"task": map[string]any{"title": "Review", "readonly": true, "done_when": []string{"findings posted"}},
+		}); err != nil {
+			t.Fatalf("agent_send: %v", err)
 		}
+		code, rawTodos := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos", nil)
+		if code != http.StatusOK {
+			t.Fatalf("list todos = %d %s", code, rawTodos)
+		}
+		var list struct {
+			Todos []struct {
+				ID string `json:"id"`
+			} `json:"todos"`
+		}
+		if err := json.Unmarshal([]byte(rawTodos), &list); err != nil || len(list.Todos) != 1 {
+			t.Fatalf("todos: %v (%s)", err, rawTodos)
+		}
+		todoID = list.Todos[0].ID
+
+		res := svc.Tool(t.Context(), assistant.ToolCall{
+			MachineID: "server", SessionID: "main0001", Name: "task_review",
+			Arguments: json.RawMessage(`{"todo_id":"` + todoID + `","verdict":"needs_user","why_owner":"irreversible","prior_decision":"none","new_context":"review found a writable fix is needed","headline":"Choose next step","recommend":"Inspect","cost_of_waiting":"Blocked","options":[{"label":"Repair","leads_to":"Edit code","grants_execute":true},{"label":"Inspect","leads_to":"Keep reading"}]}`),
+		})
+		if res.IsError {
+			t.Fatalf("task_review: %+v", res)
+		}
+		code, rawTodo := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos/"+todoID, nil)
+		if code != http.StatusOK {
+			t.Fatalf("get todo = %d %s", code, rawTodo)
+		}
+		var todoResp struct {
+			Todo struct {
+				Ask *struct {
+					AskedAt string `json:"asked_at"`
+					Options []struct {
+						Label               string                              `json:"label"`
+						ExecutionPermission *assistantwire.TodoExecutionPermission `json:"execution_permission"`
+					} `json:"options"`
+				} `json:"ask"`
+			} `json:"todo"`
+		}
+		if err := json.Unmarshal([]byte(rawTodo), &todoResp); err != nil || todoResp.Todo.Ask == nil {
+			t.Fatalf("todo ask: %v (%s)", err, rawTodo)
+		}
+		idx := slices.IndexFunc(todoResp.Todo.Ask.Options, func(o struct {
+			Label               string                              `json:"label"`
+			ExecutionPermission *assistantwire.TodoExecutionPermission `json:"execution_permission"`
+		}) bool {
+			return o.Label == "Repair"
+		})
+		if idx < 0 || todoResp.Todo.Ask.Options[idx].ExecutionPermission == nil || todoResp.Todo.Ask.Options[idx].ExecutionPermission.Revision == "" {
+			t.Fatalf("missing execution_permission offer on Repair option: %s", rawTodo)
+		}
+		offer := todoResp.Todo.Ask.Options[idx].ExecutionPermission
+
+		baseHub.mu.Lock()
+		baseHub.sends, baseHub.starts = nil, nil
+		baseHub.mu.Unlock()
 		delStore.todoGroupCalls.Store(0)
-		hookHub.armed.Store(true)
-		code, body := resumeHTTPJSON(t, svc, http.MethodPost,
-			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
-			map[string]any{"option": "Compact"})
-		if code != http.StatusNotFound {
-			t.Fatalf("answer after concurrent delete = %d %s, want 404", code, body)
+		delStore.todoGroupCallsInTakeAnswer.Store(0)
+		delStore.sawTaskAgentsList.Store(false)
+		delStore.armed.Store(true)
+		reqBody, err := json.Marshal(map[string]any{
+			"asked_at":           todoResp.Todo.Ask.AskedAt,
+			"option":             "Repair",
+			"execution_mode":     proto.ModeDefault,
+			"execution_revision": offer.Revision,
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if hookHub.armed.Load() {
-			t.Fatal("expected delete hook to fire during taskAgents before writing-lock snapshot")
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+todoID+"/accept", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Persona-Role", "full")
+		req.Header.Set(assistantwire.PersonHeader, "1")
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		code, body := rec.Code, rec.Body.String()
+		if code != http.StatusBadGateway || !bytes.Contains([]byte(body), []byte("todo not found")) {
+			t.Fatalf("answer after post-todoNow concurrent delete = %d %s, want 502 todo not found", code, body)
 		}
-		if got := delStore.todoGroupCalls.Load(); got != 0 {
+		if delStore.armed.Load() || !delStore.sawTaskAgentsList.Load() || deletedCode != http.StatusOK {
+			t.Fatalf("expected delete hook to fire inside checkExecutionMode after pre-lock todoNow: armed=%v sawList=%v deletedCode=%d", delStore.armed.Load(), delStore.sawTaskAgentsList.Load(), deletedCode)
+		}
+		if got := delStore.todoGroupCallsInTakeAnswer.Load(); got != 0 {
 			t.Fatalf("takeRecordedDecisionAnswer performed %d DB TodoGroup cold-reads under todos.writing lock, want 0", got)
 		}
-		env.hub.mu.Lock()
-		sends, starts := len(env.hub.sends), len(env.hub.starts)
-		env.hub.mu.Unlock()
+		delStore.mu.Lock()
+		decisionsRecorded := len(delStore.decisions)
+		delStore.mu.Unlock()
+		if decisionsRecorded != 0 {
+			t.Fatalf("answer after concurrent delete persisted %d decisions, want 0", decisionsRecorded)
+		}
+		baseHub.mu.Lock()
+		sends, starts := len(baseHub.sends), len(baseHub.starts)
+		baseHub.mu.Unlock()
 		if sends != 0 || starts != 0 {
 			t.Fatalf("answer after concurrent delete sent RPC: sends=%d starts=%d", sends, starts)
+		}
+		// Positive control: prove records.WindowStore is bound and TodoGroup fires when todoNow misses resident memory.
+		beforeProbe := delStore.todoGroupCalls.Load()
+		probeCode, _ := resumeHTTPJSON(t, svc, http.MethodGet, "/api/v1/todos/"+todoID, nil)
+		if probeCode != http.StatusNotFound {
+			t.Fatalf("positive control GET deleted todo = %d, want 404", probeCode)
+		}
+		if got := delStore.todoGroupCalls.Load(); got <= beforeProbe {
+			t.Fatalf("positive control failed: WindowStore.TodoGroup was not invoked on deleted todo lookup (before=%d after=%d)", beforeProbe, got)
 		}
 	})
 
