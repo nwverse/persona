@@ -68,7 +68,7 @@ if total < 1 or index < 1 or index > total:
 # exactly one shard (100% coverage, zero overlap).
 SPLIT_FILE = "test/queue-handoff.test.js"
 KNOWN_WEIGHTS = {
-    "test/stream.test.js": 56,
+    "test/stream.test.js": 85,
     "test/rewind.test.js": 47,
     "test/node-program.test.js": 31,
     "test/stale-models.test.js": 28,

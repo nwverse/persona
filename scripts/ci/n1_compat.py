@@ -93,6 +93,48 @@ def go_test(server_dir, pattern, env, label, package="db"):
         raise Failed("{0} did not pass".format(label))
 
 
+def compile_probe(server_dir, out_binary, env, label, package="db"):
+    """Pre-compile a throwaway test binary so its compilation can overlap with HEAD migrations."""
+    result = subprocess.run(["go", "test", "-ldflags=-w", "-vet=off", "-c", "-o", str(out_binary),
+                             "./internal/" + package],
+                            cwd=server_dir, env=env, capture_output=True, text=True, timeout=GO_TIMEOUT)
+    if result.returncode != 0:
+        sys.stdout.write(result.stdout[-4000:])
+        sys.stderr.write(result.stderr[-4000:])
+        raise Failed("{0} build failed".format(label))
+
+
+def run_compiled_probe(binary, server_dir, pattern, env, label, package="db"):
+    """Run a pre-compiled test binary and fail unless it passed."""
+    result = subprocess.run([str(binary), "-test.v", "-test.count=1", "-test.run", pattern],
+                            cwd=Path(server_dir) / "internal" / package, env=env,
+                            capture_output=True, text=True, timeout=GO_TIMEOUT)
+    sys.stdout.write(result.stdout[-4000:])
+    if result.returncode != 0 or "--- PASS: " + pattern.strip("^$") not in result.stdout:
+        sys.stderr.write(result.stderr[-4000:])
+        raise Failed("{0} did not pass".format(label))
+
+
+def add_previous_worktree(worktree, previous):
+    """Create a detached worktree for `previous` checking out only `server` and `sdk/go` when sparse-checkout works."""
+    git("worktree", "add", "--no-checkout", "--detach", str(worktree), previous)
+    sparse = subprocess.run(
+        ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(worktree),
+         "sparse-checkout", "set", "--cone", "server", "sdk/go"],
+        capture_output=True, text=True, timeout=120,
+    )
+    if sparse.returncode != 0:
+        # Fallback for repositories or git builds without cone sparse-checkout support.
+        subprocess.run(
+            ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(worktree), "sparse-checkout", "disable"],
+            capture_output=True, text=True, timeout=60,
+        )
+    subprocess.run(
+        ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(worktree), "checkout", "--detach", previous],
+        capture_output=True, text=True, check=True, timeout=120,
+    )
+
+
 def check_wire(previous, worktree, env):
     probe = Path("server/internal/compatprobe")
     frozen = ROOT / probe / "testdata" / f"wire-corpus-{previous}.json"
@@ -121,7 +163,7 @@ def main():
     try:
         if not url:
             name = "persona-n1-{0}".format(os.getpid())
-            # Start Postgres in parallel with environment cleanup, previous-tag worktree creation, and wire replay
+            # Start Postgres in parallel with environment cleanup and previous-tag sparse worktree creation
             # so container boot/init never sits serially on the critical path.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as prep:
                 pg_future = prep.submit(start_postgres, name)
@@ -129,7 +171,7 @@ def main():
                     env = clean_environment(os.environ)
                     temp = Path(tempfile.mkdtemp(prefix="persona-n1-"))
                     worktree = temp / "previous"
-                    git("worktree", "add", "--detach", str(worktree), previous)
+                    add_previous_worktree(worktree, previous)
                 except BaseException:
                     try:
                         pg_future.result()
@@ -143,20 +185,29 @@ def main():
             env = clean_environment(os.environ)
             temp = Path(tempfile.mkdtemp(prefix="persona-n1-"))
             worktree = temp / "previous"
-            git("worktree", "add", "--detach", str(worktree), previous)
+            add_previous_worktree(worktree, previous)
         shutil.copyfile(ROOT / PROBE, worktree / PROBE)
-        # Wire corpus replay is read-only and independent of Postgres migrations; run it concurrently with
-        # TestN1CompatMigrate so both Go test builds/runs overlap cleanly.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        probe_bin = temp / "n1-probe.test"
+        # Overlap all three independent compile/run steps: wire corpus replay (read-only), HEAD migrations
+        # (compiling & running HEAD ./internal/db), and pre-compiling the previous release's ./internal/db probe
+        # binary (which shares zero Go build cache entries with HEAD's changed db package). Once HEAD migrations
+        # finish, execute the already-compiled probe binary immediately (~0.1s) against the migrated database.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             wire_future = pool.submit(check_wire, previous, worktree, env)
             migrate_future = pool.submit(
                 go_test, ROOT / "server", "^TestN1CompatMigrate$",
                 {**env, "PERSONA_N1_MIGRATE_URL": url}, "HEAD migrations",
             )
+            probe_build_future = pool.submit(
+                compile_probe, worktree / "server", probe_bin, env,
+                "previous release probe",
+            )
             migrate_future.result()
+            probe_build_future.result()
             wire_future.result()
-        go_test(worktree / "server", "^TestN1CompatProbe$", {**env, "PERSONA_N1_DATABASE_URL": url},
-                "previous release reading the migrated database")
+        run_compiled_probe(probe_bin, worktree / "server", "^TestN1CompatProbe$",
+                           {**env, "PERSONA_N1_DATABASE_URL": url},
+                           "previous release reading the migrated database")
         print("n1-compat: OK ({0} opens and reads the database migrated by HEAD)".format(previous))
     finally:
         if worktree is not None:
