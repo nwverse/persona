@@ -37,11 +37,18 @@ func TestWorkerSeesNewAnswerBesideWithdrawnDecision(t *testing.T) {
 		hit.ID, hit.Text, hit.UpdatedAt = id, text, at.Format(time.RFC3339Nano)
 		return hit
 	}
+	undated := func(id, text string) wire.MemoryEntry {
+		hit := fact("beta", id, text, day)
+		hit.UpdatedAt = ""
+		return hit
+	}
 	entries := []wire.MemoryEntry{
 		fact("atlas", "1", "The browser gate PR 101 is open.", day),
 		fact("beta", "2", "The browser gate was resubmitted as PR 202.", day.Add(48*time.Hour)),
 		fact("beta", "3", "The fence was to be green.", day.Add(20*time.Millisecond)),
 		fact("beta", "4", "Someone said: paint the fence green.", day.Add(72*time.Hour)),
+		undated("5", "The gate opens at nine."),
+		undated("6", "Someone said: paint the fence green."),
 	}
 	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		return []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: p.AllSharedProjects, Entries: entries}}
@@ -50,7 +57,7 @@ func TestWorkerSeesNewAnswerBesideWithdrawnDecision(t *testing.T) {
 	// Repeated questions of one task have no quota.
 	for range 21 {
 		rows, status, _ := search(t.Context(), "Which PR is the browser gate?")
-		if status != "ok" || len(rows) != 2 || !strings.HasSuffix(rows[0].Text, entries[0].Text) || !strings.HasSuffix(rows[1].Text, entries[1].Text) {
+		if status != "ok" || len(rows) != 3 || !strings.HasSuffix(rows[0].Text, entries[0].Text) || !strings.HasSuffix(rows[1].Text, entries[1].Text) || !strings.HasSuffix(rows[2].Text, entries[4].Text) {
 			t.Fatal(status, rows)
 		}
 		if rows[0].UpdatedAt == nil || rows[1].UpdatedAt == nil || !rows[1].UpdatedAt.Equal(day.Add(48*time.Hour)) || !rows[0].UpdatedAt.Equal(day) {
