@@ -128,12 +128,12 @@ func TestGeneratedConfigNamesTheNodesDirectory(t *testing.T) {
 	}
 
 	// The doctor takes them for current, and finds the program they run.
-	for _, c := range checkGenerated(DoctorOptions{Dir: dir, Bin: bin}) {
+	for _, c := range checkGeneratedTest(doctor.Options{Dir: dir, Bin: bin}) {
 		if c.State != "current" {
 			t.Errorf("doctor: %s is %s: %v", c.Name, c.State, c.Items)
 		}
 	}
-	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != DoctorOK {
+	if c := doctor.CheckCommandPathsIn(dir, i18n.Default); c.Status != doctor.DoctorOK {
 		t.Errorf("doctor: command paths %s: %s %v", c.Status, c.Detail, c.Items)
 	}
 }
@@ -299,4 +299,18 @@ func TestAgentStartInRealShellsHasTheNodesDirectoryOnly(t *testing.T) {
 			}
 		})
 	}
+}
+
+func fakeClaudeManagedSettings(t *testing.T) (file, dir string) {
+	t.Helper()
+	mac, macDirs, linux, linuxDirs := claudeManagedSettings, claudeManagedSettingsDirs, claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs
+	t.Cleanup(func() {
+		claudeManagedSettings, claudeManagedSettingsDirs, claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = mac, macDirs, linux, linuxDirs
+	})
+	root := t.TempDir()
+	file, dir = filepath.Join(root, "managed-settings.json"), filepath.Join(root, "managed-settings.d")
+	claudeManagedSettings, claudeManagedSettingsDirs = []string{file}, []string{dir}
+	claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs = nil, nil
+	t.Setenv("ProgramFiles", "")
+	return file, dir
 }

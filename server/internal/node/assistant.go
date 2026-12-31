@@ -2583,6 +2583,8 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 		}
 		if interactive && s.Capabilities != nil {
 			s.Capabilities.QueueEdit, s.Capabilities.QueueWithdraw = proto.Bool(false), &withdrawable
+		}
+		if interactive || checksQueue {
 			s.SetWithdrawnQueuedIDs(n.withdrawnQueuedIDs(p.ID()))
 		}
 		if s.RequestedModel == nil {

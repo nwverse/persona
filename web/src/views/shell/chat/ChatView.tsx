@@ -30,7 +30,7 @@ import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { escapeHint, runShortcut, useEscapeMode } from "../../../lib/shortcuts";
 import { useEscapeInterrupt } from "../../../lib/escape-interrupt";
 import { openLink } from "../../../lib/links";
-import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
+import { closePanel, directoryPanelKey, getPanel, openPanel, panelOwner, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, hasBackgroundWork, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, toggleBackgroundPanel, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
@@ -104,7 +104,7 @@ import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
 import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isSaidOnDivider, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isSaidOnDivider, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, trailingTurnError, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
@@ -218,7 +218,7 @@ import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./comp
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../chat/ModelPill";
-import { mainDefault, subscribeModelLists, switchRefused } from "../../../lib/session-models";
+import { mainDefault, modelList, replyAliases, sessionModelHost, subscribeModelLists, switchRefused } from "../../../lib/session-models";
 import { NARROW, PHONE, SHORT, useFinePointer, useMedia } from "../../../lib/viewport";
 import { Answer, UserBubble } from "../../chat/SegmentView";
 import { SessionAwaitingProvider } from "../../chat/WorkGroup";
@@ -259,7 +259,7 @@ import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
 import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
-import { stoppedClaudeModes } from "../../../lib/model-switch";
+import { sessionLauncher, stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial as launchAgentSpatial } from "../../AgentMenus";
 import { ChatSidebarButton } from "../../ShellSwitch";
@@ -647,6 +647,8 @@ function panelBelongsToAgent(panel: Panel | null, mid: string, sid: string): boo
   if (panel?.kind === "subagent") {
     return (panel.parentMid ?? panel.mid) === mid && (panel.parentSid ?? splitSubagentLink(panel.sid)?.parent) === sid;
   }
+  const owner = panelOwner(panel);
+  if (owner) return owner.mid === mid && owner.sid === sid;
   return Boolean(panel && panel.kind !== "agent" && "sid" in panel && panel.mid === mid && panel.sid === sid);
 }
 
@@ -4134,6 +4136,12 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // Historical windows use their own transcript evidence for model footers.
   const liveModelState = !viewingHistory && !detached;
   const askedModel = liveModelState ? effectiveRequestedModel(session) : undefined;
+  // Reuse the pill's catalog without starting a read or following a pending switch. An embedded or direction-leader
+  // assistant chat shows the assistant pill without the `assistant` prop, so follow the same classification.
+  const replyCatalog = useSyncExternalStore(subscribeModelLists, () => session && askedModel
+    ? modelList(isAssistantChat ? displayMachineId : mid, sessionLauncher(session), isAssistantChat ? "assistant" : undefined, sessionModelHost(session)).list
+    : undefined, () => undefined);
+  const askedAliases = useMemo(() => replyAliases(replyCatalog?.models, askedModel), [askedModel, replyCatalog]);
   const replyModelAgent = liveModelState ? session?.agent : undefined;
   const activeModelFallback = liveModelState ? session?.model_fallback : undefined;
   const reportedModels = liveModelState ? session?.reported_models : undefined;
@@ -4143,7 +4151,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       live: !viewingHistory && lastLive && (!outgoing || liveStreamingOwner), background: foldBackground, main: isMain, fullLog,
       collaborationRoles, detachBackground, pushGrading, latestReplyNeedsAttention, stale,
       needsYou: waitingOnUser, statusUnknown: stateUnknown, confirmingEmpty: compactingTail,
-      activePending, roundLocks: viewingHistory ? undefined : live.roundLocks, roundClasses: viewingHistory ? undefined : live.roundClasses, foldClasses: adoptedFoldClasses, asked: askedModel, replyModelAgent, activeModelFallback, reportedModels,
+      activePending, roundLocks: viewingHistory ? undefined : live.roundLocks, roundClasses: viewingHistory ? undefined : live.roundClasses, foldClasses: adoptedFoldClasses, asked: askedModel, askedAliases, replyModelAgent, activeModelFallback, reportedModels,
     });
     const stabilized = stabilizeLines(lastLines.current, lines);
     return {
@@ -4152,7 +4160,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     };
   }, [displayItems, viewingHistory, lastLive, outgoing, liveStreamingOwner, foldBackground, isMain, fullLog, collaborationRoles,
     detachBackground, pushGrading, adoptedPolicy, adoptedFoldClasses, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
-    compactingTail, activePending, live.roundLocks, live.roundClasses, askedModel, replyModelAgent, activeModelFallback, reportedModels]);
+    compactingTail, activePending, live.roundLocks, live.roundClasses, askedModel, askedAliases, replyModelAgent, activeModelFallback, reportedModels]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
@@ -5418,17 +5426,18 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const retried = retriedOn?.chat === `${mid}/${sid}` ? retriedOn.reason : undefined;
   const failureNote = Boolean(session && !assistant && showsFailureNote(session, { retried }));
   const botmuxNotes = Boolean(session && !assistant && (failureNote || attentionReason(session) || session.also_open_in?.length));
+  const tailErrorLine = trailingTurnError(lines);
   // a turn that failed on the refusal fallback's missing model (#2528): "Continue" would send it to the same model; the
   // main conversation's setup gate would only open its missing step, as it does for every send while it holds (`deliver`)
   const canRetry =
-    lastLine?.kind === "apiError" && state !== "working" && !outgoing && sessionCan(session, "send") &&
+    Boolean(tailErrorLine) && state !== "working" && !outgoing && sessionCan(session, "send") &&
     session?.turn_error_code !== FALLBACK_UNAVAILABLE && session?.turn_error_code !== "compaction_sealed" &&
     compactResendKind(undefined, session?.turn_error_code) === null &&
     session?.turn_error_kind !== "unrecoverable" && !gate.blocked;
   // An exhausted recovery chain (#7824): the last error card names the cause and reset time, and Retry stays offered
   // even for a safeguards-class error the parser calls non-transient. The marker is session-level, so only the last
   // API error line carries it; whether Retry is enabled at all still follows canRetry (idle and able to send).
-  const exhausted = lastLine?.kind === "apiError" ? recoveryExhausted(session) : null;
+  const exhausted = tailErrorLine ? recoveryExhausted(session) : null;
   // The model error the chat stopped on (cindy's ErrorBanner, #5313): its last line, over the composer with Retry and ✕,
   // and left out of the chat meanwhile. Not once it is dismissed (remembered in this browser), Retry was pressed on it
   // (gone at once, before "continue" reaches the transcript), something is on its way or being worked on, or the host's
@@ -5437,7 +5446,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const [errorClosed, setErrorClosed] = useState(() => dismissedError(errorChat));
   useEffect(() => setErrorClosed(dismissedError(errorChat)), [errorChat]);
   const [errorRetried, setErrorRetried] = useState<string>();
-  const tailError = !detached && lastLine?.kind === "apiError" ? lastLine : undefined;
+  const tailError = !detached ? tailErrorLine : undefined;
   const tailKey = tailError ? `${errorChat}|${errorKey(tailError)}` : "";
   const bannerError =
     tailError && !working && canDirectSend && !failureNote && errorKey(tailError) !== errorClosed && tailKey !== errorRetried ? tailError : undefined;
@@ -5744,7 +5753,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     openPanel({ kind: "background", mid, sid, task: task.id });
   }, [mid, sid]);
   // ✓ Done only for a turn that finished: one waiting on you, stopped or cut off by an error keeps its last words
-  const done = !detached && turnDone(state, session, lastLine, tr.items);
+  const done = !detached && turnDone(state, session, tailErrorLine ?? lastLine, tr.items);
   // While the run's status bar shows, the plan's pill sits on its row, at its start: one row instead of a row of pills
   // over the bar (the owner, 2026-12-02). Jump to bottom does not join it: it comes and goes as the reader scrolls, and
   // on the row it moved the bar and cut its width each time (#24239); it floats over the chat's bottom, as without the
@@ -5758,7 +5767,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // time's card, which under 470 px drops its tokens beside the pill (RunningSpeedCard.tsx SPARE)
   const running = chromePlacements.showRunningStatusBar && session && (dockBarShown || assistantSpeedShown || canStopBackgroundRound) ? (
     <Suspense fallback={null}>
-      <RunningStatusBar mid={mid} sid={sid} working={runningWorking} done={done} withdrawn={withdrawnTail}
+      <RunningStatusBar mid={mid} sid={sid} session={session} manager={skillManager} working={runningWorking} done={done} withdrawn={withdrawnTail}
         startedAt={runStart} clock={assistantSpeedShown ? false : barClock.current} plain={isAssistantMode}
         showSpeed={isAssistantMode ? assistantTokenSpeed : undefined}
         items={assistantSpeedShown ? tr.items : undefined}
@@ -6653,10 +6662,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                           streamingItemId={viewingHistory ? undefined : streamingItemIdFor(d.line)}
                           expandFold={viewingHistory ? NO_EXPAND_FOLD : tr.expandFold}
                           launcher={session?.launcher}
-                          fix={d.line.id === lastLine?.id ? turnFix : undefined}
-                          turnErrorCode={d.line.id === lastLine?.id ? session?.turn_error_code : undefined}
+                          fix={d.line.id === tailErrorLine?.id ? turnFix : undefined}
+                          turnErrorCode={d.line.id === tailErrorLine?.id ? session?.turn_error_code : undefined}
                           limit={d.line.kind === "apiError" && d.line.id === limitOn ? limitLine : undefined}
-                          exhausted={d.line.kind === "apiError" && d.line.id === lastLine?.id ? exhausted : undefined}
+                          exhausted={d.line.kind === "apiError" && d.line.id === tailErrorLine?.id ? exhausted : undefined}
                           emptyExplained={d.line.id === lastLine?.id && emptyExplained || undefined}
                           assistant={assistant}
                           bare
@@ -6690,9 +6699,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                             streaming={viewingHistory ? undefined : wordsFor(row.line)}
                             streamingItemId={viewingHistory ? undefined : streamingItemIdFor(row.line)}
                             expandFold={viewingHistory ? NO_EXPAND_FOLD : tr.expandFold}
-                            turnErrorCode={row.line.id === lastLine?.id ? session?.turn_error_code : undefined}
+                            turnErrorCode={row.line.id === tailErrorLine?.id ? session?.turn_error_code : undefined}
                             limit={row.line.kind === "apiError" && row.line.id === limitOn ? limitLine : undefined}
-                            exhausted={row.line.kind === "apiError" && row.line.id === lastLine?.id ? exhausted : undefined}
+                            exhausted={row.line.kind === "apiError" && row.line.id === tailErrorLine?.id ? exhausted : undefined}
                             emptyExplained={row.line.id === lastLine?.id && emptyExplained || undefined}
                             assistant={assistant}
                             bare
