@@ -502,30 +502,25 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 	}
 
 	// The supervisor relay queue gains exactly one threshold wake (sup-6); 7..10 stay folded.
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ok, err := store.Setting(context.Background(), "assistant.relay", &relayState)
-		if err != nil {
-			t.Fatalf("read assistant.relays: %v", err)
-		}
-		queued := map[string]bool{}
-		if ok {
-			for _, item := range relayState.Queue["conv-main"] {
-				queued[item.Card] = true
-			}
-		}
-		if queued["sup-6"] {
-			for _, id := range []string{"sup-7", "sup-8", "sup-9", "sup-10"} {
-				if queued[id] {
-					t.Fatalf("folded card %s must not queue a supervisor wake", id)
-				}
-			}
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if !queued6Present(relayState) {
+	if !waitForCondition(5*time.Second, func() bool {
+		return relayQueueHasCard(store, "conv-main", "sup-6")
+	}) {
 		t.Fatalf("threshold card sup-6 must notify the supervisor once")
+	}
+	ok, err = store.Setting(context.Background(), "assistant.relay", &relayState)
+	if err != nil {
+		t.Fatalf("read assistant.relay: %v", err)
+	}
+	if ok {
+		queued := map[string]bool{}
+		for _, item := range relayState.Queue["conv-main"] {
+			queued[item.Card] = true
+		}
+		for _, id := range []string{"sup-7", "sup-8", "sup-9", "sup-10"} {
+			if queued[id] {
+				t.Fatalf("folded card %s must not queue a supervisor wake", id)
+			}
+		}
 	}
 	if appliedCount.Load() != 0 {
 		t.Fatalf("pending supervisor-routed cards must never run Apply, got %d", appliedCount.Load())
@@ -539,13 +534,36 @@ func TestServiceSupervisorRoutedBurstCoalescesWakesAndTripsFailClosed(t *testing
 	}
 }
 
-func queued6Present(state struct {
-	Queue map[string][]struct {
-		Card string `json:"card"`
-	} `json:"queue"`
-}) bool {
-	for _, item := range state.Queue["conv-main"] {
-		if item.Card == "sup-6" {
+// waitForCondition polls with a ticker instead of a fixed sleep (the sleep ratchet only allows sleeps to fall).
+func waitForCondition(timeout time.Duration, cond func() bool) bool {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(20 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if cond() {
+			return true
+		}
+		select {
+		case <-tick.C:
+		case <-deadline.C:
+			return false
+		}
+	}
+}
+
+func relayQueueHasCard(store *platformtest.MemStore, target, cardID string) bool {
+	var state struct {
+		Queue map[string][]struct {
+			Card string `json:"card"`
+		} `json:"queue"`
+	}
+	ok, err := store.Setting(context.Background(), "assistant.relay", &state)
+	if err != nil || !ok {
+		return false
+	}
+	for _, item := range state.Queue[target] {
+		if item.Card == cardID {
 			return true
 		}
 	}
@@ -852,13 +870,9 @@ func TestServiceUnattendedInboxBurstDoesNotDeadlockOnCoalesce(t *testing.T) {
 			ch6 <- cardOutcome{out: out, err: err}
 		}()
 		hub.waitCard(t, "inbox-read-6")
-		if !hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6") {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) && !hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6") {
-				time.Sleep(20 * time.Millisecond)
-			}
-		}
-		if !hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6") {
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-read-6")
+		}) {
 			t.Fatal("threshold card inbox-read-6 must notify the reviewer")
 		}
 		if appliedCount.Load() != 0 {
@@ -940,13 +954,9 @@ func TestServiceUnattendedInboxBurstDoesNotDeadlockOnCoalesce(t *testing.T) {
 			ch6 <- denyOutcome{out: out, err: err}
 		}()
 		hub.waitCard(t, "inbox-seq-deny-6")
-		if !hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6") {
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) && !hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6") {
-				time.Sleep(20 * time.Millisecond)
-			}
-		}
-		if !hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6") {
+		if !waitForCondition(3*time.Second, func() bool {
+			return hasCardDispatched(t, hub, store, "conv-bg", "inbox-seq-deny-6")
+		}) {
 			t.Fatal("threshold card 6 must reach the reviewer")
 		}
 		if appliedCount.Load() != 0 {
