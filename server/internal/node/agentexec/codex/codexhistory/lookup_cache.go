@@ -1,6 +1,7 @@
 package codexhistory
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -158,6 +159,85 @@ func (c *LookupCache) Relist(all []string, at time.Time, stamp []int64, settled 
 		}
 	}
 	c.misses = kept
+}
+
+// ResolvePath resolves id's newest rollout path using cached hit/miss state and
+// fallback globs across sessions/ and archived_sessions/. Callers inject IO and
+// interruption checks so LookupCache remains free of node types and locks.
+func ResolvePath(
+	home, id string,
+	lookStamp []int64,
+	hit RolloutHit, hitOK bool,
+	missStamp []int64, missOK bool,
+	interrupted func() bool,
+	dirStamps func([]string, bool) []int64,
+	matchCached func([]string) []string,
+	newest func([]string) string,
+	recentNames func() string,
+	glob func(string) ([]string, error),
+	filterGlob func([]string) []string,
+	keepHit func([]string),
+	keepMiss func(),
+	lookDirs []string,
+) string {
+	if hitOK {
+		var matches []string
+		if slices.Equal(dirStamps(hit.Dirs(), true), hit.DirStamp()) {
+			matches = matchCached(hit.Paths())
+			if interrupted() {
+				return ""
+			}
+		}
+		if len(matches) > 0 {
+			if slices.Equal(hit.Stamp(), lookStamp) {
+				return newest(matches)
+			}
+			recent := recentNames()
+			if interrupted() {
+				return ""
+			}
+			if !strings.Contains(recent, "-"+id) {
+				keepHit(matches)
+				return newest(matches)
+			}
+		}
+	}
+	if missOK && slices.Equal(missStamp, lookStamp) {
+		return ""
+	}
+	if missOK {
+		recent := recentNames()
+		if interrupted() {
+			return ""
+		}
+		if !strings.Contains(recent, "-"+id) {
+			keepMiss()
+			return ""
+		}
+	}
+	if interrupted() {
+		return ""
+	}
+	matches, _ := glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*-"+id+"*.jsonl*"))
+	matches = filterGlob(matches)
+	if interrupted() {
+		return ""
+	}
+	if len(matches) == 0 {
+		matches, _ = glob(filepath.Join(home, "archived_sessions", "rollout-*-"+id+"*.jsonl*"))
+		matches = filterGlob(matches)
+		if interrupted() {
+			return ""
+		}
+	}
+	if len(matches) == 0 {
+		if slices.Equal(dirStamps(lookDirs, false), lookStamp) {
+			keepMiss()
+		}
+		return ""
+	}
+	keepHit(matches)
+	return newest(matches)
 }
 
 func (c *LookupCache) relistHits(all []string, idOf func(string) string) {

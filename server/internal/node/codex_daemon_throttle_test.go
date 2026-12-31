@@ -179,11 +179,21 @@ func TestCodexDaemonJoinBackoffStateResetsOnSuccess(t *testing.T) {
 	if cx.joins.Start("t1", now, codexJoinRetry) {
 		t.Fatal("Start succeeded immediately during backoff")
 	}
-	if !cx.joins.Start("t1", now.Add(codexJoinRetryMax), codexJoinRetry) {
+	fails, busy, nextAt := cx.joins.State("t1")
+	if fails != 1 || busy || nextAt.Sub(now) <= 10*time.Second {
+		t.Fatalf("unexpected join state after first failure: fails=%d busy=%v wait=%v", fails, busy, nextAt.Sub(now))
+	}
+	retryAt := nextAt.Add(time.Second)
+	if !cx.joins.Start("t1", retryAt, codexJoinRetry) {
 		t.Fatal("Start did not retry after backoff elapsed")
 	}
-	cx.joins.End("t1", nil, now.Add(codexJoinRetryMax), codexJoinRetry, codexJoinRetryMax)
-	if note := cx.joins.Note("t1"); note != "" {
-		t.Fatalf("successful join did not clear note: %q", note)
+	cx.joins.End("t1", nil, retryAt, codexJoinRetry, codexJoinRetryMax)
+	afterFails, afterBusy, afterNext := cx.joins.State("t1")
+	if afterFails != 0 || afterBusy || !afterNext.IsZero() || cx.joins.Note("t1") != "" {
+		t.Fatalf("successful join did not reset backoff state: fails=%d busy=%v nextAt=%v note=%q",
+			afterFails, afterBusy, afterNext, cx.joins.Note("t1"))
+	}
+	if !cx.joins.Start("t1", retryAt, codexJoinRetry) {
+		t.Fatal("immediate re-Start after reset failed")
 	}
 }

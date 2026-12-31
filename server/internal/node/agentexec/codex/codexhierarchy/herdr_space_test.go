@@ -158,3 +158,106 @@ func TestAssociateHerdrSpacesAmbiguousExplicitOfflineExitedAndHomeGuard(t *testi
 		t.Errorf("exact home cwd did not match home workspace: %+v", list[8])
 	}
 }
+
+func TestAssociateHerdrSpacesDoesNotRewriteNonCodexOrUnrelatedSubsessions(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	projDir := filepath.Join(realBase, "proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	spaces := []codexhierarchy.HerdrSpace{
+		codexhierarchy.NewHerdrSpace(host.Herdr, "w-proj", "Proj", projDir, "", 1),
+	}
+	list := []proto.Session{
+		// Matching Codex root + its Codex child (should inherit Herdr space without touching RepoRoot).
+		{SessionID: "codex-root", Agent: "codex", Status: proto.StatusWorking, Cwd: projDir, RepoRoot: "/repo/root"},
+		{SessionID: "codex-child", Agent: "codex", Status: proto.StatusWorking, IsSubagent: true, ParentSessionID: "codex-root", Cwd: projDir, RepoRoot: "/child/repo"},
+		// Non-Codex (Claude / Orca) root + sub-session MUST NOT have RepoRoot or Space* rewritten.
+		{SessionID: "orca-root", Agent: "claude", Status: proto.StatusWorking, Cwd: projDir, RepoRoot: "/orca/root", SpaceKind: host.Orca, SpaceID: "orca-w1", SpaceName: "OrcaRoot"},
+		{SessionID: "orca-sub", Agent: "claude", Status: proto.StatusWorking, IsSubagent: true, ParentSessionID: "orca-root", Cwd: projDir, RepoRoot: "/orca/worker", SpaceKind: host.Orca, SpaceID: "orca-w2", SpaceName: "OrcaWorker", SpaceIndex: 7},
+		// Unrelated Codex root already placed elsewhere + its child MUST NOT be rewritten.
+		{SessionID: "other-codex-root", Agent: "codex", Status: proto.StatusWorking, Cwd: projDir, SpaceKind: "codex_app", SpaceID: "codex-project:/other", SpaceName: "Other"},
+		{SessionID: "other-codex-child", Agent: "codex", Status: proto.StatusWorking, IsSubagent: true, ParentSessionID: "other-codex-root", Cwd: projDir, RepoRoot: "/keep/me", SpaceKind: "codex_app", SpaceID: "codex-project:/child", SpaceName: "ChildKeep"},
+	}
+
+	codexhierarchy.AssociateHerdrSpaces(list, spaces, realBase, nil, nil)
+
+	if list[0].SpaceID != "w-proj" || list[1].SpaceID != "w-proj" || list[1].RootSessionID != "codex-root" {
+		t.Fatalf("associated Codex root/child placement wrong: root=%+v child=%+v", list[0], list[1])
+	}
+	if list[1].RepoRoot != "/child/repo" {
+		t.Fatalf("associated Codex child RepoRoot overwritten: %q", list[1].RepoRoot)
+	}
+	if list[3].SpaceID != "orca-w2" || list[3].SpaceKind != host.Orca || list[3].SpaceIndex != 7 || list[3].RepoRoot != "/orca/worker" {
+		t.Fatalf("P1-10: non-Codex/Orca sub-session rewritten: %+v", list[3])
+	}
+	if list[5].SpaceID != "codex-project:/child" || list[5].RepoRoot != "/keep/me" {
+		t.Fatalf("P1-10: unrelated Codex sub-session rewritten: %+v", list[5])
+	}
+}
+
+func BenchmarkAssociateHerdrSpacesCachedVsUncached(b *testing.B) {
+	base := b.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		b.Fatal(err)
+	}
+	dirs := make([]string, 16)
+	spaces := make([]codexhierarchy.HerdrSpace, 0, len(dirs))
+	for i := range dirs {
+		d := filepath.Join(realBase, "ws-"+string(rune('a'+i)), "sub")
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			b.Fatal(err)
+		}
+		dirs[i] = d
+		spaces = append(spaces, codexhierarchy.NewHerdrSpace(host.Herdr, "w-"+string(rune('a'+i)), "WS", filepath.Dir(d), "", i+1))
+	}
+	template := make([]proto.Session, 0, 64)
+	for i := range 64 {
+		template = append(template, proto.Session{
+			SessionID: "s-" + string(rune('a'+(i%26))) + "-" + string(rune('0'+(i/26))),
+			Agent:     "codex",
+			Status:    proto.StatusWorking,
+			Cwd:       dirs[i%len(dirs)],
+		})
+	}
+	b.Run("uncached_evalsymlinks", func(b *testing.B) {
+		list := make([]proto.Session, len(template))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			copy(list, template)
+			codexhierarchy.AssociateHerdrSpaces(list, spaces, realBase, nil, nil)
+		}
+	})
+	b.Run("cached_dir_resolver", func(b *testing.B) {
+		cache := map[string]string{}
+		resolve := func(p string) string {
+			if r, ok := cache[p]; ok {
+				return r
+			}
+			r, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				r = p
+			}
+			cache[p] = r
+			return r
+		}
+		// Warm cache once (mirrors n.workspaceDirs warm TTL cache on hot session-list passes).
+		warm := make([]proto.Session, len(template))
+		copy(warm, template)
+		codexhierarchy.AssociateHerdrSpaces(warm, spaces, realBase, resolve, nil)
+
+		list := make([]proto.Session, len(template))
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			copy(list, template)
+			codexhierarchy.AssociateHerdrSpaces(list, spaces, realBase, resolve, nil)
+		}
+	})
+}

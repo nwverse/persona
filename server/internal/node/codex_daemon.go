@@ -64,34 +64,48 @@ func (n *Node) CodexExits() *codexdaemon.ExitBook {
 }
 
 func (n *Node) codexReleaseTarget(id, serverID, home string) codexdaemon.ReleaseTarget {
-	if c, t, err := n.codexOwner(id); err == nil {
-		return codexdaemon.NewReleaseTarget(true, c.spec.ID, c.generation, codexThreadIdle(t), true)
-	} else if !errors.Is(err, errCodexNoOwner) {
-		return codexdaemon.NewReleaseTarget(false, serverID, "", false, false)
-	}
 	r := n.codices
 	if r == nil {
-		return codexdaemon.NewReleaseTarget(false, serverID, "", true, true)
+		return codexdaemon.NewReleaseTarget(false, serverID, "", true, true, false)
 	}
-	if home == "" {
-		if src, ok := n.codexSource(id); ok {
-			home = src.home
-		}
+	src, hasSrc := n.codexSource(id)
+	if hasSrc && home == "" {
+		home = src.home
 	}
+	// Copy registry metadata and remote pointers under r.mu, then release r.mu before
+	// locking any codexRemote.mu (matching codexSourceOwner's lock order to avoid ABBA deadlock).
 	r.mu.Lock()
-	readyByID := make(map[string]bool, len(r.remotes))
+	if serverID == "" {
+		serverID = r.config.Joined[id]
+	}
+	remotes := make([]*codexRemote, 0, len(r.remotes))
 	serverHomes := make(map[string]string, len(r.config.Servers)+len(r.remotes))
 	for _, s := range r.config.Servers {
 		serverHomes[s.ID] = s.Home
 	}
 	for sid, c := range r.remotes {
 		serverHomes[sid] = c.spec.Home
-		c.mu.Lock()
-		readyByID[sid] = c.ready
-		c.mu.Unlock()
+		remotes = append(remotes, c)
 	}
 	r.mu.Unlock()
-	return codexdaemon.NewReleaseTarget(false, serverID, "", true, codexdaemon.EvaluateServerReadiness(serverID, home, readyByID, serverHomes))
+
+	probes := make([]codexdaemon.RemoteProbe, 0, len(remotes))
+	for _, c := range remotes {
+		c.mu.Lock()
+		t, hasThread := remoteThread{}, false
+		inLoaded, releasable := false, false
+		if hasSrc {
+			t, hasThread = c.threads[src.thread]
+			inLoaded = c.release.HasLoaded(src.thread)
+			if hasThread {
+				releasable = c.threadReleasableLocked(t)
+			}
+		}
+		probes = append(probes, codexdaemon.NewRemoteProbe(c.spec.ID, c.spec.Home, c.generation,
+			c.ready && c.wire != nil, c.release.LoadedFresh(), hasThread, t.provisional, inLoaded, releasable))
+		c.mu.Unlock()
+	}
+	return codexdaemon.EvaluateReleaseProbes(serverID, home, hasSrc, serverHomes, probes)
 }
 
 func (n *Node) releaseCodexThreads(ctx context.Context) {
@@ -104,12 +118,23 @@ func (n *Node) releaseCodexThreads(ctx context.Context) {
 	}
 	byRemote := map[*codexRemote][]string{}
 	for _, id := range due {
-		if c, t, err := n.codexOwner(id); err == nil && codexThreadIdle(t) {
+		if c, t, err := n.codexOwner(id); err == nil && c.threadReleasable(t) {
 			byRemote[c] = append(byRemote[c], id)
 		}
 	}
 	for c, batch := range byRemote {
 		c.enqueueBackgroundReleases(batch)
+	}
+}
+
+func (n *Node) dismissExitedCodexArtifacts(ids []string) {
+	if n == nil || n.codices == nil || len(ids) == 0 {
+		return
+	}
+	for _, id := range ids {
+		if c, _, err := n.codexOwner(id); err == nil {
+			c.dismissExitedStaleInteractions(id)
+		}
 	}
 }
 
@@ -129,6 +154,14 @@ func (n *Node) observeCodexExits() []string {
 			live[id] = codexdaemon.NewLiveThread(sid, home)
 		}
 	}
+	// Preserve known threads whose pane still runs Codex according to the terminal host
+	// but whose identity lookup transiently timed out or hit a busy slot.
+	for _, id := range n.codexPanes.UnknownIdentitySessions() {
+		if _, ok := live[id]; !ok {
+			sid, home := n.codexThreadServerInfo(id)
+			live[id] = codexdaemon.NewLiveThread(sid, home)
+		}
+	}
 	now := n.codices.exits.Now()
 	if newlyExited := n.codices.exits.Observe(live, now, n.codexThreadServerInfo); len(newlyExited) > 0 {
 		forgot := false
@@ -140,6 +173,7 @@ func (n *Node) observeCodexExits() []string {
 			}
 		}
 		n.codices.mu.Unlock()
+		n.dismissExitedCodexArtifacts(newlyExited)
 		if forgot {
 			n.rememberCodex()
 		}

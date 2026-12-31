@@ -71,3 +71,11 @@ func (b *JoinBook) Note(id string) string {
 	defer b.mu.Unlock()
 	return b.entries[id].note
 }
+
+// State returns id's failure count, busy flag, and next retry time.
+func (b *JoinBook) State(id string) (fails int, busy bool, nextAt time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s := b.entries[id]
+	return s.fails, s.busy, s.nextAt
+}

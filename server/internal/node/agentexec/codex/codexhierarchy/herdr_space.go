@@ -92,56 +92,115 @@ func AssociateHerdrSpaces(
 			broad: broad,
 		})
 	}
-	if len(candidates) > 0 {
-		for i := range list {
-			s := &list[i]
-			if s.Agent != "codex" || s.Assistant || s.IsSubagent {
+	if len(candidates) == 0 {
+		return
+	}
+	var associatedRoots map[string]int
+	for i := range list {
+		s := &list[i]
+		if s.Agent != "codex" || s.Assistant || s.IsSubagent {
+			continue
+		}
+		if s.SpaceID != "" || s.WorkspaceID != "" || s.PaneID != "" {
+			continue
+		}
+		if !isRunningCodexStatus(s.Status) {
+			continue
+		}
+		if excluded != nil && excluded(s.SessionID) {
+			continue
+		}
+		dir := cleanAbsDir(cmp.Or(s.WorkspaceCwd, s.Cwd), resolveDir)
+		if dir == "" {
+			continue
+		}
+		sessionKey := folderKey(dir)
+		bestLen, bestIdx, bestCount := -1, -1, 0
+		for ci, cand := range candidates {
+			if !localpath.Within(dir, cand.dir) {
 				continue
 			}
-			if s.SpaceID != "" || s.WorkspaceID != "" || s.PaneID != "" {
+			if cand.broad && sessionKey != cand.key {
 				continue
 			}
-			if !isRunningCodexStatus(s.Status) {
-				continue
+			depth := len(cand.key)
+			if depth > bestLen {
+				bestLen = depth
+				bestIdx = ci
+				bestCount = 1
+			} else if depth == bestLen {
+				bestCount++
 			}
-			if excluded != nil && excluded(s.SessionID) {
-				continue
+		}
+		if bestCount != 1 {
+			continue
+		}
+		matched := candidates[bestIdx].space
+		s.SpaceKind = matched.kind
+		s.SpaceID = matched.id
+		s.SpaceName = matched.label
+		s.SpaceIndex = int32(matched.number)
+		s.SpaceRole = proto.SessionSpaceOrdinary
+		s.ParentSpaceID = matched.parentID
+		if s.SessionID != "" {
+			if associatedRoots == nil {
+				associatedRoots = map[string]int{}
 			}
-			dir := cleanAbsDir(cmp.Or(s.WorkspaceCwd, s.Cwd), resolveDir)
-			if dir == "" {
-				continue
-			}
-			sessionKey := folderKey(dir)
-			bestLen, bestIdx, bestCount := -1, -1, 0
-			for ci, cand := range candidates {
-				if !localpath.Within(dir, cand.dir) {
-					continue
-				}
-				if cand.broad && sessionKey != cand.key {
-					continue
-				}
-				depth := len(cand.key)
-				if depth > bestLen {
-					bestLen = depth
-					bestIdx = ci
-					bestCount = 1
-				} else if depth == bestLen {
-					bestCount++
-				}
-			}
-			if bestCount != 1 {
-				continue
-			}
-			matched := candidates[bestIdx].space
-			s.SpaceKind = matched.kind
-			s.SpaceID = matched.id
-			s.SpaceName = matched.label
-			s.SpaceIndex = int32(matched.number)
-			s.SpaceRole = proto.SessionSpaceOrdinary
-			s.ParentSpaceID = matched.parentID
+			associatedRoots[s.SessionID] = i
 		}
 	}
-	ResolveSessions(list)
+	if len(associatedRoots) == 0 {
+		return
+	}
+	propagateAssociatedHerdrSpaces(list, associatedRoots)
+}
+
+// propagateAssociatedHerdrSpaces copies Herdr space placement ONLY along
+// delegated Codex subagent chains whose root was placed by AssociateHerdrSpaces.
+// Non-Codex sessions, unrelated sub-sessions, and RepoRoot are never touched.
+func propagateAssociatedHerdrSpaces(list []proto.Session, associatedRoots map[string]int) {
+	byID := make(map[string]int, len(list))
+	for i, s := range list {
+		if s.SessionID != "" {
+			byID[s.SessionID] = i
+		}
+	}
+	for i := range list {
+		s := &list[i]
+		if s.Agent != "codex" || s.Assistant || !s.IsSubagent {
+			continue
+		}
+		visited := map[string]bool{s.SessionID: true}
+		parent := s.ParentSessionID
+		rootID := ""
+		for parent != "" && !visited[parent] {
+			visited[parent] = true
+			rootID = parent
+			idx, ok := byID[parent]
+			if !ok {
+				if s.RootSessionID != "" {
+					rootID = s.RootSessionID
+				}
+				parent = ""
+				break
+			}
+			parent = list[idx].ParentSessionID
+		}
+		if parent != "" && visited[parent] {
+			continue // cycle: do not inherit
+		}
+		if rootID == "" {
+			rootID = s.RootSessionID
+		}
+		rootIdx, ok := associatedRoots[rootID]
+		if !ok {
+			continue
+		}
+		root := list[rootIdx]
+		s.RootSessionID = rootID
+		s.SpaceID, s.SpaceKind, s.SpaceName, s.SpaceIndex = root.SpaceID, root.SpaceKind, root.SpaceName, root.SpaceIndex
+		s.SpaceRole, s.ParentSpaceID = root.SpaceRole, root.ParentSpaceID
+	}
 }
 
 func isRunningCodexStatus(status string) bool {

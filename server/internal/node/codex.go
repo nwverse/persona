@@ -44,10 +44,11 @@ type codexRollout struct {
 type rolloutMeta struct {
 	threadID   string
 	cwd        string
-	sub        bool   // a subagent: thread_source "subagent", or a source of {"subagent": …}
-	root       string // the conversation a subagent belongs to (session_id, else parent_thread_id); "" when not given
-	forkedFrom string // non-subagent parent thread id from session_meta.payload.forked_from_id
-	valid      bool   // true once a complete session_meta line was parsed (never changes after)
+	started    time.Time // thread creation timestamp from session_meta.timestamp (zero when absent)
+	sub        bool      // a subagent: thread_source "subagent", or a source of {"subagent": …}
+	root       string    // the conversation a subagent belongs to (session_id, else parent_thread_id); "" when not given
+	forkedFrom string    // non-subagent parent thread id from session_meta.payload.forked_from_id
+	valid      bool      // true once a complete session_meta line was parsed (never changes after)
 }
 
 // rolloutCache is one rollout home's scan (Codex: ~/.codex, a compatible CLI: the CLI-specific data directory — the same layout).
@@ -313,6 +314,7 @@ func nodeRolloutMeta(m codexhistory.Meta) rolloutMeta {
 	return rolloutMeta{
 		threadID:   m.ThreadID(),
 		cwd:        m.Cwd(),
+		started:    m.StartedAt(),
 		sub:        m.Subagent(),
 		root:       m.Root(),
 		forkedFrom: m.ForkedFrom(),
@@ -410,8 +412,6 @@ var rolloutGlob = filepath.Glob
 // rolloutPath finds a session's rollout under a home by id.
 func rolloutPath(home, id string) string { return rolloutPathIn(home, id, nil) }
 
-// rolloutPathIn is rolloutPath with the look at the directories a miss depends on (missLook) taken once per home in a
-// list pass (listRound): the list asks for every thread with no rollout each second, most of them twice.
 func rolloutPathIn(home, id string, pass *rolloutRound) string {
 	_, byID, ok := scanRollouts(home, pass, nil)
 	if !ok {
@@ -420,11 +420,7 @@ func rolloutPathIn(home, id string, pass *rolloutRound) string {
 	if p := byID[id]; p != "" && fileExistsIn(p, pass.files()) {
 		return p
 	}
-	if !validID(id) {
-		return ""
-	}
-	if pass.refreshingRollouts(home) {
-		// A miss in the completed rollout index says nothing about files the refresh has yet to see.
+	if !validID(id) || pass.refreshingRollouts(home) {
 		return ""
 	}
 	look := pass.missLook(home)
@@ -435,72 +431,28 @@ func rolloutPathIn(home, id string, pass *rolloutRound) string {
 	if c == nil {
 		return ""
 	}
-	hit, hitOK, missStamp, ok := c.lookups.Lookup(id, look.at)
+	hit, hitOK, missStamp, missOK := c.lookups.Lookup(id, look.at)
 	c.unlock()
-	if hitOK {
-		var matches []string
-		if slices.Equal(dirStampsIn(hit.Dirs(), pass.files()), hit.DirStamp()) {
-			matches = rolloutMatchesIn(home, id, hit.Paths(), pass)
-			if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-				return ""
+	return codexhistory.ResolvePath(
+		home, id, look.stamp, hit, hitOK, missStamp, missOK,
+		func() bool { return pass.homeUnavailable(home) || pass.refreshingRollouts(home) },
+		func(dirs []string, usePass bool) []int64 {
+			if usePass {
+				return dirStampsIn(dirs, pass.files())
 			}
-		}
-		if len(matches) > 0 {
-			if slices.Equal(hit.Stamp(), look.stamp) {
-				return newestFirstIn(matches, pass.files())[0]
-			}
-			// Another thread's recent rollout does not invalidate this one. A name for this thread may be its move or
-			// continuation: look across history again, as the original lookup did.
-			recent := look.recentNames()
-			if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-				return ""
-			}
-			if !strings.Contains(recent, "-"+id) {
-				look.keepHit(id, matches)
-				return newestFirstIn(matches, pass.files())[0]
-			}
-		}
-	}
-	if ok && slices.Equal(missStamp, look.stamp) {
-		return ""
-	}
-	// A directory changed since the miss, but no rollout name in them has this id: no glob across all of history (each
-	// new rollout made every thread with none glob it again, 528 of them for 14 s of CPU).
-	if ok {
-		recent := look.recentNames()
-		if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-			return ""
-		}
-		if !strings.Contains(recent, "-"+id) {
-			look.keepMiss(id)
-			return ""
-		}
-	}
-	if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-		return ""
-	}
-	matches, _ := rolloutGlob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*-"+id+"*.jsonl*"))
-	matches = slices.DeleteFunc(matches, func(path string) bool { return rolloutID(path) == "" || rolloutThreadIDIn(home, path, pass) != id })
-	if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-		return ""
-	}
-	if len(matches) == 0 {
-		matches, _ = rolloutGlob(filepath.Join(home, "archived_sessions", "rollout-*-"+id+"*.jsonl*"))
-		matches = slices.DeleteFunc(matches, func(path string) bool { return rolloutID(path) == "" || rolloutThreadIDIn(home, path, pass) != id })
-		if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
-			return ""
-		}
-	}
-	if len(matches) == 0 {
-		// A rollout moved between the two globs (unarchived from archived_sessions into an older day) is in neither.
-		// The move changed a directory the look stamped: no miss on this look, so the next one globs again.
-		if slices.Equal(dirStampsIn(look.dirs, nil), look.stamp) {
-			look.keepMiss(id)
-		}
-		return ""
-	}
-	look.keepHit(id, matches)
-	return newestFirstIn(matches, pass.files())[0]
+			return dirStampsIn(dirs, nil)
+		},
+		func(paths []string) []string { return rolloutMatchesIn(home, id, paths, pass) },
+		func(matches []string) string { return newestFirstIn(matches, pass.files())[0] },
+		look.recentNames,
+		rolloutGlob,
+		func(matches []string) []string {
+			return slices.DeleteFunc(matches, func(path string) bool { return rolloutID(path) == "" || rolloutThreadIDIn(home, path, pass) != id })
+		},
+		func(matches []string) { look.keepHit(id, matches) },
+		func() { look.keepMiss(id) },
+		look.dirs,
+	)
 }
 
 // rolloutMatchesIn revalidates cached paths without holding rolloutCaches' lock: rolloutThreadIDIn's metadata cache takes
@@ -642,6 +594,10 @@ func fileExistsIn(path string, pass *listFS) bool {
 
 // codexSession is the last fallback for other hosts: the newest unclaimed conversation in the pane's directory.
 func (n *Node) codexSession(a host.Agent, taken map[string]host.Agent) string {
+	return n.codexSessionWith(codexhome.PaneUpdate{}, a, taken)
+}
+
+func (n *Node) codexSessionWith(update codexhome.PaneUpdate, a host.Agent, taken map[string]host.Agent) string {
 	if strings.LastIndex(a.Title, " | ") > 0 {
 		return "" // a named thread could not be identified: never substitute another conversation from its directory
 	}
@@ -650,16 +606,24 @@ func (n *Node) codexSession(a host.Agent, taken map[string]host.Agent) string {
 		cwd = a.Cwd
 	}
 	home := n.codexPaneHome(a.PaneID)
+	postStartup := !n.codexPanes.AppearedAtFrom(update, a.PaneID).IsZero()
+	matched := ""
 	for _, r := range rollouts(home) {
-		if !n.codexPanes.AllowRolloutGuess(a.PaneID, r.mtime) {
+		id := n.codexPublicID(home, r.id)
+		if !n.codexPanes.AllowRolloutGuessWith(update, a.PaneID, id, r.started) {
 			continue
 		}
-		id := n.codexPublicID(home, r.id)
 		if _, used := taken[id]; !used && !r.sub && r.cwd != "" && (r.cwd == cwd || r.cwd == a.Cwd) {
-			return id
+			if !postStartup {
+				return id
+			}
+			if matched != "" && matched != id {
+				return "" // ambiguous post-startup candidates: refuse to guess
+			}
+			matched = id
 		}
 	}
-	return ""
+	return matched
 }
 
 // codexByTitle finds the thread a Codex pane shows by the name in its title (codexrewrite.TitleName). Of several threads with

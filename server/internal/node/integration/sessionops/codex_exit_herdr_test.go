@@ -2,6 +2,7 @@ package sessionops_test
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -38,6 +39,8 @@ type multiAppServer struct {
 	threads       map[string]*multiCodexThread
 	resumed       []string
 	unsub         []string
+	failReadCount map[string]int
+	readFails     int
 	unsubHoldOnce chan struct{}
 	unsubHeld     bool
 	unsubFail     bool
@@ -170,6 +173,11 @@ func (s *multiAppServer) answer(method string, params json.RawMessage) (map[stri
 		slices.Sort(ids)
 		res["data"] = ids
 	case "thread/read", "thread/resume":
+		if method == "thread/read" && s.failReadCount[p.ThreadID] > 0 {
+			s.failReadCount[p.ThreadID]--
+			s.readFails++
+			return map[string]any{"error": map[string]any{"code": -32603, "message": "transient read failure"}}, nil
+		}
 		if method == "thread/resume" {
 			s.resumed = append(s.resumed, p.ThreadID)
 			select {
@@ -643,6 +651,19 @@ func TestCodexQuickRestartInSameHerdrPaneDoesNotInheritClosedThread(t *testing.T
 	}
 	h.setSnapshot(workspaces, tabs, []map[string]any{restartedAgent}, []map[string]any{restartedAgent})
 
+	// P1-7: Force an immediate refresh/list and verify NO intermediate snapshot leaks oldID on w1:p1.
+	var listRes struct {
+		Sessions []proto.Session `json:"sessions"`
+	}
+	if err := n.hub.Call(n.ctx, "sessions.list", map[string]any{}, &listRes); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range listRes.Sessions {
+		if row.SessionID == oldID && row.PaneID == "w1:p1" {
+			t.Fatalf("P1-7: intermediate snapshot after quick restart leaked old session on w1:p1: %+v", row)
+		}
+	}
+
 	// Old thread leaves w1:p1 and gets exit-released; w1:p1 gets a fresh waiting row, NOT oldID.
 	n.until("old thread unsubscribed after quick restart in same pane", func() bool {
 		return srv.unsubCount(oldID) >= 1
@@ -661,4 +682,243 @@ func TestCodexQuickRestartInSameHerdrPaneDoesNotInheritClosedThread(t *testing.T
 		}
 		return false
 	})
+}
+
+func TestCodexExitReleaseReconnectReadFailureRetainsTracking(t *testing.T) {
+	const tid = "01900000-0000-7000-8000-000000000015"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "epsilon-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, tid, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Epsilon", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": tid},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: tid, name: "epsilon thread", cwd: workDir})
+	n.node.CodexExits().SetTiming(300*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{tid: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("pane live and joined", tid, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Disconnect app-server, exit pane, and configure the first reconnect thread/read to fail
+	// while thread/loaded/list still includes tid (P1-1).
+	srv.mu.Lock()
+	srv.refuseConn = true
+	srv.failReadCount = map[string]int{tid: 1}
+	srv.mu.Unlock()
+	srv.closeSocket()
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+
+	n.until("grace expires while disconnected", func() bool {
+		return n.node.CodexExits().IsExited(tid)
+	})
+
+	// Reconnect: first refresh gets tid in thread/loaded/list, thread/read fails -> MUST keep tracking!
+	srv.setRefuseConn(false)
+	n.until("first post-reconnect thread/read failed", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.readFails >= 1
+	})
+	if !n.node.CodexExits().IsExited(tid) || !n.node.CodexExits().Tracked(tid) {
+		t.Fatal("P1-1: first-round thread/read failure after reconnect dropped exit tracking")
+	}
+	// On the next refresh, thread/read succeeds and thread/unsubscribe MUST run!
+	n.until("thread/unsubscribe runs after subsequent thread/read succeeds", func() bool {
+		return srv.unsubCount(tid) >= 1
+	})
+}
+
+func TestCodexExitReleaseDismissesStaleApprovalCardAndUnsubscribes(t *testing.T) {
+	const tid = "01900000-0000-7000-8000-000000000016"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "zeta-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, tid, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Zeta", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": tid},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: tid, name: "zeta thread", cwd: workDir})
+	n.node.CodexExits().SetTiming(300*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{tid: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("pane live and joined", tid, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Hold interaction.create pending (simulating an unanswered approval card on the phone)
+	// until the test completes.
+	askArrived := make(chan struct{}, 1)
+	unblockAsk := make(chan struct{})
+	t.Cleanup(func() { close(unblockAsk) })
+	origOnReq := n.hub.OnRequest
+	n.hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "interaction.create" {
+			select {
+			case askArrived <- struct{}{}:
+			default:
+			}
+			select {
+			case <-unblockAsk:
+			case <-ctx.Done():
+			}
+			return nil, context.Canceled
+		}
+		return origOnReq(ctx, method, params)
+	}
+
+	// Push a stale approval card (sets StatusBlocked via c.asks while turn is empty).
+	srv.push(map[string]any{
+		"id":     901,
+		"method": "item/commandExecution/requestApproval",
+		"params": map[string]any{"threadId": tid, "itemId": "call-stale-1", "command": "echo hi", "cwd": workDir},
+	})
+	select {
+	case <-askArrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("stale approval card did not reach interaction.create")
+	}
+
+	// Exit Codex from pane: stale card MUST be dismissed (no deadlock!) and thread/unsubscribe MUST run (P1-4).
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+	n.until("stale approval card dismissed and thread unsubscribed", func() bool {
+		return len(n.events("interaction.dismiss")) >= 1 && srv.unsubCount(tid) >= 1
+	})
+	n.untilRow("exited thread listed offline after stale card dismissal", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusOffline && !row.Attached && row.SpaceID == ""
+	})
+}
+
+func TestCodexExitReleaseConcurrentRefreshNoDeadlock(t *testing.T) {
+	const (
+		t1 = "01900000-0000-7000-8000-000000000017"
+		t2 = "01900000-0000-7000-8000-000000000018"
+	)
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "eta-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, t1, workDir, time.Now().Add(-time.Minute))
+	writeRolloutFixture(t, n.codexHome, t2, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Eta", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": t1},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n,
+		&multiCodexThread{id: t1, name: "eta 1", cwd: workDir},
+		&multiCodexThread{id: t2, name: "eta 2", cwd: workDir},
+	)
+	n.node.CodexExits().SetTiming(150*time.Millisecond, 500*time.Millisecond, 100*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{t1: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("t1 live and joined", t1, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Exit t1 while concurrently driving daemon refreshes (remote.mu -> registry.mu via registerCodex)
+	// and node session lists / exit release scans (registry.mu -> remote.mu previously ABBA deadlocked).
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 12 {
+			srv.push(map[string]any{"method": "thread/reverted", "params": map[string]any{"threadId": t2}})
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 12 {
+			n.must("sessions.list", map[string]any{})
+			select {
+			case <-done:
+				return
+			default:
+			}
+		}
+	}()
+	n.until("t1 unsubscribed cleanly without ABBA deadlock", func() bool {
+		return srv.unsubCount(t1) >= 1
+	})
+	close(done)
+	wg.Wait()
+}
+
+func TestCodexNewPaneRefusesOlderRolloutEvenAfterMtimeBump(t *testing.T) {
+	const (
+		oldID   = "01900000-0000-7000-8000-000000000019"
+		freshID = "01900000-0000-7000-8000-000000000020"
+	)
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "theta-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := writeRolloutFixture(t, n.codexHome, oldID, workDir, time.Now().Add(-5*time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Theta", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "shell", "number": 1}}
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+	n.configure()
+
+	// A new unnamed Codex pane appears AFTER node startup.
+	newCodex := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "foreground_pid": 51001,
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{newCodex}, []map[string]any{newCodex})
+
+	// Bump the older rollout's mtime AFTER the new pane appeared (while its session_meta.timestamp stays old):
+	// the new pane MUST NOT claim oldID (P1-9), it must stay on its own waiting row.
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(oldPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	n.until("new pane gets waiting row and does not take older rollout after mtime bump", func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if oldRow, ok := n.rows[oldID]; ok && oldRow.PaneID == "w1:p1" {
+			return false
+		}
+		for _, r := range n.rows {
+			if r.PaneID == "w1:p1" && r.AwaitingFirstMessage && r.SessionID != oldID {
+				return true
+			}
+		}
+		return false
+	})
+	_ = freshID
 }

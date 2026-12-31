@@ -1673,8 +1673,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		s.Title = codexhome.RowTitle(s.Title, s.Cwd)
 		// The rollout belongs to the thread across writer transitions. Approval
 		// authority still belongs to the joined runtime and is independent.
-		if !ownerAmbiguous && !s.IsSubagent && s.ParentThreadID == "" && s.SourceKind != "identity_conflict" &&
-			time.Since(s.UpdatedAt) < codexask.AskMaxAge && (s.SourceKind == "codex_app_server" && s.Capabilities.Send && s.Status != proto.StatusOffline || codexDesktopChatIn(src, cdx)) {
+		exitedOffline := n.codices != nil && n.codices.exits.IsExited(id) && s.Status == proto.StatusOffline
+		if !ownerAmbiguous && !exitedOffline && !s.IsSubagent && s.ParentThreadID == "" && s.SourceKind != "identity_conflict" &&
+			time.Since(s.UpdatedAt) < codexask.AskMaxAge && (s.SourceKind == "codex_app_server" && s.Capabilities.Send || codexDesktopChatIn(src, cdx)) {
 			desktopAsks[id] = src
 			s.Capabilities.AnswerQuestions = s.Capabilities.Send
 		}

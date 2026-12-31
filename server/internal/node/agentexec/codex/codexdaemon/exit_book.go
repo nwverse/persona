@@ -36,16 +36,20 @@ type ReleaseTarget struct {
 	generation  string
 	idle        bool
 	serverReady bool
+	stillLoaded bool
 }
 
 // NewReleaseTarget builds a ReleaseTarget snapshot for PlanRelease.
-func NewReleaseTarget(hasOwner bool, serverID, generation string, idle, serverReady bool) ReleaseTarget {
+// stillLoaded reports that the owning server's latest complete thread/loaded/list
+// still includes the thread even if its initial thread/read failed or timed out.
+func NewReleaseTarget(hasOwner bool, serverID, generation string, idle, serverReady, stillLoaded bool) ReleaseTarget {
 	return ReleaseTarget{
 		hasOwner:    hasOwner,
 		serverID:    serverID,
 		generation:  generation,
 		idle:        idle,
 		serverReady: serverReady,
+		stillLoaded: stillLoaded,
 	}
 }
 
@@ -53,6 +57,7 @@ type exitEntry struct {
 	live         bool
 	missingSince time.Time
 	exited       bool
+	epoch        uint64
 	serverID     string
 	home         string
 	releasedGen  string
@@ -155,6 +160,9 @@ func (b *ExitBook) Observe(live map[string]LiveThread, now time.Time, lookup fun
 			e = &exitEntry{}
 			b.entries[id] = e
 		}
+		if e.exited {
+			e.epoch++
+		}
 		e.live = true
 		e.missingSince = time.Time{}
 		e.exited = false
@@ -216,6 +224,7 @@ func (b *ExitBook) Observe(live map[string]LiveThread, now time.Time, lookup fun
 		}
 		if now.Sub(e.missingSince) >= grace {
 			e.exited = true
+			e.epoch++
 			newlyExited = append(newlyExited, id)
 		}
 	}
@@ -232,6 +241,38 @@ func (b *ExitBook) IsExited(id string) bool {
 	defer b.mu.Unlock()
 	e := b.entries[id]
 	return e != nil && e.exited && !e.live
+}
+
+// JoinFence captures whether id is currently exited and its exit-transition
+// epoch when a join starts. Pass the returned epoch to CanRememberJoin before
+// persisting config.Joined so a join started before grace expiry cannot write
+// back a forgotten join after grace expires.
+func (b *ExitBook) JoinFence(id string) (exited bool, epoch uint64) {
+	if b == nil || id == "" {
+		return false, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	if e == nil {
+		return false, 0
+	}
+	return e.exited && !e.live, e.epoch
+}
+
+// CanRememberJoin reports whether a join started at fenceEpoch may still
+// persist config.Joined for id.
+func (b *ExitBook) CanRememberJoin(id string, fenceEpoch uint64) bool {
+	if b == nil || id == "" {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	if e == nil {
+		return true
+	}
+	return (!e.exited || e.live) && e.epoch == fenceEpoch
 }
 
 // Tracked reports whether id is currently present in the exit book.
@@ -291,10 +332,12 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 			}
 			continue
 		}
-		if !t.serverReady {
-			// Retain tracking across app-server disconnects/reconnects so thread/unsubscribe
-			// still runs once reconnected if the thread remains loaded.
-			e.releasedGen = ""
+		if t.stillLoaded || !t.serverReady {
+			// Retain tracking across app-server disconnects/reconnects or failed
+			// thread/read calls while thread/loaded/list still names the thread.
+			if !t.serverReady {
+				e.releasedGen = ""
+			}
 			continue
 		}
 		// Confirmed unloaded on a ready server (or no server exists for this home).
@@ -306,8 +349,10 @@ func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home st
 	return due
 }
 
-// StartRelease claims id for one background unsubscribe attempt.
-func (b *ExitBook) StartRelease(id string, now time.Time) bool {
+// StartRelease claims id for one background unsubscribe attempt on currentGen.
+// Both periodic scans and event triggers pass currentGen so duplicate idle
+// events never re-run unsubscribe for a generation that was already released.
+func (b *ExitBook) StartRelease(id, currentGen string, now time.Time) bool {
 	if b == nil || id == "" {
 		return false
 	}
@@ -315,6 +360,9 @@ func (b *ExitBook) StartRelease(id string, now time.Time) bool {
 	defer b.mu.Unlock()
 	e := b.entries[id]
 	if e == nil || !e.exited || e.live || e.busy {
+		return false
+	}
+	if currentGen != "" && e.releasedGen == currentGen {
 		return false
 	}
 	if !e.nextRetry.IsZero() && now.Before(e.nextRetry) {
@@ -379,8 +427,24 @@ func (b *ExitBook) NoteUnloaded(id string) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if e := b.entries[id]; e != nil && e.exited && !e.live {
+	if e := b.entries[id]; e != nil && e.exited && !e.live && !e.busy {
 		delete(b.entries, id)
+	}
+}
+
+// Prune removes entries belonging to explicitly removed Codex homes or server
+// IDs while preserving entries for other homes across temporary disconnects.
+func (b *ExitBook) Prune(shouldRemoveHome func(string) bool, serverIDs map[string]bool) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, e := range b.entries {
+		if (e.home != "" && shouldRemoveHome != nil && shouldRemoveHome(e.home)) ||
+			(e.serverID != "" && serverIDs[e.serverID]) {
+			delete(b.entries, id)
+		}
 	}
 }
 

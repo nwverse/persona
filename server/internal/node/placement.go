@@ -715,7 +715,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	}
 	paneDeadline := time.Now().Add(n.codexHomeListBudget())
 	viewBefore := n.panes.View()
-	restartedCodex, leftCodex := n.codexPanes.Observe(codex, maps.Collect(viewBefore.All()), viewBefore.Starting, func(a host.Agent) (int, string) {
+	paneUpdate, restartedCodex, leftCodex := n.codexPanes.PlanObserve(codex, maps.Collect(viewBefore.All()), viewBefore.Starting, func(a host.Agent) (int, string) {
 		if a.ForegroundPID > 0 {
 			return a.ForegroundPID, procStartMarkOf(a.ForegroundPID)
 		}
@@ -727,24 +727,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 		return 0, ""
 	}, heard, time.Now())
-	if len(leftCodex) > 0 || len(restartedCodex) > 0 {
-		n.mu.Lock()
-		for _, p := range leftCodex {
-			delete(n.codexHookPanes, p)
-		}
-		for p := range restartedCodex {
-			delete(n.codexHookPanes, p)
-		}
-		n.mu.Unlock()
-	}
 	var codexReleases [][2]string
+	var dropManualWaits []string
+	var unknownCodex map[string]string
 	for _, a := range codex {
 		w := n.codexWaitOf(a.PaneID)
 		bound := n.panes.View().Session(a.PaneID)
 		reported := a.SessionID()
 		if restartedCodex[a.PaneID] && !n.panes.View().Starting(a.PaneID) {
 			if w != nil && w.Manual() {
-				n.panes.DropWait(n.paneGrants(), w)
+				dropManualWaits = append(dropManualWaits, a.PaneID)
 				w = nil
 			}
 			if bound != "" && !isCodexWaitID(bound) && bound != reported {
@@ -765,7 +757,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			continue
 		}
 		if !ok {
-			continue // an unreadable or ambiguous owner cannot drive this pane
+			// Terminal host confirms Codex is still running in this pane, but identity
+			// lookup transiently failed/timed out: preserve existing binding and exit
+			// tracking instead of misclassifying as absent.
+			if !restartedCodex[a.PaneID] && bound != "" && !isCodexWaitID(bound) {
+				if unknownCodex == nil {
+					unknownCodex = map[string]string{}
+				}
+				unknownCodex[a.PaneID] = bound
+			}
+			continue
 		}
 		id := look.id
 		if _, taken := m[id]; id == "" || taken {
@@ -795,7 +796,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		if n.panes.View().Starting(a.PaneID) {
 			continue // a start of ours: its thread is not on disk yet, and an older one in the directory is not it
 		}
-		if id := n.codexSession(a, m); id != "" {
+		if id := n.codexSessionWith(paneUpdate, a, m); id != "" {
 			m[id] = a
 			if guessedCodex == nil {
 				guessedCodex = map[string]string{}
@@ -805,30 +806,48 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	}
 	grants := n.sweepingGrants(n.resolveCodexRows(m))
 	var after []func()
+	var releasedBindings [][2]string
 	n.mu.Lock()
 	outcome := panes.ScanStale
 	for outcome == panes.ScanStale { // a hook, a start or a promotion came meanwhile: judge again
+		releasedBindings = releasedBindings[:0]
 		view := n.panes.View()
-		plan, moves, then := n.judgeScanLocked(view, epoch, gen, m, onList, manual, heard)
+		plan, moves, then := n.judgeScanWithRestartedLocked(view, epoch, gen, m, onList, manual, heard, restartedCodex)
+		for _, pane := range dropManualWaits {
+			plan = plan.WithDropManualWait(pane)
+		}
 		for _, r := range codexReleases {
-			plan = plan.WithRelease(r[0], r[1])
+			plan = plan.WithReleaseIdle(r[0], r[1])
 		}
 		for id, prev := range view.Agents() {
-			if codexhome.IsCodexAgent(prev.Agent) && prev.PaneID != "" && m[id].PaneID != prev.PaneID {
+			if codexhome.IsCodexAgent(prev.Agent) && prev.PaneID != "" && m[id].PaneID != prev.PaneID && unknownCodex[prev.PaneID] == "" {
 				plan = plan.WithReleaseIdle(prev.PaneID, id)
 			}
 		}
+		plan = plan.WithOnRelease(func(pane, session string) {
+			releasedBindings = append(releasedBindings, [2]string{pane, session})
+		}).WithOnCommit(func() {
+			n.codexPanes.Commit(paneUpdate, guessedCodex, unknownCodex)
+		})
 		for w, look := range named {
 			plan = plan.WithHeard(w, look.named, look.titled)
 		}
 		if outcome = n.panes.CommitScan(grants, plan); outcome == panes.ScanCommitted {
+			for _, p := range leftCodex {
+				delete(n.codexHookPanes, p)
+			}
+			for p := range restartedCodex {
+				delete(n.codexHookPanes, p)
+			}
 			after = then
 			n.followScanLocked(agents, moves)
 		}
 	}
 	n.mu.Unlock()
 	if outcome == panes.ScanCommitted {
-		n.codexPanes.SetGuessed(guessedCodex)
+		for _, r := range releasedBindings {
+			n.state.LeaveSwitchPane(r[1], r[0])
+		}
 		n.observeCodexExits()
 	}
 	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (record.Store.Connect).
@@ -843,12 +862,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 // setAgentsAt has it. It returns the plan to commit and, for once it is, whose launch records move and what to do
 // after n.mu is released.
 func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool) (plan panes.ScanPlan, moves []launchMove, after []func()) {
+	return n.judgeScanWithRestartedLocked(v, epoch, gen, found, onList, manual, heard, nil)
+}
+
+func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool, restartedCodex map[string]bool) (plan panes.ScanPlan, moves []launchMove, after []func()) {
 	m := maps.Clone(found)
 	for id, a := range found {
 		if isCodexWaitID(id) && v.Session(a.PaneID) != id {
 			// The look for threads won a concurrent refresh. Follow the current binding, including a pane that left.
 			delete(m, id)
-			if bound := v.Session(a.PaneID); bound != "" && !isCodexWaitID(bound) && !liveTaken(m, bound) {
+			if bound := v.Session(a.PaneID); bound != "" && !restartedCodex[a.PaneID] && !isCodexWaitID(bound) && !liveTaken(m, bound) {
 				m[bound] = a
 			}
 		}
@@ -861,7 +884,7 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 		if v.Starting(a.PaneID) || n.state.IsLoading() {
 			continue // the app's start, or the manager's stored binding, has the identity for this pane
 		}
-		if bound := v.Session(a.PaneID); bound != "" {
+		if bound := v.Session(a.PaneID); bound != "" && !restartedCodex[a.PaneID] {
 			if !liveTaken(m, bound) {
 				m[bound] = a // another refresh already created its row or attached its thread
 			}
