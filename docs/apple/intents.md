@@ -119,9 +119,9 @@ App Shortcut phrase.
   group's `GET /api/v1/mutes`, or the hub's `muted` stamp on the card) are skipped. So is one of a folder the user hides,
   by the hub's row or by what the app knows where the hub has none (`IntentSupport.waiting`, #51949). Where neither the first
   card's chat nor the one it is folded under has a row, the hub is asked for them by id first (`IntentPicker.checkingFirst`,
-  at most three reads). Without an answer that card stays the first: Siri says that it waits, not what it asks, and sends
-  the user to the app. If it turns out to be hidden, the next one is read out, and approved from the next request on. If the
-  hub has no row either, Siri reads the card out as before and does not approve it. A blocked bot's card
+  at most three reads). Only the hub and account that told of the card can say. If it has no row either, or does not
+  answer, that card stays the first: Siri says that it waits, not what it asks, and sends the user to the app. If it turns
+  out to be hidden, the next one is read out, and approved from the next request on. A blocked bot's card
   counts, and is neither read out nor settled; where only such cards wait, both intents say to handle it in Orca. So Siri
   never approves a card other than the one it just read out.
 - `permission` → `{allow:true}`; `plan` → `{approve:true, mode:"acceptEdits"}`, as the notification and Live Activity buttons

@@ -70,14 +70,14 @@ import Testing
         let cases = [
             Ask(name: "hidden", cards: [try far()], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "shown", cards: [try far()], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
-            Ask(name: "no row", cards: [try far()], answers: ["far": .none], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: false),
+            Ask(name: "no row", cards: [try far()], answers: ["far": .none], asked: ["far"], counted: 2, first: "ix-far", says: false, settles: false),
             Ask(name: "no answer", cards: [try far()], answers: [:], asked: ["far"], counted: 2, first: "ix-far", says: false, settles: false),
             Ask(name: "folded, hidden itself", cards: [try far(under: "p")], answers: ["far": hidden], asked: ["far"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "folded, shown itself", cards: [try far(under: "p")], answers: ["far": shown], asked: ["far"], counted: 2, first: "ix-far", says: true, settles: true),
             Ask(name: "folded under a hidden one", cards: [try far(under: "p"), try far("two", at: 2, under: "p")], answers: ["far": .none, "p": hidden],
                 asked: ["far", "p"], counted: 1, first: "ix-open", says: true, settles: false),
             Ask(name: "folded under a shown one", cards: [try far(under: "p")], answers: ["far": .none, "p": shown], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: true),
-            Ask(name: "folded, no row of either", cards: [try far(under: "p")], answers: ["far": .none, "p": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: true, settles: false),
+            Ask(name: "folded, no row of either", cards: [try far(under: "p")], answers: ["far": .none, "p": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: false, settles: false),
             Ask(name: "folded, no answer for the other", cards: [try far(under: "p")], answers: ["far": .none], asked: ["far", "p"], counted: 2, first: "ix-far", says: false, settles: false),
             Ask(name: "folded under one that is listed", cards: [try far(under: "later")], answers: [:], asked: [], counted: 2, first: "ix-far", says: true, settles: true),
             Ask(name: "not the first", cards: [try far(at: 9)], answers: [:], asked: [], counted: 2, first: "ix-open", says: true, settles: true),
@@ -100,6 +100,83 @@ import Testing
         let next = await IntentPicker.checkingFirst([open, try far()], rows: rows, sessions: rows, mutes: [:], hidden: { $0.sessionID == "far" }) { _ in .failed }
         #expect(next == [open] && ApproveFirstIntent.resolution(for: open) != nil)
     }
+
+    @MainActor private final class Hub {
+        enum Answer: Equatable { case row, hidden, none, list, elsewhere, late, down }
+        var answer = Answer.none, asked = 0
+        var whileAsked: () -> Void = {}
+
+        func client(_ group: String = "") -> APIClient {
+            var client = APIClient(config: ServerConfig(url: URL(string: "https://fake.invalid")!, token: "t"), group: group)
+            client.transport = { @MainActor in try self.reply($0) }
+            return client
+        }
+
+        private func reply(_ request: LocalRequest) throws -> Data {
+            asked += 1
+            whileAsked()
+            let id = request.query["session_id"] ?? "", far = ["machine_id": "m1", "session_id": id, "title": "SECRET", "cwd": "/w", "status": "idle"] as [String: Any]
+            let rows: [[String: Any]]
+            switch answer {
+            case .row: rows = [far]
+            case .hidden: rows = [far.merging(["hidden_by_directory": true]) { $1 }]
+            case .none: rows = []
+            case .list: rows = [far.merging(["session_id": "open"]) { $1 }] // an older one, which does not know the question
+            case .elsewhere: rows = [far.merging(["machine_id": "m2"]) { $1 }]
+            case .late: throw URLError(.timedOut)
+            case .down: throw APIError(status: 502, message: "x")
+            }
+            return try JSONSerialization.data(withJSONObject: ["sessions": rows, "remove": [], "has_more": false, "revision": "r1", "total": rows.count] as [String: Any])
+        }
+    }
+
+    /// The hub that told of the first card cannot say whose it is. Siri says that it waits and nothing of what is in it, settles neither that one
+    /// nor the next, and asks again the next time.
+    @Test(arguments: ["permission", "plan", "question", "screen", "elicitation"], [false, true])
+    func siriOnlySaysThatACardOfAnUnknownChatWaits(kind: String, folded: Bool) async throws {
+        var json: [String: Any] = ["id": "ix-far", "machine_id": "m1", "session_id": "far", "kind": kind, "created_at": "2026-12-30T10:00:01Z", "summary": "SECRET",
+                                   "tool_name": "SECRET", "session_title": "SECRET", "plan": "SECRET", "reason": "SECRET", "cwd": "/SECRET", "agent_label": "SECRET",
+                                   "questions": [["question": "SECRET?", "header": "SECRET", "multi_select": false, "options": [["label": "SECRET"]]] as [String: Any]]]
+        if folded { json["folded_under"] = "parent" }
+        let far = try JSON.decoder.decode(Interaction.self, from: JSONSerialization.data(withJSONObject: json)), open = try card("open", at: 8), rows = [try session("open")]
+        let hub = Hub(), other = Hub(), folder = FileManager.default.temporaryDirectory.appending(path: "siri-\(UUID().uuidString)")
+        let known = HiddenChats(folder: folder)
+        func told(by hubs: [APIClient]) async -> [Interaction] {
+            await IntentPicker.checkingFirst([open, far], rows: rows, sessions: rows, mutes: [:], hidden: known.contains) {
+                await IntentSupport.chat($0, of: hubs, noting: known, waiting: [])
+            }
+        }
+        let bare = Interaction(id: "x", machineID: "m1", sessionID: "x", kind: far.kind)
+        func isNeutral(_ cards: [Interaction]) -> Bool {
+            let target = ApproveFirstIntent.target(cards, sessions: rows, mutes: [:])
+            return cards.count == 2 && target?.id == "ix-far" && target.flatMap(ApproveFirstIntent.resolution) == nil && cards.contains(open)
+                && PersonaStatusIntent.text(sessions: rows, interactions: cards, mutes: [:]) == IntentText.status(working: 0, waiting: 2, first: IntentText.waitingPrompt(bare))
+        }
+        for answer in [Hub.Answer.none, .list, .elsewhere, .late, .down] {
+            hub.answer = answer
+            #expect(isNeutral(await told(by: [hub.client()])), "\(answer)")
+        }
+        hub.answer = .row // it is there again
+        let there = await told(by: [hub.client()])
+        #expect(there == [open, far])
+        #expect(PersonaStatusIntent.text(sessions: rows, interactions: there, mutes: [:]).contains("SECRET") == ["permission", "plan", "question"].contains(kind))
+        hub.answer = .none
+        #expect(isNeutral(await told(by: [hub.client()]))) // what it said before is not kept
+
+        other.answer = .row // the card's own hub is not paired any more, and another one has the same ids
+        #expect(isNeutral(await told(by: [other.client("work")])) && other.asked == 0)
+        for answer in [Hub.Answer.row, .hidden] { // another account while the first one's answer is on its way
+            let account = Box("a")
+            known.account = { _ in account.value }
+            hub.answer = answer
+            hub.whileAsked = { account.value = "b" }
+            #expect(isNeutral(await told(by: [hub.client()])) && known.now.isEmpty)
+        }
+        hub.whileAsked = {}
+        #expect(await told(by: [hub.client()]).map(\.id) == ["ix-open"] && known.now.count == 1) // hidden, as this account is told
+    }
+
+    private final class Box { var value: String; init(_ value: String) { self.value = value } }
 
     // MARK: The watch
 
