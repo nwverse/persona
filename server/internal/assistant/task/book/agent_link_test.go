@@ -10,9 +10,11 @@ import (
 func TestRecordAgentLinkRetainsRound(t *testing.T) {
 	now := time.Now().UTC()
 	task := Todo{Agents: []TodoAgent{{MachineID: "box", SessionID: "worker", LinkedAt: now, Title: "name"}}}
-	before := task.RecordAgentLink(TodoAgent{MachineID: "box", SessionID: "worker", LinkedAt: now.Add(time.Minute)})
-	if !before.Equal(now) || len(task.Agents) != 1 || task.Agents[0].Title != "name" || !task.Agents[0].LinkedAt.Equal(now) {
-		t.Fatalf("refresh overwrote continuing link: %+v", task.Agents)
+	refreshAt := now.Add(time.Minute)
+	before := task.RecordAgentLink(TodoAgent{MachineID: "box", SessionID: "worker", LinkedAt: refreshAt})
+	if !before.Equal(now) || len(task.Agents) != 1 || task.Agents[0].Title != "name" ||
+		!task.Agents[0].LinkedAt.Equal(now) || !task.Agents[0].ResumeInvalidatedAt.Equal(refreshAt) {
+		t.Fatalf("refresh overwrote continuing link or missed ResumeInvalidatedAt: %+v", task.Agents)
 	}
 	// Relinking after release must advance LinkedAt to the new binding generation.
 	relAt := now.Add(2 * time.Minute)

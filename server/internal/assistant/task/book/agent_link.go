@@ -23,6 +23,8 @@ func (t *Todo) RecordAgentLink(link TodoAgent) time.Time {
 		current.Source, current.Via = link.Source, link.Via
 		if !keepLinkedAt {
 			current.LinkedAt = link.LinkedAt
+		} else if link.LinkedAt.After(current.ResumeInvalidatedAt) {
+			current.ResumeInvalidatedAt = link.LinkedAt
 		}
 		current.Title = cmp.Or(link.Title, current.Title)
 		current.Cwd = cmp.Or(link.Cwd, current.Cwd)
