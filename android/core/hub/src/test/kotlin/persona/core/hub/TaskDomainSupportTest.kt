@@ -3665,6 +3665,486 @@ class TaskDomainSupportTest {
         assertFalse(modern.needsBoundedDetail(repeated, detailed = true))
     }
 
+    @Test fun twoOpenStepAsksOneResolvedElsewhereReconcilesCoreDetailByStepAndRound() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parent = "todo_parent"
+        val step1 = "todo_step1"
+        val step2 = "todo_step2"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r2 = "2026-12-31T05:10:00Z"
+        val resolvedStepAsk = OwnerAsk(
+            id = "step:$step1/todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            delivery = "blocked",
+            chosen = "Use fallback path",
+            risk = "open",
+        )
+        val openStepAsk = OwnerAsk(
+            id = "step:$step2/todo:decision@$r2",
+            kind = "decision",
+            home = "todo",
+            round = r2,
+            risk = "open",
+        )
+        fun previousRow(needs: CoreTaskNeeds? = null) = Todo(
+            id = parent,
+            title = "Redo the garden",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            askPending = null,
+            needs = needs,
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(resolvedStepAsk, openStepAsk),
+            ),
+        )
+        // The step task's own Core rows are authoritative: step1's ask was answered on another client (its row has
+        // no needs/ask_pending any more, though it was observed modern before), while step2 still asks at r2.
+        val stepStates = mapOf(
+            step1 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                modernObserved = true,
+            ),
+            step2 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r2,
+                askPending = true,
+                modernObserved = true,
+            ),
+        )
+        // Live Core detail for a parent whose own phase is needs_you carries no legacy view and no step list.
+        val detailRaw = raw(
+            """
+            {
+              "id": "$parent", "title": "Redo the garden", "phase": "needs_you",
+              "updated_at": "$updatedAt", "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+
+        val detailed = requireNotNull(mergeCoreTaskDetail(previousRow(), detailRaw, "assistant", stepStates))
+        assertEquals(listOf(openStepAsk), detailed.view?.asks)
+        assertNull(detailed.blockedViewAsk())
+        assertNull(detailed.blockedDecisionChoice())
+        assertEquals("open", detailed.view?.asks?.single()?.risk)
+        // Repeated detail reconciliation is idempotent and never resurrects the resolved round.
+        val repeated = requireNotNull(mergeCoreTaskDetail(detailed, detailRaw, "assistant", stepStates))
+        assertEquals(listOf(openStepAsk), repeated.view?.asks)
+
+        // Narrow Core list polls apply the same step/round reconciliation.
+        val narrowWire = CoreTaskRowWire(
+            id = parent,
+            title = "Redo the garden",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            origin = "conv_main",
+        )
+        val narrow = narrowWire.mergeInto(previousRow(), "assistant", stepStates = stepStates)
+        assertEquals(listOf(openStepAsk), narrow.view?.asks)
+        assertNull(narrow.blockedViewAsk())
+        val narrowRepeated = narrowWire.mergeInto(narrow, "assistant", stepStates = stepStates)
+        assertEquals(listOf(openStepAsk), narrowRepeated.view?.asks)
+
+        // When the parent previously cached its own leading need, its authoritative detail omission withdraws the
+        // asks; step authority only filters what the parent kept and never resurrects a withdrawn step ask.
+        val withParentNeeds = previousRow(CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1))
+        assertNull(requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant", stepStates)).view?.asks)
+        // Without step authority the legacy rules are unchanged: the detail omission drops the step list.
+        assertNull(requireNotNull(mergeCoreTaskDetail(withParentNeeds, detailRaw, "assistant")).view?.asks)
+    }
+
+    @Test fun stepRoundAdvanceAndClosureFenceOutOldRoundsButKeepOpenSecondarySteps() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parent = "todo_parent"
+        val step1 = "todo_step1"
+        val step2 = "todo_step2"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r2 = "2026-12-31T05:10:00Z"
+        val r3 = "2026-12-31T05:20:00Z"
+        val oldRoundAsk = OwnerAsk(
+            id = "step:$step1/todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val newRoundAsk = OwnerAsk(
+            id = "step:$step1/todo:decision@$r2",
+            kind = "decision",
+            home = "todo",
+            round = r2,
+            risk = "open",
+        )
+        val oldRunAsk = OwnerAsk(id = "step:$step2/run:m1/s1@$r1", kind = "question", home = "run")
+        val leadingRunAsk = OwnerAsk(id = "step:$step2/run:m1/s1@$r2", kind = "question", home = "run")
+        val newerRunAsk = OwnerAsk(id = "step:$step2/run:m1/s2@$r3", kind = "question", home = "run")
+        val row = Todo(
+            id = parent,
+            title = "Redo the garden",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(oldRoundAsk, newRoundAsk, oldRunAsk, leadingRunAsk, newerRunAsk),
+            ),
+        )
+        val detailRaw = raw(
+            """
+            {
+              "id": "$parent", "title": "Redo the garden", "phase": "needs_you",
+              "updated_at": "$updatedAt", "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        val advanced = mapOf(
+            step1 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r2,
+                askPending = true,
+                modernObserved = true,
+            ),
+            step2 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "question",
+                needsSince = r2,
+                modernObserved = true,
+            ),
+        )
+        val merged = requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", advanced))
+        // The advanced decision round drops r1 and keeps r2; the run round drops r1 (older than the leading asking
+        // run r2) while keeping r2 and the newer concurrent run ask r3.
+        assertEquals(listOf(newRoundAsk, leadingRunAsk, newerRunAsk), merged.view?.asks)
+
+        // A closed step withdraws every ask of that step even when a stale cached row still names its round.
+        val closed = advanced + (step2 to CoreStepAskAuthority(
+            parentId = parent,
+            phase = CoreTaskPhase.Done,
+            doneAt = r3,
+            modernObserved = true,
+        ))
+        val closedMerged = requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", closed))
+        assertEquals(listOf(newRoundAsk), closedMerged.view?.asks)
+
+        // A step detail round (ask.asked_at) fences an acceptance ask even when a run need leads the step row.
+        val leadingRun = mapOf(
+            step1 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "question",
+                needsSince = r1,
+                askPending = true,
+                askedAt = r2,
+                modernObserved = true,
+            ),
+        )
+        val leadingRunMerged = requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", leadingRun))
+        assertEquals(listOf(newRoundAsk), leadingRunMerged.view?.asks?.filter { it.id.startsWith("step:$step1/") })
+    }
+
+    @Test fun legacyHubStepOmissionKeepsPossiblyOpenStepAsks() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parent = "todo_parent"
+        val step1 = "todo_step1"
+        val step2 = "todo_step2"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r2 = "2026-12-31T05:10:00Z"
+        val step1Ask = OwnerAsk(
+            id = "step:$step1/todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val step2Ask = OwnerAsk(
+            id = "step:$step2/todo:decision@$r2",
+            kind = "decision",
+            home = "todo",
+            round = r2,
+            risk = "open",
+        )
+        val row = Todo(
+            id = parent,
+            title = "Redo the garden",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(step1Ask, step2Ask),
+            ),
+        )
+        // Older hubs omit needs/ask_pending on the step rows too; that omission is unknown, not a withdrawal.
+        val legacySteps = mapOf(
+            step1 to CoreStepAskAuthority(parentId = parent, phase = CoreTaskPhase.NeedsYou),
+            step2 to CoreStepAskAuthority(parentId = parent, phase = CoreTaskPhase.NeedsYou),
+        )
+        val detailRaw = raw(
+            """
+            {
+              "id": "$parent", "title": "Redo the garden", "phase": "needs_you",
+              "updated_at": "$updatedAt", "origin": "conv_main", "agents": []
+            }
+            """.trimIndent(),
+        )
+        val detailed = requireNotNull(mergeCoreTaskDetail(row, detailRaw, "assistant", legacySteps))
+        assertEquals(listOf(step1Ask, step2Ask), detailed.view?.asks)
+
+        // An explicit parent withdrawal (ask_pending=false) removes every cached ask; step authority must not
+        // resurrect a step ask the parent's own fold already removed, even for an older-hub step row.
+        val withdrawnWire = CoreTaskRowWire(
+            id = parent,
+            title = "Redo the garden",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            askPending = false,
+            origin = "conv_main",
+        )
+        assertNull(withdrawnWire.mergeInto(row, "assistant", stepStates = legacySteps).view?.asks)
+        // Without step rows the previous hub-compat withdrawal behavior is preserved.
+        assertNull(withdrawnWire.mergeInto(row, "assistant").view?.asks)
+    }
+
+    @Test fun parentWithdrawalDropsAllAsksAndLeadingNeedSwitchKeepsOpenStepAsk() {
+        val updatedAt = "2026-12-31T04:00:00Z"
+        val parent = "todo_parent"
+        val step1 = "todo_step1"
+        val r1 = "2026-12-31T05:00:00Z"
+        val parentAsk = OwnerAsk(
+            id = "todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val stepAsk = OwnerAsk(
+            id = "step:$step1/todo:decision@$r1",
+            kind = "decision",
+            home = "todo",
+            round = r1,
+            risk = "open",
+        )
+        val row = Todo(
+            id = parent,
+            title = "Redo the garden",
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = CoreTaskPhase.NeedsYou,
+            askPending = true,
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1),
+            itemType = "task",
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+                since = r1,
+                asks = listOf(parentAsk, stepAsk),
+            ),
+        )
+        val stepStates = mapOf(
+            step1 to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+        )
+        val withdrawnWire = CoreTaskRowWire(
+            id = parent,
+            title = "Redo the garden",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            askPending = false,
+            origin = "conv_main",
+        )
+        // Parent withdrawal (baseAsks == null) removes every ask; step authority never resurrects one.
+        val merged = withdrawnWire.mergeInto(row, "assistant", stepStates = stepStates)
+        assertNull(merged.view?.asks)
+        assertNull(merged.needs)
+        assertEquals(false, merged.askPending)
+
+        // When the parent stays in Needs you with a leading need, the open step ask survives the parent ask dropping.
+        val switchedWire = CoreTaskRowWire(
+            id = parent,
+            title = "Redo the garden",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = updatedAt,
+            needs = CoreTaskNeedsWire(kind = "verify", since = "2026-12-31T05:10:00Z"),
+            origin = "conv_main",
+        )
+        val switched = switchedWire.mergeInto(row, "assistant", stepStates = stepStates)
+        assertEquals(listOf(stepAsk), switched.view?.asks)
+    }
+
+    @Test fun selectStepAskStatesPrefersNewerKnownStepRowAndCoversKnownOnlySteps() {
+        val parent = "todo_parent"
+        val r1 = "2026-12-31T05:00:00Z"
+        val r2 = "2026-12-31T05:10:00Z"
+        val r3 = "2026-12-31T05:20:00Z"
+        val cached = mapOf(
+            "s1" to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+            "s2" to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                modernObserved = true,
+            ),
+            "s4" to CoreStepAskAuthority(
+                parentId = parent,
+                phase = CoreTaskPhase.Idle,
+                idleReason = CoreTaskIdleReason.StartFailed,
+                idleSince = r1,
+                modernObserved = true,
+            ),
+        )
+        val cachedVersions = mapOf("s1" to 3L, "s2" to 5L, "s4" to 2L)
+        fun stepTodo(
+            id: String,
+            phase: CoreTaskPhase,
+            needs: CoreTaskNeeds? = null,
+            askPending: Boolean? = null,
+            updatedAt: String = r2,
+        ) = Todo(
+            id = id,
+            title = id,
+            origin = "conv_main",
+            updatedAt = updatedAt,
+            phase = phase,
+            needs = needs,
+            askPending = askPending,
+            itemType = "task",
+            partOf = parent,
+        )
+        val known = listOf(
+            // Newer knownTodos row (version 7 > cached 3) overrides the cached round r1 with r2.
+            stepTodo("s1", CoreTaskPhase.NeedsYou, CoreTaskNeeds(CoreTaskNeedsKind.Decision, r2), askPending = true),
+            // Same version keeps the cached state.
+            stepTodo("s2", CoreTaskPhase.NeedsYou, CoreTaskNeeds(CoreTaskNeedsKind.Decision, r2), askPending = true),
+            // A step row only present in knownTodos is covered.
+            stepTodo("s3", CoreTaskPhase.NeedsYou, CoreTaskNeeds(CoreTaskNeedsKind.Question, r3), askPending = null),
+            // The known row moved past the cached version but omits idle details; the cached idle reason is preserved.
+            stepTodo("s4", CoreTaskPhase.Idle),
+            // A non-step row is ignored.
+            Todo(id = "plain", title = "plain", updatedAt = r2, phase = CoreTaskPhase.NeedsYou, itemType = "task"),
+        )
+        val knownVersions = mapOf("s1" to 7L, "s2" to 5L, "s3" to 4L, "s4" to 6L, "plain" to 9L)
+        val selected = selectStepAskStates(
+            cached = cached,
+            cachedVersions = cachedVersions,
+            known = known,
+            knownVersions = knownVersions,
+            modernObserved = { it == "s1" || it == "s2" || it == "s4" },
+        )
+        assertEquals(r2, selected.getValue("s1").needsSince)
+        assertEquals(r1, selected.getValue("s2").needsSince)
+        assertEquals(r3, selected.getValue("s3").needsSince)
+        assertEquals(CoreTaskIdleReason.StartFailed, selected.getValue("s4").idleReason)
+        assertNull(selected["plain"])
+    }
+
+    @Test fun resolveStepAskAuthorityKeepsNewerKnownStepRowOverOlderListRow() {
+        val parent = "todo_parent"
+        val r1 = "2026-12-31T05:00:00Z"
+        val olderRow = CoreTaskRowWire(
+            id = "s1",
+            partOf = parent,
+            title = "Step one",
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = "2026-12-31T04:00:00Z",
+            needs = CoreTaskNeedsWire(kind = "decision", since = r1),
+            askPending = true,
+        )
+        val newerKnown = Todo(
+            id = "s1",
+            title = "Step one",
+            updatedAt = "2026-12-31T05:00:00Z",
+            phase = CoreTaskPhase.Working,
+            itemType = "task",
+            partOf = parent,
+        )
+        val fromKnown = requireNotNull(
+            resolveStepAskAuthority(
+                row = olderRow,
+                known = newerKnown,
+                prior = null,
+                fresh = true,
+                movedSinceSnapshot = false,
+                version = 4L,
+                priorVersion = -1L,
+                modernObserved = true,
+            ),
+        )
+        assertEquals(CoreTaskPhase.Working, fromKnown.authority.phase)
+        assertNull(fromKnown.authority.needsKind)
+        assertEquals(4L, fromKnown.version)
+
+        // A detail committed since the previous snapshot keeps its prior authority over an older list row.
+        val prior = CoreStepAskAuthority(
+            parentId = parent,
+            phase = CoreTaskPhase.Working,
+            modernObserved = true,
+        )
+        assertNull(
+            resolveStepAskAuthority(
+                row = olderRow,
+                known = newerKnown,
+                prior = prior,
+                fresh = false,
+                movedSinceSnapshot = true,
+                version = 4L,
+                priorVersion = 4L,
+                modernObserved = true,
+            ),
+        )
+        // A fresh list row newer than the known row still builds the authority from the row.
+        val freshRow = olderRow.copy(updatedAt = "2026-12-31T06:00:00Z")
+        val fromRow = requireNotNull(
+            resolveStepAskAuthority(
+                row = freshRow,
+                known = newerKnown,
+                prior = null,
+                fresh = true,
+                movedSinceSnapshot = false,
+                version = 4L,
+                priorVersion = -1L,
+                modernObserved = true,
+            ),
+        )
+        assertEquals("decision", fromRow.authority.needsKind)
+        assertEquals(r1, fromRow.authority.needsSince)
+    }
+
     private fun view(
         section: TodoListSection,
         phase: TodoPhase = when (section) {

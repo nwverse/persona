@@ -1889,6 +1889,926 @@ class TaskDomainSupportStateMachineTest {
         assertEquals(listOf(parentAsk, stepAsk), confirmedOpen.view?.asks)
         assertEquals("open", confirmedOpen.view?.asks?.first()?.risk)
     }
+
+    // ---- Fixed-seed model-based verification of step-ask reconciliation by step and round ----
+
+    /**
+     * Domain truth of one step task as its own Core summary row reports it. A modern hub sends `needs`/`ask_pending`
+     * while an ask is open; an older hub omits both even with an open ask, so only a step that was observed modern can
+     * have its omission read as a withdrawal.
+     */
+    private data class StepTruth(
+        val id: String,
+        val modernObserved: Boolean = false,
+        val phase: CoreTaskPhase = CoreTaskPhase.NeedsYou,
+        val needsKind: String? = null,
+        val needsSince: String? = null,
+        val askPending: Boolean? = null,
+        val askedAt: String? = null,
+        val askKind: String? = null,
+        val askRound: String? = null,
+        val idleReason: CoreTaskIdleReason? = null,
+        val idleSince: String? = null,
+        val doneAt: String? = null,
+        val cancelledAt: String? = null,
+        val failedStartSuperseded: Boolean? = null,
+    ) {
+        val modern: Boolean get() = modernObserved || needsKind != null || askPending != null
+
+        fun authority(parentId: String) = CoreStepAskAuthority(
+            parentId = parentId,
+            phase = phase,
+            needsKind = needsKind,
+            needsSince = needsSince,
+            askPending = askPending,
+            askedAt = askedAt,
+            idleReason = idleReason,
+            idleSince = idleSince,
+            doneAt = doneAt,
+            cancelledAt = cancelledAt,
+            failedStartSuperseded = failedStartSuperseded,
+            modernObserved = modernObserved,
+        )
+    }
+
+    private data class StepMachineState(
+        val parent: Todo,
+        val steps: Map<String, StepTruth>,
+    )
+
+    private data class StepCounters(
+        var sequences: Int = 0,
+        var moves: Int = 0,
+        var narrowMerges: Int = 0,
+        var detailMerges: Int = 0,
+        var viewMerges: Int = 0,
+        var partialResolutions: Int = 0,
+        var legacyResolutions: Int = 0,
+        var roundAdvances: Int = 0,
+        var stepCloses: Int = 0,
+        var legacyOmissions: Int = 0,
+        var modernReturns: Int = 0,
+        var openStepKept: Int = 0,
+        var resolvedStepEvicted: Int = 0,
+        var legacyStepKept: Int = 0,
+        var closedStepEvicted: Int = 0,
+        var idempotentRepeats: Int = 0,
+        var phaseLeaves: Int = 0,
+        var stepPhaseMoves: Int = 0,
+        var nonNeedsYouLegacyEvicted: Int = 0,
+        var userCheckKept: Int = 0,
+        var idleRetryKept: Int = 0,
+        var runWithoutNeedEvicted: Int = 0,
+        var withdrawnNoResurrection: Int = 0,
+        var viewRefreshes: Int = 0,
+    )
+
+    private fun stepIdOf(ask: OwnerAsk): String = ask.id.removePrefix("step:").substringBefore('/')
+    private fun stepInnerOf(ask: OwnerAsk): String = ask.id.removePrefix("step:").substringAfter('/', "")
+    private fun stepRoundOf(ask: OwnerAsk): String? =
+        ask.round?.takeIf { it.isNotBlank() } ?: ask.id.substringAfterLast('@', "").takeIf { it.isNotBlank() }
+
+    private fun stepVerify(step: String, round: String) = OwnerAsk(
+        id = "step:$step/todo:verify@$round",
+        kind = "verify",
+        home = "todo",
+        round = round,
+        risk = "safe",
+    )
+
+    private fun stepAskFor(step: String, kind: String, round: String, blocked: Boolean = false): OwnerAsk = when (kind) {
+        "decision" -> stepDecision(step, round, blocked)
+        "retry" -> stepRetry(step, round)
+        "verify" -> stepVerify(step, round)
+        else -> stepRun(step, round, kind)
+    }
+
+    private fun stepTruthFor(step: String, kind: String, round: String, modern: Boolean): StepTruth = StepTruth(
+        id = step,
+        modernObserved = modern,
+        phase = CoreTaskPhase.NeedsYou,
+        needsKind = if (modern) kind else null,
+        needsSince = if (modern) round else null,
+        askPending = when {
+            !modern -> null
+            kind == "decision" || kind == "verify" -> true
+            kind == "retry" -> false
+            else -> null
+        },
+        askedAt = if (modern && (kind == "decision" || kind == "verify")) round else null,
+        askKind = kind,
+        askRound = round,
+    )
+
+    /** Independent oracle: whether the cached step ask stays open under the step task's current Core truth. */
+    private fun refStepAskOpen(ask: OwnerAsk, step: StepTruth): Boolean {
+        if (step.phase == CoreTaskPhase.Done || step.phase == CoreTaskPhase.Cancelled ||
+            step.doneAt != null || step.cancelledAt != null || step.failedStartSuperseded == true
+        ) {
+            return false
+        }
+        val inner = stepInnerOf(ask)
+        val round = ask.refTimestamp()
+        val retry = inner.startsWith("todo:retry@") || ask.kind == "retry"
+        val run = inner.startsWith("run:") || (ask.home == "run" && !inner.startsWith("todo:"))
+        val decision = !retry && !run && (
+            inner.startsWith("todo:decision@") || ask.kind == "decision" ||
+                (ask.delivery == "blocked" && !ask.chosen.isNullOrBlank())
+            )
+        when (step.phase) {
+            CoreTaskPhase.Working, CoreTaskPhase.Waiting -> return false
+            CoreTaskPhase.Idle -> {
+                if (!retry) return false
+                val startFailed = step.idleReason == CoreTaskIdleReason.StartFailed || step.failedStartSuperseded == false
+                if (!startFailed) return false
+                val idleSince = step.idleSince?.takeIf { it.isNotBlank() }
+                return if (idleSince != null && round != null) parseTime(idleSince) == round else true
+            }
+            CoreTaskPhase.PendingReview -> {
+                if (run || retry || decision) return false
+                if (step.askPending == false) return false
+                val detailRound = step.askedAt?.takeIf { it.isNotBlank() }
+                return if (detailRound != null && round != null) parseTime(detailRound) == round else true
+            }
+            else -> Unit
+        }
+        if (step.phase == CoreTaskPhase.NeedsYou && !step.modern) return true
+        val needsKind = step.needsKind?.takeIf { it.isNotBlank() }
+        val needsSince = step.needsSince?.takeIf { it.isNotBlank() }
+        val sameRound = round != null && parseTime(needsSince) == round
+        if (retry) {
+            if (needsKind != "retry") return false
+            return if (round == null || needsSince == null) true else sameRound
+        }
+        if (run) {
+            if (needsKind == null) return false
+            if (needsKind !in setOf("question", "plan", "tool", "secret", "form", "terminal")) return false
+            if (round == null || needsSince == null) return true
+            if (sameRound) return true
+            val needAt = parseTime(needsSince) ?: return true
+            val askAt = round ?: return true
+            return !needAt.isAfter(askAt)
+        }
+        val askKind = ask.kind.takeIf { it.isNotBlank() } ?: if (inner.startsWith("todo:decision@")) "decision" else null
+        if (needsKind != null && askKind != null && needsKind == askKind) {
+            if (sameRound) return true
+            if (needsSince != null && round != null) return false
+        }
+        if (step.askPending == true) {
+            val detailRound = step.askedAt?.takeIf { it.isNotBlank() }
+            if (detailRound != null && round != null) return parseTime(detailRound) == round
+            return true
+        }
+        return false
+    }
+
+    private fun stepAuthorities(steps: Map<String, StepTruth>): Map<String, CoreStepAskAuthority> =
+        steps.mapValues { it.value.authority(TASK_ID) }
+
+    private fun stepParentRow(
+        phase: CoreTaskPhase,
+        asks: List<OwnerAsk>,
+        askPending: Boolean? = null,
+        needs: CoreTaskNeeds? = null,
+        doneAt: String? = null,
+        cancelledAt: String? = null,
+        failedStartSuperseded: Boolean? = null,
+    ) = Todo(
+        id = TASK_ID,
+        title = TASK_TITLE,
+        origin = OWNER,
+        directionId = OWNER,
+        effectiveDirectionId = OWNER,
+        updatedAt = UPDATED,
+        phase = phase,
+        askPending = askPending,
+        needs = needs,
+        itemType = "task",
+        doneAt = doneAt,
+        cancelledAt = cancelledAt,
+        failedStartSuperseded = failedStartSuperseded,
+        view = TodoSummary(
+            phase = TodoPhase.NeedsYou,
+            section = TodoListSection.NeedsYou,
+            reason = TodoReason.OwnerDecides,
+            since = ROUNDS.first(),
+            asks = asks.takeIf { it.isNotEmpty() },
+        ),
+    )
+
+    private fun checkStepFold(
+        ctx: String,
+        before: Todo,
+        after: Todo,
+        baseline: Todo,
+        steps: Map<String, StepTruth>,
+        counters: StepCounters,
+    ) {
+        val beforeStepAsks = before.view?.asks.orEmpty().filter { it.refStep() }
+        val afterAll = after.view?.asks.orEmpty()
+        val afterStepAsks = afterAll.filter { it.refStep() }
+        val terminal = after.phase == CoreTaskPhase.Done || after.phase == CoreTaskPhase.Cancelled ||
+            after.doneAt != null || after.cancelledAt != null || after.failedStartSuperseded == true
+        val needsYou = after.phase == CoreTaskPhase.NeedsYou
+        // With no step authority the fold returns the parent's own baseAsks; null there means the parent withdrew
+        // every ask, and step authority must never resurrect one of them.
+        val baselineAsks = baseline.view?.asks.orEmpty()
+        val baseWithdrawn = baseline.view?.asks == null
+        if (baseWithdrawn && needsYou && !terminal && beforeStepAsks.isNotEmpty() && afterStepAsks.isEmpty()) {
+            counters.withdrawnNoResurrection++
+        }
+        if (!afterStepAsks.all { it in beforeStepAsks }) {
+            fail(ctx, "step reconciliation invented asks $afterStepAsks not in $beforeStepAsks")
+        }
+        for (ask in beforeStepAsks) {
+            val truth = steps[stepIdOf(ask)] ?: fail(ctx, "missing step truth for ${ask.id}")
+            val inBase = ask in baselineAsks
+            val expected = if (terminal || !needsYou || baseWithdrawn || !inBase) false else refStepAskOpen(ask, truth)
+            val actual = ask in afterStepAsks
+            if (actual != expected) {
+                fail(ctx, "step ask ${ask.id} kept=$actual expected=$expected inBase=$inBase truth=$truth after=$afterAll")
+            }
+            when {
+                expected && truth.modern && needsYou && !terminal -> counters.openStepKept++
+                !expected && truth.modern && truth.phase == CoreTaskPhase.Done -> counters.closedStepEvicted++
+                !expected && truth.modern -> counters.resolvedStepEvicted++
+                expected && !truth.modern && needsYou && !terminal -> counters.legacyStepKept++
+            }
+            if (!expected && needsYou && !terminal &&
+                truth.phase in setOf(CoreTaskPhase.Working, CoreTaskPhase.Waiting, CoreTaskPhase.Idle, CoreTaskPhase.PendingReview)
+            ) {
+                counters.nonNeedsYouLegacyEvicted++
+            }
+            if (expected && truth.phase == CoreTaskPhase.PendingReview) counters.userCheckKept++
+            if (expected && truth.phase == CoreTaskPhase.Idle) counters.idleRetryKept++
+            if (!expected && truth.phase == CoreTaskPhase.NeedsYou && truth.needsKind == null &&
+                truth.askPending == true && stepInnerOf(ask).startsWith("run:")
+            ) {
+                counters.runWithoutNeedEvicted++
+            }
+        }
+        val expectedNonStep = baseline.view?.asks.orEmpty().filterNot { it.refStep() }
+        val actualNonStep = afterAll.filterNot { it.refStep() }
+        if (actualNonStep != expectedNonStep) {
+            fail(ctx, "step reconciliation changed non-step asks actual=$actualNonStep expected=$expectedNonStep")
+        }
+        if (needsYou && !terminal && !baseWithdrawn && beforeStepAsks.isNotEmpty() &&
+            beforeStepAsks.all { ask ->
+                val truth = steps[stepIdOf(ask)]
+                ask in baselineAsks && truth != null && truth.phase == CoreTaskPhase.NeedsYou && !truth.modern
+            }
+        ) {
+            if (!afterStepAsks.containsAll(beforeStepAsks)) {
+                fail(ctx, "legacy step omission dropped asks $beforeStepAsks -> $afterStepAsks")
+            }
+        }
+    }
+
+    private fun stepNarrow(state: StepMachineState, wire: RefWire, ctx: String, counters: StepCounters): StepMachineState {
+        val auth = stepAuthorities(state.steps)
+        val before = state.parent
+        val merged = wire.toWire().mergeInto(before, OWNER, stepStates = auth)
+        val baseline = wire.toWire().mergeInto(before, OWNER)
+        checkStepFold(ctx, before, merged, baseline, state.steps, counters)
+        val repeated = wire.toWire().mergeInto(merged, OWNER, stepStates = auth)
+        val onceStepAsks = merged.view?.asks.orEmpty().filter { it.refStep() }
+        val repeatedStepAsks = repeated.view?.asks.orEmpty().filter { it.refStep() }
+        if (repeatedStepAsks != onceStepAsks) {
+            fail(ctx, "repeated narrow with step authority not idempotent once=$onceStepAsks twice=$repeatedStepAsks")
+        }
+        counters.narrowMerges++
+        counters.idempotentRepeats++
+        return state.copy(parent = merged)
+    }
+
+    private fun stepDetail(state: StepMachineState, detail: RefDetail, ctx: String, counters: StepCounters): StepMachineState {
+        val auth = stepAuthorities(state.steps)
+        val before = state.parent
+        val rawDetail = detail.toRaw()
+        val merged = requireNotNull(mergeCoreTaskDetail(before, rawDetail, OWNER, auth)) { "$ctx: detail returned null" }
+        val baseline = requireNotNull(mergeCoreTaskDetail(before, rawDetail, OWNER)) { "$ctx: baseline detail returned null" }
+        if (detail.view != null) {
+            if (merged.view?.asks != baseline.view?.asks) {
+                fail(ctx, "detail view fold altered by step authority actual=${merged.view?.asks} expected=${baseline.view?.asks}")
+            }
+            counters.viewMerges++
+            return state.copy(parent = merged)
+        }
+        checkStepFold(ctx, before, merged, baseline, state.steps, counters)
+        counters.detailMerges++
+        val repeated = requireNotNull(mergeCoreTaskDetail(merged, rawDetail, OWNER, auth)) { "$ctx: repeated detail returned null" }
+        val onceStepAsks = merged.view?.asks.orEmpty().filter { it.refStep() }
+        val repeatedStepAsks = repeated.view?.asks.orEmpty().filter { it.refStep() }
+        if (repeatedStepAsks != onceStepAsks) {
+            fail(ctx, "repeated detail with step authority not idempotent once=$onceStepAsks twice=$repeatedStepAsks")
+        }
+        counters.idempotentRepeats++
+        return state.copy(parent = merged)
+    }
+
+    private fun cachedStepAsks(state: StepMachineState): List<OwnerAsk> =
+        state.parent.view?.asks.orEmpty().filter { it.refStep() }
+
+    private fun openStepIds(state: StepMachineState): List<String> =
+        cachedStepAsks(state).map { stepIdOf(it) }.distinct()
+            .filter { state.steps[it]?.phase == CoreTaskPhase.NeedsYou }
+
+    private fun randomParentWire(rng: Random): RefWire = when (rng.nextInt(10)) {
+        0 -> RefWire(CoreTaskPhase.NeedsYou)
+        1 -> RefWire(CoreTaskPhase.NeedsYou, askPending = false)
+        2 -> RefWire(CoreTaskPhase.NeedsYou, askPending = true)
+        3 -> RefWire(
+            CoreTaskPhase.NeedsYou,
+            listOf("decision", "plan", "question", "retry").random(rng),
+            ROUNDS.random(rng),
+            listOf<Boolean?>(null, true, false).random(rng),
+        )
+        4 -> RefWire(CoreTaskPhase.NeedsYou, "retry", STEP_FAILED_AT, listOf<Boolean?>(null, false).random(rng))
+        else -> RefWire(CoreTaskPhase.NeedsYou, listOf("decision", "plan", "question", "verify").random(rng), ROUNDS.random(rng))
+    }
+
+    private fun randomStepDetail(rng: Random, state: StepMachineState): RefDetail = when (rng.nextInt(8)) {
+        0 -> RefDetail(
+            phase = CoreTaskPhase.NeedsYou,
+            needsKeyPresent = true,
+            needsKind = null,
+            needsSince = null,
+            askPendingKeyPresent = true,
+            askPending = false,
+        )
+        1 -> RefDetail(
+            phase = CoreTaskPhase.NeedsYou,
+            needsKeyPresent = true,
+            needsKind = "decision",
+            needsSince = ROUNDS.random(rng),
+            askPendingKeyPresent = true,
+            askPending = true,
+            ask = decisionAsk(ROUNDS.first()),
+        )
+        2 -> RefDetail(phase = CoreTaskPhase.NeedsYou)
+        3 -> {
+            val kind = listOf("decision", "plan", "question", "verify").random(rng)
+            RefDetail(
+                phase = CoreTaskPhase.NeedsYou,
+                needsKeyPresent = true,
+                needsKind = kind,
+                needsSince = ROUNDS.random(rng),
+                askPendingKeyPresent = true,
+                askPending = listOf<Boolean?>(null, true, false).random(rng),
+            )
+        }
+        4 -> RefDetail(phase = CoreTaskPhase.NeedsYou, view = RefView(asks = state.parent.view?.asks, since = ROUNDS.first()))
+        5 -> RefDetail(phase = CoreTaskPhase.Working)
+        6 -> RefDetail(phase = CoreTaskPhase.Done, doneAt = ROUNDS.last())
+        else -> RefDetail(
+            phase = CoreTaskPhase.NeedsYou,
+            needsKeyPresent = true,
+            needsKind = "retry",
+            needsSince = STEP_FAILED_AT,
+            askPendingKeyPresent = true,
+            askPending = false,
+        )
+    }
+
+    private fun resolveStep(state: StepMachineState, rng: Random, ctx: String, counters: StepCounters): StepMachineState {
+        val id = openStepIds(state).randomOrNull(rng) ?: return state
+        val pick = state.steps.getValue(id)
+        val updated = if (pick.modernObserved) {
+            counters.partialResolutions++
+            pick.copy(needsKind = null, needsSince = null, askPending = null, askedAt = null)
+        } else {
+            counters.legacyResolutions++
+            pick
+        }
+        val next = state.copy(steps = state.steps + (id to updated))
+        return stepNarrow(next, RefWire(CoreTaskPhase.NeedsYou), "$ctx.resolve", counters)
+    }
+
+    private fun advanceStep(state: StepMachineState, rng: Random, ctx: String, counters: StepCounters): StepMachineState {
+        val asks = cachedStepAsks(state).filter { state.steps[stepIdOf(it)]?.phase == CoreTaskPhase.NeedsYou }
+        val ask = asks.randomOrNull(rng) ?: return state
+        val id = stepIdOf(ask)
+        val pick = state.steps.getValue(id)
+        val currentRound = pick.needsSince ?: stepRoundOf(ask)
+        val currentAt = currentRound?.let(::parseTime) ?: return state
+        val newer = ROUNDS.mapNotNull { r -> parseTime(r)?.takeIf { it.isAfter(currentAt) }?.let { r to it } }
+            .minByOrNull { it.second }?.first ?: return state
+        counters.roundAdvances++
+        val kind = pick.needsKind ?: when {
+            stepInnerOf(ask).startsWith("todo:decision@") -> "decision"
+            stepInnerOf(ask).startsWith("todo:retry@") -> "retry"
+            stepInnerOf(ask).startsWith("todo:verify@") -> "verify"
+            else -> ask.kind.ifBlank { "question" }
+        }
+        val updated = if (pick.modernObserved) {
+            pick.copy(
+                needsSince = newer,
+                askedAt = if (kind == "decision" || kind == "verify") newer else pick.askedAt,
+                askRound = newer,
+            )
+        } else {
+            pick.copy(askRound = newer)
+        }
+        val newAsk = stepAskFor(id, kind, newer)
+        val cached = state.parent.view?.asks.orEmpty()
+        val withNew = if (cached.any { it.id == newAsk.id }) cached else cached + newAsk
+        val next = state.copy(
+            parent = state.parent.copy(view = state.parent.view?.copy(asks = withNew)),
+            steps = state.steps + (id to updated),
+        )
+        return stepNarrow(next, RefWire(CoreTaskPhase.NeedsYou), "$ctx.advance", counters)
+    }
+
+    private fun closeStep(state: StepMachineState, rng: Random, ctx: String, counters: StepCounters): StepMachineState {
+        val id = openStepIds(state).randomOrNull(rng) ?: return state
+        val pick = state.steps.getValue(id)
+        counters.stepCloses++
+        val updated = pick.copy(
+            phase = CoreTaskPhase.Done,
+            doneAt = ROUNDS.last(),
+            needsKind = null,
+            needsSince = null,
+            askPending = null,
+            askedAt = null,
+        )
+        val next = state.copy(steps = state.steps + (id to updated))
+        return stepNarrow(next, RefWire(CoreTaskPhase.NeedsYou), "$ctx.close", counters)
+    }
+
+    private fun legacyOmissionMove(state: StepMachineState, ctx: String, counters: StepCounters): StepMachineState {
+        val legacy = openStepIds(state).filter { id ->
+            val truth = state.steps[id]
+            truth != null && !truth.modern
+        }
+        if (legacy.isEmpty()) return state
+        counters.legacyOmissions++
+        val narrow = stepNarrow(state, RefWire(CoreTaskPhase.NeedsYou), "$ctx.legacy-narrow", counters)
+        return stepDetail(narrow, RefDetail(phase = CoreTaskPhase.NeedsYou), "$ctx.legacy-detail", counters)
+    }
+
+    private fun modernReturnMove(state: StepMachineState, rng: Random, ctx: String, counters: StepCounters): StepMachineState {
+        val legacyAsks = cachedStepAsks(state).filter { id ->
+            val truth = state.steps[stepIdOf(id)]
+            truth != null && truth.phase == CoreTaskPhase.NeedsYou && !truth.modernObserved
+        }
+        val ask = legacyAsks.randomOrNull(rng) ?: return state
+        val id = stepIdOf(ask)
+        val kind = when {
+            stepInnerOf(ask).startsWith("todo:decision@") -> "decision"
+            stepInnerOf(ask).startsWith("todo:retry@") -> "retry"
+            stepInnerOf(ask).startsWith("todo:verify@") -> "verify"
+            else -> ask.kind.ifBlank { "question" }
+        }
+        val round = stepRoundOf(ask) ?: ROUNDS.random(rng)
+        counters.modernReturns++
+        val next = state.copy(steps = state.steps + (id to stepTruthFor(id, kind, round, modern = true)))
+        return stepNarrow(next, RefWire(CoreTaskPhase.NeedsYou), "$ctx.modern-return", counters)
+    }
+
+    /**
+     * Moves a step out of Needs you (Working, Waiting, Idle start_failed/not_started, PendingReview user_check),
+     * keeping or clearing the modern ask fields according to the target state. A step that never carried modern ask
+     * fields (an older hub) exercises the phase-first rules, where the required Core `phase` still proves withdrawal.
+     */
+    private fun stepPhaseMove(state: StepMachineState, rng: Random, ctx: String, counters: StepCounters): StepMachineState {
+        val openIds = openStepIds(state)
+        if (openIds.isEmpty()) return state
+        val choice = rng.nextInt(8)
+        val retryIds = openIds.filter { id ->
+            cachedStepAsks(state).any { stepIdOf(it) == id && (stepInnerOf(it).startsWith("todo:retry@") || it.kind == "retry") }
+        }
+        val verifyIds = openIds.filter { id ->
+            cachedStepAsks(state).any { stepIdOf(it) == id && (stepInnerOf(it).startsWith("todo:verify@") || it.kind == "verify") }
+        }
+        val candidates = when (choice) {
+            2, 6 -> retryIds.ifEmpty { openIds }
+            4, 5 -> verifyIds.ifEmpty { openIds }
+            else -> openIds
+        }
+        val id = candidates.randomOrNull(rng) ?: return state
+        val pick = state.steps.getValue(id)
+        val cachedRound = cachedStepAsks(state).firstOrNull { stepIdOf(it) == id }?.let(::stepRoundOf)
+        val updated = when (choice) {
+            0 -> pick.copy(
+                phase = CoreTaskPhase.Working,
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                askedAt = null,
+            )
+            1 -> pick.copy(
+                phase = CoreTaskPhase.Waiting,
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                askedAt = null,
+            )
+            2 -> pick.copy(
+                phase = CoreTaskPhase.Idle,
+                idleReason = CoreTaskIdleReason.StartFailed,
+                idleSince = pick.needsSince ?: cachedRound ?: ROUNDS.random(rng),
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                askedAt = null,
+                failedStartSuperseded = null,
+            )
+            3 -> pick.copy(
+                phase = CoreTaskPhase.Idle,
+                idleReason = CoreTaskIdleReason.NotStarted,
+                idleSince = ROUNDS.random(rng),
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                askedAt = null,
+                failedStartSuperseded = null,
+            )
+            4 -> pick.copy(
+                phase = CoreTaskPhase.PendingReview,
+                needsKind = null,
+                needsSince = null,
+                askPending = true,
+                askedAt = pick.askedAt ?: pick.needsSince,
+                idleReason = null,
+                idleSince = null,
+            )
+            5 -> pick.copy(
+                phase = CoreTaskPhase.PendingReview,
+                needsKind = null,
+                needsSince = null,
+                askPending = false,
+                askedAt = null,
+                idleReason = null,
+                idleSince = null,
+            )
+            6 -> pick.copy(
+                phase = CoreTaskPhase.Idle,
+                idleReason = CoreTaskIdleReason.StartFailed,
+                idleSince = pick.needsSince ?: cachedRound ?: ROUNDS.random(rng),
+                needsKind = null,
+                needsSince = null,
+                askPending = null,
+                askedAt = null,
+                failedStartSuperseded = false,
+            )
+            else -> pick.copy(
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = null,
+                needsSince = null,
+                askPending = true,
+                askedAt = null,
+                idleReason = null,
+                idleSince = null,
+            )
+        }
+        counters.stepPhaseMoves++
+        val next = state.copy(steps = state.steps + (id to updated))
+        return stepNarrow(next, RefWire(CoreTaskPhase.NeedsYou), "$ctx.phase", counters)
+    }
+
+    private fun askFromTruth(truth: StepTruth): OwnerAsk? {
+        if (truth.phase != CoreTaskPhase.NeedsYou) return null
+        if (truth.modernObserved && truth.needsKind == null) return null
+        val kind = truth.needsKind ?: truth.askKind ?: return null
+        val round = truth.needsSince ?: truth.askRound ?: return null
+        return stepAskFor(truth.id, kind, round)
+    }
+
+    /** A fresh legacy view restores the server's open step asks after the parent withdrew every cached ask. */
+    private fun refreshViewMove(state: StepMachineState, ctx: String, counters: StepCounters): StepMachineState {
+        val asks = state.steps.values.mapNotNull { askFromTruth(it) }
+        counters.viewRefreshes++
+        val leading = asks.firstOrNull()
+        val kind = leading?.kind?.takeIf { it.isNotBlank() } ?: "decision"
+        val round = leading?.let(::stepRoundOf) ?: ROUNDS.first()
+        val detail = RefDetail(
+            phase = CoreTaskPhase.NeedsYou,
+            needsKeyPresent = asks.isNotEmpty(),
+            needsKind = if (asks.isNotEmpty()) kind else null,
+            needsSince = if (asks.isNotEmpty()) round else null,
+            askPendingKeyPresent = true,
+            askPending = true,
+            view = RefView(asks = asks.takeIf { it.isNotEmpty() }, since = round),
+        )
+        return stepDetail(
+            state.copy(
+                parent = state.parent.copy(
+                    phase = CoreTaskPhase.NeedsYou,
+                    doneAt = null,
+                    cancelledAt = null,
+                    failedStartSuperseded = null,
+                ),
+            ),
+            detail,
+            "$ctx.refresh",
+            counters,
+        )
+    }
+
+    @Test fun boundedSeededStepAskReconciliationStateMachine() {
+        val rng = Random(SEED xor 0x57E9L)
+        val counters = StepCounters()
+        val stepIds = listOf("s1", "s2", "s3")
+        val kinds = listOf("decision", "question", "plan", "retry", "verify")
+        for (seq in 0 until 320) {
+            counters.sequences++
+            val mode = listOf(HubMode.LEGACY, HubMode.MIXED, HubMode.MODERN).random(rng)
+            val chosen = stepIds.take(2 + rng.nextInt(2))
+            val steps = LinkedHashMap<String, StepTruth>()
+            val asks = ArrayList<OwnerAsk>()
+            for ((index, step) in chosen.withIndex()) {
+                val kind = kinds.random(rng)
+                val round = ROUNDS.random(rng)
+                val modern = when (mode) {
+                    HubMode.LEGACY -> false
+                    HubMode.MODERN -> true
+                    else -> if (chosen.size >= 2) index == 0 else rng.nextBoolean()
+                }
+                steps[step] = stepTruthFor(step, kind, round, modern)
+                asks += stepAskFor(step, kind, round, blocked = kind == "decision" && rng.nextInt(4) == 0)
+            }
+            if (rng.nextInt(3) == 0) {
+                val round = ROUNDS.random(rng)
+                asks.add(0, if (rng.nextBoolean()) parentDecision(round) else parentRun(round, "plan"))
+            }
+            val parentAskPending = when (mode) {
+                HubMode.LEGACY -> listOf<Boolean?>(null, false).random(rng)
+                else -> listOf<Boolean?>(null, false, true).random(rng)
+            }
+            val parentNeeds = if (mode == HubMode.LEGACY || rng.nextBoolean()) {
+                null
+            } else {
+                val kind = listOf("decision", "plan", "question", "retry", "verify").random(rng)
+                CoreTaskNeeds(CoreTaskNeedsKind.of(kind), if (kind == "retry") STEP_FAILED_AT else ROUNDS.random(rng))
+            }
+            var state = StepMachineState(
+                parent = stepParentRow(CoreTaskPhase.NeedsYou, asks, parentAskPending, parentNeeds),
+                steps = steps,
+            )
+            val moves = 14 + (seq % 10)
+            for (move in 0 until moves) {
+                val ctx = "step-seq=$seq move=$move"
+                val roll = rng.nextInt(100)
+                if (roll < 26) {
+                    state = stepNarrow(state, randomParentWire(rng), "$ctx.narrow", counters)
+                } else if (roll < 44) {
+                    state = stepDetail(state, randomStepDetail(rng, state), "$ctx.detail", counters)
+                } else if (roll < 56) {
+                    state = resolveStep(state, rng, "$ctx.resolve", counters)
+                } else if (roll < 66) {
+                    state = advanceStep(state, rng, "$ctx.advance", counters)
+                } else if (roll < 74) {
+                    state = closeStep(state, rng, "$ctx.close", counters)
+                } else if (roll < 84) {
+                    state = stepPhaseMove(state, rng, "$ctx.phase", counters)
+                } else if (roll < 89) {
+                    state = legacyOmissionMove(state, "$ctx.legacy", counters)
+                } else if (roll < 94) {
+                    state = modernReturnMove(state, rng, "$ctx.modern", counters)
+                } else if (roll < 97) {
+                    state = refreshViewMove(state, "$ctx.refresh", counters)
+                } else {
+                    val leaveWire = when (rng.nextInt(4)) {
+                        0 -> RefWire(CoreTaskPhase.Working)
+                        1 -> RefWire(CoreTaskPhase.PendingReview)
+                        2 -> RefWire(CoreTaskPhase.Done, doneAt = ROUNDS.last())
+                        else -> RefWire(CoreTaskPhase.Cancelled, cancelledAt = ROUNDS.last())
+                    }
+                    counters.phaseLeaves++
+                    stepNarrow(state, leaveWire, "$ctx.leave", counters)
+                    break
+                }
+                counters.moves++
+            }
+        }
+        assertTrue("sequences >= 300", counters.sequences >= 300)
+        assertTrue("moves >= 1000", counters.moves >= 1000)
+        assertTrue("narrow merges", counters.narrowMerges > 0)
+        assertTrue("detail merges", counters.detailMerges > 0)
+        assertTrue("view merges", counters.viewMerges > 0)
+        assertTrue("partial step resolutions", counters.partialResolutions > 0)
+        assertTrue("legacy step resolutions", counters.legacyResolutions > 0)
+        assertTrue("step round advances", counters.roundAdvances > 0)
+        assertTrue("step closes", counters.stepCloses > 0)
+        assertTrue("legacy step omissions", counters.legacyOmissions > 0)
+        assertTrue("modern step returns", counters.modernReturns > 0)
+        assertTrue("open step asks kept", counters.openStepKept > 0)
+        assertTrue("resolved step asks evicted", counters.resolvedStepEvicted > 0)
+        assertTrue("legacy step asks kept", counters.legacyStepKept > 0)
+        assertTrue("closed step asks evicted", counters.closedStepEvicted > 0)
+        assertTrue("idempotent repeats", counters.idempotentRepeats > 0)
+        assertTrue("parent phase leaves", counters.phaseLeaves > 0)
+        assertTrue("step phase moves", counters.stepPhaseMoves > 0)
+        assertTrue("non-NeedsYou step phase evictions", counters.nonNeedsYouLegacyEvicted > 0)
+        assertTrue("pending_review user_check asks kept", counters.userCheckKept > 0)
+        assertTrue("idle start_failed retry asks kept", counters.idleRetryKept > 0)
+        assertTrue("run asks without a leading need evicted", counters.runWithoutNeedEvicted > 0)
+        assertTrue("parent withdrawals do not resurrect step asks", counters.withdrawnNoResurrection > 0)
+        assertTrue("fresh legacy view refreshes", counters.viewRefreshes > 0)
+        println(
+            "step-state-machine seed=0x${(SEED xor 0x57E9L).toString(16)} sequences=${counters.sequences} " +
+                "moves=${counters.moves} partialResolutions=${counters.partialResolutions} " +
+                "roundAdvances=${counters.roundAdvances} legacyOmissions=${counters.legacyOmissions} " +
+                "openKept=${counters.openStepKept} resolvedEvicted=${counters.resolvedStepEvicted} " +
+                "phaseMoves=${counters.stepPhaseMoves} nonNeedsYouEvicted=${counters.nonNeedsYouLegacyEvicted} " +
+                "userCheckKept=${counters.userCheckKept} idleRetryKept=${counters.idleRetryKept} " +
+                "withdrawnNoResurrection=${counters.withdrawnNoResurrection} refreshes=${counters.viewRefreshes}",
+        )
+    }
+
+    @Test fun witnessLegacyStepPhaseWithdrawalEvictsResolvedStepAsksWithoutModernFields() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val decisionAsk = stepDecision("s1", r1, blocked = true)
+        val runAsk = stepRun("s2", r1, "question")
+        val retryAsk = stepRetry("s3", r1)
+        val parent = stepParentRow(CoreTaskPhase.NeedsYou, listOf(decisionAsk, runAsk, retryAsk))
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","origin":"$OWNER","agents":[]}""",
+        )
+        // Older hubs omit needs/ask_pending, but phase is a required Core v1 field.
+        fun legacySteps(phase: CoreTaskPhase, idleReason: CoreTaskIdleReason? = null, idleSince: String? = null) = mapOf(
+            "s1" to StepTruth(id = "s1", phase = phase, idleReason = idleReason, idleSince = idleSince),
+            "s2" to StepTruth(id = "s2", phase = phase, idleReason = idleReason, idleSince = idleSince),
+            "s3" to StepTruth(id = "s3", phase = phase, idleReason = idleReason, idleSince = idleSince),
+        )
+        for (phase in listOf(CoreTaskPhase.Working, CoreTaskPhase.Waiting)) {
+            val merged = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacySteps(phase))))
+            assertNull(merged.view?.asks)
+        }
+        val idleNotStarted = requireNotNull(
+            mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacySteps(CoreTaskPhase.Idle, CoreTaskIdleReason.NotStarted, r1))),
+        )
+        assertNull(idleNotStarted.view?.asks)
+        val idleStartFailed = requireNotNull(
+            mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacySteps(CoreTaskPhase.Idle, CoreTaskIdleReason.StartFailed, r1))),
+        )
+        assertEquals(listOf(retryAsk), idleStartFailed.view?.asks)
+        val idleStartFailedOtherRound = requireNotNull(
+            mergeCoreTaskDetail(
+                parent,
+                detailRaw,
+                OWNER,
+                stepAuthorities(legacySteps(CoreTaskPhase.Idle, CoreTaskIdleReason.StartFailed, "2026-12-30T05:30:00Z")),
+            ),
+        )
+        assertNull(idleStartFailedOtherRound.view?.asks)
+        val pendingReview = requireNotNull(
+            mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacySteps(CoreTaskPhase.PendingReview))),
+        )
+        assertNull(pendingReview.view?.asks)
+    }
+
+    @Test fun witnessPendingReviewKeepsOnlyMatchingUserCheckAskAndNeedsYouRunAskRequiresLeadingNeed() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val r2 = "2026-12-30T05:10:00Z"
+        val verifyAsk = stepVerify("s1", r1)
+        val decisionAsk = stepDecision("s2", r1)
+        val runAsk = stepRun("s3", r1, "question")
+        val parent = stepParentRow(CoreTaskPhase.NeedsYou, listOf(verifyAsk, decisionAsk, runAsk))
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","origin":"$OWNER","agents":[]}""",
+        )
+        val pending = mapOf(
+            "s1" to StepTruth(
+                id = "s1",
+                modernObserved = true,
+                phase = CoreTaskPhase.PendingReview,
+                askPending = true,
+                askedAt = r1,
+            ),
+            "s2" to StepTruth(id = "s2", modernObserved = true, phase = CoreTaskPhase.PendingReview, askPending = true, askedAt = r1),
+            "s3" to StepTruth(id = "s3", modernObserved = true, phase = CoreTaskPhase.PendingReview, askPending = true, askedAt = r1),
+        )
+        val merged = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(pending)))
+        assertEquals(listOf(verifyAsk), merged.view?.asks)
+
+        val mismatched = pending + ("s1" to StepTruth(
+            id = "s1",
+            modernObserved = true,
+            phase = CoreTaskPhase.PendingReview,
+            askPending = true,
+            askedAt = r2,
+        ))
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(mismatched))).view?.asks)
+
+        val withdrawn = pending + ("s1" to StepTruth(
+            id = "s1",
+            modernObserved = true,
+            phase = CoreTaskPhase.PendingReview,
+            askPending = false,
+        ))
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(withdrawn))).view?.asks)
+
+        // A modern Needs-you step with ask_pending=true but no leading need has no open run ask: ask_pending describes
+        // the step's own acceptance ask, never a run ask.
+        val needsYouRun = mapOf(
+            "s1" to StepTruth(id = "s1", modernObserved = true, phase = CoreTaskPhase.NeedsYou),
+            "s2" to StepTruth(id = "s2", modernObserved = true, phase = CoreTaskPhase.NeedsYou),
+            "s3" to StepTruth(id = "s3", modernObserved = true, phase = CoreTaskPhase.NeedsYou, askPending = true),
+        )
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(needsYouRun))).view?.asks)
+    }
+
+    @Test fun witnessTwoStepAsksPartialResolutionFencesResolvedRoundAndKeepsOpenStep() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val r2 = "2026-12-30T05:10:00Z"
+        val resolved = stepDecision("s1", r1, blocked = true)
+        val open = stepDecision("s2", r2)
+        val parent = stepParentRow(CoreTaskPhase.NeedsYou, listOf(resolved, open))
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","origin":"$OWNER","agents":[]}""",
+        )
+        val steps = mapOf(
+            "s1" to StepTruth(id = "s1", modernObserved = true, phase = CoreTaskPhase.NeedsYou),
+            "s2" to StepTruth(
+                id = "s2",
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r2,
+                askPending = true,
+                askedAt = r2,
+            ),
+        )
+        val auth = stepAuthorities(steps)
+        val detailed = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, auth))
+        assertEquals(listOf(open), detailed.view?.asks)
+        assertTrue(detailed.view?.asks?.none { it.id == resolved.id } == true)
+        val narrow = CoreTaskRowWire(id = TASK_ID, title = TASK_TITLE, phase = CoreTaskPhase.NeedsYou, updatedAt = UPDATED)
+            .mergeInto(parent, OWNER, stepStates = auth)
+        assertEquals(listOf(open), narrow.view?.asks)
+        val repeated = requireNotNull(mergeCoreTaskDetail(detailed, detailRaw, OWNER, auth))
+        assertEquals(listOf(open), repeated.view?.asks)
+    }
+
+    @Test fun witnessStepRoundAdvanceEvictsOldRoundAndLegacyOmissionKeeps() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val r2 = "2026-12-30T05:10:00Z"
+        val oldRound = stepDecision("s1", r1)
+        val newRound = stepDecision("s1", r2)
+        val legacyAsk = stepRun("s2", r1, "question")
+        val parent = stepParentRow(CoreTaskPhase.NeedsYou, listOf(oldRound, newRound, legacyAsk))
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","origin":"$OWNER","agents":[]}""",
+        )
+        val advanced = mapOf(
+            "s1" to StepTruth(
+                id = "s1",
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r2,
+                askPending = true,
+                askedAt = r2,
+            ),
+            "s2" to StepTruth(id = "s2", modernObserved = false, phase = CoreTaskPhase.NeedsYou),
+        )
+        val merged = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(advanced)))
+        assertEquals(listOf(newRound, legacyAsk), merged.view?.asks)
+
+        // Modern return makes the legacy step's omission authoritative: its open ask is withdrawn until a view restores it.
+        val modern = advanced + ("s2" to StepTruth(id = "s2", modernObserved = true, phase = CoreTaskPhase.NeedsYou))
+        val withdrawn = requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(modern)))
+        assertEquals(listOf(newRound), withdrawn.view?.asks)
+    }
+
+    @Test fun witnessParentWithdrawalDoesNotResurrectStepAsks() {
+        val r1 = "2026-12-30T05:00:00Z"
+        val stepAsk = stepDecision("s1", r1, blocked = true)
+        val parent = stepParentRow(
+            CoreTaskPhase.NeedsYou,
+            listOf(stepAsk),
+            askPending = true,
+            needs = CoreTaskNeeds(CoreTaskNeedsKind.Decision, r1),
+        )
+        // A legacy step row that never carried needs/ask_pending would otherwise look open; the parent's own
+        // authoritative withdrawal (baseAsks == null) must still win and no step ask may be resurrected.
+        val legacyStep = mapOf("s1" to StepTruth(id = "s1", modernObserved = false, phase = CoreTaskPhase.NeedsYou))
+        val withdrawnWire = CoreTaskRowWire(
+            id = TASK_ID,
+            title = TASK_TITLE,
+            phase = CoreTaskPhase.NeedsYou,
+            updatedAt = UPDATED,
+            askPending = false,
+        )
+        assertNull(withdrawnWire.mergeInto(parent, OWNER, stepStates = stepAuthorities(legacyStep)).view?.asks)
+        val modernStep = mapOf(
+            "s1" to StepTruth(
+                id = "s1",
+                modernObserved = true,
+                phase = CoreTaskPhase.NeedsYou,
+                needsKind = "decision",
+                needsSince = r1,
+                askPending = true,
+                askedAt = r1,
+            ),
+        )
+        assertNull(withdrawnWire.mergeInto(parent, OWNER, stepStates = stepAuthorities(modernStep)).view?.asks)
+        val detailRaw = raw(
+            """{"id":"$TASK_ID","title":"$TASK_TITLE","phase":"needs_you","updated_at":"$UPDATED","ask_pending":false,"origin":"$OWNER","agents":[]}""",
+        )
+        assertNull(requireNotNull(mergeCoreTaskDetail(parent, detailRaw, OWNER, stepAuthorities(legacyStep))).view?.asks)
+    }
 }
 
 private fun putAsk(out: kotlinx.serialization.json.JsonObjectBuilder, ask: TodoAsk) {

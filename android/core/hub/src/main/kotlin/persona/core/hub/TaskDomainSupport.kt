@@ -73,6 +73,8 @@ internal data class CoreTaskNeedsWire(
 @Serializable
 internal data class CoreTaskRowWire(
     val id: String,
+    /** Parent task id on a subtask; a step task's row names the parent whose view lists its `step:` asks. */
+    @SerialName("part_of") val partOf: String? = null,
     val manager: String? = null,
     val title: String = "",
     val phase: CoreTaskPhase = CoreTaskPhase.Idle,
@@ -251,6 +253,322 @@ private fun OwnerAsk.askTimestamp(): Instant? =
         ?.let(::parseTime)
 
 /**
+ * The current Core projection of one step task: a task whose `part_of` names the parent whose cached `view.asks`
+ * carries `step:<stepId>/...` entries. The parent's Core detail has no step list (`server/internal/assistant/
+ * task_read_detail.go` embeds only `TaskSummary` plus the parent's own ask), while `GET /api/v1/tasks` returns every
+ * step as its own summary row with `part_of`, `phase`, `needs` and `ask_pending`; so a step ask is reconciled by step
+ * id and round against that step task's own authoritative state instead of being kept for the whole Needs-you phase.
+ *
+ * [modernObserved] is true once this step task has carried the additive `needs` or `ask_pending` fields (now or on an
+ * earlier read). Older hubs omit both even while an ask is open, so until then an omission is unknown, not a
+ * withdrawal, and cached step asks stay (rolling-upgrade contract).
+ */
+internal data class CoreStepAskAuthority(
+    val parentId: String? = null,
+    val phase: CoreTaskPhase,
+    val needsKind: String? = null,
+    val needsSince: String? = null,
+    val askPending: Boolean? = null,
+    val askedAt: String? = null,
+    val idleReason: CoreTaskIdleReason? = null,
+    val idleSince: String? = null,
+    val doneAt: String? = null,
+    val cancelledAt: String? = null,
+    val failedStartSuperseded: Boolean? = null,
+    val modernObserved: Boolean = false,
+) {
+    val modern: Boolean get() = modernObserved || needsKind != null || askPending != null
+}
+
+/** Builds the step authority from a Core summary row of the step task and its previously merged state. */
+internal fun CoreTaskRowWire.stepAskAuthority(
+    previous: Todo? = null,
+    askedAt: String? = null,
+    modernObserved: Boolean = false,
+): CoreStepAskAuthority = CoreStepAskAuthority(
+    parentId = partOf?.trim()?.takeIf { it.isNotEmpty() },
+    phase = phase,
+    needsKind = needs?.kind?.takeIf { it.isNotBlank() },
+    needsSince = needs?.since,
+    askPending = askPending,
+    askedAt = askedAt,
+    idleReason = idle?.reason,
+    idleSince = idle?.since,
+    doneAt = doneAt,
+    cancelledAt = cancelledAt,
+    failedStartSuperseded = failedStartSuperseded,
+    modernObserved = modernObserved || previous?.needs != null || previous?.askPending == true,
+)
+
+/** Builds the step authority from a step task's merged Core row (for detail folds outside the list snapshot). */
+internal fun Todo.stepAskAuthority(
+    askedAt: String? = null,
+    idleReason: CoreTaskIdleReason? = null,
+    idleSince: String? = null,
+    modernObserved: Boolean = false,
+): CoreStepAskAuthority? {
+    val corePhase = phase ?: return null
+    return CoreStepAskAuthority(
+        parentId = partOf?.trim()?.takeIf { it.isNotEmpty() },
+        phase = corePhase,
+        needsKind = needs?.kind?.raw?.takeIf { it.isNotBlank() },
+        needsSince = needs?.since,
+        askPending = askPending,
+        askedAt = askedAt ?: ask?.askedAt,
+        idleReason = idleReason,
+        idleSince = idleSince,
+        doneAt = doneAt,
+        cancelledAt = cancelledAt,
+        failedStartSuperseded = failedStartSuperseded,
+        modernObserved = modernObserved || needs != null || askPending == true,
+    )
+}
+
+/** Whether [candidate] is an older revision than [current], matching `HttpTasksApi.isOlderTodoRevision`. */
+internal fun isOlderTodoTimestamp(candidate: String?, current: String?): Boolean {
+    val cur = current?.trim().orEmpty()
+    if (cur.isEmpty()) return false
+    val cand = candidate?.trim().orEmpty()
+    if (cand.isEmpty()) return true
+    if (cand == cur) return false
+    val candInstant = parseTime(cand)
+    val curInstant = parseTime(cur)
+    return if (candInstant != null && curInstant != null) {
+        candInstant.isBefore(curInstant)
+    } else {
+        cand < cur
+    }
+}
+
+private fun sameRoundInstant(a: String?, b: String?): Boolean {
+    if (a.isNullOrBlank() || b.isNullOrBlank()) return false
+    if (a == b) return true
+    val left = parseTime(a) ?: return false
+    val right = parseTime(b) ?: return false
+    return left == right
+}
+
+/** Carries a step detail's asked_at only while the list row still describes the same ask round. */
+internal fun carriedStepAskedAt(row: CoreTaskRowWire, prior: CoreStepAskAuthority?): String? {
+    val askedAt = prior?.askedAt?.takeIf { it.isNotBlank() } ?: return null
+    val needsSince = row.needs?.since?.takeIf { it.isNotBlank() }
+    if (needsSince != null) return askedAt.takeIf { sameRoundInstant(it, needsSince) }
+    if (row.phase == CoreTaskPhase.PendingReview && row.askPending != false &&
+        prior?.phase == CoreTaskPhase.PendingReview
+    ) {
+        return askedAt
+    }
+    return null
+}
+
+internal data class StepAskAuthorityUpdate(
+    val authority: CoreStepAskAuthority,
+    val version: Long,
+)
+
+/**
+ * Resolves the step authority a Core list row contributes to the step-state cache. A cached [known] step row strictly
+ * newer than the list [row], or a prior authority committed by a detail read since the previous snapshot
+ * ([movedSinceSnapshot] with [priorVersion] >= [version]), wins so an older snapshot never overwrites newer step
+ * state. A 304-reused active page ([fresh] false) keeps an existing authority. Null means the cache entry stays.
+ */
+internal fun resolveStepAskAuthority(
+    row: CoreTaskRowWire,
+    known: Todo?,
+    prior: CoreStepAskAuthority?,
+    fresh: Boolean,
+    movedSinceSnapshot: Boolean,
+    version: Long,
+    priorVersion: Long,
+    modernObserved: Boolean,
+): StepAskAuthorityUpdate? {
+    if (prior != null && movedSinceSnapshot && priorVersion >= version) return null
+    if (known != null && isOlderTodoTimestamp(row.updatedAt, known.updatedAt)) {
+        if (prior != null && priorVersion >= version) return null
+        val fromKnown = known.stepAskAuthority(
+            modernObserved = modernObserved || prior?.modernObserved == true,
+        ) ?: return null
+        return StepAskAuthorityUpdate(
+            fromKnown.copy(
+                idleReason = fromKnown.idleReason ?: prior?.idleReason,
+                idleSince = fromKnown.idleSince ?: prior?.idleSince,
+            ),
+            version,
+        )
+    }
+    if (row.partOf.isNullOrBlank()) return null
+    if (!fresh && prior != null) return null
+    if (version < priorVersion) return null
+    return StepAskAuthorityUpdate(
+        row.stepAskAuthority(
+            previous = known,
+            askedAt = carriedStepAskedAt(row, prior),
+            modernObserved = modernObserved || prior?.modernObserved == true,
+        ),
+        version,
+    )
+}
+
+/**
+ * Selects the step authorities for a Core detail fold from the cached states and the latest [known] rows (for example
+ * when opening a parent task before or after a list read). A cached state stays unless the known row's version moved
+ * past the authority version, so a newer step row overrides an older cached snapshot, rows present only in [known]
+ * are covered, and cached idle details survive a row that omits them.
+ */
+internal fun selectStepAskStates(
+    cached: Map<String, CoreStepAskAuthority>,
+    cachedVersions: Map<String, Long>,
+    known: Collection<Todo>,
+    knownVersions: Map<String, Long>,
+    modernObserved: (String) -> Boolean,
+): Map<String, CoreStepAskAuthority> {
+    val out = HashMap(cached)
+    for (row in known) {
+        if (row.partOf.isNullOrBlank()) continue
+        val prior = out[row.id]
+        val priorVersion = cachedVersions[row.id] ?: -1L
+        val rowVersion = knownVersions[row.id] ?: 0L
+        if (prior != null && priorVersion >= rowVersion) continue
+        val authority = row.stepAskAuthority(
+            modernObserved = modernObserved(row.id) || prior?.modernObserved == true,
+        ) ?: continue
+        out[row.id] = authority.copy(
+            idleReason = authority.idleReason ?: prior?.idleReason,
+            idleSince = authority.idleSince ?: prior?.idleSince,
+        )
+    }
+    return out
+}
+
+private data class StepAskRef(val stepId: String, val innerId: String)
+
+private fun OwnerAsk.stepAskRef(): StepAskRef? {
+    if (!isStepAsk()) return null
+    val rest = id.removePrefix("step:")
+    val slash = rest.indexOf('/')
+    val stepId = (if (slash >= 0) rest.substring(0, slash) else rest).trim()
+    if (stepId.isEmpty()) return null
+    return StepAskRef(stepId, if (slash >= 0) rest.substring(slash + 1) else "")
+}
+
+private val STEP_RUN_ASK_KINDS = setOf("question", "plan", "tool", "secret", "form", "terminal")
+
+/**
+ * Whether the cached [ask] is still open according to the step task's current authoritative [step].
+ *
+ * `phase` is a required Core v1 field, so a step outside Needs you is authoritative even when an older hub omitted
+ * `needs`/`ask_pending` (the client may be cold-starting after the step was answered elsewhere):
+ * - Done, Cancelled, done_at, cancelled_at or a superseded failed start withdraw every step ask.
+ * - Working and Waiting withdraw every step ask.
+ * - Idle keeps only a retry ask of a start-failed step (`idle.reason == start_failed` or
+ *   `failed_start_superseded == false`), at the idle/failure round when both parse.
+ * - PendingReview withdraws run, retry and decision asks (matching `isStaleDecisionFor`); only a user_check
+ *   verification ask stays while `ask_pending != false` and its round still matches the step's asked_at.
+ * - Only Needs you applies the older-hub omission compatibility: a step row that never carried `needs`/`ask_pending`
+ *   proves nothing by omitting them, so cached step asks stay.
+ * - In Needs you on a modern step row, a retry ask lives while the step leads with `retry` at that round; a run ask
+ *   lives while the step's leading need is that round or an older concurrent run ask (`needs.since` is the oldest
+ *   asking run's time) and is withdrawn when no leading need remains (ask_pending only describes the step's own
+ *   acceptance ask, not a run ask); an acceptance ask lives while the step's leading need is that round and kind, or
+ *   while `ask_pending` is true and (when visible) the round still matches.
+ */
+private fun stepAskOpen(ask: OwnerAsk, ref: StepAskRef, step: CoreStepAskAuthority): Boolean {
+    if (step.phase == CoreTaskPhase.Done || step.phase == CoreTaskPhase.Cancelled ||
+        step.doneAt != null || step.cancelledAt != null || step.failedStartSuperseded == true
+    ) {
+        return false
+    }
+    val inner = ref.innerId
+    val round = ask.askTimestamp()
+    val retry = inner.startsWith("todo:retry@") || ask.kind == "retry"
+    val run = inner.startsWith("run:") || (ask.home == "run" && !inner.startsWith("todo:"))
+    val decision = !retry && !run && (
+        inner.startsWith("todo:decision@") || ask.kind == "decision" ||
+            (ask.delivery == "blocked" && !ask.chosen.isNullOrBlank())
+        )
+    when (step.phase) {
+        CoreTaskPhase.Working, CoreTaskPhase.Waiting -> return false
+        CoreTaskPhase.Idle -> {
+            if (!retry) return false
+            val startFailed = step.idleReason == CoreTaskIdleReason.StartFailed || step.failedStartSuperseded == false
+            if (!startFailed) return false
+            val idleSince = step.idleSince?.takeIf { it.isNotBlank() }
+            return if (idleSince != null && round != null) parseTime(idleSince) == round else true
+        }
+        CoreTaskPhase.PendingReview -> {
+            if (run || retry || decision) return false
+            if (step.askPending == false) return false
+            val detailRound = step.askedAt?.takeIf { it.isNotBlank() }
+            return if (detailRound != null && round != null) parseTime(detailRound) == round else true
+        }
+        else -> Unit
+    }
+    if (step.phase == CoreTaskPhase.NeedsYou && !step.modern) return true
+    val needsKind = step.needsKind?.takeIf { it.isNotBlank() }
+    val needsSince = step.needsSince?.takeIf { it.isNotBlank() }
+    val sameRound = round != null && parseTime(needsSince) == round
+    if (retry) {
+        if (needsKind != "retry") return false
+        return if (round == null || needsSince == null) true else sameRound
+    }
+    if (run) {
+        if (needsKind == null) return false
+        if (needsKind !in STEP_RUN_ASK_KINDS) return false
+        if (round == null || needsSince == null) return true
+        if (sameRound) return true
+        val needAt = parseTime(needsSince) ?: return true
+        val askAt = round ?: return true
+        return !needAt.isAfter(askAt)
+    }
+    val askKind = ask.kind.takeIf { it.isNotBlank() } ?: if (inner.startsWith("todo:decision@")) "decision" else null
+    if (needsKind != null && askKind != null && needsKind == askKind) {
+        if (sameRound) return true
+        if (needsSince != null && round != null) return false
+    }
+    if (step.askPending == true) {
+        val detailRound = step.askedAt?.takeIf { it.isNotBlank() }
+        if (detailRound != null && round != null) return parseTime(detailRound) == round
+        return true
+    }
+    return false
+}
+
+/**
+ * Whether the cached step ask survives the current authoritative step state. Null when no step authority applies
+ * (not a step ask, unknown step, or a step owned by another parent), so callers keep their existing rules.
+ */
+private fun OwnerAsk.keptByStepAuthority(
+    stepStates: Map<String, CoreStepAskAuthority>,
+    taskId: String?,
+): Boolean? {
+    val ref = stepAskRef() ?: return null
+    val step = stepStates[ref.stepId] ?: return null
+    if (step.parentId != null && taskId != null && step.parentId != taskId) return null
+    return stepAskOpen(this, ref, step)
+}
+
+/**
+ * Strictly filters [baseAsks] for step asks whose authoritative step row has withdrawn them while the parent stays in
+ * Needs you. It never resurrects an ask the parent's own fold already removed: when the parent withdrew every ask
+ * ([baseAsks] is null or empty) the step asks stay withdrawn too, even if the step row was never observed modern.
+ * Non-step asks keep the caller's decision, step asks with authority follow it (fencing resolved rounds out and
+ * keeping open secondary steps), and step asks without authority keep [baseAsks]'s decision. Order is preserved and
+ * the fold is idempotent.
+ */
+private fun reconcileStepAsks(
+    taskId: String,
+    needsYou: Boolean,
+    terminal: Boolean,
+    baseAsks: List<OwnerAsk>?,
+    stepStates: Map<String, CoreStepAskAuthority>,
+): List<OwnerAsk>? {
+    if (terminal || !needsYou || stepStates.isEmpty() || baseAsks.isNullOrEmpty()) return baseAsks
+    return baseAsks.filter { ask ->
+        if (!ask.isStepAsk()) true else ask.keptByStepAuthority(stepStates, taskId) ?: true
+    }.takeIf { it.isNotEmpty() }
+}
+
+/**
  * Whether this cached ask is provably superseded by the new leading [needs] on a narrow Core summary poll. A parent
  * own ask follows the cached decision round; a retry ask follows the failed-start state; a step ask is never evicted
  * here because `withSteps` can place a newer parent or leading step ahead of an older still-open step ask (it clears
@@ -387,6 +705,7 @@ internal fun CoreTaskRowWire.mergeInto(
     owner: String?,
     detailAuthoritative: Boolean = false,
     askPendingObserved: Boolean = previous?.askPending != null,
+    stepStates: Map<String, CoreStepAskAuthority> = emptyMap(),
 ): Todo {
     val phase = phaseValue()
     val direction = effectiveDirectionId?.trim()?.takeIf { it.isNotEmpty() }
@@ -485,7 +804,7 @@ internal fun CoreTaskRowWire.mergeInto(
         !(nextAskPending == false && it.kind == CoreTaskNeedsKind.Decision && it.since == null && !hasStepDecisionAsk)
     }
     val preserveViewNeeds = needsYouPhase && effectiveSummaryNeeds != null
-    val nextAsks = when {
+    val baseAsks = when {
         closed || cancelled || superseded -> null
         taskAskWithdrawn && !preserveViewNeeds -> null
         needsKindChanged && needs == null && needsYouPhase && !detailActiveDecision -> null
@@ -529,6 +848,13 @@ internal fun CoreTaskRowWire.mergeInto(
             asks
         }
     }
+    val nextAsks = reconcileStepAsks(
+        taskId = id,
+        needsYou = needsYouPhase,
+        terminal = closed || cancelled || superseded,
+        baseAsks = baseAsks,
+        stepStates = stepStates,
+    )
     val nextAsk = if (clearedAsk) null else base.ask
     // Withdrawing the cached asks without a new leading need also drops the timestamp they confirmed, so a modern hub
     // returning after an older-hub omission triggers one bounded detail recovery read instead of spinning on a stale
@@ -601,6 +927,7 @@ internal fun CoreTaskRowWire.mergeInto(
         rolePipeline = rolePipeline ?: base.rolePipeline,
         manager = owner ?: base.manager,
         itemType = "task",
+        partOf = partOf?.trim()?.takeIf { it.isNotEmpty() } ?: base.partOf,
         ask = nextAsk,
         askPending = nextAskPending,
         phase = this.phase,
@@ -691,7 +1018,12 @@ internal fun personalTodoFromJson(element: JsonElement, manager: String?): Todo?
  * Folds the rich Core detail `task` member into a summary row. The detail route omits prerequisite topology, which
  * the list/write layer already knows, so that field is explicitly retained.
  */
-internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String?): Todo? {
+internal fun mergeCoreTaskDetail(
+    previous: Todo?,
+    raw: JsonObject,
+    owner: String?,
+    stepStates: Map<String, CoreStepAskAuthority> = emptyMap(),
+): Todo? {
     val previousCoreProjection = previous != null && previous.isCoreProjectionRow()
     val fields = if (previous == null) {
         raw.toMutableMap()
@@ -758,11 +1090,13 @@ internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String
     val reconciled = if (previousCoreProjection && !raw.containsKey("view")) {
         // A Core detail row does not carry the legacy view. Reconcile cached asks by round, kind and needs timestamp
         // instead of dropping the whole list: keep the active decision's same-round ask (with its risk), secondary
-        // step asks, and any run ask the detail's leading need has not superseded.
+        // step asks, and any run ask the detail's leading need has not superseded. Step asks are reconciled by step id
+        // and round against each step task's own authoritative Core state when the snapshot carries it.
         val detailPhase = summary?.phase ?: decoded.phase
         val activeAsk = decoded.ask
+        val rowId = summary?.id ?: decoded.id
         val kept = decoded.view?.asks?.filter { ask ->
-            ask.keptByDetailNeeds(
+            val parentKept = ask.keptByDetailNeeds(
                 detailPhase = detailPhase,
                 detailNeedsKind = detailNeedsKind,
                 detailNeedsSince = detailNeedsSince,
@@ -770,6 +1104,14 @@ internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String
                 activeAsk = activeAsk,
                 detailNeedsAuthoritative = detailNeedsAuthoritative,
             )
+            if (!parentKept) return@filter false
+            // Step authority only filters what the parent's own detail fold kept; it never resurrects a step ask
+            // the parent's authoritative withdrawal already removed.
+            if (ask.isStepAsk() && detailPhase == CoreTaskPhase.NeedsYou) {
+                ask.keptByStepAuthority(stepStates, rowId) ?: true
+            } else {
+                true
+            }
         }?.takeIf { it.isNotEmpty() }
         decoded.copy(view = decoded.view?.copy(asks = kept))
     } else {
@@ -780,10 +1122,22 @@ internal fun mergeCoreTaskDetail(previous: Todo?, raw: JsonObject, owner: String
         owner,
         detailAuthoritative = true,
         askPendingObserved = observedAskPending,
-    ) ?: reconciled.copy(
-        manager = owner ?: reconciled.manager ?: previous?.manager,
-        itemType = "task",
-    )
+        stepStates = if (raw.containsKey("view")) emptyMap() else stepStates,
+    ) ?: reconciled.let { row ->
+        val asks = reconcileStepAsks(
+            taskId = row.id,
+            needsYou = row.phase == CoreTaskPhase.NeedsYou,
+            terminal = row.phase == CoreTaskPhase.Done || row.phase == CoreTaskPhase.Cancelled ||
+                row.doneAt != null || row.cancelledAt != null || row.failedStartSuperseded == true,
+            baseAsks = row.view?.asks,
+            stepStates = if (raw.containsKey("view")) emptyMap() else stepStates,
+        )
+        row.copy(
+            manager = owner ?: row.manager ?: previous?.manager,
+            itemType = "task",
+            view = row.view?.copy(asks = asks),
+        )
+    }
     // A detail that withdraws the cached asks without a new leading need also drops the withdrawn asks' timestamp,
     // so a modern hub returning afterwards recovers through one bounded detail read and then dedupes.
     val withdrawnViewAsks = !raw.containsKey("view") && detailViewSince == null && detailNeedsKind == null &&
