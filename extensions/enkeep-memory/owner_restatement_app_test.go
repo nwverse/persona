@@ -224,6 +224,9 @@ func TestOwnerRestatementWithoutEvidenceIDsReachesListAndRecall(t *testing.T) {
 				t.Fatalf("restatement ID=%q old=%q", newID, oldID)
 			}
 
+			a.c.St.Lock()
+			a.c.Publish()
+			a.c.St.Unlock()
 			st := a.dispositionSnapshot()
 			if store.IsCurrentLineageBlocked(st.Entries[newID], newID, st.WrongLineages) {
 				t.Fatal("read path blocked the released restatement without evidence IDs")
