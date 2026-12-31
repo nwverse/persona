@@ -57,7 +57,7 @@ type TurnResumeBoundary struct {
 	continuationInterrupted bool
 	continuationEnded       bool
 	continuationSeen        bool
-	endMark                 proto.Item // the owner segment's own end, zero when it has none or worked on
+	endMark                 bool // the owner segment has its own end and did not work on
 	lastActivity            time.Time
 }
 
@@ -124,13 +124,9 @@ func (b TurnResumeBoundary) OwnerItems(items []proto.Item) []proto.Item {
 	return itemsBetween(items, max(b.ownerSeq, b.cutOffSeq-1), b.lastSeq)
 }
 
-// EndedByItself reports that the transcript closes the owner's own segment with nothing done after it. An end that
-// row's compaction wrote is none.
-func (b TurnResumeBoundary) EndedByItself(row proto.Session, items []proto.Item) bool {
-	return b.endMark.Kind != "" && slices.ContainsFunc(WithoutCompactionEnds(row, items), func(it proto.Item) bool {
-		return it.Kind == b.endMark.Kind && it.Seq == b.endMark.Seq && it.ID == b.endMark.ID
-	})
-}
+// EndedByItself reports that the transcript closes the owner's own segment with nothing done after it. The caller
+// leaves out the ends that a compaction wrote (WithoutCompactionEnds).
+func (b TurnResumeBoundary) EndedByItself() bool { return b.endMark }
 
 // HandedOver reports that the owner's own segment ended in a handoff to the owner. A question they have not answered
 // also outlives a call that the stop cut off behind it.
@@ -586,13 +582,13 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			case it.Kind == "turn_duration":
 				answerEnded = true
 				if out.ownerFailure == "" {
-					out.endMark = it
+					out.endMark = true
 				}
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
 				out.ownerFailure = ""
 			}
 			if failed || it.Kind != "turn_duration" && (it.Role == "assistant" || it.Kind == proto.KindToolResult) {
-				out.endMark = proto.Item{}
+				out.endMark = false
 			}
 			if !failed && clearsResumeAnswer(it) {
 				ownerAnswered, out.failedAfterAnswer = false, false

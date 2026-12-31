@@ -308,6 +308,13 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if !pageOK {
 		return
 	}
+	// An end that the session's own compaction wrote ends no part of the turn. The end event can know the compaction
+	// before the listed row does.
+	compacted := row
+	if endEvent && end.Compaction != nil {
+		compacted = *end
+	}
+	pageItems = transcript.WithoutCompactionEnds(compacted, pageItems)
 	assess := func(items []proto.Item) (transcript.TurnResumeBoundary, transcript.TurnResumeReason) {
 		if t.State == db.TurnResuming {
 			previous := t.ResumeClaims() - 1
@@ -384,7 +391,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		switch {
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
 			(boundary.HandedOver(pageItems) || transcript.TurnReachedUser(boundary.OwnerItems(pageItems))):
-			if !boundary.HandedOver(pageItems) && !boundary.EndedByItself(*end, pageItems) {
+			if !boundary.HandedOver(pageItems) && !boundary.EndedByItself() {
 				// Work followed the last message to the owner, and neither the transcript nor a listed end tells
 				// whether it was cut off. The node does once the session stopped. Until then, and after a restart,
 				// the turn is left to the startup sweep.
@@ -410,7 +417,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	}
 	if t.State != db.TurnResuming && reason == transcript.TurnResumeEligible {
 		// The end event settles the same evidence when it comes first.
-		ended := failure == "" && (boundary.EndedByItself(row, pageItems) || cause != proto.StopRestart && listed && listedEnded(row))
+		ended := failure == "" && (boundary.EndedByItself() || cause != proto.StopRestart && listed && listedEnded(row))
 		if boundary.HandedOver(pageItems) || ended && transcript.TurnReachedUser(boundary.OwnerItems(pageItems)) {
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 			return
