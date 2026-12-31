@@ -68,6 +68,8 @@
   "waiting_skipped_blocking_tool_target": "Blocking approval: {tool} ({target})",
   "waiting_skipped_blocking_question": "Blocking question: {question}",
   "waiting_skipped_open_link": "Open to handle and unblock: {url}",
+  "waiting_permission_rerun": "{name} is still waiting for permission; this run started in a new conversation",
+  "waiting_permission_body": "Its previous run is stopped on an approval card that is still unanswered. The card stays in its conversation and was not answered or approved for you; this run continued in a new conversation. Open the card to decide it.",
   "cron_empty": "Write a cron expression, like 0 9 * * 1-5 (minute hour day-of-month month day-of-week)",
   "cron_zone": "{cron} sets its own time zone. Leave out TZ= / CRON_TZ=: cron tasks run in your time zone.",
   "cron_every": "@every isn’t a cron schedule. To repeat every N minutes (at least {min}), use an interval instead.",

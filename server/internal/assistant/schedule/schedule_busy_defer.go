@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -173,6 +174,26 @@ func (c *Component) runWaits(ctx context.Context, machine, id string, due bool) 
 		return c.conversationWaits.DirectionClearInProgress(ctx, machine, id)
 	}
 	return c.conversationWaits.RefusalStops(ctx, machine, id)
+}
+
+// permissionCardWaiter is the optional CardWaits capability that names pending permission cards. Test fakes that
+// only implement WaitFacts keep the generic waiting skip.
+type permissionCardWaiter interface {
+	PermissionWaiting(machine, session string) bool
+}
+
+// permissionCardHolds reports whether the task's own conversation is stopped on an unanswered permission card rather
+// than still executing a turn or waiting on a question. Manager-only cards are already removed by ownSession.
+func (c *Component) permissionCardHolds(ctx context.Context, machine, session string) bool {
+	if session == "" {
+		return false
+	}
+	sess, ok := c.ownSession(ctx, machine, session)
+	if !ok || schedulewatch.SessionInProgress(sess) {
+		return false
+	}
+	waiter, ok := c.cards.(permissionCardWaiter)
+	return ok && waiter.PermissionWaiting(machine, session)
 }
 
 func (c *Component) addBusyHold(key [2]string, taskID string) {

@@ -86,7 +86,11 @@ func waitingSkipWebURL(webBase, link string) string {
 }
 
 func waitingSkipBody(ctx context.Context, host Host, l i18n.Lang, t Task, key, link string, redacted bool) string {
-	base := i18n.T(l, "assistant-schedule.waiting_skipped_body")
+	return waitingNoticeBody(ctx, host, l, t, key, link, redacted, "assistant-schedule.waiting_skipped_body")
+}
+
+func waitingNoticeBody(ctx context.Context, host Host, l i18n.Lang, t Task, key, link string, redacted bool, baseKey string) string {
+	base := i18n.T(l, baseKey)
 	if redacted {
 		return base
 	}

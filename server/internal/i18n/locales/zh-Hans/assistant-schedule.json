@@ -68,6 +68,8 @@
   "waiting_skipped_blocking_tool_target": "阻塞中的审批：{tool}（{target}）",
   "waiting_skipped_blocking_question": "阻塞中的提问：{question}",
   "waiting_skipped_open_link": "打开处理并恢复后续运行：{url}",
+  "waiting_permission_rerun": "「{name}」上一轮的权限卡还在等你，本轮已在新对话运行",
+  "waiting_permission_body": "上一轮停在一张仍未回答的审批卡上。旧卡原样保留在原对话里，没有被代答或自动批准；本轮已在新对话中继续运行。点开卡片即可处理。",
   "cron_empty": "请写一个 cron 表达式，比如 0 9 * * 1-5（分 时 日 月 周）",
   "cron_zone": "{cron} 自带了时区。去掉 TZ= / CRON_TZ=：cron 任务按你的时区运行。",
   "cron_every": "@every 不是 cron 时间。要每 N 分钟（至少 {min} 分钟）重复一次，请改用“按间隔”。",

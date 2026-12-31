@@ -3224,31 +3224,53 @@ func (s *Component) TellWaitingSkip(ctx context.Context, t Task, m assistantwire
 // session/time inference would pick. The notification id is deterministic per run so a redelivered or retried tell for
 // the same occurrence updates one record instead of duplicating it. An empty runID keeps the legacy random id.
 func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantwire.Device, runID string) {
-	if t.PageID != "" {
-		s.pages.StatusChanged(t.PageID)
-		return
-	}
-	key := ""
+	s.tellWaitingNotice(ctx, t, m, runID, "assistant-schedule.waiting_skipped",
+		"assistant-schedule.waiting_skipped_body", assistantwire.NotificationRunStatusSkipped)
+}
+
+// TellPermissionCardRerun tells once per wait that the previous round's permission card is still unanswered and this
+// occurrence runs in a fresh conversation. The old card stays in its conversation and is never answered on the owner's
+// behalf. The notification opens the old card so the owner can still decide it.
+func (s *Component) TellPermissionCardRerun(ctx context.Context, t Task, m assistantwire.Device, runID string) {
+	s.tellWaitingNotice(ctx, t, m, runID, "assistant-schedule.waiting_permission_rerun",
+		"assistant-schedule.waiting_permission_body", assistantwire.NotificationRunStatusOK)
+}
+
+// waitKeyForTask reads the task's run conversation and names its current wait. An empty key means it is not waiting.
+func (s *Component) waitKeyForTask(ctx context.Context, t Task, m assistantwire.Device) (string, proto.Session) {
 	var sess proto.Session
 	if c, ok := s.host.Session(ctx, m.ID, t.RunSessionID); ok && (c.State == proto.StateNeedsYou || c.PendingInteractions > 0) {
-		sess = c
-		key = WaitKey(s.cards, s.fleetLocal(), m.ID, t.RunSessionID, c)
+		return WaitKey(s.cards, s.fleetLocal(), m.ID, t.RunSessionID, c), c
 	}
+	return "", sess
+}
+
+// markWaitTold records key as the wait already told for task and reports whether it was told before. An empty key
+// clears the mark, so the next wait on the same conversation is news again.
+func (s *Component) markWaitTold(taskID, key string) bool {
 	s.sched.Mu.Lock()
+	defer s.sched.Mu.Unlock()
 	if key == "" {
-		delete(s.sched.WaitTold, t.ID)
-		s.sched.Mu.Unlock()
-		return
+		delete(s.sched.WaitTold, taskID)
+		return true
 	}
-	told := s.sched.WaitTold[t.ID] == key
+	told := s.sched.WaitTold[taskID] == key
 	if !told {
 		if s.sched.WaitTold == nil {
 			s.sched.WaitTold = map[string]string{}
 		}
-		s.sched.WaitTold[t.ID] = key
+		s.sched.WaitTold[taskID] = key
 	}
-	s.sched.Mu.Unlock()
-	if told || s.host.Muted(m.ID, t.RunSessionID) {
+	return told
+}
+
+func (s *Component) tellWaitingNotice(ctx context.Context, t Task, m assistantwire.Device, runID, titleKey, bodyKey string, status assistantwire.NotificationRunStatus) {
+	if t.PageID != "" {
+		s.pages.StatusChanged(t.PageID)
+		return
+	}
+	key, sess := s.waitKeyForTask(ctx, t, m)
+	if s.markWaitTold(t.ID, key) || s.host.Muted(m.ID, t.RunSessionID) {
 		return
 	}
 	l := s.host.Lang(ctx)
@@ -3259,11 +3281,11 @@ func (s *Component) TellWaitingSkipRun(ctx context.Context, t Task, m assistantw
 		name, _ = s.host.RedactedNotice(ctx, l, t.Space)
 	}
 	link := waitingSkipLink(m.ID, t.RunSessionID, sess, t.ContinuesSource())
-	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
-	skipBody := waitingSkipBody(ctx, s.host, l, t, key, link, redacted)
+	title := i18n.T(l, titleKey, i18n.Args{"name": name})
+	body := waitingNoticeBody(ctx, s.host, l, t, key, link, redacted, bodyKey)
 	notifID := waitingSkipNotifID(runID)
 	_ = s.pushRoutine(ctx, cardScheduleSkipped, assistantwire.Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
-		Title: skipTitle, Body: skipBody, Link: link}, t.ID, name, runID, assistantwire.NotificationRunStatusSkipped, t.Space, true) // the task's own space: "" is the main one
+		Title: title, Body: body, Link: link}, t.ID, name, runID, status, t.Space, true) // the task's own space: "" is the main one
 }
 
 // waitingSkipNotifID derives the deterministic notification id for one skipped run. Run ids are unique per recorded

@@ -412,6 +412,13 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			run.ConversationReason = "execution_changed"
 			c.host.Logf("task %s: the assistant moved off %s, its conversation %s stays there; starting a new one", t.ID, t.RunMachineID, textfmt.Short(t.RunSessionID))
 		case t.Repeat != RepeatOnce && c.SessionBusy(ctx, m.ID, t.RunSessionID):
+			if !manual && c.permissionCardHolds(ctx, m.ID, t.RunSessionID) {
+				// The previous round's permission card stays unanswered in this conversation. Never answer or approve
+				// it here: tell once per wait and run this occurrence in a fresh conversation below.
+				c.TellPermissionCardRerun(ctx, t, m, run.ID)
+				run.ConversationReason = "permission_wait_new_chat"
+				break
+			}
 			sess, err := c.skipOwnSessionBusy(ctx, t, run, m, manual)
 			return taskAttemptResult{sess: sess, err: err, handled: true}
 		case fresh || clean:
