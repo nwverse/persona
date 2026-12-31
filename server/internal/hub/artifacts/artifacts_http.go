@@ -1,4 +1,4 @@
-package hub
+package artifacts
 
 import (
 	"context"
@@ -32,7 +32,7 @@ type artifactDraftListResponse = artifactapp.DraftListResponse
 
 type artifactDraftDetailResponse = artifactapp.DraftDetailResponse
 
-func (h *Hub) artifactRoutesDeps() artifactapp.Deps {
+func (h *Service) artifactRoutesDeps() artifactapp.Deps {
 	return artifactapp.Deps{
 		Admit:        h.admitArtifactHumanOrWriteErr,
 		Err:          h.artifactErr,
@@ -41,8 +41,8 @@ func (h *Hub) artifactRoutesDeps() artifactapp.Deps {
 		BundleLimits: artifactBundleLimits,
 		Config: func() (mode, defaultNetwork string, defaultAllowDownloads bool) {
 			var cfg *ArtifactsConfig
-			if h.cfg != nil {
-				cfg = h.cfg.Artifacts
+			if h.ConfigView() != nil {
+				cfg = h.ConfigView().Artifacts
 			}
 			return cfg.effectiveMode(), cfg.effectiveDefaultNetwork(), cfg != nil && cfg.DefaultAllowDownloads
 		},
@@ -58,20 +58,20 @@ func (h *Hub) artifactRoutesDeps() artifactapp.Deps {
 	}
 }
 
-func (h *Hub) artifactErr(w http.ResponseWriter, r *http.Request, status int, code, key string) {
+func (h *Service) artifactErr(w http.ResponseWriter, r *http.Request, status int, code, key string) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeErrCode(routeLanguageWriter{ResponseWriter: w, language: h.requestLang(r)}, status, code, i18n.Err(key))
+	writeErrCode(w, r, status, code, i18n.Err(key))
 }
 
 // admitArtifactHumanOwner enforces live Postgres human-only interactive device admission
 // for every owner artifact endpoint (no master token, no node/link, no manager/assistant,
 // no extension, no watch/scoped/readonly/pair tokens, on both single-user and registered hubs).
-func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, *db.DB, error) {
-	if h.peerComponent().IsMember() || forwardedLocal(r) {
+func (h *Service) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, *db.DB, error) {
+	if h.Mesh().IsMember() || h.ForwardedLocal(r) {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
-	p, ok := r.Context().Value(principalKey{}).(principal)
-	if !ok || !p.registeredDevice || p.ID == "" || p.Role != roleFull || p.PairHash != "" || p.Extension != "" || p.Machine != "" {
+	p := h.Principal(r)
+	if !p.OK || !p.Registered || p.ID == "" || p.Role != roleFull || p.PairHash != "" || p.Extension != "" || p.Machine != "" {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
 	auth := r.Header.Get("Authorization")
@@ -82,7 +82,7 @@ func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, 
 	if rawTok == "" {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
-	issuer := h.hubID()
+	issuer := h.HubID()
 	s, ok := h.artifactStore()
 	if !ok || issuer == "" {
 		return db.ArtifactHumanCaller{}, nil, errors.New("artifacts store unavailable")
@@ -109,19 +109,19 @@ func (h *Hub) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCaller, 
 // single-owner hub on its first owner artifact request (#27892), as its first share would (publicshare/sharing_site.go,
 // enrollOnFirstShare): AutoEnrollArtifactOwnerDevice runs the same transaction, checks and audit, and never creates
 // an owner. Hubs with two or more owners still need an administrator to approve each new device.
-func (h *Hub) enrollArtifactOwnerDevice(ctx context.Context, s *db.DB, tokenHash string) error {
-	res, err := s.AutoEnrollArtifactOwnerDevice(ctx, h.hubID(), tokenHash)
+func (h *Service) enrollArtifactOwnerDevice(ctx context.Context, s *db.DB, tokenHash string) error {
+	res, err := s.AutoEnrollArtifactOwnerDevice(ctx, h.HubID(), tokenHash)
 	if err != nil {
-		h.logf("artifacts: owner device enrollment: %v", err)
+		h.Logf("artifacts: owner device enrollment: %v", err)
 		return err
 	}
 	if res != nil {
-		h.logf("artifacts: device %s joined the hub's owner on its first published pages request (audited)", res.Binding.CredentialID)
+		h.Logf("artifacts: device %s joined the hub's owner on its first published pages request (audited)", res.Binding.CredentialID)
 	}
 	return nil
 }
 
-func (h *Hub) admitArtifactHumanOrWriteErr(w http.ResponseWriter, r *http.Request) (db.ArtifactHumanCaller, *db.DB, bool) {
+func (h *Service) admitArtifactHumanOrWriteErr(w http.ResponseWriter, r *http.Request) (db.ArtifactHumanCaller, *db.DB, bool) {
 	caller, s, err := h.admitArtifactHumanOwner(r)
 	if err != nil {
 		h.writeArtifactAdmissionErr(w, r, err)
@@ -133,7 +133,7 @@ func (h *Hub) admitArtifactHumanOrWriteErr(w http.ResponseWriter, r *http.Reques
 // writeArtifactAdmissionErr answers a refused owner artifact request: an interactive device that still needs an
 // owner's enrollment (on a hub with two or more owners, an administrator approves it) is told so in plain words;
 // any other credential is not an owner device.
-func (h *Hub) writeArtifactAdmissionErr(w http.ResponseWriter, r *http.Request, err error) {
+func (h *Service) writeArtifactAdmissionErr(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, db.ErrArtifactOwnerEnrollmentRequired):
 		h.artifactErr(w, r, http.StatusForbidden, "owner_enrollment_required", "artifacts.owner_enrollment_required")
@@ -144,7 +144,7 @@ func (h *Hub) writeArtifactAdmissionErr(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
-func (h *Hub) artifactPublicURL(rawToken string) string {
+func (h *Service) artifactPublicURL(rawToken string) string {
 	origin := h.artifactsOrigin()
 	if origin == "" || rawToken == "" {
 		return ""
@@ -152,7 +152,7 @@ func (h *Hub) artifactPublicURL(rawToken string) string {
 	return origin + "/s/" + rawToken + "/"
 }
 
-func (h *Hub) artifactPreviewURL(rawToken string) string {
+func (h *Service) artifactPreviewURL(rawToken string) string {
 	origin := h.artifactsOrigin()
 	if origin == "" || rawToken == "" {
 		return ""
@@ -160,28 +160,11 @@ func (h *Hub) artifactPreviewURL(rawToken string) string {
 	return origin + "/p/" + rawToken + "/"
 }
 
-func (h *Hub) resolveArtifactOriginDisplay(machineID, sessionID, storedMachineName, storedSessionTitle string) (string, string) {
-	machineName := strings.TrimSpace(storedMachineName)
-	sessionTitle := strings.TrimSpace(storedSessionTitle)
-	if h == nil || machineID == "" {
-		return machineName, sessionTitle
-	}
-	if m := h.localMachine(machineID); m != nil {
-		if name := strings.TrimSpace(m.name()); name != "" {
-			machineName = name
-		}
-		if sessionID != "" {
-			if sess, ok := m.session(sessionID); ok {
-				if title := strings.TrimSpace(sess.Title); title != "" {
-					sessionTitle = title
-				}
-			}
-		}
-	}
-	return machineName, sessionTitle
+func (h *Service) resolveArtifactOriginDisplay(machineID, sessionID, storedMachineName, storedSessionTitle string) (string, string) {
+	return h.MachineDisplay(machineID, sessionID, storedMachineName, storedSessionTitle)
 }
 
-func (h *Hub) artifactPresenter() *artifactapp.Presenter {
+func (h *Service) artifactPresenter() *artifactapp.Presenter {
 	return artifactapp.NewPresenter(h.resolveArtifactOriginDisplay, h.openArtifactLinkToken, h.artifactPublicURL)
 }
 
@@ -189,7 +172,7 @@ type artifactDTO = artifactapp.ArtifactDTO
 
 type artifactDraftDTO = artifactapp.DraftDTO
 
-func (h *Hub) notifyArtifactDraftSettled(draft db.PublishedArtifactDraft, status, artifactID string, version int, autoUpdate bool, url string, expiresAt *time.Time) {
+func (h *Service) notifyArtifactDraftSettled(draft db.PublishedArtifactDraft, status, artifactID string, version int, autoUpdate bool, url string, expiresAt *time.Time) {
 	if draft.SourceManager == "" {
 		return
 	}
@@ -215,17 +198,17 @@ func (h *Hub) notifyArtifactDraftSettled(draft db.PublishedArtifactDraft, status
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = h.peerComponent().MeshCall(ctx, memberHubID, federation.MeshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
+			_ = h.Mesh().MeshCall(ctx, memberHubID, federation.MeshMethodArtifactsDraftSettled, meshArtifactDraftSettled{
 				ManagerID: memberMgrID,
 				Event:     ev,
 			}, nil)
 		}()
 		return
 	}
-	_ = h.notifyBus(draft.SourceManager, assistantwire.EventArtifactDraftSettled, ev)
+	_ = h.NotifyBus(draft.SourceManager, assistantwire.EventArtifactDraftSettled, ev)
 }
 
-func (h *Hub) writeArtifactMutationErr(w http.ResponseWriter, r *http.Request, err error) {
+func (h *Service) writeArtifactMutationErr(w http.ResponseWriter, r *http.Request, err error) {
 	artifactapp.WriteMutationError(w, r, err, h.artifactErr)
 }
 
@@ -248,17 +231,17 @@ type artifactInteractionResolveResponse struct {
 // verification directly on the center Hub (zero bus publish RPC).
 //
 // Returns handled=true if this function has already written the HTTP response.
-func (h *Hub) artifactInteractionGate(w http.ResponseWriter, r *http.Request, interactionID string, res proto.Resolution) bool {
+func (h *Service) artifactInteractionGate(w http.ResponseWriter, r *http.Request, interactionID string, res proto.Resolution) bool {
 	if interactionID == "" {
 		return false
 	}
 	s, ok := h.artifactStore()
-	if !ok || h.hubID() == "" {
+	if !ok || h.HubID() == "" {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	draft, err := s.GetPendingArtifactDraftByInteraction(ctx, h.hubID(), interactionID)
+	draft, err := s.GetPendingArtifactDraftByInteraction(ctx, h.HubID(), interactionID)
 	if errors.Is(err, db.ErrArtifactNotFound) {
 		return h.artifactStateInteractionGate(w, r, interactionID, res)
 	}
@@ -392,8 +375,8 @@ func (h *Hub) artifactInteractionGate(w http.ResponseWriter, r *http.Request, in
 
 	// If the interaction is currently tracked in fleetCache and its manager is online,
 	// let fleet_link.go forward the resolution so the waiting question card resolves cleanly.
-	_, pending := h.reported.cards.Find(interactionID)
-	if pending && draft.SourceManager != "" && h.busConnOf(draft.SourceManager) != nil {
+	pending := h.FindPendingInteraction(interactionID)
+	if pending && draft.SourceManager != "" && h.ManagerConnected(draft.SourceManager) {
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
