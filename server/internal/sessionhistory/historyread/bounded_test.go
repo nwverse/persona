@@ -214,6 +214,60 @@ func TestCollectBoundedSmallBatchCapsWorkersToItemCount(t *testing.T) {
 	}
 }
 
+func TestCollectBoundedPropagatesWorkerPanicAndAbortsDispatch(t *testing.T) {
+	const (
+		total   = 2000
+		workers = 4
+	)
+	items := make([]int, total)
+	for i := range items {
+		items[i] = i
+	}
+
+	var (
+		started atomic.Int64
+		entered = make(chan struct{}, workers)
+		allIn   = make(chan struct{})
+		release = make(chan struct{})
+	)
+	go func() {
+		// Wait until every worker holds its first item so sibling dispatch after the panic is exercised.
+		for range workers {
+			<-entered
+		}
+		close(allIn)
+	}()
+
+	var caught any
+	func() {
+		defer func() {
+			caught = recover()
+		}()
+		_, _ = CollectBounded(t.Context(), items, workers, func(v int) (int, bool) {
+			started.Add(1)
+			if v < workers {
+				entered <- struct{}{}
+				<-allIn
+				if v == 0 {
+					defer close(release)
+					panic("worker-boom")
+				}
+				<-release
+			} else {
+				runtime.Gosched()
+			}
+			return v, true
+		})
+	}()
+
+	if caught != "worker-boom" {
+		t.Fatalf("recovered panic = %v, want %q", caught, "worker-boom")
+	}
+	if s := started.Load(); s >= int64(total) {
+		t.Fatalf("started %d items after worker panic, expected early abort (< %d)", s, total)
+	}
+}
+
 func TestCollectBoundedDefaultWorkersWhenNonPositive(t *testing.T) {
 	items := make([]int, 32)
 	for i := range items {
