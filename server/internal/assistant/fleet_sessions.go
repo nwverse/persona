@@ -951,7 +951,7 @@ func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
 	s.fleet.foldMu.Lock()
 	fold := s.fleet.folds[mid]
 	s.fleet.foldMu.Unlock()
-	s.todos.decorateWork(list, time.Now(), s.briefingHolds, fold.TodoLinked())
+	s.todos.decorateWork(list, time.Now(), s.briefingHolds, s.tasks.starts.InFlight, fold.TodoLinked())
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {
