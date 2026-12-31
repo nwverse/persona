@@ -680,7 +680,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
 		p := n.processes.Session(id)
-		round := p != nil && p.StartedWith().ToolSet == roundToolSet
+		round := p != nil && p.StartedWith().ToolSet == nodeassistant.W123RoundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false

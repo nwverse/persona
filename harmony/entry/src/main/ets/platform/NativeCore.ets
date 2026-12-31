@@ -109,7 +109,20 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectMarkdown === 'function') {
       hooks.coreProjectMarkdown = (input: string): string => native.coreProjectMarkdown(input);
     }
-  } catch (_) {}
+    // Probe last so an older module cannot prevent other hooks from binding. An unavailable result is
+    // distinct from a successful empty tray; never replace the existing reader with a zero count.
+    if (typeof native.coreProjectEntries === 'function') {
+      hooks.coreProjectEntries = (input: string): string => {
+        try {
+          return native.coreProjectEntries(input);
+        } catch (_) {
+          return '';
+        }
+      };
+    }
+  } catch (_) {
+    return hooks;
+  }
   return hooks;
 }
 
@@ -144,6 +157,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectSort) names.push('coreProjectSort');
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
+  if (hooks.coreProjectEntries) names.push('coreProjectEntries');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
@@ -170,7 +184,9 @@ export function registerNativeCoreContinuity(): boolean {
       registerContinuityCoreFactory((): ContinuityCoreClient => new PersonaCore());
       return true;
     }
-  } catch (_) {}
+  } catch (_) {
+    return false;
+  }
   return false;
 }
 

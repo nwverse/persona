@@ -88,7 +88,7 @@ func (h localWorkspaceHost) WorkspaceTerminalIn(path string) bool {
 }
 func (h localWorkspaceHost) CheckoutOwner(path string) string { return h.n.checkoutOwner(path) }
 func (h localWorkspaceHost) Refresh(ctx context.Context) error {
-	return h.n.refreshHostInventory(ctx, true)
+	return h.n.RefreshHostInventory(ctx, true)
 }
 func (h localWorkspaceHost) RuntimeSessions() []proto.Session {
 	return h.n.runtimes.appendSessions(nil)
@@ -183,7 +183,7 @@ func (n *Node) workspaceLaunchStopped(ctx context.Context, root, id string, conf
 	if !known && !runtimeSessionID(id) {
 		return e.terminalLaunchStopped(ctx, id, confirmedStarted, releasingTask)
 	}
-	if err := n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
 		return false
 	}
 	if _, live := n.agent(id); live || n.runtimeSessionLocallyHeld(id) {
@@ -241,7 +241,7 @@ func (e launchInventory) unregisteredRuntimeLaunchStopped(ctx context.Context, i
 }
 
 func (n *Node) refreshStrictOrNoHost(ctx context.Context) error {
-	if err := n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
 		return err
 	}
 	return nil
@@ -274,7 +274,7 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 		func(ctx context.Context) []proto.Session { return n.sessionList(ctx, false) },
 		func(ctx context.Context, inWin bool) bool { return n.codexStopProof(ctx, id, false, 0, inWin) },
 		func() bool {
-			return confirmedStarted && n.recordsLoaded() && !n.startingSession(id) && n.runtimes.TranscriptOf(id) == "" && !n.desktopSession(id)
+			return confirmedStarted && n.recordsLoaded() && !n.StartingSession(id) && n.runtimes.TranscriptOf(id) == "" && !n.desktopSession(id)
 		},
 		func() (string, error) {
 			f, err := n.file(id)

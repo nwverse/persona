@@ -19,7 +19,7 @@ import (
 
 // Right after a message starts a session, claude has not written its transcript yet: the phone's backlog request
 // must get an empty chat, not "transcript not found" (which flashed as an error on the chat page). So does every
-// session that may not have written its first line yet (startingSession): one that runs (a live agent, an assistant
+// session that may not have written its first line yet (StartingSession): one that runs (a live agent, an assistant
 // process, an external start under way), waits for its first message, has a start under way or one that failed a
 // moment ago, or was started within the start bound. A known session that is none of these is not_found
 // (TestReadsOfAGoneTranscriptAreNotFound), and so is an unknown id.

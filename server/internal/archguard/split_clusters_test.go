@@ -137,6 +137,9 @@ var movedClusters = []struct {
 	{"node", "node/agentexec/termhost", []string{"hostherdrcore_stream.go", "hostherdrcore_launch.go",
 		"hostherdr_launch.go", "hostherdr_layout.go", "hostherdr_sessions.go", "hostherdr_stream.go",
 		"hostherdr_watch.go", "orca_close_darwin.go", "orca_close_linux.go", "orca_close_other.go"}, nil},
+	// Only the shared close paths moved. Stop, launch and session presentation have separate owners.
+	{"node", "node/agentexec/termhost/reclaim", []string{"finished_close.go", "close_after_exit.go", "close_occupant.go"}, nil},
+	{"node", "node/agentexec/termhost/reclaim", nil, []string{"finishedClock", "herdrTabMark", "finishedPane", "finishedTerminal", "finishedRestState", "keptPaneLook", "terminalOccupant", "orcaShell", "orcaTaskProcess"}},
 	// The lightweight provider/companion/discovery/disk/family/history/pane/resume/transcript cores (#34242) were
 	// extracted as symbols into node/agentexec/light; no root file left wholesale. The root keeps the bridge/wiring files
 	// pi.go, pi_providers.go, pifamily.go, kirobridge.go, opencode.go, opencodebridge.go, paseobridge.go, ompdisk.go,

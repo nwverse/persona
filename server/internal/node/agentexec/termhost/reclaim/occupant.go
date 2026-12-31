@@ -1,4 +1,4 @@
-package node
+package reclaim
 
 import (
 	"cmp"
@@ -15,7 +15,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // A stopped Agent's Stop and Close finds its recorded herdr pane holding something else (#22965): another conversation
@@ -39,8 +41,8 @@ const (
 
 type closeTerminalTokenKey struct{}
 
-// withCloseTerminalToken carries session.close's terminal_token to the stopped Agent's close.
-func withCloseTerminalToken(ctx context.Context, token string) context.Context {
+// WithCloseTerminalToken carries session.close's terminal_token to the stopped Agent's close.
+func WithCloseTerminalToken(ctx context.Context, token string) context.Context {
 	if token == "" {
 		return ctx
 	}
@@ -73,7 +75,7 @@ func (l keptPaneLook) same(id string) bool {
 // incomplete inventory, the session running elsewhere or recorded in another pane, the node's own view of another
 // session in it that the engine does not show, a restore that failed, no tab or workspace, an unknown folder, a pane
 // marked as another session's) is the plain terminal_changed refusal.
-func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st record.View) (keptPaneLook, error) {
+func (n Flow) lookKeptHerdrPane(ctx context.Context, hh herdrTerminal, target classic.Route, id, pane string, st record.View) (keptPaneLook, error) {
 	busy := orca.TerminalChangedRefusal
 	// Host.Snapshot can reuse a disconnected named session's cached layout. Read the selected server directly,
 	// including when proving absence.
@@ -111,17 +113,19 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 		if p.PaneID != pane {
 			continue
 		}
-		mark := p.Tokens[personaTabToken]
-		if p.RestoreFailed || p.TabID == "" || p.WorkspaceID == "" || paneDir(p) == "" || mark != "" && mark != id {
+		mark := p.Tokens[TabToken]
+		if p.RestoreFailed || p.TabID == "" || p.WorkspaceID == "" || cmp.Or(p.ForegroundCwd, p.Cwd) == "" || mark != "" && mark != id {
 			return keptPaneLook{}, busy()
 		}
 		look.pane, look.present = p, true
-		look.foreign = look.agent != nil || p.Agent != "" || bound || mark != id || st.Cwd() != "" && !samePaneDir(paneDir(p), st.Cwd())
+		look.foreign = look.agent != nil || p.Agent != "" || bound || mark != id || st.Cwd() != "" && !samePaneDir(cmp.Or(p.ForegroundCwd, p.Cwd), st.Cwd())
 		if look.agent == nil && p.Agent != "" {
 			look.agent = &p // detected in the pane, not yet in the agents list
 		}
 		if look.agent != nil {
-			look.pid, look.session = n.paneConversation(ctx, hh, pane)
+			if pids, err := hh.PaneProcesses(ctx, host.ParsePane(pane)); err == nil {
+				look.pid, look.session = n.sessions.TerminalConversation(pids)
+			}
 		}
 		return look, nil
 	}
@@ -129,29 +133,6 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 		return keptPaneLook{}, busy() // an agent in a pane the inventory does not list
 	}
 	return keptPaneLook{}, nil // the target server confirms the pane is gone
-}
-
-// paneConversation is the pane's surest Claude-like foreground process and the conversation its own session file
-// names ("" when it has none: not Claude Code, or not written yet).
-func (n *Node) paneConversation(ctx context.Context, hh *herdrHost, pane string) (int, string) {
-	pids, err := hh.PaneProcesses(ctx, host.ParsePane(pane))
-	if err != nil {
-		return 0, ""
-	}
-	for _, pid := range pids {
-		if pid <= 0 || !processAlive(pid, "") {
-			continue
-		}
-		if s := readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)); s != "" {
-			return pid, s
-		}
-	}
-	for _, pid := range pids {
-		if pid > 0 {
-			return pid, ""
-		}
-	}
-	return 0, ""
 }
 
 // terminalOccupant is what the stopped Agent's recorded pane holds now, as the refusal describes it.
@@ -172,9 +153,9 @@ type terminalOccupant struct {
 
 // describeOccupant says what look's pane holds; ok false when the node cannot tell exactly (the plain refusal then
 // stands). The assistant's own conversation is never described for closing.
-func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdrRoute, id string, look keptPaneLook) (terminalOccupant, bool, error) {
+func (n Flow) describeOccupant(ctx context.Context, hh herdrTerminal, target classic.Route, id string, look keptPaneLook) (terminalOccupant, bool, error) {
 	p := look.pane
-	dir := filepath.Clean(paneDir(p))
+	dir := filepath.Clean(cmp.Or(p.ForegroundCwd, p.Cwd))
 	o := terminalOccupant{pane: p.PaneID, tab: p.TabID, workspace: p.WorkspaceID, dir: dir, folder: filepath.Base(dir)}
 	if a := look.agent; a != nil {
 		o.kind, o.agent = occupantAgent, cmp.Or(a.Agent, p.Agent)
@@ -183,11 +164,11 @@ func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdr
 		if o.session == "" {
 			o.session = a.SessionID()
 		}
-		if o.agent == "" || o.session == id || o.session != "" && (n.isAssistantSession(o.session) || n.runtimeAssistant(o.session)) {
+		if o.agent == "" || o.session == id || o.session != "" && n.sessions.TerminalAssistant(o.session, true) {
 			return terminalOccupant{}, false, nil
 		}
 		o.title = strings.TrimSpace(cmp.Or(a.Title, p.Title))
-		if o.title == "" || isStartScriptTitle(o.title) {
+		if o.title == "" || transcript.IsStartScriptTitle(o.title) {
 			o.title = o.folder
 		}
 		o.working = a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked
@@ -198,7 +179,7 @@ func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdr
 	}
 	shellPID, foreground, err := target.Client().PaneShellProcesses(ctx, target.PaneID())
 	if err != nil {
-		return terminalOccupant{}, false, herdrPaneError(err)
+		return terminalOccupant{}, false, classic.HerdrPaneError(err)
 	}
 	rest, err := hh.PaneShellAtRest(ctx, host.ParsePane(p.PaneID))
 	if err != nil {
@@ -215,8 +196,8 @@ func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdr
 		return o, true, nil
 	}
 	for _, fp := range foreground {
-		name := strings.TrimPrefix(filepath.Base(herdrProcessName(fp)), "-")
-		if name == "" || shellProgram(name) || fp.PID <= 0 {
+		name := strings.TrimPrefix(filepath.Base(classic.HerdrProcessName(fp)), "-")
+		if name == "" || host.ShellProgram(name) || fp.PID <= 0 {
 			continue
 		}
 		o.kind, o.program, o.process = occupantCommand, name, processMark(fp.PID)
@@ -226,7 +207,7 @@ func (n *Node) describeOccupant(ctx context.Context, hh *herdrHost, target herdr
 }
 
 // processMark is pid with its start, so a reused pid is a different process.
-func processMark(pid int) string { return strconv.Itoa(pid) + "@" + procStartMark(pid) }
+func processMark(pid int) string { return strconv.Itoa(pid) + "@" + procinfo.StartMark(pid) }
 
 // agentProductName is an agent kind as people know it; product names are not translated. The four built-in drivers take
 // their branded display name from the DriverDescriptor table; external runtimes without one keep their own label.
@@ -258,23 +239,27 @@ func occupiedRefusal(o terminalOccupant, token string) error {
 	if o.kind == occupantAgent && o.working {
 		key += "_working"
 	}
-	data := map[string]any{"reason": "terminal_changed", "occupant": o.kind, "folder": o.folder, "close_token": token}
-	if o.program != "" {
-		data["program"] = o.program
-	}
+	data := struct {
+		Reason     string  `json:"reason"`
+		Occupant   string  `json:"occupant"`
+		Folder     string  `json:"folder"`
+		CloseToken string  `json:"close_token"`
+		Program    string  `json:"program,omitempty"`
+		Title      *string `json:"title,omitempty"`
+		Working    *bool   `json:"working,omitempty"`
+		Session    string  `json:"occupant_session_id,omitempty"`
+		Delivered  string  `json:"delivered"`
+	}{Reason: "terminal_changed", Occupant: o.kind, Folder: o.folder, CloseToken: token, Program: o.program, Delivered: "none"}
 	if o.kind == occupantAgent {
-		data["title"], data["working"] = o.title, o.working
-		if o.session != "" {
-			data["occupant_session_id"] = o.session
-		}
+		data.Title, data.Working, data.Session = &o.title, &o.working, o.session
 	}
-	return refusal("agent_busy", i18n.T(i18n.En, key, i18n.Args{"program": o.program, "title": o.title, "folder": o.folder}), data)
+	return orca.CodedError("agent_busy", i18n.T(i18n.En, key, i18n.Args{"program": o.program, "title": o.title, "folder": o.folder}), data)
 }
 
 // confirmOccupiedHerdrPane refuses with what first found in the pane, or, when session.close carries that
-// description's token, lets closeAfterExit close the pane once a fresh read still finds the same: quit says an agent
+// description's token, lets AfterExit close the pane once a fresh read still finds the same: quit says an agent
 // is quit first, gone that the pane went meanwhile. It never closes anything itself.
-func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st record.View,
+func (n Flow) confirmOccupiedHerdrPane(ctx context.Context, hh herdrTerminal, target classic.Route, id, pane string, st record.View,
 	first keptPaneLook) (quit, gone bool, err error) {
 	o, ok, err := n.describeOccupant(ctx, hh, target, id, first)
 	if err != nil {
@@ -315,8 +300,8 @@ func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, targ
 }
 
 // herdrPaneGone settles a pane that went before Persona closed it: still gone in discovery, its finished marks go.
-func (n *Node) herdrPaneGone(ctx context.Context, id, pane string) (bool, error) {
-	if err := n.confirmHerdrPaneGone(ctx, id, pane); err != nil {
+func (n Flow) herdrPaneGone(ctx context.Context, id, pane string) (bool, error) {
+	if err := n.ConfirmHerdrPaneGone(ctx, id, pane); err != nil {
 		return false, err
 	}
 	n.forgetFinishedPane(pane)

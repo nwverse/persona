@@ -36,7 +36,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 			break
 		}
 		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		if !validID(id) || n.isRoundFork(id) || seen[id] {
+		if !validID(id) || n.processes.RoundParent(n.state, id) != "" || seen[id] {
 			continue
 		}
 		st, err := os.Stat(p)

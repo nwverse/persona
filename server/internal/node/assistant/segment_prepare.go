@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -22,7 +23,7 @@ func preparedWorkspaceReply(id string) (any, error) {
 }
 
 // Without an explicit version this RPC remains a read-only receipt query.
-func workspaceInput(ctx context.Context, p map[string]any, id, client string, state *record.Store, call segmentCall, acceptedInput func(string, string) bool, ownerPath func(string) bool) (any, error) {
+func (d Segments) workspaceInput(ctx context.Context, p map[string]any, id, client string, state *record.Store, call segmentCall, ownerPath func(string) bool) (any, error) {
 	operation, _ := p["operation_id"].(string)
 	launcher, _ := p["launcher"].(string)
 
@@ -36,7 +37,7 @@ func workspaceInput(ctx context.Context, p map[string]any, id, client string, st
 	if !ok || st.SegmentOperation() != operation || !st.RuntimeAssistant() || st.Launcher() != launcher || st.Cwd() != p["cwd"] || !ownerPath(st.Cwd()) {
 		return nil, errors.New("workspace segment changed")
 	}
-	if !acceptedInput(id, client) {
+	if !d.sessions.SegmentInputAccepted(state, id, client) {
 		if text, _ := p["text"].(string); strings.TrimSpace(text) == "" || p["guest"] != nil || p["visitor"] == true || p["is_main"] == true || p["new_session_id"] != nil {
 			return nil, errors.New("invalid first workspace message")
 		}
@@ -50,12 +51,13 @@ func workspaceInput(ctx context.Context, p map[string]any, id, client string, st
 			return nil, err
 		}
 	}
-	return map[string]bool{"accepted": acceptedInput(id, client)}, nil
+	return map[string]bool{"accepted": d.sessions.SegmentInputAccepted(state, id, client)}, nil
 }
 
-// SegmentRequest handles preparation and receipt reconciliation. The caller
+// Request handles preparation and receipt reconciliation. The caller
 // pins a verified local runtime in ctx for the versioned workspace mode.
-func SegmentRequest(ctx context.Context, method string, p map[string]any, state *record.Store, call segmentCall, begin func(string) bool, acceptedInput, echo func(string, string) bool, ownerPath func(string) bool) (any, error) {
+func (d Segments) Request(ctx context.Context, method string, p map[string]any, state *record.Store,
+	echoes *transcriptindex.EchoLog, call segmentCall, ownerPath func(string) bool) (any, error) {
 	if method == "assistant.segment.input" {
 		id, _ := p["session_id"].(string)
 		client, _ := p["client_msg_id"].(string)
@@ -63,11 +65,11 @@ func SegmentRequest(ctx context.Context, method string, p map[string]any, state 
 			return map[string]bool{"accepted": false}, nil
 		}
 		if _, write := p["empty_prepare"]; write {
-			return workspaceInput(ctx, p, id, client, state, call, acceptedInput, ownerPath)
+			return d.workspaceInput(ctx, p, id, client, state, call, ownerPath)
 		}
-		accepted := acceptedInput(id, client)
+		accepted := d.sessions.SegmentInputAccepted(state, id, client)
 		if !accepted {
-			accepted = echo(id, client)
+			accepted = echoes.AcceptedRecord(id, client)
 		}
 		return map[string]bool{"accepted": accepted}, nil
 	}
@@ -107,7 +109,7 @@ func SegmentRequest(ctx context.Context, method string, p map[string]any, state 
 	if method == "assistant.segment.receipt" {
 		return map[string]any{"unknown": true}, nil
 	}
-	if !begin(operation) {
+	if !d.sessions.Segments().Start(operation) {
 		return map[string]any{"unknown": true}, nil
 	}
 	// The preparation API accepts no input. The manager's role policy (supervision_instructions) is kept: the first

@@ -1,15 +1,20 @@
-package node
+package reclaim
 
 import (
+	"cmp"
 	"context"
+	"fmt"
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
 // samePaneDir reports whether a pane's directory matches the session's recorded directory, allowing symlink spellings
@@ -19,43 +24,75 @@ func samePaneDir(pane, cwd string) bool {
 		return false
 	}
 	cleanPane, cleanCwd := filepath.Clean(pane), filepath.Clean(cwd)
-	return cleanPane == cleanCwd || realPath(cleanPane) == realPath(cleanCwd)
+	return cleanPane == cleanCwd || localpath.ResolveExisting(cleanPane, filepath.EvalSymlinks) == localpath.ResolveExisting(cleanCwd, filepath.EvalSymlinks)
 }
 
-// closeAfterExit finishes an explicit Close or after-exit retire whose Agent exited before lookup.
+type herdrTerminal interface {
+	host.Host
+	Target(context.Context, string) (classic.Route, error)
+	PaneShellAtRest(context.Context, host.PaneRef) (bool, error)
+	PaneProcesses(context.Context, host.PaneRef) ([]int, error)
+}
+
+// CloseExited takes the write reservation under the caller's recovery reservation.
+func (n Flow) CloseExited(ctx context.Context, id string, before func() error) (bool, error) {
+	if !nodeclient.ValidSessionID(id) {
+		return false, fmt.Errorf("invalid session id %q", id)
+	}
+	if err := n.switches.Refusal(id); err != nil {
+		return false, err
+	}
+	unlock := n.directory.Writes().Take(id)
+	defer unlock()
+	if before != nil {
+		if err := before(); err != nil {
+			return false, err
+		}
+	}
+	if _, running := n.panes.View().AgentOK(id); running {
+		return false, n.sessions.Refusal("not_retirable", "the agent is running again")
+	}
+	st, mine := n.state.Get(id)
+	if !mine {
+		return false, nil // not Persona's: never closed
+	}
+	return n.AfterExit(ctx, id, st, before)
+}
+
+// AfterExit finishes an explicit Close or after-exit retire whose Agent exited before lookup.
 // Its caller holds the session's recovery and typing locks. It returns closed true when it closed the kept terminal
 // (or confirmed it vanished during close).
-func (n *Node) closeAfterExit(ctx context.Context, id string, st record.View, beforeClose func() error) (bool, error) {
+func (n Flow) AfterExit(ctx context.Context, id string, st record.View, beforeClose func() error) (bool, error) {
 	pane := st.Pane()
 	if pane == "" {
-		if p, ok := n.keptPane(id); ok {
+		if p, ok := n.KeptPane(id); ok {
 			pane = p.PaneID // A discovery hint, never authority to close it.
 		}
 	}
 	if pane == "" {
 		return false, nil // Preserve idempotent Close for older state with no terminal identity.
 	}
-	if host.ParsePane(pane).Kind == host.Orca {
-		h, ref, err := n.paneHost(pane)
-		if err != nil {
-			return false, err
-		}
-		o, ok := h.(*orcaHost)
+	kind := host.ParsePane(pane).Kind
+	if kind != host.Orca && kind != host.Herdr {
+		return false, nil
+	}
+	h, ref := n.hosts.Pane(pane)
+	if h == nil {
+		return false, fmt.Errorf("no %s host on this machine", ref.Kind)
+	}
+	unsupported := func() error {
+		return host.Mark(orca.CodedError("unsupported", fmt.Sprintf("%v: %s cannot do this", host.ErrUnsupported, h.Kind()), map[string]string{"reason": "engine_unsupported", "engine": h.Kind()}), host.ErrUnsupported)
+	}
+	if kind == host.Orca {
+		o, ok := h.(orcaTerminal)
 		if !ok {
-			return false, unsupported(h)
+			return false, unsupported()
 		}
 		return n.closeStoppedOrca(ctx, o, id, ref.String(), st, beforeClose)
 	}
-	if host.ParsePane(pane).Kind != host.Herdr {
-		return false, nil
-	}
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return false, err
-	}
-	hh, ok := h.(*herdrHost)
+	hh, ok := h.(herdrTerminal)
 	if !ok {
-		return false, unsupported(h)
+		return false, unsupported()
 	}
 	target, err := hh.Target(ctx, ref.ID)
 	if err != nil {
@@ -66,7 +103,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st record.View, be
 	// it when quit. Snapshot checks and close are separate calls, not an atomic engine claim.
 	closeIt := func(quit, saveTail bool) (bool, error) {
 		if saveTail {
-			if err := nodekit.SaveTerminalTail(ctx, hh, ref, id, n.dir, writeFileAtomic); err != nil {
+			if err := SaveTerminalTail(ctx, hh, ref, id, n.dir, localpath.WriteAtomic); err != nil {
 				if herdr.IsPaneNotFound(err) {
 					return n.herdrPaneGone(ctx, id, pane)
 				}
@@ -135,15 +172,30 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st record.View, be
 		return false, err
 	}
 	if after.foreign || after.pane.TabID != before.pane.TabID || after.pane.WorkspaceID != before.pane.WorkspaceID ||
-		paneDir(after.pane) != paneDir(before.pane) {
+		cmp.Or(after.pane.ForegroundCwd, after.pane.Cwd) != cmp.Or(before.pane.ForegroundCwd, before.pane.Cwd) {
 		return false, busy()
 	}
 	return closeIt(false, true)
 }
 
-func (n *Node) forgetFinishedPane(pane string) {
+func (n Flow) forgetFinishedPane(pane string) {
 	n.mu.Lock()
-	delete(n.finishedSince, pane)
-	delete(n.herdrTabMarks, pane)
+	delete(n.book.finishedSince, pane)
+	delete(n.book.herdrTabMarks, pane)
 	n.mu.Unlock()
+}
+
+// ConfirmHerdrPaneGone reconciles pane_not_found against current discovery for moved or reused panes.
+func (n Flow) ConfirmHerdrPaneGone(ctx context.Context, id, pane string) error {
+	return sessionexec.ConfirmPaneGone(ctx, id, pane, n.inventory.RefreshPaneStrict,
+		func(s string) bool { _, running := n.panes.View().AgentOK(s); return running },
+		func(p string) bool {
+			l, _ := n.panes.View().LayoutOf(host.ParsePane(p).Kind)
+			for row := range l.Panes() {
+				if row.PaneID == p {
+					return true
+				}
+			}
+			return false
+		}, orca.TerminalChangedRefusal)
 }

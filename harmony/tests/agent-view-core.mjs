@@ -1,4 +1,4 @@
-// Synchronous bridges for the Agents fallback hooks, using the same host_replay framing as core-host/host.mjs.
+// Synchronous bridges for the Agents and Assistant entry hooks, using the same host_replay framing as core-host/host.mjs.
 // Set PERSONA_CORE_HOST_REPLAY to
 // native/app-core/target/debug/examples/host_replay (`cargo build -p persona-core-ohos --example host_replay`).
 import { spawnSync } from 'node:child_process';
@@ -13,8 +13,12 @@ export function hostNeedsYou(input) {
   return project(12, 'needs_you', input);
 }
 
+export function hostEntries(input) {
+  return project(12, 'entries', input);
+}
+
 function project(command, kind, input) {
-  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the Agents fallback');
+  if (!coreHelper) throw new Error('PERSONA_CORE_HOST_REPLAY is required for the host projection');
   const payload = Buffer.from(JSON.stringify({kind, input: JSON.parse(input)}));
   const frame = Buffer.alloc(5);
   frame.writeUInt32LE(payload.length + 1, 0);

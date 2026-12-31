@@ -1,14 +1,14 @@
-//go:build roundlive && (!node_shard || node_assistant)
+//go:build roundlive
 
-package node
+package sessionops_test
 
-// A live check of the background supervisor's rounds (#7315, assistant_round.go) with the machine's real claude against
+// A live check of the background supervisor's rounds (#7315, assistant/round.go) with the machine's real claude against
 // a local mock of the model API: no model, account or network is used, and it gets a made-up home, config directory
 // and environment in a scratch directory, removed after, none of this machine's own. Never run by CI: it needs the roundlive
 // build tag and ROUNDLIVE=1 (ROUNDLIVE_CLAUDE: another claude than the one on PATH; ROUNDLIVE_TOOLS: other --tools for
 // the rounds, to compare; ROUNDLIVE_DEBUG: log each round's output).
 //
-//	cd server && ROUNDLIVE=1 go test -tags roundlive -run TestAssistantRoundLive -v -count=1 ./internal/node
+//	cd server && ROUNDLIVE=1 go test -tags roundlive -run TestAssistantRoundLive -v -count=1 ./internal/node/integration/sessionops
 //
 // It re-runs what the rounds rest on: a round resumed at the end of the first turn keeps the session id and the file,
 // sends the model only the first turn and itself, a later round does not see the one before, a plain resume follows
@@ -34,7 +34,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -258,8 +261,8 @@ func (l *roundLive) transcriptOf(id string) string {
 
 func TestAssistantRoundLive(t *testing.T) {
 	l := roundLiveSetup(t)
-	id := newUUID()
-	tools := claudeShellBuiltins(runtime.GOOS, roundBuiltinTools)
+	id := uuid.NewString()
+	tools := nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools)
 	if v := os.Getenv("ROUNDLIVE_TOOLS"); v != "" {
 		tools = v
 	}
@@ -273,7 +276,7 @@ func TestAssistantRoundLive(t *testing.T) {
 	}
 	path := l.transcriptOf(id)
 	tr, err := nodeassistant.ParseRoundAnchor(path)
-	if err != nil || tr.Anchor() == "" || !versionAtLeast(tr.Version(), roundMinClaude) {
+	if err != nil || tr.Anchor() == "" || !termhost.VersionAtLeast(tr.Version(), nodeassistant.W123RoundMinClaude) {
 		t.Fatalf("after the start: %+v %v", tr, err)
 	}
 	anchor := tr.Anchor()
@@ -301,7 +304,7 @@ func TestAssistantRoundLive(t *testing.T) {
 		}
 		t.Logf("round %d: the model was asked %v after the start; tools %v", n, took.Round(time.Millisecond), ask.tools)
 		for _, tool := range ask.tools {
-			if !slices.Contains(strings.Split(claudeShellBuiltins(runtime.GOOS, roundBuiltinTools), ","), tool) {
+			if !slices.Contains(strings.Split(nodekit.ClaudeShellBuiltins(runtime.GOOS, nodeassistant.W123RoundBuiltinTools), ","), tool) {
 				t.Errorf("round %d lists %q", n, tool)
 			}
 		}
@@ -342,7 +345,7 @@ func TestAssistantRoundLive(t *testing.T) {
 	}
 	// An anchor that is not on the chain is refused, and the conversation is as it was. Its standard output is only a
 	// result with no turn, no init before it: what the node takes for a round's process that did not start (readAssistant).
-	if out, _, err := l.run(round(3), roundArgs(newUUID())...); err == nil || !strings.Contains(out, "No message found with message.uuid of") {
+	if out, _, err := l.run(round(3), roundArgs(uuid.NewString())...); err == nil || !strings.Contains(out, "No message found with message.uuid of") {
 		t.Fatalf("a made-up anchor: %v\n%s", err, out)
 	}
 	for _, line := range strings.Split(strings.TrimSpace(l.stdout), "\n") {
@@ -455,7 +458,7 @@ func padTranscript(t *testing.T, path, anchor string, size int64) {
 	w := bufio.NewWriter(f)
 	have := int64(len(raw))
 	for i := 0; have < size; i++ {
-		u, a := newUUID(), newUUID()
+		u, a := uuid.NewString(), uuid.NewString()
 		user["uuid"], user["parentUuid"] = u, anchor
 		user["message"] = map[string]any{"role": "user", "content": text}
 		reply["uuid"], reply["parentUuid"] = a, u

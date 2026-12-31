@@ -6,7 +6,7 @@ import (
 )
 
 // A live Claude whose transcript the node cannot find (#28383). session.items answers a session that may not have
-// written its first line yet with an empty page (startingSession), and a live agent is always one of those: right after
+// written its first line yet with an empty page (StartingSession), and a live agent is always one of those: right after
 // its first message, Claude has not written its file yet, and an error then flashed on the chat page. But a Claude can
 // run for hours with a file the node never finds: run by another OS user, with a CLAUDE_CONFIG_DIR the node has not seen
 // in its own user's processes. Its page stayed empty for good, and nobody was told why.

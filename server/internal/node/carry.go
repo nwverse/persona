@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -23,13 +24,10 @@ import (
 // hub reconnects (attach.go) so a transient reconnect never resets a 30-minute idle reclaim timer to zero. A full
 // node process restart still starts fresh in memory. blockedAt is the same kind of continuous clock (agent_status.go).
 type finishedCarry struct {
-	mu            sync.Mutex
-	finishedSince map[string]finishedClock
-	agentTerms    map[string]string
-	agentRoots    map[string]bool
-	herdrTabMarks map[string]herdrTabMark
-	blockedAt     map[string]time.Time
-	state         record.PendingCarry // the newest connection's, for the limits pending in it
+	mu        sync.Mutex
+	terminals reclaim.Book
+	blockedAt map[string]time.Time
+	state     record.PendingCarry // the newest connection's, for the limits pending in it
 }
 
 // connectionCarry bundles the resident cross-connection carriers; unread is the per-replacement one-shot DTO.
@@ -77,16 +75,13 @@ func (n *Node) adoptFinishedTerminals(c *finishedCarry) {
 		return
 	}
 	c.mu.Lock()
-	since, terms, roots, marks, blocked := c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt
-	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt = nil, nil, nil, nil, nil
+	terminals, blocked := c.terminals, c.blockedAt
+	c.terminals, c.blockedAt = reclaim.Book{}, nil
 	c.mu.Unlock()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.finishedSince = mergeCarryMap(n.finishedSince, since)
+	n.terminals.Adopt(terminals)
 	n.blockedAt = mergeCarryMap(n.blockedAt, blocked)
-	n.agentTerms = mergeCarryMap(n.agentTerms, terms)
-	n.herdrTabMarks = mergeCarryMap(n.herdrTabMarks, marks)
-	n.agentRoots = mergeCarryMap(n.agentRoots, roots) // agentRoots is a true-only set (personatab.go)
 }
 
 // handOverFinishedTerminals saves n's finished-terminal grace clocks and ownership records for the next connection's
@@ -96,14 +91,11 @@ func (n *Node) handOverFinishedTerminals(c *finishedCarry) {
 		return
 	}
 	n.mu.Lock()
-	since := maps.Clone(n.finishedSince)
-	terms := maps.Clone(n.agentTerms)
-	roots := maps.Clone(n.agentRoots)
-	marks := maps.Clone(n.herdrTabMarks)
+	terminals := n.terminals.Snapshot()
 	blocked := maps.Clone(n.blockedAt)
 	n.mu.Unlock()
 	c.mu.Lock()
-	c.finishedSince, c.agentTerms, c.agentRoots, c.herdrTabMarks, c.blockedAt = since, terms, roots, marks, blocked
+	c.terminals, c.blockedAt = terminals, blocked
 	c.mu.Unlock()
 }
 
