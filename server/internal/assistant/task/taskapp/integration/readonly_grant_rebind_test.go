@@ -33,6 +33,8 @@ type rebindHub struct {
 	mu                 sync.Mutex
 	prepares           []map[string]any
 	removes            []map[string]any
+	creates            int
+	removeErr          error
 	releases           int
 	onWorktreeCreate   func()
 	startErr           error
@@ -69,6 +71,7 @@ func (h *rebindHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (jso
 			branch = "task/unknown"
 		}
 		h.mu.Lock()
+		h.creates++
 		hook := h.onWorktreeCreate
 		h.onWorktreeCreate = nil
 		h.mu.Unlock()
@@ -81,7 +84,11 @@ func (h *rebindHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (jso
 		_ = json.Unmarshal(p.Params, &in)
 		h.mu.Lock()
 		h.removes = append(h.removes, in)
+		removeErr := h.removeErr
 		h.mu.Unlock()
+		if removeErr != nil {
+			return nil, removeErr
+		}
 		return json.Marshal(proto.WorktreeRemoved{Removed: true})
 	case taskworkspace.MethodPrefix + "capabilities":
 		h.mu.Lock()
@@ -146,9 +153,31 @@ func (s *readonlyGrantStore) FailTodo(_ context.Context, id, reason string, at t
 	if !ok {
 		return nil, db.ErrTodoNotFound
 	}
+	if row.DoneAt == nil {
+		done := at.Truncate(time.Microsecond)
+		row.DoneAt = &done
+	}
 	row.StartError, row.UpdatedAt = reason, at
 	base.todos[id] = row
 	return &row, nil
+}
+
+func (s *readonlyGrantStore) RetryTodo(_ context.Context, id string, at time.Time, failureAt ...time.Time) (*db.TodoRow, *db.TodoRun, error) {
+	base := s.readonlyModeStore.legacyFindingsStore.dispositionTestStore.larkGrantStore
+	base.mu.Lock()
+	defer base.mu.Unlock()
+	row, ok := base.todos[id]
+	if !ok {
+		return nil, nil, db.ErrTodoNotFound
+	}
+	if row.StartError == "" || len(failureAt) > 0 && (row.DoneAt == nil || !row.DoneAt.Equal(failureAt[0])) {
+		return nil, nil, nil
+	}
+	done := false
+	db.TodoEdit{Done: &done}.Apply(&row, at)
+	row.UpdatedAt = at
+	base.todos[id] = row
+	return &row, &db.TodoRun{}, nil
 }
 
 func (s *readonlyGrantStore) lastFailure() string {
