@@ -11,9 +11,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -224,18 +226,25 @@ func (agyRuntime) compose(n *Node, h *runtimeConn, session, model string, req *a
 	}
 }
 
-func (agyRuntime) describe(n *Node, row *proto.Session, info map[string]any) {
-	if !n.runtimeAssistant(row.SessionID) {
-		info["permission_mode"] = runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID))
+type agyInfoSink map[string]any
+
+func (s agyInfoSink) Has(k string) bool                                { _, ok := s[k]; return ok }
+func (s agyInfoSink) String(k string) string                           { v, _ := s[k].(string); return v }
+func (s agyInfoSink) SetString(k, v string)                            { s[k] = v }
+func (s agyInfoSink) SetInt(k string, v int)                           { s[k] = v }
+func (s agyInfoSink) SetBool(k string, v bool)                         { s[k] = v }
+func (s agyInfoSink) SetTime(k string, v time.Time)                    { s[k] = v }
+func (s agyInfoSink) SetBreakdown(k string, v *proto.ContextBreakdown) { s[k] = v }
+func (s agyInfoSink) Delete(k string)                                  { delete(s, k) }
+
+func (agyRuntime) describe(n *Node, h *runtimeConn, id string, row *proto.Session, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
+	if row != nil {
+		n.resolveAgyContextWindowIn(row, nil)
+		agy.ApplyListedSessionInfo(row, n.runtimeAssistant(row.SessionID), runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID)), agyInfoSink(info))
+		return
 	}
-	n.resolveAgyContextWindowIn(row, nil)
-	info["last_activity"] = row.UpdatedAt // a row without one just got its conversation's
-	if row.ContextTokens > 0 || row.OutputTokensValue() > 0 {
-		info["context_tokens"], info["output_tokens"] = int(row.ContextTokens), int(row.OutputTokensValue())
-		delete(info, "usage_unknown")
-	}
-	if bd := row.ContextBreakdown(); bd != nil {
-		info["context_breakdown"] = bd
+	if conv != "" {
+		agy.ApplyUnlistedSessionInfo(n.agyUnlistedInfoDeps(h), id, conv, rootDir, summary, agyInfoSink(info))
 	}
 }
 
@@ -357,4 +366,66 @@ func (agyRuntime) listed(n *Node, h *runtimeConn, l []proto.Session) {
 		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
 		return e
 	})
+}
+
+func (n *Node) agyUnlistedInfoDeps(h *runtimeConn) agy.UnlistedInfoDeps {
+	listed := h == nil || h.listedSessions()
+	return agy.NewUnlistedInfoDeps(
+		n.sessionScope != nil, h != nil && h.agyDataDir() != "", listed,
+		n.startWait(), agyPresenceNow, uuidRe.MatchString, isAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
+		func(id, conv string) bool {
+			r := n.starts.get(id)
+			_, liveAgent := n.agent(id)
+			if n.restarting(id) || n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) ||
+				(r != nil && r.ended.IsZero()) || liveAgent ||
+				(h != nil && n.runtimes != nil && (n.runtimes.underWay.MayBe(h.id(), id) || n.runtimes.agyTurnActive(h, id))) {
+				return true
+			}
+			if conv == "" {
+				return false
+			}
+			_, livePane := n.agyLivePanes()[conv]
+			return livePane || n.agyHasRawPaneAttribution(conv)
+		},
+		func(id string) (record.View, bool) {
+			if n.state == nil {
+				return record.View{}, false
+			}
+			return n.state.Get(id)
+		},
+		agyPresenceLockProbe,
+		func(conv string, writtenAt, now time.Time) bool {
+			return n.runtimes != nil && n.runtimes.agyCompanionOwnsWrite(conv, writtenAt, now)
+		},
+		func(rootDir, conv, rel, id, stateModel, stateLauncher string) (agy.UnlistedMeta, bool) {
+			u, ok := n.agyTranscriptMetaIn(rootDir, conv, time.Now().UTC(), rel)
+			if !ok {
+				return agy.UnlistedMeta{}, false
+			}
+			row := proto.Session{SessionID: id, Model: cmp.Or(u.Model(), stateModel), Launcher: stateLauncher}
+			n.setAgyTranscriptContext(&row, u.agyTranscriptUsage)
+			return agy.NewUnlistedMeta(
+				u.ModTime(), u.Cwd(), u.First(), u.Model(),
+				u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown(),
+			), true
+		},
+		promptTitle,
+		func(id string) bool { return n.runtimeAssistant(id) || n.isAssistantSession(id) },
+		func(id string) string { return runtimeextras.AgyShownMode("", n.agyRuntimeMode(id)) },
+	)
+}
+
+func (n *Node) describeUnlistedAgySubagent(id, parent, parentConv, sub string, info map[string]any) {
+	_, parentLive := n.agent(parent)
+	var parentOwner *runtimeConn
+	if !parentLive && n.runtimes != nil {
+		if h := n.runtimes.ownerOf(parent); h != nil {
+			parentOwner = h
+			_, parentLive = h.row(parent)
+		}
+	}
+	agy.ApplyUnlistedSubagentSessionInfo(
+		n.agyUnlistedInfoDeps(parentOwner), n.agyUnlistedInfoDeps(nil),
+		parentLive, id, parent, parentConv, n.agyRootFor(parentConv), sub, n.agyRootFor(sub), agyInfoSink(info),
+	)
 }
