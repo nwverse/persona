@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/extensions/briefing"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -33,11 +32,64 @@ func needsBriefingModule(t testing.TB) {
 	}
 }
 func testBriefing(context.Context) briefingadapt.Call {
-	return func(ctx context.Context, data json.RawMessage, result any) error {
-		request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/prepare", strings.NewReader(string(data)))
-		response := httptest.NewRecorder()
-		briefing.Program().HTTP.ServeHTTP(response, request)
-		return json.Unmarshal(response.Body.Bytes(), result)
+	return func(_ context.Context, data json.RawMessage, result any) error {
+		var facts struct {
+			At                                                                  time.Time
+			Report, Truncated, WaitingUnknown, Incomplete                       bool
+			Waiting, Failed, Done, Accept, Later, Topics, Progress              int
+			Decisions, Followups, Changes, Captures, Suggestions, Contributions int
+			Day, Activity, Confirmations, LeaderUpdate, DirectionUpdate         bool
+			DisabledAt                                                          *time.Time
+			UndatedDisable                                                      bool
+		}
+		if err := json.Unmarshal(data, &facts); err != nil {
+			return err
+		}
+		waiting := max(facts.Waiting, 0)
+		accept := max(facts.Accept, 0)
+		out := struct {
+			Summary                         []string
+			Quiet, Checkpoint, FallbackOnly bool
+			WaitingRows, AcceptRows         int
+		}{
+			FallbackOnly: facts.Report,
+			Checkpoint:   !facts.Report && !facts.Truncated,
+			WaitingRows:  min(waiting, briefingadapt.ModelRows),
+			AcceptRows:   min(accept, briefingadapt.ModelRows),
+		}
+		add := func(section string, total int) {
+			if total > 0 {
+				out.Summary = append(out.Summary, section)
+			}
+		}
+		if !facts.WaitingUnknown {
+			add("waiting", waiting)
+		}
+		add("failed", facts.Failed)
+		add("done", facts.Done)
+		add("accept", accept)
+		add("later", facts.Later)
+		add("topics", facts.Topics)
+		if facts.Incomplete || facts.Truncated {
+			out.Summary = append(out.Summary, "incomplete")
+		}
+		recentDisable := facts.UndatedDisable || (facts.DisabledAt != nil && !facts.DisabledAt.IsZero() && !facts.DisabledAt.Before(facts.At.Add(-12*time.Hour)))
+		out.Quiet = !facts.Report && !facts.WaitingUnknown && len(out.Summary) == 0 &&
+			facts.Progress <= 0 && facts.Decisions <= 0 && facts.Followups <= 0 && facts.Changes <= 0 &&
+			facts.Captures <= 0 && facts.Suggestions <= 0 && facts.Contributions <= 0 && !facts.Day &&
+			!facts.Activity && !facts.Confirmations && !facts.LeaderUpdate && !facts.DirectionUpdate && !recentDisable
+		if len(out.Summary) == 0 {
+			if facts.WaitingUnknown {
+				out.Summary = []string{"waiting_unknown"}
+			} else {
+				out.Summary = []string{"none"}
+			}
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(b, result)
 	}
 }
 func TestBuildWithoutBriefingLoadsNone(t *testing.T) {
