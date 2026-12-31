@@ -2174,6 +2174,31 @@ func recordWirePoolAttached(ws *wirePoolState, baseIdx int, id string, res WireF
 // folding for person:fact:* / person:portrait:* backing IDs resolves cold
 // person entries in O(1) from cold/person_index instead of scanning the full
 // cold entries/evidence segments.
+type poolColdLookup struct {
+	st      *store.State
+	mu      sync.Mutex
+	entries map[string]*entry.Entry
+	lookups int
+	elapsed time.Duration
+}
+
+func (p *poolColdLookup) lookup(id string) *entry.Entry {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.entries[id]; ok {
+		return e
+	}
+	start := time.Now()
+	e, _, err := p.st.LookupColdOnly(id)
+	p.elapsed += time.Since(start)
+	p.lookups++
+	if err != nil {
+		e = nil
+	}
+	p.entries[id] = e
+	return e
+}
+
 type wirePersonColdLookup struct {
 	mu     sync.Mutex
 	st     *store.State
