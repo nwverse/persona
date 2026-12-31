@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,14 +52,14 @@ func TestCompactDoneSnapshotYieldsToRealOfflineTranscript(t *testing.T) {
 		t.Fatal(err)
 	}
 	finished := time.Now().UTC()
-	n.state.put(id, sessionState{
+	recordtest.Put(n.state, id, recordtest.Row{
 		Launcher:    "claude",
 		Cwd:         cwd,
 		OriginKnown: true,
 		IsMain:      true,
 		Compaction:  &proto.Compaction{State: proto.CompactionDone, StartedAt: finished.Add(-time.Minute), FinishedAt: &finished},
 	})
-	n.rememberCompactDoneSnapshot(id, cwd)
+	n.assistantState.settledCompactions.Settled(id, cwd, time.Now().UTC())
 
 	rowsFor := func(list []proto.Session) []proto.Session {
 		var rows []proto.Session

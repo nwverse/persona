@@ -16,10 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/writeboundary"
 )
 
 const codexAssistantClient = "persona"
@@ -41,7 +44,7 @@ func (n *Node) codexAssistantConfig(key string, opts codexThreadOptions) map[str
 // openAssistantCodex does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
 func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexConn, id, cwd string, resume bool, startup ...codexThreadOptions) error {
-	link := c.StartedWith()
+	link, native := c.StartedWith(), c.Process().NativeCodex() != nil
 	_, _, execution := c.Process().Stands()
 	n = ownerOf(c.Process(), n)
 	timing := telemetry.NodeSendOf(ctx)
@@ -54,7 +57,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if link.ResumeHome != "" && home != link.ResumeHome {
 		return errors.New("Codex did not attest the expected home")
 	}
-	if c.Process().StartedWith().Agent == "codex" && !resume && n.codices != nil &&
+	if native && !resume && n.codices != nil &&
 		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
 		return errors.New("Codex did not attest an eligible home")
 	}
@@ -87,9 +90,9 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		approval, sandbox := codex.ThreadPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
-	mainCodex := !c.Process().StartedWith().Visitor && c.Process().StartedWith().Agent == "codex" && execution.IsMain && c.Process().Origin() != originInbox
+	mainCodex := !c.Process().StartedWith().Visitor && native && execution.IsMain && c.Process().Origin() != originInbox
 	writeBoundary := mainCodex && n.codexBoundaryApplies(ctx, c.Process().StartedWith().WritePolicy)
-	if c.Process().StartedWith().Agent == "codex" {
+	if native {
 		var config map[string]any
 		if c.Process().StartedWith().Visitor {
 			config = n.codexAssistantConfig(firstNonEmpty(string(link.VisitorID), id, link.Key), codexThreadOptions{})
@@ -148,7 +151,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			memoryPrompt = sessionassistant.CodexMemoryPrompt(link.MemDir, cfg)
 		}
 		system := execution.SystemLayer()
-		if c.Process().StartedWith().Agent == "codex" && c.Process().Origin() != originInbox {
+		if native && c.Process().Origin() != originInbox {
 			system = n.localSystemLayer(cwd, executionOf(c.Process(), execution))
 		}
 		if dev := prompts.RenderCodexInstructions(memoryPrompt, nodeassistant.JoinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
@@ -165,7 +168,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 				return err
 			}
 			rawID = link.ResumeThread
-		} else if c.Process().StartedWith().Agent == "codex" && strings.HasPrefix(id, "c0de-") {
+		} else if native && strings.HasPrefix(id, "c0de-") {
 			return errCodexAssistantThreadUnresolved
 		}
 		params["threadId"] = rawID
@@ -206,7 +209,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	timing.Mark("codex_thread_opened", true)
 	threadPath := stripWinExtendedPath(res.Thread().Path)
 	sessionID := res.Thread().ID
-	if c.Process().StartedWith().Agent == "codex" && !resume && n.codices != nil {
+	if native && !resume && n.codices != nil {
 		sessionID = n.registerCodexAssistant(home, res.Thread().ID, threadPath)
 		if sessionID == "" {
 			return errCodexAssistantThreadUnresolved
@@ -219,8 +222,8 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		if c.Process().StartedWith().Visitor {
 			return nodekit.ErrVisitorMismatch
 		}
-		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
-			return nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
+		if st, ok := n.state.Get(id); ok && st.SegmentOperation() != "" && st.AwaitingFirstMessage() {
+			return nodeassistant.W122SegmentMissingGeneration(ctx)
 		}
 		if link.ResumeHome != "" {
 			return errors.New("Codex returned a different thread on resume")
@@ -231,12 +234,12 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return err
 		}
 	}
-	if c.Process().StartedWith().Visitor && !resume && (before[sessionID] || !n.state.claimVisitorThread(sessionID, c.Process().StartedWith().Cwd, c.Process().StartedWith().Launcher)) {
+	if c.Process().StartedWith().Visitor && !resume && (before[sessionID] || !n.state.ReserveVisitor(sessionID, recordwire.VisitorStart{Launcher: c.Process().StartedWith().Launcher, Cwd: c.Process().StartedWith().Cwd})) {
 		return nodekit.ErrVisitorMismatch
 	}
 	var permissions codex.ThreadPermissions
 	res.Observe(&permissions)
-	if (!resume || rawID == res.Thread().ID) && c.Process().StartedWith().Agent == "codex" && !c.Process().StartedWith().Guest && !c.Process().StartedWith().Visitor && c.Process().Origin() != originInbox && !writeBoundary && permissions.Probe(ctx, c.Call, res.Thread().ID) {
+	if (!resume || rawID == res.Thread().ID) && native && !c.Process().StartedWith().Guest && !c.Process().StartedWith().Visitor && c.Process().Origin() != originInbox && !writeBoundary && permissions.Probe(ctx, c.Call, res.Thread().ID) {
 		permissions.Enable()
 	}
 	var policy nodekit.CodexPolicy // a new mode needs thread/start or thread/resume to confirm it: turn replies do not echo policy
@@ -245,14 +248,14 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		policy = nodekit.ConfirmThread(sessionID, res.Thread().ID, mode, approval, kind, res.ApprovalPolicy(), res.SandboxType())
 	}
 	c.BeginQueue(sessionID, resume)
-	c.Opened(res.Thread().ID, permissions, policy, res.Effort(), res.Model(), transcript.CodexServiceTier(res.ServiceTier()), !resume && c.Process().StartedWith().Agent == "codex")
+	c.Opened(res.Thread().ID, permissions, policy, res.Effort(), res.Model(), transcript.CodexServiceTier(res.ServiceTier()), !resume && native)
 	n.mu.Lock()
 	c.Process().Named(sessionID)
 	if threadPath != "" {
 		n.localTranscripts.Paths().Set(sessionID, threadPath, time.Now()) // Codex said so (CODEX_HOME may not be ~/.codex)
 	}
 	n.mu.Unlock()
-	if c.Process().StartedWith().Agent == "codex" {
+	if native {
 		n.loadCodexModels(ctx, c)
 	}
 	c.TellGates(sessionID) // larkCheck records what it confirmed under this id: the addresses stand for it from now on
@@ -270,8 +273,8 @@ func (n *Node) codexPermissionMode(id string) string {
 		return mode
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok {
-			return st.AppMode
+		if st, ok := n.state.Get(id); ok {
+			return st.AppMode()
 		}
 	}
 	return ""
@@ -283,11 +286,11 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 	n.mu.Lock()
 	p := n.processes.Session(id)
 	n.mu.Unlock()
-	st, _ := n.state.get(id)
-	if mode != "" && (st.DispatchReadonly || st.IsSubagent || st.Guest != nil || st.Visitor || st.Origin == originInbox || n.isRouterSession(id) || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode)) {
+	st, _ := n.state.Get(id)
+	if mode != "" && (st.DispatchReadonly() || st.IsSubagent() || st.Guest() != nil || st.Visitor() || st.Origin() == originInbox || n.isRouterSession(id) || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode())) {
 		return nodeassistant.CodexPermissionUnavailable(ctx)
 	}
-	if p == nil || p.StartedWith().Agent != "codex" || p.Codex() == nil || !p.Alive() {
+	if p.NativeCodex() == nil || !p.Alive() {
 		if mode == proto.ModeBypass || mode == proto.ModeDefault {
 			return nodeassistant.CodexPermissionUnavailable(ctx)
 		}
@@ -297,8 +300,8 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 }
 
 // codexMainBarred: the main conversation's write boundary leaves no permission mode to pick.
-func (n *Node) codexMainBarred(ctx context.Context, execution modelswitch.Execution, st sessionState, p *nodeassistant.Process) bool {
-	return (execution.IsMain || st.IsMain) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)
+func (n *Node) codexMainBarred(ctx context.Context, execution modelswitch.Execution, st record.View, p *nodeassistant.Process) bool {
+	return (execution.IsMain || st.IsMain()) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)
 }
 
 // assistantCodexSend is what a message to Codex changes on the node of its process while it goes in.
@@ -319,7 +322,7 @@ func (e assistantCodexSend) StageImages(p *nodeassistant.Process, text string, i
 
 func (e assistantCodexSend) AdmitTurn(ctx context.Context, c *nodeassistant.CodexConn, thread string, may codex.ThreadPermissions, execution modelswitch.Execution) (nodeassistant.CodexGrant, error) {
 	n, id, start := ownerOf(c.Process(), e.n), c.Process().ID(), c.Process().StartedWith()
-	native := start.Agent == "codex"
+	native := c.Process().NativeCodex() != nil
 	mode := n.codexPermissionMode(id)
 	if start.Visitor {
 		mode = proto.ModePlan
@@ -354,7 +357,7 @@ func (e assistantCodexSend) GrantStart(ctx context.Context, c *nodeassistant.Cod
 	if err != nil || len(roots) == 0 {
 		return effort, nil, err
 	}
-	policy, err := json.Marshal(codexBoundaryPolicy(roots))
+	policy, err := json.Marshal(writeboundary.CodexBoundaryPolicy(roots))
 	return effort, policy, err
 }
 
@@ -363,7 +366,7 @@ func (e assistantCodexSend) GrantStart(ctx context.Context, c *nodeassistant.Cod
 func (e assistantCodexSend) Enqueued(c *nodeassistant.CodexConn, thread, text string) {
 	n := ownerOf(c.Process(), e.n)
 	c.AppendQueuedText(text, codexQueueCacheTTL)
-	n.refreshAssistantCodexQueue(c, thread)
+	c.RefreshQueue(thread, func() { n.notifySessionsSoon() })
 }
 
 func (e assistantCodexSend) Started(p *nodeassistant.Process, at time.Time, turn string) {
