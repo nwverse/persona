@@ -478,6 +478,19 @@ else:
     canonical_unit_text = '\n'.join(unit)
     dropin_dir = service.with_name(service.name + '.d')
     compat_dropin = dropin_dir / '90-persona-compat.conf'
+    def write_regular(path, text, mode=None):
+        tmp = path.with_name(path.name + '.persona-tmp')
+        tmp.write_text(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    def write_compat_dropin():
+        if os.path.islink(dropin_dir):
+            raise SystemExit(f"hub: {dropin_dir} is a symlink; refusing to write {compat_dropin.name} through a symlinked drop-in directory")
+        dropin_dir.mkdir(parents=True, exist_ok=True)
+        mode = (compat_dropin.lstat().st_mode & 0o777) if (compat_dropin.exists() and not os.path.islink(compat_dropin)) else 0o644
+        if os.path.islink(compat_dropin) or not compat_dropin.exists() or compat_dropin.read_text() != compat_dropin_text:
+            write_regular(compat_dropin, compat_dropin_text, mode)
     if service.exists() and service.read_text() != canonical_unit_text:
         # Preserve operator EnvironmentFile, drop-ins, credentials and other service settings,
         # while scrubbing any residual legacy service env keys / binary paths on non-symlink unit files.
@@ -488,22 +501,20 @@ else:
                 mode = service.lstat().st_mode & 0o777
                 service.write_text(scrubbed_text)
                 os.chmod(service, mode)
-        if not os.path.islink(compat_dropin):
-            compat_dropin.parent.mkdir(parents=True, exist_ok=True)
-            compat_dropin.write_text(compat_dropin_text)
+        write_compat_dropin()
     else:
-        if not os.path.islink(service):
+        if os.path.islink(service) and not service.exists():
+            # Replace a dangling unit symlink atomically with a regular canonical unit file.
+            write_regular(service, canonical_unit_text, 0o644)
+        elif not os.path.islink(service):
             if not service.exists() or service.read_text() != canonical_unit_text:
                 mode = (service.lstat().st_mode & 0o777) if service.exists() else None
                 service.write_text(canonical_unit_text)
                 if mode is not None:
                     os.chmod(service, mode)
-        # If an earlier migration left a non-symlink 90-persona-compat.conf alongside a now-canonical unit, refresh it.
-        if compat_dropin.exists() and not os.path.islink(compat_dropin):
-            if compat_dropin.read_text() != compat_dropin_text:
-                mode = compat_dropin.lstat().st_mode & 0o777
-                compat_dropin.write_text(compat_dropin_text)
-                os.chmod(compat_dropin, mode)
+        # If an earlier migration left 90-persona-compat.conf alongside a now-canonical unit, refresh it (replacing a symlink atomically).
+        if os.path.lexists(compat_dropin):
+            write_compat_dropin()
     # Always self-heal non-symlink custom drop-ins regardless of whether the main unit body changed.
     if dropin_dir.is_dir() and not os.path.islink(dropin_dir):
         for conf in sorted(dropin_dir.glob('*.conf')):
