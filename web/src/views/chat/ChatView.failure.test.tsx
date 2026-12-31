@@ -1867,6 +1867,8 @@ describe("sending in order, and with no row yet", () => {
     captured.features = [SESSIONS_LOOKUP_FEATURE];
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
     try {
+      history.replaceState(null, "", "/persona/host-chat");
+      const hostUrl = location.href;
       act(() => root.render(mode === "embedded"
         ? <ChatView mid="hub" sid="missing-panel" embedded />
         : <ChatView mid="hub" sid="missing-panel" panel={{ kind: "agent", onClose: vi.fn() }} />));
@@ -1877,9 +1879,14 @@ describe("sending in order, and with no row yet", () => {
       const notice = host.querySelector("[data-chat-not-found]")!;
       expect.soft(notice.textContent).not.toMatch(/link|链接|リンク/i);
       expect.soft(notice.textContent).toContain(t("chat-notfoundnotice.panel_body"));
-      expect([...notice.querySelectorAll("button")].map((button) => button.textContent)).toEqual([t("sidebar.retry")]);
+      const buttons = [...notice.querySelectorAll("button")];
+      expect(buttons.map((button) => button.textContent)).toEqual([t("sidebar.retry")]);
+      act(() => buttons[0].click());
+      await flush();
+      expect(location.href).toBe(hostUrl);
     } finally {
       captured.features = [];
+      history.replaceState(null, "", "/");
     }
   });
 
