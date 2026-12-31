@@ -44,7 +44,7 @@ func taskFacts(t Todo) acceptance.Task {
 	verifying := todobook.UserCheckAsked(t) && (v.State == todobook.ReviewUserCheck || v.State == todobook.ReviewAccepted && t.DoneAt != nil && !t.StageVerified)
 	return acceptance.WithAgentLinks(acceptance.NewTask(t.DoneAt, t.ReopenedAt, t.DoneBy).Reviewed(v.StateOf(t), refused, v.LegacyOwnerPriorityReview() != nil, ownerDecisionReturned(v), verifying),
 		t.Agents, func(a TodoAgent) acceptance.AgentLink {
-			return acceptance.AgentLink{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt, ReleasedAt: a.ReleasedAt, DismissedAt: a.DismissedAt, StartError: a.StartError}
+			return acceptance.NewAgentLink(a.MachineID, a.SessionID, a.LinkedAt, a.ReleasedAt, a.DismissedAt, a.StartError)
 		})
 }
 

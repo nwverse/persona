@@ -19,13 +19,25 @@ import (
 
 // AgentLink is the membership timeline of one Agent linked to a to-do, as acceptance rules read it.
 type AgentLink struct {
-	MachineID   string
-	SessionID   string
-	Aliases     []string
-	LinkedAt    time.Time
-	ReleasedAt  *time.Time
-	DismissedAt *time.Time
-	StartError  string
+	machineID   string
+	sessionID   string
+	aliases     []string
+	linkedAt    time.Time
+	releasedAt  *time.Time
+	dismissedAt *time.Time
+	startError  string
+}
+
+// NewAgentLink constructs an AgentLink from a to-do's Agent membership record.
+func NewAgentLink(machineID, sessionID string, linkedAt time.Time, releasedAt, dismissedAt *time.Time, startError string) AgentLink {
+	return AgentLink{
+		machineID:   machineID,
+		sessionID:   sessionID,
+		linkedAt:    linkedAt,
+		releasedAt:  releasedAt,
+		dismissedAt: dismissedAt,
+		startError:  startError,
+	}
 }
 
 // Task is what the rounds' rules read of a to-do, as the caller last read it. The zero Task is one that is not known.
@@ -80,13 +92,13 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 	out := slices.Clone(t.agents)
 	changed := false
 	for i := range out {
-		if out[i].MachineID != machine || out[i].SessionID == "" {
+		if out[i].machineID != machine || out[i].sessionID == "" {
 			continue
 		}
 		match := -1
 		ambiguous := false
 		for j := range sessions {
-			if proto.SessionNamesID(sessions[j], out[i].SessionID) {
+			if proto.SessionNamesID(sessions[j], out[i].sessionID) {
 				if match >= 0 {
 					ambiguous = true
 					break
@@ -95,7 +107,7 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 			}
 		}
 		if ambiguous {
-			if out[i].ReleasedAt == nil && out[i].DismissedAt == nil {
+			if out[i].releasedAt == nil && out[i].dismissedAt == nil {
 				t.aliasInventoryIncomplete = true
 			}
 			continue
@@ -104,9 +116,9 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 			continue
 		}
 		row := sessions[match]
-		aliases := slices.Clone(out[i].Aliases)
+		aliases := slices.Clone(out[i].aliases)
 		add := func(id string) {
-			if id != "" && id != out[i].SessionID && !slices.Contains(aliases, id) {
+			if id != "" && id != out[i].sessionID && !slices.Contains(aliases, id) {
 				aliases = append(aliases, id)
 			}
 		}
@@ -114,8 +126,8 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 		for _, alias := range row.Aliases() {
 			add(alias)
 		}
-		if len(aliases) != len(out[i].Aliases) {
-			out[i].Aliases = aliases
+		if len(aliases) != len(out[i].aliases) {
+			out[i].aliases = aliases
 			changed = true
 		}
 	}
@@ -130,8 +142,8 @@ func (t Task) WithSessionAliases(machine string, sessions []proto.Session, compl
 func PriorAgentsOf(t Task) []assistantwire.SessionRef {
 	var out []assistantwire.SessionRef
 	for _, ag := range t.agents {
-		if ag.ReleasedAt == nil && ag.DismissedAt == nil && ag.StartError == "" && ag.MachineID != "" && ag.SessionID != "" {
-			out = append(out, assistantwire.SessionRef{MachineID: ag.MachineID, SessionID: ag.SessionID})
+		if ag.releasedAt == nil && ag.dismissedAt == nil && ag.startError == "" && ag.machineID != "" && ag.sessionID != "" {
+			out = append(out, assistantwire.SessionRef{MachineID: ag.machineID, SessionID: ag.sessionID})
 		}
 	}
 	return out
@@ -243,25 +255,23 @@ func (a *Ask) matchesTargetLink(linkedAt time.Time) bool {
 	return a.Answer.MatchesLink(linkedAt)
 }
 
-type targetResolution int
-
 const (
-	targetNotFound targetResolution = iota
+	targetNotFound = iota
 	targetMatched
 	targetUncertain
 )
 
 func (ag AgentLink) endedAt() time.Time {
 	switch {
-	case ag.ReleasedAt != nil && ag.DismissedAt != nil:
-		if ag.ReleasedAt.Before(*ag.DismissedAt) {
-			return *ag.ReleasedAt
+	case ag.releasedAt != nil && ag.dismissedAt != nil:
+		if ag.releasedAt.Before(*ag.dismissedAt) {
+			return *ag.releasedAt
 		}
-		return *ag.DismissedAt
-	case ag.ReleasedAt != nil:
-		return *ag.ReleasedAt
-	case ag.DismissedAt != nil:
-		return *ag.DismissedAt
+		return *ag.dismissedAt
+	case ag.releasedAt != nil:
+		return *ag.releasedAt
+	case ag.dismissedAt != nil:
+		return *ag.dismissedAt
 	default:
 		return time.Time{}
 	}
@@ -281,10 +291,10 @@ func (a *Ask) isPriorAgent(mid, sid string) bool {
 
 func (a *Ask) hasDirectTargetMatch(t Task, mid, sid string, answerAt time.Time) bool {
 	for _, ag := range t.agents {
-		if ag.MachineID != mid || ag.SessionID != sid {
+		if ag.machineID != mid || ag.sessionID != sid {
 			continue
 		}
-		if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+		if ag.releasedAt == nil && ag.dismissedAt == nil && a.matchesTargetLink(ag.linkedAt) {
 			return true
 		}
 		ended := ag.endedAt()
@@ -295,17 +305,17 @@ func (a *Ask) hasDirectTargetMatch(t Task, mid, sid string, answerAt time.Time) 
 	return false
 }
 
-func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) (int, targetResolution) {
+func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) (int, int) {
 	postExact, preExact := -1, -1
 	hasActiveOnMachine := false
 	for i, ag := range t.agents {
-		if ag.MachineID == mid && ag.ReleasedAt == nil && ag.DismissedAt == nil {
+		if ag.machineID == mid && ag.releasedAt == nil && ag.dismissedAt == nil {
 			hasActiveOnMachine = true
 		}
-		if ag.MachineID != mid || ag.SessionID != sid {
+		if ag.machineID != mid || ag.sessionID != sid {
 			continue
 		}
-		if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+		if ag.releasedAt == nil && ag.dismissedAt == nil && a.matchesTargetLink(ag.linkedAt) {
 			return i, targetMatched
 		}
 		ended := ag.endedAt()
@@ -328,10 +338,10 @@ func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) 
 		activeAlias, activeCount := -1, 0
 		relAlias, relCount := -1, 0
 		for i, ag := range t.agents {
-			if ag.MachineID != mid || !slices.Contains(ag.Aliases, sid) {
+			if ag.machineID != mid || !slices.Contains(ag.aliases, sid) {
 				continue
 			}
-			if ag.ReleasedAt == nil && ag.DismissedAt == nil {
+			if ag.releasedAt == nil && ag.dismissedAt == nil {
 				activeAlias = i
 				activeCount++
 			} else {
@@ -364,10 +374,10 @@ func (a *Ask) resolveBlockedTarget(t Task, mid, sid string, answerAt time.Time) 
 func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) bool {
 	if mid != "" && sid != "" {
 		idx, state := a.resolveBlockedTarget(t, mid, sid, answerAt)
-		return state == targetMatched && t.agents[idx].ReleasedAt == nil && t.agents[idx].DismissedAt == nil && a.matchesTargetLink(t.agents[idx].LinkedAt)
+		return state == targetMatched && t.agents[idx].releasedAt == nil && t.agents[idx].dismissedAt == nil && a.matchesTargetLink(t.agents[idx].linkedAt)
 	}
 	for _, ag := range t.agents {
-		if ag.ReleasedAt == nil && ag.DismissedAt == nil && !ag.LinkedAt.After(answerAt) {
+		if ag.releasedAt == nil && ag.dismissedAt == nil && !ag.linkedAt.After(answerAt) {
 			return true
 		}
 	}
@@ -394,21 +404,21 @@ func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
 		if state == targetUncertain {
 			return false
 		}
-		if state == targetMatched && t.agents[targetIdx].ReleasedAt == nil && t.agents[targetIdx].DismissedAt == nil && a.matchesTargetLink(t.agents[targetIdx].LinkedAt) {
+		if state == targetMatched && t.agents[targetIdx].releasedAt == nil && t.agents[targetIdx].dismissedAt == nil && a.matchesTargetLink(t.agents[targetIdx].linkedAt) {
 			return false
 		}
 	} else if a.blockedTargetActive(t, mid, sid, answerAt) {
 		return false
 	}
 	for i, ag := range t.agents {
-		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.StartError != "" {
+		if ag.releasedAt != nil || ag.dismissedAt != nil || ag.startError != "" {
 			continue
 		}
-		recycledTarget := state == targetMatched && i == targetIdx && !a.matchesTargetLink(ag.LinkedAt)
-		if a.isPriorAgent(ag.MachineID, ag.SessionID) && !recycledTarget {
+		recycledTarget := state == targetMatched && i == targetIdx && !a.matchesTargetLink(ag.linkedAt)
+		if a.isPriorAgent(ag.machineID, ag.sessionID) && !recycledTarget {
 			continue
 		}
-		if ag.LinkedAt.After(answerAt) && !(state == targetMatched && i == targetIdx && a.matchesTargetLink(ag.LinkedAt)) {
+		if ag.linkedAt.After(answerAt) && !(state == targetMatched && i == targetIdx && a.matchesTargetLink(ag.linkedAt)) {
 			return true
 		}
 	}
@@ -432,10 +442,10 @@ func (a *Ask) BlockedTargetReleased(t Task) bool {
 		}
 		if state == targetMatched {
 			ag := t.agents[idx]
-			if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+			if ag.releasedAt == nil && ag.dismissedAt == nil && a.matchesTargetLink(ag.linkedAt) {
 				return false
 			}
-			if ag.DismissedAt == nil && ag.ReleasedAt != nil && !answerAt.IsZero() && ag.ReleasedAt.Before(answerAt) {
+			if ag.dismissedAt == nil && ag.releasedAt != nil && !answerAt.IsZero() && ag.releasedAt.Before(answerAt) {
 				return false
 			}
 		}
@@ -445,7 +455,7 @@ func (a *Ask) BlockedTargetReleased(t Task) bool {
 		return false
 	}
 	for _, ag := range t.agents {
-		if ag.DismissedAt != nil || ag.ReleasedAt != nil && (answerAt.IsZero() || !ag.ReleasedAt.Before(answerAt)) {
+		if ag.dismissedAt != nil || ag.releasedAt != nil && (answerAt.IsZero() || !ag.releasedAt.Before(answerAt)) {
 			return true
 		}
 	}

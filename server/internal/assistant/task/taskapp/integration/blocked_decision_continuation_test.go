@@ -815,7 +815,7 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 				Ask *struct {
 					AskedAt string `json:"asked_at"`
 					Options []struct {
-						Label               string                              `json:"label"`
+						Label               string                                 `json:"label"`
 						ExecutionPermission *assistantwire.TodoExecutionPermission `json:"execution_permission"`
 					} `json:"options"`
 				} `json:"ask"`
@@ -825,7 +825,7 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 			t.Fatalf("todo ask: %v (%s)", err, rawTodo)
 		}
 		idx := slices.IndexFunc(todoResp.Todo.Ask.Options, func(o struct {
-			Label               string                              `json:"label"`
+			Label               string                                 `json:"label"`
 			ExecutionPermission *assistantwire.TodoExecutionPermission `json:"execution_permission"`
 		}) bool {
 			return o.Label == "Repair"
