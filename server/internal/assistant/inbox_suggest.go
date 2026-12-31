@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
@@ -75,75 +74,15 @@ type suggesting struct {
 	cfg      assistantwire.InboxConfig
 	policy   record.ReplyPolicySpec
 	v        *ledger.Viewed
-	it       *record.InboxItem // a copy, as v saw it
-	from     *SessionRef       // the conversation the item was handed to; nil for the one processing it
-	written  bool              // the composer was asked about the text
-	judgedBy *suggestGrounds   // once set, every later look at the item is held to them
+	it       *record.InboxItem      // a copy, as v saw it
+	from     *SessionRef            // the conversation the item was handed to; nil for the one processing it
+	written  bool                   // the composer was asked about the text
+	judgedBy *assist.SuggestGrounds // once set, every later look at the item is held to them
 }
 
-// suggestGrounds is what the judgements of a hand-in went by that are made once, before it is taken: a model, or a gate
-// whose answer the text was judged with. An item that moves is looked at again, but these are not made again: when one of
-// them would be about something else now, the hand-in is not taken.
-type suggestGrounds struct {
-	ruled policyGrounds
-	asked askedGrounds // counts only under a reply policy
-	read  readGrounds
-}
-
-// policyGrounds is the reply policy the text was judged under, and what was decided by it about the item.
-type policyGrounds struct {
-	applies  bool
-	policy   *assistantwire.InboxReplyPolicyConfig
-	review   bool // the text is still to be judged with the user's instruction
-	category [4]string
-	reviewed bool
-	decision *record.InboxReplyPolicySnapshot // without the time it was made: the same decision made again is no other one
-}
-
-// askedGrounds is what the text answers.
-type askedGrounds struct {
-	version     string                  // of the item's text
-	instruction *record.InboxChainEntry // the user's, not answered yet
-}
-
-type readGrounds struct {
-	options    []assistantwire.DocRow // what the changes of a document's status were chosen from
-	seq        int                    // of the suggestion the composer wrote after, with what it read
-	last, text string
-}
-
-func (x *suggesting) grounds() (g suggestGrounds) {
-	it, cfg := x.it, x.cfg.ReplyPolicy
-	if x.in.Kind == record.SuggestReply || x.in.Kind == SuggestAgent {
-		instruction, review := record.ReplyInstructionForSuggestion(it, x.in.Text, cfg)
-		g.asked = askedGrounds{record.ReplyPolicyContentVersion(it), instruction}
-		if record.ReplyPolicyApplies(cfg, it) || x.policy.AppliesTo(it) {
-			g.ruled = policyGrounds{true, cfg, review, [4]string{it.ReplyCategory, it.ReplyMode, it.ReplyClassifiedOf, it.ReplyPolicyRev},
-				it.ReplyReviewed, record.CloneReplyPolicySnapshot(it.ReplyPolicy)}
-			if g.ruled.decision != nil {
-				g.ruled.decision.At = time.Time{}
-			}
-		}
-	}
-	if len(x.in.Changes) > 0 && it.Doc != nil {
-		g.read.options = it.Doc.Rows
-	}
-	if x.written {
-		g.read.seq, g.read.last, g.read.text = it.SuggestSeq, it.Last, it.Context
-	}
-	return g
-}
-
-// moved is why a hand-in judged by g is not taken when now is what it would be judged by. The conversation has to look at
-// an item that says or asks something else; when only the policy moved, its answer still is one to what it read.
-func (g suggestGrounds) moved(now suggestGrounds) error {
-	switch {
-	case !reflect.DeepEqual(g.read, now.read), g.ruled.applies && !reflect.DeepEqual(g.asked, now.asked):
-		return errStaleInboxTurn
-	case !reflect.DeepEqual(g.ruled, now.ruled):
-		return errReplyPolicyMoved
-	}
-	return nil
+// grounds captures the policy, instruction and document-read facts the hand-in is judged by.
+func (x *suggesting) grounds() assist.SuggestGrounds {
+	return assist.NewSuggestGrounds(x.it, x.in.Kind, x.in.Text, x.cfg, x.policy, len(x.in.Changes) > 0, x.written)
 }
 
 // hold holds the hand-in to cfg. Every publication observes the source-privacy boundary; actionable cards also need the
@@ -246,7 +185,14 @@ func (x *suggesting) same(ctx context.Context) error {
 	}
 	x.see(v)
 	if x.judgedBy != nil && x.it.Open() && !x.superseded() {
-		return x.judgedBy.moved(x.grounds())
+		stale, policyMoved := x.judgedBy.Moved(x.grounds())
+		if stale {
+			return errStaleInboxTurn
+		}
+		if policyMoved {
+			return errReplyPolicyMoved
+		}
+		return nil
 	}
 	return nil
 }
@@ -283,53 +229,51 @@ func (x *suggesting) lost(err error) error {
 
 // superseded reports whether the turn is not the item's any more.
 func (x *suggesting) superseded() bool {
-	return x.from == nil && (x.it.Agent == nil || x.in.ProcessingTurn != x.it.Agent.ProcessingTurn)
+	return assist.SuggestionSuperseded(x.in, x.it, x.from != nil)
 }
 
 // overtaken reports whether the turn is not the item's any more, or new messages wait that it has not read.
 func (x *suggesting) overtaken() bool {
-	return x.superseded() || x.from == nil && inboxreconcile.ShouldRejectSuggestForPendingNewMessages(
-		x.in.Kind, x.in.Outcome, record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) || x.policy.AppliesTo(x.it),
-		slices.ContainsFunc(x.it.Agent.Pending, func(n record.InboxNote) bool { return n.Name == prompts.NoteNewMessages }))
+	return assist.SuggestionOvertaken(x.in, x.it, x.from != nil,
+		record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) || x.policy.AppliesTo(x.it))
 }
 
 func (x *suggesting) check() error {
-	in, it := x.in, x.it
-	review, handed := it.ExternalReview != nil, x.from != nil
-	switch {
-	case review && strings.TrimSpace(in.Item) == "":
+	state, why := assist.CheckSuggestionState(x.in, x.it, x.from != nil, x.v.Hidden(x.cfg.Visibility),
+		record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) || x.policy.AppliesTo(x.it))
+	switch state {
+	case assist.SuggestStateOK:
+		return nil
+	case assist.SuggestStateReviewItemRequired:
 		return errSuggestion{"use the item and processing_turn from the Inbox review"}
-	case handed && !review && in.Kind == SuggestTodo:
+	case assist.SuggestStateTodoFromHandoff:
 		return errTodoFromHandoff
-	case handed && in.TaskLink != nil:
+	case assist.SuggestStateTaskLinkFromHandoff:
 		return errSuggestion{"task_link is only allowed in the item's own Inbox processing conversation"}
-	case x.superseded():
+	case assist.SuggestStateStaleTurn:
 		return errStaleInboxTurn
-	case x.v.Hidden(x.cfg.Visibility):
+	case assist.SuggestStateCannotReply:
 		return record.ErrCannotReply
-	case x.overtaken():
-		return errStaleInboxTurn
-	case !handed && (in.Kind != "" || in.Follow != nil || in.TaskLink != nil) && !it.Open():
+	case assist.SuggestStateFiled:
 		return errSuggestFiled
-	}
-	if err := x.fits(); err != nil {
-		return err
-	}
-	if in.Reported != nil && !it.Open() {
+	case assist.SuggestStateReportedFiled:
 		return errReportedFiled
+	case assist.SuggestStateIneligibleTaskLink:
+		return errSuggestion{"this inbox item is not eligible for task links"}
+	case assist.SuggestStateTierRefused:
+		return errSuggestion{why}
 	}
 	return nil
 }
 
 // fits reports whether the item takes this kind of hand-in at all.
 func (x *suggesting) fits() error {
-	in, it := x.in, x.it
-	if in.TaskLink != nil && !it.TaskLinkEligible() {
+	state, why := assist.CheckSuggestionFits(x.in, x.it, x.from != nil)
+	switch state {
+	case assist.SuggestStateIneligibleTaskLink:
 		return errSuggestion{"this inbox item is not eligible for task links"}
-	}
-	if err := inboxautoagent.CheckAgentTierAdmission(it.ResponseTier, in.Kind, in.Text, in.Session, in.Cwd,
-		in.Handback, x.from != nil, it.ReplyInstruction != nil || record.ChainReplyInstruction(it.Chain) != nil); err != nil {
-		return errSuggestion{err.Error()}
+	case assist.SuggestStateTierRefused:
+		return errSuggestion{why}
 	}
 	return nil
 }
