@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -325,40 +326,64 @@ func TestStopContinuedAgentNeedsTheReceipt(t *testing.T) {
 	}
 }
 
-// StopHeld checks ownership and takes the fence under the write lock, then stops with the lock free and the fence held,
-// and lets the fence go whatever the stop answered. A session that changed hands is not stopped and takes no fence.
-func TestStopHeldHoldsTheFenceOnlyForTheStop(t *testing.T) {
+// StopHeld checks ownership of every name the stop can reach and fences them all under the write lock, then stops with
+// the lock free and the fences held, and lets them go whatever the stop answered. An Agent whose link or any of whose
+// names (an alias's pane id included, #12475) changed hands is not stopped and takes no fence.
+func TestStopHeldHoldsEveryNameOnlyForTheStop(t *testing.T) {
+	pane := proto.Session{SessionID: "agy-w1-p1"}
+	pane.SetAliases([]string{"agy-11111111-2222-4333-8444-555555555555", "agy-w1-p1"})
+	names := HeldNames("agy-11111111-2222-4333-8444-555555555555", pane)
+	if !slices.Equal(names, []string{"agy-11111111-2222-4333-8444-555555555555", "agy-w1-p1"}) {
+		t.Fatalf("held names %v", names)
+	}
 	var writing sync.Mutex
-	held := 0
-	fence := func() func() {
+	held := map[string]int{}
+	fence := func(ids []string) func() {
 		if writing.TryLock() {
 			t.Error("the fence was taken without the write lock")
 			writing.Unlock()
 		}
-		held++
-		return func() { held-- }
+		for _, id := range ids {
+			held[id]++
+		}
+		return func() {
+			for _, id := range ids {
+				held[id]--
+			}
+		}
 	}
+	mine := func(string) string { return "" }
 	for _, stopErr := range []error{nil, errors.New("runtime_away")} {
-		err := StopHeld(&writing, func() bool { return true }, fence, func() error {
+		err := StopHeld(&writing, "todo_a", names, func() bool { return true }, mine, fence, func() error {
 			if !writing.TryLock() {
 				t.Error("the stop ran with the write lock held")
 			} else {
 				writing.Unlock()
 			}
-			if held != 1 {
-				t.Errorf("the stop ran with %d fences", held)
+			if held[names[0]] != 1 || held[names[1]] != 1 {
+				t.Errorf("the stop ran with fences %v", held)
 			}
 			return stopErr
 		})
-		if !errors.Is(err, stopErr) || held != 0 {
-			t.Fatalf("err %v (want %v), %d fences left", err, stopErr, held)
+		if !errors.Is(err, stopErr) || held[names[0]] != 0 || held[names[1]] != 0 {
+			t.Fatalf("err %v (want %v), fences left %v", err, stopErr, held)
 		}
 	}
-	err := StopHeld(&writing, func() bool { return false }, fence, func() error {
-		t.Error("stopped an Agent that changed hands")
-		return nil
-	})
-	if !errors.Is(err, ErrAgentChangedHands) || held != 0 || !writing.TryLock() {
-		t.Fatalf("changed hands: err %v, %d fences", err, held)
+	for name, tc := range map[string]struct {
+		linked bool
+		owner  func(string) string
+	}{
+		"link gone":        {false, mine},
+		"alias pane taken": {true, func(id string) string { return map[string]string{"agy-w1-p1": "todo_b"}[id] }},
+		"link id taken":    {true, func(id string) string { return map[string]string{names[0]: "todo_b"}[id] }},
+	} {
+		err := StopHeld(&writing, "todo_a", names, func() bool { return tc.linked }, tc.owner, fence, func() error {
+			t.Errorf("%s: stopped an Agent that changed hands", name)
+			return nil
+		})
+		if !errors.Is(err, ErrAgentChangedHands) || held[names[0]] != 0 || held[names[1]] != 0 || !writing.TryLock() {
+			t.Fatalf("%s: err %v, fences %v", name, err, held)
+		}
+		writing.Unlock()
 	}
 }

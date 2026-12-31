@@ -300,18 +300,42 @@ func AgentRowDone(stopped func(proto.Session) bool, forHandoff bool) func(proto.
 var ErrAgentChangedHands = errors.New("the Agent changed hands while it was being looked up; nothing was stopped")
 
 // StopHeld stops a continuation's predecessor under a hold on its links. With writing (the to-do book's write lock) held it
-// checks current, then takes fence (the session's close fence: links by hand wait for it and automatic ones skip it) and
-// lets writing go, so no link can rebind the session between the check and the node's answer to stop (#12475).
-func StopHeld(writing sync.Locker, current func() bool, fence func() (release func()), stop func() error) error {
+// checks that linked (todoID's link is still current) holds and that owner, the open to-do of each of names, is todoID
+// or none, then takes fence over every name (the close fence: links by hand wait for it and automatic ones skip it) and
+// lets writing go, so no link can rebind the Agent between the check and the node's answer to stop (#12475). names are
+// HeldNames: a link to a pane's own id releases only rows of that exact id, so an alias's owner must be checked too.
+func StopHeld(writing sync.Locker, todoID string, names []string, linked func() bool, owner func(string) string,
+	fence func([]string) (release func()), stop func() error) error {
 	writing.Lock()
-	if !current() {
+	if !linked() || slices.ContainsFunc(names, func(id string) bool { o := owner(id); return o != "" && o != todoID }) {
 		writing.Unlock()
 		return ErrAgentChangedHands
 	}
-	release := fence()
+	release := fence(names)
 	writing.Unlock()
 	defer release()
 	return stop()
+}
+
+// HeldNames are the session ids a stop of the link id through row target can reach: id, the row's own id (the stop's
+// target) and the row's aliases, each once and none empty.
+func HeldNames(id string, target proto.Session) []string {
+	names := []string{}
+	for _, n := range append([]string{id, target.SessionID}, target.Aliases()...) {
+		if n != "" && !slices.Contains(names, n) {
+			names = append(names, n)
+		}
+	}
+	return names
+}
+
+// SessionKeys are the (machine, session) keys of ids on machine, as the close fence takes them.
+func SessionKeys(machine string, ids []string) [][2]string {
+	keys := make([][2]string, 0, len(ids))
+	for _, id := range ids {
+		keys = append(keys, [2]string{machine, id})
+	}
+	return keys
 }
 
 // ErrStopUnconfirmed is a node answer to session.close or session.stop without its receipt: no error, but no

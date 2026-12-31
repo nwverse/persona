@@ -1152,13 +1152,12 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			},
 			func() { s.endSessionCards(a.MachineID, a.SessionID) },
 			func(target proto.Session, listed bool, listErr error) error { // the list was read unlocked: hold its links while stopping
-				return taskapp.StopHeld(&s.todos.writing, func() bool {
+				return taskapp.StopHeld(&s.todos.writing, todo.ID, taskapp.HeldNames(a.SessionID, target), func() bool {
 					t, ok := s.todos.resident(todo.ID) // a copy the book lacks has only its own links to go by
-					return (!ok || activeAgentLinks(t.Agents).Contains(a.MachineID, a.SessionID, a.LinkedAt)) && cmp.Or(s.ActiveTodoOf(a.MachineID, a.SessionID), todo.ID) == todo.ID
-				}, func() func() {
-					return s.idleArchiveAudit.fences.Acquire([]idleclose.SessionKey{{s.canonical(a.MachineID), a.SessionID}})
-				},
-					func() error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) })
+					return !ok || activeAgentLinks(t.Agents).Contains(a.MachineID, a.SessionID, a.LinkedAt)
+				}, func(id string) string { return s.ActiveTodoOf(a.MachineID, id) }, func(ids []string) func() {
+					return s.idleArchiveAudit.fences.Acquire(taskapp.SessionKeys(s.canonical(a.MachineID), ids))
+				}, func() error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) })
 			},
 			func(err error) bool { return taskapp.StopErrSaysSessionGone(err, a.SessionID) },
 			s.logf); err != nil {

@@ -173,22 +173,22 @@ func TestStopContinuedTaskAgentsDoesNotForgiveCompanionUUIDLegacyText(t *testing
 }
 
 func TestStopContinuedTaskAgentsRechecksTheOwnerAndTheComputer(t *testing.T) { // #12475
-	e := newTodoEnv(t, nil)
-	e.sessions("server", proto.Session{SessionID: "agent01", Status: proto.StatusWorking})
-	putTodo(e.s, Todo{ID: "todo_a", Agents: []TodoAgent{{MachineID: "server", SessionID: "agent01"}}})
-	putTodo(e.s, Todo{ID: "todo_b"}) // a link moves the Agent here once during the lookup; the recheck must catch it
+	e, pane, lists := newTodoEnv(t, nil), proto.Session{SessionID: "agy-w1-p1", Status: proto.StatusWorking}, 0
+	pane.SetAliases([]string{"agy-11111111-2222-4333-8444-555555555555"}) // the pane carries the linked companion id
+	e.sessions("server", pane)
+	putTodo(e.s, Todo{ID: "todo_a", Agents: []TodoAgent{{MachineID: "server", SessionID: "agy-11111111-2222-4333-8444-555555555555"}}})
+	putTodo(e.s, Todo{ID: "todo_b"}) // takes the pane's own id during the lookup: only the recheck of every name can see it
 	e.f.beforeNodeCall(DeviceSessionsList, func(ctx context.Context, _ DeviceCall) error {
-		if e.s.ActiveTodoOf("server", "agent01") == "todo_a" {
-			return e.s.linkTodoAgent(ctx, "todo_b", "server", "agent01", "", "", "claude")
+		if lists++; lists == 2 { // after the companion pre-check's read, before the stop's
+			return e.s.linkTodoAgent(ctx, "todo_b", "server", "agy-w1-p1", "", "", "agy")
 		}
 		return nil
 	})
-	if _, err := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_a")); !strings.Contains(fmt.Sprint(err), "changed hands") || len(stopCallIDs(e)) != 0 || e.s.idleCloseFenceActive("server", "agent01") {
-		t.Fatalf("moved during the lookup: %v, stops %v", err, stopCallIDs(e))
-	}
+	_, moved := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_a"))
 	e.f.setMachineDown(e.s, "server", true) // listed but unreachable: its rows are only cached, so nothing is stopped
-	if _, err := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_b")); !strings.Contains(fmt.Sprint(err), "its computer is unavailable") || len(stopCallIDs(e)) != 0 {
-		t.Fatalf("unreachable computer: %v, stops %v", err, stopCallIDs(e))
+	_, down := e.s.stopContinuedTaskAgents(t.Context(), todoNow(e.s, "todo_b"))
+	if !strings.Contains(fmt.Sprint(moved), "changed hands") || !strings.Contains(fmt.Sprint(down), "its computer is unavailable") || len(stopCallIDs(e)) != 0 || e.s.idleCloseFenceActive("server", "agy-w1-p1") {
+		t.Fatalf("moved: %v; unreachable: %v; stops %v", moved, down, stopCallIDs(e))
 	}
 }
 
