@@ -680,12 +680,15 @@ offers nothing that would be refused.
 - **What says it**: `bot.blocked` on the bot's row, on a session or on a card, HTTP 403 with the code `bot_blocked`, and the `error`
   frame that a new subscription to its chat gets, with that code. Nothing else: not a missing field, an empty list, a computer that is away,
   a Hide rule, another 403, a chat that fails to load or falls silent, or an older hub. A subscription that was open gets no word of its
-  own, so an open page follows the bots' rows. It holds for one bot id on one computer of one hub group, never for a name (`BotRef`, `OrcaOnly` in `core:contracts`).
+  own, so an open page follows the bots' rows. An `agents` event names the rows that changed; one that the list leaves out, since the
+  user took the bot off it, is read by itself (`AgentBotsApi.row`). It holds for one bot id on one computer of one hub group, never for a name (`BotRef`, `OrcaOnly` in `core:contracts`).
 - **One state per hub group** (`OrcaOnlyBook`, kept by `AgentBotsRepository` on the phone as `bots-in-orca`): the first word that says so
   holds the bot and its known chats. Rows, pushes and refusals overtake each other, so a row frees a bot only when it was asked for after
   the last word that held it, and so does a chat that was gone from the list and is back. A failed read, an empty list and a restart
-  change nothing. A chat opens again only once the hub offers it: in the list, by its bot's row (`sessionId`), or in the bot's own list of
-  chats, which is read once for a chat outside the listed page.
+  change nothing. A chat opens again only once the hub offers it: in the list, by its bot's row (`sessionId`), in the bot's own list of
+  chats, which is read once for a chat outside the listed page, or by the chat's own row. That one also says whose a chat is that was
+  refused while no list here had it, and offers nothing before the bot was said to be free: it can be older than the block. A bot entered
+  by hand has a row without any `bot` while it is free, so the row that said it is blocked is remembered and says the lift too.
 - **The bots' rows** keep their name, state, counts and place, without their words. A tap says to handle the bot in Orca.
 - **An open chat** (`rememberBotInOrca`, `BotInOrcaPage`, in `ShellChat` and `ChatDestination`): the page stays where it is, with a neutral
   notice in place of the conversation, the composer, the cards, the pickers and the files and terminal over it. There is no button to

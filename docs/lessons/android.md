@@ -1474,3 +1474,11 @@ retry by hand and after a try that never left the phone.
 busy, so the cards were not read again and a card the hub had dropped stayed on the phone. Go by the hello as well
 (`currentHello.generation`), which is another one for every socket. The first read after a reconnect in `GroupRuntime` only holds the
 sending gate and throws its answer away.
+
+## A page can be open on a chat that no list has (#51008)
+
+A chat opened from a notification is outside the first page of the sessions, its bot may have been taken off the list by the user, and a
+bot entered by hand has a row without any `bot` while nothing is wrong with it. Tests with one listed bot and one listed chat passed for
+all three, and against a real hub the page stayed open, or never opened again. When a page depends on a row, read the rows an event
+names by themselves if the list lacks them, remember which row said something so that the same row can take it back, and find out whose a
+chat is from the chat's own row. Test with more rows than one page holds and with the row off the list.
