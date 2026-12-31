@@ -1341,3 +1341,68 @@ func TestVisitorStartSingleKeyStartsFailureLeavesNoPermanentNoRetryOrClobber(t *
 		t.Fatalf("same-root hermes retry blocked by stale orphan NoRetry after single-key failure: %v", err)
 	}
 }
+
+// A local owner start created and ended during an ownersKey read outage allocates key 1 locally,
+// colliding with a persisted in-flight owner start A on another machine stored under key 1.
+// Recovering ownersKey MUST NOT delete A via key-only tombstone matching; A must continue blocking
+// Antigravity visitor binding across recovery and subsequent restart until A itself ends.
+func TestVisitorStartOwnerEndedDuringOutageDoesNotDeleteSavedOwner(t *testing.T) {
+	ctx := t.Context()
+	start := assistantwire.DeviceSessionStart
+	noKnown := func(context.Context, string) (func(string) (bool, error), error) {
+		return func(string) (bool, error) { return false, nil }, nil
+	}
+	runsFor := func(launcher string) func(context.Context, string, string) (string, string, bool) {
+		return func(context.Context, string, string) (string, string, bool) {
+			return launcher, "", launcher == "pi"
+		}
+	}
+
+	store := &ownerBookDown{testStore: &testStore{}}
+	boot := func() *Service {
+		h := storeHost{stopHost{testHost: &testHost{store: store.testStore}, stopped: &[]string{}}, store}
+		s := &Service{newID: h.allocSessionID}
+		s.Bind(h, WithWorkspaceHost(h))
+		return s
+	}
+
+	// 1. Persist an in-flight owner start A on machine "mac" (stored under key 1).
+	s1 := boot()
+	s1.OwnerStarting(assistantwire.AgentStartParams{MachineID: "mac", Start: "saved-a"})
+
+	// 2. Restart with ownersKey unreadable.
+	store.down = true
+	s2 := boot()
+
+	// 3. Create an unkeyed owner start B on machine "mini" (gets local key 1) and end it during the outage.
+	_, finishB, err := s2.KeepStart(ctx, "", "", "mini", start, map[string]any{"launcher": "claude"}, runsFor("claude"), noKnown)
+	if err != nil || finishB == nil {
+		t.Fatalf("unkeyed owner start B during outage failed: %v", err)
+	}
+	_, _ = finishB("")
+
+	// 4. Recover ownersKey readability: Antigravity on "mac" MUST still be refused because A is still in flight.
+	store.down = false
+	if _, _, err := s2.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "agy", "session_id": "agy-blocked-1"}, runsFor("agy"), noKnown); err == nil {
+		t.Fatal("agy binding on mac succeeded after outage recovery; saved owner start A was wrongly deleted by B's tombstone")
+	}
+
+	// 5. Restart again to prove the recovery flush kept A persisted on disk.
+	s3 := boot()
+	if _, _, err := s3.KeepStart(ctx, "root", "", "mac", start, map[string]any{"launcher": "agy", "session_id": "agy-blocked-2"}, runsFor("agy"), noKnown); err == nil {
+		t.Fatal("agy binding on mac succeeded after second restart; saved owner start A was lost from disk")
+	}
+
+	// 6. End A itself; Antigravity binding on "mac" must now succeed.
+	s3.OwnerStartEnded(assistantwire.StartEnded{
+		MachineID: "mac",
+		OK:        true,
+		Start:     "saved-a",
+		Result:    &assistantwire.AgentStartResult{SessionID: "owner-a-sess"},
+	})
+	p := map[string]any{"launcher": "agy", "session_id": "agy-allowed-after-a-ended"}
+	if _, _, err := s3.KeepStart(ctx, "root", "", "mac", start, p, runsFor("agy"), noKnown); err != nil {
+		t.Fatalf("agy binding on mac failed even after A ended: %v", err)
+	}
+	s3.EndBinding(p)
+}

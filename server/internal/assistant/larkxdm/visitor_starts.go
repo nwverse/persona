@@ -38,11 +38,11 @@ type visitorStarts struct {
 	mu            sync.Mutex
 	loaded        bool
 	pending       map[string]*visitorBinding
-	book          map[string]string // the root of the visitor's tree, by session id
-	read          bool              // the owner's book was read (readOwners)
-	ownersDirty   bool              // in-memory ownerBook mutations not yet persisted to ownersKey
-	unsavedOwners map[int]bool      // local in-memory Owners keys not yet confirmed persisted to ownersKey
-	deletedOwners map[int]bool      // Owners keys answered locally not yet confirmed persisted to ownersKey
+	book          map[string]string  // the root of the visitor's tree, by session id
+	read          bool               // the owner's book was read (readOwners)
+	ownersDirty   bool               // in-memory ownerBook mutations not yet persisted to ownersKey
+	unsavedOwners map[int]bool       // local in-memory Owners keys not yet confirmed persisted to ownersKey
+	deletedOwners map[int]ownerStart // persisted Owners entries answered locally, matched by stable identity on reload
 	ownerBook
 }
 
@@ -86,8 +86,9 @@ func cloneOwnerBook(src ownerBook) ownerBook {
 	}
 }
 
-func sameOwnerStart(a, b ownerStart) bool {
-	return a.Machine == b.Machine && a.At.Equal(b.At) && a.Hub == b.Hub && a.Ref == b.Ref && a.Lost == b.Lost && a.Row == b.Row
+// sameOwnerStartIdentity reports whether a and b represent the same owner start, ignoring mutable Lost state.
+func sameOwnerStartIdentity(a, b ownerStart) bool {
+	return a.Machine == b.Machine && a.At.Equal(b.At) && a.Hub == b.Hub && a.Ref == b.Ref && a.Row == b.Row
 }
 
 // ownerStart is an owner's start sent to Machine at At: one the hub sends for an app (Hub, under the key it names it by:
@@ -138,12 +139,12 @@ func (b *visitorStarts) readOwners(h Host) error {
 		}
 	}
 	for k, o := range saved.Owners {
-		if b.deletedOwners[k] {
+		if del, ok := b.deletedOwners[k]; ok && sameOwnerStartIdentity(del, o) {
 			continue
 		}
 		dup := false
 		for _, existing := range merged {
-			if sameOwnerStart(existing, o) {
+			if sameOwnerStartIdentity(existing, o) {
 				dup = true
 				break
 			}
@@ -584,8 +585,11 @@ func (b *visitorStarts) ownerAnswered(h Host, which func(now time.Time) int, id 
 		o, ended := b.Owners[key]
 		delete(b.Owners, key)
 		if ended {
+			wasUnsaved := b.unsavedOwners[key]
 			delete(b.unsavedOwners, key)
-			made(&b.deletedOwners)[key] = true
+			if !(wasUnsaved && !b.read) {
+				made(&b.deletedOwners)[key] = o
+			}
 		}
 		maps.DeleteFunc(made(&b.Began), func(_ string, at time.Time) bool { return now.Sub(at) > givenFor })
 		if ended && o.Row != "" && id != "" {
