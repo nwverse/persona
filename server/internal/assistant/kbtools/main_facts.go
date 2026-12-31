@@ -250,7 +250,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 			if p := places[conversationSource{fact.MemoryExtension, src}]; strings.HasPrefix(src, "conversation:") {
 				if p.Project == "" || !personal || !main && !leader {
 					shared = false
-					return personal && main && p.Main
+					return personal && main && p.Found
 				}
 				src = "project:" + p.Project
 			}
