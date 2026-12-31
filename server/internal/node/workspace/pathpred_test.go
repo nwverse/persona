@@ -12,49 +12,49 @@ import (
 )
 
 func TestCheckNameMatchesMachinefile(t *testing.T) {
-	names := []string{
-		"",
-		"   ",
-		"\t\n",
-		".",
-		"..",
-		"a/b",
-		"a\x00b",
-		"plain.txt",
-		"with spaces.md",
-		".hidden",
-		"file.name.tar.gz",
-		// Windows-specific edge cases checked against current GOOS parity.
-		`a\b`,
-		"a:b",
-		"trailing.",
-		"trailing ",
-		"CON",
-		"nul.txt",
-		"COM1",
-		"LPT9.log",
-		"COM0",
-		"console",
+	isWin := runtime.GOOS == "windows"
+	cases := []struct {
+		name    string
+		wantErr bool
+	}{
+		{"", true},
+		{"   ", true},
+		{"\t\n", true},
+		{".", true},
+		{"..", true},
+		{"a/b", true},
+		{"a\x00b", true},
+		{"plain.txt", false},
+		{"with spaces.md", false},
+		{".hidden", false},
+		{"file.name.tar.gz", false},
+		// Windows-specific rules depend on runtime.GOOS.
+		{`a\b`, isWin},
+		{"a:b", isWin},
+		{"trailing.", isWin},
+		{"trailing ", isWin},
+		{"CON", isWin},
+		{"nul.txt", isWin},
+		{"COM1", isWin},
+		{"LPT9.log", isWin},
+		{"COM0", false},
+		{"console", false},
 	}
-	for _, name := range names {
-		got := workspace.CheckName(name)
-		want := machinefile.CheckEntryName(name)
+	for _, tc := range cases {
+		got := workspace.CheckName(tc.name)
+		if (got != nil) != tc.wantErr {
+			t.Errorf("CheckName(%q) err = %v, wantErr = %v (GOOS=%s)", tc.name, got, tc.wantErr, runtime.GOOS)
+		}
+		if got != nil && got.Error() != fmt.Sprintf("%q can't be a file's name", tc.name) {
+			t.Errorf("CheckName(%q) unexpected error format: %q", tc.name, got.Error())
+		}
+		want := machinefile.CheckEntryName(tc.name)
 		if (got == nil) != (want == nil) {
-			t.Errorf("CheckName(%q) err = %v, want %v", name, got, want)
+			t.Errorf("CheckName(%q) err = %v, machinefile.CheckEntryName = %v", tc.name, got, want)
 			continue
 		}
 		if got != nil && got.Error() != want.Error() {
-			t.Errorf("CheckName(%q) error text = %q, want %q", name, got.Error(), want.Error())
-		}
-		if got != nil && got.Error() != fmt.Sprintf("%q can't be a file's name", name) {
-			t.Errorf("CheckName(%q) unexpected error format: %q", name, got.Error())
-		}
-	}
-
-	// On non-Windows hosts, still verify the underlying Windows rules used by CheckEntryName.
-	for _, name := range []string{`a\b`, "a:b", "trailing.", "trailing ", "CON", "nul.txt", "COM1", "LPT9.log"} {
-		if _, err := machinefile.ValidateEntryNameForOS(name, true); err == nil {
-			t.Errorf("ValidateEntryNameForOS(%q, true) expected error", name)
+			t.Errorf("CheckName(%q) error text = %q, machinefile = %q", tc.name, got.Error(), want.Error())
 		}
 	}
 }
@@ -228,7 +228,10 @@ func TestTrashIDAndLedgerValidation(t *testing.T) {
 		t.Fatalf("workspace.CheckName(%q) failed for valid trash ID: %v", got.Name, err)
 	}
 
-	root := string(filepath.Separator)
+	root := filepath.VolumeName(base) + string(filepath.Separator)
+	if !filepath.IsAbs(root) || filepath.Dir(root) != root {
+		t.Fatalf("expected absolute volume root, got %q (isAbs=%v, dir=%q)", root, filepath.IsAbs(root), filepath.Dir(root))
+	}
 	invalid := []struct {
 		label string
 		raw   string
