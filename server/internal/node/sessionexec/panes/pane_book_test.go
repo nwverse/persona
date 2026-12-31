@@ -231,3 +231,33 @@ func TestCheckGrantHoldsTheBindings(t *testing.T) {
 		t.Error("nothing was judged")
 	}
 }
+
+func TestCommitScanReleasesBindingsWithReleaseAndWithReleaseIdle(t *testing.T) {
+	var b PaneBook
+	g := &paneGrantLog{book: &b, held: map[string]string{}}
+	b.Bind(g, "w1:p1", "sess-1")
+	b.Bind(g, "w1:p2", "sess-2")
+	b.Bind(g, "w1:p3", "sess-3")
+	start := b.MarkStarting("w1:p3")
+	defer b.EndStarting(start)
+
+	// Scan commits with WithReleaseIdle (drops idle w1:p1, skips mid-start w1:p3)
+	// and WithRelease (always drops matching w1:p2).
+	v := b.View()
+	plan := NewScanPlan(v, v.Epoch(), 0, map[string]host.Agent{}, nil, AgyScan{}).
+		WithReleaseIdle("w1:p1", "sess-1").
+		WithRelease("w1:p2", "sess-2").
+		WithReleaseIdle("w1:p3", "sess-3")
+	if outcome := b.CommitScan(g, plan); outcome != ScanCommitted {
+		t.Fatalf("scan outcome = %v", outcome)
+	}
+	if got := b.View().Session("w1:p1"); got != "" {
+		t.Fatalf("WithReleaseIdle did not clear idle w1:p1 binding: %q", got)
+	}
+	if got := b.View().Session("w1:p2"); got != "" {
+		t.Fatalf("WithRelease did not clear w1:p2 binding: %q", got)
+	}
+	if got := b.View().Session("w1:p3"); got != "sess-3" {
+		t.Fatalf("WithReleaseIdle cleared mid-start w1:p3 binding: %q", got)
+	}
+}

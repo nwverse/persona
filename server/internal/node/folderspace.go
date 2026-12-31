@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhierarchy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -72,16 +73,24 @@ func (n *Node) terminalWorkspaces() []folderWorkspace {
 // A list with no such session is left as it is, with nothing looked up. agents are the live agents by session id: a
 // row with none whose folder is a macOS personal folder reads nothing there (listedFolderDir, #29180).
 func (n *Node) joinFolderSpaces(list []proto.Session, agents map[string]host.Agent) {
+	workspaces := n.terminalWorkspaces()
 	for i := range list { // by index: a range value copies every (large) session it passes
 		if spaceFolder(&list[i]) != "" {
 			rowDir := func(s *proto.Session, folder string) string {
 				_, live := agents[s.SessionID]
 				return n.listedFolderDir(s, live, folder)
 			}
-			placeInFolders(list[i:], n.terminalWorkspaces(), n.defaultKind(), n.sessionWorkspaceCwd, rowDir)
-			return
+			placeInFolders(list[i:], workspaces, n.defaultKind(), n.sessionWorkspaceCwd, rowDir)
+			break
 		}
 	}
+	herdrSpaces := make([]codexhierarchy.HerdrSpace, 0, len(workspaces))
+	for _, w := range workspaces {
+		herdrSpaces = append(herdrSpaces, codexhierarchy.NewHerdrSpace(w.kind, w.space.ID, w.space.Label, w.space.Cwd, w.space.ParentID, w.space.Number))
+	}
+	codexhierarchy.AssociateHerdrSpaces(list, herdrSpaces, n.home, realPath, func(id string) bool {
+		return n.codices != nil && n.codices.exits.IsExited(id)
+	})
 }
 
 // placeInFolders puts each session of list whose space stands for a folder (spaceFolder) that physical resolves (its

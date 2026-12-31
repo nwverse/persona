@@ -108,4 +108,16 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	if len(texts) != 2 || texts[1] != "再看一下主分支" {
 		t.Fatalf("user messages %q", texts)
 	}
+	// A new unnamed non-Herdr Codex pane after startup must never guess an older rollout.
+	n.setAgents([]host.Agent{pane("orca:t1:p1", "repo", proto.StatusIdle)})
+	if n.panes.View().AgentCount() != 0 {
+		t.Fatalf("new pane guessed closed rollout: %v", n.panes.View().AgentsSnapshot())
+	}
+	const freshThread = "0a000000-0000-4000-8000-000000000006"
+	writeRollout(t, home, freshThread, cwd, time.Now().Add(time.Second), time.Now().Add(time.Second), event("task_started"))
+	rolloutCacheFor(filepath.Join(home, ".codex")).at = time.Time{}
+	n.setAgents([]host.Agent{pane("orca:t1:p1", "repo", proto.StatusIdle)})
+	if !n.codexPanes.IsGuessed("orca:t1:p1", freshThread) {
+		t.Fatalf("new pane's own rollout not tracked as guessed: %v", n.panes.View().AgentsSnapshot())
+	}
 }

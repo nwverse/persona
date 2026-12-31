@@ -61,22 +61,8 @@ type rolloutCache struct {
 	unavailableLog codexhome.UnavailableLogGate
 	scanner        *codexhistory.RolloutScanner
 	olderStaleZst  nodekit.StaleZstDirCache // settled older dir -> compressed .jsonl.zst paths already past codexWindow
-	// misses are the ids rolloutPath globbed for and found nowhere: a thread with no rollout (an app-server thread that
-	// never wrote one, an App chat whose rollout Codex deleted) was globbed across all of
-	// history every second. A miss holds while the directories a new rollout appears in (codexhistory.MissDirs) are unchanged; when
-	// they changed, while no rollout name in them has the thread's id (recentNames). A rollout put into an older day
-	// directory is seen when rollouts lists the older days again (a minute), which lets that thread's miss go.
-	misses map[string]rolloutMiss
-	// hits are the paths rolloutPath found for an id with that missLook's stamp. Their file and header are checked again
-	// on every call; a recentNames look without the id or the next older-day relist keeps the hit from going stale. A
-	// rollout Codex compressed to .jsonl.zst (#17768) is a hit, not a miss.
-	hits map[string]rolloutHit
-	// recentNames are the rollout names in codexhistory.MissDirs when their stamp was recentStamp ("\n" after each name): listed
-	// again only when a directory changes.
-	recentNames string
-	recentStamp []int64
-	relistedAt  time.Time // when the look of the last relistMisses was taken
-	titles      codexhistory.TitleCache
+	lookups        codexhistory.LookupCache
+	titles         codexhistory.TitleCache
 }
 
 type rolloutLockHolder struct {
@@ -277,7 +263,7 @@ func scanRolloutsSnapshot(home string, pass *rolloutRound, indexRun *codexHomeRu
 		func() { look = newMissLookIn(home, nil, false) }, // before listing: a rollout written meanwhile moves a directory past this stamp
 		func(all []string, olderDirs map[string]bool) {
 			c.olderStaleZst.Prune(olderDirs)
-			c.relistMisses(all, look)
+			c.lookups.Relist(all, look.at, look.stamp, look.settled(), rolloutID)
 		},
 	)
 	out := make([]codexRollout, 0, len(index.Rollouts))
@@ -449,23 +435,18 @@ func rolloutPathIn(home, id string, pass *rolloutRound) string {
 	if c == nil {
 		return ""
 	}
-	hit, hitOK := c.hits[id]
-	missed, ok := c.misses[id]
-	if ok && look.at.Sub(missed.asked) > missAskedEvery {
-		missed.asked = look.at
-		c.misses[id] = missed
-	}
+	hit, hitOK, missStamp, ok := c.lookups.Lookup(id, look.at)
 	c.unlock()
 	if hitOK {
 		var matches []string
-		if slices.Equal(dirStampsIn(hit.dirs, pass.files()), hit.dirStamp) {
-			matches = rolloutMatchesIn(home, id, hit.paths, pass)
+		if slices.Equal(dirStampsIn(hit.Dirs(), pass.files()), hit.DirStamp()) {
+			matches = rolloutMatchesIn(home, id, hit.Paths(), pass)
 			if pass.homeUnavailable(home) || pass.refreshingRollouts(home) {
 				return ""
 			}
 		}
 		if len(matches) > 0 {
-			if slices.Equal(hit.stamp, look.stamp) {
+			if slices.Equal(hit.Stamp(), look.stamp) {
 				return newestFirstIn(matches, pass.files())[0]
 			}
 			// Another thread's recent rollout does not invalidate this one. A name for this thread may be its move or
@@ -480,7 +461,7 @@ func rolloutPathIn(home, id string, pass *rolloutRound) string {
 			}
 		}
 	}
-	if ok && slices.Equal(missed.stamp, look.stamp) {
+	if ok && slices.Equal(missStamp, look.stamp) {
 		return ""
 	}
 	// A directory changed since the miss, but no rollout name in them has this id: no glob across all of history (each
@@ -537,29 +518,6 @@ func rolloutMatchesIn(home, id string, paths []string, pass *rolloutRound) []str
 	return matches
 }
 
-// rolloutMiss is a thread rolloutPath found no rollout of: the missStamp it holds for, and when it was last asked about
-// (to within missAskedEvery). One not asked about for missKeptFor is let go when the older days are listed, so the
-// misses kept are those of threads still asked about.
-type rolloutMiss struct {
-	stamp []int64
-	asked time.Time
-}
-
-// rolloutHit is a thread's matching paths at one missLook. Unlike a miss it is checked against the files on every call;
-// several continuation segments stay together so newestFirstIn still picks among all of them. Their parent directories'
-// stamps notice a new segment in the same old day directory immediately, without waiting for the minute listing.
-type rolloutHit struct {
-	paths    []string
-	dirs     []string
-	stamp    []int64
-	dirStamp []int64
-}
-
-const (
-	missAskedEvery = 10 * time.Second
-	missKeptFor    = 2 * time.Minute
-)
-
 // missLook is one look at the directories a new rollout appears in (missDirs): their missStamp, when it was taken and,
 // once asked for, the rollout names in them.
 type missLook struct {
@@ -585,23 +543,17 @@ func newMissLookIn(home string, pass *rolloutRound, refresh bool) *missLook {
 	return &missLook{home: home, at: now, dirs: dirs, stamp: dirStampsIn(dirs, stamps), pass: pass}
 }
 
-// settled: no directory changed in the second before the look. One changed within it may change again within its
-// mtime's granularity (a coarse clock tick) without its mtime moving, so nothing seen then is kept for later looks.
 func (l *missLook) settled() bool { return slices.Max(l.stamp) < l.at.Add(-time.Second).UnixNano() }
 
-// relistedSinceIn reports whether a listing of every directory of home (relistMisses) began after at.
 func relistedSinceIn(home string, at time.Time, pass *rolloutRound) (bool, bool) {
 	c, _ := rolloutCacheFor(home).tryLockRolloutCache(home, pass, "relistedSinceIn")
 	if c == nil {
 		return false, false
 	}
 	defer c.unlock()
-	return c.relistedAt.After(at), true
+	return c.lookups.RelistedSince(at), true
 }
 
-// keepHit records the paths found for id as of the look, under the same settled and relist safeguards as a miss. A hit
-// and a miss for one id cannot coexist. The older-day listing lets a hit go when it names a rollout of the thread the
-// hit does not have (a continuation in another old day directory), and the next lookup reads the current set once.
 func (l *missLook) keepHit(id string, paths []string) {
 	if l.pass.refreshingRollouts(l.home) || !l.settled() {
 		return
@@ -609,26 +561,16 @@ func (l *missLook) keepHit(id string, paths []string) {
 	dirs := codexhistory.MatchDirs(paths)
 	dirStamp := dirStampsIn(dirs, nil)
 	if slices.Max(dirStamp) >= l.at.Add(-time.Second).UnixNano() {
-		return // a segment was added or moved in the old directory just now: the next look checks it again
+		return
 	}
 	c, _ := rolloutCacheFor(l.home).tryLockRolloutCache(l.home, l.pass, "missLook.keepHit")
 	if c == nil {
 		return
 	}
 	defer c.unlock()
-	if c.relistedAt.After(l.at) {
-		return
-	}
-	if c.hits == nil {
-		c.hits = map[string]rolloutHit{}
-	}
-	delete(c.misses, id)
-	c.hits[id] = rolloutHit{paths: slices.Clone(paths), dirs: dirs, stamp: slices.Clone(l.stamp), dirStamp: dirStamp}
+	c.lookups.KeepHit(id, l.at, paths, dirs, l.stamp, dirStamp)
 }
 
-// keepMiss records that id has no rollout as of the look, unless it is not settled, or a listing of every directory
-// began after it: that listing knows more, and may just have let this miss go for a rollout written meanwhile into an
-// older day. The next look decides then.
 func (l *missLook) keepMiss(id string) {
 	if !l.settled() {
 		return
@@ -638,23 +580,9 @@ func (l *missLook) keepMiss(id string) {
 		return
 	}
 	defer c.unlock()
-	if c.relistedAt.After(l.at) {
-		return
-	}
-	if c.misses == nil {
-		c.misses = map[string]rolloutMiss{}
-	}
-	delete(c.hits, id)
-	asked := l.at
-	if m, ok := c.misses[id]; ok && m.asked.After(asked) {
-		asked = m.asked
-	}
-	c.misses[id] = rolloutMiss{stamp: l.stamp, asked: asked}
+	c.lookups.KeepMiss(id, l.at, l.stamp)
 }
 
-// recentNames are the rollout names in the look's directories, "\n" after each: listed once per look, and kept for
-// later looks while the directories stay as they were when the look was settled. A name with "-<id>" in it may be the
-// thread's rollout, which only rolloutPath's glob and the rollout's header tell; a name without it is not.
 func (l *missLook) recentNames() string {
 	if l.names != nil {
 		return *l.names
@@ -664,7 +592,7 @@ func (l *missLook) recentNames() string {
 	if c == nil {
 		return ""
 	}
-	names, ok := c.recentNames, c.recentStamp != nil && slices.Equal(c.recentStamp, l.stamp)
+	names, ok := c.lookups.RecentNames(l.stamp)
 	c.unlock()
 	if !ok {
 		var paths []string
@@ -673,70 +601,15 @@ func (l *missLook) recentNames() string {
 			paths = append(paths, found...)
 		}
 		names = codexhistory.RolloutNames(paths)
-		// Kept only when no directory changed while they were listed: a rollout moved between two of them meanwhile
-		// may be in neither list.
 		if l.settled() && slices.Equal(dirStampsIn(l.dirs, nil), l.stamp) {
 			if c, _ := cache.tryLockRolloutCache(l.home, l.pass, "missLook.recentNames.keep"); c != nil {
-				c.recentNames, c.recentStamp = names, l.stamp
+				c.lookups.SetRecentNames(names, l.stamp)
 				c.unlock()
 			}
 		}
 	}
 	l.names = &names
 	return names
-}
-
-// relistMisses checks the misses against every rollout on disk (all, listed after look was taken). A thread whose id
-// is in no name has no rollout anywhere: its miss holds, from now on for look's stamp when look is settled. One whose
-// id is in a name is let go, to be globbed (and the rollout's header read) at its next look, and so is one not asked
-// about for missKeptFor. A hit is let go when this listing names a rollout of its thread it does not have (a
-// continuation in another old day directory, a copy), and kept otherwise (relistHits). Into new maps: deleting from a
-// map never gives its memory back.
-func (c *rolloutCache) relistMisses(all []string, look *missLook) {
-	c.relistedAt = look.at
-	c.relistHits(all)
-	if len(c.misses) == 0 {
-		return
-	}
-	names := codexhistory.RolloutNames(all)
-	settled := look.settled()
-	kept := make(map[string]rolloutMiss, len(c.misses))
-	for id, m := range c.misses {
-		switch {
-		case look.at.Sub(m.asked) > missKeptFor || strings.Contains(names, "-"+id):
-		case settled:
-			kept[id] = rolloutMiss{stamp: look.stamp, asked: m.asked}
-		default:
-			kept[id] = m
-		}
-	}
-	c.misses = kept
-}
-
-// relistHits keeps the hits whose thread the listing (all) names in exactly the paths the hit has. Threads whose
-// rollout Codex compressed (.jsonl.zst, #17768) are hits outside the window, hundreds of them on a long-used computer;
-// letting every hit go each minute globbed each of them across all of history again (#17809), as the misses did before
-// relistMisses kept them (528 threads, 14 s of CPU every minute).
-func (c *rolloutCache) relistHits(all []string) {
-	if len(c.hits) == 0 {
-		return
-	}
-	listed := make(map[string][]string, len(c.hits))
-	for _, p := range all {
-		if id := rolloutID(p); id != "" {
-			if _, ok := c.hits[id]; ok {
-				listed[id] = append(listed[id], p)
-			}
-		}
-	}
-	kept := make(map[string]rolloutHit, len(c.hits))
-	for id, h := range c.hits {
-		paths := listed[id]
-		if len(paths) == len(h.paths) && !slices.ContainsFunc(paths, func(p string) bool { return !slices.Contains(h.paths, p) }) {
-			kept[id] = h
-		}
-	}
-	c.hits = kept
 }
 
 func dirStampsIn(dirs []string, pass *listFS) []int64 {
@@ -778,6 +651,9 @@ func (n *Node) codexSession(a host.Agent, taken map[string]host.Agent) string {
 	}
 	home := n.codexPaneHome(a.PaneID)
 	for _, r := range rollouts(home) {
+		if !n.codexPanes.AllowRolloutGuess(a.PaneID, r.mtime) {
+			continue
+		}
 		id := n.codexPublicID(home, r.id)
 		if _, used := taken[id]; !used && !r.sub && r.cwd != "" && (r.cwd == cwd || r.cwd == a.Cwd) {
 			return id

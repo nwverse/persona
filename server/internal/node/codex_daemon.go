@@ -31,28 +31,133 @@ const (
 	codexJoinRetryMax = 5 * time.Minute
 )
 
-type codexJoinState struct {
-	busy     bool
-	fails    int
-	failedAt time.Time
-	nextAt   time.Time
-	note     string
+func codexThreadIdle(t remoteThread) bool {
+	return t.turn == "" && !t.startingPersonaTurn && t.status != proto.StatusWorking && t.status != proto.StatusBlocked
+}
+
+func (n *Node) codexExitedIdle(id string, t remoteThread) bool {
+	return n.codices != nil && n.codices.exits.IsExited(id) && codexThreadIdle(t)
+}
+
+func (n *Node) codexThreadServerInfo(id string) (serverID, home string) {
+	if c, _, err := n.codexOwner(id); err == nil {
+		return c.spec.ID, c.spec.Home
+	}
+	if n.codices == nil {
+		return "", ""
+	}
+	n.codices.mu.Lock()
+	serverID = n.codices.config.Joined[id]
+	if src, ok := n.codices.threads[id]; ok {
+		home = src.home
+	}
+	n.codices.mu.Unlock()
+	return serverID, home
+}
+
+// CodexExits returns the node's Codex exit-release book, or nil when Codex is uninitialized.
+func (n *Node) CodexExits() *codexdaemon.ExitBook {
+	if n == nil || n.codices == nil {
+		return nil
+	}
+	return n.codices.exits
+}
+
+func (n *Node) codexReleaseTarget(id, serverID, home string) codexdaemon.ReleaseTarget {
+	if c, t, err := n.codexOwner(id); err == nil {
+		return codexdaemon.NewReleaseTarget(true, c.spec.ID, c.generation, codexThreadIdle(t), true)
+	} else if !errors.Is(err, errCodexNoOwner) {
+		return codexdaemon.NewReleaseTarget(false, serverID, "", false, false)
+	}
+	r := n.codices
+	if r == nil {
+		return codexdaemon.NewReleaseTarget(false, serverID, "", true, true)
+	}
+	if home == "" {
+		if src, ok := n.codexSource(id); ok {
+			home = src.home
+		}
+	}
+	r.mu.Lock()
+	readyByID := make(map[string]bool, len(r.remotes))
+	serverHomes := make(map[string]string, len(r.config.Servers)+len(r.remotes))
+	for _, s := range r.config.Servers {
+		serverHomes[s.ID] = s.Home
+	}
+	for sid, c := range r.remotes {
+		serverHomes[sid] = c.spec.Home
+		c.mu.Lock()
+		readyByID[sid] = c.ready
+		c.mu.Unlock()
+	}
+	r.mu.Unlock()
+	return codexdaemon.NewReleaseTarget(false, serverID, "", true, codexdaemon.EvaluateServerReadiness(serverID, home, readyByID, serverHomes))
+}
+
+func (n *Node) releaseCodexThreads(ctx context.Context) {
+	if n == nil || ctx.Err() != nil || n.codices == nil {
+		return
+	}
+	due := n.codices.exits.PlanRelease(n.codices.exits.Now(), n.codexReleaseTarget)
+	if len(due) == 0 {
+		return
+	}
+	byRemote := map[*codexRemote][]string{}
+	for _, id := range due {
+		if c, t, err := n.codexOwner(id); err == nil && codexThreadIdle(t) {
+			byRemote[c] = append(byRemote[c], id)
+		}
+	}
+	for c, batch := range byRemote {
+		c.enqueueBackgroundReleases(batch)
+	}
+}
+
+func (n *Node) observeCodexExits() []string {
+	if n == nil || n.codices == nil {
+		return nil
+	}
+	var ids []string
+	live := map[string]codexdaemon.LiveThread{}
+	for id, a := range n.panes.View().Agents() {
+		// A botmux pane alone does not trigger a join because botmux delivers its own messages;
+		// guessed fallback rows never trigger joins or exit releases.
+		if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux &&
+			!isCodexWaitID(id) && !n.codexPanes.IsGuessed(a.PaneID, id) {
+			ids = append(ids, id)
+			sid, home := n.codexThreadServerInfo(id)
+			live[id] = codexdaemon.NewLiveThread(sid, home)
+		}
+	}
+	now := n.codices.exits.Now()
+	if newlyExited := n.codices.exits.Observe(live, now, n.codexThreadServerInfo); len(newlyExited) > 0 {
+		forgot := false
+		n.codices.mu.Lock()
+		for _, id := range newlyExited {
+			if _, ok := n.codices.config.Joined[id]; ok {
+				delete(n.codices.config.Joined, id)
+				forgot = true
+			}
+		}
+		n.codices.mu.Unlock()
+		if forgot {
+			n.rememberCodex()
+		}
+		n.notifyCodex()
+	}
+	return ids
 }
 
 // joinCodexPanes enqueues, on each owning app-server's bounded background worker pool, every live Codex pane whose
 // thread runs on a connected app-server and is not joined yet, plus active or blocked threads on connected app-servers.
-// Failed joins back off with jitter before retrying.
+// Failed joins back off with jitter before retrying. It also observes exited Codex panes and releases idle exited
+// daemon threads after the exit grace period.
 func (n *Node) joinCodexPanes(ctx context.Context) {
 	if n == nil || ctx.Err() != nil || n.codices == nil {
 		return
 	}
-	var ids []string
-	for id, a := range n.panes.View().Agents() {
-		// A botmux pane alone does not trigger a join because botmux delivers its own messages.
-		if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux {
-			ids = append(ids, id)
-		}
-	}
+	ids := n.observeCodexExits()
+	n.releaseCodexThreads(ctx)
 	n.codices.mu.Lock()
 	remotes := slices.Collect(maps.Values(n.codices.remotes))
 	n.codices.mu.Unlock()
@@ -72,8 +177,11 @@ func (n *Node) joinCodexPanes(ctx context.Context) {
 	}
 	byRemote := map[*codexRemote][]string{}
 	for _, id := range ids {
+		if n.codices.exits.IsExited(id) {
+			continue
+		}
 		c, t, err := n.codexOwner(id)
-		if err != nil || t.joined || !n.cx.joinDue(id) {
+		if err != nil || t.joined || !n.cx.joins.Due(id, time.Now(), codexJoinRetry) {
 			continue
 		}
 		byRemote[c] = append(byRemote[c], id)
@@ -83,62 +191,12 @@ func (n *Node) joinCodexPanes(ctx context.Context) {
 	}
 }
 
-func (c *codexCards) joinDue(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s := c.joins[id]
-	return codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, time.Now(), codexJoinRetry)
-}
-
-func (c *codexCards) startJoin(id string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.joins == nil {
-		c.joins = map[string]codexJoinState{}
-	}
-	s := c.joins[id]
-	now := time.Now()
-	if !codexdaemon.JoinDue(s.busy, s.nextAt, s.failedAt, now, codexJoinRetry) {
-		return false
-	}
-	s.busy = true
-	c.joins[id] = s
-	return true
-}
-
-func (c *codexCards) endJoin(id string, err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.joins == nil {
-		c.joins = map[string]codexJoinState{}
-	}
-	if err == nil {
-		c.joins[id] = codexJoinState{}
-		return
-	}
-	now := time.Now()
-	fails := c.joins[id].fails + 1
-	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexdaemon.DefaultJitter)
-	c.joins[id] = codexJoinState{
-		fails:    fails,
-		failedAt: now,
-		nextAt:   now.Add(wait),
-		note:     "接入 app-server 失败：" + err.Error(),
-	}
-}
-
-func (c *codexCards) joinNote(id string) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.joins[id].note
-}
-
 // codexRoute says how Persona reaches a live Codex pane now, and why when it is the terminal.
 func (n *Node) codexRoute(id string) (route, note string) {
 	_, t, err := n.codexOwner(id)
 	switch {
 	case err == nil:
-		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(t.joined, t.parent, n.cx.joinNote(id), false, "", "", ""))
+		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(t.joined, t.parent, n.cx.joins.Note(id), false, "", "", ""))
 	case errors.Is(err, errCodexNoOwner):
 		launcher, flag := "", ""
 		if st, ok := n.state.Get(id); ok && st.Launcher() != "" {

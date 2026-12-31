@@ -171,31 +171,19 @@ func TestCodexJoinThrottlesConcurrencyAndSharesLoadedList(t *testing.T) {
 // box by codexdaemon.TestBackoffCapsAndJitters.
 func TestCodexDaemonJoinBackoffStateResetsOnSuccess(t *testing.T) {
 	var cx codexCards
-	if !cx.startJoin("t1") {
-		t.Fatal("initial startJoin returned false")
+	now := time.Now()
+	if !cx.joins.Start("t1", now, codexJoinRetry) {
+		t.Fatal("initial Start returned false")
 	}
-	cx.endJoin("t1", context.DeadlineExceeded)
-	if cx.startJoin("t1") {
-		t.Fatal("startJoin succeeded immediately during backoff")
+	cx.joins.End("t1", context.DeadlineExceeded, now, codexJoinRetry, codexJoinRetryMax)
+	if cx.joins.Start("t1", now, codexJoinRetry) {
+		t.Fatal("Start succeeded immediately during backoff")
 	}
-	cx.mu.Lock()
-	s := cx.joins["t1"]
-	if s.fails != 1 || time.Until(s.nextAt) <= 10*time.Second {
-		cx.mu.Unlock()
-		t.Fatalf("unexpected join state after first failure: %+v", s)
+	if !cx.joins.Start("t1", now.Add(codexJoinRetryMax), codexJoinRetry) {
+		t.Fatal("Start did not retry after backoff elapsed")
 	}
-	s.nextAt = time.Now().Add(-time.Second)
-	cx.joins["t1"] = s
-	cx.mu.Unlock()
-
-	if !cx.startJoin("t1") {
-		t.Fatal("startJoin did not retry after backoff elapsed")
-	}
-	cx.endJoin("t1", nil)
-	cx.mu.Lock()
-	after := cx.joins["t1"]
-	cx.mu.Unlock()
-	if after.fails != 0 || after.busy || !after.nextAt.IsZero() {
-		t.Fatalf("successful join did not reset backoff state: %+v", after)
+	cx.joins.End("t1", nil, now.Add(codexJoinRetryMax), codexJoinRetry, codexJoinRetryMax)
+	if note := cx.joins.Note("t1"); note != "" {
+		t.Fatalf("successful join did not clear note: %q", note)
 	}
 }

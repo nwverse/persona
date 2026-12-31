@@ -24,6 +24,12 @@ type heardOf struct {
 
 type relabel struct{ pane, newID string }
 
+type paneRelease struct {
+	pane     string
+	session  string
+	idleOnly bool
+}
+
 type newAlias struct {
 	old   string
 	alias Alias
@@ -37,6 +43,7 @@ type ScanPlan struct {
 	agents     map[string]host.Agent
 	onList     map[string]bool
 	relabels   []relabel
+	releases   []paneRelease
 	aliases    []newAlias
 	waits      []*Wait
 	heard      []heardOf
@@ -53,6 +60,23 @@ func NewScanPlan(v View, epoch, gen uint64, agents map[string]host.Agent, onList
 // WithRelabel has pane bound to newID. The grant of the pane stays for the sweep of the same commit to judge.
 func (p ScanPlan) WithRelabel(pane, newID string) ScanPlan {
 	p.relabels = append(p.relabels, relabel{pane: pane, newID: newID})
+	return p
+}
+
+// WithRelease drops pane's binding if it is still bound to session.
+func (p ScanPlan) WithRelease(pane, session string) ScanPlan {
+	if pane != "" && session != "" {
+		p.releases = append(p.releases, paneRelease{pane: pane, session: session})
+	}
+	return p
+}
+
+// WithReleaseIdle drops pane's binding if it is still bound to session and the
+// pane is neither mid-start nor holding a waiting row.
+func (p ScanPlan) WithReleaseIdle(pane, session string) ScanPlan {
+	if pane != "" && session != "" {
+		p.releases = append(p.releases, paneRelease{pane: pane, session: session, idleOnly: true})
+	}
 	return p
 }
 
@@ -114,6 +138,12 @@ func (b *PaneBook) CommitScan(grants GrantSweep, plan ScanPlan) ScanOutcome {
 		if s.Wait(h.w.pane) == h.w {
 			h.w.NoteThreads(h.reported, h.titled)
 		}
+	}
+	for _, r := range plan.releases {
+		if r.idleOnly && (s.Starting(r.pane) || s.Wait(r.pane) != nil) {
+			continue
+		}
+		s.releaseIf(grants, r.pane, r.session)
 	}
 	for _, r := range plan.relabels {
 		s.set(r.pane, r.newID)

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
@@ -713,10 +714,44 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		n.codices.paneReads.retain(codex)
 	}
 	paneDeadline := time.Now().Add(n.codexHomeListBudget())
+	viewBefore := n.panes.View()
+	restartedCodex, leftCodex := n.codexPanes.Observe(codex, maps.Collect(viewBefore.All()), viewBefore.Starting, func(a host.Agent) (int, string) {
+		if a.ForegroundPID > 0 {
+			return a.ForegroundPID, procStartMarkOf(a.ForegroundPID)
+		}
+		if n.codices != nil {
+			n.codices.mu.Lock()
+			pid, start := n.codices.byPanePID[a.PaneID], n.codices.byPanePIDStart[a.PaneID]
+			n.codices.mu.Unlock()
+			return pid, start
+		}
+		return 0, ""
+	}, heard, time.Now())
+	if len(leftCodex) > 0 || len(restartedCodex) > 0 {
+		n.mu.Lock()
+		for _, p := range leftCodex {
+			delete(n.codexHookPanes, p)
+		}
+		for p := range restartedCodex {
+			delete(n.codexHookPanes, p)
+		}
+		n.mu.Unlock()
+	}
+	var codexReleases [][2]string
 	for _, a := range codex {
 		w := n.codexWaitOf(a.PaneID)
 		bound := n.panes.View().Session(a.PaneID)
 		reported := a.SessionID()
+		if restartedCodex[a.PaneID] && !n.panes.View().Starting(a.PaneID) {
+			if w != nil && w.Manual() {
+				n.panes.DropWait(n.paneGrants(), w)
+				w = nil
+			}
+			if bound != "" && !isCodexWaitID(bound) && bound != reported {
+				codexReleases = append(codexReleases, [2]string{a.PaneID, bound})
+				bound = ""
+			}
+		}
 		if w == nil && reported == "" && isCodexWaitID(bound) {
 			m[bound] = a
 			continue
@@ -755,12 +790,17 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 		m[id] = a
 	}
+	var guessedCodex map[string]string
 	for _, a := range unnamed {
 		if n.panes.View().Starting(a.PaneID) {
 			continue // a start of ours: its thread is not on disk yet, and an older one in the directory is not it
 		}
 		if id := n.codexSession(a, m); id != "" {
 			m[id] = a
+			if guessedCodex == nil {
+				guessedCodex = map[string]string{}
+			}
+			guessedCodex[a.PaneID] = id
 		}
 	}
 	grants := n.sweepingGrants(n.resolveCodexRows(m))
@@ -768,7 +808,16 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	n.mu.Lock()
 	outcome := panes.ScanStale
 	for outcome == panes.ScanStale { // a hook, a start or a promotion came meanwhile: judge again
-		plan, moves, then := n.judgeScanLocked(n.panes.View(), epoch, gen, m, onList, manual, heard)
+		view := n.panes.View()
+		plan, moves, then := n.judgeScanLocked(view, epoch, gen, m, onList, manual, heard)
+		for _, r := range codexReleases {
+			plan = plan.WithRelease(r[0], r[1])
+		}
+		for id, prev := range view.Agents() {
+			if codexhome.IsCodexAgent(prev.Agent) && prev.PaneID != "" && m[id].PaneID != prev.PaneID {
+				plan = plan.WithReleaseIdle(prev.PaneID, id)
+			}
+		}
 		for w, look := range named {
 			plan = plan.WithHeard(w, look.named, look.titled)
 		}
@@ -778,6 +827,10 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 	}
 	n.mu.Unlock()
+	if outcome == panes.ScanCommitted {
+		n.codexPanes.SetGuessed(guessedCodex)
+		n.observeCodexExits()
+	}
 	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (record.Store.Connect).
 	for _, do := range after {
 		do()

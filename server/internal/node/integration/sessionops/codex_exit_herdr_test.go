@@ -1,0 +1,664 @@
+package sessionops_test
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type multiCodexThread struct {
+	id     string
+	name   string
+	cwd    string
+	parent string
+	turn   string
+	waits  bool
+}
+
+type multiAppServer struct {
+	n      *testNode
+	http   *httptest.Server
+	mu     sync.Mutex
+	socket *websocket.Conn
+
+	threads       map[string]*multiCodexThread
+	resumed       []string
+	unsub         []string
+	unsubHoldOnce chan struct{}
+	unsubHeld     bool
+	unsubFail     bool
+	unsubUnload   bool
+	refuseConn    bool
+	resumedCh     chan string
+	unsubCh       chan string
+	connectedCh   chan struct{}
+	turnStarts    []string
+}
+
+func startMultiAppServer(n *testNode, threads ...*multiCodexThread) *multiAppServer {
+	s := &multiAppServer{
+		n:           n,
+		threads:     map[string]*multiCodexThread{},
+		resumedCh:   make(chan string, 32),
+		unsubCh:     make(chan string, 32),
+		connectedCh: make(chan struct{}, 16),
+	}
+	for _, th := range threads {
+		cp := *th
+		s.threads[cp.id] = &cp
+	}
+	s.http = httptest.NewServer(http.HandlerFunc(s.serve))
+	n.t.Cleanup(func() {
+		s.closeSocket()
+		s.http.Close()
+	})
+	return s
+}
+
+func (s *multiAppServer) as(id string) proto.CodexServer {
+	return proto.CodexServer{ID: id, Home: s.n.codexHome, Endpoint: "ws" + strings.TrimPrefix(s.http.URL, "http")}
+}
+
+func (s *multiAppServer) closeSocket() {
+	s.mu.Lock()
+	sock := s.socket
+	s.socket = nil
+	s.mu.Unlock()
+	if sock != nil {
+		_ = sock.CloseNow()
+	}
+}
+
+func (s *multiAppServer) setRefuseConn(refuse bool) {
+	s.mu.Lock()
+	s.refuseConn = refuse
+	s.mu.Unlock()
+}
+
+func (s *multiAppServer) push(v any) {
+	s.mu.Lock()
+	sock := s.socket
+	s.mu.Unlock()
+	if sock != nil {
+		write(sock, v)
+	}
+}
+
+func (s *multiAppServer) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	refuse := s.refuseConn
+	s.mu.Unlock()
+	if refuse {
+		http.Error(w, "reconnecting", http.StatusServiceUnavailable)
+		return
+	}
+	sock, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer sock.CloseNow()
+	s.mu.Lock()
+	s.socket = sock
+	s.mu.Unlock()
+	select {
+	case s.connectedCh <- struct{}{}:
+	default:
+	}
+	for {
+		_, line, err := sock.Read(r.Context())
+		if err != nil {
+			return
+		}
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.Unmarshal(line, &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		ans, hold := s.answer(m.Method, m.Params)
+		if ans == nil {
+			return
+		}
+		ans["id"] = m.ID
+		if hold != nil {
+			go func(ch chan struct{}, msg map[string]any) {
+				select {
+				case <-ch:
+					write(sock, msg)
+				case <-r.Context().Done():
+				}
+			}(hold, ans)
+			continue
+		}
+		write(sock, ans)
+	}
+}
+
+func (s *multiAppServer) answer(method string, params json.RawMessage) (map[string]any, chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var p struct {
+		ThreadID     string `json:"threadId"`
+		IncludeTurns bool   `json:"includeTurns"`
+	}
+	_ = json.Unmarshal(params, &p)
+	res := map[string]any{}
+	switch method {
+	case "initialize":
+		res["codexHome"] = s.n.codexHome
+	case "thread/loaded/list":
+		ids := make([]string, 0, len(s.threads))
+		for id := range s.threads {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		res["data"] = ids
+	case "thread/read", "thread/resume":
+		if method == "thread/resume" {
+			s.resumed = append(s.resumed, p.ThreadID)
+			select {
+			case s.resumedCh <- p.ThreadID:
+			default:
+			}
+		}
+		th, ok := s.threads[p.ThreadID]
+		if !ok {
+			return map[string]any{"error": map[string]any{"code": -32602, "message": "not loaded"}}, nil
+		}
+		row := map[string]any{"id": th.id, "name": th.name, "cwd": th.cwd, "status": map[string]any{"type": "idle"}}
+		if th.parent != "" {
+			row["parentThreadId"] = th.parent
+		}
+		if th.turn != "" {
+			flags := []string{}
+			if th.waits {
+				flags = append(flags, "waitingOnApproval")
+			}
+			row["status"] = map[string]any{"type": "active", "activeFlags": flags}
+			if p.IncludeTurns {
+				row["turns"] = []map[string]any{{"id": th.turn, "status": "inProgress"}}
+			}
+		}
+		res["thread"] = row
+	case "thread/unsubscribe":
+		s.unsub = append(s.unsub, p.ThreadID)
+		select {
+		case s.unsubCh <- p.ThreadID:
+		default:
+		}
+		if s.unsubHoldOnce != nil && !s.unsubHeld {
+			s.unsubHeld = true
+			return map[string]any{"result": res}, s.unsubHoldOnce
+		}
+		if s.unsubFail {
+			return map[string]any{"error": map[string]any{"code": -32603, "message": "busy"}}, nil
+		}
+		if s.unsubUnload {
+			delete(s.threads, p.ThreadID)
+		}
+	case "turn/start":
+		s.turnStarts = append(s.turnStarts, p.ThreadID)
+		if th, ok := s.threads[p.ThreadID]; ok {
+			th.turn = "turn-phone-1"
+			res["turn"] = map[string]any{"id": th.turn}
+		}
+	case "thread/queue/list":
+		res["data"] = []any{}
+	case "skills/list":
+		res["data"] = []any{}
+	}
+	return map[string]any{"result": res}, nil
+}
+
+func (s *multiAppServer) completeTurn(threadID, turnID string) {
+	s.mu.Lock()
+	if th, ok := s.threads[threadID]; ok {
+		th.turn = ""
+	}
+	sock := s.socket
+	s.mu.Unlock()
+	if sock != nil {
+		write(sock, map[string]any{"method": "turn/completed", "params": map[string]any{
+			"threadId": threadID,
+			"turn":     map[string]any{"id": turnID, "status": "completed"},
+		}})
+	}
+}
+
+func (s *multiAppServer) unsubCount(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, got := range s.unsub {
+		if got == id {
+			count++
+		}
+	}
+	return count
+}
+
+func (s *multiAppServer) resumeCount(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := 0
+	for _, got := range s.resumed {
+		if got == id {
+			count++
+		}
+	}
+	return count
+}
+
+type multiHerdr struct {
+	mu         sync.Mutex
+	workspaces []map[string]any
+	tabs       []map[string]any
+	panes      []map[string]any
+	agents     []map[string]any
+}
+
+func listenMultiHerdr(n *testNode) *multiHerdr {
+	n.t.Helper()
+	listener, err := herdr.Listen(filepath.Join(filepath.Dir(n.codexHome), "herdr.sock"))
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	n.t.Cleanup(func() { _ = listener.Close() })
+	h := &multiHerdr{}
+	n.engine = "herdr"
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go h.serve(conn)
+		}
+	}()
+	return h
+}
+
+func (h *multiHerdr) setSnapshot(workspaces, tabs, panes, agents []map[string]any) {
+	h.mu.Lock()
+	h.workspaces, h.tabs, h.panes, h.agents = workspaces, tabs, panes, agents
+	h.mu.Unlock()
+}
+
+func (h *multiHerdr) serve(conn net.Conn) {
+	defer conn.Close()
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		return
+	}
+	var req struct {
+		ID     string `json:"id"`
+		Method string `json:"method"`
+	}
+	if json.Unmarshal(line, &req) != nil {
+		return
+	}
+	h.mu.Lock()
+	ws, tabs, panes, agents := h.workspaces, h.tabs, h.panes, h.agents
+	h.mu.Unlock()
+	if ws == nil {
+		ws = []map[string]any{}
+	}
+	if tabs == nil {
+		tabs = []map[string]any{}
+	}
+	if panes == nil {
+		panes = []map[string]any{}
+	}
+	if agents == nil {
+		agents = []map[string]any{}
+	}
+	var res any = map[string]any{}
+	if req.Method == "session.snapshot" {
+		res = map[string]any{"snapshot": map[string]any{
+			"workspaces": ws, "tabs": tabs, "panes": panes, "agents": agents,
+		}}
+	}
+	b, _ := json.Marshal(map[string]any{"id": req.ID, "result": res})
+	_, _ = conn.Write(append(b, '\n'))
+}
+
+func writeRolloutFixture(t *testing.T, codexHome, id, cwd string, mtime time.Time) string {
+	t.Helper()
+	day := filepath.Join(codexHome, "sessions", mtime.Format("2006"), mtime.Format("01"), mtime.Format("02"))
+	if err := os.MkdirAll(day, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := json.Marshal(map[string]any{
+		"timestamp": mtime.UTC(),
+		"type":      "session_meta",
+		"payload":   map[string]any{"id": id, "cwd": cwd, "originator": "codex-tui", "source": "cli"},
+	})
+	path := filepath.Join(day, "rollout-"+mtime.Format("2006-01-02T15-04-05")+"-"+id+".jsonl")
+	if err := os.WriteFile(path, append(meta, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func lastReportedCodexJoined(n *testNode) (map[string]string, bool) {
+	evts := n.events("codex.inventory")
+	if len(evts) == 0 {
+		return nil, false
+	}
+	var cfg proto.CodexConfig
+	if err := json.Unmarshal([]byte(evts[len(evts)-1]), &cfg); err != nil {
+		return nil, false
+	}
+	return cfg.Joined, true
+}
+
+func configureWithJoined(n *testNode, joined map[string]string, servers ...proto.CodexServer) {
+	n.t.Helper()
+	codexCfg := map[string]any{
+		"homes":       []string{n.codexHome},
+		"legacy_home": n.codexHome,
+		"discovery":   false,
+		"servers":     servers,
+	}
+	if len(joined) > 0 {
+		codexCfg["joined"] = joined
+	}
+	n.must("node.configure", map[string]any{"engine": "none", "machine_id": "box", "codex": codexCfg})
+	if n.engine != "" {
+		n.must("engine.use", map[string]any{"engine": n.engine})
+	}
+	n.must("sessions.list", map[string]any{})
+}
+
+func TestCodexRunningUnplacedAssociatesUniqueHerdrSpaceAndChildInherits(t *testing.T) {
+	const (
+		rootID  = "01900000-0000-7000-8000-000000000001"
+		childID = "01900000-0000-7000-8000-000000000002"
+		ambigID = "01900000-0000-7000-8000-000000000003"
+	)
+	n := startNode(t, nil)
+	base := t.TempDir()
+	plainDir := filepath.Join(base, "plain-project")
+	plainSub := filepath.Join(plainDir, "nested", "sub")
+	ambigDir := filepath.Join(base, "shared-project")
+	for _, d := range []string{plainSub, ambigDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := listenMultiHerdr(n)
+	h.setSnapshot(
+		[]map[string]any{
+			{"workspace_id": "w1", "label": "Plain", "number": 3, "cwd": plainDir},
+			{"workspace_id": "w2", "label": "Task A", "number": 4, "cwd": ambigDir},
+			{"workspace_id": "w3", "label": "Task B", "number": 5, "cwd": ambigDir},
+		},
+		nil, nil, nil,
+	)
+	srv := startMultiAppServer(n,
+		&multiCodexThread{id: rootID, name: "root work", cwd: plainSub, turn: "turn-1"},
+		&multiCodexThread{id: childID, name: "child work", cwd: plainSub, parent: rootID, turn: "turn-2"},
+		&multiCodexThread{id: ambigID, name: "ambig work", cwd: ambigDir, turn: "turn-3"},
+	)
+	n.configure(srv.as("daemon"))
+
+	n.untilRow("unplaced root placed in unique Herdr space", rootID, func(row proto.Session) bool {
+		return row.SpaceID == "w1" && row.SpaceKind == "herdr" && row.SpaceName == "Plain" && row.SpaceIndex == 3
+	})
+	n.untilRow("delegated child inherits root Herdr space", childID, func(row proto.Session) bool {
+		return row.IsSubagent && row.SpaceID == "w1" && row.SpaceKind == "herdr" && row.SpaceName == "Plain" && row.SpaceIndex == 3
+	})
+	n.untilRow("ambiguous workspace thread stays unplaced", ambigID, func(row proto.Session) bool {
+		return row.SessionID == ambigID && row.Status == proto.StatusWorking
+	})
+	n.mu.Lock()
+	rootRow := n.rows[rootID]
+	ambigRow := n.rows[ambigID]
+	n.mu.Unlock()
+	if rootRow.Capabilities != nil && rootRow.Capabilities.Terminal {
+		t.Fatalf("associated unplaced Codex root must not gain terminal capability: %+v", rootRow.Capabilities)
+	}
+	if rootRow.PaneID != "" {
+		t.Fatalf("associated unplaced Codex root must keep empty pane_id: %q", rootRow.PaneID)
+	}
+	if ambigRow.SpaceID != "" {
+		t.Fatalf("ambiguous spaces must not be guessed: got space %q (%q)", ambigRow.SpaceID, ambigRow.SpaceName)
+	}
+}
+
+func TestCodexExitReleaseGraceRememberedJoinPhoneMessageAndUnload(t *testing.T) {
+	const tid = "01900000-0000-7000-8000-000000000011"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "alpha-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, tid, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Alpha", "number": 2, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": tid},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: tid, name: "alpha thread", cwd: workDir})
+	n.node.CodexExits().SetTiming(300*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{tid: "daemon"}, srv.as("daemon"))
+
+	// Wait until pane is live and thread is joined on the daemon.
+	n.untilRow("pane live and joined", tid, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Exit Codex from pane w1:p1 while keeping the workspace present.
+	plainShell := map[string]any{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}
+	h.setSnapshot(workspaces, tabs, []map[string]any{plainShell}, nil)
+
+	// After exit grace, remembered join is forgotten, thread/unsubscribe runs,
+	// and the still-loaded idle thread is listed offline, still codex_app_server, and unplaced.
+	n.until("remembered join forgotten and unsubscribed", func() bool {
+		joined, ok := lastReportedCodexJoined(n)
+		return ok && joined[tid] == "" && srv.unsubCount(tid) >= 1
+	})
+	n.untilRow("exited idle thread listed offline without workspace", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusOffline && !row.Attached && row.SpaceID == "" && row.PaneID == ""
+	})
+
+	// Phone sends a message to the exited thread: transient join (not remembered),
+	// listed working while active (still never associated with a workspace), then released again once idle.
+	srv.mu.Lock()
+	srv.unsubUnload = true // unload on the second unsubscribe once the phone turn finishes
+	srv.mu.Unlock()
+	n.must("session.send", map[string]any{"session_id": tid, "text": "follow up from phone", "client_msg_id": "c-msg-1"})
+	n.untilRow("phone message makes exited thread working without workspace", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusWorking && row.Attached && row.SpaceID == ""
+	})
+	if joined, ok := lastReportedCodexJoined(n); ok && joined[tid] != "" {
+		t.Fatalf("transient phone join must not be remembered in codex.config: %+v", joined)
+	}
+
+	// Finish the phone turn -> releases again via thread/unsubscribe -> unloads to offline history.
+	srv.completeTurn(tid, "turn-phone-1")
+	n.until("second unsubscribe after phone turn completes", func() bool {
+		return srv.unsubCount(tid) >= 2
+	})
+	n.untilRow("unloaded exited thread becomes offline history without workspace", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_history" && row.Status == proto.StatusOffline && row.SpaceID == ""
+	})
+}
+
+func TestCodexExitReleaseUnansweredUnsubscribeTimesOutAndRetries(t *testing.T) {
+	const tid = "01900000-0000-7000-8000-000000000012"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "beta-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, tid, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Beta", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": tid},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: tid, name: "beta thread", cwd: workDir})
+	hold := make(chan struct{})
+	srv.unsubHoldOnce = hold
+	t.Cleanup(func() { close(hold) })
+	n.node.CodexExits().SetTiming(200*time.Millisecond, 250*time.Millisecond, 150*time.Millisecond, 500*time.Millisecond)
+	configureWithJoined(n, map[string]string{tid: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("pane live and joined", tid, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Exit Codex from pane. First unsubscribe stays unanswered until its bounded timeout expires,
+	// keeping the thread offline without hanging; after backoff, the second unsubscribe succeeds.
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+	n.until("first unanswered unsubscribe sent", func() bool {
+		return srv.unsubCount(tid) >= 1
+	})
+	n.untilRow("exited thread listed offline even while unsubscribe timed out", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusOffline && row.SpaceID == ""
+	})
+	n.until("retry unsubscribe succeeds after bounded timeout and backoff", func() bool {
+		return srv.unsubCount(tid) >= 2
+	})
+	n.untilRow("detached after retry unsubscribe", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusOffline && !row.Attached
+	})
+}
+
+func TestCodexExitReleaseReconnectDuringGraceExpiry(t *testing.T) {
+	const tid = "01900000-0000-7000-8000-000000000013"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "gamma-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, tid, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Gamma", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	liveAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": tid},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{liveAgent}, []map[string]any{liveAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: tid, name: "gamma thread", cwd: workDir})
+	n.node.CodexExits().SetTiming(300*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{tid: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("pane live and joined", tid, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+	resumesBeforeDisconnect := srv.resumeCount(tid)
+
+	// Disconnect app-server and temporarily refuse reconnects so the server is
+	// reconnecting at the single grace-expiry tick.
+	srv.setRefuseConn(true)
+	srv.closeSocket()
+	h.setSnapshot(workspaces, tabs, []map[string]any{{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir}}, nil)
+
+	// Wait until grace expires while disconnected: remembered join MUST already be forgotten
+	// AND exit tracking MUST be retained (not dropped!).
+	n.until("remembered join forgotten while server reconnecting", func() bool {
+		joined, ok := lastReportedCodexJoined(n)
+		return ok && joined[tid] == "" && n.node.CodexExits().IsExited(tid)
+	})
+
+	// Allow reconnect again with thread still loaded on daemon: must NOT call
+	// thread/resume again, and MUST run thread/unsubscribe once reconnected!
+	srv.setRefuseConn(false)
+	n.until("thread/unsubscribe runs after reconnect", func() bool {
+		return srv.unsubCount(tid) >= 1
+	})
+	if got := srv.resumeCount(tid); got != resumesBeforeDisconnect {
+		t.Fatalf("reconnected app-server resubscribed exited thread: resumes %d -> %d", resumesBeforeDisconnect, got)
+	}
+	n.untilRow("still-loaded thread listed offline without workspace after reconnect", tid, func(row proto.Session) bool {
+		return row.SourceKind == "codex_app_server" && row.Status == proto.StatusOffline && !row.Attached && row.SpaceID == ""
+	})
+}
+
+func TestCodexQuickRestartInSameHerdrPaneDoesNotInheritClosedThread(t *testing.T) {
+	const oldID = "01900000-0000-7000-8000-000000000014"
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "delta-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, oldID, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Delta", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{{"tab_id": "w1:t1", "workspace_id": "w1", "label": "codex", "number": 1}}
+	oldAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "foreground_pid": 41001,
+		"agent_session": map[string]any{"kind": "id", "value": oldID},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{oldAgent}, []map[string]any{oldAgent})
+
+	srv := startMultiAppServer(n, &multiCodexThread{id: oldID, name: "delta old", cwd: workDir})
+	n.node.CodexExits().SetTiming(300*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{oldID: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("old thread live in w1:p1", oldID, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+
+	// Codex quickly restarts in the SAME pane w1:p1 with a new PID and no reported session yet.
+	restartedAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "foreground_pid": 42002,
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{restartedAgent}, []map[string]any{restartedAgent})
+
+	// Old thread leaves w1:p1 and gets exit-released; w1:p1 gets a fresh waiting row, NOT oldID.
+	n.until("old thread unsubscribed after quick restart in same pane", func() bool {
+		return srv.unsubCount(oldID) >= 1
+	})
+	n.until("w1:p1 shows waiting row while oldID is offline and unplaced", func() bool {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		oldRow, ok := n.rows[oldID]
+		if !ok || oldRow.PaneID != "" || oldRow.Status != proto.StatusOffline || oldRow.SpaceID != "" {
+			return false
+		}
+		for _, r := range n.rows {
+			if r.PaneID == "w1:p1" && r.AwaitingFirstMessage && r.SessionID != oldID {
+				return true
+			}
+		}
+		return false
+	})
+}

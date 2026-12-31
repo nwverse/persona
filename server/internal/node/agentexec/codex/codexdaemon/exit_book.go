@@ -1,0 +1,401 @@
+package codexdaemon
+
+import (
+	"slices"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultExitGrace is how long a Codex thread absent from live terminal panes
+	// waits before being marked exited and eligible for background unsubscribe.
+	DefaultExitGrace = 5 * time.Second
+	// DefaultUnsubscribeTimeout bounds one background thread/unsubscribe RPC.
+	DefaultUnsubscribeTimeout = 10 * time.Second
+	// DefaultUnsubscribeRetry is the initial backoff after a failed or timed-out unsubscribe.
+	DefaultUnsubscribeRetry = 15 * time.Second
+	// DefaultUnsubscribeRetryMax caps exponential backoff for repeated unsubscribe failures.
+	DefaultUnsubscribeRetryMax = 2 * time.Minute
+)
+
+// LiveThread is the server identity observed for a thread currently running in a live pane.
+type LiveThread struct {
+	serverID string
+	home     string
+}
+
+// NewLiveThread constructs a LiveThread observation.
+func NewLiveThread(serverID, home string) LiveThread {
+	return LiveThread{serverID: serverID, home: home}
+}
+
+// ReleaseTarget describes the current daemon ownership state of an exited thread.
+type ReleaseTarget struct {
+	hasOwner    bool
+	serverID    string
+	generation  string
+	idle        bool
+	serverReady bool
+}
+
+// NewReleaseTarget builds a ReleaseTarget snapshot for PlanRelease.
+func NewReleaseTarget(hasOwner bool, serverID, generation string, idle, serverReady bool) ReleaseTarget {
+	return ReleaseTarget{
+		hasOwner:    hasOwner,
+		serverID:    serverID,
+		generation:  generation,
+		idle:        idle,
+		serverReady: serverReady,
+	}
+}
+
+type exitEntry struct {
+	live         bool
+	missingSince time.Time
+	exited       bool
+	serverID     string
+	home         string
+	releasedGen  string
+	busy         bool
+	fails        int
+	nextRetry    time.Time
+}
+
+// ExitBook tracks pane-observed Codex daemon threads across pane exit grace,
+// remembered-join forgetting, transient phone re-joins, reconnects during grace
+// expiry, and bounded background unsubscribe retries until confirmed unloaded.
+type ExitBook struct {
+	mu           sync.Mutex
+	entries      map[string]*exitEntry
+	grace        time.Duration
+	unsubTimeout time.Duration
+	retryBase    time.Duration
+	retryMax     time.Duration
+	clock        func() time.Time
+}
+
+// NewExitBook creates an ExitBook with default grace, timeout and retry settings.
+func NewExitBook() *ExitBook {
+	return &ExitBook{
+		entries:      map[string]*exitEntry{},
+		grace:        DefaultExitGrace,
+		unsubTimeout: DefaultUnsubscribeTimeout,
+		retryBase:    DefaultUnsubscribeRetry,
+		retryMax:     DefaultUnsubscribeRetryMax,
+		clock:        time.Now,
+	}
+}
+
+// SetTiming overrides grace, unsubscribe timeout, and retry backoff durations (zero keeps default).
+func (b *ExitBook) SetTiming(grace, unsubTimeout, retryBase, retryMax time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if grace > 0 {
+		b.grace = grace
+	}
+	if unsubTimeout > 0 {
+		b.unsubTimeout = unsubTimeout
+	}
+	if retryBase > 0 {
+		b.retryBase = retryBase
+	}
+	if retryMax > 0 {
+		b.retryMax = retryMax
+	}
+}
+
+// SetClock replaces the clock used by Now; nil restores time.Now.
+func (b *ExitBook) SetClock(fn func() time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if fn == nil {
+		b.clock = time.Now
+		return
+	}
+	b.clock = fn
+}
+
+// Now returns the book's current time.
+func (b *ExitBook) Now() time.Time {
+	b.mu.Lock()
+	clock := b.clock
+	b.mu.Unlock()
+	if clock == nil {
+		return time.Now()
+	}
+	return clock()
+}
+
+// UnsubscribeTimeout returns the bounded RPC timeout for background thread/unsubscribe.
+func (b *ExitBook) UnsubscribeTimeout() time.Duration {
+	b.mu.Lock()
+	d := b.unsubTimeout
+	b.mu.Unlock()
+	if d <= 0 {
+		return DefaultUnsubscribeTimeout
+	}
+	return d
+}
+
+// Observe reconciles the set of Codex threads currently running in confirmed
+// live panes at now, returning thread IDs that just crossed the exit grace
+// period and must have any remembered join forgotten immediately.
+func (b *ExitBook) Observe(live map[string]LiveThread, now time.Time, lookup func(id string) (serverID, home string)) []string {
+	var missingNeedLookup []string
+	b.mu.Lock()
+	if b.entries == nil {
+		b.entries = map[string]*exitEntry{}
+	}
+	for id, info := range live {
+		if id == "" {
+			continue
+		}
+		e := b.entries[id]
+		if e == nil {
+			e = &exitEntry{}
+			b.entries[id] = e
+		}
+		e.live = true
+		e.missingSince = time.Time{}
+		e.exited = false
+		e.releasedGen = ""
+		e.fails = 0
+		e.nextRetry = time.Time{}
+		if info.serverID != "" {
+			e.serverID = info.serverID
+		}
+		if info.home != "" {
+			e.home = info.home
+		}
+	}
+	for id, e := range b.entries {
+		if _, ok := live[id]; ok {
+			continue
+		}
+		if e.live {
+			e.live = false
+			e.missingSince = now
+		}
+		if (e.serverID == "" || e.home == "") && lookup != nil {
+			missingNeedLookup = append(missingNeedLookup, id)
+		}
+	}
+	b.mu.Unlock()
+
+	type lookedUp struct {
+		id, serverID, home string
+	}
+	var filled []lookedUp
+	for _, id := range missingNeedLookup {
+		sid, home := lookup(id)
+		if sid != "" || home != "" {
+			filled = append(filled, lookedUp{id: id, serverID: sid, home: home})
+		}
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, f := range filled {
+		if e := b.entries[f.id]; e != nil {
+			if e.serverID == "" && f.serverID != "" {
+				e.serverID = f.serverID
+			}
+			if e.home == "" && f.home != "" {
+				e.home = f.home
+			}
+		}
+	}
+	grace := b.grace
+	if grace <= 0 {
+		grace = DefaultExitGrace
+	}
+	var newlyExited []string
+	for id, e := range b.entries {
+		if e.live || e.exited || e.missingSince.IsZero() {
+			continue
+		}
+		if now.Sub(e.missingSince) >= grace {
+			e.exited = true
+			newlyExited = append(newlyExited, id)
+		}
+	}
+	slices.Sort(newlyExited)
+	return newlyExited
+}
+
+// IsExited reports whether id is currently marked exited (not running in a live pane).
+func (b *ExitBook) IsExited(id string) bool {
+	if b == nil || id == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	return e != nil && e.exited && !e.live
+}
+
+// Tracked reports whether id is currently present in the exit book.
+func (b *ExitBook) Tracked(id string) bool {
+	if b == nil || id == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.entries[id]
+	return ok
+}
+
+// PlanRelease inspects all exited threads (calling inspect outside the lock)
+// and returns the sorted IDs currently due for background thread/unsubscribe.
+// Threads whose app-server is not ready (e.g., reconnecting during grace expiry)
+// are retained rather than dropped.
+func (b *ExitBook) PlanRelease(now time.Time, inspect func(id, serverID, home string) ReleaseTarget) []string {
+	type probe struct {
+		id, serverID, home string
+	}
+	b.mu.Lock()
+	var probes []probe
+	for id, e := range b.entries {
+		if e.exited && !e.live {
+			probes = append(probes, probe{id: id, serverID: e.serverID, home: e.home})
+		}
+	}
+	b.mu.Unlock()
+	if len(probes) == 0 {
+		return nil
+	}
+	results := make([]ReleaseTarget, len(probes))
+	for i, p := range probes {
+		results[i] = inspect(p.id, p.serverID, p.home)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var due []string
+	for i, p := range probes {
+		e := b.entries[p.id]
+		if e == nil || !e.exited || e.live {
+			continue
+		}
+		t := results[i]
+		if t.hasOwner {
+			if t.serverID != "" {
+				e.serverID = t.serverID
+			}
+			if !t.idle {
+				// Active turn (e.g., transient phone message): release again once idle.
+				e.releasedGen = ""
+				continue
+			}
+			if !e.busy && e.releasedGen != t.generation && (e.nextRetry.IsZero() || !now.Before(e.nextRetry)) {
+				due = append(due, p.id)
+			}
+			continue
+		}
+		if !t.serverReady {
+			// Retain tracking across app-server disconnects/reconnects so thread/unsubscribe
+			// still runs once reconnected if the thread remains loaded.
+			e.releasedGen = ""
+			continue
+		}
+		// Confirmed unloaded on a ready server (or no server exists for this home).
+		if !e.busy {
+			delete(b.entries, p.id)
+		}
+	}
+	slices.Sort(due)
+	return due
+}
+
+// StartRelease claims id for one background unsubscribe attempt.
+func (b *ExitBook) StartRelease(id string, now time.Time) bool {
+	if b == nil || id == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	if e == nil || !e.exited || e.live || e.busy {
+		return false
+	}
+	if !e.nextRetry.IsZero() && now.Before(e.nextRetry) {
+		return false
+	}
+	e.busy = true
+	return true
+}
+
+// EndRelease records the outcome of one background unsubscribe attempt.
+func (b *ExitBook) EndRelease(id, generation string, err error, now time.Time) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.entries[id]
+	if e == nil {
+		return
+	}
+	e.busy = false
+	if !e.exited || e.live {
+		return
+	}
+	if err == nil {
+		e.releasedGen = generation
+		e.fails = 0
+		e.nextRetry = time.Time{}
+		return
+	}
+	e.fails++
+	base, maxWait := b.retryBase, b.retryMax
+	if base <= 0 {
+		base = DefaultUnsubscribeRetry
+	}
+	if maxWait <= 0 {
+		maxWait = DefaultUnsubscribeRetryMax
+	}
+	e.nextRetry = now.Add(Backoff(e.fails, base, maxWait, DefaultJitter))
+}
+
+// NoteTransientJoin clears prior release completion for an exited thread when
+// the phone transiently joins it for a new turn, so it releases again once idle.
+func (b *ExitBook) NoteTransientJoin(id string) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e := b.entries[id]; e != nil && e.exited && !e.live {
+		e.releasedGen = ""
+		e.fails = 0
+		e.nextRetry = time.Time{}
+	}
+}
+
+// NoteUnloaded removes an exited thread once a ready app-server refresh confirms
+// the thread is no longer loaded.
+func (b *ExitBook) NoteUnloaded(id string) {
+	if b == nil || id == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e := b.entries[id]; e != nil && e.exited && !e.live {
+		delete(b.entries, id)
+	}
+}
+
+// EvaluateServerReadiness checks whether the app-server(s) relevant to
+// (serverID, home) are currently ready. When serverID is known, readiness
+// requires that exact server to be ready; otherwise every configured or active
+// server for home must be ready.
+func EvaluateServerReadiness(serverID, home string, readyByID map[string]bool, serverHomes map[string]string) bool {
+	if serverID != "" {
+		return readyByID[serverID]
+	}
+	for id, h := range serverHomes {
+		if (home == "" || h == home) && !readyByID[id] {
+			return false
+		}
+	}
+	return true
+}

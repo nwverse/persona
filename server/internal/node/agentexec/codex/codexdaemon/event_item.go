@@ -34,3 +34,22 @@ func (it *remoteEventItem) UnmarshalJSON(raw []byte) error {
 	}
 	return nil
 }
+
+// EventTurnMatches reports whether an item event's turnId belongs to the
+// thread's active turn (or is empty). Late notifications from an already-ended
+// turn or a different active turn return false.
+func EventTurnMatches(eventTurn, activeTurn, endedTurn string) bool {
+	if eventTurn == "" {
+		return true
+	}
+	if activeTurn != "" {
+		return eventTurn == activeTurn
+	}
+	return eventTurn != endedTurn
+}
+
+// ItemClearsLiveText reports whether a non-message Codex turn item boundary
+// supersedes any previously completed live reply text for the current turn.
+func ItemClearsLiveText(itemType string) bool {
+	return itemType != "" && itemType != "agentMessage" && itemType != "plan" && itemType != "subAgentActivity"
+}
