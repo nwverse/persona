@@ -1,4 +1,4 @@
-package node
+package doctor
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -29,28 +30,23 @@ import (
 // `node doctor` reports it, and `node doctor --fix` writes it and loads the agent again (#5944, docs/server/server.md
 // "Persistent node").
 
-const (
-	launchdCheck = "launchd-process-type"
-	// launchdReloaded is the name --fix reports (DoctorReport.Fixed) when it loaded the agent again; launchdCheck there
-	// means it rewrote the plist.
-	launchdReloaded    = "launchd-reload"
-	processInteractive = "Interactive"
-)
+// processInteractive is the ProcessType that lifts launchd's default limits.
+const processInteractive = "Interactive"
 
 // legacyPlistNodeLabels are the file-backed LaunchAgent labels under ~/Library/LaunchAgents/.
-var legacyPlistNodeLabels = []string{doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel}
+var legacyPlistNodeLabels = []string{NodeLaunchdLabel, LegacyNodeLaunchdLabel}
 
 // NodeLaunchAgentPath is where the resident node's launchd agent called label is described.
 func NodeLaunchAgentPath(home, label string) string {
 	return filepath.Join(home, "Library", "LaunchAgents", label+".plist")
 }
 
-// launchdProgram is the program of the launchd agent called label (a process's XPC_SERVICE_NAME, which what the agent
+// LaunchdProgram is the program of the launchd agent called label (a process's XPC_SERVICE_NAME, which what the agent
 // starts inherits), as its plist in home's LaunchAgents names it: Program, else the first of ProgramArguments. TCC
 // holds what an agent starts to the agent's program for its privacy permissions, so the node of the hub's computer,
 // which the built-in manager's agent starts, reads with that program's (persona-manager on a new install). "" when
 // there is no such plist or it names no program.
-func launchdProgram(home, label string) string {
+func LaunchdProgram(home, label string) string {
 	if home == "" || label == "" || strings.ContainsAny(label, "/\\") {
 		return ""
 	}
@@ -107,8 +103,8 @@ func launchdDomain() string { return "gui/" + strconv.Itoa(os.Getuid()) }
 // today's, which is what a new install writes.
 func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 	launchctl func(context.Context, ...string) (string, error)) string {
-	if doctor.IsSMAppServiceNodeLabel(self) {
-		return doctor.SMAppServiceNodeLaunchdLabel
+	if IsSMAppServiceNodeLabel(self) {
+		return SMAppServiceNodeLaunchdLabel
 	}
 	var present []string
 	for _, label := range legacyPlistNodeLabels {
@@ -122,11 +118,11 @@ func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 		return present[0]
 	case len(present) == 0:
 		if launchctl != nil {
-			if _, err := launchctl(ctx, "print", domain+"/"+doctor.SMAppServiceNodeLaunchdLabel); err == nil {
-				return doctor.SMAppServiceNodeLaunchdLabel
+			if _, err := launchctl(ctx, "print", domain+"/"+SMAppServiceNodeLaunchdLabel); err == nil {
+				return SMAppServiceNodeLaunchdLabel
 			}
 		}
-		return doctor.NodeLaunchdLabel
+		return NodeLaunchdLabel
 	case slices.Contains(present, self):
 		return self
 	}
@@ -141,15 +137,40 @@ func pickNodeLaunchdLabel(ctx context.Context, home, domain, self string,
 			return loaded[0]
 		}
 		if len(loaded) == 0 {
-			if _, err := launchctl(ctx, "print", domain+"/"+doctor.SMAppServiceNodeLaunchdLabel); err == nil {
-				return doctor.SMAppServiceNodeLaunchdLabel
+			if _, err := launchctl(ctx, "print", domain+"/"+SMAppServiceNodeLaunchdLabel); err == nil {
+				return SMAppServiceNodeLaunchdLabel
 			}
 		}
 	}
-	return doctor.NodeLaunchdLabel
+	return NodeLaunchdLabel
 }
 
-// runLaunchctl is DoctorOptions.Launchctl on a Mac.
+// UseLaunchd points opts at the resident node's LaunchAgent and the obsolete standalone Antigravity ones in home. Only
+// a Mac has them.
+func UseLaunchd(opts *Options, home string) {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	opts.LegacyAgyLaunchAgentsDir = filepath.Join(home, "Library", "LaunchAgents")
+	// launchctl is asked only when both labels have a plist; bounded, as everything else here.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	useLaunchAgent(ctx, opts, home, launchdDomain(), os.Getenv("XPC_SERVICE_NAME"), runLaunchctl)
+}
+
+// useLaunchAgent points the check at the agent pickNodeLaunchdLabel picks in domain, asking launchctl.
+func useLaunchAgent(ctx context.Context, opts *Options, home, domain, self string,
+	launchctl func(context.Context, ...string) (string, error)) {
+	label := pickNodeLaunchdLabel(ctx, home, domain, self, launchctl)
+	opts.LaunchdTarget, opts.Launchctl = domain+"/"+label, launchctl
+	if IsSMAppServiceNodeLabel(label) {
+		opts.LaunchAgent = label
+		return
+	}
+	opts.LaunchAgent = NodeLaunchAgentPath(home, label)
+}
+
+// runLaunchctl is Options.Launchctl on a Mac.
 func runLaunchctl(ctx context.Context, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -172,9 +193,9 @@ type launchAgent struct {
 
 var spawnTypeLine = lazyre.New(`(?m)^\s*spawn type = ([A-Za-z]+)`)
 
-func inspectLaunchAgent(ctx context.Context, opts DoctorOptions) launchAgent {
+func inspectLaunchAgent(ctx context.Context, opts Options) launchAgent {
 	var a launchAgent
-	if doctor.IsSMAppServiceNodeLabel(opts.LaunchAgent) || strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.SMAppServiceNodeLaunchdLabel) {
+	if IsSMAppServiceNodeLabel(opts.LaunchAgent) || strings.HasSuffix(opts.LaunchdTarget, "/"+SMAppServiceNodeLaunchdLabel) {
 		a.bundleManaged = true
 		a.exists = true
 		a.processType = processInteractive
@@ -225,21 +246,15 @@ func (a launchAgent) staleLoad() bool {
 }
 
 const (
-	launchdFixHintKey       = "node-doctor.launchd_fix_hint"
-	launchdFixHintInsideKey = "node-doctor.launchd_fix_hint_inside"
-
-	// Legacy test and display callers compare these default strings. Keep them as constants: translating them here
-	// would load every zh-Hans catalog during package initialization, before nodecmd knows whether it needs a report.
-	launchdFixHint = "在这台 Mac 上运行 personad node doctor --fix：写上 ProcessType=Interactive 并重新加载（常驻 node 会重启，进行中的助手对话会中断）"
-	// launchdFixHintInside is the hint inside the node (the web page's self-check, a claude the node started): the
+	launchdFixHintKey = "node-doctor.launchd_fix_hint"
+	// launchdFixHintInsideKey is the hint inside the node (the web page's self-check, a claude the node started): the
 	// same command, from a terminal of the Mac's own.
-	launchdFixHintInside = "在这台 Mac 的终端里运行 personad node doctor --fix（在 Persona 后台服务启动的进程里运行不行：重新加载会把这个服务自己停掉）：" +
-		"写上 ProcessType=Interactive 并重新加载（Persona 后台服务会重启，进行中的助手对话会中断）"
+	launchdFixHintInsideKey = "node-doctor.launchd_fix_hint_inside"
 )
 
-// checkLaunchAgent says what a is. Inside the node --fix leaves the agent alone (RunDoctor), so the hint sends the
+// checkLaunchAgent says what a is. Inside the node --fix leaves the agent alone (Run), so the hint sends the
 // user to a terminal, and a --fix there says it did nothing to it.
-func checkLaunchAgent(a launchAgent, opts DoctorOptions) DoctorCheck {
+func checkLaunchAgent(a launchAgent, opts Options) Check {
 	c := checkLaunchAgentFile(a, opts.LaunchAgent, opts.Lang)
 	if opts.InsideNode && c.Hint == i18n.T(opts.Lang, launchdFixHintKey) {
 		c.Hint = i18n.T(opts.Lang, launchdFixHintInsideKey)
@@ -250,15 +265,15 @@ func checkLaunchAgent(a launchAgent, opts DoctorOptions) DoctorCheck {
 	return c
 }
 
-func checkLaunchAgentFile(a launchAgent, path string, lang i18n.Lang) DoctorCheck {
-	c := DoctorCheck{Name: launchdCheck, Items: []string{}}
+func checkLaunchAgentFile(a launchAgent, path string, lang i18n.Lang) Check {
+	c := Check{Name: launchdCheckName, Items: []string{}}
 	switch {
 	case a.bundleManaged:
 		if a.staleLoad() {
 			c.Status = DoctorWarn
 			c.Detail = i18n.T(lang, "node-doctor.launchd_smappservice_stale", i18n.Args{"spawn": a.spawnType})
 			c.Hint = i18n.T(lang, "node-doctor.launchd_smappservice_hint")
-			c.Items = []string{doctor.SMAppServiceNodeLaunchdLabel}
+			c.Items = []string{SMAppServiceNodeLaunchdLabel}
 			return c
 		}
 		c.Status = DoctorOK
@@ -276,7 +291,7 @@ func checkLaunchAgentFile(a launchAgent, path string, lang i18n.Lang) DoctorChec
 		c.Detail = i18n.T(lang, "node-doctor.launchd_unreadable", i18n.Args{"error": shorten(a.readErr.Error(), 80)})
 	case errors.Is(a.parseErr, errBinaryPlist):
 		c.Status, c.Detail = DoctorWarn, i18n.T(lang, "node-doctor.launchd_binary")
-		c.Hint = i18n.T(lang, "node-doctor.launchd_binary_hint", i18n.Args{"path": shellQuote(path)})
+		c.Hint = i18n.T(lang, "node-doctor.launchd_binary_hint", i18n.Args{"path": osproc.ShellQuote(path)})
 	case a.parseErr != nil:
 		c.Status = DoctorWarn
 		c.Detail = i18n.T(lang, "node-doctor.launchd_invalid", i18n.Args{"error": shorten(a.parseErr.Error(), 80)})
@@ -328,7 +343,7 @@ func wrapDoctorError(lang i18n.Lang, key string, args i18n.Args, cause error) er
 // has the agent loaded, loads it again so that the running node gets it. An agent that is not loaded stays unloaded:
 // launchd reads the new plist at the next login. wrote and reloaded say what it did; a reload that failed is err
 // (wrote stays true when the plist was rewritten before it).
-func fixLaunchAgent(ctx context.Context, opts DoctorOptions, a launchAgent) (wrote, reloaded bool, err error) {
+func fixLaunchAgent(ctx context.Context, opts Options, a launchAgent) (wrote, reloaded bool, err error) {
 	if a.bundleManaged || !a.exists || a.readErr != nil || a.parseErr != nil {
 		return false, false, nil
 	}
@@ -353,25 +368,20 @@ func fixLaunchAgent(ctx context.Context, opts DoctorOptions, a launchAgent) (wro
 	return wrote, reloaded, nil
 }
 
-// nodeRestartWait is how long --fix waits, after loading the agent again, for the restarted node to answer: launchd
-// returns from bootstrap at once, a node publishes its sockets about a second after it starts, and launchd starts one
-// that exited at once again after its ThrottleInterval (10 s in both installers).
-const nodeRestartWait = 15 * time.Second
-
 // restartSockets are the checks of what the resident node serves, which a reload takes away until the new node is up.
-var restartSockets = map[string]func(context.Context, DoctorOptions) DoctorCheck{
-	"node.sock": func(ctx context.Context, o DoctorOptions) DoctorCheck {
-		return doctor.CheckNodeSocketIn(ctx, o.NodeSock, o.Lang)
+var restartSockets = map[string]func(context.Context, Options) Check{
+	"node.sock": func(ctx context.Context, o Options) Check {
+		return checkNodeSocketIn(ctx, o.NodeSock, o.Lang)
 	},
-	"runtime.sock": func(ctx context.Context, o DoctorOptions) DoctorCheck {
-		return doctor.CheckRuntimeSocketIn(ctx, o.RuntimeSock, o.Lang)
+	"runtime.sock": func(ctx context.Context, o Options) Check {
+		return checkRuntimeSocketIn(ctx, o.RuntimeSock, o.Lang)
 	},
 }
 
-// waitForRestart waits, at most opts.RestartWait (nodeRestartWait when 0), for the sockets that answered before the
+// waitForRestart waits, at most opts.RestartWait (defaultRestartWait when 0), for the sockets that answered before the
 // reload (in before) to answer again, so that the report after --fix is about the restarted node rather than the gap
 // before it. It returns the ones that still do not.
-func waitForRestart(ctx context.Context, opts DoctorOptions, before doctor.Report) []string {
+func waitForRestart(ctx context.Context, opts Options, before Report) []string {
 	var want []string
 	for _, c := range before.Checks {
 		if restartSockets[c.Name] != nil && c.Status == DoctorOK {
@@ -380,7 +390,7 @@ func waitForRestart(ctx context.Context, opts DoctorOptions, before doctor.Repor
 	}
 	wait := opts.RestartWait
 	if wait <= 0 {
-		wait = nodeRestartWait
+		wait = defaultRestartWait
 	}
 	ctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -397,29 +407,9 @@ func waitForRestart(ctx context.Context, opts DoctorOptions, before doctor.Repor
 	}
 }
 
-// notBackYet marks the checks of the sockets the reloaded node did not bring back in time (waitForRestart): still
-// failing, but said to be right after a restart, with where the node says why.
-func notBackYet(rep *doctor.Report, names []string, wait time.Duration, logPath string, lang i18n.Lang) {
-	if wait <= 0 {
-		wait = nodeRestartWait
-	}
-	for i := range rep.Checks {
-		c := &rep.Checks[i]
-		if c.Status == DoctorOK || !slices.Contains(names, c.Name) {
-			continue
-		}
-		c.Detail = i18n.T(lang, "node-doctor.launchd_not_back_detail", i18n.Args{"detail": c.Detail, "wait": wait})
-		if logPath == "" {
-			c.Hint = i18n.T(lang, "node-doctor.launchd_not_back_hint")
-		} else {
-			c.Hint = i18n.T(lang, "node-doctor.launchd_not_back_log_hint", i18n.Args{"path": logPath})
-		}
-	}
-}
-
 // reloadLaunchAgent takes the agent out of launchd and loads it again from its plist: kickstart would restart it
 // from the definition launchd already has.
-func reloadLaunchAgent(ctx context.Context, opts DoctorOptions) error {
+func reloadLaunchAgent(ctx context.Context, opts Options) error {
 	target := opts.LaunchdTarget
 	domain := target[:max(strings.LastIndex(target, "/"), 0)]
 	bootOut, bootErr := opts.Launchctl(ctx, "bootout", target)
@@ -447,7 +437,7 @@ func reloadLaunchAgent(ctx context.Context, opts DoctorOptions) error {
 		}
 	}
 	return errors.New(i18n.T(opts.Lang, "node-doctor.launchd_bootstrap_failed", i18n.Args{
-		"detail": last, "domain": domain, "path": shellQuote(opts.LaunchAgent),
+		"detail": last, "domain": domain, "path": osproc.ShellQuote(opts.LaunchAgent),
 	}))
 }
 
@@ -479,87 +469,6 @@ func replaceFile(path string, b []byte) error {
 		os.Remove(tmp)
 	}
 	return err
-}
-
-var errBinaryPlist = errors.New("binary property list")
-
-// plistEntry is one key of an XML property list's top-level dictionary: the element of its value ("string", "true",
-// "dict"...), the text of a simple value, and where the value is in the file.
-type plistEntry struct {
-	elem, text string
-	start, end int64
-}
-
-// plistTop reads an XML property list's top-level dictionary, and where it closes (the offset of its </dict>).
-func plistTop(b []byte) (map[string]plistEntry, int64, error) {
-	if bytes.HasPrefix(b, []byte("bplist")) {
-		return nil, 0, errBinaryPlist
-	}
-	d := xml.NewDecoder(bytes.NewReader(b))
-	for _, name := range []string{"plist", "dict"} {
-		if err := plistEnter(d, name); err != nil {
-			return nil, 0, err
-		}
-	}
-	entries := map[string]plistEntry{}
-	key, haveKey := "", false
-	for {
-		at := d.InputOffset()
-		tok, err := d.Token()
-		if err != nil {
-			return nil, 0, err
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local == "key" {
-				if err := d.DecodeElement(&key, &t); err != nil {
-					return nil, 0, err
-				}
-				haveKey = true
-				continue
-			}
-			if !haveKey {
-				return nil, 0, fmt.Errorf("<%s> without a key", t.Name.Local)
-			}
-			e := plistEntry{elem: t.Name.Local, start: at}
-			switch t.Name.Local {
-			case "dict", "array":
-				err = d.Skip()
-			default:
-				err = d.DecodeElement(&e.text, &t)
-			}
-			if err != nil {
-				return nil, 0, err
-			}
-			e.end = d.InputOffset()
-			entries[key] = e
-			key, haveKey = "", false
-		case xml.EndElement:
-			if t.Name.Local != "dict" || at == d.InputOffset() { // <dict/> closes where it opens: no room for a key
-				return nil, 0, errors.New("empty top-level dictionary")
-			}
-			return entries, at, nil
-		}
-	}
-}
-
-// plistEnter reads up to and including the start of element name, the next element.
-func plistEnter(d *xml.Decoder, name string) error {
-	for {
-		tok, err := d.Token()
-		if err != nil {
-			return err
-		}
-		switch t := tok.(type) {
-		case xml.StartElement:
-			if t.Name.Local != name {
-				return fmt.Errorf("<%s> where <%s> should be", t.Name.Local, name)
-			}
-			return nil
-		case xml.EndElement:
-			return fmt.Errorf("</%s> where <%s> should be", t.Name.Local, name)
-		}
-	}
 }
 
 // withProcessType is the plist b with ProcessType set to Interactive: its value replaced when there is one, a line

@@ -222,3 +222,30 @@ describe("bidirectional transcript virtualization", () => {
     expect(host.querySelector('[data-line="seg0#0"]')).toBeNull();
   });
 });
+
+describe("a row that draws several nodes", () => {
+  it("spaces them like the short-transcript flow instead of letting the cards touch", async () => {
+    const list = rows(3);
+    list[1] = {
+      ...list[1]!,
+      node: (
+        <>
+          <div data-test-card="first">first card</div>
+          <div data-test-card="second">second card</div>
+        </>
+      ),
+    };
+    list[2] = { ...list[2]!, node: null };
+    await draw(list);
+    const multi = host.querySelector<HTMLElement>('[data-virtual-index="1"]')!;
+    expect(multi.querySelectorAll(":scope > [data-test-card]")).toHaveLength(2);
+    // the same `flex flex-col gap-3.5` (TRANSCRIPT_ROW_GAP) that ChatView puts around TranscriptRowsFlow
+    expect(multi.classList.contains("flex")).toBe(true);
+    expect(multi.classList.contains("flex-col")).toBe(true);
+    expect(multi.classList.contains("gap-3.5")).toBe(true);
+    // an empty row stays an empty box, so its height still falls to zero and gives up its gap
+    const empty = host.querySelector<HTMLElement>('[data-virtual-index="2"]')!;
+    expect(empty.childElementCount).toBe(0);
+    expect(empty.className).toBe(multi.className);
+  });
+});

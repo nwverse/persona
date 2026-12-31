@@ -19,6 +19,7 @@ type fact struct {
 	cancelledAt *time.Time
 	phase       assistantwire.TaskPhase
 	supervision string
+	hasWork     bool
 	held        bool
 	heldUntil   time.Time
 }
@@ -30,11 +31,7 @@ func decorate(t *testing.T, sessions []proto.Session, facts []fact, now time.Tim
 
 func decorateDedup(t *testing.T, sessions []proto.Session, facts []fact, now time.Time, dedup map[string]proto.SessionChildren) {
 	t.Helper()
-	convworkapply.DecorateAt(sessions, now, func(yield convworkapply.TodoYield) {
-		for _, f := range facts {
-			yield(f.supervisor, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
-		}
-	}, dedup)
+	convworkapply.DecorateAt(sessions, now, sourceOfFacts(facts), dedup)
 }
 
 func TestDecorateAggregatesEverySourceOnce(t *testing.T) {
@@ -116,6 +113,7 @@ func TestTodoSupervisionAndWaitingPhase(t *testing.T) {
 		needsYou int
 		noWork   bool
 	}{
+		{"unstarted contributes to the origin tally", fact{origin: "c", supervisor: "s"}, 1, 0, false},
 		{"supervision needs user", fact{origin: "c", supervision: "needs_user"}, 0, 1, false},
 		{"held decision excluded", fact{origin: "c", supervision: "needs_user", phase: assistantwire.TaskPhaseWaiting, held: true}, 0, 0, true},
 		{"held decision keeps running agent", fact{origin: "c", supervision: "needs_user", phase: assistantwire.TaskPhaseWorking, held: true}, 1, 0, false},

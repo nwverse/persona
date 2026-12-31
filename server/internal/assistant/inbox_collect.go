@@ -47,7 +47,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		return nil
 	}
 	cfg := s.inboxConfig(ctx)
-	recon := s.entityReconContext(ctx)
+	recon := s.inbox.sources.EntityReconContext(ctx)
 	b.sources.Extends(cfg.Extensions)
 	b.sources.Read(r)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
@@ -55,7 +55,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	var changed []ledger.Ref
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
-		changed = append(changed, s.collectMail(ctx, r.Mail)...)
+		changed = append(changed, b.sources.CollectMail(ctx, r.Mail)...)
 	}
 	for _, src := range r.Sources {
 		if src.ReadError != "" && len(src.Things) == 0 {
@@ -69,7 +69,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	readsChanged := !r.Replay && b.sources.RecordReads(r)
 	now := time.Now()
 	changed = b.sources.Gather(r, changed, now)
-	s.prepareExternalInbox(ctx, changed)
+	b.sources.PrepareExternalInbox(ctx, changed)
 	round := b.sources.Finish(changed, recon, now)
 	changed = round.Changed()
 	failed := b.SaveRound(ctx, changed, round.Silent(), round.Writes(), r.Replay)
@@ -275,7 +275,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	// Follow-ups waiting for a reply in one of these chats look at it now (schedule_wake_on.go); the things go on as they are.
 	s.schedule().NoteWakeOnThings(src)
 	// State reports update their existing events; batches of new messages go to the model, not the list.
-	things, changed := s.applyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
+	things, changed := b.sources.ApplyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
 	things = s.relateBatches(ctx, src, things)
 	var own []connector.InboxThing // a migrated connector's things that keep the inbox's own item shape
 	if src.Migrated {
@@ -296,7 +296,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	s.demoteOwnedPRCIItems(ctx, src.ID, things)
 	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
-		changed = append(changed, s.settleConnector(ctx, src.ID)...)
+		changed = append(changed, b.sources.SettleConnector(ctx, src.ID)...)
 	}
 	return changed
 }
@@ -437,7 +437,7 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, b
 
 func (s *Service) saveSyntheticInbox(ctx context.Context, from string, thing connector.InboxThing) error {
 	s.inbox.SyncRuleVisibility(ctx)
-	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.prepareExternalInbox)
+	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.inbox.sources.PrepareExternalInbox)
 	if err != nil {
 		return err
 	}

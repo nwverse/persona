@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
@@ -29,7 +30,7 @@ import (
 
 const effortAuto = modelpool.EffortAuto
 
-var processArgv = updateProcessArgv
+var processArgv = doctor.ProcessArgv
 
 func claudeCanBypass(pid int) bool { return modelpool.ProcessCanBypass(pid, processArgv) }
 

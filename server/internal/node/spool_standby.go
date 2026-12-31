@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -91,7 +92,7 @@ func (s *standby) serve(ctx context.Context, c net.Conn) {
 			_, _ = r.ReadByte()
 			cancel()
 		}()
-		resp, postWrite, _ := handleBundleSockRequest(ctx, s.reload, req)
+		resp, postWrite, _ := s.reload.bundleUpdate().HandleSock(ctx, req.Kind, req.Input)
 		b, _ := json.Marshal(resp)
 		if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 && postWrite != nil {
 			postWrite()
@@ -125,7 +126,7 @@ func (s *standby) answer(req sockRequest) any {
 	case "hook.decided":
 		return map[string]any{"ok": true, "standby": true}
 	case "ping": // which program and build answer, as a Node's does: persona-link node switch waits for it
-		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load(), "pid": pidPayload()}
+		return map[string]any{"ok": true, "standby": true, "program": residentProgram.Load(), "version": residentVersion.Load(), "pid": os.Getpid()}
 	case "ask":
 		if req.Attempt != "" && s.holding() {
 			return nodeclient.AskReply{Retry: true}

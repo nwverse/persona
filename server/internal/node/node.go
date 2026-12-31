@@ -70,7 +70,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops"
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/inputhelper"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	archiveops "github.com/nwverse/persona/server/internal/node/machineops/local/archive"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -95,7 +95,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -149,15 +148,13 @@ type Node struct {
 	homeSpaceMu sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
 	Version     string
 
-	updater        *nodeupdate.Manager // resident-owned, shared across attach connections
+	updater        *update.Service     // node.update.* owner: this connection's admission, the resident's update manager
 	reload         *ResidentReload     // admission/draining while the attach transport stays available
 	driverRegistry *agentexec.Registry // process-level capability dispatch; injected by nodecmd, defaulted for direct construction
 	adapters       modelAdapters       // the CLIs this node lists models of and runs one request on (model_adapters.go)
 	// catalogProbeTimeout and catalogLookupWait override the Codex gateway catalog timeouts in tests; zero means the default.
 	catalogProbeTimeout time.Duration
 	catalogLookupWait   time.Duration
-	bundleOS            string
-	launchBundleUpdate  func(context.Context, string, string) error
 
 	// dataDirs and workRoots are the cached folder lists owned by machineops.
 	dataDirs  machineops.DataDirs
@@ -231,9 +228,8 @@ type Node struct {
 
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
-	updateSvc                  update.Service // node.update.* owner; its admission is this connection's
-	sessionConfigReady         chan struct{}  // closed once this connection receives its initial session policy
-	assistantConfigReady       chan struct{}  // closed by the first full node.configure
+	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
+	assistantConfigReady       chan struct{} // closed by the first full node.configure
 	// Program is what bin is (nodeproto.ProgramPersonad / ProgramPersonaNode), for node.info; "" says nothing.
 	Program string
 	// Edition is the edition bin was built as (nodeproto.EditionFull when nothing says), for node.info.
@@ -570,10 +566,10 @@ type Node struct {
 	// streams as channels of one session, so they can move between routes without losing a byte. nil: never.
 	links   screenport.Links
 	linksMu sync.Mutex // serialize session admission with module shutdown
-	// inputs: pixel scrolling (#7775, inputhelper.go): on a Mac, each paired 5900 stream is read for the phone's scroll
+	// inputs: pixel scrolling (#7775, machineops/inputhelper): on a Mac, each paired 5900 stream is read for the phone's scroll
 	// records, which go to Persona Input. The RFB record parser is the screen-share module's InputWrap; without it the
 	// streams pass as they come.
-	inputs      *screenInputs
+	inputs      *inputhelper.Streams
 	methodsOnce sync.Once
 	rpcMethods  Methods
 }
@@ -708,7 +704,7 @@ func New(version string, args ...any) (*Node, error) {
 	// construct here. Nil in a build without the module; the switch is applied at each use via screenMedia().
 	n.media = screenport.NewMedia(&nodeScreenHost{n: n})
 	if runtime.GOOS == "darwin" && n.media != nil {
-		n.inputs = &screenInputs{logf: n.logger.Printf, signed: n.media.SignedIn} // Persona Input (#7775)
+		n.inputs = personaInput.Streams(n.logger.Printf, n.media.SignedIn) // Persona Input (#7775)
 	}
 	for _, arg := range args {
 		switch v := arg.(type) {
@@ -731,7 +727,7 @@ func New(version string, args ...any) (*Node, error) {
 			n.logger.Printf("PERSONA_WORK_DIR set, keeping existing non-empty control dir(s) under %s (task-workspaces=%v repos=%v)", dir, legTW, legRepos)
 		}
 	}
-	n.bindUpdateService()
+	n.SetUpdater(nil)
 	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
@@ -853,9 +849,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	// Every outbound line hides values handed to Agent starts (secretenv.go).
 	// Terminal frames have already been scrubbed for both output paths.
 	n.peer.LineFilter = n.scrubRPCLine
-	if n.updater != nil {
-		n.peer.LineWritten = doctor.UpdateResponseWritten(n.updater.ResponseWritten)
-	}
+	n.peer.LineWritten = n.updater.LineWritten()
 	// A manager that knows lanes asks for them after node.info (docs/protocol/protocol.md "Lanes"): pongs and answers
 	// then pass file chunks and updates on the way.
 	n.peer.EnableLanes(nodeproto.ControlLane, nodeproto.BulkLane)
@@ -1201,7 +1195,7 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 
 func (n *Node) handle(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
 	if resident.NeedsSwitchAdmission(method) {
-		done, err := n.updateSvc.Enter()
+		done, err := n.updater.Enter()
 		if err != nil {
 			return nil, err
 		}
@@ -1287,7 +1281,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
 	if strings.HasPrefix(method, "node.update.") {
-		return n.updateSvc.Handle(ctx, method, params)
+		return n.updater.Handle(ctx, method, params)
 	}
 	if method == "task.workspace.capabilities" {
 		return taskworkspace.Capabilities{
@@ -3395,7 +3389,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		Capabilities:       capabilities, // secret_env only from a resident node (secretenv.go)
 		NodeUpdate:         canUpdate,
 		NodeUpdateReason:   updateReason,
-		UpdateManagedBy:    n.updateManagedBy(),
+		UpdateManagedBy:    n.updater.ManagedBy(),
 		UpdateDraining:     n.reload.UpdateDraining(),
 		ModelConfiguration: true,
 		Hostname:           host,

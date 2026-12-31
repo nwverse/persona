@@ -148,7 +148,18 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 	}
 	var conversation string
 	if s.SourceInstanceID != agyRemoteRuntimeID {
-		conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		if h := n.runtimes.ownerOf(s.SessionID); h != nil {
+			if dir := h.agyDataDir(); dir != "" {
+				n.rememberAgyRoot(dir)
+			}
+			if conv, _, ok := n.agyRuntimeConversation(h, s.SessionID); ok {
+				conversation = conv
+			} else if !h.isDaemon() && !h.remoteAgent() {
+				conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+			}
+		} else {
+			conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		}
 	}
 	n.resolveAgyContextIn(s, conversation, pass)
 }

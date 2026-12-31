@@ -100,6 +100,19 @@ func TodoHasActiveAgent(t Todo) bool {
 	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() })
 }
 
+// HasWorkWithoutPhase is the current execution or follow-up evidence on a row that has no runtime phase.
+// Plan IDs and old reviews can outlive their work. starting checks the live launch claim for the to-do.
+func (t *Todo) HasWorkWithoutPhase(starting func(string) bool) bool {
+	if t.Phase != "" || t.DoneAt != nil || t.StartError != "" || t.Supervision == nil || t.Supervision.Supervisor == "" {
+		return false
+	}
+	return TodoHasActiveAgent(*t) || DirectionIdle(t) ||
+		t.WaitingKind != "" && t.WaitingOn != "" ||
+		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == AutoRunning ||
+		t.ExternalRun != nil && (t.ExternalRun.Status == assistantwire.TodoExternalRunStatusRunning || t.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting) ||
+		starting(t.ID)
+}
+
 // TodoObservedPRState finds the latest observed PR status for url on to-do t, matching exact or normalized URLs.
 func TodoObservedPRState(t Todo, url string) (stages.TodoPRStatus, bool) {
 	if f := PrFacts(t, url); f != nil {

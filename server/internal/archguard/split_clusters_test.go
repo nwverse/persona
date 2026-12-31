@@ -200,6 +200,19 @@ var movedClusters = []struct {
 	// Checkpoint rewind (#32176), with the captures and their state (#33387), extracted from checkpoint.go, which stays
 	// as the port and the RPC entries.
 	{"node", "node/checkpointrewind", nil, nil},
+	// The node's self-update and its keepers on a Mac (#33387). The root keeps update.go (it binds the connection's
+	// update.Service) and update_inventory.go (what its owners answer the update read), so those two names are no prefix.
+	// Persona Input: which helper to run, what macOS allows it and the streams' helper processes.
+	{"node", "node/machineops/inputhelper", []string{"inputhelper"}, nil},
+	// The resident's LaunchAgent (picking, checking, rewriting and reloading it) and the complete update read. The root
+	// still declares DoctorOK and DoctorWarn, so the moved names are listed, old spellings included.
+	{"node", "node/machineops/doctor", []string{"launchagent", "update_inventory_codex", "update_inventory_argv"}, []string{
+		"NodeLaunchAgentPath", "LaunchdProgram", "launchdProgram", "UseLaunchd", "withLaunchd", "launchAgent", "inspectLaunchAgent",
+		"checkLaunchAgent", "fixLaunchAgent", "reloadLaunchAgent", "waitForRestart", "pickNodeLaunchdLabel", "runLaunchctl",
+		"plistTop", "withProcessType", "CollectUpdateInventory", "InventoryOwners", "ObserveCodexThreads"}},
+	// The .app bundle a node runs from: its own updater, and the resident's park while that swaps the bundle.
+	{"node", "nodeupdate", []string{"bundle_update"}, []string{"AppBundle", "BundlePark", "BundleUpdate", "appBundleRootForOS",
+		"bundleUpdateLauncher", "handleBundleSockRequest", "randomBundleParkToken"}},
 	// Steering/queue relay behind the owner turn (#33624); steer.go and the assistant turn/segment/TUI files stay root.
 	{"node", "node/steerrest", nil, nil},
 	// Subagent lifecycle (#32111) extracted from the retained subagents.go and assistant_*.go shell.
@@ -237,8 +250,8 @@ var movedClusters = []struct {
 	// (W8-2a-3 #33387): the live-screen dial/observe registry, the Persona Screen helper orchestration and x264 probe,
 	// the RFB pixel-scroll parser and the Phone Screen sessions now live in modules/screen-share/nodescreen behind the
 	// strongly typed node/screenport Media/Status/Host/Input ports. The root keeps screenprobe.go (the shared 5900
-	// probe desktop/CUA still uses), the screenport adapters in modules/all/node and the core Persona Input lifecycle
-	// (inputhelper.go); the exact ".go" basenames do not match the retained screenprobe.go. The automatic export check
+	// probe desktop/CUA still uses) and the screenport adapters in modules/all/node, and the core Persona Input lifecycle
+	// is in node/machineops/inputhelper; the exact ".go" basenames do not match the retained screenprobe.go. The automatic export check
 	// additionally locks the module's Service/Status/WrapInput entry points out of the root.
 	{"node", "modules/screen-share/nodescreen", []string{"screen.go", "screenhelper.go", "screenlogin.go",
 		"screenx264.go", "rfbinput.go", "phonescreen.go"}, nil},

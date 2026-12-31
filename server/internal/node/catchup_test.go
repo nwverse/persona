@@ -146,13 +146,14 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
+	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
 		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
-		logger: log.New(io.Discard, "", 0)}).bindUpdateService()
+		logger: log.New(io.Discard, "", 0)}
+	n.SetUpdater(nil)
 	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
 	// transcript, and would wait out the window (#6428). sendconfirm_test.go sets one.
 	n.claudeTiming = claude.DefaultPaneTiming()
@@ -363,5 +364,35 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	}
 	if n.localTranscripts.Files().Get(id(0)) == nil || n.localTranscripts.Files().Get(id(1)) == nil || n.localTranscripts.Files().Get(id(total-1)) == nil || n.localTranscripts.Files().Get(id(2)) != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
+	}
+}
+
+// swap replaces a package var for the test and restores it on cleanup; many staying node tests share it.
+func swap[T any](t *testing.T, v *T, to T) {
+	t.Helper()
+	old := *v
+	*v = to
+	t.Cleanup(func() { *v = old })
+}
+
+// mustErr fails the test with err when it is non-nil, keeping setup blocks to one call.
+func mustErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(3 * time.Second)
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("never: %s", what)
+		}
 	}
 }

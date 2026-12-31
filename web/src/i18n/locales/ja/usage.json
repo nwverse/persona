@@ -123,6 +123,8 @@
   "composer_pool_with_quota": "残り枠のあるシート {available}/{total}",
   "composer_pool_average": "平均割り当て可能 {percent}",
   "composer_pool_average_left": "平均残り {percent}",
+  "pool_current_readings": "現在の読み取り値：{reading}",
+  "pool_name": "{name} プール",
   "composer_pool_note": "ゲートウェイがリクエストごとにシートを選ぶため、次のシートは事前にわかりません。割合は利用可能なシートの等加重平均です。",
   "composer_pool_unreported": "ゲートウェイはどのシートを使えるかを示していません。ここにあるのは利用枠の読み取り値だけです。",
   "composer_seat_count": "{label}：{count}",

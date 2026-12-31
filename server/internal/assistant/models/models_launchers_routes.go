@@ -828,13 +828,14 @@ func (c *Component) MachineLauncherRoutes() {
 			}
 			return l.DisplayName
 		}
+		machineKeys := c.machineKeysOnce(ctx)
 		for i, l := range shown {
 			shown[i].DisplayName = shownName(l.ConfiguredLauncher)
-			shown[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher)
+			shown[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher, machineKeys)
 		}
 		for i, l := range left {
 			left[i].DisplayName = shownName(l.ConfiguredLauncher)
-			left[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher)
+			left[i].QuotaRoute = c.launcherQuotaRoute(ctx, d.ID, l.Launcher, machineKeys)
 		}
 		if purpose == "" || purpose == "agent.new" {
 			c.populateDefaultPermissionModes(ctx, mid, d.Reachable, shown, stored)
