@@ -212,30 +212,30 @@ it("blocks a review card's Allow from the notification but keeps quick Deny (#44
   await settle();
 });
 
-it("opens the card for Allow when an outward body is incomplete, and keeps Deny quick", () => {
+it("opens the card for Allow on every outward card, complete or not, and keeps Deny quick", () => {
   const missing: Interaction = { ...perm, tool_name: "message_send" };
   const truncated: Interaction = { ...perm, tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
   const blankDraft: Interaction = { ...perm, outward_write: true, editable_text: "   " };
-  for (const ix of [missing, truncated, blankDraft]) {
+  const complete: Interaction = { ...perm, tool_name: "message_send", message_preview: { body: "Ship it" } };
+  for (const ix of [missing, truncated, blankDraft, complete]) {
     expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
     expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
   }
-  const complete: Interaction = { ...perm, tool_name: "message_send", message_preview: { body: "Ship it" } };
   withOutwardConfirmationOff(() => {
-    expect(planClick(note("allow", complete.id), [complete], Date.now())).toEqual({ ix: complete, allow: true, body: allowBody() });
+    expect(planClick(note("allow", complete.id), [complete], Date.now())).toBeUndefined();
+    expect(planClick(note("deny", complete.id), [complete], Date.now())).toEqual({ ix: complete, allow: false, body: denyBody() });
   });
 });
 
-it("opens the card for Allow on incomplete outward bodies even when outward confirmation is explicitly off", () => {
+it("opens the card for Allow on every outward card even when outward confirmation is explicitly off", () => {
   withOutwardConfirmationOff(() => {
     const missing: Interaction = { ...perm, id: "p_missing", tool_name: "message_send" };
     const truncated: Interaction = { ...perm, id: "p_truncated", tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
     const blankDraft: Interaction = { ...perm, id: "p_blank", outward_write: true, editable_text: "   " };
-    for (const ix of [missing, truncated, blankDraft]) {
+    const complete: Interaction = { ...perm, id: "p_complete", tool_name: "message_send", message_preview: { body: "Ship it" } };
+    for (const ix of [missing, truncated, blankDraft, complete]) {
       expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
       expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
     }
-    const complete: Interaction = { ...perm, id: "p_complete", tool_name: "message_send", message_preview: { body: "Ship it" } };
-    expect(planClick(note("allow", complete.id), [complete], Date.now())).toEqual({ ix: complete, allow: true, body: allowBody() });
   });
 });

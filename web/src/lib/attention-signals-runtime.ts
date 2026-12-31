@@ -55,7 +55,7 @@ import { agentKey } from "./pins";
 import { applyPwaBadge, computePwaBadge, hasElectronDesktopBridge, samePwaBadgeState, type PwaBadgeState } from "./pwa-badge";
 import { confirmationEnabled } from "./approval-confirmation";
 import { approvalImpact } from "./approval-impact";
-import { outboundApprovalAllowed } from "./outbound-body";
+import { isOutwardCard, outboundApprovalAllowed } from "./outbound-body";
 import { needsFieldValues, requiresReview } from "./quick-answers";
 import { href, navigate, parse } from "./router";
 import { isMuted } from "./session-actions";
@@ -130,10 +130,11 @@ const ASK_TITLE = {
  *  sounds cover it) and "Always show system notifications" is off (#2451). */
 const unannounced = () => !systemNotifyAllowed({ here: inFront(), other: otherTabInFront() });
 
-/** A permission notification's first action opens the card instead of allowing it when the card needs review or its
- *  outward body is incomplete (U1-V2); Deny stays a quick action. */
+/** A permission notification's first action opens the card instead of allowing it when the card needs review, its
+ *  outward body is incomplete, or it is an outward card at all (a system notification shows only a short summary, so
+ *  every outward card needs the full card before Allow, U1-V2); Deny stays a quick action. */
 function notificationNeedsReview(ix: Interaction): boolean {
-  return requiresReview(ix) || (confirmationEnabled() && !!approvalImpact(ix)) || !outboundApprovalAllowed(ix);
+  return requiresReview(ix) || (confirmationEnabled() && !!approvalImpact(ix)) || isOutwardCard(ix) || !outboundApprovalAllowed(ix);
 }
 
 /** A system notification for the event (Settings › Notifications): only while unannounced says so, and once for all

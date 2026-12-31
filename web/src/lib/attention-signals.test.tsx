@@ -467,6 +467,27 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       }
     });
 
+    it("外发正文完整的授权卡同样把 Allow 变「打开审阅」，保留 Deny 快捷动作", async () => {
+      const key = "persona.confirmOutwardActions";
+      const previous = localStorage.getItem(key);
+      localStorage.setItem(key, "0");
+      setConfirmationEnabled(false);
+      try {
+        const outward = { ...perm, id: "p_outward_complete", tool_name: "message_send", message_preview: { body: "Ship it" } };
+        await show([session("a", "working")]);
+        await show([session("a", "needs_you")], [outward]);
+        await act(async () => {});
+        expect(shown).toHaveLength(1);
+        expect(shown[0]?.ix).toBe(outward.id);
+        expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["open", "deny"]);
+        expect(posted).toEqual([]);
+      } finally {
+        setConfirmationEnabled(previous !== "0");
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    });
+
     it("不能批的会话（approve=false）：不带按钮，照旧弹普通通知", async () => {
       const locked = { ...session("a", "needs_you"), source_kind: "codex_history", capabilities: { approve: false } } as Session;
       await show([{ ...locked, state: "working", status: "working" }]);
