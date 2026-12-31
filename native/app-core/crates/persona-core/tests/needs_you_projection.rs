@@ -184,6 +184,39 @@ fn only_standing_owner_cards_contribute_and_hidden_children_do_not_leak() {
     );
 }
 
+#[test]
+fn display_only_requests_neither_ring_nor_consume_an_independent_dialog() {
+    let mut value = snapshot(
+        json!([{"machine_id":"m", "session_id":"s", "state":"working"}]),
+        json!([
+            {"machine_id":"m", "session_id":"s", "id":"queued", "kind":"question", "answer_delivery":"queued"},
+            {"machine_id":"m", "session_id":"s", "id":"uncertain", "kind":"question", "answer_delivery":"unconfirmed"},
+            {"machine_id":"m", "session_id":"s", "id":"no-source", "kind":"question", "question_source_unavailable":true},
+            {"machine_id":"m", "session_id":"s", "id":"unknown", "kind":"question", "answer_delivery":"future_delivery"},
+            {"machine_id":"m", "session_id":"", "id":"alone", "kind":"question", "answer_delivery":"queued"}
+        ]),
+    );
+    assert_eq!(
+        projected(&value),
+        json!({"rows":[],"badge_rows":[],"badge":0,"header":0})
+    );
+    value["sessions"][0]["state"] = json!("needs_you");
+    let dialog = json!([{"id":"agent:m/s","cards":[]}]);
+    assert_eq!(
+        projected(&value),
+        json!({"rows":dialog,"badge_rows":dialog,"badge":1,"header":1})
+    );
+    for delivery in ["", "input_draft", "dialog_open", "codex_answer_gone"] {
+        value["interactions"][0]["answer_delivery"] = json!(delivery);
+        let rows = json!([{"id":"agent:m/s","cards":["queued"]}]);
+        assert_eq!(
+            projected(&value),
+            json!({"rows":rows,"badge_rows":rows,"badge":1,"header":1}),
+            "{delivery}"
+        );
+    }
+}
+
 // Compare every combination of two sessions' dialogs, card ownership and row policies with
 // the independent five-phase view. That fallback works per machine, so generate local folds only.
 #[test]
@@ -273,6 +306,14 @@ fn malformed_snapshots_are_not_empty_counts() {
         snapshot(
             json!([]),
             json!([{"id":"x","kind":"question","machine_id":"m","session_id":"","delegating":1}]),
+        ),
+        snapshot(
+            json!([]),
+            json!([{"id":"x","kind":"question","machine_id":"m","session_id":"","answer_delivery":true}]),
+        ),
+        snapshot(
+            json!([]),
+            json!([{"id":"x","kind":"question","machine_id":"m","session_id":"","question_source_unavailable":"false"}]),
         ),
     ] {
         if let Ok(input) = serde_json::from_value::<Input>(value.clone()) {

@@ -111,6 +111,21 @@ impl Session {
     }
 }
 
+// Match proto.AnswerDelivery.AfterAttempt: an unknown delivery is uncertain, never a fresh request.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnswerDelivery {
+    #[serde(rename = "")]
+    Open,
+    Queued,
+    Unconfirmed,
+    InputDraft,
+    DialogOpen,
+    CodexAnswerGone,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Deserialize)]
 struct Card {
     id: InteractionID,
@@ -121,6 +136,21 @@ struct Card {
     mirror_of: Option<InteractionID>,
     #[serde(default)]
     delegating: bool,
+    #[serde(default)]
+    question_source_unavailable: bool,
+    answer_delivery: Option<AnswerDelivery>,
+}
+
+impl Card {
+    // fleetcountadapt.Card drops display copies before recording a card on its asking session.
+    fn display_copy(&self) -> bool {
+        self.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
+            || self.question_source_unavailable
+            || matches!(
+                self.answer_delivery,
+                Some(AnswerDelivery::Queued | AnswerDelivery::Unconfirmed | AnswerDelivery::Unknown)
+            )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -227,7 +257,7 @@ pub fn project(input: &Input) -> Result<Projection, &'static str> {
         {
             return Err("invalid or duplicate interaction");
         }
-        if card.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty()) {
+        if card.display_copy() {
             continue;
         }
         let owner = CardOwner::of(&card.kind, card.delegating);

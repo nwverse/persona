@@ -64,9 +64,11 @@ host A/B distributions, and the original emulator / device go/no-go evidence rem
 
 `persona_core::needs_you::project` takes one manager's complete `{sessions, interactions, mutes, quiet}` snapshot.
 It projects the [Agents fixtures](../../spec/fixtures/needs-you/README.md), not the separate U8 request/event model.
-Cards and terminal waits fold under their listed ancestor, including side chats. A supervisor's card suppresses the
-asking session's dialog, not another session's wait on the same row. `rows` keeps muted, quiet and held-question
-rows. `badge_rows` is the counted subset in the same order; its length is both `badge` and `header` (also the filter).
+Cards and terminal waits fold under their listed ancestor, including side chats. Muting applies to that ancestor,
+not to each card before folding. Mirrors, unavailable question sources and queued or unconfirmed answers are display
+copies, not pending asks. A supervisor's card suppresses the asking session's dialog, not another session's wait on
+the same row. `rows` keeps muted, quiet and held-question rows. `badge_rows` is the counted subset in the same
+order; its length is both `badge` and `header` (also the filter).
 [The counts sample](../../spec/fixtures/counts/view_samples.json) supplies `bot_homes`, a subset of `badge` omitted
 when zero. The Rust, C11, host JNI and ArkTS replays compare complete results without applying `known_differences`.
 

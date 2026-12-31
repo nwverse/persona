@@ -9,26 +9,44 @@ export class AgentAttentionCard {
   readonly session: string;
   readonly kind: string;
   readonly held: boolean;
+  readonly hiddenByDirectory: boolean;
+  readonly muted: boolean;
   readonly hidden: boolean;
   readonly createdAt: string;
   readonly mirrorOf: string;
+  readonly questionSourceUnavailable: boolean;
+  readonly answerDelivery: string;
   readonly contextView?: Record<string, Object>;
   readonly contextQuestion: string;
   readonly contextCreatedAt: number;
 
-  constructor(id: string, machine: string, session: string, kind: string, held: boolean, hidden: boolean,
-    createdAt: string, mirrorOf: string, contextView?: Record<string, Object>, contextQuestion: string = '') {
+  constructor(id: string, machine: string, session: string, card: Record<string, Object>, envelope: Record<string, Object>) {
     this.id = id;
     this.machine = machine;
     this.session = session;
-    this.kind = kind;
-    this.held = held;
-    this.hidden = hidden;
-    this.createdAt = createdAt;
-    this.mirrorOf = mirrorOf;
-    this.contextView = contextView;
-    this.contextQuestion = contextQuestion;
-    this.contextCreatedAt = contextView ? Date.parse(createdAt) || 0 : 0;
+    this.kind = Wire.text(card, 'kind') || Wire.text(envelope, 'kind');
+    this.held = Wire.bool(card, 'delegating') || Wire.bool(envelope, 'delegating');
+    this.hiddenByDirectory = Wire.bool(card, 'hidden_by_directory') || Wire.bool(envelope, 'hidden_by_directory');
+    this.muted = Wire.bool(card, 'muted') || Wire.bool(envelope, 'muted');
+    this.hidden = this.hiddenByDirectory || this.muted;
+    this.createdAt = Wire.text(card, 'created_at');
+    this.mirrorOf = Wire.text(card, 'mirror_of') || Wire.text(envelope, 'mirror_of');
+    this.questionSourceUnavailable = Wire.bool(card, 'question_source_unavailable') || Wire.bool(envelope, 'question_source_unavailable');
+    this.answerDelivery = Wire.text(card, 'answer_delivery') || Wire.text(envelope, 'answer_delivery');
+    const expires = Date.parse(Wire.text(card, 'expires_at'));
+    const context = this.kind === 'question' && Wire.text(card, 'tool_name') === 'ask_user' && !this.held && !this.hidden &&
+      !Wire.bool(card, 'private') && !this.mirrorOf &&
+      (!Number.isFinite(expires) || expires <= 0 || expires > Date.now()) ? Wire.object(card, 'context_view') : undefined;
+    const fallback = context ? Wire.text(context, 'fallback') : '';
+    if (context && fallback.length <= 4000 && fallback.trim() && Array.from(fallback).length <= 2000) {
+      const question = Wire.rows(card, 'questions')[0];
+      this.contextView = context;
+      this.contextQuestion = question ? Wire.text(question, 'question') : '';
+      this.contextCreatedAt = Date.parse(this.createdAt) || 0;
+    } else {
+      this.contextQuestion = '';
+      this.contextCreatedAt = 0;
+    }
   }
 }
 
@@ -49,23 +67,7 @@ export function agentAttentionCards(input: Record<string, Object>[], manager: st
       ['resolved', 'closed', 'expired', 'dismissed', 'cancelled'].includes(status)) continue;
 
     seen.add(key);
-    const kind = Wire.text(card, 'kind') || Wire.text(envelope, 'kind');
-    // Neither a supervised card nor a question the assistant is answering should ring the Agents badge.
-    const held = Wire.bool(card, 'delegating') || Wire.bool(envelope, 'delegating');
-    const hidden = Wire.bool(card, 'hidden_by_directory') || Wire.bool(envelope, 'hidden_by_directory') ||
-      Wire.bool(card, 'muted') || Wire.bool(envelope, 'muted');
-    const createdAt = Wire.text(card, 'created_at');
-    const mirrorOf = Wire.text(card, 'mirror_of');
-    const expires = Date.parse(Wire.text(card, 'expires_at'));
-    const context = kind === 'question' && Wire.text(card, 'tool_name') === 'ask_user' && !held && !hidden &&
-      !Wire.bool(card, 'private') && !mirrorOf &&
-      (!Number.isFinite(expires) || expires <= 0 || expires > Date.now()) ? Wire.object(card, 'context_view') : undefined;
-    const fallback = context ? Wire.text(context, 'fallback') : '';
-    if (context && fallback.length <= 4000 && fallback.trim() && Array.from(fallback).length <= 2000) {
-      const question = Wire.rows(card, 'questions')[0];
-      result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden, createdAt, mirrorOf, context,
-        question ? Wire.text(question, 'question') : ''));
-    } else result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden, createdAt, mirrorOf));
+    result.push(new AgentAttentionCard(id, machine, session, card, envelope));
   }
   return result;
 }
@@ -141,6 +143,8 @@ function needsYouCard(card: AgentAttentionCard): Record<string, Object> {
     'kind': card.kind, 'delegating': card.held };
   if (card.createdAt) pending['created_at'] = card.createdAt;
   if (card.mirrorOf) pending['mirror_of'] = card.mirrorOf;
+  if (card.questionSourceUnavailable) pending['question_source_unavailable'] = true;
+  if (card.answerDelivery) pending['answer_delivery'] = card.answerDelivery;
   return pending;
 }
 
@@ -151,12 +155,21 @@ function coreBadge(sessions: ResourceRow[], cards: AgentAttentionCard[], quiet: 
   if (!hook || sessions.length + cards.length + quiet.size > MAX_BADGE_PROJECTION_RECORDS ||
     sessions.some((row: ResourceRow): boolean => rowView(row) !== undefined)) return undefined;
   try {
-    const mutedKeys = sessions.filter((row: ResourceRow): boolean => muted(row, row.badgeFields().space))
-      .map((row: ResourceRow): string => sessionKey(row.machine, row.session || row.id));
-    const mutes: Record<string, Object> = { 'sessions': mutedKeys, 'spaces': new Array<string>(), 'allowed': new Array<string>() };
+    const mutedKeys = new Set<string>();
+    for (const row of sessions) {
+      if (muted(row, row.badgeFields().space)) mutedKeys.add(sessionKey(row.machine, row.session || row.id));
+    }
+    const interactions: Record<string, Object>[] = [];
+    for (const card of cards) {
+      if (card.hiddenByDirectory) continue;
+      // The hub stamps the asker's mute, not the folded row's. Rust needs even a muted child's
+      // card to distinguish a held request from a terminal wait on its unmuted parent.
+      if (card.muted && card.session) mutedKeys.add(sessionKey(card.machine, card.session));
+      interactions.push(needsYouCard(card));
+    }
+    const mutes: Record<string, Object> = { 'sessions': Array.from(mutedKeys), 'spaces': new Array<string>(), 'allowed': new Array<string>() };
     const input: Record<string, Object> = {
-      'sessions': sessions.map(needsYouSession), 'quiet': Array.from(quiet), 'mutes': mutes,
-      'interactions': cards.filter((card: AgentAttentionCard): boolean => !card.hidden).map(needsYouCard)
+      'sessions': sessions.map(needsYouSession), 'quiet': Array.from(quiet), 'mutes': mutes, 'interactions': interactions
     };
     const result = Wire.parse(hook(JSON.stringify(input)));
     const count = Wire.number(result, 'badge', -1);

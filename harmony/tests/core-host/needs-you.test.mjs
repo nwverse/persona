@@ -98,6 +98,71 @@ function tally({ sessions, interactions, mutes, quiet }, authoritative = true) {
     agentAttentionCards(interactions, 'owner'), 'group', 'owner', muted, authoritative);
 }
 
+test('HarmonyOS: muted askers still explain their wait under a different, unmuted host', t => {
+  t.after(resetNativeCoreProjections);
+  registerNativeCoreProjections();
+  let projected;
+  registerCoreProjections({ coreProjectNeedsYou: raw => {
+    projected = JSON.parse(hostNeedsYou(raw));
+    return JSON.stringify(projected);
+  } });
+  const input = structuredClone(cases.find(c => c.name === 'a_childs_card_counts_under_its_parent').input);
+  const [parent, child] = input.sessions;
+  child.folded_under_machine_id = parent.machine_id;
+  child.machine_id = 'other';
+  const card = input.interactions[0];
+  card.machine_id = child.machine_id;
+  card.folded_under_machine_id = parent.machine_id;
+  card.muted = true;
+  card.delegating = true;
+  input.mutes.sessions = ['other/worker'];
+  const rows = [{ id: 'agent:studio/lead', cards: ['ix-child'] }];
+  for (const kind of ['question', 'screen', 'permission']) {
+    card.kind = kind;
+    projected = undefined;
+    assert.equal(tally(input).count, 0, kind);
+    assert.deepEqual(projected, { rows: kind === 'question' ? rows : [], badge_rows: [], badge: 0, header: 0 });
+  }
+  card.delegating = false;
+  assert.equal(tally(input).count, 1, 'only the host mute decides whether a folded owner card counts');
+  assert.deepEqual(projected.badge_rows, rows);
+  input.mutes.sessions.push('studio/lead');
+  assert.equal(tally(input).count, 0);
+  assert.deepEqual(projected.rows, rows);
+  // Widgets may not have a local mute callback. A hub-stamped root is still listed, but silent.
+  const direct = structuredClone(cases[4].input);
+  direct.interactions[0].muted = true;
+  assert.equal(tally(direct).count, 0);
+  assert.deepEqual(projected.rows, cases[4].expected.rows);
+  direct.interactions[0].hidden_by_directory = true;
+  assert.equal(tally(direct).count, 0);
+  assert.deepEqual(projected.rows, []);
+});
+
+test('HarmonyOS: display copies carry their delivery state without contributing a card', t => {
+  t.after(resetNativeCoreProjections);
+  registerNativeCoreProjections();
+  let projected;
+  registerCoreProjections({ coreProjectNeedsYou: raw => {
+    projected = JSON.parse(hostNeedsYou(raw));
+    return JSON.stringify(projected);
+  } });
+  const input = structuredClone(cases[4].input);
+  const card = { ...input.interactions[0], kind: 'question' };
+  for (const state of [{ question_source_unavailable: true }, { answer_delivery: 'queued' },
+    { answer_delivery: 'unconfirmed' }, { answer_delivery: 'future_delivery' }]) {
+    for (const interaction of [{ ...card, ...state }, { ...state, interaction: card }]) {
+      input.interactions = [interaction];
+      projected = undefined;
+      assert.equal(tally(input).count, 0);
+      assert.deepEqual(projected, { rows: [], badge_rows: [], badge: 0, header: 0 });
+    }
+  }
+  input.interactions = [{ ...card, answer_delivery: 'queued' }, { ...card, id: 'open', answer_delivery: 'dialog_open' }];
+  assert.equal(tally(input).count, 1);
+  assert.deepEqual(projected.badge_rows, [{ id: 'agent:studio/s1', cards: ['open'] }]);
+});
+
 test('HarmonyOS: registered old-hub badge reaches Rust, never overrides sent views, and falls back safely', t => {
   t.after(resetNativeCoreProjections);
   let fallbacks = 0;
