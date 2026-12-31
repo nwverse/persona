@@ -23,18 +23,20 @@ import (
 
 // Service is the single owner of artifact runtime state and decisions.
 type Service struct {
-	Host
+	host
 	artifacts runtimeState
 }
 
 // Host exposes only the root-hub facts and shell operations artifact decisions need.
-type Host interface {
-	ConfigView() *ConfigView
+type Host = host
+
+type host interface {
+	ConfigView() ConfigView
 	SettingsStore() SettingsStore
 	HubID() string
 	Mesh() Mesh
 	RequestLang(r *http.Request) i18n.Lang
-	Principal(r *http.Request) PrincipalView
+	Principal(r *http.Request) Principal
 	ForwardedLocal(r *http.Request) bool
 	IsForwarded(r *http.Request) bool
 	StripPeerHeaders(r *http.Request)
@@ -82,49 +84,68 @@ type Mesh interface {
 // LocalizedPayload builds one language's notification payload.
 type LocalizedPayload func(i18n.Lang) map[string]any
 
-// PrincipalView is the verified interactive principal facts artifact admission needs.
-type PrincipalView struct {
-	OK         bool
-	Registered bool
-	ID         string
-	Role       string
-	PairHash   string
-	Extension  string
-	Machine    string
+// Principal is the verified interactive principal facts artifact admission needs.
+type Principal struct {
+	ok         bool
+	registered bool
+	id         string
+	role       string
+	pairHash   string
+	extension  string
+	machine    string
+}
+
+// NewPrincipal constructs a verified principal view.
+func NewPrincipal(ok, registered bool, id, role, pairHash, extension, machine string) Principal {
+	return Principal{ok: ok, registered: registered, id: id, role: role, pairHash: pairHash, extension: extension, machine: machine}
 }
 
 // ConfigView is the root configuration surface artifacts reads.
-type ConfigView struct {
-	Artifacts     *ArtifactsConfig
-	Dir           string
-	PublicURL     string
-	Public        PublicConfigView
-	Sharing       *SharingConfigView
-	Preview       PreviewConfigView
-	SandboxOrigin string
-	CertFile      string
-	KeyFile       string
-	Security      SecurityConfigView
+type ConfigView interface {
+	Artifacts() *ArtifactsConfig
+	Dir() string
+	PublicURL() string
+	PublicTLSListen() string
+	PublicAdvertise() []string
+	PublicLinkAdvertise() []string
+	SharingOrigin() string
+	PreviewDomain() string
+	PreviewAllowedAncestors() []string
+	SandboxOrigin() string
+	PrivateNetworkOnly() bool
+	CertFile() string
+	KeyFile() string
 }
 
-type PublicConfigView struct {
-	TLSListen     string
-	Advertise     []string
-	LinkAdvertise []string
+type configView struct {
+	artifacts           *ArtifactsConfig
+	dir                 string
+	publicURL           string
+	publicTLSListen     string
+	publicAdvertise     []string
+	publicLinkAdvertise []string
+	sharingOrigin       string
+	previewDomain       string
+	previewAllowed      []string
+	sandboxOrigin       string
+	privateNetworkOnly  bool
+	certFile            string
+	keyFile             string
 }
 
-type SharingConfigView struct {
-	PublicOrigin string
-}
-
-type PreviewConfigView struct {
-	Domain           string
-	AllowedAncestors []string
-}
-
-type SecurityConfigView struct {
-	PrivateNetworkOnly bool
-}
+func (v *configView) Artifacts() *ArtifactsConfig       { return v.artifacts }
+func (v *configView) Dir() string                       { return v.dir }
+func (v *configView) PublicURL() string                 { return v.publicURL }
+func (v *configView) PublicTLSListen() string           { return v.publicTLSListen }
+func (v *configView) PublicAdvertise() []string         { return v.publicAdvertise }
+func (v *configView) PublicLinkAdvertise() []string     { return v.publicLinkAdvertise }
+func (v *configView) SharingOrigin() string             { return v.sharingOrigin }
+func (v *configView) PreviewDomain() string             { return v.previewDomain }
+func (v *configView) PreviewAllowedAncestors() []string { return v.previewAllowed }
+func (v *configView) SandboxOrigin() string             { return v.sandboxOrigin }
+func (v *configView) PrivateNetworkOnly() bool          { return v.privateNetworkOnly }
+func (v *configView) CertFile() string                  { return v.certFile }
+func (v *configView) KeyFile() string                   { return v.keyFile }
 
 // SettingsStore is the settings-table subset artifacts uses.
 type SettingsStore interface {
@@ -150,7 +171,7 @@ type runtimeState struct {
 
 // New constructs the artifact service with its root-host ports.
 func New(host Host) *Service {
-	return &Service{Host: host}
+	return &Service{host: host}
 }
 
 var _ artifactMaintenanceStore = (*db.DB)(nil)
@@ -260,10 +281,10 @@ func (h *Service) CardResolved(managerID string, ix proto.Interaction, createdAt
 
 func (h *Service) RefreshCertificate() error {
 	view := h.ConfigView()
-	if view == nil || view.Artifacts == nil {
+	if view == nil || view.Artifacts() == nil {
 		return nil
 	}
-	a := view.Artifacts
+	a := view.Artifacts()
 	if a.CertFile == "" && a.KeyFile == "" {
 		return nil
 	}

@@ -379,7 +379,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	if err := cfg.checkPrivateNetworkOnly(); err != nil {
 		return err // before anything starts that could reach past the private network
 	}
-	if err := artifactowner.ValidateConfig(cfg.Artifacts, *artifactHost{h: h}.ConfigView()); err != nil {
+	if err := artifactowner.ValidateConfig(cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
 	h.upd = newUpdater(h)

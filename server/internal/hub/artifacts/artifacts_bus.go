@@ -399,8 +399,8 @@ func (h *Service) handleArtifactsConfig() (assistantwire.ArtifactBusConfig, erro
 	return assistantwire.ArtifactBusConfig{
 		Enabled:         true,
 		PublicOrigin:    origin,
-		Mode:            h.ConfigView().Artifacts.effectiveMode(),
-		DefaultNetwork:  h.ConfigView().Artifacts.effectiveDefaultNetwork(),
+		Mode:            h.ConfigView().Artifacts().effectiveMode(),
+		DefaultNetwork:  h.ConfigView().Artifacts().effectiveDefaultNetwork(),
 		DefaultExpiry:   7,
 		MaxSiteBytes:    limits.MaxSiteBytes,
 		MaxFileBytes:    limits.MaxFileBytes,

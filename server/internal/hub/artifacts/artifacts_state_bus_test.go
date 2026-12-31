@@ -39,7 +39,7 @@ func TestArtifactsStateBusScopeLimitsTruncationAndPublicConfirmGate(t *testing.T
 	h.public.mu.Lock()
 	h.public.id = "hub-" + randomHex(6)
 	h.public.mu.Unlock()
-	setAdmin(h, AdminConfig{Access: accessAny})
+	setAdmin(h, testAdminConfig{access: accessAny})
 	issuer := h.HubID()
 
 	// Set up two registered owners (ownerA bound to built-in assistant; ownerB separate).

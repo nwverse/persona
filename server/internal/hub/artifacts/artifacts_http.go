@@ -42,7 +42,7 @@ func (h *Service) artifactRoutesDeps() artifactapp.Deps {
 		Config: func() (mode, defaultNetwork string, defaultAllowDownloads bool) {
 			var cfg *ArtifactsConfig
 			if h.ConfigView() != nil {
-				cfg = h.ConfigView().Artifacts
+				cfg = h.ConfigView().Artifacts()
 			}
 			return cfg.effectiveMode(), cfg.effectiveDefaultNetwork(), cfg != nil && cfg.DefaultAllowDownloads
 		},
@@ -71,7 +71,7 @@ func (h *Service) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCall
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
 	p := h.Principal(r)
-	if !p.OK || !p.Registered || p.ID == "" || p.Role != roleFull || p.PairHash != "" || p.Extension != "" || p.Machine != "" {
+	if !p.ok || !p.registered || p.id == "" || p.role != roleFull || p.pairHash != "" || p.extension != "" || p.machine != "" {
 		return db.ArtifactHumanCaller{}, nil, db.ErrOwnerAdmission
 	}
 	auth := r.Header.Get("Authorization")
@@ -90,14 +90,14 @@ func (h *Service) admitArtifactHumanOwner(r *http.Request) (db.ArtifactHumanCall
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	tokenHash := hashToken(rawTok)
-	caller, err := s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
+	caller, err := s.AdmitArtifactHumanOwner(ctx, issuer, p.id, tokenHash)
 	if errors.Is(err, db.ErrArtifactOwnerEnrollmentRequired) {
 		if enrollErr := h.enrollArtifactOwnerDevice(ctx, s, tokenHash); enrollErr != nil {
 			return db.ArtifactHumanCaller{}, nil, enrollErr // unavailable, not "needs approval"
 		}
 		// Admit again whether or not this request bound the device: a concurrent first request from the same device
 		// may have bound it first (enrollment then does nothing here), and the credential may have changed meanwhile.
-		caller, err = s.AdmitArtifactHumanOwner(ctx, issuer, p.ID, tokenHash)
+		caller, err = s.AdmitArtifactHumanOwner(ctx, issuer, p.id, tokenHash)
 	}
 	if err != nil {
 		return db.ArtifactHumanCaller{}, nil, err

@@ -346,7 +346,7 @@ func (h *Service) serveCenterArtifact(w http.ResponseWriter, r *http.Request, is
 		w.Header().Set("X-Robots-Tag", "noindex, noarchive, nofollow")
 	} else {
 		w.Header().Set("X-Frame-Options", "DENY")
-		if h.ConfigView() == nil || h.ConfigView().Artifacts == nil || !h.ConfigView().Artifacts.AllowIndexing {
+		if h.ConfigView() == nil || h.ConfigView().Artifacts() == nil || !h.ConfigView().Artifacts().AllowIndexing {
 			w.Header().Set("X-Robots-Tag", "noindex, noarchive, nofollow")
 		}
 	}
@@ -358,7 +358,7 @@ func (h *Service) serveCenterArtifact(w http.ResponseWriter, r *http.Request, is
 			body = artifactrules.InjectRuntime(body, pageruntime.Namespace(artifactID), publicMount+token+"/", false)
 		}
 	}
-	if !isPreview && h.ConfigView().Artifacts != nil && h.ConfigView().Artifacts.Banner &&
+	if !isPreview && h.ConfigView().Artifacts() != nil && h.ConfigView().Artifacts().Banner &&
 		strings.HasPrefix(string(matched.ContentType), "text/html") && cleaned == entryPath {
 		body = artifactrules.InjectBanner(body)
 	}

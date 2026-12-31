@@ -175,7 +175,7 @@ func ValidateConfig(a *ArtifactsConfig, view ConfigView) error {
 	if (a.CertFile == "") != (a.KeyFile == "") {
 		return errors.New("artifacts.cert_file and artifacts.key_file must be set together")
 	}
-	if a.CertFile != "" && strings.TrimSpace(view.Public.TLSListen) == "" {
+	if a.CertFile != "" && strings.TrimSpace(view.PublicTLSListen()) == "" {
 		return errors.New("artifacts.cert_file requires public.tls_listen")
 	}
 
@@ -209,24 +209,24 @@ func ValidateConfig(a *ArtifactsConfig, view ConfigView) error {
 			protected = append(protected, protectedHost{label: label, raw: raw, host: h})
 		}
 	}
-	addProtected("public_url", view.PublicURL)
-	for _, adv := range view.Public.Advertise {
+	addProtected("public_url", view.PublicURL())
+	for _, adv := range view.PublicAdvertise() {
 		addProtected("public.advertise", adv)
 	}
-	for _, la := range view.Public.LinkAdvertise {
+	for _, la := range view.PublicLinkAdvertise() {
 		addProtected("public.link_advertise", la)
 	}
-	if view.Sharing != nil && strings.TrimSpace(view.Sharing.PublicOrigin) != "" {
-		addProtected("sharing.public_origin", view.Sharing.PublicOrigin)
+	if strings.TrimSpace(view.SharingOrigin()) != "" {
+		addProtected("sharing.public_origin", view.SharingOrigin())
 	}
-	if strings.TrimSpace(view.Preview.Domain) != "" {
-		addProtected("preview.domain", view.Preview.Domain)
+	if strings.TrimSpace(view.PreviewDomain()) != "" {
+		addProtected("preview.domain", view.PreviewDomain())
 	}
-	for _, anc := range view.Preview.AllowedAncestors {
+	for _, anc := range view.PreviewAllowedAncestors() {
 		addProtected("preview.allowed_ancestors", anc)
 	}
-	if strings.TrimSpace(view.SandboxOrigin) != "" {
-		addProtected("sandbox_origin", view.SandboxOrigin)
+	if strings.TrimSpace(view.SandboxOrigin()) != "" {
+		addProtected("sandbox_origin", view.SandboxOrigin())
 	}
 
 	for _, pub := range pubOrigins {
@@ -242,13 +242,13 @@ func ValidateConfig(a *ArtifactsConfig, view ConfigView) error {
 
 // artifactsOrigin returns the canonical artifacts.public_origin when validly configured, else "".
 func (h *Service) artifactsOrigin() string {
-	if h.ConfigView() == nil || h.ConfigView().Artifacts == nil || strings.TrimSpace(h.ConfigView().Artifacts.PublicOrigin) == "" {
+	if h.ConfigView() == nil || h.ConfigView().Artifacts() == nil || strings.TrimSpace(h.ConfigView().Artifacts().PublicOrigin) == "" {
 		return ""
 	}
-	if ValidateConfig(h.ConfigView().Artifacts, *h.ConfigView()) != nil {
+	if ValidateConfig(h.ConfigView().Artifacts(), h.ConfigView()) != nil {
 		return ""
 	}
-	orig, err := canonicalArtifactOrigin(h.ConfigView().Artifacts.PublicOrigin)
+	orig, err := canonicalArtifactOrigin(h.ConfigView().Artifacts().PublicOrigin)
 	if err != nil {
 		return ""
 	}
@@ -257,11 +257,11 @@ func (h *Service) artifactsOrigin() string {
 
 // localArtifactsAliasOrigins returns canonical configured artifacts.alias_origins.
 func (h *Service) localArtifactsAliasOrigins() []string {
-	if h.ConfigView() == nil || h.ConfigView().Artifacts == nil || len(h.ConfigView().Artifacts.AliasOrigins) == 0 {
+	if h.ConfigView() == nil || h.ConfigView().Artifacts() == nil || len(h.ConfigView().Artifacts().AliasOrigins) == 0 {
 		return nil
 	}
 	var out []string
-	for _, alias := range h.ConfigView().Artifacts.AliasOrigins {
+	for _, alias := range h.ConfigView().Artifacts().AliasOrigins {
 		if ao, err := canonicalArtifactOrigin(alias); err == nil && ao != "" && !slices.Contains(out, ao) {
 			out = append(out, ao)
 		}
@@ -277,24 +277,24 @@ func protectedHosts(view ConfigView) []string {
 			hosts = append(hosts, h)
 		}
 	}
-	add(view.PublicURL)
-	for _, adv := range view.Public.Advertise {
+	add(view.PublicURL())
+	for _, adv := range view.PublicAdvertise() {
 		add(adv)
 	}
-	for _, la := range view.Public.LinkAdvertise {
+	for _, la := range view.PublicLinkAdvertise() {
 		add(la)
 	}
-	if view.Sharing != nil && strings.TrimSpace(view.Sharing.PublicOrigin) != "" {
-		add(view.Sharing.PublicOrigin)
+	if strings.TrimSpace(view.SharingOrigin()) != "" {
+		add(view.SharingOrigin())
 	}
-	if strings.TrimSpace(view.Preview.Domain) != "" {
-		add(view.Preview.Domain)
+	if strings.TrimSpace(view.PreviewDomain()) != "" {
+		add(view.PreviewDomain())
 	}
-	for _, anc := range view.Preview.AllowedAncestors {
+	for _, anc := range view.PreviewAllowedAncestors() {
 		add(anc)
 	}
-	if strings.TrimSpace(view.SandboxOrigin) != "" {
-		add(view.SandboxOrigin)
+	if strings.TrimSpace(view.SandboxOrigin()) != "" {
+		add(view.SandboxOrigin())
 	}
 	return hosts
 }
@@ -303,7 +303,7 @@ func protectedHosts(view ConfigView) []string {
 // that has no local artifacts.public_origin configured, rejecting any origin conflicting with
 // this hub's own protected App/Admin/Share/Preview hosts.
 func (h *Service) centerArtifactsMeta() (primary string, aliases []string, allowIndexing bool) {
-	if !h.Mesh().IsMember() || h.ConfigView() == nil || h.ConfigView().Security.PrivateNetworkOnly {
+	if !h.Mesh().IsMember() || h.ConfigView() == nil || h.ConfigView().PrivateNetworkOnly() {
 		return "", nil, false
 	}
 	centerID := h.Mesh().CenterID()
@@ -311,7 +311,7 @@ func (h *Service) centerArtifactsMeta() (primary string, aliases []string, allow
 	if rec == nil || rec.HubID != centerID || rec.Center != centerID || strings.TrimSpace(rec.ArtifactsOrigin) == "" {
 		return "", nil, false
 	}
-	protected := protectedHosts(*h.ConfigView())
+	protected := protectedHosts(h.ConfigView())
 	safeOrigin := func(raw string) string {
 		orig, err := canonicalArtifactOrigin(raw)
 		if err != nil || orig == "" {
@@ -339,7 +339,7 @@ func (h *Service) centerArtifactsMeta() (primary string, aliases []string, allow
 
 func (h *Service) artifactsAllowIndexing() bool {
 	if h.artifactsOrigin() != "" {
-		return h.ConfigView() != nil && h.ConfigView().Artifacts != nil && h.ConfigView().Artifacts.AllowIndexing
+		return h.ConfigView() != nil && h.ConfigView().Artifacts() != nil && h.ConfigView().Artifacts().AllowIndexing
 	}
 	_, _, allow := h.centerArtifactsMeta()
 	return allow
@@ -395,8 +395,8 @@ func (h *Service) localArtifactAppOrigins() []string {
 			out = append(out, o)
 		}
 	}
-	add(h.ConfigView().PublicURL)
-	for _, adv := range h.ConfigView().Public.Advertise {
+	add(h.ConfigView().PublicURL())
+	for _, adv := range h.ConfigView().PublicAdvertise() {
 		add(adv)
 	}
 	return out
@@ -468,10 +468,10 @@ func (h *Service) artifactPreviewFrameAncestors() string {
 }
 
 func (h *Service) artifactLimits() ArtifactsLimitsConfig {
-	if h.ConfigView() == nil || h.ConfigView().Artifacts == nil {
+	if h.ConfigView() == nil || h.ConfigView().Artifacts() == nil {
 		return artifactapp.DefaultLimits()
 	}
-	return artifactapp.EffectiveLimits(h.ConfigView().Artifacts.Limits)
+	return artifactapp.EffectiveLimits(h.ConfigView().Artifacts().Limits)
 }
 
 // artifactStateLimits are the quotas a write to a published page's stored data checks (db.SetArtifactState).
@@ -497,10 +497,10 @@ func (h *Service) artifactPreviewStateLimits() db.ArtifactStateLimits {
 }
 
 func (h *Service) artifactCDNHosts() []string {
-	if h.ConfigView() == nil || h.ConfigView().Artifacts == nil {
+	if h.ConfigView() == nil || h.ConfigView().Artifacts() == nil {
 		return defaultArtifactCDNHosts()
 	}
-	hosts, err := h.ConfigView().Artifacts.effectiveCDNHosts()
+	hosts, err := h.ConfigView().Artifacts().effectiveCDNHosts()
 	if err != nil {
 		return defaultArtifactCDNHosts()
 	}

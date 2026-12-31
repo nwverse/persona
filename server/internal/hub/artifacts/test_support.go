@@ -2,6 +2,7 @@ package artifacts
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"net"
 	"net/http"
@@ -134,7 +135,7 @@ func (testMesh) MeshCall(context.Context, string, string, any, any) error {
 }
 func (testMesh) RegisterMeshHandler(string, federation.MeshHandler, time.Duration) {}
 
-type Hub struct {
+type testHub struct {
 	*Service
 	cfg     *testConfig
 	store   any
@@ -145,18 +146,18 @@ type Hub struct {
 	cards   testCardStore
 }
 
-type AdminConfig struct{ Access string }
+type testAdminConfig struct{ access string }
 
 const accessAny = "any"
 
-func setAdmin(*Hub, AdminConfig) {}
+func setAdmin(*testHub, testAdminConfig) {}
 
 func randomToken() string { return "tok_" + randomHex(24) }
 
-func newTestHub(t *testing.T) *Hub { return newHub() }
+func newTestHub(t *testing.T) *testHub { return newHub() }
 
-func newHub() *Hub {
-	h := &Hub{
+func newHub() *testHub {
+	h := &testHub{
 		cfg:    &testConfig{},
 		logger: log.New(os.Stderr, "", 0),
 	}
@@ -166,21 +167,20 @@ func newHub() *Hub {
 	return h
 }
 
-func (h *Hub) ConfigView() *ConfigView {
+func (h *testHub) ConfigView() ConfigView {
 	c := h.cfg
-	return &ConfigView{
-		Artifacts: c.Artifacts,
-		Dir:       c.dir,
-		PublicURL: c.PublicURL,
-		Security:  SecurityConfigView{PrivateNetworkOnly: false},
+	return &configView{
+		artifacts: c.Artifacts,
+		dir:       c.dir,
+		publicURL: c.PublicURL,
 	}
 }
 
-func (h *Hub) SettingsStore() SettingsStore {
+func (h *testHub) SettingsStore() SettingsStore {
 	s, _ := h.store.(SettingsStore)
 	return s
 }
-func (h *Hub) HubID() string {
+func (h *testHub) HubID() string {
 	h.public.mu.Lock()
 	defer h.public.mu.Unlock()
 	if h.public.id == "" {
@@ -188,51 +188,51 @@ func (h *Hub) HubID() string {
 	}
 	return h.public.id
 }
-func (h *Hub) Mesh() Mesh { return testMesh{} }
-func (h *Hub) RequestLang(r *http.Request) i18n.Lang {
+func (h *testHub) Mesh() Mesh { return testMesh{} }
+func (h *testHub) RequestLang(r *http.Request) i18n.Lang {
 	return i18n.FromRequest(r).Or(i18n.En)
 }
-func (h *Hub) Principal(r *http.Request) PrincipalView {
+func (h *testHub) Principal(r *http.Request) Principal {
 	p, ok := r.Context().Value(testPrincipalKey{}).(testPrincipal)
-	return PrincipalView{
-		OK: ok, Registered: p.RegisteredDevice, ID: p.ID, Role: p.Role,
-		PairHash: p.PairHash, Extension: p.Extension, Machine: p.Machine,
+	return Principal{
+		ok: ok, registered: p.RegisteredDevice, id: p.ID, role: p.Role,
+		pairHash: p.PairHash, extension: p.Extension, machine: p.Machine,
 	}
 }
-func (h *Hub) ForwardedLocal(*http.Request) bool      { return false }
-func (h *Hub) IsForwarded(*http.Request) bool         { return false }
-func (h *Hub) StripPeerHeaders(*http.Request)         {}
-func (h *Hub) MemberRefuses(http.ResponseWriter) bool { return false }
-func (h *Hub) AdminSession(http.ResponseWriter, *http.Request) (*db.AdminSession, bool) {
+func (h *testHub) ForwardedLocal(*http.Request) bool      { return false }
+func (h *testHub) IsForwarded(*http.Request) bool         { return false }
+func (h *testHub) StripPeerHeaders(*http.Request)         {}
+func (h *testHub) MemberRefuses(http.ResponseWriter) bool { return false }
+func (h *testHub) AdminSession(http.ResponseWriter, *http.Request) (*db.AdminSession, bool) {
 	return nil, false
 }
-func (h *Hub) MemberForward(next http.Handler) http.Handler { return next }
-func (h *Hub) Logf(format string, args ...any) {
+func (h *testHub) MemberForward(next http.Handler) http.Handler { return next }
+func (h *testHub) Logf(format string, args ...any) {
 	if h.logger != nil {
 		h.logger.Printf(format, args...)
 	}
 }
-func (h *Hub) DB() (*db.DB, bool) {
+func (h *testHub) DB() (*db.DB, bool) {
 	s, ok := h.store.(*db.DB)
 	return s, ok && s != nil
 }
-func (h *Hub) MaintenanceStore() (MaintenanceStore, bool) {
+func (h *testHub) MaintenanceStore() (MaintenanceStore, bool) {
 	s, ok := h.store.(MaintenanceStore)
 	return s, ok && s != nil
 }
-func (h *Hub) SecretKey() ([]byte, error) {
+func (h *testHub) SecretKey() ([]byte, error) {
 	return secretkey.New(filepath.Join(h.cfg.dir, "secret.key")).Key()
 }
-func (h *Hub) OwnerLabels(context.Context) map[string]string { return map[string]string{} }
-func (h *Hub) MachineDisplay(machineID, sessionID, machineName, sessionTitle string) (string, string) {
+func (h *testHub) OwnerLabels(context.Context) map[string]string { return map[string]string{} }
+func (h *testHub) MachineDisplay(machineID, sessionID, machineName, sessionTitle string) (string, string) {
 	return machineName, sessionTitle
 }
-func (h *Hub) DRQuarantined() bool                 { return h.admin.dr.Quarantined() }
-func (h *Hub) QuiesceBegin() bool                  { return h.quiesce.begin() }
-func (h *Hub) QuiesceEnd()                         { h.quiesce.end() }
-func (h *Hub) NotifyBus(string, string, any) error { return nil }
-func (h *Hub) ManagerConnected(string) bool        { return false }
-func (h *Hub) PublishConfirmation(managerID string, ix proto.Interaction) (proto.Interaction, bool) {
+func (h *testHub) DRQuarantined() bool                 { return h.admin.dr.Quarantined() }
+func (h *testHub) QuiesceBegin() bool                  { return h.quiesce.begin() }
+func (h *testHub) QuiesceEnd()                         { h.quiesce.end() }
+func (h *testHub) NotifyBus(string, string, any) error { return nil }
+func (h *testHub) ManagerConnected(string) bool        { return false }
+func (h *testHub) PublishConfirmation(managerID string, ix proto.Interaction) (proto.Interaction, bool) {
 	h.cards.mu.Lock()
 	defer h.cards.mu.Unlock()
 	if existing, ok := h.cards.cards[ix.ID]; ok && existing.Manager != "" && existing.Manager != managerID {
@@ -242,7 +242,7 @@ func (h *Hub) PublishConfirmation(managerID string, ix proto.Interaction) (proto
 	h.cards.cards[ix.ID] = ix
 	return ix, true
 }
-func (h *Hub) EndConfirmation(managerID, interactionID string, _ time.Time) (proto.Interaction, bool) {
+func (h *testHub) EndConfirmation(managerID, interactionID string, _ time.Time) (proto.Interaction, bool) {
 	h.cards.mu.Lock()
 	defer h.cards.mu.Unlock()
 	ix, ok := h.cards.cards[interactionID]
@@ -252,17 +252,18 @@ func (h *Hub) EndConfirmation(managerID, interactionID string, _ time.Time) (pro
 	delete(h.cards.cards, interactionID)
 	return ix, true
 }
-func (h *Hub) FindPendingInteraction(interactionID string) bool {
+func (h *testHub) FindPendingInteraction(interactionID string) bool {
 	h.cards.mu.Lock()
 	defer h.cards.mu.Unlock()
 	_, ok := h.cards.cards[interactionID]
 	return ok
 }
-func (h *Hub) BroadcastEvent(any)                                                                  {}
-func (h *Hub) BroadcastResolvedInteraction(proto.Interaction, proto.InteractionResolvedEvent)      {}
-func (h *Hub) WithdrawInteractionPush(string, time.Time)                                           {}
-func (h *Hub) PushCredentialAlert(string, string, bool, string, LocalizedPayload, map[string]bool) {}
-func (h *Hub) NotifyCredentials(string, LocalizedPayload, map[string]bool)                         {}
+func (h *testHub) BroadcastEvent(any)                                                             {}
+func (h *testHub) BroadcastResolvedInteraction(proto.Interaction, proto.InteractionResolvedEvent) {}
+func (h *testHub) WithdrawInteractionPush(string, time.Time)                                      {}
+func (h *testHub) PushCredentialAlert(string, string, bool, string, LocalizedPayload, map[string]bool) {
+}
+func (h *testHub) NotifyCredentials(string, LocalizedPayload, map[string]bool) {}
 
 type busConn struct{ ident db.BusIdentity }
 
@@ -288,7 +289,7 @@ func setupTestDB(t *testing.T) *db.DB {
 	return store
 }
 
-func newBusHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
+func newBusHub(t *testing.T) (*testHub, *httptest.Server, *db.DB) {
 	t.Helper()
 	dsn := os.Getenv("PERSONA_TEST_DATABASE_URL")
 	if dsn == "" {
@@ -308,10 +309,21 @@ func newBusHub(t *testing.T) (*Hub, *httptest.Server, *db.DB) {
 	return h, srv, store
 }
 
-func (h *Hub) routes() http.Handler {
+func (h *testHub) routes() http.Handler {
 	api := http.NewServeMux()
 	h.RegisterOwnerRoutes(api)
 	h.RegisterStateRoutes(api)
+	api.HandleFunc("POST /api/v1/interactions/{id}/resolve", func(w http.ResponseWriter, r *http.Request) {
+		var resolution proto.Resolution
+		if err := json.NewDecoder(r.Body).Decode(&resolution); err != nil {
+			h.artifactErr(w, r, http.StatusBadRequest, "invalid_request", "artifacts.unavailable")
+			return
+		}
+		if h.InteractionGate(w, r, r.PathValue("id"), resolution) {
+			return
+		}
+		http.NotFound(w, r)
+	})
 	center := h.CenterArtifacts(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		artifactNotFound(w, r)
 	}))
@@ -321,7 +333,7 @@ func (h *Hub) routes() http.Handler {
 	return h.Dispatcher(root)
 }
 
-func (h *Hub) testAuth(next http.Handler) http.Handler {
+func (h *testHub) testAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tok := bearerToken(r)
 		if tok == "" {
@@ -363,7 +375,7 @@ func (h *Hub) testAuth(next http.Handler) http.Handler {
 			return
 		}
 		switch row.Role {
-		case testRoleAnswer, testRoleLink:
+		case testRoleAnswer, testRoleLink, federation.RolePeer:
 			writeAuthError(w, http.StatusForbidden, "forbidden")
 			return
 		case testRoleScoped:

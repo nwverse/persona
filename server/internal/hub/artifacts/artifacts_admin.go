@@ -42,7 +42,7 @@ func (h *Service) artifactAdminRoutesDeps() artifactapp.AdminDeps {
 		OwnerLabels: h.OwnerLabels,
 		Origin:      h.artifactsOrigin,
 		Config: func() (mode, defaultNetwork string) {
-			if cfg := h.ConfigView().Artifacts; cfg != nil {
+			if cfg := h.ConfigView().Artifacts(); cfg != nil {
 				return cfg.effectiveMode(), cfg.effectiveDefaultNetwork()
 			}
 			return artifactModePath, artifactNetStandard

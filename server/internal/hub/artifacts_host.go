@@ -18,35 +18,45 @@ import (
 // artifactHost supplies the root hub's verified state and shell operations to the artifact owner.
 type artifactHost struct{ h *Hub }
 
-func (a artifactHost) ConfigView() *artifactowner.ConfigView {
+func (a artifactHost) ConfigView() artifactowner.ConfigView {
 	if a.h.cfg == nil {
 		return nil
 	}
-	c := a.h.cfg
-	view := &artifactowner.ConfigView{
-		Artifacts: c.Artifacts,
-		Dir:       c.dir,
-		PublicURL: c.PublicURL,
-		Public: artifactowner.PublicConfigView{
-			TLSListen:     c.Public.TLSListen,
-			Advertise:     c.Public.Advertise,
-			LinkAdvertise: c.Public.LinkAdvertise,
-		},
-		Preview: artifactowner.PreviewConfigView{
-			Domain:           c.Preview.Domain,
-			AllowedAncestors: c.Preview.AllowedAncestors,
-		},
-		SandboxOrigin: c.SandboxOrigin,
-		Security:      artifactowner.SecurityConfigView{PrivateNetworkOnly: c.Security.PrivateNetworkOnly},
+	return artifactConfigView{cfg: a.h.cfg}
+}
+
+type artifactConfigView struct {
+	cfg            *Config
+	sharingCleared bool
+}
+
+func (v artifactConfigView) Artifacts() *artifactowner.ArtifactsConfig { return v.cfg.Artifacts }
+func (v artifactConfigView) Dir() string                               { return v.cfg.dir }
+func (v artifactConfigView) PublicURL() string                         { return v.cfg.PublicURL }
+func (v artifactConfigView) PublicTLSListen() string                   { return v.cfg.Public.TLSListen }
+func (v artifactConfigView) PublicAdvertise() []string                 { return v.cfg.Public.Advertise }
+func (v artifactConfigView) PublicLinkAdvertise() []string             { return v.cfg.Public.LinkAdvertise }
+func (v artifactConfigView) SharingOrigin() string {
+	if v.sharingCleared || v.cfg.Sharing == nil {
+		return ""
 	}
-	if c.Sharing != nil {
-		view.Sharing = &artifactowner.SharingConfigView{PublicOrigin: c.Sharing.PublicOrigin}
+	return v.cfg.Sharing.PublicOrigin
+}
+func (v artifactConfigView) PreviewDomain() string             { return v.cfg.Preview.Domain }
+func (v artifactConfigView) PreviewAllowedAncestors() []string { return v.cfg.Preview.AllowedAncestors }
+func (v artifactConfigView) SandboxOrigin() string             { return v.cfg.SandboxOrigin }
+func (v artifactConfigView) PrivateNetworkOnly() bool          { return v.cfg.Security.PrivateNetworkOnly }
+func (v artifactConfigView) CertFile() string {
+	if v.cfg.Artifacts == nil {
+		return ""
 	}
-	if c.Artifacts != nil {
-		view.CertFile = c.Artifacts.CertFile
-		view.KeyFile = c.Artifacts.KeyFile
+	return v.cfg.Artifacts.CertFile
+}
+func (v artifactConfigView) KeyFile() string {
+	if v.cfg.Artifacts == nil {
+		return ""
 	}
-	return view
+	return v.cfg.Artifacts.KeyFile
 }
 
 func (a artifactHost) SettingsStore() artifactowner.SettingsStore {
@@ -58,12 +68,9 @@ func (a artifactHost) HubID() string            { return a.h.hubID() }
 func (a artifactHost) Mesh() artifactowner.Mesh { return a.h.peerComponent() }
 
 func (a artifactHost) RequestLang(r *http.Request) i18n.Lang { return a.h.requestLang(r) }
-func (a artifactHost) Principal(r *http.Request) artifactowner.PrincipalView {
+func (a artifactHost) Principal(r *http.Request) artifactowner.Principal {
 	p, ok := r.Context().Value(principalKey{}).(principal)
-	return artifactowner.PrincipalView{
-		OK: ok, Registered: p.registeredDevice, ID: p.ID, Role: p.Role,
-		PairHash: p.PairHash, Extension: p.Extension, Machine: p.Machine,
-	}
+	return artifactowner.NewPrincipal(ok, p.registeredDevice, p.ID, p.Role, p.PairHash, p.Extension, p.Machine)
 }
 func (a artifactHost) ForwardedLocal(r *http.Request) bool { return forwardedLocal(r) }
 func (a artifactHost) IsForwarded(r *http.Request) bool {

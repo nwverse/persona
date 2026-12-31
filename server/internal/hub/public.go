@@ -96,7 +96,7 @@ func (h *Hub) startPublic(ctx context.Context) error {
 	if err := h.cfg.checkSandboxOrigin(); err != nil {
 		return err
 	}
-	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, *artifactHost{h: h}.ConfigView()); err != nil {
+	if err := artifactowner.ValidateConfig(h.cfg.Artifacts, artifactHost{h: h}.ConfigView()); err != nil {
 		return err
 	}
 	proxy, err := h.cfg.Security.ProxyProtocol.policy()

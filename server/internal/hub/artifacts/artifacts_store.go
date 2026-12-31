@@ -54,7 +54,7 @@ func (h *Service) artifactDataDir() string {
 	if h.ConfigView() == nil {
 		return ""
 	}
-	return h.ConfigView().Dir
+	return h.ConfigView().Dir()
 }
 
 func (h *Service) artifactBlobQuota() artifactapp.BlobQuota {
@@ -68,7 +68,7 @@ func (h *Service) artifactDraftOptions() artifactapp.DraftOptions {
 	limits := h.artifactLimits()
 	var cfg *ArtifactsConfig
 	if h.ConfigView() != nil {
-		cfg = h.ConfigView().Artifacts
+		cfg = h.ConfigView().Artifacts()
 	}
 	return artifactapp.DraftOptions{
 		DataDir:                  h.artifactDataDir(),
@@ -104,8 +104,8 @@ func deriveArtifactLinkKey(rawKey []byte) ([]byte, error) {
 func (h *Service) sealArtifactLinkToken(plain string) (string, error) {
 	var rawKey []byte
 	var err error
-	if h.ConfigView() != nil && h.ConfigView().Dir != "" {
-		keyPath := filepath.Join(h.ConfigView().Dir, "secret.key")
+	if h.ConfigView() != nil && h.ConfigView().Dir() != "" {
+		keyPath := filepath.Join(h.ConfigView().Dir(), "secret.key")
 		rawKey, err = secretkey.ReadKey(keyPath)
 		if errors.Is(err, os.ErrNotExist) {
 			// Ensure secret.key exists on first write.
@@ -133,8 +133,8 @@ func (h *Service) openArtifactLinkToken(sealed string) (string, error) {
 	}
 	var rawKey []byte
 	var err error
-	if h.ConfigView() != nil && h.ConfigView().Dir != "" {
-		rawKey, err = secretkey.ReadKey(filepath.Join(h.ConfigView().Dir, "secret.key"))
+	if h.ConfigView() != nil && h.ConfigView().Dir() != "" {
+		rawKey, err = secretkey.ReadKey(filepath.Join(h.ConfigView().Dir(), "secret.key"))
 		if err != nil {
 			return "", fmt.Errorf("%w: %v", errArtifactLinkKeyUnavailable, err)
 		}
