@@ -1871,6 +1871,22 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.restoreModel(ctx, p.SessionID)
 	}
 	if method == "session.focus" {
+		var req struct {
+			Action string `json:"action"`
+		}
+		if json.Unmarshal(params, &req) == nil && req.Action == "status" && p.SessionID != "" {
+			return struct {
+				Session  string     `json:"session"`
+				Enabled  bool       `json:"enabled"`
+				Revision string     `json:"revision"`
+				Rows     []struct{} `json:"rows"`
+				Bound    bool       `json:"bound"`
+			}{
+				Session:  p.SessionID,
+				Revision: "unbound",
+				Rows:     []struct{}{},
+			}, nil
+		}
 		return nil, refusal("codex_read_only", "Private outbox unavailable or changed.", nil)
 	}
 	if method == "session.speed" {

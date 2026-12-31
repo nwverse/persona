@@ -338,6 +338,27 @@ func TestInterruptCodexSendsAnAppChatsStopToTheApp(t *testing.T) {
 	}
 }
 
+func TestSessionFocusReturnsUnboundStatusAndRefusesMutations(t *testing.T) {
+	n := &Node{}
+	res, err := request(t, n, "session.focus", map[string]any{"session_id": "s1", "action": "status"})
+	if err != nil {
+		t.Fatalf("status request failed: %v", err)
+	}
+	if res["session"] != "s1" || res["revision"] != "unbound" || res["enabled"] != false || res["bound"] != false {
+		t.Fatalf("unexpected unbound status response: %v", res)
+	}
+	rows, ok := res["rows"].([]any)
+	if !ok || len(rows) != 0 {
+		t.Fatalf("expected empty rows array, got %T %v", res["rows"], res["rows"])
+	}
+	if _, err := request(t, n, "session.focus", map[string]any{"session_id": "s1", "action": "hold", "id": "m1", "text": "hi", "revision": "0"}); err == nil {
+		t.Fatal("mutation control unexpectedly succeeded")
+	}
+	if _, err := request(t, n, "session.focus", map[string]any{"action": "status"}); err == nil {
+		t.Fatal("status without session_id unexpectedly succeeded")
+	}
+}
+
 // useCodexQueueCLI makes cli what finds the CLI of the App's own queue for a home, for the test.
 func useCodexQueueCLI(t *testing.T, cli func(home string) string) {
 	t.Helper()
