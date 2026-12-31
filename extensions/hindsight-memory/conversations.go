@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"net/url"
 	"os"
 	"os/exec"
@@ -19,27 +18,24 @@ type conversationHub interface {
 	AssistantConversations(context.Context, wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error)
 	AssistantMessages(context.Context, wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error)
 }
-
 type conversationRow struct {
 	ID       string                  `json:"id"`
 	Project  string                  `json:"project"`
 	Messages []wire.AssistantMessage `json:"messages"`
 }
-
 type conversationInput struct {
 	RecallMinScore *float64          `json:"recall_min_score,omitempty"`
 	Endpoint       string            `json:"endpoint"`
 	Bank           string            `json:"bank"`
 	Root           string            `json:"root"`
-	IDs            []string          `json:"ids"`
 	Projects       []string          `json:"projects"`
+	Excluded       []string          `json:"excluded_projects"`
 	Forget         []string          `json:"forget"`
 	Rows           []conversationRow `json:"rows"`
 	Query          string            `json:"query"`
 	Leader         string            `json:"leader,omitempty"`
 	Worker         []string          `json:"worker"`
 }
-
 type conversations struct {
 	input  conversationInput
 	run    func(context.Context, conversationInput) ([]labeledEntry, error)
@@ -57,7 +53,7 @@ func startConversations(ctx context.Context, c config, endpoint, dir string, h c
 	ctx, cancel := context.WithCancel(ctx)
 	bridge := &conversations{cancel: cancel, run: nodeRunner(filepath.Join(filepath.Dir(exe), "../assets/conversations/run.mjs")), input: conversationInput{
 		RecallMinScore: c.RecallMinScore, Endpoint: endpoint, Bank: c.ConversationBank, Root: filepath.Join(dir, "conversations", c.ConversationBank),
-		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
+		Projects: c.Projects, Excluded: c.Excluded, Forget: c.Forget,
 	}}
 	go func() {
 		ticker := time.NewTicker(time.Minute)
@@ -110,9 +106,8 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 			return nil, err
 		}
 		for _, r := range page.Items {
-			selected := len(c.input.IDs) == 0 || slices.Contains(c.input.IDs, r.ID)
-			permitted := r.Main && r.Project == "" || !r.Main && r.Project != "" && slices.Contains(c.input.Projects, r.Project)
-			if selected && permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
+			permitted := r.Main && r.Project == "" || !r.Main && r.Project != "" && !slices.Contains(c.input.Excluded, r.Project) && (slices.Contains(c.input.Projects, "*") || slices.Contains(c.input.Projects, r.Project))
+			if permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
 				rows[r.ID] = r
 			}
 		}
@@ -120,12 +115,11 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub, p wire
 			return rows, nil
 		}
 		if *page.NextOffset <= p.Offset {
-			return nil, errors.New("invalid conversation cursor")
+			return nil, invalid("invalid conversation cursor")
 		}
 		p.Offset = *page.NextOffset
 	}
 }
-
 func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: !c.recent, Limit: 200}
 	if c.recent {
@@ -136,7 +130,6 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 		return err
 	}
 	in := c.input
-	in.Rows = []conversationRow{}
 	complete := true
 	for id, r := range current {
 		if old, ok := c.seen[id]; ok && old.Project == r.Project && old.Updated.Equal(r.Updated) {
@@ -165,7 +158,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub) error {
 				break
 			}
 			if p.AfterSeq != nil && *page.NextSeq <= *p.AfterSeq {
-				return errors.New("invalid message cursor")
+				return invalid("invalid message cursor")
 			}
 			p.AfterSeq = page.NextSeq
 		}
@@ -199,6 +192,25 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 	}
 	in := c.input
 	in.Query = p.Query
+	if slices.Contains(in.Projects, "*") && p.CallerScene != "owner_main" {
+		in.Projects = []string{p.Project}
+		if p.AllSharedProjects && validSharedRequest(p) {
+			dirs, _ := os.ReadDir(in.Root)
+			for _, dir := range dirs {
+				if !dir.IsDir() {
+					continue
+				}
+				data, err := os.ReadFile(filepath.Join(in.Root, dir.Name(), "config.json"))
+				var cfg struct{ RetainMetadata map[string]string }
+				if err == nil && json.Unmarshal(data, &cfg) == nil && !slices.Contains(in.Projects, cfg.RetainMetadata["project"]) {
+					in.Projects = append(in.Projects, cfg.RetainMetadata["project"])
+				}
+			}
+		}
+	}
+	in.Projects = slices.DeleteFunc(slices.Clone(in.Projects), func(id string) bool {
+		return id == "" || id == "*" && p.CallerScene != "owner_main" || slices.Contains(in.Excluded, id)
+	})
 	switch {
 	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
 		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {

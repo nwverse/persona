@@ -676,10 +676,8 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	deadline, _ := ctx.Deadline()
 	extraCtx, stop := context.WithTimeout(ctx, min(2400*time.Millisecond, time.Until(deadline)-100*time.Millisecond))
 	defer stop()
-	if spaceID == "main" && e.mu != nil {
-		e.mu.RLock()
-		extra = e.conversations.lookup(extraCtx, env)
-		e.mu.RUnlock()
+	if spaceID == "main" {
+		extra = cfg.conversations.lookup(extraCtx, env)
 	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
 	// again. The fingerprint still rejects a different result.
@@ -741,10 +739,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		entries[i].Rank = 1000 - i
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels})
-	if len(res.response.extra) > 0 {
-		fingerprint = digest([]any{fingerprint, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore})
-	}
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.Forget, cfg.RecallMinScore})
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}

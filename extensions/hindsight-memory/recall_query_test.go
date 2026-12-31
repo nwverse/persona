@@ -28,7 +28,7 @@ func TestConversationRecallQueryTailAndBudget(t *testing.T) {
 		}
 		p := entriesV2Params("", []string{"atlas"}, query)
 		p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
-		e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, in conversationInput) ([]labeledEntry, error) {
+		e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, in conversationInput) ([]labeledEntry, error) {
 			deadline, _ := ctx.Deadline()
 			if left := time.Until(deadline); left < 2*time.Second || left > 2400*time.Millisecond {
 				t.Errorf("unexpected conversation budget %v", left)
@@ -57,7 +57,7 @@ func TestConversationReadyBeforeSlowRecall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 	lookup := make(chan context.Context, 1)
-	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, _ conversationInput) ([]labeledEntry, error) {
+	e.cfg.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, _ conversationInput) ([]labeledEntry, error) {
 		lookup <- ctx
 		return []labeledEntry{{MemoryEntry: wire.MemoryEntry{Text: "ready", SourceRef: "conversation:root"}, entryLabels: entryLabels{"main", "atlas", "private"}}}, nil
 	}}
