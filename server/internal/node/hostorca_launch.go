@@ -102,16 +102,13 @@ const orcaScreenRefresh = 250 * time.Millisecond
 func (h *orcaHost) ScreenRefresh() time.Duration { return orcaScreenRefresh }
 
 func (orcaLocal) ResumeThread(pid int) (string, error) {
-	argv, err := orcaUpdateArgv(pid)
+	argv, err := processArgv(pid)
 	if err != nil {
 		return "", err
 	}
 	_, thread := doctor.UpdateRemoteResume(argv)
 	return thread, nil
 }
-
-// orcaUpdateArgv reads a process's kernel argv for the update inventory's Orca read (tests swap in a fake table).
-var orcaUpdateArgv = updateProcessArgv
 
 // orcaUpdateRead: Orca is one of the configured hosts, so the update inventory reads it (SnapshotForUpdate), its chats
 // included.

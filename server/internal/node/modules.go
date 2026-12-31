@@ -128,7 +128,7 @@ func init() {
 }
 
 // screenVideoStatus is the computer/browser screen_video status through the module's Status port; nil when the
-// screen-share module is absent or switched off. screen_input stays a core status (inputhelper.go).
+// screen-share module is absent or switched off. screen_input stays a core status (machineops/inputhelper).
 func screenVideoStatus(ctx context.Context) *proto.ScreenVideo {
 	st := screenport.StatusFor(nodeModules())
 	if st == nil {

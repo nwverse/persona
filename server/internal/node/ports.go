@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/localport"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/streams"
@@ -42,7 +43,7 @@ func (s portSources) PaneProcesses(ctx context.Context, pane string) ([]int, err
 }
 
 func (s portSources) PanesForPID(pid int) []string          { return s.n.panesOfPID(pid) }
-func (s portSources) ProcessArgv(pid int) ([]string, error) { return updateProcessArgv(pid) }
+func (s portSources) ProcessArgv(pid int) ([]string, error) { return doctor.ProcessArgv(pid) }
 func (s portSources) IsShellCommand(cmd string) bool        { return shellProgram(cmd) }
 
 // panesOfPID are the panes a process's engine pane variables name, as the hosts write PaneIDs.
@@ -105,7 +106,7 @@ type listener struct {
 
 // listProcs enumerates processes through the portscan owner and projects them onto the Antigravity DTO.
 func listProcs(ctx context.Context) (map[int]proc, error) {
-	procs, err := portscan.ListProcs(ctx, updateProcessArgv)
+	procs, err := portscan.ListProcs(ctx, doctor.ProcessArgv)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +172,7 @@ func (n *Node) portDial(ctx context.Context, params json.RawMessage) (any, error
 			media.AskPermission(p.Pair, nil) // once it signs in: macOS asks for the helper's grant, once per version
 		}
 		if n.inputs != nil {
-			c = n.inputs.wrap(p.Pair, c) // the phone's scroll records out of the stream, to Persona Input (#7775)
+			c = n.inputs.Wrap(p.Pair, c) // the phone's scroll records out of the stream, to Persona Input (#7775)
 		}
 	}
 	if link {

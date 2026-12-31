@@ -37,7 +37,7 @@ func (n *Node) doctorOptions() DoctorOptions {
 		opts.AgyHooksFile = n.agyHooksFile()
 	}
 	// Inspect the node's LaunchAgent, Antigravity hooks, and legacy Antigravity agents, leaving them unchanged inside the node.
-	withLaunchd(&opts, n.home)
+	doctor.UseLaunchd(&opts, n.home)
 	opts.InsideNode = true
 	if runtime.GOOS != "windows" {
 		opts.Preflight = n.preflightIn

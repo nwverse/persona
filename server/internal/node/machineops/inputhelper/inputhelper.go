@@ -1,4 +1,8 @@
-package node
+// Package inputhelper owns Persona Input on a Mac: which helper to run (the installed one or the node's signed copy),
+// whether macOS lets it post events, and the helper processes of the paired screen streams.
+//
+//persona:layer application
+package inputhelper
 
 import (
 	"context"
@@ -15,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -22,10 +27,10 @@ import (
 	"github.com/nwverse/persona/server/internal/update"
 )
 
-// Wire the shared helper-process kit's update-backed signer and official-signature probe. Both the node core's
-// Persona Input lifecycle and the screen-share module's Persona Screen cluster resolve signing through nodekit, so
-// the update dependency stays here in the root and the module never imports update/nodeupdate.
-func init() {
+// WireSigning gives the shared helper-process kit its update-backed signer and official-signature probe. Persona Input's
+// lifecycle here and the screen-share module's Persona Screen cluster both resolve signing through that kit, so the
+// module never imports update/nodeupdate.
+func WireSigning() {
 	screenport.SignMacHelper = func(bundleID string) (screenport.HelperSigner, error) {
 		if runtime.GOOS != "darwin" {
 			return nil, nil
@@ -42,30 +47,53 @@ func init() {
 		return s, nil
 	}
 	screenport.OfficialSigned = nodeupdate.OfficialSigned
-	screenport.SetInputHost(inputHostBridge{})
 }
-
-// inputHostBridge adapts the root's shared Input helper resolver/preflight cache to screenport.InputHost for the
-// screen-share module's Phone Screen cluster. The cache is shared with screen_input, so one --preflight serves both.
-type inputHostBridge struct{}
-
-func (inputHostBridge) Helper(ctx context.Context, logf func(string, ...any)) (string, string) {
-	return inputHelpers.current(ctx, logf)
-}
-
-func (inputHostBridge) PreflightRaw(ctx context.Context, helper string) string {
-	return inputPermissions.raw(ctx, helper)
-}
-
-func (inputHostBridge) ForgetPermission() { inputPermissions.forget() }
 
 // Persona Input, the live screen's pixel scrolling helper (#7775; docs/extensions/computer-use.md "Pixel scrolling").
 // Persona Link installs it beside Persona Screen (Contents/Helpers/Persona Input.app). The node starts it through
 // LaunchServices for a paired stream whose phone said hello, so macOS holds its Accessibility permission (posting
 // events) to the helper's own bundle, gives it a private 0600 Unix socket and a token, and hands it the stream's scroll
-// records. It is apart from Persona Screen's code here as on the Mac: nothing in screenhelper.go changes for it.
+// records. It is apart from Persona Screen's code here as on the Mac: nothing there changes for it.
 // With this Mac's node signing setting the node runs its own signed copy (~/.persona/bin/Persona Input.app), as for
 // Persona Screen.
+
+// Helper is this machine's Persona Input: which helper to run, and what macOS allows it, answered once for both
+// screen_input and the module's Phone Screen (screenport.InputHost).
+type Helper struct {
+	modules     func() moduleswitch.Set
+	wrapFor     func(moduleswitch.Set) screenport.InputWrap // the module's RFB record wrapper for a switch set
+	resolver    inputResolver
+	permissions inputPermissionCache
+	asks        *screenport.AskRecord
+	start       func(ctx context.Context, helper string) (net.Conn, bool, error)
+}
+
+// New is the machine's helper under the module switches modules reads at each use.
+func New(modules func() moduleswitch.Set) *Helper {
+	return &Helper{
+		modules:     modules,
+		wrapFor:     screenport.InputWrapFor,
+		resolver:    inputResolver{installed: installedHelper},
+		permissions: inputPermissionCache{ttl: time.Minute, preflight: runPreflight},
+		asks: screenport.NewAskRecord(func() string {
+			return filepath.Join(screenport.HelperCopyDir(), "Persona Input.asked")
+		}),
+		start: startHelper,
+	}
+}
+
+// Helper is screenport.InputHost: the helper to run and its version.
+func (h *Helper) Helper(ctx context.Context, logf func(string, ...any)) (string, string) {
+	return h.resolver.current(ctx, logf)
+}
+
+// PreflightRaw is screenport.InputHost: helper's whole --preflight output.
+func (h *Helper) PreflightRaw(ctx context.Context, helper string) string {
+	return h.permissions.raw(ctx, helper)
+}
+
+// ForgetPermission is screenport.InputHost: the next question asks helper again.
+func (h *Helper) ForgetPermission() { h.permissions.forget() }
 
 // advertiseScreenInput says whether the computer and browser statuses carry screen_input. A phone sends scroll records
 // only to a node that does (the node takes them out of the RFB stream; one before this never sees them).
@@ -81,8 +109,8 @@ const (
 	inputHelpersMost = 2
 )
 
-// inputHelperSource is the helper Persona Link installed, "" when no Persona Link here has one. A variable for tests.
-var inputHelperSource = func() string {
+// installedHelper is the helper Persona Link installed, "" when no Persona Link here has one.
+func installedHelper() string {
 	if runtime.GOOS != "darwin" {
 		return ""
 	}
@@ -96,10 +124,10 @@ var inputHelperSource = func() string {
 	return ""
 }
 
-// inputHelpers resolves which helper to run, once per change of the installed one.
-var inputHelpers = &inputResolver{}
-
+// inputResolver resolves which helper to run, once per change of the installed one.
 type inputResolver struct {
+	installed func() string
+
 	mu     sync.Mutex
 	source string
 	stamp  string
@@ -109,7 +137,7 @@ type inputResolver struct {
 // current is the helper to run (the signed copy when this Mac signs, else the installed one; "" without one) and the
 // installed helper's version (its stamp).
 func (r *inputResolver) current(ctx context.Context, logf func(string, ...any)) (string, string) {
-	source := inputHelperSource()
+	source := r.installed()
 	if source == "" {
 		return "", ""
 	}
@@ -188,11 +216,11 @@ func signedInputCopy(ctx context.Context, signer screenport.HelperSigner, source
 	return dst, os.WriteFile(stampFile, []byte(stamp+"\n"), 0o644)
 }
 
-// inputPreflight is the helper's --preflight output, asking macOS nothing: whether it may post events
+// runPreflight is the helper's --preflight output, asking macOS nothing: whether it may post events
 // (`post_event: granted|missing`, parseInputPreflight) and, from a helper with Phone Screen (#9314), whether it may move
 // windows (`phone_screen: …`, parsePhoneScreenPreflight); "" when it gave none. Through LaunchServices, so the answer is
-// about the helper's own permission. A variable for tests.
-var inputPreflight = func(ctx context.Context, helper string) string {
+// about the helper's own permission.
+func runPreflight(ctx context.Context, helper string) string {
 	dir, err := os.MkdirTemp("", "persona-input-")
 	if err != nil {
 		return "unknown"
@@ -238,13 +266,13 @@ func parseInputPreflight(out string) string {
 	return ""
 }
 
-// inputPermissions keeps the helper's answer for a minute, as for Persona Screen; forget drops it (the helper said
+// inputPermissionCache keeps the helper's answer for a minute, as for Persona Screen; forget drops it (the helper said
 // otherwise when it started).
-var inputPermissions = &inputPermissionCache{ttl: time.Minute}
-
 type inputPermissionCache struct {
+	ttl       time.Duration
+	preflight func(ctx context.Context, helper string) string
+
 	mu     sync.Mutex
-	ttl    time.Duration
 	helper string
 	at     time.Time
 	value  string
@@ -265,7 +293,7 @@ func (c *inputPermissionCache) raw(ctx context.Context, helper string) string {
 	if c.helper == helper && !c.at.IsZero() && time.Since(c.at) < c.ttl {
 		return c.value
 	}
-	c.helper, c.at, c.value = helper, time.Now(), inputPreflight(ctx, helper)
+	c.helper, c.at, c.value = helper, time.Now(), c.preflight(ctx, helper)
 	return c.value
 }
 
@@ -275,57 +303,53 @@ func (c *inputPermissionCache) forget() {
 	c.mu.Unlock()
 }
 
-// inputAsks records which helper version macOS was asked about: the first time a phone that scrolls by pixels says hello
-// while the helper may not post events, the node starts it with --request-permission, once per version. macOS shows its
-// window on the Mac's own screen, which that phone is showing at that moment; only the user answers it (nothing in
-// Persona does, #4336).
-var inputAsks = screenport.NewAskRecord(func() string {
-	return filepath.Join(screenport.HelperCopyDir(), "Persona Input.asked")
-})
-
-// screenInputStatus is screen_input for the computer and browser statuses: nil while advertiseScreenInput is off, the
+// Status is screen_input for the computer and browser statuses: nil while advertiseScreenInput is off, the
 // InputWrap parser port is absent (tag-cut build or run-time switch-off), on a non-Mac, or without the helper.
-func screenInputStatus(ctx context.Context) *proto.ScreenInput {
-	if !advertiseScreenInput || inputWrapFor(nodeModules()) == nil {
+func (h *Helper) Status(ctx context.Context) *proto.ScreenInput {
+	if !advertiseScreenInput || h.wrapFor(h.modules()) == nil {
 		return nil
 	}
-	helper, stamp := inputHelpers.current(ctx, func(string, ...any) {})
+	helper, stamp := h.resolver.current(ctx, func(string, ...any) {})
 	if helper == "" {
 		return nil
 	}
-	s := &proto.ScreenInput{Version: screenInputVersion, Permission: inputPermissions.get(ctx, helper)}
+	s := &proto.ScreenInput{Version: screenInputVersion, Permission: h.permissions.get(ctx, helper)}
 	if s.Permission == "missing" {
-		s.Asked = inputAsks.Asked(stamp)
+		s.Asked = h.asks.Asked(stamp)
 	}
 	return s
 }
 
-// screenInputs runs the helpers for the paired streams: one session a stream, at most inputHelpersMost helpers.
-type screenInputs struct {
+// Streams runs the helpers for a node's paired streams: one session a stream, at most inputHelpersMost helpers.
+type Streams struct {
+	helper  *Helper
 	logf    func(string, ...any)
 	signed  func(pair string) bool // the pair's RFB stream signed in (screenLogins.signedIn)
 	mu      sync.Mutex
 	running int
 }
 
-// inputWrapFor resolves the module's RFB record wrapper for a switch set; a var so root tests inject a fake.
-var inputWrapFor = screenport.InputWrapFor
+// Streams are one node's paired streams. signed says whether a pair's RFB stream signed in; one that did not starts
+// nothing.
+func (h *Helper) Streams(logf func(string, ...any), signed func(pair string) bool) *Streams {
+	return &Streams{helper: h, logf: logf, signed: signed}
+}
 
-// wrap reads a paired 5900 connection for scroll records through the screen-share module's RFB parser (the
+// Wrap reads a paired 5900 connection for scroll records through the screen-share module's RFB parser (the
 // InputWrap port), its session starting the helper on hello. Without the module or with it switched off the port is
 // nil and the connection passes through untouched, so plain RFB relay keeps working.
-func (s *screenInputs) wrap(pair string, c net.Conn) net.Conn {
+func (s *Streams) Wrap(pair string, c net.Conn) net.Conn {
 	if pair == "" {
 		return c
 	}
-	wrap := inputWrapFor(nodeModules())
+	wrap := s.helper.wrapFor(s.helper.modules())
 	if wrap == nil {
 		return c
 	}
 	return wrap(c, &inputSession{inputs: s, pair: pair})
 }
 
-func (s *screenInputs) take() bool {
+func (s *Streams) take() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running >= inputHelpersMost {
@@ -335,7 +359,7 @@ func (s *screenInputs) take() bool {
 	return true
 }
 
-func (s *screenInputs) release() {
+func (s *Streams) release() {
 	s.mu.Lock()
 	if s.running > 0 {
 		s.running--
@@ -343,9 +367,8 @@ func (s *screenInputs) release() {
 	s.mu.Unlock()
 }
 
-// inputStart starts the helper on its socket and returns it once it said the token and whether it may post events.
-// A variable for tests.
-var inputStart = func(ctx context.Context, helper string) (net.Conn, bool, error) {
+// startHelper starts the helper on its socket and returns it once it said the token and whether it may post events.
+func startHelper(ctx context.Context, helper string) (net.Conn, bool, error) {
 	c, err := screenport.DialHelper(ctx, helper) // the same socket, token and wait as Persona Screen's
 	if err != nil {
 		return nil, false, err
@@ -362,7 +385,7 @@ var inputStart = func(ctx context.Context, helper string) (net.Conn, bool, error
 
 // inputSession is one stream's: its helper once started, records to it through a queue (the relay never waits on it).
 type inputSession struct {
-	inputs *screenInputs
+	inputs *Streams
 	pair   string
 
 	mu      sync.Mutex
@@ -391,18 +414,21 @@ func (s *inputSession) Hello() {
 func (s *inputSession) start() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	logf := s.inputs.logf
+	logf, h := s.inputs.logf, s.inputs.helper
 	if !s.inputs.signed(s.pair) {
 		return
 	}
-	helper, stamp := inputHelpers.current(ctx, logf)
+	helper, stamp := h.resolver.current(ctx, logf)
 	if helper == "" {
 		return
 	}
-	switch inputPermissions.get(ctx, helper) {
+	switch h.permissions.get(ctx, helper) {
 	case "granted":
 	case "missing":
-		if inputAsks.Claim(stamp) {
+		// Once per helper version: the first time a phone that scrolls by pixels says hello while the helper may not
+		// post events. macOS shows its window on the Mac's own screen, which that phone is showing at that moment;
+		// only the user answers it (nothing in Persona does, #4336).
+		if h.asks.Claim(stamp) {
 			if err := screenport.LaunchHelper(ctx, helper, "--request-permission"); err != nil {
 				logf("input helper: asking macOS for Accessibility: %v", err)
 			}
@@ -414,13 +440,13 @@ func (s *inputSession) start() {
 	if !s.inputs.take() {
 		return
 	}
-	conn, granted, err := inputStart(ctx, helper)
+	conn, granted, err := h.start(ctx, helper)
 	if err != nil || !granted {
 		s.inputs.release()
 		if err != nil {
 			logf("input helper: %v", err)
 		} else {
-			inputPermissions.forget() // it says it may not: the next status asks again
+			h.permissions.forget() // it says it may not: the next status asks again
 		}
 		return
 	}

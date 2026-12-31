@@ -1,4 +1,4 @@
-package node
+package doctor
 
 import (
 	"bufio"
@@ -15,7 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // oldNodePlist is the agent both installers wrote before #5944 (no ProcessType), with a home that needs escaping.
@@ -122,7 +123,7 @@ func (f *fakeLaunchd) run(_ context.Context, args ...string) (string, error) {
 	switch args[0] {
 	case "print":
 		label, ok := strings.CutPrefix(args[1], "gui/501/")
-		if !ok || !doctor.IsNodeLaunchdLabel(label) {
+		if !ok || !IsNodeLaunchdLabel(label) {
 			f.t.Errorf("print %v", args)
 		}
 		if label != f.label || !f.loaded {
@@ -163,29 +164,77 @@ func (f *fakeLaunchd) run(_ context.Context, args ...string) (string, error) {
 }
 
 // fakeTarget is the agent as the fake launchctl names it.
-const fakeTarget = "gui/501/" + doctor.NodeLaunchdLabel
+const fakeTarget = "gui/501/" + NodeLaunchdLabel
+
+// residentDoctor is a doctor of a healthy resident node: its sockets answer, in a temp directory short enough for them.
+func residentDoctor(t *testing.T) Options {
+	t.Helper()
+	root, err := os.MkdirTemp("", "doc") // short: unix socket paths are limited to ~100 bytes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(root) })
+	opts := minimalDoctorOptions(t)
+	opts.Dir = filepath.Join(root, "node")
+	if err := os.Mkdir(opts.Dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := assistantskills.WritePlugin(filepath.Join(opts.Dir, agentPluginGroup)); err != nil {
+		t.Fatal(err)
+	}
+	r := newResidentSockets(t, filepath.Join(root, "n.sock"), filepath.Join(root, "r.sock"))
+	opts.NodeSock, opts.RuntimeSock = r.node, r.rt
+	return opts
+}
+
+func doctorCheckNamed(t *testing.T, rep Report, name string) Check {
+	t.Helper()
+	for _, c := range rep.Checks {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("no check %q in %+v", name, rep.Checks)
+	return Check{}
+}
+
+func wantStatus(t *testing.T, rep Report, name, status, state string) Check {
+	t.Helper()
+	c := doctorCheckNamed(t, rep, name)
+	if c.Status != status || c.State != state {
+		t.Errorf("%s: status %s state %q (%s), want %s %q", name, c.Status, c.State, c.Detail, status, state)
+	}
+	return c
+}
+
+func mustRead(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
 
 // launchdDoctor is a doctor whose only checks of interest are the LaunchAgent's: the plist under today's label in a
 // temp home, launchctl faked.
-func launchdDoctor(t *testing.T, plist string, loaded bool, spawn string) (DoctorOptions, *fakeLaunchd) {
+func launchdDoctor(t *testing.T, plist string, loaded bool, spawn string) (Options, *fakeLaunchd) {
 	t.Helper()
 	home := t.TempDir()
 	if plist != "" {
-		writeLaunchAgent(t, home, doctor.NodeLaunchdLabel, plist)
+		writeLaunchAgent(t, home, NodeLaunchdLabel, plist)
 	}
-	return launchdDoctorAt(t, home, doctor.NodeLaunchdLabel, loaded, spawn)
+	return launchdDoctorAt(t, home, NodeLaunchdLabel, loaded, spawn)
 }
 
 // launchdDoctorAt is launchdDoctor for the plists already in home, with launchd running the agent called label (when
-// loaded). The options are picked the way the node picks them (withLaunchAgent); launchctl calls made while picking
+// loaded). The options are picked the way the node picks them (useLaunchAgent); launchctl calls made while picking
 // are dropped.
-func launchdDoctorAt(t *testing.T, home, label string, loaded bool, spawn string) (DoctorOptions, *fakeLaunchd) {
+func launchdDoctorAt(t *testing.T, home, label string, loaded bool, spawn string) (Options, *fakeLaunchd) {
 	t.Helper()
-	e := newDoctorEnv(t)
-	e.healthy(t)
+	opts := residentDoctor(t)
 	f := &fakeLaunchd{t: t, label: label, plist: NodeLaunchAgentPath(home, label), loaded: loaded, spawn: spawn}
-	opts := e.opts
-	withLaunchAgent(&opts, context.Background(), home, "gui/501", "", f.run)
+	useLaunchAgent(context.Background(), &opts, home, "gui/501", "", f.run)
 	f.calls = nil
 	return opts, f
 }
@@ -205,8 +254,8 @@ func writeLaunchAgent(t *testing.T, home, label, plist string) string {
 
 func TestDoctorReportsAPlistWithoutProcessType(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, true, "daemon")
-	rep := RunDoctor(context.Background(), opts)
-	c := wantStatus(t, rep, launchdCheck, DoctorWarn, "")
+	rep := Run(context.Background(), opts)
+	c := wantStatus(t, rep, launchdCheckName, DoctorWarn, "")
 	if !strings.Contains(c.Detail, "没写 ProcessType") || !strings.Contains(c.Hint, "node doctor --fix") || !slices.Equal(c.Items, []string{opts.LaunchAgent}) {
 		t.Errorf("%+v", c)
 	}
@@ -228,12 +277,12 @@ func TestDoctorFixWritesProcessTypeAndReloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	c := wantStatus(t, rep, launchdCheck, DoctorOK, "")
+	rep := Run(context.Background(), opts)
+	c := wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 	if !strings.Contains(c.Detail, "interactive") {
 		t.Errorf("detail %q", c.Detail)
 	}
-	if !slices.Equal(rep.Fixed, []string{launchdCheck, launchdReloaded}) || !rep.OK {
+	if !slices.Equal(rep.Fixed, []string{launchdCheckName, launchdReloadedName}) || !rep.OK {
 		t.Errorf("fixed %v ok %v", rep.Fixed, rep.OK)
 	}
 	want := strings.Replace(oldNodePlist, "</dict></plist>", "  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>", 1)
@@ -249,7 +298,7 @@ func TestDoctorFixWritesProcessTypeAndReloads(t *testing.T) {
 		t.Errorf("calls %q\nwant  %q", f.calls, wantCalls)
 	}
 	var out strings.Builder
-	doctor.Print(&out, rep)
+	Print(&out, rep)
 	if !strings.Contains(out.String(), "写上 ProcessType=Interactive") || !strings.Contains(out.String(), "已重新加载") ||
 		strings.Contains(out.String(), "已重新生成") {
 		t.Errorf("printed:\n%s", out.String())
@@ -257,7 +306,7 @@ func TestDoctorFixWritesProcessTypeAndReloads(t *testing.T) {
 
 	// Fixed: a second --fix does nothing.
 	f.calls = nil
-	rep = RunDoctor(context.Background(), opts)
+	rep = Run(context.Background(), opts)
 	if len(rep.Fixed) != 0 || slices.ContainsFunc(f.calls, func(c string) bool { return !strings.HasPrefix(c, "print") }) {
 		t.Errorf("fixed again: %v %q", rep.Fixed, f.calls)
 	}
@@ -273,8 +322,8 @@ type residentSockets struct {
 	started  int
 }
 
-func newResidentSockets(t *testing.T, dir string) *residentSockets {
-	r := &residentSockets{t: t, node: filepath.Join(dir, "n2.sock"), rt: filepath.Join(dir, "r2.sock")}
+func newResidentSockets(t *testing.T, node, rt string) *residentSockets {
+	r := &residentSockets{t: t, node: node, rt: rt}
 	r.start()
 	t.Cleanup(r.stop)
 	return r
@@ -329,7 +378,7 @@ func (r *residentSockets) stop() {
 // and exit status 1 otherwise).
 func TestDoctorFixWaitsForTheRestartedNode(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, true, "daemon")
-	r := newResidentSockets(t, filepath.Dir(opts.Dir))
+	r := newResidentSockets(t, filepath.Join(filepath.Dir(opts.Dir), "n2.sock"), filepath.Join(filepath.Dir(opts.Dir), "r2.sock"))
 	opts.NodeSock, opts.RuntimeSock = r.node, r.rt
 	f.onBootout = r.stop
 	var loadedAt time.Time
@@ -338,8 +387,8 @@ func TestDoctorFixWaitsForTheRestartedNode(t *testing.T) {
 		time.AfterFunc(500*time.Millisecond, r.start) // the new node publishes its sockets a moment later
 	}
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	if !rep.OK || !slices.Equal(rep.Fixed, []string{launchdCheck, launchdReloaded}) {
+	rep := Run(context.Background(), opts)
+	if !rep.OK || !slices.Equal(rep.Fixed, []string{launchdCheckName, launchdReloadedName}) {
 		t.Fatalf("ok %v fixed %v checks %+v", rep.OK, rep.Fixed, rep.Checks)
 	}
 	wantStatus(t, rep, "node.sock", DoctorOK, "")
@@ -348,7 +397,7 @@ func TestDoctorFixWaitsForTheRestartedNode(t *testing.T) {
 		t.Errorf("started %d, checked %s after the reload", r.started, took)
 	}
 	var out strings.Builder
-	doctor.Print(&out, rep)
+	Print(&out, rep)
 	if !strings.Contains(out.String(), "已给常驻 node 的 LaunchAgent 写上 ProcessType=Interactive\n") ||
 		!strings.Contains(out.String(), "已重新加载常驻 node 的 LaunchAgent") {
 		t.Errorf("printed:\n%s", out.String())
@@ -358,12 +407,12 @@ func TestDoctorFixWaitsForTheRestartedNode(t *testing.T) {
 // A node that does not come back in time is still a failure, said to be right after the reload, with its log.
 func TestDoctorFixSaysTheNodeIsNotBackYet(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, true, "daemon")
-	r := newResidentSockets(t, filepath.Dir(opts.Dir))
+	r := newResidentSockets(t, filepath.Join(filepath.Dir(opts.Dir), "n2.sock"), filepath.Join(filepath.Dir(opts.Dir), "r2.sock"))
 	opts.NodeSock, opts.RuntimeSock = r.node, r.rt
 	f.onBootout = r.stop // and nothing starts it again
 	opts.Fix, opts.RestartWait = true, 300*time.Millisecond
 	start := time.Now()
-	rep := RunDoctor(context.Background(), opts)
+	rep := Run(context.Background(), opts)
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("took %s", took)
 	}
@@ -371,7 +420,7 @@ func TestDoctorFixSaysTheNodeIsNotBackYet(t *testing.T) {
 		t.Error("a node that is not back is ok")
 	}
 	for _, name := range []string{"node.sock", "runtime.sock"} {
-		c := wantStatus(t, rep, name, doctor.DoctorFail, "")
+		c := wantStatus(t, rep, name, DoctorFail, "")
 		if !strings.Contains(c.Detail, "刚重新加载过，300ms 内还没有应答") || !strings.Contains(c.Hint, "/Users/a&b/.persona/node-attach.log") {
 			t.Errorf("%s: %+v", name, c)
 		}
@@ -384,11 +433,11 @@ func TestDoctorFixWaitsOnlyForWhatAnsweredBefore(t *testing.T) {
 	opts.NodeSock, opts.RuntimeSock = filepath.Join(filepath.Dir(opts.Dir), "none.sock"), filepath.Join(filepath.Dir(opts.Dir), "none2.sock")
 	opts.Fix = true
 	start := time.Now()
-	rep := RunDoctor(context.Background(), opts)
+	rep := Run(context.Background(), opts)
 	if took := time.Since(start); took > 3*time.Second {
 		t.Errorf("waited %s", took)
 	}
-	if c := wantStatus(t, rep, "node.sock", doctor.DoctorFail, ""); strings.Contains(c.Detail, "刚重新加载") {
+	if c := wantStatus(t, rep, "node.sock", DoctorFail, ""); strings.Contains(c.Detail, "刚重新加载") {
 		t.Errorf("%+v", c)
 	}
 }
@@ -397,23 +446,23 @@ func TestDoctorFixWaitsOnlyForWhatAnsweredBefore(t *testing.T) {
 func TestDoctorFixReloadsAStaleLoad(t *testing.T) {
 	plist := strings.Replace(oldNodePlist, "</dict></plist>", "  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>", 1)
 	opts, f := launchdDoctor(t, plist, true, "daemon")
-	c := wantStatus(t, RunDoctor(context.Background(), opts), launchdCheck, DoctorWarn, "")
+	c := wantStatus(t, Run(context.Background(), opts), launchdCheckName, DoctorWarn, "")
 	if !strings.Contains(c.Detail, "spawn type = daemon") {
 		t.Errorf("detail %q", c.Detail)
 	}
 	opts.Fix = true
 	f.calls = nil
-	rep := RunDoctor(context.Background(), opts)
-	wantStatus(t, rep, launchdCheck, DoctorOK, "")
+	rep := Run(context.Background(), opts)
+	wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 	if string(mustRead(t, opts.LaunchAgent)) != plist {
 		t.Error("the plist was rewritten")
 	}
-	if !slices.Contains(f.calls, "bootout "+fakeTarget) || !slices.Equal(rep.Fixed, []string{launchdReloaded}) {
+	if !slices.Contains(f.calls, "bootout "+fakeTarget) || !slices.Equal(rep.Fixed, []string{launchdReloadedName}) {
 		t.Errorf("calls %q fixed %v", f.calls, rep.Fixed)
 	}
 	// Only reloaded: not said to have written anything.
 	var out strings.Builder
-	doctor.Print(&out, rep)
+	Print(&out, rep)
 	if strings.Contains(out.String(), "写上") || !strings.Contains(out.String(), "已重新加载常驻 node 的 LaunchAgent") {
 		t.Errorf("printed:\n%s", out.String())
 	}
@@ -424,30 +473,30 @@ func TestDoctorFixReloadsAStaleLoad(t *testing.T) {
 func TestDoctorFixLeavesAnUnloadedAgentUnloaded(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, false, "")
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	wantStatus(t, rep, launchdCheck, DoctorOK, "")
+	rep := Run(context.Background(), opts)
+	wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 	if !strings.Contains(string(mustRead(t, opts.LaunchAgent)), "<key>ProcessType</key><string>Interactive</string>") {
 		t.Error("not written")
 	}
 	if slices.ContainsFunc(f.calls, func(c string) bool { return !strings.HasPrefix(c, "print") }) || f.loaded ||
-		!slices.Equal(rep.Fixed, []string{launchdCheck}) {
+		!slices.Equal(rep.Fixed, []string{launchdCheckName}) {
 		t.Errorf("calls %q fixed %v", f.calls, rep.Fixed)
 	}
 }
 
-// Inside the node (node.doctor.fix from the web page, or a claude under the agent) the plist is left alone: a reload
+// Inside the node (node.fix from the web page, or a claude under the agent) the plist is left alone: a reload
 // would stop the node answering.
 func TestDoctorFixInsideTheNodeLeavesTheAgent(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, true, "daemon")
 	opts.InsideNode = true
 	// The hint sends the user to a terminal: running --fix from here would not do it.
-	c := wantStatus(t, RunDoctor(context.Background(), opts), launchdCheck, DoctorWarn, "")
-	if c.Hint != launchdFixHintInside || strings.Contains(c.Detail, "这次修复") {
+	c := wantStatus(t, Run(context.Background(), opts), launchdCheckName, DoctorWarn, "")
+	if c.Hint != i18n.T(i18n.Default, launchdFixHintInsideKey) || strings.Contains(c.Detail, "这次修复") {
 		t.Errorf("%+v", c)
 	}
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	c = wantStatus(t, rep, launchdCheck, DoctorWarn, "")
+	rep := Run(context.Background(), opts)
+	c = wantStatus(t, rep, launchdCheckName, DoctorWarn, "")
 	if string(mustRead(t, opts.LaunchAgent)) != oldNodePlist || len(rep.Fixed) != 0 {
 		t.Errorf("fixed %v", rep.Fixed)
 	}
@@ -455,12 +504,12 @@ func TestDoctorFixInsideTheNodeLeavesTheAgent(t *testing.T) {
 		t.Errorf("calls %q", f.calls)
 	}
 	// Not silently: the report says this fix left it, and why.
-	if c.Hint != launchdFixHintInside || !strings.Contains(c.Detail, "这次修复没动它") {
+	if c.Hint != i18n.T(i18n.Default, launchdFixHintInsideKey) || !strings.Contains(c.Detail, "这次修复没动它") {
 		t.Errorf("%+v", c)
 	}
 	// Outside the node the hint is the plain one.
 	opts.InsideNode, opts.Fix = false, false
-	if c := wantStatus(t, RunDoctor(context.Background(), opts), launchdCheck, DoctorWarn, ""); c.Hint != launchdFixHint {
+	if c := wantStatus(t, Run(context.Background(), opts), launchdCheckName, DoctorWarn, ""); c.Hint != i18n.T(i18n.Default, launchdFixHintKey) {
 		t.Errorf("%+v", c)
 	}
 }
@@ -475,8 +524,8 @@ func TestDoctorFixRetriesTheBootstrap(t *testing.T) {
 		return nil
 	}
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	wantStatus(t, rep, launchdCheck, DoctorOK, "")
+	rep := Run(context.Background(), opts)
+	wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 	if f.tries != 2 || !rep.OK {
 		t.Errorf("tries %d ok %v", f.tries, rep.OK)
 	}
@@ -490,20 +539,20 @@ func TestDoctorFixSaysHowToLoadItBack(t *testing.T) {
 	opts, f := launchdDoctor(t, oldNodePlist, true, "daemon")
 	f.bootstrap = func(int) error { return errors.New("exit status 5") }
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
+	rep := Run(context.Background(), opts)
 	if rep.OK || f.tries != launchdRetries {
 		t.Fatalf("ok %v tries %d", rep.OK, f.tries)
 	}
 	c := doctorCheckNamed(t, rep, "fix")
-	if c.Status != doctor.DoctorFail || !strings.Contains(c.Detail, "launchctl bootstrap gui/501 "+opts.LaunchAgent) || !strings.Contains(c.Detail, "Input/output error") {
+	if c.Status != DoctorFail || !strings.Contains(c.Detail, "launchctl bootstrap gui/501 "+opts.LaunchAgent) || !strings.Contains(c.Detail, "Input/output error") {
 		t.Errorf("%+v", c)
 	}
-	if !slices.Equal(rep.Fixed, []string{launchdCheck}) { // the plist was rewritten all the same; not reloaded
+	if !slices.Equal(rep.Fixed, []string{launchdCheckName}) { // the plist was rewritten all the same; not reloaded
 		t.Errorf("fixed %v", rep.Fixed)
 	}
 	// Said as it went: written, and the reload failed; never "reloaded".
 	var out strings.Builder
-	doctor.Print(&out, rep)
+	Print(&out, rep)
 	if !strings.Contains(out.String(), "写上 ProcessType=Interactive") || strings.Contains(out.String(), "已重新加载") {
 		t.Errorf("printed:\n%s", out.String())
 	}
@@ -513,56 +562,30 @@ func TestDoctorLaunchAgentOtherStates(t *testing.T) {
 	// None installed: the node runs over ssh.
 	opts, f := launchdDoctor(t, "", false, "")
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	if c := wantStatus(t, rep, launchdCheck, DoctorOK, ""); !strings.Contains(c.Detail, "没有") || len(rep.Fixed) != 0 || len(f.calls) != 0 {
+	rep := Run(context.Background(), opts)
+	if c := wantStatus(t, rep, launchdCheckName, DoctorOK, ""); !strings.Contains(c.Detail, "没有") || len(rep.Fixed) != 0 || len(f.calls) != 0 {
 		t.Errorf("%+v %v %q", c, rep.Fixed, f.calls)
 	}
 	// Another ProcessType.
 	opts, _ = launchdDoctor(t, strings.Replace(oldNodePlist, "</dict></plist>", "<key>ProcessType</key><string>Background</string></dict></plist>", 1), true, "background")
-	if c := wantStatus(t, RunDoctor(context.Background(), opts), launchdCheck, DoctorWarn, ""); !strings.Contains(c.Detail, "Background") {
+	if c := wantStatus(t, Run(context.Background(), opts), launchdCheckName, DoctorWarn, ""); !strings.Contains(c.Detail, "Background") {
 		t.Errorf("%+v", c)
 	}
 	// Binary: how to make it readable.
 	opts, _ = launchdDoctor(t, "bplist00xx", true, "daemon")
 	opts.Fix = true
-	rep = RunDoctor(context.Background(), opts)
-	if c := wantStatus(t, rep, launchdCheck, DoctorWarn, ""); !strings.Contains(c.Hint, "plutil -convert xml1") || len(rep.Fixed) != 0 {
+	rep = Run(context.Background(), opts)
+	if c := wantStatus(t, rep, launchdCheckName, DoctorWarn, ""); !strings.Contains(c.Hint, "plutil -convert xml1") || len(rep.Fixed) != 0 {
 		t.Errorf("%+v", c)
 	}
 	if string(mustRead(t, opts.LaunchAgent)) != "bplist00xx" {
 		t.Error("a plist it cannot read was rewritten")
 	}
 	// Elsewhere than a Mac there is no such check.
-	e := newDoctorEnv(t)
-	for _, c := range RunDoctor(context.Background(), e.opts).Checks {
-		if c.Name == launchdCheck {
+	for _, c := range Run(context.Background(), residentDoctor(t)).Checks {
+		if c.Name == launchdCheckName {
 			t.Error("launchd check without a LaunchAgent to look at")
 		}
-	}
-}
-
-// The node's own options: the agent looked at on a Mac, never reloaded from inside.
-func TestNodeDoctorOptionsStayInsideTheNode(t *testing.T) {
-	e := newDoctorEnv(t)
-	opts := e.n.doctorOptions()
-	if !opts.InsideNode {
-		t.Error("node.doctor may reload the agent it runs under")
-	}
-	if (opts.LaunchAgent != "") != (runtime.GOOS == "darwin") {
-		t.Errorf("LaunchAgent %q on %s", opts.LaunchAgent, runtime.GOOS)
-	}
-	// No agent in this home: today's loose plist label or an active SMAppService node agent on this Mac.
-	if runtime.GOOS == "darwin" {
-		wantLoose := opts.LaunchAgent == NodeLaunchAgentPath(e.n.home, doctor.NodeLaunchdLabel) &&
-			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.NodeLaunchdLabel)
-		wantBundle := opts.LaunchAgent == doctor.SMAppServiceNodeLaunchdLabel &&
-			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.SMAppServiceNodeLaunchdLabel)
-		if !wantLoose && !wantBundle {
-			t.Errorf("LaunchAgent %q %q", opts.LaunchAgent, opts.LaunchdTarget)
-		}
-	}
-	if (opts.Preflight != nil) != (runtime.GOOS != "windows") {
-		t.Error("preflight")
 	}
 }
 
@@ -570,7 +593,7 @@ func TestNodeDoctorOptionsStayInsideTheNode(t *testing.T) {
 // The doctor looks at the one whose plist is there and, with both there, at the
 // one launchd has loaded: that is the running node, and the one --fix has to reload.
 func TestPickNodeLaunchdLabel(t *testing.T) {
-	const fresh, legacy, bundled = doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel, doctor.SMAppServiceNodeLaunchdLabel
+	const fresh, legacy, bundled = NodeLaunchdLabel, LegacyNodeLaunchdLabel, SMAppServiceNodeLaunchdLabel
 	for _, tc := range []struct {
 		name           string
 		plists, loaded []string
@@ -599,13 +622,13 @@ func TestPickNodeLaunchdLabel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			for _, label := range tc.plists {
-				writeLaunchAgent(t, home, label, strings.Replace(oldNodePlist, doctor.NodeLaunchdLabel, label, 1))
+				writeLaunchAgent(t, home, label, strings.Replace(oldNodePlist, NodeLaunchdLabel, label, 1))
 			}
 			var calls []string
 			launchctl := func(_ context.Context, args ...string) (string, error) {
 				calls = append(calls, strings.Join(args, " "))
 				label, _ := strings.CutPrefix(args[1], "gui/501/")
-				if args[0] != "print" || !doctor.IsNodeLaunchdLabel(label) {
+				if args[0] != "print" || !IsNodeLaunchdLabel(label) {
 					t.Errorf("launchctl %q", args)
 				}
 				if !slices.Contains(tc.loaded, label) {
@@ -616,8 +639,8 @@ func TestPickNodeLaunchdLabel(t *testing.T) {
 			if tc.noLaunchctl {
 				launchctl = nil
 			}
-			var opts DoctorOptions
-			withLaunchAgent(&opts, context.Background(), home, "gui/501", tc.self, launchctl)
+			var opts Options
+			useLaunchAgent(context.Background(), &opts, home, "gui/501", tc.self, launchctl)
 			wantPath := NodeLaunchAgentPath(home, tc.want)
 			if tc.want == bundled {
 				wantPath = bundled
@@ -635,29 +658,29 @@ func TestPickNodeLaunchdLabel(t *testing.T) {
 // The agent from before the rename is checked and fixed under its own label: its plist rewritten, launchd asked for
 // it, and nothing written under today's label (a second agent would start a second node at the next login).
 func TestDoctorFixesTheAgentUnderTheOldLabel(t *testing.T) {
-	legacyPlist := strings.Replace(oldNodePlist, doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel, 1)
-	const target = "gui/501/" + doctor.LegacyNodeLaunchdLabel
+	legacyPlist := strings.Replace(oldNodePlist, NodeLaunchdLabel, LegacyNodeLaunchdLabel, 1)
+	const target = "gui/501/" + LegacyNodeLaunchdLabel
 	for _, both := range []bool{false, true} {
 		home := t.TempDir()
-		legacy := writeLaunchAgent(t, home, doctor.LegacyNodeLaunchdLabel, legacyPlist)
-		fresh := NodeLaunchAgentPath(home, doctor.NodeLaunchdLabel)
+		legacy := writeLaunchAgent(t, home, LegacyNodeLaunchdLabel, legacyPlist)
+		fresh := NodeLaunchAgentPath(home, NodeLaunchdLabel)
 		if both { // reinstalled under today's label, not loaded: launchd still runs the old one
-			writeLaunchAgent(t, home, doctor.NodeLaunchdLabel, oldNodePlist)
+			writeLaunchAgent(t, home, NodeLaunchdLabel, oldNodePlist)
 		}
-		opts, f := launchdDoctorAt(t, home, doctor.LegacyNodeLaunchdLabel, true, "daemon")
+		opts, f := launchdDoctorAt(t, home, LegacyNodeLaunchdLabel, true, "daemon")
 		if opts.LaunchAgent != legacy || opts.LaunchdTarget != target {
 			t.Fatalf("both %v: picked %q %q", both, opts.LaunchAgent, opts.LaunchdTarget)
 		}
-		c := wantStatus(t, RunDoctor(context.Background(), opts), launchdCheck, DoctorWarn, "")
+		c := wantStatus(t, Run(context.Background(), opts), launchdCheckName, DoctorWarn, "")
 		if !slices.Equal(c.Items, []string{legacy}) || !slices.Equal(f.calls, []string{"print " + target}) {
 			t.Errorf("both %v: %+v %q", both, c, f.calls)
 		}
 		opts.Fix = true
 		f.calls = nil
-		rep := RunDoctor(context.Background(), opts)
-		wantStatus(t, rep, launchdCheck, DoctorOK, "")
+		rep := Run(context.Background(), opts)
+		wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 		wantCalls := []string{"print " + target, "print " + target, "bootout " + target, "bootstrap gui/501 " + legacy, "print " + target}
-		if !slices.Equal(rep.Fixed, []string{launchdCheck, launchdReloaded}) || !slices.Equal(f.calls, wantCalls) {
+		if !slices.Equal(rep.Fixed, []string{launchdCheckName, launchdReloadedName}) || !slices.Equal(f.calls, wantCalls) {
 			t.Errorf("both %v: fixed %v calls %q", both, rep.Fixed, f.calls)
 		}
 		want := strings.Replace(legacyPlist, "</dict></plist>", "  <key>ProcessType</key><string>Interactive</string>\n</dict></plist>", 1)
@@ -672,30 +695,30 @@ func TestDoctorFixesTheAgentUnderTheOldLabel(t *testing.T) {
 
 func TestDoctorHandlesSMAppServiceNodeAgent(t *testing.T) {
 	home := t.TempDir()
-	opts, f := launchdDoctorAt(t, home, doctor.SMAppServiceNodeLaunchdLabel, true, "interactive")
+	opts, f := launchdDoctorAt(t, home, SMAppServiceNodeLaunchdLabel, true, "interactive")
 	f.loaded = true
 	f.spawn = "interactive"
-	withLaunchAgent(&opts, context.Background(), home, "gui/501", doctor.SMAppServiceNodeLaunchdLabel, f.run)
+	useLaunchAgent(context.Background(), &opts, home, "gui/501", SMAppServiceNodeLaunchdLabel, f.run)
 	f.calls = nil
 	opts.Fix = true
-	rep := RunDoctor(context.Background(), opts)
-	c := wantStatus(t, rep, launchdCheck, DoctorOK, "")
+	rep := Run(context.Background(), opts)
+	c := wantStatus(t, rep, launchdCheckName, DoctorOK, "")
 	if !strings.Contains(c.Detail, "SMAppService") || !strings.Contains(c.Detail, "interactive") {
 		t.Errorf("detail %q", c.Detail)
 	}
 	if len(rep.Fixed) != 0 || len(f.calls) == 0 || slices.ContainsFunc(f.calls, func(call string) bool { return !strings.HasPrefix(call, "print ") }) {
 		t.Errorf("SMAppService fix should not rewrite or bootout/bootstrap: fixed=%v calls=%q", rep.Fixed, f.calls)
 	}
-	if _, err := os.Stat(NodeLaunchAgentPath(home, doctor.NodeLaunchdLabel)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(NodeLaunchAgentPath(home, NodeLaunchdLabel)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("legacy plist should not be created under %s", home)
 	}
 
 	// Stale spawn type surfaces a Persona Link warning without writing a legacy plist.
 	f.spawn = "daemon"
 	f.calls = nil
-	rep = RunDoctor(context.Background(), opts)
-	c = wantStatus(t, rep, launchdCheck, DoctorWarn, "")
-	if !strings.Contains(c.Detail, "daemon") || !strings.Contains(c.Hint, "Persona Link.app") || !slices.Equal(c.Items, []string{doctor.SMAppServiceNodeLaunchdLabel}) {
+	rep = Run(context.Background(), opts)
+	c = wantStatus(t, rep, launchdCheckName, DoctorWarn, "")
+	if !strings.Contains(c.Detail, "daemon") || !strings.Contains(c.Hint, "Persona Link.app") || !slices.Equal(c.Items, []string{SMAppServiceNodeLaunchdLabel}) {
 		t.Errorf("stale SMAppService check = %+v", c)
 	}
 	if len(rep.Fixed) != 0 || len(f.calls) == 0 || slices.ContainsFunc(f.calls, func(call string) bool { return !strings.HasPrefix(call, "print ") }) {

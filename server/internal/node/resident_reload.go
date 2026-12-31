@@ -12,6 +12,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/nodeupdate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,12 +37,7 @@ type ResidentReload struct {
 	logger                *log.Logger
 	draining              *proto.NodeUpdateDraining
 	preflight             update.PreflightSlot
-	bundleMu              sync.Mutex
-	bundleExit            func()
-	bundleParked          bool
-	bundleParkToken       string
-	bundleParkGen         uint64
-	bundleParkTimer       *time.Timer
+	bundle                *nodeupdate.BundlePark // set before serving; nil takes no .app bundle swap
 }
 
 func (r *ResidentReload) enter() (func(), error) {
@@ -271,7 +267,31 @@ func HandoverAckAbandoned(err error) bool {
 
 func (n *Node) SetResidentReload(r *ResidentReload) {
 	n.reload = r
-	n.updateSvc.SetGraceSetter(r)
+	n.updater.SetGraceSetter(r)
+}
+
+// SetBundlePark lets the resident be parked for an external .app bundle swap. Set it before serving.
+func (r *ResidentReload) SetBundlePark(park *nodeupdate.BundlePark) { r.bundle = park }
+
+// bundleUpdate runs the socket's bundle_update.* calls on this resident; without a park it refuses them.
+func (r *ResidentReload) bundleUpdate() nodeupdate.BundleUpdate {
+	if r == nil || r.bundle == nil {
+		return nodeupdate.BundleUpdate{}
+	}
+	return nodeupdate.NewBundleUpdate(r.bundle, r, MarkRestart)
+}
+
+// Freeze pauses admission for a bundle swap's exit. With onlyIdle it refuses while an RPC, a reload or an assistant
+// turn is under way.
+func (r *ResidentReload) Freeze(onlyIdle bool) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if onlyIdle && (r.preparing || r.active > 0 || AssistantsBusy()) {
+		return false
+	}
+	r.paused = true
+	r.prepareHeadlessPaused = true
+	return true
 }
 
 func (r *ResidentReload) Resume() {

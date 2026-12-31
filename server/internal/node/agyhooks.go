@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -76,7 +77,7 @@ func stableAgyHookBin(bin, home string) string {
 }
 
 func stableAgyHookBinIn(bin, dir, home string) string {
-	return runtimeextras.StableAgyHookBin(bin, dir, home, execName(nodeproto.ProgramPersonaNode), !splitProgramsDisabled() && isDaemonProgram(bin), isExecutableFileInfo)
+	return runtimeextras.StableAgyHookBin(bin, dir, home, execName(nodeproto.ProgramPersonaNode), !doctor.SplitProgramsDisabled() && doctor.IsDaemonProgram(bin), doctor.IsExecutableFileInfo)
 }
 
 func agyHooksWanted(bin, dir, home string) (json.RawMessage, error) {
