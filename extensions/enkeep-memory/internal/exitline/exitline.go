@@ -348,8 +348,8 @@ func ClaimsContextForEntry(e *entry.Entry, base settle.ClaimsContext) settle.Cla
 	if ctx.Seed == nil {
 		ctx.Seed = e.Seed
 	}
-	if !ctx.ReviewLegacyProjectScope && ctx.ID == e.ID {
-		ctx.ReviewLegacyProjectScope = settle.ReviewLegacyUniversalEntry(e)
+	if ctx.Seed == nil {
+		ctx.Seed = e.Seed
 	}
 	return ctx
 }
@@ -2208,13 +2208,26 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 		rawLookup = func(entryID string) *entry.Entry {
 			return src.Lookup(strings.TrimSpace(entryID))
 		}
-		base.ColdEntryLookup = rawLookup
+		ctx.ColdEntryLookup = rawLookup
 	}
 	var rawHotLookup func(string) *entry.Entry
 	if src != nil && src.HotLookup != nil {
 		rawHotLookup = func(entryID string) *entry.Entry {
 			return src.HotLookup(strings.TrimSpace(entryID))
 		}
+	}
+	if !ctx.ReviewLegacyProjectScope {
+		var carrier *entry.Entry
+		for _, e := range entries {
+			if e != nil && e.ID == id {
+				carrier = e
+				break
+			}
+		}
+		if carrier == nil && rawHotLookup != nil {
+			carrier = rawHotLookup(id)
+		}
+		ctx.ReviewLegacyProjectScope = settle.ReviewLegacyUniversalEntry(carrier)
 	}
 
 	var live []*entry.Entry

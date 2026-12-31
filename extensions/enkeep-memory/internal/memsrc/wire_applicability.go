@@ -1539,6 +1539,17 @@ func FoldEntriesForWire(id string, entries []*entry.Entry, opts WireFoldOptions,
 		}
 		return WireFoldResult{}
 	}
+	if !opts.reviewLegacy {
+		for _, e := range live {
+			if e.ID == id {
+				opts.reviewLegacy = settle.ReviewLegacyUniversalEntry(e)
+				break
+			}
+		}
+		if !opts.reviewLegacy && opts.Source != nil && opts.Source.HotLookup != nil {
+			opts.reviewLegacy = settle.ReviewLegacyUniversalEntry(opts.Source.HotLookup(id))
+		}
+	}
 
 	reader := opts.Reader
 	if reader == nil {
@@ -2213,9 +2224,6 @@ func (w *wirePersonColdLookup) close() {
 // (or merging local audit deltas in deterministic order).
 func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backingIDs []string, opts WireFoldOptions, personCold *wirePersonColdLookup, audit *WireApplicabilityAudit, review bool) (noSend, attached bool, res WireFoldResult) {
 	opts.reviewLegacy = review
-	if settle.ReviewLegacyUniversalEntry(direct) {
-		opts.reviewLegacy = true
-	}
 	var backing []*entry.Entry
 	if direct != nil {
 		backing = []*entry.Entry{direct}

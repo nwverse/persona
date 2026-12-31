@@ -1155,15 +1155,42 @@ func readMember(m ClaimsMember, ctx ClaimsContext, supersede bool) []ClaimGroupR
 	return readClaims(m.Claims, ctx, supersede, nil).Groups
 }
 
+func coldMemberHasProjectPlace(g *entry.ClaimGroup, fb *entry.ColdClaimFallback) bool {
+	if g != nil {
+		if !claimGroupPlaceActive(*g) {
+			return false
+		}
+		if g.K.R == entry.ReachProject {
+			return true
+		}
+		for _, sc := range g.K.Sc {
+			if sc.K == entry.ScopeProject {
+				return true
+			}
+		}
+	}
+	if fb != nil {
+		if fb.Reach == entry.ReachProject {
+			return true
+		}
+		for _, sc := range fb.Scopes {
+			if sc.Kind == entry.ScopeProject {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede bool, resident bool) []ClaimGroupReading {
 	if cm == nil {
 		return nil
 	}
 	var cold *entry.Entry
-	needsCold := ctx.ReviewLegacyProjectScope && cm.Seed == nil && cm.Fallback != nil
+	needsCold := ctx.ReviewLegacyProjectScope && cm.Seed == nil && coldMemberHasProjectPlace(nil, cm.Fallback)
 	if ctx.ReviewLegacyProjectScope && cm.Seed == nil {
-		for _, g := range cm.Groups {
-			if g.K.B == "" {
+		for i := range cm.Groups {
+			if cm.Groups[i].K.B == "" && coldMemberHasProjectPlace(&cm.Groups[i], nil) {
 				needsCold = true
 				break
 			}
@@ -1215,7 +1242,7 @@ func readColdClaimMember(cm *entry.ColdClaimMember, ctx ClaimsContext, supersede
 		out = make([]ClaimGroupReading, 0, len(cm.Groups))
 		for _, g := range cm.Groups {
 			in := ClaimGroupInput(g, ctx)
-			if g.K.B == "" {
+			if g.K.B == "" && coldMemberHasProjectPlace(&g, nil) {
 				in.legacyScopeReviewable = reviewable
 			}
 			out = append(out, ClaimGroupReading{Group: g, Input: in, App: ComputeApplicability(in)})
