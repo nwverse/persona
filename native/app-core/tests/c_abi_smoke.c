@@ -1888,6 +1888,28 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
 
 /* ---------- session search: one shared inventory and clock, one query at a time ---------- */
 
+static void check_search_web_compat(const char *fixtures) {
+    static const char *const names[] = {"legacy_offline_errors", "herdr_display_titles"};
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/session-search/web-compat.json", fixtures);
+    JValue *doc = load_json(path);
+    const JValue *cases = jget(doc, "cases");
+    size_t count = sizeof(names) / sizeof(names[0]);
+    if (jcount(cases) != count) fail("session-search", "web-compat.json", "wrong case count");
+    for (size_t i = 0; i < count; ++i) {
+        const JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        const JValue *expected = jget(c, "expected");
+        JValue *actual = project_case(persona_core_project_session_search, jget(c, "input"));
+        if (!name || strcmp(name, names[i]) || !actual || !expected || expected->kind != J_ARRAY ||
+            !jequal(actual, expected)) {
+            fail("session-search", names[i], "Web case name or ordered hits differ");
+        }
+        jfree(actual);
+    }
+    jfree(doc);
+}
+
 static void check_session_search(const char *fixtures, const char *manifest_path) {
     const char *domain = "session-search";
     char path[4096];
@@ -2466,7 +2488,7 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
-        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json",
+        "entries/cases.json", "entries/tray/cases.json", "session-search/cases.json", "session-search/web-compat.json",
         "inbox/item_state.json", "inbox/hub_order.json", "inbox/sections.json", "inbox/filters.json", "inbox/agents.json",
         "inbox/ties.json", "inbox/status.json", "inbox/bar.json", "inbox/bar_landing.json", "inbox/bar_search.json",
         "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
@@ -2486,6 +2508,7 @@ int main(int argc, char **argv) {
     check_needs_you(argv[1]);
     check_entries(argv[1], argv[2]);
     check_session_search(argv[1], argv[3]);
+    check_search_web_compat(argv[1]);
     check_inbox(argv[1], argv[4]);
     check_stream(argv[1]);
     check_stream_repair();
@@ -2505,6 +2528,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32, inbox 65, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, session-search 32+2 Web, inbox 65, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

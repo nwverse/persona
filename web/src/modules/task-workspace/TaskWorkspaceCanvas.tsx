@@ -825,6 +825,8 @@ export function TaskWorkspaceCanvas({
                   canWrite={canWrite}
                   refreshTick={refreshTick}
                   compact={Boolean(onBack)}
+                  taskById={taskById}
+                  onSelectTask={onSelectTask}
                 />
               )}
 

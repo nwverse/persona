@@ -1468,190 +1468,120 @@ export function workspaceDirectionNotesDeps(manager: string, owner?: string): Di
   };
 }
 
+// ── Direction lightweight OKR + independent metrics API ────────────────────────
+// The OKR record is incremental context (objective, guardrails, key results, progress notes and linked tasks),
+// not a control engine: there is no status machine, score, percentage, schedule, structured next step, draft or
+// approval. Metrics are a fully independent, opt-in observation board and are never bound to a key result.
+// GET /modules/task-workspace/directions/{id}/okr is the only web data source. The legacy
+// /modules/task-workspace/okr/directions/{id} board stays on the server for old phone clients and must not be
+// called from web.
 
-// ── Direction OKR read-only board API (/api/v1/modules/task-workspace/okr/*) ────
-// Write endpoints (cycle save, observations, controls, collection, guidance,
-// proposals, rollover, history and the custom presentation projection) were retired
-// with PR A; only the current-direction board read remains.
-
-export type OkrCyclePhase = "planning" | "tracking" | "review" | "closed";
-export type OkrCycleStatus = "draft" | "active" | "paused" | "completed" | "archived";
-export type OkrMetricDirection = "lower_is_better" | "higher_is_better";
-export type OkrSeriesRole = "primary" | "control" | "history";
-export type OkrMeasurementTrust = "missing" | "trusted" | "provisional" | "untrusted" | "definition_changed";
-export type OkrFreshnessState = "fresh" | "stale" | "missing";
-export type OkrCollectionState = "active" | "unauthorized" | "offline" | "unconfigured";
-export type OkrWindowName = "24h" | "7d" | "30d" | "all";
-export type OkrTargetStatus =
-  | "not_configured"
-  | "no_baseline"
-  | "no_measurement"
-  | "achieved"
-  | "not_achieved"
-  | "incomparable";
-
-export interface OkrCycle {
-  id: string;
-  direction_id: string;
-  tenure_id: string;
-  title: string;
-  objective?: string;
-  phase: OkrCyclePhase;
-  period_start: string;
-  period_end: string;
-  status: OkrCycleStatus;
-  previous_cycle_id?: string;
-  revision?: number;
-}
-
-export interface OkrRatioScope {
-  numerator_id: string;
-  denominator_id: string;
-  population_id?: string;
-}
-
-export interface OkrMetricSpec {
-  id: string;
-  direction_id: string;
-  title: string;
-  unit?: string;
-  statistic?: string;
-  direction: OkrMetricDirection;
-  baseline?: number;
-  target?: number;
-  definition_version: string;
-  measurement_scope?: string;
-  ratio_scope?: OkrRatioScope;
-}
-
-export interface OkrMetricSeries {
-  id: string;
-  metric_id: string;
-  env_fingerprint: string;
-  role: OkrSeriesRole;
-  baseline_observation_id?: string;
-  /** Expected measurement interval in nanoseconds (Go time.Duration). */
-  expected_cadence?: number;
-  /** Explicit staleness threshold in nanoseconds; zero falls back to twice the cadence. */
-  stale_after?: number;
-}
-
-export interface OkrTrendEntry {
-  id: string;
-  from_obs_id: string;
-  to_obs_id: string;
-  delta: number;
-  from_measured_at?: string;
-  to_measured_at?: string;
-}
-
-export interface OkrReconciliation {
-  baseline: number;
-  current?: number | null;
-  net_change?: number | null;
-  change_rate?: number | null;
-  measurement_trust: OkrMeasurementTrust;
-  target_status?: OkrTargetStatus;
-  baseline_observation_id?: string;
-  current_observation_id?: string;
-}
-
-export interface OkrDefinitionMigration {
-  from_obs_id: string;
-  to_obs_id: string;
-  from_definition_version: string;
-  to_definition_version: string;
-  from_denominator_id?: string;
-  to_denominator_id?: string;
-  from_population_id?: string;
-  to_population_id?: string;
-}
-
-export interface OkrControls {
-  ui_visible: boolean;
-  target_accepted: boolean;
-  collection_authorized: boolean;
-  alerts_subscribed: boolean;
-}
-
-export type OkrKeyResultStatus = "met" | "partial" | "not_met" | "paused";
-
-export interface OkrKeyResultEvidence {
-  title: string;
-  url: string;
-}
+export type OkrKRStatus = "met" | "partial" | "not_met" | "paused";
 
 export interface OkrKeyResult {
   id: string;
   title: string;
-  status: OkrKeyResultStatus;
-  acceptance: string;
-  reason: string;
-  gap?: string;
-  next?: string;
-  evidence?: OkrKeyResultEvidence[];
-  verified_commit?: string;
-  verified_at?: string;
-  metric_ids?: string[];
+  /** Optional free-form scale, e.g. "0–100%". */
+  scale?: string;
+  status?: OkrKRStatus;
+  criteria: string[];
+  linked_task_ids: string[];
 }
 
-export interface OkrCycleSnapshot {
-  cycle: OkrCycle;
-  key_results?: OkrKeyResult[];
-  metrics: OkrMetricSpec[];
-  series?: OkrMetricSeries[];
-  revision: number;
-  updated_at: string;
-}
-
-export interface OkrWindowSummary {
-  window: OkrWindowName;
-  /** False for a timed window when measurement timestamps are incomplete. */
-  available: boolean;
-  has_timestamps: boolean;
-  /** Authoritative net change over the full ledger for this window. */
-  delta: number;
-  event_count: number;
-}
-
-export interface OkrSeriesState extends OkrReconciliation {
-  series: OkrMetricSeries;
-  migration?: OkrDefinitionMigration;
-  recent_entries?: OkrTrendEntry[];
-  /** Latest real observation measured_at; never the record's updated_at. */
-  last_measured_at?: string;
-  freshness_state?: OkrFreshnessState;
-  collection_state?: OkrCollectionState;
-  /** True when every ledger interval has a real measurement time. */
-  has_timestamps?: boolean;
-  /** Full-ledger window rollups, not the capped recent_entries list. */
-  windows?: OkrWindowSummary[];
-  updated_at: string;
-}
-
-export interface OkrMetricBoard {
-  metric: OkrMetricSpec;
-  primary_series_id?: string;
-  series: OkrSeriesState[];
-}
-
-export interface OkrBoard {
+export interface DirectionOkr {
   direction_id: string;
-  tenure_id: string;
-  controls: OkrControls;
-  controls_revision: number;
-  cycle?: OkrCycleSnapshot;
-  metrics: OkrMetricBoard[];
+  revision: number;
+  enabled: boolean;
+  objective: string;
+  guardrails: string[];
+  out_of_scope: string[];
+  key_results: OkrKeyResult[];
+  updated_at?: string;
 }
 
-export interface OkrDirectionQueryOptions extends WorkspaceRequestOptions {
-  tenureId?: string;
+export interface OkrProgressNote {
+  id: string;
+  direction_id: string;
+  kr_id: string;
+  text: string;
+  /** UTC RFC3339; omitted only for legacy imported notes without a recorded time. */
+  at?: string;
 }
 
+export interface OkrMetric {
+  id: string;
+  title: string;
+  unit?: string;
+  baseline?: number | null;
+  target?: number | null;
+}
+
+export interface OkrMetricPoint {
+  id: string;
+  direction_id: string;
+  metric_id: string;
+  value: number;
+  /** UTC RFC3339; omitted for order-only legacy readings. */
+  at?: string;
+  /** Legacy mainline order used for ordering when `at` is absent. */
+  order?: number;
+  note?: string;
+}
+
+export interface OkrMetricTable {
+  title?: string;
+  columns: string[];
+  rows: string[][];
+}
+
+export interface DirectionMetrics {
+  direction_id: string;
+  revision: number;
+  enabled: boolean;
+  metrics: OkrMetric[];
+  table?: OkrMetricTable | null;
+  updated_at?: string;
+}
+
+export interface DirectionOkrSnapshot {
+  direction_id: string;
+  okr: DirectionOkr | null;
+  /** Embedded pages: up to three notes per key result, newest first, with a continuation cursor. */
+  notes: Record<string, OkrPage<OkrProgressNote>>;
+  metrics: DirectionMetrics | null;
+  /** Embedded pages: up to thirty points per metric, newest first, with a continuation cursor. */
+  points: Record<string, OkrPage<OkrMetricPoint>>;
+  legacy_changed: boolean;
+}
+
+export interface OkrPage<T> {
+  items: T[];
+  next_cursor?: string;
+}
+
+export interface OkrPageRequestOptions extends WorkspaceRequestOptions {
+  cursor?: string;
+  limit?: number;
+}
+
+export interface FetchDirectionOkrOptions extends OkrPageRequestOptions {
+  krId?: string;
+  metricId?: string;
+}
+
+const OKR_MAX_LIMIT = 100;
+const OKR_DEFAULT_PAGE_LIMIT = 20;
+
+/** The old storage/route-unavailable predicate still serves the new endpoint's 404/503 silence. */
 export function isOkrUnavailableError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
   if (err.status === 503 || err.status === 404 || err.status === 501) return true;
-  return err.code === "storage_unavailable" || err.code === "direction_not_found";
+  return (
+    err.code === "storage_unavailable" ||
+    err.code === "direction_not_found" ||
+    err.code === "not_found" ||
+    err.code === "unavailable"
+  );
 }
 
 function okrQueryParams(params: Record<string, string | number | undefined>): Record<string, string> | undefined {
@@ -1662,30 +1592,266 @@ function okrQueryParams(params: Record<string, string | number | undefined>): Re
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-export async function fetchDirectionOkrBoard(
-  directionId: string,
-  opts: OkrDirectionQueryOptions = {},
-): Promise<OkrBoard> {
-  const res = await api<Partial<OkrBoard>>(`${PREFIX}/okr/directions/${enc(directionId)}`, {
-    query: okrQueryParams({
-      tenure_id: opts.tenureId,
-    }),
-    headers: managerHeaders(opts.manager),
-    signal: opts.signal,
-    dedupe: false,
-    isAuthContextCurrent: authFence(opts.owner),
-  });
+function clampPageLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit)) return OKR_DEFAULT_PAGE_LIMIT;
+  return Math.min(OKR_MAX_LIMIT, Math.max(1, Math.floor(limit)));
+}
+
+function asString(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(asString).filter((item) => item.length > 0);
+}
+
+const OKR_STATUSES = new Set<OkrKRStatus>(["met", "partial", "not_met", "paused"]);
+
+function normalizeKeyResult(raw: unknown): OkrKeyResult | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = asString(item.id);
+  const title = asString(item.title);
+  if (!id || !title) return null;
+  const status = asString(item.status);
   return {
-    direction_id: res.direction_id || directionId,
-    tenure_id: res.tenure_id || "",
-    controls: res.controls ?? {
-      ui_visible: true,
-      target_accepted: false,
-      collection_authorized: false,
-      alerts_subscribed: false,
-    },
-    controls_revision: typeof res.controls_revision === "number" ? res.controls_revision : 0,
-    cycle: res.cycle,
-    metrics: Array.isArray(res.metrics) ? res.metrics : [],
+    id,
+    title,
+    ...(asString(item.scale) ? { scale: asString(item.scale) } : {}),
+    ...(OKR_STATUSES.has(status as OkrKRStatus) ? { status: status as OkrKRStatus } : {}),
+    criteria: asStringArray(item.criteria),
+    linked_task_ids: asStringArray(item.linked_task_ids),
   };
+}
+
+function normalizeOkr(raw: unknown): DirectionOkr | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const keyResults = Array.isArray(item.key_results)
+    ? item.key_results.map(normalizeKeyResult).filter((kr): kr is OkrKeyResult => kr !== null)
+    : [];
+  return {
+    direction_id: asString(item.direction_id),
+    revision: typeof item.revision === "number" ? item.revision : 0,
+    enabled: item.enabled === true,
+    objective: asString(item.objective),
+    guardrails: asStringArray(item.guardrails),
+    out_of_scope: asStringArray(item.out_of_scope),
+    key_results: keyResults,
+    ...(asString(item.updated_at) ? { updated_at: asString(item.updated_at) } : {}),
+  };
+}
+
+function normalizeNote(raw: unknown): OkrProgressNote | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = asString(item.id);
+  const krId = asString(item.kr_id);
+  const text = asString(item.text);
+  if (!id || !krId) return null;
+  const at = asString(item.at);
+  return {
+    id,
+    direction_id: asString(item.direction_id),
+    kr_id: krId,
+    text,
+    ...(at ? { at } : {}),
+  };
+}
+
+function normalizeMetric(raw: unknown): OkrMetric | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = asString(item.id);
+  const title = asString(item.title);
+  if (!id || !title) return null;
+  const numberOrNull = (value: unknown): number | null | undefined => {
+    if (value === undefined || value === null) return undefined;
+    return typeof value === "number" && Number.isFinite(value) ? value : null;
+  };
+  return {
+    id,
+    title,
+    ...(asString(item.unit) ? { unit: asString(item.unit) } : {}),
+    ...(numberOrNull(item.baseline) !== undefined ? { baseline: numberOrNull(item.baseline) } : {}),
+    ...(numberOrNull(item.target) !== undefined ? { target: numberOrNull(item.target) } : {}),
+  };
+}
+
+function normalizePoint(raw: unknown): OkrMetricPoint | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const id = asString(item.id);
+  const metricId = asString(item.metric_id);
+  if (!id || !metricId || typeof item.value !== "number" || !Number.isFinite(item.value)) return null;
+  const at = asString(item.at);
+  const order = typeof item.order === "number" && Number.isFinite(item.order) ? item.order : undefined;
+  const note = asString(item.note);
+  return {
+    id,
+    direction_id: asString(item.direction_id),
+    metric_id: metricId,
+    value: item.value,
+    ...(at ? { at } : {}),
+    ...(order !== undefined ? { order } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+function normalizeTable(raw: unknown): OkrMetricTable | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const item = raw as Record<string, unknown>;
+  const columns = asStringArray(item.columns);
+  const rows = Array.isArray(item.rows)
+    ? item.rows.map((row) => (Array.isArray(row) ? row.map(asString) : [])).filter((row) => row.length > 0)
+    : [];
+  if (columns.length === 0 && rows.length === 0) return undefined;
+  const title = asString(item.title);
+  return {
+    ...(title ? { title } : {}),
+    columns,
+    rows,
+  };
+}
+
+function normalizeMetrics(raw: unknown): DirectionMetrics | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  const metrics = Array.isArray(item.metrics)
+    ? item.metrics.map(normalizeMetric).filter((metric): metric is OkrMetric => metric !== null)
+    : [];
+  const table = normalizeTable(item.table);
+  const updatedAt = asString(item.updated_at);
+  return {
+    direction_id: asString(item.direction_id),
+    revision: typeof item.revision === "number" ? item.revision : 0,
+    enabled: item.enabled === true,
+    metrics,
+    ...(table ? { table } : item.table === null ? { table: null } : {}),
+    ...(updatedAt ? { updated_at: updatedAt } : {}),
+  };
+}
+
+function normalizePageMap<T>(
+  raw: unknown,
+  normalize: (value: unknown) => T | null,
+): Record<string, OkrPage<T>> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, OkrPage<T>> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    // Current contract: { items, next_cursor }. Also tolerate the earlier bare-array projection.
+    if (Array.isArray(value)) {
+      const items = value.map(normalize).filter((item): item is T => item !== null);
+      out[key] = { items };
+      continue;
+    }
+    if (!value || typeof value !== "object") continue;
+    const page = value as Record<string, unknown>;
+    const items = Array.isArray(page.items)
+      ? page.items.map(normalize).filter((item): item is T => item !== null)
+      : [];
+    const nextCursor = asString(page.next_cursor);
+    out[key] = {
+      items,
+      ...(nextCursor ? { next_cursor: nextCursor } : {}),
+    };
+  }
+  return out;
+}
+
+function normalizeSnapshot(raw: Partial<DirectionOkrSnapshot>, directionId: string): DirectionOkrSnapshot {
+  return {
+    direction_id: asString(raw.direction_id) || directionId,
+    okr: normalizeOkr(raw.okr),
+    notes: normalizePageMap(raw.notes, normalizeNote),
+    metrics: normalizeMetrics(raw.metrics),
+    points: normalizePageMap(raw.points, normalizePoint),
+    legacy_changed: raw.legacy_changed === true,
+  };
+}
+
+export function fetchDirectionOkr(
+  directionId: string,
+  opts?: WorkspaceRequestOptions,
+): Promise<DirectionOkrSnapshot>;
+export function fetchDirectionOkr(
+  directionId: string,
+  opts: FetchDirectionOkrOptions & { krId: string },
+): Promise<OkrPage<OkrProgressNote>>;
+export function fetchDirectionOkr(
+  directionId: string,
+  opts: FetchDirectionOkrOptions & { metricId: string },
+): Promise<OkrPage<OkrMetricPoint>>;
+export async function fetchDirectionOkr(
+  directionId: string,
+  opts: FetchDirectionOkrOptions = {},
+): Promise<DirectionOkrSnapshot | OkrPage<OkrProgressNote> | OkrPage<OkrMetricPoint>> {
+  if (opts.krId) return fetchOkrNotesPage(directionId, opts.krId, opts);
+  if (opts.metricId) return fetchMetricPointsPage(directionId, opts.metricId, opts);
+
+  const res = await api<Partial<DirectionOkrSnapshot>>(
+    `${PREFIX}/directions/${enc(directionId)}/okr`,
+    {
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      dedupe: false,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
+  return normalizeSnapshot(res, directionId);
+}
+
+interface OkrPageQuery {
+  kr_id?: string;
+  metric_id?: string;
+  cursor?: string;
+  limit?: number;
+}
+
+async function fetchOkrIdPage<T>(
+  directionId: string,
+  query: OkrPageQuery,
+  opts: OkrPageRequestOptions,
+  normalize: (value: unknown) => T | null,
+): Promise<OkrPage<T>> {
+  const limit = clampPageLimit(opts.limit ?? query.limit);
+  const res = await api<{ items?: unknown; next_cursor?: unknown }>(
+    `${PREFIX}/directions/${enc(directionId)}/okr`,
+    {
+      query: okrQueryParams({
+        kr_id: query.kr_id,
+        metric_id: query.metric_id,
+        cursor: opts.cursor ?? query.cursor,
+        limit,
+      }),
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      dedupe: false,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
+  const items = Array.isArray(res.items)
+    ? res.items.map(normalize).filter((item): item is T => item !== null)
+    : [];
+  const nextCursor = typeof res.next_cursor === "string" && res.next_cursor ? res.next_cursor : undefined;
+  return { items, ...(nextCursor ? { next_cursor: nextCursor } : {}) };
+}
+
+/** One page of progress notes for a key result; pass the opaque cursor from the previous page. */
+export function fetchOkrNotesPage(
+  directionId: string,
+  krId: string,
+  opts: OkrPageRequestOptions = {},
+): Promise<OkrPage<OkrProgressNote>> {
+  return fetchOkrIdPage<OkrProgressNote>(directionId, { kr_id: krId }, opts, normalizeNote);
+}
+
+/** One page of metric readings; pass the opaque cursor from the previous page. */
+export function fetchMetricPointsPage(
+  directionId: string,
+  metricId: string,
+  opts: OkrPageRequestOptions = {},
+): Promise<OkrPage<OkrMetricPoint>> {
+  return fetchOkrIdPage<OkrMetricPoint>(directionId, { metric_id: metricId }, opts, normalizePoint);
 }

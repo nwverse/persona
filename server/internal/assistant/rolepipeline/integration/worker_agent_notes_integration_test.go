@@ -31,8 +31,10 @@ import (
 type notesStore struct {
 	*roleBoundaryStore
 	stubTodoWrites
-	rt         *platformtest.RestartTodos
-	memEntries []proto.AssistantEntry
+	rt          *platformtest.RestartTodos
+	memEntries  []proto.AssistantEntry
+	supMu       sync.Mutex
+	supervision map[string]db.TodoSupervisionRow
 }
 
 func newNotesStore(mem *platformtest.MemStore, entries []proto.AssistantEntry) *notesStore {
@@ -41,6 +43,7 @@ func newNotesStore(mem *platformtest.MemStore, entries []proto.AssistantEntry) *
 		roleBoundaryStore: newRoleBoundaryStore(mem),
 		rt:                platformtest.NewRestartTodos(&mu, map[string]db.TodoRow{}),
 		memEntries:        entries,
+		supervision:       map[string]db.TodoSupervisionRow{},
 	}
 }
 
@@ -87,10 +90,21 @@ func (s *notesStore) InsertTodoDecision(ctx context.Context, r db.TodoDecisionRo
 func (s *notesStore) ListTodoDecisions(ctx context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error) {
 	return s.rt.ListTodoDecisions(ctx, todoID, all)
 }
-func (s *notesStore) UnlinkTodoAgent(context.Context, string, string, string) error   { return nil }
-func (s *notesStore) PutTodoSupervision(context.Context, db.TodoSupervisionRow) error { return nil }
+func (s *notesStore) UnlinkTodoAgent(context.Context, string, string, string) error { return nil }
+func (s *notesStore) PutTodoSupervision(_ context.Context, r db.TodoSupervisionRow) error {
+	s.supMu.Lock()
+	defer s.supMu.Unlock()
+	s.supervision[r.TodoID] = r
+	return nil
+}
 func (s *notesStore) ListTodoSupervision(context.Context) ([]db.TodoSupervisionRow, error) {
-	return nil, nil
+	s.supMu.Lock()
+	defer s.supMu.Unlock()
+	out := make([]db.TodoSupervisionRow, 0, len(s.supervision))
+	for _, r := range s.supervision {
+		out = append(out, r)
+	}
+	return out, nil
 }
 func (s *notesStore) SetTodoSource(context.Context, string, db.TodoSource) error { return nil }
 func (s *notesStore) ClearTodoSourcePlan(context.Context, string) (bool, error)  { return false, nil }
@@ -107,6 +121,7 @@ func (s *notesStore) GetTodo(ctx context.Context, id string) (*db.TodoRow, error
 
 type notesTestHub struct {
 	roleBoundaryHub
+	kbDir          string
 	notesMu        sync.Mutex
 	gitStatusCalls int
 }
@@ -261,6 +276,7 @@ func newNotesService(t *testing.T, dispatchNotes, withDevices bool) (*assistant.
 	ctx := context.Background()
 	kbDir := seedNotesKB(t)
 	hub := &notesTestHub{
+		kbDir: kbDir,
 		roleBoundaryHub: roleBoundaryHub{
 			boundaryCapable: true,
 			dispatchEnabled: true,
@@ -1206,6 +1222,247 @@ func TestTaskSuccessorAgentNotes(t *testing.T) {
 				for _, forbid := range []string{"<persona-agent-notes>", "SHARED_WORKING_RULE_51977", "SETTLED_DECISION_USE_WAL_51977"} {
 					if strings.Contains(succPrompt, forbid) {
 						t.Fatalf("%s successor leaked owner data %q:\n%s", tc.name, forbid, succPrompt)
+					}
+				}
+			})
+		}
+	})
+
+	reloadNotesService := func(st *notesStore, hub *notesTestHub) *assistant.Service {
+		return assistant.New(assistant.Options{
+			Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {},
+			KB: &knowledge.Options{Dir: hub.kbDir}, Modules: kernel.Builtin(), ID: "assistant",
+		})
+	}
+	closeTodoInStore := func(t *testing.T, st *notesStore, todoID, doneBy, startErr, supervisionState string) {
+		t.Helper()
+		row, err := st.GetTodo(context.Background(), todoID)
+		if err != nil || row == nil {
+			t.Fatalf("GetTodo(%s): row=%v err=%v", todoID, row, err)
+		}
+		closedAt := time.Now().UTC().Add(-time.Minute)
+		row.DoneAt = &closedAt
+		row.DoneBy = doneBy
+		row.DoneReason = "closed for test"
+		row.StartError = startErr
+		row.UpdatedAt = closedAt
+		if err := st.CreateTodo(context.Background(), *row); err != nil {
+			t.Fatalf("persist closed todo %s: %v", todoID, err)
+		}
+		if supervisionState != "" {
+			if err := st.PutTodoSupervision(context.Background(), db.TodoSupervisionRow{
+				TodoID: todoID, Supervisor: row.Origin, State: supervisionState, UpdatedAt: closedAt,
+			}); err != nil {
+				t.Fatalf("persist supervision %s: %v", todoID, err)
+			}
+		}
+	}
+	setupPlannedStoppedTodo := func(t *testing.T, dispatchNotes, readonly bool) (*assistant.Service, *notesStore, *notesTestHub, string) {
+		t.Helper()
+		svc, st, hub := newNotesService(t, dispatchNotes, false)
+		task := map[string]any{
+			"title":       "Closed successor notes task",
+			"prompt":      "Initial work on widget",
+			"goal":        "Inspect widget handlers and verify edge cases",
+			"role":        "worker",
+			"readonly":    readonly,
+			"done_when":   []string{"Targeted tests pass"},
+			"machine":     "server",
+			"cwd":         "/code/app",
+			"project":     "widget",
+			"agent_notes": []string{"deploy"},
+		}
+		raw, _ := json.Marshal(map[string]any{"tasks": []any{task}})
+		res := svc.Tool(context.Background(), assistant.ToolCall{Name: "task_plan", MachineID: "server", SessionID: "conv1", Arguments: raw})
+		if res.IsError {
+			t.Fatalf("task_plan: %s", toolResultText(res))
+		}
+		if planID := rpPlanIDRe.FindString(toolResultText(res)); planID != "" {
+			startTaskPlanHTTP(t, svc, planID)
+		}
+		hub.waitStarts(t, 1)
+		waitLinkedSession(t, svc, &hub.roleBoundaryHub, "notes-sess-1")
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil)
+		req.Header.Set(assistantwire.ManagerHeader, "assistant")
+		req.Header.Set(assistantwire.RoleHeader, "full")
+		w := httptest.NewRecorder()
+		svc.ServeHTTP(w, req)
+		var list struct {
+			Todos []struct {
+				ID    string `json:"id"`
+				Title string `json:"title"`
+			} `json:"todos"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		var todoID string
+		for _, td := range list.Todos {
+			if td.Title == "Closed successor notes task" {
+				todoID = td.ID
+				break
+			}
+		}
+		if todoID == "" {
+			t.Fatalf("todo for Closed successor notes task not found")
+		}
+		seedTodoDecision(t, st, todoID, "SETTLED_DECISION_USE_WAL_51977")
+		hub.markSessionStopped("notes-sess-1", "completed initial pass")
+		return svc, st, hub, todoID
+	}
+
+	t.Run("hub_closed_task_successors_receive_agent_notes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			readonly         bool
+			doneBy           string
+			supervisionState string
+		}{
+			{name: "auto_completed_readonly", readonly: true, doneBy: db.DoneByAuto},
+			{name: "review_accepted_writable", readonly: false, doneBy: db.DoneByReview, supervisionState: "accepted"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, st, hub, todoID := setupPlannedStoppedTodo(t, true, tc.readonly)
+				closeTodoInStore(t, st, todoID, tc.doneBy, "", tc.supervisionState)
+				reloaded := reloadNotesService(st, hub)
+
+				sendTodoMessage(t, reloaded, "conv1", todoID, "Please cover the remaining edge case")
+				hub.waitStarts(t, 2)
+				succPrompt, _ := hub.startAt(1)["prompt"].(string)
+				for _, want := range []string{
+					"<persona-agent-notes>",
+					"SHARED_WORKING_RULE_51977",
+					"WIDGET_PROJECT_RULE_51977",
+					"DEPLOY_NAMED_RULE_51977",
+					"SETTLED_DECISION_USE_WAL_51977",
+					"Please cover the remaining edge case",
+				} {
+					if !strings.Contains(succPrompt, want) {
+						t.Fatalf("%s closed-task successor missing %q:\n%s", tc.name, want, succPrompt)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("non_hub_closed_task_successors_skip_agent_notes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name             string
+			doneBy           string
+			startErr         string
+			supervisionState string
+		}{
+			{name: "user_closed", doneBy: ""},
+			{name: "cancelled", doneBy: db.DoneByCancelled, supervisionState: "cancelled"},
+			{name: "legacy_review_cancelled", doneBy: db.DoneByReview, supervisionState: "cancelled"},
+			{name: "failed_start", doneBy: db.DoneByAuto, startErr: "launcher refused"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, st, hub, todoID := setupPlannedStoppedTodo(t, true, false)
+				closeTodoInStore(t, st, todoID, tc.doneBy, tc.startErr, tc.supervisionState)
+				reloaded := reloadNotesService(st, hub)
+
+				sendTodoMessage(t, reloaded, "conv1", todoID, "Follow up on non-reopenable task")
+				hub.waitStarts(t, 2)
+				succPrompt, _ := hub.startAt(1)["prompt"].(string)
+				for _, forbid := range []string{
+					"<persona-agent-notes>",
+					"SHARED_WORKING_RULE_51977",
+					"WIDGET_PROJECT_RULE_51977",
+					"DEPLOY_NAMED_RULE_51977",
+				} {
+					if strings.Contains(succPrompt, forbid) {
+						t.Fatalf("%s closed-task successor unexpectedly received %q:\n%s", tc.name, forbid, succPrompt)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("hub_closed_task_successor_respects_disabled_dispatch", func(t *testing.T) {
+		_, st, hub, todoID := setupPlannedStoppedTodo(t, false, true)
+		closeTodoInStore(t, st, todoID, db.DoneByAuto, "", "")
+		reloaded := reloadNotesService(st, hub)
+
+		sendTodoMessage(t, reloaded, "conv1", todoID, "Continue without notes")
+		hub.waitStarts(t, 2)
+		succPrompt, _ := hub.startAt(1)["prompt"].(string)
+		if strings.Contains(succPrompt, "<persona-agent-notes>") {
+			t.Fatalf("disabled agent_notes_dispatch injected notes on closed-task successor:\n%s", succPrompt)
+		}
+		if calls := hub.gitCalls(); calls != 0 {
+			t.Fatalf("disabled agent_notes_dispatch ran %d git.status probes, want 0", calls)
+		}
+	})
+
+	t.Run("hub_closed_guest_and_visitor_successors_do_not_leak_agent_notes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			origin assistant.StartParams
+		}{
+			{
+				name: "guest_session",
+				origin: assistant.StartParams{
+					NewSessionID: "guest-closed-succ",
+					Origin:       conversationhistory.OriginChannel,
+					OriginRef:    "larkx",
+					GuestTools:   []string{"task_create", "task_plan"},
+				},
+			},
+			{
+				name: "visitor_dm",
+				origin: assistant.StartParams{
+					NewSessionID: "visit-closed-succ",
+					Origin:       conversationhistory.OriginChannel,
+					OriginRef:    "larkx",
+					Visitor:      true,
+					DMVisitor:    "visit-closed-succ",
+				},
+			},
+			{
+				name: "visitor_flag_only",
+				origin: assistant.StartParams{
+					NewSessionID: "visit-flag-closed-succ",
+					Origin:       conversationhistory.OriginChannel,
+					OriginRef:    "larkx",
+					Visitor:      true,
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				svc, st, hub := newNotesService(t, true, false)
+				startConversation(t, svc, tc.origin)
+				raw, _ := json.Marshal(map[string]any{"title": "External closed task"})
+				res := svc.Tool(context.Background(), assistant.ToolCall{Name: "task_create", MachineID: "server", SessionID: tc.origin.NewSessionID, Arguments: raw})
+				if res.IsError {
+					t.Fatalf("task_create: %s", toolResultText(res))
+				}
+				var out struct {
+					Task struct {
+						ID string `json:"id"`
+					} `json:"task"`
+				}
+				if err := json.Unmarshal([]byte(toolResultText(res)), &out); err != nil {
+					t.Fatal(err)
+				}
+				seedTodoDecision(t, st, out.Task.ID, "SETTLED_DECISION_USE_WAL_51977")
+				hub.roleTestHub.mu.Lock()
+				hub.roleTestHub.sessions = append(hub.roleTestHub.sessions, proto.Session{
+					SessionID: "stopped-closed-ext", MachineID: "server", Cwd: "/code/app",
+					Agent: "claude", Launcher: "claude",
+					Status: proto.StatusOffline, LastText: "prior reply", UpdatedAt: time.Now().UTC(),
+				})
+				hub.roleTestHub.mu.Unlock()
+				linkReviewAgent(t, svc, out.Task.ID, "server", "stopped-closed-ext")
+				closeTodoInStore(t, st, out.Task.ID, db.DoneByAuto, "", "")
+				reloaded := reloadNotesService(st, hub)
+
+				sendTodoMessage(t, reloaded, tc.origin.NewSessionID, out.Task.ID, "Follow up")
+				hub.waitStarts(t, 1)
+				succPrompt, _ := hub.startAt(0)["prompt"].(string)
+				for _, forbid := range []string{"<persona-agent-notes>", "SHARED_WORKING_RULE_51977", "WIDGET_PROJECT_RULE_51977", "SETTLED_DECISION_USE_WAL_51977"} {
+					if strings.Contains(succPrompt, forbid) {
+						t.Fatalf("%s closed-task successor leaked owner data %q:\n%s", tc.name, forbid, succPrompt)
 					}
 				}
 			})

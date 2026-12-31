@@ -1379,6 +1379,25 @@ nonisolated enum Theme {
         static let systemBarFootItemTop: CGFloat = 38
         /// The outer display is narrower than this (466 pt), the inner one wider (669 pt upright, 951 pt on its side).
         static let outerDisplayWidest: CGFloat = 600
+        /// Codex-style full-screen frosted overlay drawer on iPhone Duo's folded cover screen (`DuoFoldedCodexDrawer`).
+        /// Blur radius applied to the underlying page when the drawer is fully open.
+        static let codexDrawerBlur: CGFloat = 18
+        /// Subtle horizontal drift as the overlay drawer fades in over the page.
+        static let codexDrawerLead: CGFloat = 18
+        /// Share of the overlay width needed to drag the drawer from closed to open.
+        static let codexDrawerDragShare: CGFloat = 0.78
+        /// Soft bottom alpha fade height for the overlay drawer's scroll list.
+        static let codexDrawerBottomFade: CGFloat = 44
+        /// Subtle trailing alpha fade width on the rail edge of the overlay drawer's list.
+        static let codexDrawerRailFade: CGFloat = 20
+        #if !os(watchOS)
+        /// Adaptive frosted tint layered over the blurred page in light and dark modes.
+        static let codexDrawerTint = Color(uiColor: UIColor {
+            $0.userInterfaceStyle == .dark
+                ? UIColor.black.withAlphaComponent(0.58)
+                : UIColor.systemBackground.withAlphaComponent(0.52)
+        })
+        #endif
     }
 
     /// The page behind lists and chats.
