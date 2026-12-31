@@ -137,6 +137,10 @@ data class ChatChromeBindings(
      * open that assistant chat. The app resolves the session's machine and navigation; null when unavailable.
      */
     val onAskDecisionInChat: ((targetSessionId: String, quote: String) -> Unit)? = null,
+    /** Pairing-scoped `people_lookup` store for inline person pills and profile cards; null when unavailable. */
+    val peopleLookup: persona.core.contracts.api.PeopleLookupStore? = null,
+    /** Navigates to a messaging conversation opened by a person card's `open_chat` action. */
+    val onOpenMessagingChat: ((messagingSource: String, conversationId: String) -> Unit)? = null,
 )
 
 /** Where a branch made by "Branch to new chat" opens: an assistant's branch is an assistant conversation, an agent's an agent chat. */

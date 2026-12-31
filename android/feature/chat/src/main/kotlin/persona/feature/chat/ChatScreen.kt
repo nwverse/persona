@@ -1435,7 +1435,18 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
     val awaitingApprovalSteps = remember(allRequests, taps, ctx.projection.lines, ctx.key) {
         persona.core.domain.lines.awaitingApprovalStepIds(taps.shown(allRequests), ctx.projection.lines, ctx.key)
     }
+    var activePersonCard by remember(ctx.key) { mutableStateOf<persona.core.contracts.api.ResolvedPerson?>(null) }
+    val peopleLookupHost = remember(chrome.peopleLookup, chrome.onOpenMessagingChat) {
+        chrome.peopleLookup?.let { store ->
+            PeopleLookupHost(
+                store = store,
+                onOpenPerson = { person -> activePersonCard = person },
+                onOpenChatConversation = chrome.onOpenMessagingChat,
+            )
+        }
+    }
     CompositionLocalProvider(
+        LocalPeopleLookupHost provides peopleLookupHost,
         LocalCodeTerminal provides codeTerminal,
         LocalChatMarkdownCache provides ctx.pageReader.markdownCache,
         LocalChatRowActions provides ctx.messageActions.actions,
@@ -1494,6 +1505,14 @@ private fun ChatPageBodyHost(ctx: ChatPageContext) {
             ChatPageLinkBody(ctx, linkInset)
             ChatPageOverlaysHost(ctx)
             ctx.pageTakeover?.let { CodexTakeoverDialogs(it) }
+            activePersonCard?.let { selectedPerson ->
+                PersonCardSheet(
+                    person = selectedPerson,
+                    store = chrome.peopleLookup,
+                    onDismiss = { activePersonCard = null },
+                    onOpenChatConversation = chrome.onOpenMessagingChat,
+                )
+            }
         }
     }
 }
