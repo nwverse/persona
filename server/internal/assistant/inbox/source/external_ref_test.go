@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_inbox
-
-package assistant
+package source
 
 import (
 	"encoding/json"
@@ -8,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -47,9 +44,9 @@ func TestInboxExternalReferenceOnIngest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &record.InboxItem{Source: tc.source, Mail: tc.mail, Last: tc.thing.Last}
 			if tc.thing.Extra != nil {
-				source.SetBlocks(it, tc.thing.Extra)
+				SetBlocks(it, tc.thing.Extra)
 			}
-			source.SetPath(it, tc.via, tc.thing)
+			SetPath(it, tc.via, tc.thing)
 			path := []w.ExternalRef{tc.ref}
 			parent := tc.ref
 			if parent.Item != (w.ExternalRefNode{}) && parent.Container != (w.ExternalRefNode{}) {
@@ -59,8 +56,8 @@ func TestInboxExternalReferenceOnIngest(t *testing.T) {
 			if tc.ref.Item != (w.ExternalRefNode{}) || tc.ref.Container != (w.ExternalRefNode{}) {
 				path = append(path, w.ExternalRef{Provider: tc.ref.Provider, Channel: tc.ref.Channel})
 			}
-			if !slices.Equal(it.ExternalPath, path) || !slices.Equal(source.EventIDs(it), tc.events) {
-				t.Fatalf("path = %+v, events = %v", it.ExternalPath, source.EventIDs(it))
+			if !slices.Equal(it.ExternalPath, path) || !slices.Equal(EventIDs(it), tc.events) {
+				t.Fatalf("path = %+v, events = %v", it.ExternalPath, EventIDs(it))
 			}
 		})
 	}
