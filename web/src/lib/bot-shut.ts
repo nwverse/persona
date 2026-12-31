@@ -8,8 +8,8 @@ import { feedCacheScope, scopedKey } from "./feed-cache";
 import type { Interaction, Session } from "./types";
 
 /** What the hub says that can be about such a bot: rows of the personal Agents' lists, of the sessions (as it sent them,
- *  never a copy made here), cards, and the path of a request it refused for it. */
-export type BotNews = { rows: readonly Pick<AgentSession, "id" | "bot">[] } | { chats: readonly Pick<Session, "machine_id" | "session_id" | "bot">[] } | { cards: readonly Interaction[] } | { refused: string };
+ *  never a copy made here), cards, and the path of a request it refused for it. `change`: all that changed in the list. */
+export type BotNews = { rows: readonly Pick<AgentSession, "id" | "bot">[]; change?: true } | { chats: readonly Pick<Session, "machine_id" | "session_id" | "bot">[] } | { cards: readonly Interaction[] } | { refused: string };
 
 /** A blocked bot, by `<computer>/<bot>`. */
 export const bots = new Set<string>();

@@ -6,6 +6,7 @@ import { t } from "../../i18n";
 import { agentPath } from "../../lib/agent-more";
 import { personalAgentDraftKey, refreshAgentSessions, useAgentRows, type AgentSession, type Outgoing } from "../../lib/agents";
 import { api } from "../../lib/api";
+import { isRow } from "../../lib/bot-blocked";
 import { botNews, bots, shut, useShut } from "../../lib/bot-shut";
 import { handledInApp } from "../../lib/bot-rows";
 import { storedPageDraft } from "../../lib/drafts";
@@ -53,7 +54,10 @@ export function BlockedBot({ mid = "", sid = "", row = "", out = NOTHING }: { mi
     setBusy(true);
     try {
       await refreshAgentSessions();
-      if (row) botNews({ rows: [(await api<{ session: AgentSession }>(agentPath(row))).session] });
+      // by the id of the row that said so, as the list can have it on a page that is not loaded
+      const of = shut.get(`${mid}/${sid}`), own = row || (of && [...shut].find(([what, bot]) => bot === of && isRow(what))?.[0]);
+      const told = own && (await api<{ session: AgentSession }>(agentPath(own)).catch(() => undefined))?.session;
+      if (told) botNews({ rows: [told] });
       const found = sid ? await exactSession(mid, sid) : undefined;
       if (found) { botNews({ chats: [found] }); applyCompleteSessions([found]); }
     } catch {

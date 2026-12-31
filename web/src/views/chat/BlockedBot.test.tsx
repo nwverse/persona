@@ -6,7 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ApiError, setToken } from "../../lib/api";
 import { resetBotBlockedForTests } from "../../lib/bot-blocked";
-import { botNews } from "../../lib/bot-shut";
+import { botNews, bots } from "../../lib/bot-shut";
+import type { AgentSession } from "../../lib/agents";
 import { storePageDraft } from "../../lib/drafts";
 import { keepFailed, update } from "../../lib/outbox";
 import type { Panel } from "../../lib/panel";
@@ -59,6 +60,18 @@ it("lets a message go once its receipt says that the computer has it", async () 
   expect(words()).toEqual(["关窗", "还不能确定这条是否已送达。"]);
   await act(async () => update("m1/side", "b", { delivered: true }));
   expect(words()).toEqual([]);
+});
+
+it("has the row that said so read by its id when it is told to try again, as no page of the list need have it", async () => {
+  const row = { id: "bot_hand:endpoint", title: "My helper" } as AgentSession;
+  botNews({ chats: [{ machine_id: "m1", session_id: "side", bot: { id: "b1", name: "Helper" } }] });
+  botNews({ rows: [{ ...row, bot: { botId: "b1", machineId: "m1", blocked: true } as AgentSession["bot"] }] });
+  await draw(<BlockedBot mid="m1" sid="side" />);
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => { asked.push(decodeURIComponent(url)); return Response.json(url.includes("bot_hand") ? { session: row } : { sessions: [] }); }));
+  expect([...bots]).toEqual(["m1/b1"]);
+  await act(async () => host.querySelector("button")!.click());
+  await vi.waitFor(() => expect([...bots]).toEqual([]));
+  expect(asked.some((url) => url.endsWith("/agents/sessions/bot_hand:endpoint"))).toBe(true);
 });
 
 it("takes the place of a side panel of that chat, and of no other", async () => {
