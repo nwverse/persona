@@ -586,7 +586,7 @@ func TestWrongMemberDetachesOnlyThatMemberUntilAllWrong(t *testing.T) {
 		p := h.entry(pid)
 		if i < 2 {
 			if p == nil || !p.Live() || len(p.Members) != 2-i || slicesContainsString(p.Members, mid) {
-				t.Fatalf("parent after member %d: live=%v members=%v", i, p != nil && p.Live(), p != nil && p.Members)
+				t.Fatalf("parent after member %d: %+v", i, p)
 			}
 			if m := h.entry(mid); m == nil || m.Live() || m.Parent != "" {
 				t.Fatalf("wrong member not retired and detached: %+v", m)

@@ -37,7 +37,7 @@ func TestReleasedRestatementCreatesRuleWithoutOverwritingRetiredRule(t *testing.
 	}
 	st.S.Entries[e.ID] = e
 
-	res := AccountFromEntryWithPolicy(ls, st, e, "reinforce", day, DefaultPolicy())
+	res := AccountFromEntryWithPolicy(ls, st.S, e, "reinforce", day, DefaultPolicy())
 	if res.Tombstoned || !res.Created || res.RuleID == "" || res.RuleID == oldID {
 		t.Fatalf("released restatement result=%+v, want a new rule instead of retired %s", res, oldID)
 	}
