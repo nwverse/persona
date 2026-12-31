@@ -19,7 +19,7 @@ func TestScopeSaveReloadProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.ForEachEntryEvidence(func(*entry.Entry, []entry.Evidence) {})
+	st.S.ForEachEntryEvidence(func(*entry.Entry, []entry.Evidence) {})
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
@@ -34,12 +34,12 @@ func TestScopeReadingProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lookup := store.EntryLookup(st)
+	lookup := store.EntryLookup(st.S)
 	e := lookup(id)
 	if e == nil {
 		t.Fatalf("entry %s not found", id)
 	}
-	src := &exitline.ClaimsSource{Mode: "on", Lookup: lookup, HotLookup: store.HotEntryLookup(st)}
+	src := &exitline.ClaimsSource{Mode: "on", Lookup: lookup, HotLookup: store.HotEntryLookup(st.S)}
 	res := exitline.ReadingFromEntriesResolved(src, id, []*entry.Entry{e}, settle.ClaimsContext{})
 	t.Logf("entry facet=%q class=%q origin=%q user=%v members=%d", e.Facet, e.EffectiveMemoryClass(), e.OriginVersion, e.User != nil, len(e.Members))
 	for _, g := range res.Reading.Groups {
