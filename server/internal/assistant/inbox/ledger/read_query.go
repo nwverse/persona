@@ -107,7 +107,11 @@ func (s ReconcileStage) Tell() bool { return s.tell }
 func (s ReconcileStage) Result(req inboxreconcile.ParsedRequest) (assistantwire.InboxReconcileResult, error) {
 	switch {
 	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyDone):
-		return inboxreconcile.DoneResult(req, false, s.doneBy, s.version, ""), nil
+		res := inboxreconcile.DoneResult(req, false, s.doneBy, s.version, "")
+		if s.replyOwed {
+			res.Warning = inboxreconcile.OwedReplyWarning
+		}
+		return res, nil
 	case errors.Is(s.guardErr, inboxreconcile.ErrAlreadyOpen):
 		return inboxreconcile.UndoResult(req, false, s.version), nil
 	case s.guardErr != nil:
@@ -139,7 +143,13 @@ func (b *Book) ReconcileStage(req inboxreconcile.ParsedRequest, vis *assistantwi
 			doneBy = it.DoneBy
 			version = record.VersionOf(it)
 		}
-		return ReconcileStage{ref: b.ref(it), version: version, doneBy: doneBy, guardErr: err}
+		stage := ReconcileStage{ref: b.ref(it), version: version, doneBy: doneBy, guardErr: err}
+		// An idempotent replay of an already persisted closure must still report the reminder from
+		// the locked snapshot; after undo the item is open and takes the normal close path instead.
+		if errors.Is(err, inboxreconcile.ErrAlreadyDone) {
+			stage.replyOwed = inboxreconcile.OwesExternalReply(snap)
+		}
+		return stage
 	}
 	w := BeginWrite(it)
 	recID, tell := "", false

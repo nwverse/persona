@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/nwverse/persona/server/extensions/engines-extra/terncli"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modules/engines-extra/terncli"
 	"pgregory.net/rapid"
 )
 
