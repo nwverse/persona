@@ -223,13 +223,8 @@ func (s bankState) observationFilter(a access, tags []string) any {
 	return map[string]any{"or": choices}
 }
 
-// Keep recent input without splitting the first UTF-8 character.
-func recallQuery(query string) string {
-	start := max(0, len(query)-8192)
-	for start < len(query) && !utf8.RuneStart(query[start]) {
-		start++
-	}
-	return query[start:]
+func recallQuery(q string) string {
+	return strings.ToValidUTF8(q[max(0, len(q)-8192):], "")
 }
 
 func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, error) {
@@ -237,7 +232,6 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	if err := p.access.validate(); err != nil {
 		return result, err
 	}
-	p.Query = recallQuery(p.Query)
 	if strings.TrimSpace(p.Query) == "" || p.Limit < 1 || p.Limit > 500 || p.MaxTokens < 0 || p.MaxTokens > 8192 {
 		return result, invalid("Recall requires a bounded query, result limit, and token budget.")
 	}
@@ -654,11 +648,11 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		return out, err
 	}
 	spaceID := a.SpaceID
-	query := strings.TrimSpace(p.Query)
+	env.Query = recallQuery(p.Query)
 	// A semantic entries page always needs a query. The host's unfiltered pool
 	// refresh sends no query and stays empty; it must not become a broad
 	// semantic page.
-	if query == "" {
+	if strings.TrimSpace(env.Query) == "" {
 		return out, nil
 	}
 	// The adapter projects facts only; an explicit non-fact layer cannot be
@@ -691,7 +685,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	// again. The fingerprint still rejects a different result.
 	version, position, _ := strings.Cut(p.After, ":")
 	offset, token, _ := strings.Cut(position, ":")
-	res, err := e.recall(ctx, recallRequest{access: a, Query: p.Query, Limit: 500, held: e.recalls.get(token)})
+	res, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: 500, held: e.recalls.get(token)})
 	if err != nil {
 		return out, err
 	}
@@ -953,6 +947,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 		}
 		legacy.topic = legacy.Topic
 		legacy.separate = legacy.Project != "" || legacy.Topic != ""
+		legacy.Query = recallQuery(legacy.Query)
 		return e.recall(ctx, legacy.recallRequest)
 	}
 	var env entriesEnvelope
@@ -963,7 +958,7 @@ func (e *engine) recallRPC(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
-	result, err := e.recall(ctx, recallRequest{access: a, Query: env.Query, Limit: env.Limit, MaxTokens: header.MaxTokens})
+	result, err := e.recall(ctx, recallRequest{access: a, Query: recallQuery(env.Query), Limit: env.Limit, MaxTokens: header.MaxTokens})
 	for i := range result.Candidates {
 		c := &result.Candidates[i]
 		c.Visibility = canonicalVisibility(c.Visibility)

@@ -198,7 +198,7 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 		return nil
 	}
 	in := c.input
-	in.Query = recallQuery(p.Query)
+	in.Query = p.Query
 	switch {
 	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
 		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {
@@ -215,18 +215,11 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 		return nil
 	}
 	ch := make(chan []labeledEntry, 1)
-	// Exactly one side owns the close, even if the runner ignores cancellation.
-	run := c.run
-	stop := context.AfterFunc(ctx, func() { close(ch) })
 	go func() {
-		entries, err := run(ctx, in)
-		if !stop() {
-			return
-		}
-		if err == nil {
+		defer close(ch)
+		if entries, err := c.run(ctx, in); err == nil {
 			ch <- entries
 		}
-		close(ch)
 	}()
 	return ch
 }

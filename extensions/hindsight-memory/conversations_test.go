@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -184,13 +187,11 @@ func TestConversationDeadline(t *testing.T) {
 	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
 	p := entriesV2Params("", []string{"atlas"}, "question")
 	p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
-	release := make(chan struct{})
-	defer close(release)
 	started := make(chan struct{})
-	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(context.Context, conversationInput) ([]labeledEntry, error) {
+	e.conversations = &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, _ conversationInput) ([]labeledEntry, error) {
 		close(started)
-		<-release
-		return nil, nil
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -499,5 +500,38 @@ func TestConversationReadyBeforeSlowRecall(t *testing.T) {
 	page, err := e.answerEntries(ctx, p)
 	if err != nil || len(page.Entries) != 2 || page.Entries[0].Text != "ready" {
 		t.Fatalf("completed conversation missing after slow recall: %v", err)
+	}
+}
+
+func TestConversationNodeInheritedPipe(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("requires Node")
+	}
+	script := filepath.Join(t.TempDir(), "hold.mjs")
+	const source = `import { spawn } from 'node:child_process'
+spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2000)'], {stdio: ['ignore', 'inherit', 'inherit']})
+setInterval(() => {}, 1000)
+`
+	if err := os.WriteFile(script, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	_, err := nodeRunner(script)(ctx, conversationInput{Query: "question"})
+	over := time.Since(deadline)
+	t.Logf("runner returned %v after cancellation deadline", over)
+	if err == nil || ctx.Err() != context.DeadlineExceeded || over < 40*time.Millisecond || over >= 100*time.Millisecond {
+		t.Fatalf("inherited pipe cleanup took %v: %v", over, err)
+	}
+}
+
+func TestRecallQueryJSONReplacement(t *testing.T) {
+	var env entriesEnvelope
+	if err := json.Unmarshal([]byte("{\"query\":\"a\xffb\"}"), &env); err != nil {
+		t.Fatal(err)
+	}
+	if got := recallQuery(env.Query); got != "a\ufffdb" {
+		t.Fatalf("lost JSON replacement character: %q", got)
 	}
 }
