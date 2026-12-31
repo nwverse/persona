@@ -1,6 +1,7 @@
 package transcripttail
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -91,6 +92,172 @@ func TestSDKPendingLargeToolResultClosesStopHookSummaryParityWithNewFile(t *test
 				fmt.Sprintf(`{"type":"user","uuid":"u0","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"permissionMode":"default","message":{"role":"user","content":"seed"}}`, t0.Add(-time.Hour).Format(time.RFC3339)),
 				fmt.Sprintf(`{"type":"api-request-blob","sessionId":"s-sdk","timestamp":%q,"blob":"%s"}`, t0.Add(-30*time.Minute).Format(time.RFC3339), strings.Repeat("p", Window+16<<10)),
 			}, tc.lines...)
+			st := writeTailLines(t, path, padded)
+
+			f := transcript.NewFile(path)
+			if _, err := f.Refresh(); err != nil {
+				t.Fatalf("Refresh: %v", err)
+			}
+			full := f.Meta()
+			quick := ReadQuickMeta(path, st)
+
+			if full.TurnOpen != tc.wantTurnOpen || full.TurnClosed != tc.wantTurnClosed {
+				t.Fatalf("NewFile: open=%v closed=%v, want open=%v closed=%v", full.TurnOpen, full.TurnClosed, tc.wantTurnOpen, tc.wantTurnClosed)
+			}
+			if quick.ClaudeTurn != full.TurnOpen || quick.TurnClosed != full.TurnClosed {
+				t.Fatalf("ReadQuickMeta mismatch with NewFile: quick=(open:%v closed:%v) full=(open:%v closed:%v)",
+					quick.ClaudeTurn, quick.TurnClosed, full.TurnOpen, full.TurnClosed)
+			}
+		})
+	}
+}
+
+func TestSDKPendingSkippedNonPromptUserLinesParityWithNewFile(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	bigOut := strings.Repeat("y", 16<<10)
+
+	marshalUserLine := func(t *testing.T, content any) string {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"type":       "user",
+			"uuid":       "u2",
+			"parentUuid": "a1",
+			"sessionId":  "s-sdk",
+			"entrypoint": "sdk-cli",
+			"timestamp":  t0.Add(2 * time.Second).Format(time.RFC3339),
+			"message": map[string]any{
+				"role":    "user",
+				"content": content,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal user line: %v", err)
+		}
+		if len(raw) <= 8<<10 {
+			t.Fatalf("user line len=%d, want >8 KiB", len(raw))
+		}
+		return string(raw)
+	}
+
+	rawUserLine := func(t *testing.T, contentJSON string) string {
+		t.Helper()
+		line := fmt.Sprintf(`{"type":"user","uuid":"u2","parentUuid":"a1","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":%s}}`,
+			t0.Add(2*time.Second).Format(time.RFC3339), contentJSON)
+		if len(line) <= 8<<10 {
+			t.Fatalf("raw user line len=%d, want >8 KiB", len(line))
+		}
+		return line
+	}
+
+	buildScenario := func(midLine string, reopenWake bool) []string {
+		lines := []string{
+			fmt.Sprintf(`{"type":"user","uuid":"u1","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"permissionMode":"default","message":{"role":"user","content":"start tools"}}`, t0.Format(time.RFC3339)),
+			fmt.Sprintf(`{"type":"assistant","uuid":"a1","parentUuid":"u1","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"message":{"id":"m1","role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu_done","name":"Read","input":{}},{"type":"tool_use","id":"tu_open","name":"Bash","input":{}}]}}`, t0.Add(time.Second).Format(time.RFC3339)),
+			midLine,
+		}
+		replyParent := "u2"
+		if reopenWake {
+			lines = append(lines,
+				fmt.Sprintf(`{"type":"user","uuid":"u-wake","parentUuid":"u2","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"message":{"role":"user","content":"<task-notification><task-id>wake1</task-id><status>completed</status><summary>woke</summary></task-notification>"}}`, t0.Add(2500*time.Millisecond).Format(time.RFC3339)),
+			)
+			replyParent = "u-wake"
+		}
+		lines = append(lines,
+			fmt.Sprintf(`{"type":"assistant","uuid":"a2","parentUuid":%q,"sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"message":{"id":"m2","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"interim reply"}]}}`, replyParent, t0.Add(3*time.Second).Format(time.RFC3339)),
+			fmt.Sprintf(`{"type":"system","subtype":"stop_hook_summary","uuid":"stop1","parentUuid":"a2","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"preventedContinuation":false}`, t0.Add(4*time.Second).Format(time.RFC3339)),
+		)
+		return lines
+	}
+
+	cases := []struct {
+		name           string
+		midLine        string
+		reopenWake     bool
+		wantTurnOpen   bool
+		wantTurnClosed bool
+	}{
+		{
+			name:           ">8KiB string task-notification (literal tags) keeps pending tool open",
+			midLine:        rawUserLine(t, fmt.Sprintf(`"<task-notification><task-id>bg1</task-id><status>completed</status><summary>%s</summary></task-notification>"`, bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB string task-notification (unicode escaped) keeps pending tool open",
+			midLine:        marshalUserLine(t, fmt.Sprintf("<task-notification><task-id>bg2</task-id><status>completed</status><summary>%s</summary></task-notification>", bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB array task-notification wrapped with persona-context and caveat keeps pending tool open",
+			midLine:        marshalUserLine(t, []map[string]any{{"type": "text", "text": fmt.Sprintf("<persona-context>%s</persona-context>\n<local-command-caveat>note</local-command-caveat>\n<task-notification><task-id>bg3</task-id><status>completed</status><summary>ok</summary></task-notification>", bigOut)}}),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB local-command-stdout keeps pending tool open",
+			midLine:        rawUserLine(t, fmt.Sprintf(`"<local-command-stdout>%s</local-command-stdout>"`, bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB bash-stdout keeps pending tool open",
+			midLine:        rawUserLine(t, fmt.Sprintf(`"<bash-stdout>%s</bash-stdout>"`, bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB request interrupted by user keeps pending tool open",
+			midLine:        marshalUserLine(t, fmt.Sprintf("<persona-context>%s</persona-context>\n[Request interrupted by user]", bigOut)),
+			reopenWake:     true,
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB pure system-reminder keeps pending tool open",
+			midLine:        rawUserLine(t, fmt.Sprintf(`"<system-reminder>%s</system-reminder>"`, bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB /compact command keeps pending tool open",
+			midLine:        marshalUserLine(t, fmt.Sprintf("<command-name>/compact</command-name><command-args>%s</command-args>", bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB content[] tool_result + non-prompt notice deletes only returned id and keeps open tool",
+			midLine:        marshalUserLine(t, []map[string]any{{"type": "tool_result", "tool_use_id": "tu_done", "content": bigOut}, {"type": "text", "text": "<system-reminder>extra context</system-reminder>"}}),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB content[] tool_result + task-notification deletes only returned id and keeps open tool",
+			midLine:        rawUserLine(t, fmt.Sprintf(`[{"type":"tool_result","tool_use_id":"tu_done","content":"%s"},{"type":"text","text":"<task-notification><task-id>bg4</task-id><status>completed</status><summary>done</summary></task-notification>"}]`, bigOut)),
+			wantTurnOpen:   true,
+			wantTurnClosed: false,
+		},
+		{
+			name:           ">8KiB real user string prompt clears stale sdkPending and allows stop_hook_summary",
+			midLine:        marshalUserLine(t, fmt.Sprintf("real prompt %s", bigOut)),
+			wantTurnOpen:   false,
+			wantTurnClosed: true,
+		},
+		{
+			name:           ">8KiB real user array text block clears stale sdkPending and allows stop_hook_summary",
+			midLine:        marshalUserLine(t, []map[string]any{{"type": "text", "text": fmt.Sprintf("real array prompt %s", bigOut)}}),
+			wantTurnOpen:   false,
+			wantTurnClosed: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sdk-nonprompt.jsonl")
+			padded := append([]string{
+				fmt.Sprintf(`{"type":"user","uuid":"u0","sessionId":"s-sdk","entrypoint":"sdk-cli","timestamp":%q,"permissionMode":"default","message":{"role":"user","content":"seed"}}`, t0.Add(-time.Hour).Format(time.RFC3339)),
+				fmt.Sprintf(`{"type":"api-request-blob","sessionId":"s-sdk","timestamp":%q,"blob":"%s"}`, t0.Add(-30*time.Minute).Format(time.RFC3339), strings.Repeat("p", Window+16<<10)),
+			}, buildScenario(tc.midLine, tc.reopenWake)...)
 			st := writeTailLines(t, path, padded)
 
 			f := transcript.NewFile(path)

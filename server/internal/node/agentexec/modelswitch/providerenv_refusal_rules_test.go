@@ -156,3 +156,26 @@ func TestProviderEnvTurnsRefusalRetryOffBehindAGateway(t *testing.T) {
 		}
 	}
 }
+
+// `personad launch` drops an inherited CLAUDE_CODE_DISABLE_REFUSAL_RETRY when the provider sets it (#51986): the
+// shell's value would otherwise come first in the environment Claude Code reads. A provider that sets none, or a
+// clear list that already names it, leaves the clear list alone.
+func TestWithProviderRefusalRetryClearsInheritedValue(t *testing.T) {
+	t.Parallel()
+	set := []string{"PATH=/bin", refusalRetryOff + "=1"}
+	for _, tc := range []struct {
+		name  string
+		clear []string
+		env   []string
+		want  []string
+	}{
+		{"provider sets it", []string{"ANTHROPIC_*"}, set, []string{"ANTHROPIC_*", refusalRetryOff}},
+		{"provider sets it empty", nil, []string{refusalRetryOff + "="}, []string{refusalRetryOff}},
+		{"provider leaves it unset", []string{"ANTHROPIC_*"}, []string{"PATH=/bin"}, []string{"ANTHROPIC_*"}},
+		{"already cleared", []string{refusalRetryOff}, set, []string{refusalRetryOff}},
+	} {
+		if got := WithProviderRefusalRetry(tc.clear, tc.env); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: WithProviderRefusalRetry = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

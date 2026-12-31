@@ -93,7 +93,7 @@ abstract class BuildAndroidCore : Exec() {
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             output.lineSequence().filter { it.isNotEmpty() }.forEach(logger::lifecycle)
-            check(exit == 0) { "Release debug-only JNI export check failed\n$output" }
+            check(exit == 0) { "Release native export check failed\n$output" }
         }
     }
 }
@@ -128,7 +128,7 @@ tasks.withType<BuildAndroidCore>().configureEach {
 }
 
 val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
-    description = "Builds Release native libraries without the DEBUG-only Agents-list sort JNI export."
+    description = "Builds both Release ABIs without DEBUG-only comparison exports."
     cargoFeatures.set("release-android")
     cargoProfile.set("release")
     abis.set(allAbis)

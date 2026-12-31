@@ -19,7 +19,6 @@ import (
 // U3-1) opted the first 14 in, and Wave C6 (#36339) adds recording now that
 // extensions/recording/ ships as a standalone official package.
 var publishedAutoHandoffExtensions = []string{
-	"imessage",
 	"recording",
 }
 
