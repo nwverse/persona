@@ -47,9 +47,9 @@ func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueu
 	return &TaskQueue{Key: blockerWaitQueueKey, Reason: reason, QueuedAt: now, NextAt: now, Blockers: append([]string(nil), refs...)}
 }
 
-type TaskQueue = taskapp.TaskQueue[taskWorkspaceWait]
-type taskGatewayWait = taskapp.GatewayWait
-type taskPlacementWait = taskapp.PlacementWait
+type TaskQueue = startfailure.TaskQueue[taskWorkspaceWait]
+type taskGatewayWait = startfailure.GatewayWait
+type taskPlacementWait = startfailure.PlacementWait
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
 // is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
