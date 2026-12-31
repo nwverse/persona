@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"encoding/json"
 	"os"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -116,7 +119,7 @@ func TestAgentAllowedToolsMatchRegistration(t *testing.T) {
 // still off the launcher.
 func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 	n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.put(sidA, sessionState{Launcher: "work", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "work", Cwd: cwd})
 
 	if err := n.writeAgentMCPConfig(); err != nil {
 		t.Fatal(err)
@@ -125,13 +128,13 @@ func TestSingleNamespaceKeepsOffLauncherDetection(t *testing.T) {
 		t.Fatalf("setup: expected single persona mcp.json, got %v", servers)
 	}
 
-	scannedClaude(t, n, home, 4242, sidA, procEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
+	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
 	if n.offLauncher(sidA) {
 		t.Fatal("a claude carrying Persona's shared mcp.json path must be on its launcher with the single namespace")
 	}
 
 	// Replace the scan with the same pid seen on a bare resume (the helper overwrites that pid's session record).
-	scannedClaude(t, n, home, 4242, sidA, procEnv{Cmd: true})
+	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true})
 	if !n.offLauncher(sidA) {
 		t.Fatal("a bare claude resume without Persona's --mcp-config must still be detected off its launcher")
 	}

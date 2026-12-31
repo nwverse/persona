@@ -112,10 +112,9 @@ func (s *Service) screenModelSupervision(ctx context.Context, recipient string, 
 		}
 	}
 	s.estimateDueTold(ctx, deferred)
-	settled := append(deferred, obsolete...)
-	if len(settled) > 0 {
-		s.turnsTold(ctx, settled)
-		s.ackSupervisePending(settled)
+	if len(deferred) > 0 || len(obsolete) > 0 {
+		s.tasks.turns.SettleReceipts(ctx, turnReceipts(deferred), turnReceipts(obsolete))
+		s.ackSupervisePending(append(deferred, obsolete...))
 	}
 	if len(retry) > 0 {
 		if len(wake) > 0 {

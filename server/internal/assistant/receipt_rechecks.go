@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,7 +31,7 @@ func (s *Service) scheduleReconnectEndRecheck(ctx context.Context, machine, todo
 }
 
 func persistReceiptRecheck(ctx context.Context, s *Service, w schedule.DelayedWait, label string) (schedule.DelayedWait, bool, bool) {
-	j := &s.tasks.turns.judging
+	j := &s.tasks.judging
 	return s.schedule().GatedReceipts(j.Write).PersistOrFallback(ctx, w, s.store() != nil, j.Stopped, j.Detach, j.StoppedErr, s.logf, label)
 }
 
@@ -84,7 +85,7 @@ func (s *Service) runReconnectEndRecheck(ctx context.Context, w schedule.Delayed
 // roundbind.RoundProofs) and, each row still todo's, picks the representative session. On read failure it returns
 // retry=true (and when scheduleOnReadFail is true, persists a batch ReconnectConfirm recheck).
 func (s *Service) verifyReconnectRows(ctx context.Context, machine, todo string, connAt time.Time, rows []proto.Session, scheduleOnReadFail bool) (rep proto.Session, retry, ok bool) {
-	gen, curConn := s.machineProofEpoch(machine)
+	gen, curConn := s.tasks.turns.ProofEpoch(machine)
 	if !connAt.IsZero() && !curConn.Equal(connAt) || len(rows) == 0 {
 		return proto.Session{}, false, false
 	}
@@ -109,7 +110,7 @@ func (s *Service) verifyReconnectRows(ctx context.Context, machine, todo string,
 				working = true
 			}
 		}
-		if !closed || taskTurnAwaitingAnswer(items) || !present && scheduleOnReadFail || present && working {
+		if !closed || taskapp.TaskTurnAwaitingAnswer(items) || !present && scheduleOnReadFail || present && working {
 			return proto.Session{}, false, false
 		}
 	}
@@ -123,12 +124,12 @@ func (s *Service) verifyReconnectRows(ctx context.Context, machine, todo string,
 			return proto.Session{}, false, false
 		}
 		if aborted || taskapp.ProvenStoppedRow(row) || row.Status == proto.StatusUnknown {
-			s.noteProofRowAt(row, curConn, gen, aborted, ends[row.SessionID])
+			s.tasks.turns.NoteProof(row, curConn, gen, aborted, ends[row.SessionID])
 		}
 	}
 	if p.Holds(rows) { // the task's links outside the batch, on any computer, as listed and proven now, may stand for it
 		raw := s.taskAgentsIn(ctx, t, machineSessions{})
-		all := roundbind.WithRows(rows, currentTaskAgents(raw, supersededAgents(t, raw)))
+		all := roundbind.WithRows(rows, todobook.CurrentTaskAgents(raw, todobook.SupersededAgents(t, raw)))
 		if _, q := s.proveStoppedRound(ctx, t, all); q.Holds(rows) {
 			return proto.Session{}, false, false
 		}
@@ -187,7 +188,7 @@ func (s *Service) armReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 }
 
 func (s *Service) afterReceiptRecheck(d time.Duration, fn func(context.Context)) {
-	s.tasks.rechecks.After(d, func() (context.Context, func()) { return s.tasks.turns.judging.Ctx(s.runCtx()) }, fn)
+	s.tasks.rechecks.After(d, func() (context.Context, func()) { return s.tasks.judging.Ctx(s.runCtx()) }, fn)
 }
 
 // stopReceiptRechecks stops the receipt rechecks and the settle timers for good (stopTaskTimers) and waits for those
@@ -195,7 +196,7 @@ func (s *Service) afterReceiptRecheck(d time.Duration, fn func(context.Context))
 func (s *Service) stopReceiptRechecks() {
 	stopTaskTimers(s)
 	waitTaskTimers(s)
-	s.supervise.reportLines.Stop() // the paced summaries waiting for their window (report_line.go)
+	s.supervise.reportLines.Stop() // the paced summaries waiting for their window (reports.go)
 }
 
 // waitTaskTimers waits for the receipt rechecks, settle timers and report timers under way once stopTaskTimers disarmed them.
@@ -231,9 +232,9 @@ func (s *Service) runReceiptRecheck(ctx context.Context, w schedule.DelayedWait,
 		return
 	}
 	token := randomHex(16)
-	claimed, ok, err := s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Claim(ctx, w.ID, token, time.Now())
+	claimed, ok, err := s.schedule().GatedReceipts(s.tasks.judging.Write).Claim(ctx, w.ID, token, time.Now())
 	if err != nil {
-		if !s.tasks.turns.judging.StoppedErr(err) {
+		if !s.tasks.judging.StoppedErr(err) {
 			s.rearmReceiptRecheckAfterClaimError(ctx, w, err)
 		}
 		return
@@ -302,9 +303,9 @@ func (s *Service) rearmReceiptRecheckAfterClaimError(ctx context.Context, w sche
 	}
 	s.logf("claim receipt recheck %s: %v", w.ID, why)
 	nextAt := schedule.DelayedWaitRetryAt()
-	rescheduled, err := s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Reschedule(ctx, w, nextAt, false)
+	rescheduled, err := s.schedule().GatedReceipts(s.tasks.judging.Write).Reschedule(ctx, w, nextAt, false)
 	if err != nil {
-		if !s.tasks.turns.judging.StoppedErr(err) {
+		if !s.tasks.judging.StoppedErr(err) {
 			s.logf("rearm receipt recheck %s: %v", w.ID, err)
 			s.afterReceiptRecheck(s.schedule().RecoveryDelay(), func(ctx context.Context) { s.rearmReceiptRecheckAfterClaimError(ctx, w, why) })
 		}
@@ -327,9 +328,9 @@ func (s *Service) retryClaimedReceiptRecheckAfter(ctx context.Context, w schedul
 		return
 	}
 	nextAt := time.Now().Add(delay)
-	released, err := s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Release(ctx, w, token, nextAt)
+	released, err := s.schedule().GatedReceipts(s.tasks.judging.Write).Release(ctx, w, token, nextAt)
 	if err != nil {
-		if !s.tasks.turns.judging.StoppedErr(err) {
+		if !s.tasks.judging.StoppedErr(err) {
 			s.logf("retain receipt recheck %s: %v", w.ID, err)
 			// This manager still owns the claim. Retry the release instead of arming a second local callback or
 			// leaving the claimed row stranded until an unrelated restart.
@@ -349,5 +350,5 @@ func (s *Service) retryClaimedReceiptRecheckAfter(ctx context.Context, w schedul
 // completeReceiptRecheck writes through the gate of task supervision's writes, on the recheck's context: stopped for
 // good, the claim is left to the next service's recovery.
 func (s *Service) completeReceiptRecheck(ctx context.Context, w schedule.DelayedWait, token string) {
-	s.tasks.turns.judging.LogErr(s.schedule().GatedReceipts(s.tasks.turns.judging.Write).Complete(ctx, w.ID, token), s.logf, "finish receipt recheck %s: %v", w.ID)
+	s.tasks.judging.LogErr(s.schedule().GatedReceipts(s.tasks.judging.Write).Complete(ctx, w.ID, token), s.logf, "finish receipt recheck %s: %v", w.ID)
 }

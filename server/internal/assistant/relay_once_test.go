@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -292,7 +293,7 @@ func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
 			}
 			requireSupervisionEqual(t, s.queueRelay(session, msg), 1, "queued deliveries = %d, want 1")
 			s.relays.mu.Lock()
-			head := s.relays.st.Queue[session][0]
+			head := queueIn(s.relays.st.Queue, session)[0]
 			s.relays.mu.Unlock()
 			f.mu.Lock()
 			f.failAssistant = nil
@@ -406,7 +407,7 @@ func TestRelayInDoubtSurvivesManagerAndNodeRestart(t *testing.T) {
 				msg.TriedAt = msg.TriedAt.Add(-elapsed)
 				msg.LookAfter = msg.LookAfter.Add(-elapsed)
 				written = written.Add(-elapsed)
-				requireSupervisionOK(t, store.PutSetting(t.Context(), relayKey, relayState{Queue: map[string][]relayMsg{"conv1": {msg}}}))
+				requireSupervisionOK(t, store.PutSetting(t.Context(), relayKey, relayState{Queue: queuesIn(map[string][]relayMsg{"conv1": {msg}})}))
 			}
 			restarted, node := newQuietServiceOn(t, store)
 			t.Cleanup(func() { stopRelayTimer(restarted, "conv1") })
@@ -452,7 +453,7 @@ func TestRelayAttemptIsSavedBeforeSend(t *testing.T) {
 	ok, err := store.Setting(t.Context(), relayKey, &atStop)
 	close(finish)
 	waitFor(t, "the old manager's send to finish", func() bool { return !drainingNow(s, "conv1") })
-	q := atStop.Queue["conv1"]
+	q := queueIn(atStop.Queue, "conv1")
 	failSupervisionIf(t, !ok || err != nil || len(q) != 1 || q[0].TriedAt.IsZero() || q[0].Looks != 0, "send started without a saved pre-send attempt: found %v, err %v, queue %+v", ok, err, q)
 	// Start from the saved state at the interruption, without any of the old manager's later writes.
 	afterStop := &memStore{}
@@ -681,7 +682,7 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 	pending := map[string]bool{}
 	for i := range 9 {
 		tool := [3]string{"conversation_send", extensionEventTool, noticeTool}[i/3]
-		msg := relayMsg{From: "conv2", Tool: tool, Text: "Same words for every delivery", At: at.Add(time.Duration(i))}
+		msg := relayMsg{From: map[bool]string{true: "conv3", false: "conv2"}[i == 2], Tool: tool, Text: "Same words for every delivery", At: at.Add(time.Duration(i))}
 		id := relayMsgID(idle.SessionID, msg)
 		index[id] = i
 		if i%3 != 0 {
@@ -717,7 +718,7 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 		t.Helper()
 		var st relayState
 		requireSupervisionOK(t, supervisionEditError(store.Setting(t.Context(), relayKey, &st)))
-		q := st.Queue[idle.SessionID]
+		q := queueIn(st.Queue, idle.SessionID)
 		failSupervisionIf(t, len(q) != len(pending), "durable queue has %d relays, want %d", len(q), len(pending))
 		for _, m := range q {
 			id := relayMsgID(idle.SessionID, m)
@@ -735,8 +736,8 @@ func TestRelayMixedNodeReceiptsReconcileByID(t *testing.T) {
 		f.items = append(f.items, sent[id])
 		f.mu.Unlock()
 		s.relays.mu.Lock()
-		for i := range s.relays.st.Queue[idle.SessionID] {
-			m := &s.relays.st.Queue[idle.SessionID][i]
+		for i := range queueIn(s.relays.st.Queue, idle.SessionID) {
+			m := &queueIn(s.relays.st.Queue, idle.SessionID)[i]
 			if relayMsgID(idle.SessionID, *m) == id {
 				m.LookAfter = time.Time{}
 			}
@@ -759,7 +760,7 @@ func retireRelay(s *Service, id string, msg relayMsg, again, ended bool) (bool, 
 // and a landed check that could not remove that changed head, or a later drain replays delivered signals (#5732).
 func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-b", Kind: sigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
+	start := superviseSignal{Todo: "todo-b", Kind: supervisequeue.SigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
 	other := superviseSignal{Todo: "todo-c", Kind: sigStalled, Key: "still-pending", At: time.Now()}
 	oldSignals := []superviseSignal{start, other}
 	msg := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, DoubtedAt: time.Now().Add(-time.Second), Signals: encodeDigestSignals(oldSignals)}
@@ -770,13 +771,13 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 	updated.Signals = encodeDigestSignals(newSignals) // the second confirmation removed start from the durable head, retaining its doubt time
 	r := &s.relays
 	r.mu.Lock()
-	r.st.Queue["conv1"][0] = updated
+	queueIn(r.st.Queue, "conv1")[0] = updated
 	r.tries.Settled(relayMsgID("conv1", msg)) // only the durable head survives a real restart
 	r.mu.Unlock()
 	failSupervisionIf(t, !s.relayLanded("server", "conv1", msg), "the persisted in-doubt original was not recognized after restart")
 	r.mu.Lock()
 	_, replay, _ := retireRelay(s, "conv1", msg, true, false)
-	queued := len(r.st.Queue["conv1"])
+	queued := len(queueIn(r.st.Queue, "conv1"))
 	restored := r.st.SupervisePending[start.id()]
 	r.mu.Unlock()
 	failSupervisionIf(t, len(replay) != 0 || restored.Key != "", "a stale head copy replayed confirmed signals: replay=%+v restored=%+v", replay, restored)
@@ -784,7 +785,7 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 	failSupervisionIf(t, !s.relayLanded("server", "conv1", updated), "the changed-head check discarded the durable delivery evidence before removal")
 	r.mu.Lock()
 	_, replay, _ = retireRelay(s, "conv1", updated, false, false)
-	queued = len(r.st.Queue["conv1"])
+	queued = len(queueIn(r.st.Queue, "conv1"))
 	r.mu.Unlock()
 	failSupervisionIf(t, len(replay) != 0 || queued != 0, "the landed updated head was replayed or retained: replay=%+v queued=%d", replay, queued)
 }
@@ -793,18 +794,18 @@ func TestWithdrawnRelayReplayRequiresRemovingSameHead(t *testing.T) {
 // both its queue head and durable outbox entry even when the narrowed head is withdrawn (#5732).
 func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) {
 	s, _ := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-a", Kind: sigUnjudged, Key: "start", At: time.Now()}
+	start := superviseSignal{Todo: "todo-a", Kind: supervisequeue.SigUnjudged, Key: "start", At: time.Now()}
 	other := superviseSignal{Todo: "todo-b", Kind: sigStalled, Key: "other", At: time.Now()}
 	sent := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Signals: encodeDigestSignals([]superviseSignal{start, other})}
 	failSupervisionIf(t, s.queueRelay("conv1", sent) != 1, "the mixed digest was not queued")
-	newSignal := superviseSignal{Todo: "todo-c", Kind: sigReview, Key: "new-after-send", At: time.Now()}
+	newSignal := superviseSignal{Todo: "todo-c", Kind: supervisequeue.SigReview, Key: "new-after-send", At: time.Now()}
 	r := &s.relays
 	r.mu.Lock()
-	r.st.Queue["conv1"][0].Withdrawn = true
-	r.st.Queue["conv1"][0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
+	queueIn(r.st.Queue, "conv1")[0].Withdrawn = true
+	queueIn(r.st.Queue, "conv1")[0].Signals = encodeDigestSignals([]superviseSignal{newSignal})
 	r.st.SupervisePending = map[string]superviseSignal{newSignal.id(): newSignal}
 	left, replay, err := retireRelay(s, "conv1", sent, true, false)
-	queued := len(r.st.Queue["conv1"])
+	queued := len(queueIn(r.st.Queue, "conv1"))
 	retained := r.st.SupervisePending[newSignal.id()]
 	r.mu.Unlock()
 	failSupervisionIf(t, left || err != nil || len(replay) != 0 || queued != 1 || retained.Key != newSignal.Key, "an uncovered new signal was acknowledged: replay=%+v queued=%d retained=%+v", replay, queued, retained)
@@ -814,7 +815,7 @@ func TestSuccessfulRelayRemovalRejectsUncoveredSupervisionSignals(t *testing.T) 
 // in-doubt marker, yet its original line is already in the conversation: the remaining signals must not be replayed.
 func TestWithdrawnRelayLandedBeforeRestartDoesNotReplayWithoutDoubt(t *testing.T) {
 	s, f := newQuietServiceOn(t, &memStore{})
-	start := superviseSignal{Todo: "todo-b", Kind: sigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
+	start := superviseSignal{Todo: "todo-b", Kind: supervisequeue.SigUnjudged, Key: "start-unknown@todo-b", At: time.Now()}
 	other := superviseSignal{Todo: "todo-c", Kind: sigStalled, Key: "already-delivered", At: time.Now()}
 	signals := []superviseSignal{start, other}
 	msg := relayMsg{Tool: superviseTool, Text: "mixed supervision", At: time.Now(), Withdrawn: true, Signals: encodeDigestSignals(signals)}
@@ -842,8 +843,8 @@ func TestStopDoubtfulMixedDigestDoesNotResendStoppedTask(t *testing.T) {
 	}
 	s, f := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	stopped := superviseSignal{Todo: "stopped-task", Kind: sigReview, Key: "stopped-review", At: time.Now()}
-	other := superviseSignal{Todo: "other-task", Kind: sigReview, Key: "other-review", At: time.Now()}
+	stopped := superviseSignal{Todo: "stopped-task", Kind: supervisequeue.SigReview, Key: "stopped-review", At: time.Now()}
+	other := superviseSignal{Todo: "other-task", Kind: supervisequeue.SigReview, Key: "other-review", At: time.Now()}
 	signals := []superviseSignal{stopped, other}
 	msg := relayMsg{Tool: superviseTool, Text: "stopped task\nremaining task", At: time.Now(), DoubtedAt: time.Now().Add(-time.Second), Signals: encodeDigestSignals(signals)}
 	s.queueRelay("conv1", msg)

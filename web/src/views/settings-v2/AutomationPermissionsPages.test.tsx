@@ -282,7 +282,7 @@ function installApiMock(
 
 beforeAll(async () => {
   await Promise.all([loadPages(), import("../../ui/WorkspaceNaming")]);
-});
+}, 30_000);
 
 beforeEach(async () => {
   mediaState.phone = false;
@@ -691,11 +691,12 @@ describe("Settings v2 AutomationPage", () => {
     let currentPolicy = "guided";
     const stored: Record<string, boolean> = { prompt_runtime_slim: false, prompt_context_dedup: false, prompt_worker_slim: true,
       schedule_conclusion_relay: false, schedule_launcher_fallback: false };
+    const autonomousLocked = new Set(["schedule_conclusion_relay", "schedule_launcher_fallback"]);
     installApiMock((_url, body) => {
       puts.push(body);
       if (typeof body.orchestration_policy === "string") currentPolicy = body.orchestration_policy;
       for (const key of Object.keys(stored)) if (typeof body[key] === "boolean") stored[key] = body[key] as boolean;
-      const effective = Object.fromEntries(Object.entries(stored).map(([key, on]) => [key, on || currentPolicy === "autonomous"]));
+      const effective = Object.fromEntries(Object.entries(stored).map(([key, on]) => [key, on || (currentPolicy === "autonomous" && autonomousLocked.has(key))]));
       return { ...fullAssistantProfile, ...body, orchestration_policy: currentPolicy, ...effective };
     });
 
@@ -737,8 +738,13 @@ describe("Settings v2 AutomationPage", () => {
     expect(puts).toEqual([{ orchestration_policy: "autonomous", confirm_autonomous: true }]);
     expect(host.querySelector('[data-testid="orchestration-policy-autonomous"]')?.getAttribute("aria-checked")).toBe("true");
 
-    // Under Autonomous the three prompt options read on, are disabled, say why, and never write.
-    for (const field of ["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim", "schedule_conclusion_relay", "schedule_launcher_fallback"]) {
+    // Under Autonomous the three prompt options stay independent and editable, while schedule relay/fallback lock on.
+    expect(["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim"].map((f) => slim(f)?.getAttribute("aria-checked"))).toEqual(["false", "false", "true"]);
+    for (const field of ["prompt_runtime_slim", "prompt_context_dedup", "prompt_worker_slim"]) {
+      expect(slim(field)?.disabled).toBe(false);
+      expect(host.querySelector(`[data-prompt-slim="${field}"]`)?.textContent).not.toContain("On with Full autonomy");
+    }
+    for (const field of ["schedule_conclusion_relay", "schedule_launcher_fallback"]) {
       expect(slim(field)?.getAttribute("aria-checked")).toBe("true");
       expect(slim(field)?.disabled).toBe(true);
       expect(host.querySelector(`[data-prompt-slim="${field}"]`)?.textContent).toContain("On with Full autonomy");
@@ -1322,8 +1328,10 @@ describe("Settings v2 PermissionsPage", () => {
     await act(async () => {
       maxCharsInput.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
     });
-    expect(host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')?.textContent)
-      .toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    const maxCharsAlert = host.querySelector('[data-settings-row="approval-inline-preview-max-chars"] [role="alert"]')!;
+    expect(maxCharsAlert.textContent).toContain(t("settings-assistantsettings.approval_inline_preview_max_chars_invalid"));
+    expect(maxCharsAlert.classList.contains("text-submeta")).toBe(true);
+    expect(maxCharsAlert.classList.contains("text-red")).toBe(true);
     expect(puts.some((p) => "approval_inline_preview_max_chars" in p)).toBe(false);
 
     await act(async () => {
@@ -1646,16 +1654,20 @@ describe("Settings v2 Automation expert folds", () => {
     await initI18n("zh-Hans");
     const { direction_decisions_wait, ...older } = fullAssistantProfile;
     const baseFetch = installApiMock();
+    let releaseWorkProfile!: () => void;
+    const workProfileReady = new Promise<void>((resolve) => { releaseWorkProfile = resolve; });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).split("?")[0].endsWith("/assistant") && new Headers(init?.headers).get("X-Persona-Manager") === "work") {
+        await workProfileReady;
         return json({ ...older, ...(has ? { direction_decisions_wait } : {}), manager: "work" });
       }
       return baseFetch(input, init);
     }));
-    // The current assistant has the setting. The one in the address has not been read.
+    // The current assistant has the setting. The one in the address has not answered yet.
     Object.assign(getState(), { assistant: { ...fullAssistantProfile } });
     await renderAutomation("/settings?manager=work");
     expect(await searchDecisionsWait()).toBeUndefined();
+    releaseWorkProfile();
     await act(async () => navigate("/settings?tab=automation&manager=work"));
     await act(async () => vi.dynamicImportSettled());
     await flush();

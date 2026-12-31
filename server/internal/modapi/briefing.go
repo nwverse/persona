@@ -215,30 +215,34 @@ type BriefProgress struct{ Title, Stage string }
 
 // BriefBoardRow is one waiting card, task to verify, or later question row.
 type BriefBoardRow struct {
-	Blocking bool
-	Waited   time.Duration
-	ID       string
-	Summary  string
-	From     string
-	Link     string
-	Nudged   bool
-	Machine  string
-	Session  string
-	Asked    time.Time
+	Depth      string
+	Urgent     bool
+	LinkedTodo wireids.TodoID
+	Blocking   bool
+	Waited     time.Duration
+	ID         string
+	Summary    string
+	From       string
+	Link       string
+	Nudged     bool
+	Machine    string
+	Session    string
+	Asked      time.Time
 
 	Detail, EvidenceLink string
 }
 
 // BriefAsk is the briefing's read-only view of an acceptance ask for a to-do.
 type BriefAsk struct {
-	Links         []proto.TodoCardLink
-	Changed       string
-	Conclusion    bool
-	Outcome       string
-	Recommend     string
-	Verdict       string
-	RecommendText string
-	Decide        bool
+	Links          []proto.TodoCardLink
+	Changed        string
+	Conclusion     bool
+	Outcome        string
+	Recommend      string
+	Verdict        string
+	RecommendText  string
+	Decide         bool
+	RecommendInApp bool
 }
 
 // BriefDone is one task closed in the briefing window.
@@ -264,6 +268,7 @@ type BriefTaskProgress struct{ ID, Title, Stage, StageKind string }
 
 // BriefTodoProgress is one open to-do examined for the briefing's in-progress section.
 type BriefTodoProgress struct {
+	Depth     string
 	ID        string
 	Title     string
 	Stage     string
@@ -422,6 +427,7 @@ type BriefDeferredSupervision struct {
 
 // BriefSnapshot is what one run of a routine with facts on says, as it was when the run started.
 type BriefSnapshot struct {
+	AttentionDigest         string
 	SummarySections         []string
 	WaitingRows, AcceptRows int
 	TopicProgress           []assistantwire.ConversationTopicProgress

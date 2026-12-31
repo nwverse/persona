@@ -86,6 +86,54 @@ it("distinguishes operation_reused from a 409 carrying a binding", async () => {
   expect(page.getSnapshot()).toMatchObject({ draft: "Review", binding: { reason: t("sidepanel.ext_reused") } });
 });
 
+it.each(["launcher_unsupported", "machine_offline", "node_reconnecting", "no_device", "launcher_unavailable"])(
+  "decodes the known resolve reason %s",
+  async (reason) => {
+    mock({ ...unbound, start_available: false, start_unavailable_reason: reason });
+    await connect();
+    await send();
+    expect(page.getSnapshot()).toMatchObject({
+      draft: "Review", binding: { status: "unsupported", start_available: false, start_unavailable_reason: reason },
+    });
+    expect(requests.map((r) => r.path)).toEqual([root + "resolve"]);
+  },
+);
+
+it.each([undefined, "future_reason", "toString", { code: "machine_offline" }])(
+  "falls back for an absent or unrecognized resolve reason %j",
+  async (reason) => {
+    mock({ ...unbound, status: "invalidated", revision: 7, start_available: false, start_unavailable_reason: reason });
+    await connect();
+    const { binding } = page.getSnapshot();
+    expect(binding).toMatchObject({ status: "unsupported", revision: 7, reason: t("sidepanel.ext_start_unavailable") });
+    expect(binding).not.toHaveProperty("start_unavailable_reason");
+  },
+);
+
+it.each([
+  { ...unbound },
+  { ...active, start_available: false },
+  { ...active, status: "archived", start_available: false },
+])("ignores an unrelated start reason on a %j binding", async (reply) => {
+  mock({ ...reply, start_unavailable_reason: "machine_offline" });
+  await connect();
+  expect(page.getSnapshot().binding.status).toBe(reply.status);
+  expect(page.getSnapshot().binding).not.toHaveProperty("start_unavailable_reason");
+});
+
+it.each(["send", "replace"])("decodes a definitive 503 on %s without polling or repeating the write", async (action) => {
+  const replace = action === "replace";
+  const before = replace ? { ...unbound, status: "invalidated", revision: 7 } : unbound;
+  mock(before, () => Response.json({ code: "start_unavailable", start_unavailable_reason: "node_reconnecting" }, { status: 503 }), before);
+  await connect();
+  await (replace ? page.getActions()!.startNew!("Review", page) : send());
+  expect(page.getSnapshot()).toMatchObject({
+    draft: "Review", binding: { status: "unsupported", start_available: false, start_unavailable_reason: "node_reconnecting" },
+  });
+  await retry();
+  expect(requests.map((r) => r.path)).toEqual(["resolve", action, "resolve"].map((path) => root + path));
+});
+
 it("keeps the draft on 503 and refuses starts until resolve advertises availability", async () => {
   mock(unbound, () => Response.json({ code: "start_unavailable" }, { status: 503 }), { ...unbound, start_available: false }, unbound);
   await connect();
@@ -99,7 +147,30 @@ it("keeps the draft on 503 and refuses starts until resolve advertises availabil
   expect(requests.filter((r) => r.path.endsWith("/send"))).toHaveLength(1);
 });
 
-it.each([403, 404])("discards local content on %i during resolution, send or polling", async (status) => {
+it("uses the generic message for an unknown 503 reason", async () => {
+  mock(unbound, () => Response.json({ code: "start_unavailable", start_unavailable_reason: "future_reason" }, { status: 503 }));
+  await connect();
+  await send();
+  expect(page.getSnapshot()).toMatchObject({ draft: "Review", binding: { reason: t("sidepanel.ext_start_unavailable") } });
+  expect(page.getSnapshot().binding).not.toHaveProperty("start_unavailable_reason");
+  expect(requests.map((r) => r.path)).toEqual([root + "resolve", root + "send"]);
+});
+
+it("keeps the draft and reports a classified worker refusal from the matching failed receipt", async () => {
+  mock(unbound, admitted, () => Response.json({
+    state: "failed", operation_id: id(), error: { start_unavailable_reason: "machine_offline" },
+  }), active);
+  await connect();
+  await send();
+  expect(page.getSnapshot()).toMatchObject({
+    draft: "Review", binding: { status: "unsupported", start_unavailable_reason: "machine_offline" },
+  });
+  expect(page.getSnapshot().binding).not.toHaveProperty("turn_id");
+  await retry();
+  expect(requests.map((r) => r.path)).toEqual([root + "resolve", root + "send", "/api/v1/assistant/turns/" + id(), root + "resolve"]);
+});
+
+it.each([401, 403, 404])("discards local content on %i during resolution, send or polling", async (status) => {
   for (const replies of [[], [unbound], [unbound, admitted]]) {
     requests.length = 0;
     page = new ExtensionConversation(origin, intent);
@@ -139,4 +210,25 @@ it("does not install a late response from an abandoned visit", async () => {
   mock(() => { controller.abort(); return Response.json(active); });
   await connect();
   expect(page.getSnapshot().binding.status).toBe("unsupported");
+});
+
+it("drops a disconnected initial write without queuing a replay", async () => {
+  mock(unbound, () => { throw new TypeError("Failed to fetch"); });
+  await connect();
+  await send();
+  expect(page.getSnapshot()).toEqual({ binding: { status: "revoked" }, draft: "" });
+  expect(requests.map((r) => r.path)).toEqual([root + "resolve", root + "send"]);
+});
+
+it("ignores a late receipt and only reads the original operation when reopened", async () => {
+  mock(unbound, admitted, () => { page.dispose(); return done(); }, done, active);
+  await connect();
+  await send();
+  expect(page.getSnapshot()).toEqual({ binding: { status: "revoked" }, draft: "" });
+  const reopened = new ExtensionConversation(origin, intent);
+  await connectExtensionConversation(reopened, reopened.signal, id());
+  expect(reopened.getSnapshot().binding).toMatchObject({ status: "active", ...conversation });
+  expect(requests.filter((r) => r.path.endsWith("/send"))).toHaveLength(1);
+  expect(requests.at(-2)?.path).toBe("/api/v1/assistant/turns/" + id());
+  reopened.dispose();
 });

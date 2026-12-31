@@ -244,7 +244,7 @@ not its command name; Claude launchers still reject Codex-only levels (`node/ass
 - **Changing it**: after validation, the node sends `thread/settings/update {threadId, effort}`. It applies from the next turn, whether sent from phone or computer; the TUI also receives
   `thread/settings/updated`. It can be changed while the current turn runs, without affecting that turn. In 0.163 this method is experimental (the node already declares `experimentalApi` when connecting).
   Observed: successful call, immediate `thread/settings/updated`, new value read back with `thread/read`.
-- **App-server lacks the method**: recognize only JSON-RPC `-32601` (method not found). Store the selection temporarily in node memory (`sessionModes.Codex`),
+- **App-server lacks the method**: recognize only JSON-RPC `-32601` (method not found). Store the selection temporarily in node memory (the settings ledger, `modelpool.Settings`),
   include `effort` on the phone's next `turn/start` (its effort applies to this and later turns), then clear it after one send. The session displays this selection meanwhile.
   `turn/steer` (interjecting during a running turn) cannot carry effort, so wait for the next `turn/start`. The selection is valid only for that thread on that connection:
   a disconnect/reconnect (possibly a newer version now supporting the method, or a computer-side effort change), or the thread being unloaded in app-server (session ended there),
@@ -468,7 +468,7 @@ The temporary folder's slug comes from ASCII words in the first message's first 
 
 ## Windows
 
-Same features as macOS, with Windows' own ways in (`codex_desktop_windows.go`, `codex_procs_windows.go`; status table and verification record in [windows.md](../operations/windows.md), "Codex"):
+Same features as macOS, with Windows' own ways in (`agentexec/codex/codexdesktop/codex_desktop_windows.go`, `codex_procs_windows.go`; status table and verification record in [windows.md](../operations/windows.md), "Codex"):
 
 - **Codex App**: the bus is one named pipe per user session, `\\.\pipe\codex-ipc`, not a socket in the Codex home (the App's `app.asar` picks it when `process.platform` is `win32`); frames, methods and versions are the macOS ones.
   The node looks for the pipe in the pipe namespace (`FindFirstFile`) and connects only to send: `os.Stat` on a pipe opens it. As the pipe is the same whatever the home, an App chat is one in a home holding the App's
@@ -615,7 +615,7 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
 - **No match**: the node waits at most 60 seconds (hub 100 seconds, App 110 seconds), then reports "Codex has opened in a new tab on the computer, but its session was not identified within 60 seconds…",
   followed by the last screen lines of that tab (falling back to the visible screen when the bottom rows are blank). If the launcher cannot run (command not found), fail as soon as a `personad codex-start:` line appears, without waiting the full timeout. codex-start's notes that it goes on after (the agent sandbox not wrapping the start) say `personad codex-start (note):` instead, so the Codex after them is not taken for a failure.
   If the terminal still reports Codex running, the error carries `agent_start_stalled`: the hub neither counts it as a broken launcher nor retries or reroutes the task automatically.
-  **Not signed in**: Codex shows its sign-in screen in place of its input box when it has no login on that computer, and no wait gets past it. A start that sees that screen (with or without a first message) fails at the next look, presses no key on it, and answers `codex_not_logged_in` with the screen's last lines (`codexSignInScreen`, `codexNotLoggedIn`). The screen is known by a "Sign in with …" choice under the cursor ("Sign in with ChatGPT", "Sign in with Device Code"), not by its numbers or the other choices ("Provide your own API key" in older versions, "Sign in another way" in newer ones), and never while the input box is drawn. The hub words it in the user's language, naming the computer and the fix (run `codex login` in a terminal there), and launcher health records it as `auth` from its code, never as a stalled start (`docs/server/launcher-health.md`). The new tab is closed as below; if closing fails, the error keeps `codex_not_logged_in` and adds the cleanup's words.
+  **Not signed in**: Codex shows its sign-in screen in place of its input box when it has no login on that computer, and no wait gets past it. A start that sees that screen (with or without a first message) fails at the next look, presses no key on it, and answers `codex_not_logged_in` with the screen's last lines (`codexstart.SignInScreen`, `codexstart.NotSignedIn`). The screen is known by a "Sign in with …" choice under the cursor ("Sign in with ChatGPT", "Sign in with Device Code"), not by its numbers or the other choices ("Provide your own API key" in older versions, "Sign in another way" in newer ones), and never while the input box is drawn. The hub words it in the user's language, naming the computer and the fix (run `codex login` in a terminal there), and launcher health records it as `auth` from its code, never as a stalled start (`docs/server/launcher-health.md`). The new tab is closed as below; if closing fails, the error keeps `codex_not_logged_in` and adds the cleanup's words.
   **Hooks need review** (#44082, #48770). When a fresh local Agent stops at the complete review before its first turn,
   the node keeps the original start pending for up to ten minutes. The owner can review in the original terminal,
   continue without trusting (those hooks will not run), or cancel the start. Trust stays in the terminal.
@@ -833,10 +833,16 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
 - **When the session is over** (#44834): the node lists native questions only for Codex terminals that run, so after the Agent exits
   its listing just leaves the question out, as a partial inventory does. The manager ends the card itself, withdrawn with no answer kept,
   on positive evidence only: the archive ledger holds the session archived since the question was asked (by the owner, or by a finished
-  task's cleanup), or the node's latest listing leaves the question out and its session list shows the session as ended. Each of these
-  alone keeps the card: a listing that leaves the question out, an unreadable rollout, a session missing from the session list, an
-  offline node. A question an archived session asks after the archive is new activity and stays too. "Since the question was asked"
-  is measured on the manager's own clock: the archive must be no older than the moment a listing first brought the card, so a node
+  task's cleanup), or the node leaves the question out and confirms that the session ended. The node can show an ended session
+  row or report a native archive directly (#50234). Codex Desktop removes the row when it archives a thread. The node checks
+  for the moved rollout, the archive flag in the Codex database or the app-server archive event before filtering the row.
+  After a full node restart (#50470), the manager sends the sessions with pending cards again. The next inventory checks
+  those sessions even when the new process never saw the question. A chat with no rollout can still have a dated archive
+  in the Codex state database. The node matches the public session ID for that Codex home and verifies the database snapshot
+  before reporting it. The manager compares a native archive bound with the question timestamp on the same node.
+  An unreadable rollout, a missing session or an offline node alone leaves the card pending. A question asked after the
+  archive stays too. For Persona's own archive ledger the manager uses its own clock. The archive must be no older than
+  the moment a listing first brought the card, so a node
   whose clock runs behind cannot make a later question look older than the archive. A card the store already holds is compared by
   the time the node stamped on the question: one restored after a manager restart, and one whose listing reaches the restarted
   manager before its stored cards do.

@@ -149,6 +149,65 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         # Reading the StateFlow's value directly inside setContent trips StateFlowValueCalledInComposition.
         self.assertNotIn("state = store.state.value", CRON_TEST)
 
+    def test_run_gradle_passes_jvm_overrides_with_gradle_property_for_kotlin_daemon(self):
+        import os
+        from unittest import mock
+
+        seen = []
+
+        def fake_run(command, cwd, env, timeout):
+            seen.append(command)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(android_hub.subprocess, "run", side_effect=fake_run):
+            with mock.patch.dict(os.environ, {
+                "ANDROID_CI_MAX_WORKERS": "8",
+                "ANDROID_CI_GRADLE_JVMARGS": "-Xmx12g -Xss2m -Dfile.encoding=UTF-8",
+                "ANDROID_CI_KOTLIN_JVMARGS": "-Xmx8g -Xss2m",
+            }, clear=False):
+                android_hub.run_gradle(Path("/tmp/android"), Path("/tmp/fixture.json"), Path("/tmp/home"), 60)
+
+        self.assertEqual(len(seen), 1)
+        cmd = seen[0]
+        self.assertIn("--max-workers=8", cmd)
+        self.assertIn("--no-daemon", cmd)
+        self.assertIn("-Dorg.gradle.jvmargs=-Xmx12g -Xss2m -Dfile.encoding=UTF-8", cmd)
+        self.assertIn("-Pkotlin.daemon.jvmargs=-Xmx8g -Xss2m", cmd)
+        self.assertNotIn("-Dkotlin.daemon.jvmargs=-Xmx8g -Xss2m", cmd)
+
+    def test_prepare_gradle_and_ci_daemon_flag(self):
+        import os
+        from unittest import mock
+
+        seen = []
+
+        def fake_run(command, cwd, env, timeout):
+            seen.append(command)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(android_hub.subprocess, "run", side_effect=fake_run):
+            with mock.patch.dict(os.environ, {"ANDROID_CI_MAX_WORKERS": "12"}, clear=False):
+                android_hub.prepare_gradle(Path("/tmp/android"), 60)
+                android_hub.run_gradle(Path("/tmp/android"), Path("/tmp/fixture.json"), Path("/tmp/home"), 60, daemon=True)
+
+        self.assertEqual(len(seen), 2)
+        self.assertIn("--daemon", seen[0])
+        self.assertIn(":app:compileDebugUnitTestKotlin", seen[0])
+        self.assertIn(":app:packageDebugUnitTestForUnitTest", seen[0])
+        self.assertIn("--daemon", seen[1])
+        self.assertIn(":app:testDebugUnitTest", seen[1])
+        self.assertIn("--rerun", seen[1])
+
+    def test_selected_editions_supports_single_and_combined_modes(self):
+        self.assertEqual(android_hub.selected_editions("both"), ("core-only", "full"))
+        self.assertEqual(android_hub.selected_editions("core-only"), ("core-only",))
+        self.assertEqual(android_hub.selected_editions("full"), ("full",))
+        with self.assertRaises(ValueError):
+            android_hub.selected_editions("unknown")
+
+    def test_hub_script_waits_for_health_modules_marker_projection(self):
+        self.assertIn('smoke.wait_for(f"{edition} hub modules marker"', ANDROID_HUB_SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,10 +10,11 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 // callDoctor runs node.doctor / node.doctor.fix through handle, as the hub's call would, and decodes the report.
-func callDoctor(t *testing.T, e *doctorEnv, method, params string) DoctorReport {
+func callDoctor(t *testing.T, e *doctorEnv, method, params string) doctor.Report {
 	t.Helper()
 	e.n.doctorAt = func() DoctorOptions { return e.opts }
 	out, err := e.n.handle(context.Background(), method, json.RawMessage(params))
@@ -24,7 +25,7 @@ func callDoctor(t *testing.T, e *doctorEnv, method, params string) DoctorReport 
 	if err != nil {
 		t.Fatal(err)
 	}
-	var rep DoctorReport
+	var rep doctor.Report
 	if err := json.Unmarshal(b, &rep); err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +74,7 @@ func TestDoctorRPCWritesNothingUnlessAskedTo(t *testing.T) {
 	for _, params := range []string{``, `{}`, `{"fix":false}`} {
 		rep := callDoctor(t, e, "node.doctor", params)
 		wantStatus(t, rep, "mcp.json", DoctorWarn, "stale")
-		wantStatus(t, rep, "claude-settings.json", DoctorFail, "missing")
+		wantStatus(t, rep, "claude-settings.json", doctor.DoctorFail, "missing")
 		if len(rep.Fixed) != 0 {
 			t.Errorf("%q: fixed %v", params, rep.Fixed)
 		}
@@ -152,7 +153,7 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	}
 	// On a Mac, and wherever the preflight runs, two more (#5944): the web shows them under "Other checks" when they
 	// are not fine, and offers no Fix for them (their state is "").
-	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+NodeLaunchdLabel
+	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+doctor.NodeLaunchdLabel
 	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
 		return DoctorCheck{Name: pathAccessCheck, Status: DoctorWarn, Detail: "x"}
 	}
@@ -179,7 +180,7 @@ func TestDoctorRPCWithoutThePreflight(t *testing.T) {
 		runs++
 		return DoctorCheck{Name: pathAccessCheck, Status: DoctorOK, Detail: "x"}
 	}
-	has := func(rep DoctorReport) bool {
+	has := func(rep doctor.Report) bool {
 		return slices.ContainsFunc(rep.Checks, func(c DoctorCheck) bool { return c.Name == pathAccessCheck })
 	}
 	if rep := callDoctor(t, e, "node.doctor", `{"preflight":false}`); has(rep) || runs != 0 {

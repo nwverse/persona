@@ -1,12 +1,21 @@
 package node
 
 import (
+	"cmp"
+	"context"
 	"encoding/json"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -69,7 +78,7 @@ func (b *runtimeRegistry) agyConversations() map[string]agyClaim {
 	var used map[string]time.Time
 	for _, h := range b.conns {
 		h.mu.Lock()
-		if h.daemon == "" && h.hello.Runtime != agyRuntimeID && len(h.agyConversations) > 0 {
+		if h.daemon == "" && !h.runsLocked().traits().localStore && len(h.agyConversations) > 0 {
 			for i := range h.sessions {
 				s := &h.sessions[i]
 				conv := h.agyConversations[s.SessionID]
@@ -134,7 +143,7 @@ func (n *Node) agyClaimedByRuntime(s *proto.Session, claims map[string]agyClaim,
 		return false
 	}
 	owner := n.runtimes.ownerOf(s.SessionID)
-	if owner == nil || owner.isDaemon() || owner.remoteAgent() || owner.id() != agyRuntimeID {
+	if owner == nil || owner.isDaemon() || owner.remoteAgent() || !owner.traits().localStore {
 		return false
 	}
 	if claim.live {
@@ -158,4 +167,397 @@ func reparentClaimedAgy(sessions []proto.Session, claims map[string]agyClaim, ag
 		}
 	}
 	agysubagent.ReparentSessions(sessions, mapped, agyRuntimeIDs)
+}
+
+// agyRuntimeColdCallTimeout bounds node → Antigravity companion calls (session.send, /compact, session.modes) that may cold-start an agy acp worker through agy_cold_start_gate, initialize, origin attestation and loadSession.
+const agyRuntimeColdCallTimeout = 2 * time.Minute
+
+// agyRuntime is Antigravity CLI behind a connection: its companion, built-in or external (a second account with a
+// runtime id and launcher of its own), or another runtime that runs agy itself.
+type agyRuntime struct{ plainRuntime }
+
+// agyHelloFacts are what Antigravity's own runtime ids say of a connection, whichever agent it names.
+func agyHelloFacts(hello runtimeHello, here bool) runtimeTraits {
+	return runtimeTraits{localStore: hello.Runtime == agyRuntimeID, stopMarks: here && isAgyDesktopRuntimeHello(hello)}
+}
+
+// agyRuntimeOf is the agent of a hello that names Antigravity. A start naming host agy may also go to a companion of
+// another runtime id, which its hello tells by companion_source; other runtimes running agy declare none.
+func agyRuntimeOf(hello runtimeHello, facts runtimeTraits) runtimeAgent {
+	facts.coldCall, facts.readonlySandbox, facts.isolatesVisitors, facts.autoMayBypass = agyRuntimeColdCallTimeout, true, true, true
+	facts.orchestrator, facts.idleCompacts, facts.confirmsModes, facts.plansHere = true, true, true, true
+	facts.mcpAhead, facts.stopMarks, facts.sendNowUnmarks, facts.writeProfile = true, true, true, true
+	facts.companionSteer = true
+	if strings.TrimSpace(hello.CompanionSource) != "" {
+		facts.companionHost = proto.HostAgy
+	}
+	return agyRuntime{plainRuntime{facts}}
+}
+
+// launcher: the companion's own launcher runs a saved profile and a managed Antigravity launcher, not a shell wrapper.
+func (agyRuntime) launcher(n *Node, name string) (string, bool) {
+	if _, wrapper := discoveredAgyWrapperEnv(name); !wrapper && (strings.HasPrefix(name, agyProfilePrefix) || n.isManagedAgyLauncher(name)) {
+		return agyAgent, true
+	}
+	return name, false
+}
+
+func (agyRuntime) modelEffort(n *Node, launcher, model, effort string) (string, string) {
+	if model == "" || effort == "" {
+		return model, effort
+	}
+	return n.agyRuntimeModelEffort(launcher, model, effort)
+}
+
+func (agyRuntime) readonlyOffer(n *Node) ([]string, bool) {
+	sandbox, err := n.agyReadonlySandbox(nil)
+	if err != nil || len(sandbox) == 0 {
+		return nil, false
+	}
+	return sandbox, true
+}
+
+// compose: the companion keeps a session's model and mode in memory only, so each message says them again.
+func (agyRuntime) compose(n *Node, h *runtimeConn, session, model string, req *agentexec.SendRequest) {
+	req.Model = model
+	if req.Mode == "" && !n.runtimeAssistant(session) {
+		req.Mode = runtimeextras.AgySendMode(n.runtimePermissionMode(h, session), n.agyRuntimeMode(session))
+	}
+}
+
+func (agyRuntime) describe(n *Node, row *proto.Session, info map[string]any) {
+	if !n.runtimeAssistant(row.SessionID) {
+		info["permission_mode"] = runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID))
+	}
+	n.resolveAgyContextWindowIn(row, nil)
+	info["last_activity"] = row.UpdatedAt // a row without one just got its conversation's
+	if row.ContextTokens > 0 || row.OutputTokensValue() > 0 {
+		info["context_tokens"], info["output_tokens"] = int(row.ContextTokens), int(row.OutputTokensValue())
+		delete(info, "usage_unknown")
+	}
+	if bd := row.ContextBreakdown(); bd != nil {
+		info["context_breakdown"] = bd
+	}
+}
+
+func (agyRuntime) describeUnlisted(n *Node, h *runtimeConn, id, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
+	if conv != "" {
+		n.enrichUnlistedAgySessionInfo(h, id, conv, rootDir, summary, info)
+	}
+}
+
+func (agyRuntime) refusedAuto(err error) bool { return runtimeextras.IsAgyAutoModeUnavailableErr(err) }
+
+// keepsText: the machine's switch for the engine is off, or nobody has the session open (#26900).
+func (agyRuntime) keepsText(n *Node, h *runtimeConn, session string) bool {
+	return n.live.agyOff.Load() || !n.hubWatches().On(h.serial, session)
+}
+
+func (agyRuntime) callError(err error, launcher string) error {
+	return runtimeextras.NormalizeAgyPreExecError(true, err, cmp.Or(launcher, agyAgent))
+}
+
+// localPromptFiles reports whether this connection is the verified local built-in Antigravity companion sharing
+// the node's filesystem, which is the only runtime allowed to attach task file references. The hello selected this
+// agent, so the public flow asks the capability instead of comparing the agent name.
+func (agyRuntime) localPromptFiles(n *Node, h *runtimeConn) bool {
+	if n == nil || h == nil || !h.assistant() || h.remoteAgent() || !n.isBuiltinAgyRuntime(h) {
+		return false
+	}
+	if n.runtimeHost != nil {
+		h.mu.Lock()
+		inst := h.hello.Instance
+		peer := h.pid
+		h.mu.Unlock()
+		cur := n.runtimeHost.builtinAgyInstance()
+		if cur == "" || cur != inst {
+			return false
+		}
+		if spawned := n.runtimeHost.builtinAgyPID(); spawned > 0 && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			if peer <= 0 || (peer != spawned && !strictDescendant(peer, spawned, parentPID)) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (agyRuntime) startOptions(ctx context.Context, n *Node, h *runtimeConn, p runtimeStartParams, session string, readonly bool, params map[string]any) (account startAccount, err error) {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator, refusal); err != nil {
+		return account, err
+	}
+	if orch := p.Orchestrator.Normalized(); orch != nil {
+		params["orchestrator"] = orch
+	}
+	ctx, account.session = sourceproxy.WithSessionSource(ctx, p.ModelSource, session, newUUID)
+	if err := n.limitTurnParams(ctx, h, account.session, p.Launcher, params, readonly, true); err != nil {
+		return account, err
+	}
+	sandbox, _ := params["readonly_sandbox"].([]string)
+	account.sandboxed = len(sandbox) > 0
+	if ch, ok := params["channel"].(*agyChannelSpec); ok && ch != nil {
+		account.scope = ch.Scope
+	}
+	return account, nil
+}
+
+func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) (err error) {
+	enforceRO := forceRO || (sid != "" && n.isDispatchReadonly(sid))
+	if enforceRO && !n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher) {
+		return readonlyStartUnsupported()
+	}
+	ctx = n.withSessionAgySource(ctx, sid)
+	var ch *agyChannelSpec
+	if launcher != "" && (setChannel || enforceRO) {
+		if ch, err = n.agyChannelForRuntime(ctx, h, launcher); err != nil {
+			return err
+		}
+		if ch != nil && setChannel {
+			req.Channel = ch
+		}
+	}
+	if enforceRO {
+		if req.ReadonlySandbox, err = n.agyReadonlySandbox(ch); err != nil {
+			return readonlyStartUnsupported()
+		}
+		req.EnforceReadonly = true
+	}
+	req.Channel, err = runtimeextras.AgyNativeMigrateChannel(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), req.Channel)
+	return err
+}
+
+// recordStart persists an explicit Antigravity mode because the companion keeps it in memory only.
+func (agyRuntime) recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start recordwire.AcceptedStart) {
+	if s == nil || s.SessionID == "" || n.state == nil {
+		return
+	}
+	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
+	src := sourceproxy.SafeIfSet(p.ModelSource)
+	if src.Role != "" {
+		src = sourceSession(src, s.SessionID)
+	}
+	if p.Resume == "" && p.PermissionMode == "" && !managedAgy && !start.Dispatch && src.Role == "" && !start.HasTaskInstructions {
+		return
+	}
+	start.Launcher, start.Cwd, start.Dispatch = cmp.Or(p.Launcher, s.Launcher, agyAgent), cmp.Or(s.Cwd, p.Cwd), start.Dispatch || p.EnforceReadonly
+	if p.Resume != "" {
+		n.state.AcceptAgyResume(s.SessionID, start, src)
+		return
+	}
+	mode, degraded, asked := runtimeextras.AgyStartModeDecision(start.Runtime != "", p.PermissionMode, s.PermissionMode)
+	if asked {
+		s.AutoDegraded = s.AutoDegraded || degraded
+		n.setAutoDegraded(s.SessionID, degraded)
+	}
+	start.Model, start.Effort, start.Remote = modelswitch.RuntimeStartModel(h.agent(), p.Model, s.Model, start.InsteadModel, start.KeepDefaultModel), cmp.Or(s.Effort, p.Effort), h.remoteAgent()
+	n.state.AcceptAgyStart(s.SessionID, start, mode, asked, degraded, src, managedAgy)
+}
+
+// listed: a session whose turn was cut sends its queue once the companion lists it again.
+func (agyRuntime) listed(n *Node, h *runtimeConn, l []proto.Session) {
+	if h.isDaemon() {
+		return
+	}
+	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
+	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
+		p, _ := json.Marshal(map[string]any{"session_id": id, "source": "agy_resume_observe", "reason": "resume_queued"})
+		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
+		return e
+	})
+}
+
+// agyVerifiedTranscriptPath checks that rootDir/brain/<conversation> contains a regular (non-symlink)
+// Antigravity transcript file and returns its host path and brain-relative path.
+func (n *Node) agyVerifiedTranscriptPath(rootDir, conversation string) (path, rel string, ok bool) {
+	if rootDir == "" || !uuidRe.MatchString(conversation) {
+		return "", "", false
+	}
+	root, err := agyBrain(rootDir, conversation)
+	if err != nil {
+		return "", "", false
+	}
+	defer root.Close()
+	for _, candidate := range []string{agyTranscriptPath, agyFullTranscriptPath} {
+		info, err := root.Lstat(candidate)
+		if err == nil && info.Mode().IsRegular() {
+			return filepath.Join(rootDir, "brain", conversation, filepath.FromSlash(candidate)), candidate, true
+		}
+	}
+	return "", "", false
+}
+
+// agyUnlistedConversationLive reports whether an unlisted Antigravity conversation may still be live or starting,
+// so session.info must not mark it as verified offline history.
+func (n *Node) agyUnlistedConversationLive(h *runtimeConn, id, conv, rootDir string, summary *proto.SwarmSummary) bool {
+	if h != nil && !h.listedSessions() {
+		return true
+	}
+	if n.restarting(id) {
+		return true
+	}
+	if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+		return true
+	}
+	if n.externalStarts.has(id) || n.startsBegun.within(id, n.startWait()) {
+		return true
+	}
+	if h != nil && n.runtimes != nil && (n.runtimes.underWay.MayBe(h.id(), id) || n.runtimes.agyTurnActive(h, id)) {
+		return true
+	}
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok && (st.AwaitingFirstMessage() || !st.StartedAt().IsZero() && time.Since(st.StartedAt()) < n.startWait()) {
+			return true
+		}
+	}
+	if _, ok := n.agent(id); ok {
+		return true
+	}
+	if conv != "" {
+		if _, ok := n.agyLivePanes()[conv]; ok || n.agyHasRawPaneAttribution(conv) {
+			return true
+		}
+	}
+	if summary != nil && summary.WorkingCount > 0 {
+		return true
+	}
+	if rootDir != "" && conv != "" {
+		if agyPresenceHeldWith(rootDir, conv, func(writtenAt, now time.Time) bool {
+			return n.runtimes != nil && n.runtimes.agyCompanionOwnsWrite(conv, writtenAt, now)
+		}) {
+			return true
+		}
+		switch agyPresenceLockProbe(filepath.Join(rootDir, "presence", conv+".lock")) {
+		case agyLockHeld, agyLockUnknown:
+			return true
+		}
+	}
+	return false
+}
+
+// enrichUnlistedAgySessionInfo populates verified local transcript metadata for an aged-out, non-live Antigravity
+// runtime session so the hub can synthesize a read-only offline row without granting send/write capabilities.
+func (n *Node) enrichUnlistedAgySessionInfo(h *runtimeConn, id, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
+	if n == nil || info == nil || !uuidRe.MatchString(conv) {
+		return
+	}
+	if n.sessionScope != nil && (h == nil || h.agyDataDir() == "") {
+		return
+	}
+	if isAgyDesktopSessionID(id) && !agyHasConversation(rootDir, conv) {
+		rootDir = n.agyDesktopRootFor(conv)
+	}
+	if n.agyUnlistedConversationLive(h, id, conv, rootDir, summary) {
+		return
+	}
+	path, rel, ok := n.agyVerifiedTranscriptPath(rootDir, conv)
+	if !ok {
+		return
+	}
+	u, ok := n.agyTranscriptMetaIn(rootDir, conv, time.Now().UTC(), rel)
+	if !ok {
+		return
+	}
+	info["transcript_path"] = path
+	info["history_unavailable"] = false
+	if !u.ModTime().IsZero() {
+		info["last_activity"] = u.ModTime().UTC()
+	}
+	var stCwd, stModel, stLauncher, stStartTitle, stAppMode, stTaskID, stWorkspaceID, stWorkspaceLabel string
+	if n.state != nil {
+		if st, hasState := n.state.Get(id); hasState {
+			stCwd = st.Cwd()
+			stModel = st.Model()
+			stLauncher = st.Launcher()
+			stStartTitle = st.StartTitle()
+			stAppMode = st.AppMode()
+			stTaskID = st.TaskID()
+			stWorkspaceID = st.WorkspaceID()
+			stWorkspaceLabel = st.WorkspaceLabel()
+		}
+	}
+	if cwd := cmp.Or(stCwd, u.Cwd()); cwd != "" {
+		info["cwd"] = cwd
+	}
+	if stLauncher != "" {
+		info["launcher"] = stLauncher
+	}
+	if title := cmp.Or(n.agyNativeTitleInRoot(rootDir, conv, nil), promptTitle(u.First()), stStartTitle); title != "" {
+		info["title"] = title
+	}
+	model := cmp.Or(u.Model(), stModel)
+	if model != "" {
+		info["model"] = model
+	}
+	assistant := n.runtimeAssistant(id) || n.isAssistantSession(id)
+	if assistant {
+		info["assistant"] = true
+	} else if mode := cmp.Or(runtimeextras.AgyShownMode("", n.agyRuntimeMode(id)), stAppMode); mode != "" {
+		info["permission_mode"] = mode
+	}
+	if stTaskID != "" {
+		info["task_id"] = stTaskID
+	}
+	if stWorkspaceID != "" {
+		info["task_workspace_id"] = stWorkspaceID
+	}
+	if stWorkspaceLabel != "" {
+		info["workspace_label"] = stWorkspaceLabel
+	}
+	info["compactions"] = u.Compactions()
+	info["turns"] = u.Turns()
+	if u.HasUsage() {
+		info["context_tokens"], info["output_tokens"] = u.ContextTokens(), u.OutputTokens()
+		delete(info, "usage_unknown")
+	}
+	row := proto.Session{SessionID: id, Model: model, Launcher: stLauncher}
+	n.setAgyTranscriptContext(&row, u.agyTranscriptUsage)
+	if bd := row.ContextBreakdown(); bd != nil {
+		info["context_breakdown"] = bd
+	}
+}
+
+// enrichUnlistedAgySubagentSessionInfo populates verified local transcript metadata for an unlisted Antigravity
+// subagent whose parent is also not live or listed.
+func (n *Node) enrichUnlistedAgySubagentSessionInfo(id, parent, parentConv, sub, subRoot string, info map[string]any) {
+	if n == nil || info == nil || !uuidRe.MatchString(sub) {
+		return
+	}
+	if u, ok := n.agyTranscriptMetaIn(subRoot, sub, time.Now().UTC(), agyTranscriptPath); ok {
+		if u.Model() != "" {
+			info["model"] = u.Model()
+		}
+		info["compactions"] = u.Compactions()
+		info["turns"], info["context_tokens"], info["output_tokens"] = u.Turns(), u.ContextTokens(), u.OutputTokens()
+		if n.sessionScope != nil {
+			return
+		}
+		parentLive := false
+		if _, livePane := n.agent(parent); livePane {
+			parentLive = true
+		}
+		var parentOwner *runtimeConn
+		if !parentLive && n.runtimes != nil {
+			if h := n.runtimes.ownerOf(parent); h != nil {
+				parentOwner = h
+				if _, listed := h.row(parent); listed {
+					parentLive = true
+				}
+			}
+		}
+		if parentLive || n.agyUnlistedConversationLive(parentOwner, parent, parentConv, n.agyRootFor(parentConv), nil) || n.agyUnlistedConversationLive(nil, id, sub, subRoot, nil) {
+			return
+		}
+		path, _, verified := n.agyVerifiedTranscriptPath(subRoot, sub)
+		if !verified {
+			return
+		}
+		info["transcript_path"] = path
+		info["history_unavailable"] = false
+		if !u.ModTime().IsZero() {
+			info["last_activity"] = u.ModTime().UTC()
+		}
+		if title := cmp.Or(n.agyNativeTitleInRoot(subRoot, sub, nil), promptTitle(u.First())); title != "" {
+			info["title"] = title
+		}
+	}
 }

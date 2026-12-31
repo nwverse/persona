@@ -21,10 +21,12 @@ import (
 var recordNow = time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 
 type strengthRecordHub struct {
-	mu      sync.Mutex
-	seq     map[string]int64
-	records map[string]map[string]wire.StorageRecord
-	request uint64
+	mu           sync.Mutex
+	seq          map[string]int64
+	records      map[string]map[string]wire.StorageRecord
+	request      uint64
+	scans        []wire.RecordsScanParams
+	beforeCommit func()
 }
 
 func newStrengthRecordStore(t *testing.T) (*RecordStore, *strengthRecordHub, *ext.Hub) {
@@ -81,6 +83,7 @@ func (h *strengthRecordHub) scan(raw json.RawMessage) (any, error) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.scans = append(h.scans, p)
 	type item struct {
 		sortKey []byte
 		record  wire.StorageRecord
@@ -133,6 +136,13 @@ func (h *strengthRecordHub) commit(raw json.RawMessage) (any, error) {
 	var p wire.RecordsCommitParams
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
+	}
+	h.mu.Lock()
+	hook := h.beforeCommit
+	h.beforeCommit = nil
+	h.mu.Unlock()
+	if hook != nil {
+		hook()
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()

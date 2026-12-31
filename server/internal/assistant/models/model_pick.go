@@ -800,12 +800,16 @@ func (c *Component) ApplyLogicalSegmentDefault(
 	if mode, _ := p["permission_mode"].(string); mode == "" && curPermMode != "" {
 		p["permission_mode"] = curPermMode
 	}
+	keepEffort, _ := p["effort"].(string)
 	delete(p, "model")
 	if err := PreservePermissionMode(p, func() error { return c.ApplyModel(ctx, purpose, p) }); err != nil {
 		return launcher, true, err
 	}
 	if askedLauncher != "" {
-		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, p)
+		c.KeepSendPick(ctx, machine, sid, askedLauncher, true, false, map[string]any{
+			"launcher": p["launcher"],
+			"effort":   keepEffort,
+		})
 	}
 	return launcher, true, nil
 }
@@ -1585,6 +1589,8 @@ func (c *Component) FinishAndCheckSendModel(ctx context.Context, machine, sid, p
 func (c *Component) ResolveAgentLaunch(ctx context.Context, req LaunchResolveReq, own StartPick) (assistantwire.ResolvedLaunchWire, error) {
 	if own.Launcher != "" && req.Draft.Channel == "" && req.Draft.Runtime == "" {
 		req.DeferUnhealthyKinds = []string{ErrKindNotInTerminal, ErrKindTerminalReview, ErrKindOther}
+	} else if req.explicitReviewTarget() {
+		req.DeferUnhealthyKinds = []string{ErrKindTerminalReview}
 	}
 	resolved, _, err := c.ResolveLaunch(WithPersonStart(ctx), req)
 	if err != nil {

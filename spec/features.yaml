@@ -138,15 +138,10 @@ features:
     removed: {graduated: true}
     refs: [35466]
   - id: health_main_chat
-    summary: An ongoing Health conversation.
-    stage: beta
-    audience: assistant
-    scope: manager
-    clients: [web]
-    stored: {field: health_main_chat}
-    requires: {modules: [health]}
-    beta_since: 2026-12-17
-    refs: [33377]
+    summary: Ongoing Health conversation, moved to the Health extension settings.
+    stage: removed
+    removed: {graduated: false}
+    refs: [33377, 49019]
 
   # Labs the manager stores (server/internal/assistant/profile.go).
   - id: timeline_highlights
@@ -318,6 +313,15 @@ features:
     stored: {field: side_workspace}
     beta_since: 2026-12-17
     refs: [30419, 31556, 32345]
+  - id: extension_conversation
+    summary: Discuss selected content beside a supported extension page.
+    stage: beta
+    audience: assistant
+    scope: manager
+    clients: [web]
+    stored: {field: extension_conversation}
+    beta_since: 2026-12-31
+    refs: [49019]
   - id: selection_menu
     summary: A Persona menu on right-clicking selected words in a chat.
     stage: beta

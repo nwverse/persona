@@ -499,16 +499,24 @@ extension ChatView {
     }
 
     /// Expected-visible row missing from `scratch.drawnLines` while rows on both sides of it are drawn (an unmaterialized
-    /// interior hole in the flipped `LazyVStack`), or the newest line absent above a drawn pending bubble despite ample
-    /// open viewport space above it (#22618).
+    /// interior hole in the flipped `LazyVStack`), a blank viewport above a drawn pending bubble or newest row (#22618,
+    /// #29194), or the newest row itself absent while the viewport still intersects its expected region.
     func missingVisibleRowID() -> String? {
         let rows = scratch.stackRows
         guard !rows.isEmpty else { return nil }
         var drawn = Set(scratch.drawnLines)
+        let gap = max(0, pin.measuredNewestGap ?? scratch.newestGap)
         #if DEBUG
         if Self.simulateMissingRow, scratch.missingRowMends == 0,
            !shownPending.isEmpty,
-           (pin.measuredNewestGap ?? scratch.newestGap) > 80,
+           gap > 80,
+           let newestID = scratch.lines.last?.id,
+           drawn.contains(newestID) {
+            drawn.remove(newestID)
+        }
+        if Self.simulateMissingNewestRow, scratch.missingRowMends == 0,
+           shownPending.isEmpty,
+           gap > 80,
            let newestID = scratch.lines.last?.id,
            drawn.contains(newestID) {
             drawn.remove(newestID)
@@ -518,11 +526,11 @@ extension ChatView {
         if let hole = ChatLines.missingVisibleRowID(in: rows, drawn: drawn, assistantStyle: assistant) {
             return hole
         }
+        let visibleHeight = max(0, scratch.listFrame.height - Self.endRoom - headerRoom - 10)
+        let newestID = scratch.lines.last?.id
+        let newestSpan = scratch.newestLineSpan.flatMap { $0.id == newestID ? $0 : nil }
         if let beforeID = scratch.beforeNewestID,
            let before = scratch.beforeNewestSpan, before.id == beforeID {
-            let gap = max(0, pin.measuredNewestGap ?? scratch.newestGap)
-            let visibleHeight = max(0, scratch.listFrame.height - Self.endRoom - headerRoom - 10)
-            let knownNextHeight = scratch.newestLineSpan.flatMap { $0.id == scratch.lines.last?.id ? $0.height : nil }
             if let blank = ChatLines.blankRowAboveAnchorID(
                 in: rows,
                 drawn: drawn,
@@ -530,10 +538,39 @@ extension ChatView {
                 anchorMaxY: before.maxY,
                 visibleMaxY: gap + visibleHeight,
                 spacing: layout.rowSpacing,
-                knownNextHeight: knownNextHeight,
+                knownNextHeight: newestSpan?.height,
                 assistantStyle: assistant
             ) {
                 return blank
+            }
+        }
+        if let newestID, let newestSpan {
+            if let blankAboveNewest = ChatLines.blankRowAboveAnchorID(
+                in: rows,
+                drawn: drawn,
+                anchorID: newestID,
+                anchorMaxY: newestSpan.maxY,
+                visibleMaxY: gap + visibleHeight,
+                spacing: layout.rowSpacing,
+                assistantStyle: assistant
+            ) {
+                return blankAboveNewest
+            }
+        }
+        if newestAlone, scratch.beforeNewestID == nil, let newestID {
+            if let blankNewest = ChatLines.blankNewestRowID(
+                in: rows,
+                drawn: drawn,
+                newestID: newestID,
+                newestSpan: newestSpan,
+                startY: scratch.startY,
+                gap: gap,
+                visibleHeight: visibleHeight,
+                spacing: layout.rowSpacing,
+                hasLaidOut: newestSpan != nil || userScrolled,
+                assistantStyle: assistant
+            ) {
+                return blankNewest
             }
         }
         return nil
@@ -1348,7 +1385,7 @@ extension ChatView {
                 .overlay(alignment: .bottom) {
                     if !floatingCollapsed {
                         Self.footerFog(under: under, floatsComposer: floatsComposer,
-                                       hasStatusRows: style == .assistant || footerPlan != nil, layout: layout)
+                                       hasStatusRows: hasFooterStatusBackdrop, layout: layout)
                     }
                 }
                 // The navigator and the arrow keep to the part of the list over the footer.
@@ -1406,6 +1443,11 @@ extension ChatView {
             // Never wider than the page offers, whatever it holds (#18438). Pinning leading alignment keeps
             // the action bar and composer horizontally anchored across keyboard height transitions (#32101).
             .frame(minWidth: .zero, maxWidth: .infinity, alignment: .leading)
+            .background {
+                if !compactFloatingLayoutCollapsed && hasFooterStatusBackdrop {
+                    Theme.pageBackground.ignoresSafeArea(.container, edges: .bottom)
+                }
+            }
             .layoutPriority(usesShellComposer ? 1 : 0)
             #if os(iOS)
             .overlay(alignment: .top) { MessageCopyToast(menu: menu) }
@@ -2048,7 +2090,10 @@ extension ChatView {
     }
 
     @inline(never) func resolveScrollLines() -> [ChatLine] {
-        VisibleScenePolicy.permits(scenePhase) && scratch.presentationActive ? currentLines() : scratch.lines
+        _ = linesHydration.round // the rest of a chat opened with its newest blocks (`ChatTailFirst`)
+        let lines = VisibleScenePolicy.permits(scenePhase) && scratch.presentationActive ? currentLines() : scratch.lines
+        scratch.showsTail = scratch.tailWindow != nil
+        return lines
     }
 
     @inline(never) func chatScroll() -> AnyView {
@@ -2069,6 +2114,7 @@ extension ChatView {
         // Two statements: as one expression Swift 6.2 could not type-check it in time.
         let list = ScrollView {
             chatRows(store: store, lines: lines, pending: pending, questionLayout: questionLayout)
+                .environment(\.markdownUnboundedProse, usesUnboundedMarkdownProse)
                 .frame(maxWidth: readingMeasure, alignment: .leading)
                 .frame(maxWidth: .infinity)
                 // A long code block's title bar stays under the header while the block scrolls (#25186).
@@ -2091,14 +2137,18 @@ extension ChatView {
         .onScrollTargetVisibilityChange(idType: String.self, threshold: drawnThreshold) { ids in
             guard scratch.presentationActive else { return }
             scratch.drawnLines = ids
-            if !ids.isEmpty { SDKOperations.chatDrawn(shownKey, lines: lines.count, streaming: liveShown) } // #40918
+            if !ids.isEmpty { // #40918
+                SDKOperations.chatDrawn(shownKey, lines: scratch.tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count,
+                                        streaming: liveShown)
+                hydrateTail() // the newest blocks are on screen: now the rest of the chat
+            }
             // The oldest dozen lines start loading the page before them: by the time you reach the top it is usually
             // there (pages with screenshots run to megabytes and take seconds). Here, not an `onAppear` on every row:
             // each row the lazy list made while scrolling then ran an action and an update of the page for nothing.
-            let oldestWindow = lines.prefix(12)
-            if oldestWindow.contains(where: { ids.contains($0.id) }) {
+            let oldestIDs = ChatLines.oldestPrefetchIDs(in: lines)
+            if oldestIDs.contains(where: { ids.contains($0) }) {
                 prefetchOlder()
-            } else if !oldestWindow.isEmpty {
+            } else if !oldestIDs.isEmpty {
                 scratch.olderPaging.oldestEdgeCleared()
             }
             mendMissingRowSoon()
@@ -2569,7 +2619,7 @@ extension ChatView {
             if scratch.olderPaging.shouldPrefetchOnDrag(
                 hasMore: store.hasMore,
                 loading: store.isLoadingOlder,
-                oldestLines: scratch.lines.prefix(12).map(\.id),
+                oldestLines: ChatLines.oldestPrefetchIDs(in: scratch.lines),
                 drawnLines: scratch.drawnLines
             ) {
                 prefetchOlder()
@@ -2905,6 +2955,9 @@ extension ChatView {
     /// `-showMissingRow YES`: drops the newest reply once from the drawn-row check after scrolling away from an offline
     /// queued message so UI tests can deterministically verify `mendMissingRow` rebuild and reading-position restoration (#22618).
     static let simulateMissingRow = UserDefaults.standard.bool(forKey: "showMissingRow")
+    /// `-showMissingNewestRow YES`: drops the newest row once from the drawn-row check without any pending bubble so UI
+    /// tests can deterministically verify row-0 blank detection and reading-position restoration.
+    static let simulateMissingNewestRow = UserDefaults.standard.bool(forKey: "showMissingNewestRow")
     /// `-showAsUnread YES`: open the chat as if its answer had not been seen (where it lands).
     static let debugAsUnread = UserDefaults.standard.bool(forKey: "showAsUnread")
     /// `-showSwiftUIJumps YES`: the chat's jumps animate SwiftUI's scroll position, as before #5076, to measure the two

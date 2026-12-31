@@ -141,7 +141,7 @@ var saved = []change{
 		return kept
 	}},
 	{"Working", func(ctx context.Context, b *stages.Book, told func(stages.TodoStage)) bool {
-		kept, _ := b.Working(ctx, "a", at.Add(time.Hour), nil, follower(told))
+		kept, _ := b.Working(ctx, "a", at.Add(time.Hour), time.Time{}, false, follower(told))
 		return kept
 	}},
 	{"StartSent", func(ctx context.Context, b *stages.Book, told func(stages.TodoStage)) bool {
@@ -182,6 +182,25 @@ func busy() stages.TodoStage {
 		EarlierPRStatus: map[string]stages.TodoPRStatus{prOld: {URL: prOld, State: "merged", CheckedAt: at}},
 		Delivery:        &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockUser, At: at},
 		Phase:           assistantwire.TaskPhaseWaiting, WaitState: &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate, Until: at.Add(2 * time.Hour)}, RuntimeAt: at}
+}
+
+func TestWorkingKeepsWaitFromTheCurrentRound(t *testing.T) {
+	st := busy()
+	st.Check = &assistantwire.TaskCheck{Verdict: "waiting", WorkSince: at}
+	for _, delta := range []time.Duration{0, time.Minute, -time.Minute} {
+		t.Run(delta.String(), func(t *testing.T) {
+			b := stages.New(stored(t, st))
+			kept, err := b.Working(t.Context(), "a", at.Add(time.Hour), at.Add(delta), false, follower(func(stages.TodoStage) {}))
+			current, _ := b.Of(t.Context(), "a")
+			if delta > 0 {
+				if err != nil || !kept || current.Phase != assistantwire.TaskPhaseWorking || current.WaitState != nil || current.Check != nil {
+					t.Fatalf("old wait and check were not cleared: stage=%+v kept=%v err=%v", current, kept, err)
+				}
+			} else if err != nil || kept || current.Phase != st.Phase || !reflect.DeepEqual(current.WaitState, st.WaitState) || !reflect.DeepEqual(current.Check, st.Check) {
+				t.Fatalf("fresh wait or check changed: stage=%+v kept=%v err=%v", current, kept, err)
+			}
+		})
+	}
 }
 
 // A change that could not be saved is not in memory either and nobody hears of it; saved, it is in both.
@@ -321,5 +340,52 @@ func TestSlimCloseoutSkipTracking(t *testing.T) {
 	b.ClearSlimCloseoutSkip("box", "s1")
 	if b.HasSlimCloseoutSkip("box", "s1") {
 		t.Fatal("cleared session must not match")
+	}
+}
+
+func TestReportChannelPositiveVerificationPersistedAndFailClosed(t *testing.T) {
+	ctx := t.Context()
+	h := stored(t, stages.TodoStage{Stage: "develop", Kind: "code"})
+	b := stages.New(h)
+
+	// Pre-upgrade/unmarked session starts unverified (fail-closed).
+	st, read := b.Of(ctx, "a")
+	if !read || st.HasVerifiedReportChannel("box", "s1") {
+		t.Fatalf("unmarked stage must stay fail-closed: read=%v stage=%+v", read, st)
+	}
+
+	// Recording verified=true persists VerifiedReportChannelSessions even when Kind does not change.
+	savesBefore := h.saves
+	b.Restage(ctx, "a", stages.ReportChannel("box", "s1", true), func() stages.KindEvidence {
+		return stages.NewKindEvidence("", "Fix issue", nil).Repositories(true, false)
+	}, func(stages.TodoStage) {})
+	if h.saves != savesBefore+1 {
+		t.Fatalf("Restage did not persist VerifiedReportChannelSessions: saves=%d want %d", h.saves, savesBefore+1)
+	}
+	reloaded := stages.New(h)
+	st, read = reloaded.Of(ctx, "a")
+	if !read || !st.HasVerifiedReportChannel("box", "s1") {
+		t.Fatalf("persisted verified session not restored: read=%v stage=%+v", read, st)
+	}
+	if st.HasVerifiedReportChannel("box", "s2") {
+		t.Fatal("unrelated unmarked session must remain unverified")
+	}
+
+	// Flipping the same session to verified=false removes positive verification and records negative evidence.
+	reloaded.Restage(ctx, "a", stages.ReportChannel("box", "s1", false), func() stages.KindEvidence {
+		return stages.NewKindEvidence("", "Fix issue", nil).Repositories(true, false)
+	}, func(stages.TodoStage) {})
+	st, _ = reloaded.Of(ctx, "a")
+	if st.HasVerifiedReportChannel("box", "s1") || len(st.VerifiedReportChannelSessions) != 0 || len(st.NoReportChannelSessions) != 1 {
+		t.Fatalf("verified=false did not clear positive record: %+v", st)
+	}
+
+	// Contradictory persisted state stays fail-closed.
+	contradictory := stages.TodoStage{
+		VerifiedReportChannelSessions: []string{"box/s1"},
+		NoReportChannelSessions:       []string{"box/s1"},
+	}
+	if contradictory.HasVerifiedReportChannel("box", "s1") {
+		t.Fatal("contradictory stage must fail closed")
 	}
 }

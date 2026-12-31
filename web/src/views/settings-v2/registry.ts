@@ -15,7 +15,10 @@ import {
   type SettingsCategoryId,
 } from "../../lib/settings/compat-routes";
 import type { IconName } from "../../ui/icons";
-import { searchSettings } from "../settings/search";
+import { tabInfo } from "../settings/nav";
+import { collectSearchableGroups, scoreSettingsMatch } from "../settings/search";
+import { searchInterfaceLayoutControls } from "./interface-layout-search";
+import type { EntryAvailabilityPredicate } from "./layout-workbench/module-gating";
 
 export type V2GroupId = keyof typeof SETTINGS_CATEGORY_GROUPS;
 export type V2CategoryId = SettingsCategoryId;
@@ -41,6 +44,9 @@ export interface V2SearchResult {
   integrationSub?: string;
   anchor?: string;
   title: string;
+  subtitle?: string;
+  hint?: string;
+  score?: number;
   target?: NamedFeatureSettingsTargetId;
 }
 
@@ -106,12 +112,14 @@ export const V2_EXTRA_SEARCH: readonly {
   anchor: string;
   labelKey: string;
   keywordsKey: string;
+  extraKeywordKeys?: readonly string[];
 }[] = [
   { category: "appearance", anchor: "ui-customization", labelKey: "settings-v2.presets_title", keywordsKey: "settings-v2.search_presets_keywords" },
   { category: "interface-layout", anchor: "interface-layout", labelKey: "settings-v2.cat_interface_layout", keywordsKey: "settings-v2.search_interface_layout_keywords" },
-  { category: "appearance", anchor: "safe-ui-escape", labelKey: "settings-v2.safe_ui_title", keywordsKey: "settings-v2.search_safe_ui_keywords" },
-  { category: "appearance", anchor: "scroll-mode", labelKey: "settings-v2.scroll_mode_label", keywordsKey: "settings-v2.search_scroll_mode_keywords" },
-  { category: "appearance", anchor: "keep-panel-composer-open", labelKey: "settings-v2.keep_panel_composer_open", keywordsKey: "settings-v2.search_panel_composer_keywords" },
+  { category: "appearance", anchor: "safe-ui-escape", labelKey: "settings-v2.safe_ui_title", keywordsKey: "settings-v2.search_safe_ui_keywords", extraKeywordKeys: ["settings-v2.safe_ui_row"] },
+  { category: "appearance", anchor: "scroll-mode", labelKey: "settings-v2.scroll_mode_label", keywordsKey: "settings-v2.search_scroll_mode_keywords", extraKeywordKeys: ["settings-v2.scroll_mode_hint"] },
+  { category: "appearance", anchor: "keep-panel-composer-open", labelKey: "settings-v2.keep_panel_composer_open", keywordsKey: "settings-v2.search_panel_composer_keywords", extraKeywordKeys: ["settings-v2.keep_panel_composer_open_hint"] },
+  { category: "appearance", anchor: "hide-reply-model-mismatch", labelKey: "settings-v2.hide_reply_model_mismatch", keywordsKey: "settings-v2.search_reply_model_mismatch_keywords", extraKeywordKeys: ["settings-v2.hide_reply_model_mismatch_hint"] },
   { category: "appearance", anchor: "sidebar-visibility", labelKey: "sidebar-display.nav_header", keywordsKey: "settings-v2.search_sidebar_visibility_keywords" },
   { category: "memory", anchor: "knows", labelKey: "settings-assistantsettings.about_me", keywordsKey: "settings-v2.search_about_me_keywords" },
   { category: "repositories", anchor: "repositories", labelKey: "settings-repositories.title", keywordsKey: "settings-v2.search_repositories_keywords" },
@@ -124,9 +132,20 @@ export const V2_EXTRA_SEARCH: readonly {
   { category: "automation", integrationSub: "admission", anchor: "admission-per-machine", labelKey: "settings-admission.section_machines_override", keywordsKey: "settings-admission.search_keywords" },
 ];
 
-const norm = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
+export interface SearchV2Options {
+  /** Maximum number of setting items to return (default 40; pass Infinity to return all matches). */
+  limit?: number;
+  /** Hub feature flags used to filter capability-gated rows (`terminal-mode`, `sidebar-*`, `put-in-terminal`). */
+  hubFeatures?: readonly string[] | null;
+  /** Assistant manager ID used for manager-scoped Interface Layout module availability checks. */
+  manager?: string;
+  /** Optional override for Interface Layout entry availability gating (defaults to `isWorkbenchEntryAvailable`). */
+  isEntryAvailable?: EntryAvailabilityPredicate;
+  /** Optional override for unified composer detection (defaults to the live public placements snapshot). */
+  unifiedComposer?: boolean;
+}
 
-/** Live cross-page search across all 19 categories, shared Settings rows, and v2 controls. */
+/** Live cross-page search across all 19 categories, shared Settings rows, and v2 controls, ranked by relevance. */
 export function searchV2Settings(
   rawQuery: string,
   hasInboxSources?: boolean,
@@ -134,56 +153,109 @@ export function searchV2Settings(
   taskWorkspace?: boolean,
   features?: readonly FeatureDecision[] | null,
   hasDirectionDecisionsWait?: boolean,
-): { categories: V2CategoryMeta[]; items: V2SearchResult[] } {
-  const q = rawQuery.trim().toLocaleLowerCase();
-  const compact = norm(rawQuery);
+  options?: SearchV2Options,
+): { categories: V2CategoryMeta[]; items: V2SearchResult[]; topCategoryScore?: number } {
+  const q = rawQuery.trim();
   if (!q) return { categories: [], items: [] };
 
-  const categories = V2_CATEGORIES.filter((meta) => {
-    const hay = `${meta.id} ${categoryLabel(meta)} ${categoryHint(meta)}`.toLocaleLowerCase();
-    return hay.includes(q) || norm(hay).includes(compact);
-  });
+  const scoredCategories = V2_CATEGORIES.flatMap((meta, order) => {
+    const score = scoreSettingsMatch(q, categoryLabel(meta), [meta.id, categoryHint(meta)]);
+    return score > 0 ? [{ meta, score, order }] : [];
+  }).sort((a, b) => b.score - a.score || a.order - b.order);
 
-  const seen = new Set<string>();
-  const items: V2SearchResult[] = [];
+  const seen = new Map<string, { item: V2SearchResult; order: number }>();
+  let order = 0;
   const push = (item: V2SearchResult) => {
-    if (seen.has(item.key)) return;
-    seen.add(item.key);
-    items.push(item);
+    const existing = seen.get(item.key);
+    if (existing) {
+      if ((item.score ?? 0) > (existing.item.score ?? 0)) existing.item = item;
+      return;
+    }
+    seen.set(item.key, { item, order: order++ });
   };
 
   for (const extra of V2_EXTRA_SEARCH) {
     const title = t(extra.labelKey);
-    const hay = `${title} ${t(extra.keywordsKey)}`.toLocaleLowerCase();
-    if (hay.includes(q) || norm(hay).includes(compact)) {
+    const cat = categoryMeta(extra.category);
+    const keywords = [t(extra.keywordsKey), ...(extra.extraKeywordKeys ?? []).map((k) => t(k))];
+    const score = scoreSettingsMatch(q, title, keywords, [categoryLabel(cat), cat.id, categoryHint(cat)]);
+    if (score > 0) {
       push({
         key: `${extra.category}/${extra.anchor}/${title}`,
         category: extra.category,
         integrationSub: extra.integrationSub,
         anchor: extra.anchor,
         title,
+        hint: keywords[0],
+        score,
       });
     }
   }
 
-  const shared = searchSettings(rawQuery, hasInboxSources, hasWebShells, features, hasDirectionDecisionsWait);
-  for (const g of shared.groups) {
+  const layoutCat = categoryMeta("interface-layout");
+  for (const hit of searchInterfaceLayoutControls(q, categoryLabel(layoutCat), categoryHint(layoutCat), {
+    manager: options?.manager,
+    isEntryAvailable: options?.isEntryAvailable,
+    unifiedComposer: options?.unifiedComposer,
+  })) {
+    push({
+      key: `interface-layout/${hit.anchor}/${hit.title}`,
+      category: "interface-layout",
+      anchor: hit.anchor,
+      title: hit.title,
+      subtitle: hit.subtitle,
+      hint: hit.hint,
+      score: hit.score,
+    });
+  }
+
+  // Resolve each shared entry's v2 destination category BEFORE matching category keywords so cross-category
+  // moves (e.g., legacy `persona` -> v2 `safety`) match queries qualified by their v2 category name/id.
+  const candidates = collectSearchableGroups({
+    hasInboxSources,
+    hasWebShells,
+    features,
+    hasDirectionDecisionsWait,
+    hubFeatures: options?.hubFeatures,
+  });
+  for (const g of candidates) {
     const url = new URL(`/settings?tab=${encodeURIComponent(g.tab)}${g.anchor ? `#${encodeURIComponent(g.anchor)}` : ""}`, "https://example.invalid");
     const route = resolveSettingsV2Route(url, { taskWorkspace });
     const category: V2CategoryId = route?.category ?? "general";
     const integrationSub = category === "integrations" ? g.sub ?? route?.integrationSub : undefined;
     const anchor = route?.anchor ?? g.anchor;
+    const cat = categoryMeta(category);
+    const legacyTab = tabInfo(g.tab);
+    const score = scoreSettingsMatch(
+      q,
+      g.group,
+      [g.hint],
+      [categoryLabel(cat), cat.id, categoryHint(cat), legacyTab.label, g.tab],
+    );
+    if (score <= 0) continue;
     push({
       key: `${category}/${integrationSub ?? ""}/${anchor ?? ""}/${g.group}`,
       category,
       integrationSub,
       anchor,
       title: g.group,
+      ...(g.hint && { hint: g.hint }),
+      score,
       ...(g.target && { target: g.target }),
     });
   }
 
-  return { categories, items: items.slice(0, 40) };
+  const limit = options?.limit ?? 40;
+  const sorted = [...seen.values()]
+    .sort((a, b) => (b.item.score ?? 0) - (a.item.score ?? 0) || a.order - b.order)
+    .map((entry) => entry.item);
+  const items = Number.isFinite(limit) ? sorted.slice(0, limit) : sorted;
+
+  return {
+    categories: scoredCategories.map((x) => x.meta),
+    items,
+    ...(scoredCategories[0] ? { topCategoryScore: scoredCategories[0].score } : {}),
+  };
 }
 
 /** Lazily computes which categories currently have user-modified (non-default) settings. */

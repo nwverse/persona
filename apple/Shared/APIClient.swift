@@ -11,6 +11,20 @@ nonisolated struct ServerConfig: Codable, Hashable, Sendable {
     var spkiPin: HubTLSPin?
     var spkiPinNext: HubTLSPin?
 
+    // Derived from the pairing at runtime. Keep the credential format unchanged.
+    private(set) var routeID: String?
+    private enum CodingKeys: String, CodingKey { case url, token, access, spkiPin, spkiPinNext }
+
+    func scoped(to pairing: String?) -> Self {
+        var result = self
+        result.routeID = pairing
+        return result
+    }
+
+    func routed(_ requestURL: URL) -> URL {
+        HubTransport.resolve(requestURL, hub: url, pairing: routeID)
+    }
+
     var spkiPinSet: SPKIPinSet? {
         spkiPin.map { SPKIPinSet(primary: $0.spki, next: spkiPinNext?.spki) }
     }
@@ -290,7 +304,13 @@ nonisolated struct APIClient: Sendable {
     var extensionsAPI = false
     /// Task and module route features the hub's authenticated hello aggregates (its default target before a manager
     /// roster is read, or an older hub's only answer).
-    var helloTaskRouteFeatures = TaskRouteFeatures()
+    /// Until this connection supplies a hello, even the default target is unknown (#50401).
+    /// Assigning a real hello, including an empty feature set, replaces this initial state.
+    var helloTaskRouteFeatures: TaskRouteFeatures = {
+        var pending = TaskRouteFeatures()
+        pending.targetUnknown = true
+        return pending
+    }()
     /// Each Manager's own route features from `GET /api/v1/managers`, by Manager id. A request targeting a Manager is
     /// gated by that Manager's entry rather than the hub-wide hello aggregate (#34278).
     var managerTaskRouteFeatures: [String: TaskRouteFeatures] = [:]
@@ -440,7 +460,7 @@ nonisolated struct APIClient: Sendable {
         if let encodedQuery = comps.percentEncodedQuery, encodedQuery.contains("+") {
             comps.percentEncodedQuery = encodedQuery.replacingOccurrences(of: "+", with: "%2B")
         }
-        return direct ? comps.url! : HubTransport.resolve(comps.url!, hub: config.url)
+        return direct ? comps.url! : config.routed(comps.url!)
     }
 
     /// A path for the request line. Callers escape ids themselves (`kbDetail`: a slug with Chinese in it, an id with

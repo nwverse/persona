@@ -113,24 +113,6 @@ func (n *Node) prepareClaudeRunner(parent context.Context, id, launcher, cwd, se
 // each one is given noderunner's own stop window, in parallel, and the sweep never holds up serving for longer than this.
 var reclaimRunnersWait = 15 * time.Second
 
-// The adapter is the only part of the handover that sees a conversation
-// process. The coordinator works with runner identities, streams and cursors.
-type runnerLeases interface {
-	leasesOf(string) []runnerGateLease
-}
-
-func (k *assistantKeeper) runnerLeases() runnerLeases {
-	if k == nil {
-		return nil
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.gp == nil {
-		return nil
-	}
-	return k.gp
-}
-
 // handoverCapable: a runner-hosted conversation of a runtime with a handover adapter (runnerRuntimes), whose CLI still
 // runs and whose runner this process still reads. Only these are handed over; every other process (direct spawning, a
 // CLI that ended) keeps the existing behavior.
@@ -138,27 +120,14 @@ func handoverCapable(p *nodeassistant.Process) bool {
 	return p.RunnerProc() != nil && runnerRuntimeOf(p.RunnerProc().Runtime()) != nil && p.StillHosted()
 }
 
-// registeredAssistant: p is a conversation of its owner or of the resident's keeper, not a warm spare or a retired
-// attempt.
+// registeredAssistant: p is a conversation's process, not a warm spare or a retired attempt.
 func registeredAssistant(p *nodeassistant.Process) bool {
 	o := ownerOf(p, nil)
-	if o == nil {
-		return false
-	}
-	o.mu.Lock()
-	id, _ := nodeassistant.ExitSnapshot(p)
-	in := id != "" && o.processes.Session(id) == p
-	o.mu.Unlock()
-	if in || id == "" || o.keeper() == nil {
-		return in
-	}
-	o.keeper().mu.Lock()
-	defer o.keeper().mu.Unlock()
-	return o.keeper().sessions.Has(id, p)
+	return o != nil && o.seat().Registered(p)
 }
 
 // recordOf is p's record now, with cursor as its applied sequence.
-func recordOf(p *nodeassistant.Process, cursor uint64, gp runnerLeases) runnerRecord {
+func recordOf(p *nodeassistant.Process, cursor uint64) runnerRecord {
 	runner := p.RunnerProc()
 	s, r, execution := p.Stands()
 	execution.StartupContext = nil
@@ -169,10 +138,12 @@ func recordOf(p *nodeassistant.Process, cursor uint64, gp runnerLeases) runnerRe
 		Tasks: r.Tasks, TasksObserved: r.TasksObserved, CodexRoutine: s.CodexRoutine, WritePolicy: s.WritePolicy,
 		Categories: s.Categories, CategoriesSet: s.CategoriesKnown, CategoriesFile: s.CategoriesFile, CategoriesLive: r.CategoriesLive,
 		Guest: s.Guest, Visitor: s.Visitor, Origin: s.Origin, Endpoint: s.Endpoint, ClaudeVersion: r.ClaudeVersion, ReplyModel: r.ReplyModel,
-		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal,
+		Partial: r.Partial, InitSeen: r.InitSeen, Lifecycle: r.Lifecycle, TUI: s.TUI, InputJournal: s.InputJournal, InputLaunch: s.InputLaunch,
 		CacheBase: runner.Endpoints().CacheBase, Gate: runner.Endpoints().GateBase != ""}
-	if gp != nil && rec.Gate {
-		rec.Leases = gp.leasesOf(string(s.ID))
+	if o := ownerOf(p, nil); o != nil {
+		if gp := o.gateOwner().Existing(); gp != nil && rec.Gate {
+			rec.Leases = gp.LeasesOf(string(s.ID))
+		}
 	}
 	return rec
 }
@@ -186,8 +157,7 @@ func (rec runnerRecord) endpoints() runnerproto.Endpoints {
 	return ends
 }
 
-// start is what the recorded process was started with, as far as every runtime's record says it. Each runtime has to say
-// whether it goes on as a visitor's, since that decides what its approvals may allow.
+// Each runtime supplies visitor status on restore because it determines which approvals are allowed.
 func (rec runnerRecord) start(agent string, visitor bool, cmd *exec.Cmd, stdin io.WriteCloser, pidStart string) agentexec.ProcessStart {
 	born := rec.Born
 	if born.IsZero() {
@@ -196,7 +166,7 @@ func (rec runnerRecord) start(agent string, visitor bool, cmd *exec.Cmd, stdin i
 	return agentexec.ProcessStart{ID: agentexec.SessionID(rec.Conv), Agent: agent, Launcher: rec.Launcher, Cwd: rec.Cwd, Cmd: cmd, Stdin: stdin, PIDStart: pidStart,
 		Born: born, LastActive: rec.LastActive, Mode: rec.Mode, Effort: rec.Effort, CanBypass: rec.CanBypass,
 		Fingerprint: rec.Fingerprint, ProcKey: rec.ProcKey, CatalogDigest: rec.CatalogDigest,
-		CodexRoutine: rec.CodexRoutine, WritePolicy: rec.WritePolicy, Categories: rec.Categories, CategoriesKnown: rec.CategoriesSet,
+		CodexRoutine: rec.CodexRoutine, WritePolicy: rec.WritePolicy, Categories: rec.Categories, CategoriesKnown: rec.CategoriesSet, InputJournal: rec.InputJournal, InputLaunch: rec.InputLaunch,
 		Origin: rec.Origin, Guest: rec.Guest, Visitor: visitor, CompactIdleAt: rec.CompactIdleAt, DeclaredWindow: rec.DeclaredWindow, Endpoint: rec.Endpoint}
 }
 
@@ -209,7 +179,7 @@ func (rec runnerRecord) run() agentexec.ProcessRun {
 // recordRunners keeps the handover records of this process's runner-hosted conversations current until ctx ends. The
 // resident runs it beside its connections (AttachWithTransport); when the exit handover gate is closed the periodic
 // records are not written (the startup sweep reclaims the runners instead).
-func recordRunners(ctx context.Context, keeper *assistantKeeper) {
+func recordRunners(ctx context.Context) {
 	tick := time.NewTicker(runnerRecordEvery)
 	defer tick.Stop()
 	for {
@@ -222,7 +192,7 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 		frozen, repair := runnerHandover.frozen, runnerHandover.repair
 		runnerHandover.Unlock()
 		if runnerHandoverPossible() && !frozen {
-			recorded := recordHosted(keeper)
+			recorded := recordHosted()
 			if repair != nil && repair.Finish(recorded) {
 				runnerHandover.Lock()
 				if runnerHandover.repair == repair {
@@ -235,22 +205,21 @@ func recordRunners(ctx context.Context, keeper *assistantKeeper) {
 }
 
 // recordHosted refreshes every hosted session's record and reports whether all of them are on disk.
-func recordHosted(keeper *assistantKeeper) bool {
-	runners := recordRunnersOnce(keeper)
+func recordHosted() bool {
+	runners := recordRunnersOnce()
 	return recordCompanionsOnce() && runners // sessionhost_external.go
 }
 
-func recordRunnersOnce(keeper *assistantKeeper) bool {
+func recordRunnersOnce() bool {
 	saved := true
 	nodeassistant.EachLive(func(p *nodeassistant.Process) bool {
 		if !handoverCapable(p) || !registeredAssistant(p) {
 			return true
 		}
 		o := ownerOf(p, nil)
-		gp := keeper.runnerLeases()
-		rec := recordOf(p, p.RunnerProc().AppliedCursor(), gp)
+		rec := recordOf(p, p.RunnerProc().AppliedCursor())
 		if adapter, ok := runnerRuntimes[p.RunnerProc().Runtime()].(codexRunner); ok {
-			data, err := adapter.checkpoint(p, rec.LastSeq, gp, false)
+			data, err := adapter.checkpoint(p, rec.LastSeq, false)
 			if err != nil {
 				return true
 			}
@@ -279,13 +248,16 @@ func handoverInventory() []string {
 	return slices.Compact(out)
 }
 
-// handOffRunners hands every handover-capable conversation of procs to the next node process through the handover
+// residentEnd is what the end of the resident node changes outside its processes.
+type residentEnd struct{ restartRecords }
+
+// HandOff hands every handover-capable conversation of procs to the next node process through the handover
 // state machine (handover.Coordinator.Run) and returns the others, for the caller to stop as before. It runs at a hot
-// exit only (stopAll), after the last connection ended. The snapshot stage lets go of each runner at its exact applied
-// cursor and writes generation N+1; the spawn stage is the exit itself: the keeper returns once the state machine is
+// exit only, after the last connection ended. The snapshot stage lets go of each runner at its exact applied
+// cursor and writes generation N+1; the spawn stage is the exit itself: this returns once the state machine is
 // there, and the process is replaced. Whatever the outcome, the update transaction records what became of each
 // conversation.
-func (k *assistantKeeper) handOffRunners(procs []*nodeassistant.Process) []*nodeassistant.Process {
+func (residentEnd) HandOff(procs []*nodeassistant.Process) []*nodeassistant.Process {
 	armed, updateID, dataDir := runnerHandoverArmed()
 	if !armed {
 		return procs
@@ -299,7 +271,6 @@ func (k *assistantKeeper) handOffRunners(procs []*nodeassistant.Process) []*node
 	if dataDir == "" {
 		return procs
 	}
-	leases := k.runnerLeases()
 	outcomes := map[string]string{}
 	host := runnerExit(dataDir)
 	handed := make([]bool, len(procs))
@@ -325,7 +296,7 @@ func (k *assistantKeeper) handOffRunners(procs []*nodeassistant.Process) []*node
 			return cursor, ok
 		},
 			func(cursor uint64) ([]byte, error) {
-				return runnerRuntimeOf(r.Runtime()).handOff(dataDir, p, cursor, leases)
+				return runnerRuntimeOf(r.Runtime()).handOff(dataDir, p, cursor)
 			})
 	}
 	runRunnerExit(dataDir, updateID, host, handoverWriteHosts(host, exitHerdr(procs)), outcomes)
@@ -343,7 +314,7 @@ func (k *assistantKeeper) handOffRunners(procs []*nodeassistant.Process) []*node
 // conversation is handed over only when its runtime has one (handoverCapable).
 type runnerRuntime interface {
 	// handOff is p's adapter state at cursor, for the snapshot of a hot exit writing to dataDir.
-	handOff(dataDir string, p *nodeassistant.Process, cursor uint64, gp runnerLeases) ([]byte, error)
+	handOff(dataDir string, p *nodeassistant.Process, cursor uint64) ([]byte, error)
 	// restore rebuilds entry's conversation in n around the stream the handover attached it through.
 	restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*nodeassistant.Process, error)
 }
@@ -358,8 +329,8 @@ var runnerRuntimes = map[string]runnerRuntime{runnerRuntimeClaude: claudeRunner{
 // which a hot exit also leaves as the record file the crash path and an image that predates v2 snapshots read.
 type claudeRunner struct{}
 
-func (claudeRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uint64, gp runnerLeases) ([]byte, error) {
-	rec := recordOf(p, cursor, gp)
+func (claudeRunner) handOff(dataDir string, p *nodeassistant.Process, cursor uint64) ([]byte, error) {
+	rec := recordOf(p, cursor)
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return nil, err
@@ -400,7 +371,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		}
 		runner.OnCleanup(closeGate)
 		if len(rec.Leases) > 0 {
-			if releaseGates, err = n.gates().restoreLeases(id, rec.Leases); err != nil {
+			if releaseGates, err = n.gates().RestoreLeases(id, rec.Leases); err != nil {
 				runner.Release()
 				return nil, fmt.Errorf("gate addresses: %w", err)
 			}
@@ -422,7 +393,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	}
 	rec.Model.SupervisionRole = rec.SupervisionRole
 	start := rec.start("claude", rec.Visitor, cmd, runner, meta.ChildStartTime)
-	start.CategoriesFile, start.TUI, start.InputJournal = rec.CategoriesFile, rec.TUI, rec.InputJournal
+	start.CategoriesFile, start.TUI = rec.CategoriesFile, rec.TUI
 	run := rec.run()
 	run.InitSeen, run.Lifecycle, run.CategoriesLive, run.ClaudeVersion, run.ReplyModel = rec.InitSeen, rec.Lifecycle, rec.CategoriesLive, rec.ClaudeVersion, rec.ReplyModel
 	p := nodeassistant.NewProcess(start, run, rec.Model.Execution, nil)
@@ -434,9 +405,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	if cacheProxy != nil && !rec.Visitor {
 		n.cacheWarmPool().Put(id, cacheProxy, rec.Launcher, rec.Model.Execution, n.executionFingerprint(rec.Launcher, modelExecution{}))
 	}
-	go p.WatchStderr(log.New(io.Discard, "", 0), runner.Stderr())
-	go n.readAssistant(p, runner.Stdout())
-	go n.watchClaudeExit(p, cmd, cacheProxy, func() {}, func() {}, releaseGates)
+	p.Watch(releaseGates)
 	return p, nil
 }
 
@@ -487,7 +456,7 @@ func (n *Node) handoverReport() *sessionhost.Report {
 // runnerInventory is node.info's runners: every runner-hosted conversation this resident process reads (nil for a
 // node serving one connection, which keeps no resident keeper).
 func (n *Node) runnerInventory() []proto.NodeRunner {
-	if n.keeper() == nil {
+	if n.handsOn == nil {
 		return nil
 	}
 	out := []proto.NodeRunner{}
@@ -525,7 +494,7 @@ func (n *Node) runnerCounts() (before, reattached *int) {
 // the current node no longer announces them. On Windows the gate stays closed while its supervisor's Job Object forbids
 // runner breakaway (fail-closed).
 func (n *Node) announcesHotUpdate() bool {
-	if n.keeper() == nil || !runnerHandoverPossible() || n.updater == nil {
+	if n.handsOn == nil || !runnerHandoverPossible() || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()
@@ -538,7 +507,7 @@ func (n *Node) installRunnerAdoptions() {
 	adoption := runnerAdoption{dir: n.dir, version: n.Version, logf: n.logf,
 		restore: n.restoreRunner, hosts: func(h sessionhost.Host, snap sessionhost.Snapshot) []sessionhost.Host {
 			return handoverReadHosts(h, snap, herdr)
-		}, record: func() bool { return recordHosted(n.keeper()) }}
+		}, record: recordHosted}
 	if adoption.install() {
 		// One bounded retry before keeper adoption. Even if storage is still
 		// unavailable, verified streams can resume without confirming the update.

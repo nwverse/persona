@@ -68,11 +68,11 @@ func TestHookAgentFindsClaudeAmongAncestors(t *testing.T) {
 		})
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", "/c")
-	if got := claudeDirOf("/h"); got != "/c" {
+	if got := nodeclient.ClaudeDir("/h"); got != "/c" {
 		t.Fatalf("CLAUDE_CONFIG_DIR: %q", got)
 	}
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
-	if got := claudeDirOf("/h"); got != filepath.Join("/h", ".claude") {
+	if got := nodeclient.ClaudeDir("/h"); got != filepath.Join("/h", ".claude") {
 		t.Fatalf("default dir: %q", got)
 	}
 }
@@ -163,7 +163,8 @@ func TestClaudeStatusFromHooks(t *testing.T) {
 			if err := os.Chtimes(p, now.Add(-tc.age), now.Add(-tc.age)); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{paths: map[string]string{id: p}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}, hooks: newHookTurns()}
+			n := &Node{hooks: newHookTurns()}
+			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
 			if tc.turn != nil {
 				v := tc.turn
 				n.hooks.Agent(id, v.pid, v.start, now)

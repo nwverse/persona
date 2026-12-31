@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -285,13 +286,13 @@ func TestDrainHeldRelaysPreservesSpokeWhenRetractionUnavailable(t *testing.T) {
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	queueStrandedRelay(t, s, "Research", "wait")
 
-	st.FailKey(taskTurnsKey, errors.New("db unavailable"))
+	st.FailKey(turns.Key, errors.New("db unavailable"))
 	s.drainHeldRelays(ctx, time.Now().Add(time.Minute))
 	if f.sentTo("conv1") != 0 || s.queuedFor("conv1") != 1 {
 		t.Fatalf("drained despite unreadable task turns store: sent=%d queued=%d", f.sentTo("conv1"), s.queuedFor("conv1"))
 	}
 
-	st.FailKey(taskTurnsKey, nil)
+	st.FailKey(turns.Key, nil)
 	checkStrandedRelay(t, s, f, time.Now().Add(time.Minute))
 }
 
@@ -380,8 +381,8 @@ func TestDigestRetriesAdvanceIdleRelaysAcrossTurns(t *testing.T) {
 			// All three have already waited: newly generated automatic traffic
 			// must not consume the idle boundaries ahead of the original batch.
 			s.relays.mu.Lock()
-			for i := range s.relays.st.Queue["conv1"] {
-				s.relays.st.Queue["conv1"][i].QueuedAt = time.Now().Add(-6 * time.Minute)
+			for i := range queueIn(s.relays.st.Queue, "conv1") {
+				queueIn(s.relays.st.Queue, "conv1")[i].QueuedAt = time.Now().Add(-6 * time.Minute)
 			}
 			s.relays.mu.Unlock()
 			countOriginal := func() int {

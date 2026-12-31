@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,8 +35,9 @@ func TestClaudeTranscriptIndexMatchesGlob(t *testing.T) {
 		t.Skipf("symlinks: %v", err)
 	}
 
-	n := &Node{home: home, dir: filepath.Join(home, "node"), paths: map[string]string{}, cdirs: newClaudeDirs()}
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{} }
+	n := &Node{home: home, dir: filepath.Join(home, "node")}
+
+	testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{} })
 
 	pass := newListRound()
 	idx := n.claudeTranscriptIndexIn(pass.claudeFacts())
@@ -80,8 +83,8 @@ func TestFindOwnTranscriptPathUsesIndex(t *testing.T) {
 	// The first lookup populated the node-level path cache; drop it so the pass
 	// lookup reaches the index path.
 	n.mu.Lock()
-	delete(n.paths, id)
-	delete(n.pathsAt, id)
+	n.localTranscripts.Paths().Delete(id)
+	n.localTranscripts.Paths().ForgetFresh(id)
 	n.mu.Unlock()
 	pass := newListRound()
 	cached := n.findOwnTranscriptPath(id, pass)

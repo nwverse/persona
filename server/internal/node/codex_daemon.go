@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -25,16 +26,9 @@ import (
 
 // Background join throttling and retry backoff (#13578): cap concurrent joins per app-server so an app-server restart
 // with hundreds of resumable panes never stampedes the daemon, and space retries with capped exponential backoff + jitter.
-var (
+const (
 	codexJoinRetry    = 30 * time.Second
 	codexJoinRetryMax = 5 * time.Minute
-	codexJoinJitter   = codexdaemon.DefaultJitter
-)
-
-// Routes of a live Codex pane (proto.Session.CodexRoute).
-const (
-	codexRouteAppServer = codexdaemon.RouteAppServer
-	codexRouteTerminal  = codexdaemon.RouteTerminal
 )
 
 type codexJoinState struct {
@@ -124,7 +118,7 @@ func (c *codexCards) endJoin(id string, err error) {
 	}
 	now := time.Now()
 	fails := c.joins[id].fails + 1
-	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
+	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexdaemon.DefaultJitter)
 	c.joins[id] = codexJoinState{
 		fails:    fails,
 		failedAt: now,
@@ -147,10 +141,10 @@ func (n *Node) codexRoute(id string) (route, note string) {
 		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(t.joined, t.parent, n.cx.joinNote(id), false, "", "", ""))
 	case errors.Is(err, errCodexNoOwner):
 		launcher, flag := "", ""
-		if st, ok := n.state.get(id); ok && st.Launcher != "" {
-			launcher = st.Launcher
-			if argv, ok := n.codexArgv(st.Launcher); ok {
-				flag = codexOwnProcess(argv)
+		if st, ok := n.state.Get(id); ok && st.Launcher() != "" {
+			launcher = st.Launcher()
+			if argv, ok := n.codexArgv(st.Launcher()); ok {
+				flag = codexstart.OwnProcess(argv)
 			}
 		}
 		return codexdaemon.RouteDecision(codexdaemon.NewRouteFacts(false, "", "", true, launcher, flag, ""))

@@ -53,22 +53,47 @@ func FailureKindOf(err error) FailureKind {
 	return FailureOther
 }
 
-// LogReason is err as a log line may carry it. An error that holds a failed HTTP answer is `ai: HTTP <status>`,
-// followed by the gateway's error code (or, without a usable one, its error type) only when that is a short
-// identifier: never the response body or the error's message, which can echo the request (#18514). Any other error
-// is its own text.
+// LogReason is err as a log line may carry it. An error that holds a failed HTTP answer or a stream failure is
+// `ai: HTTP <status>` (or `ai: stream failure` when a stream reported an error without an HTTP status), followed by
+// the gateway's error code (or, without a usable one, its error type) only when that is a short identifier: never
+// the response body or the error's message, which can echo the request (#18514, #51035). Any other error is its own
+// text.
 func LogReason(err error) string {
 	if err == nil {
 		return ""
 	}
 	var h *httpError
-	if !errors.As(err, &h) {
-		return err.Error()
+	if errors.As(err, &h) {
+		return withFailureLabel(fmt.Sprintf("ai: HTTP %d", h.status), h.code, h.errorType)
 	}
-	text := fmt.Sprintf("ai: HTTP %d", h.status)
-	label := errorIdentifier(h.code)
+	// A stream that answered 200 and then reported an error carries the upstream message the same way an HTTP body
+	// can: name only its status and a short code or type, never the message (#51035).
+	var f *streamFailure
+	if errors.As(err, &f) {
+		if f.status != 0 {
+			return withFailureLabel(fmt.Sprintf("ai: HTTP %d", f.status), f.code, f.kind)
+		}
+		return withFailureLabel("ai: stream failure", f.code, f.kind)
+	}
+	var text *streamFailureText
+	if errors.As(err, &text) {
+		return withFailureLabel("ai: stream failure", text.code, text.event)
+	}
+	// A stream error whose code classifies as a limit is built before the failure types above; its message is the
+	// upstream's just the same (#51035).
+	var limit *streamLimit
+	if errors.As(err, &limit) {
+		return withFailureLabel("ai: stream failure", limit.code, limit.event)
+	}
+	return err.Error()
+}
+
+// withFailureLabel appends the gateway's error code, or without a usable one its error type, when that is a short
+// identifier, so free text cannot ride in on the label.
+func withFailureLabel(text, code, errorType string) string {
+	label := errorIdentifier(code)
 	if label == "" {
-		label = errorIdentifier(h.errorType)
+		label = errorIdentifier(errorType)
 	}
 	if label != "" {
 		text += " " + label
@@ -110,13 +135,45 @@ var (
 	gatewayKeySecret    = lazyre.New(`(?i)\b(x-api-key|x-goog-api-key|api[_-]?key|authorization)\s*([:=])\s*\S+`)
 	gatewaySKSecret     = lazyre.New(`\bsk-[A-Za-z0-9._-]{6,}`)
 	gatewayURLSecret    = lazyre.New(`://[^/\s:@]+:[^/\s@]+@`)
+	gatewayBasicSecret  = lazyre.New(`(?i)\bbasic\s+[A-Za-z0-9+/=_-]+`)
 )
 
 // GatewayErrorMessage returns a sanitized, single-line summary (at most 120 runes) of the structured JSON
-// error.message field from a failed HTTP answer. Non-JSON response bodies and errors without a structured
-// JSON envelope return "" so raw provider bodies never leak (#18514). API keys and custom header values are
-// already redacted in newHTTPError/redactError; common credential patterns are additionally scrubbed here.
+// error.message field from a failed HTTP answer or from an in-stream error after the 200. Non-JSON response bodies
+// and errors without a structured JSON envelope return "" so raw provider bodies never leak (#18514). API keys and
+// custom header values are already redacted in newHTTPError/redactError; common credential patterns are
+// additionally scrubbed here. This is the evidence path for cooldown matching and owner notices only: it can carry
+// upstream stream text, so callers that write to logs use GatewayHTTPErrorMessage or ai.LogReason instead (#51042).
 func GatewayErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var message string
+	var h *httpError
+	if errors.As(err, &h) {
+		if !h.envelope {
+			return ""
+		}
+		message = h.message
+	} else {
+		var text *streamFailureText
+		var failure *streamFailure
+		switch {
+		case errors.As(err, &text):
+			message = text.msg
+		case errors.As(err, &failure):
+			message = failure.msg
+		default:
+			return ""
+		}
+	}
+	return clipGatewayErrorMessage(message)
+}
+
+// GatewayHTTPErrorMessage is GatewayErrorMessage restricted to a failed HTTP answer's structured JSON envelope.
+// In-stream error messages after the 200 are left out: callers such as the purpose-health circuit record emit their
+// text in hub logs, where upstream stream text must not appear (#51042).
+func GatewayHTTPErrorMessage(err error) string {
 	if err == nil {
 		return ""
 	}
@@ -124,7 +181,11 @@ func GatewayErrorMessage(err error) string {
 	if !errors.As(err, &h) || !h.envelope {
 		return ""
 	}
-	msg := sanitizeGatewayMessage(h.message)
+	return clipGatewayErrorMessage(h.message)
+}
+
+func clipGatewayErrorMessage(raw string) string {
+	msg := sanitizeGatewayMessage(raw)
 	if msg == "" {
 		return ""
 	}
@@ -152,6 +213,7 @@ func sanitizeGatewayMessage(raw string) string {
 		return ""
 	}
 	s = gatewayBearerSecret.ReplaceAllString(s, "Bearer ***")
+	s = gatewayBasicSecret.ReplaceAllString(s, "Basic ***")
 	s = gatewayKeySecret.ReplaceAllString(s, "$1$2***")
 	s = gatewaySKSecret.ReplaceAllString(s, "***")
 	s = gatewayURLSecret.ReplaceAllString(s, "://***@")
@@ -221,13 +283,22 @@ func withFailureKind(err error, kind FailureKind) error {
 	return &kindedError{error: err, kind: kind}
 }
 
+// streamFailureText is a Responses or Chat stream error reported after the 200. Its text keeps the upstream message
+// for callers that show it; LogReason names only the error code or the stream event (#51035).
+type streamFailureText struct {
+	event, code, msg string
+}
+
+func (e *streamFailureText) Error() string { return fmt.Sprintf("ai: %s: %s", e.event, e.msg) }
+
 // streamFailureError keeps a stream error's text and limit behavior while adding typed model/context semantics.
 // The stream itself has no error status, so wording fallback uses bad-request semantics.
 func streamFailureError(event, code, msg string) error {
 	if limit := streamLimitFor(event, code, msg); limit != nil {
 		return limit
 	}
-	return withFailureKind(fmt.Errorf("ai: %s: %s", event, msg), failureKindFor(http.StatusBadRequest, code, msg, ""))
+	return withFailureKind(&streamFailureText{event: event, code: code, msg: msg},
+		failureKindFor(http.StatusBadRequest, code, msg, ""))
 }
 
 var (

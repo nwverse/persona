@@ -216,6 +216,7 @@ go server/internal/assistant/conversation/cardroute core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/cardreport core
 go server/internal/assistant/channelimages core
+go server/internal/assistant/channelimages/channelfiles core
 go server/internal/assistant/channelpace core
 go server/internal/assistant/channelpace/integration core
 go server/internal/assistant/channelroute core
@@ -241,6 +242,8 @@ go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
 go server/internal/assistant/conversation/origins core
 go server/internal/assistant/conversation/relay core
+go server/internal/assistant/conversation/relay/internal/door core
+go server/internal/assistant/conversation/relay/relaytest core
 go server/internal/assistant/conversation/titles core
 go server/internal/assistant/conversationhistory core
 go server/internal/assistant/conversationtopics core
@@ -631,6 +634,7 @@ go server/internal/assistant/task/afterwake core
 go server/internal/assistant/task/background core
 go server/internal/assistant/task/background/backgroundtest core
 go server/internal/assistant/task/background/internal/door core
+go server/internal/assistant/task/book core
 go server/internal/assistant/task/briefs core
 go server/internal/assistant/task/briefs/briefstest core
 go server/internal/assistant/task/decisionbridge core
@@ -650,6 +654,7 @@ go server/internal/assistant/task/planproposal core
 go server/internal/assistant/task/planproposal/integration core
 go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
+go server/internal/assistant/task/quiet core
 go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
 go server/internal/assistant/task/reports core
@@ -667,6 +672,7 @@ go server/internal/assistant/task/taskapp/integration core
 go server/internal/assistant/task/taskapp/roundbind core
 go server/internal/assistant/task/taskfiles core
 go server/internal/assistant/task/tokens core
+go server/internal/assistant/task/turns core
 go server/internal/assistant/task/wakemarks core
 go server/internal/assistant/task/workspace core
 go server/internal/assistant/task/workspace/boardtest core
@@ -850,6 +856,7 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
@@ -863,7 +870,10 @@ go server/internal/extmgr/memoryhost core
 go server/internal/extmgr/memoryrpc core
 go server/internal/extmgr/moduleslot core
 go server/internal/extmgr/nodecallback core
+go server/internal/extmgr/nodeslots core
 go server/internal/extmgr/outboundhooks core
+go server/internal/extmgr/outwardpreview core
+go server/internal/extmgr/outwardwrite core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
 go server/internal/extmgr/programerr core
@@ -891,6 +901,7 @@ go server/internal/herdrcore core
 go server/internal/host core
 go server/internal/hub core
 go server/internal/hub/artifactrules core
+go server/internal/hub/artifacts core
 go server/internal/hub/artifacts/app core
 go server/internal/hub/clientop core
 go server/internal/hub/clientop/clientoptest core
@@ -1074,6 +1085,7 @@ go server/internal/node/agentexec/t3code/status core
 go server/internal/node/agentexec/t3code/visit core
 go server/internal/node/agentexec/t3code/visit/t3codevisittest core
 go server/internal/node/agentexec/termhost core
+go server/internal/node/agentexec/termhost/fullclient core
 go server/internal/node/agentexec/termhost/herdr core
 go server/internal/node/agentexec/termhost/herdr/classic core
 go server/internal/node/agentexec/termhost/hostproc core
@@ -1081,6 +1093,7 @@ go server/internal/node/agentexec/termhost/orca core
 go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
+go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
 go server/internal/node/agentexec/usagequota core
@@ -1119,6 +1132,7 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/localext core
 go server/internal/node/integration/policyrefresh core
 go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
@@ -1150,8 +1164,12 @@ go server/internal/node/openingfreezetest core
 go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
+go server/internal/node/preview/linkbrowser core
 go server/internal/node/preview/local core
 go server/internal/node/resident core
+go server/internal/node/resident/listpush core
+go server/internal/node/resident/ownerlines core
+go server/internal/node/resident/sessionlist core
 go server/internal/node/resident/update core
 go server/internal/node/resumesignintest core
 go server/internal/node/rewindtest core
@@ -1341,8 +1359,6 @@ go server/internal/screen/capture core
 go server/internal/protectedapps computer-use
 go server/internal/sessionhost/handover/handovertest core
 # --- Apple ------------------------------------------------------------------------------------------------------
-apple apple/AboutVersionAccessibilityHost core
-apple apple/AboutVersionAccessibilityUITests core
 apple apple/IslandPeer core
 apple apple/LiveActivity core
 apple apple/Modules core
@@ -1388,6 +1404,8 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaAssistant core
+apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core
@@ -1485,6 +1503,7 @@ web web/src/lib/visual-templates core
 web web/src/lib/testdata core
 web web/src/modules core
 web web/src/pages core
+web web/src/pages/annual-review core
 web web/src/pages/background-ai core
 web web/src/pages/direction-outline core
 web web/src/pages/direction-summary core

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // A classic herdr pane reads its start line with the shell herdr actually opened, not the node's login shell.
@@ -127,7 +126,7 @@ func TestHerdrFreshPaneLaunchWaitsForFish(t *testing.T) {
 			case "codex":
 				_, err = n.startCodex(ctx, launch, home, "codex", []string{"codex", "-m", "test-model"}, modelExecution{}, "", "w1", "", "")
 			case "codex resume":
-				err = n.resumeCodex(ctx, launch, startThread, sessionState{Cwd: home}, []string{"codex"}, "", "w1", "")
+				err = n.resumeCodex(ctx, launch, startThread, codexResume{cwd: home}, []string{"codex"}, "", "w1", "")
 			case "pi resume":
 				_, err = n.resumeInTerminal(ctx, home, []string{"pi", "--session", "example.jsonl"}, piSID, nil, nil)
 			}
@@ -177,7 +176,7 @@ func TestHerdrFishPaneStartFile(t *testing.T) {
 	if !slices.Equal(shells, []string{fish}) {
 		t.Errorf("pane shells = %q, want fish %q", shells, fish)
 	}
-	line := termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude"}, "--session-id "+startID, shellQuote)
+	line := n.claudeCommandLine(claudeLaunch{Launcher: "claude"}, "--session-id "+startID, shellQuote)
 	cmd := n.agentStartCommand(withHerdrAgent(typedHerdrAgent(launch, "claude", shells...), line), shellQuote, shells...)
 	if strings.Contains(cmd, "unset ") {
 		t.Errorf("fish start command contains bash-only unset: %q", cmd)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,7 +53,7 @@ func TestSweepAssistantsDoesNotReapAfterConcurrentActivity(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := assistantNode(t)
-			n.state.put(compactID, sessionState{IsMain: true})
+			recordtest.Put(n.state, compactID, recordtest.Row{IsMain: true})
 			pCompact, compactIn := reapTestProc(compactID, nodeassistant.IdleTimeout+time.Minute, atCompactSize)
 
 			pIdle, idleIn := reapTestProc(idleID, nodeassistant.IdleTimeout+time.Minute)
@@ -106,13 +107,13 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		p, in := reapTestProc(sid, nodeassistant.IdleTimeout+time.Minute)
 		n.mu.Lock()
 		n.processes.Register(sid, "", p)
-		n.recoveryReg().Replace(map[string]*assistantTurnRecovery{sid: {proc: p}})
+		n.retried(p)
 		n.mu.Unlock()
 		n.sweepAssistants()
 
 		n.mu.Lock()
 		got := n.processes.Session(sid)
-		rec := n.recoveryReg().Lookup(sid)
+		rec := n.recoveries().Of(sid)
 		n.mu.Unlock()
 		if got != p || rec == nil {
 			t.Fatalf("process or recovery dropped during active recovery: proc=%v rec=%v", got != nil, rec != nil)
@@ -159,7 +160,7 @@ func TestSweepAndCompactIdleRespectRecoveriesHooksAndWorkingState(t *testing.T) 
 		}},
 		{name: "active recovery", set: func(n *Node, p *nodeassistant.Process) func() {
 			n.mu.Lock()
-			n.recoveryReg().Replace(map[string]*assistantTurnRecovery{p.ID(): {proc: p}})
+			n.retried(p)
 			n.mu.Unlock()
 			return func() {}
 		}},

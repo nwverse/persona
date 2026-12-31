@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -65,7 +64,7 @@ type After interface {
 	// Resume says that a filing gave back a conversation's place.
 	Resume(ctx context.Context)
 	// Deliver sends an item's conversation the notes it is owed.
-	Deliver(ctx context.Context, it *record.InboxItem)
+	Deliver(ctx context.Context, r Ref)
 	// Counter is who tells how many items need the user, on the connection there is now.
 	Counter() Counter
 }
@@ -87,7 +86,7 @@ type SourceNamer interface {
 // ThreadTargets normalizes a stored generic connector thread to the conversation target it names. The root owns the
 // outbound thread grammar; the ledger only compares the normalized target.
 type ThreadTargets interface {
-	MessageTarget(thread string) string
+	MessageTarget(source, thread string) (string, bool)
 }
 
 // Titles knows how the conversations an item can be handed to are titled now. The book keeps it under its lock.

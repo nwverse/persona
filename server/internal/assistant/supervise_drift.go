@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -610,7 +612,7 @@ func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false
 	}
-	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.state(t)) {
+	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.StateOf(t)) {
 		return false
 	}
 	if g.DriftCheckRound != v.Round || !g.DriftCheckReopenedAt.Equal(todoReopenedAt(t)) {
@@ -621,7 +623,7 @@ func (s *Service) driftCheckStillValid(ctx context.Context, to string, t Todo, e
 
 func driftCheckSignalEligible(g superviseSignal) bool {
 	switch g.Kind {
-	case sigReview, sigIdle, sigUnjudged, sigStalled, sigNoProgress, sigLoopNoop,
+	case supervisequeue.SigReview, sigIdle, supervisequeue.SigUnjudged, sigStalled, sigNoProgress, sigLoopNoop,
 		sigAllStopped, sigInterrupted, sigTimedOut, sigOverdue, sigEstimateDue, sigStuck:
 		return true
 	case sigReport:
@@ -633,7 +635,7 @@ func driftCheckSignalEligible(g superviseSignal) bool {
 
 func driftCheckStateEligible(state string) bool {
 	switch state {
-	case "", reviewRework, reviewPending, reviewTimedOut:
+	case "", todobook.ReviewRework, todobook.ReviewPending, reviewTimedOut:
 		return true
 	default:
 		return false
@@ -651,7 +653,7 @@ func driftActiveDuration(t Todo, now time.Time) time.Duration {
 	if anchor.IsZero() || !now.After(anchor) {
 		return 0
 	}
-	d := t.Supervision.activeTimeSince(anchor, now)
+	d := t.Supervision.ActiveTimeSince(anchor, now)
 	if d < 0 {
 		return 0
 	}
@@ -669,10 +671,10 @@ func countCurrentStretchReviews(t Todo) int {
 		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
 			break
 		}
-		if (r.Verdict == reviewAccepted && !r.UserCheck) || r.Verdict == reviewCancelled {
+		if (r.Verdict == todobook.ReviewAccepted && !r.UserCheck) || r.Verdict == todobook.ReviewCancelled {
 			break
 		}
-		if r.Verdict == reviewParked {
+		if r.Verdict == todobook.ReviewParked {
 			continue
 		}
 		count++
@@ -717,15 +719,15 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal,
 	if v == nil || t.DoneAt != nil || t.Cancelled() {
 		return false, ""
 	}
-	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.state(t)) || !driftCheckSignalEligible(g) {
+	if !driftCheckStateEligible(v.State) || !driftCheckStateEligible(v.StateOf(t)) || !driftCheckSignalEligible(g) {
 		return false, ""
 	}
-	stalled := v.stalledReworkRounds()
+	stalled := v.StalledReworkRoundsOf()
 	reviews := countCurrentStretchReviews(t)
 	nonCode := isNonCodeOrNoDiffPhase(t, brief)
 
 	// Avoid duplicating work right after a clean code-diff independent review on a 0/1-round task.
-	if g.Kind == sigReview && hasFreshCleanAutoReview(v) && v.Round < driftCheckMinRounds && stalled < driftCheckMinRounds {
+	if g.Kind == supervisequeue.SigReview && hasFreshCleanAutoReview(v) && v.Round < driftCheckMinRounds && stalled < driftCheckMinRounds {
 		return false, ""
 	}
 
@@ -751,7 +753,7 @@ func shouldTriggerDriftCheck(t Todo, brief *briefs.TaskBrief, g superviseSignal,
 		}
 	}
 
-	if nonCode && g.Kind == sigReview && v.Round >= 1 {
+	if nonCode && g.Kind == supervisequeue.SigReview && v.Round >= 1 {
 		return true, "non_code_rework_review"
 	}
 
@@ -788,7 +790,7 @@ func driftRecentReviews(t Todo) []driftCheckReviewNote {
 		if t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
 			break
 		}
-		if (r.Verdict == reviewAccepted && !r.UserCheck) || r.Verdict == reviewCancelled {
+		if (r.Verdict == todobook.ReviewAccepted && !r.UserCheck) || r.Verdict == todobook.ReviewCancelled {
 			break
 		}
 		stretch = append(stretch, r)
@@ -875,7 +877,7 @@ func buildDriftCheckInput(t Todo, brief *briefs.TaskBrief, e prompts.SuperviseEn
 		ActiveMinutes: int(driftActiveDuration(t, now).Minutes()),
 		ExpectMinutes: driftExpectMinutes(v, brief),
 		ReworkRound:   v.Round,
-		StalledRounds: v.stalledReworkRounds(),
+		StalledRounds: v.StalledReworkRoundsOf(),
 		Title:         outboundtext.SingleLine(t.Title, driftCheckTitleMaxRunes),
 		RecentReviews: driftRecentReviews(t),
 		ProgressText:  driftProgressSummary(v),
@@ -932,9 +934,9 @@ func driftProgressFingerprint(t Todo, e prompts.SuperviseEntry, g superviseSigna
 	}
 	state, round, stalled, reviewCount := "", 0, 0, 0
 	if v != nil {
-		state = v.state(t)
+		state = v.StateOf(t)
 		round = v.Round
-		stalled = v.stalledReworkRounds()
+		stalled = v.StalledReworkRoundsOf()
 		reviewCount = len(v.Reviews)
 	}
 	raw, _ := json.Marshal([]any{
@@ -1074,7 +1076,7 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 	cur, exists := s.todoNow(t.ID)
 	if !exists || cur.DoneAt != nil || cur.Cancelled() || cur.Supervision == nil ||
 		cur.Supervision.Round != startRound || !todoReopenedAt(cur).Equal(startReopened) ||
-		!driftCheckStateEligible(cur.Supervision.State) || !driftCheckStateEligible(cur.Supervision.state(cur)) ||
+		!driftCheckStateEligible(cur.Supervision.State) || !driftCheckStateEligible(cur.Supervision.StateOf(cur)) ||
 		!s.autonomousOrchestration(ctx) || s.driftCheckPolicyBlocked(ctx, to, cur, e, g, "") {
 		return "", 0, time.Time{}, true
 	}
@@ -1113,7 +1115,7 @@ func (s *Service) attachDriftChecks(ctx context.Context, here Settings, to strin
 		if g.DriftCheck != "" {
 			evaluatedTodos[g.Todo] = true
 		}
-		if g.Kind == sigReview || g.Kind == sigIdle || g.Kind == sigUnjudged || g.Kind == sigInterrupted {
+		if g.Kind == supervisequeue.SigReview || g.Kind == sigIdle || g.Kind == supervisequeue.SigUnjudged || g.Kind == sigInterrupted {
 			hasStopSignal[g.Todo] = true
 		}
 	}

@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/visualanswers"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
@@ -170,7 +171,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, modulevalues.Unavailable("health_strength_atlas"))
 		return
 	}
-	if !settings.AcceptGraduatedLabs(w, in.TasksKernel, in.ExpectedTasksKernel) || !featurechoice.AcceptEdit(w, fields.Has, in.FeatureEdit, s.healthOn()) {
+	if !settings.AcceptGraduatedLabs(w, in.TasksKernel, in.ExpectedTasksKernel) || !featurechoice.AcceptEdit(w, fields.Has, in.FeatureEdit) {
 		return
 	}
 	if menu := fields.OnlyMenu(uiLabs, in.ExpectedUILabs, resets); menu != nil {
@@ -234,7 +235,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.MaxReworkRounds != nil || fields.Has("max_rework_rounds") {
 		if in.MaxReworkRounds == nil || !validMaxReworkRounds(*in.MaxReworkRounds) {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_max_rework_rounds", i18n.Args{"max": maxTotalReworkRounds}))
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-profile.bad_max_rework_rounds", i18n.Args{"max": todobook.MaxTotalReworkRounds}))
 			return
 		}
 		if !s.explicitSettingsTarget(w, r) {

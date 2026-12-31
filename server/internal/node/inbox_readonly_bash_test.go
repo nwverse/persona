@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,7 +44,7 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("inSpace disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		f.n.gates().markSpace(testThread)
+		f.n.gates().MarkSpace(testThread)
 		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
@@ -53,7 +54,7 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("remote runtime disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		f.n.gates().markRemote(testThread)
+		f.n.gates().MarkRemote(testThread)
 		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
@@ -63,9 +64,9 @@ func TestInboxLocalReadOnlyBashScopeBoundaries(t *testing.T) {
 
 	t.Run("guest session disabled", func(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
-		st, _ := f.n.state.get(testThread)
+		st, _ := recordtest.Get(f.n.state, testThread)
 		st.Guest = []string{"kb_search"}
-		f.n.state.put(testThread, st)
+		recordtest.Put(f.n.state, testThread, st)
 		dec, _, err := f.n.larkCheck(context.Background(), testThread, f.repo, safeCmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || dec == "allow" {
@@ -162,8 +163,8 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 		f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
 		p := startedLike(f.n.processes.Session(testThread), func(s *procNow) { s.Agent = "codex" })
 		f.n.processes.Register(testThread, "", p)
-		f.n.bindOwner(p)
-		c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil, nil, nil)
+		f.n.seat().Connects(p)
+		c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil)
 
 		safeParams, _ := json.Marshal(map[string]any{
 			"itemId":  "item-1",
@@ -435,7 +436,7 @@ func TestInboxReadOnlyBashFDBaseDirectoryCannotBypassLayer3(t *testing.T) {
 			t.Fatal("inboxRuntimePermissionSecretDenied dropped secondary baseDirs candidate when resolving nested cwd")
 		}
 		// file:// URI with trailing control whitespace must still match isInboxSharedMemoryPath.
-		memDir := f.n.memoryDir(filepath.Join(f.home, ".persona", "assistant"))
+		memDir := f.n.memoryOwner().Dir(filepath.Join(f.home, ".persona", "assistant"))
 		if !f.n.isInboxSharedMemoryPath("file://"+filepath.ToSlash(filepath.Join(memDir, "MEMORY.md"))+"\n", cleanRepo) {
 			t.Fatal("isInboxSharedMemoryPath missed file:// URI with trailing newline")
 		}
@@ -518,7 +519,7 @@ func TestInboxReadOnlyEnvAssignPolicy(t *testing.T) {
 // TestInboxReadOnlyBashNodeWiringSmoke is the lean *Node adapter integration
 // oracle. The exhaustive rule/AST/command/path tables live in
 // internal/node/secgate/inbox_readonly_bash_test.go; here we only prove the
-// thin adapter binds the real Node host and maps the real larkVerdict through
+// thin adapter binds the real Node host and maps the real larkgate.LarkVerdict through
 // larkCheck end to end (decision plus no permission card on the allow path).
 func TestInboxReadOnlyBashNodeWiringSmoke(t *testing.T) {
 	needsLarkGate(t)

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -109,7 +110,7 @@ func (n *Node) secretStageCall(params json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n.keeper() == nil { // capabilities: only a resident node keeps hiding them after a reconnect
+	if n.handsOn == nil { // capabilities: only a resident node keeps hiding them after a reconnect
 		return nil, errors.New("secret.stage: only a resident node (Persona Link, personad node --attach) takes hand-offs")
 	}
 	if runtime.GOOS == "windows" {
@@ -327,36 +328,8 @@ func fetchSecretEnv(ctx context.Context, ticket string) ([]string, error) {
 // ---- hiding them ----
 //
 // The redaction engine (the rolling-hash form index, JSON-string awareness and base64 folding) lives in
-// internal/secretref/scrub as secretscrub.SecretScrubber. The stage owns the process-wide instance; the two Node entry points
-// below stay as the thin root wiring the send paths call.
-
-// scrubBytes is b, raw bytes the node sends as base64 (the full herdr client's), with the handed-over values hidden.
-// A value split between two pieces is not found.
-func (n *Node) scrubBytes(b []byte) []byte {
-	s := n.handoffs().scrub
-	if !s.Active() {
-		return b
-	}
-	return s.Bytes(bytes.Clone(b))
-}
-
-// scrubB64 is a base64 payload the node sends (a terminal frame's data) with the values hidden in the bytes it holds:
-// decoded, hidden, encoded again. One that does not decode goes as it is (the connection's own hiding still sees it).
-func (n *Node) scrubB64(data string) string {
-	s := n.handoffs().scrub
-	if !s.Active() || data == "" {
-		return data
-	}
-	raw, err := base64.StdEncoding.DecodeString(data)
-	if err != nil {
-		return data
-	}
-	clean := s.Bytes(raw)
-	if bytes.Equal(clean, raw) {
-		return data
-	}
-	return base64.StdEncoding.EncodeToString(clean)
-}
+// internal/secretref/scrub as secretscrub.SecretScrubber. The stage owns the process-wide instance, which the send paths
+// are given.
 
 // ---- the start ----
 
@@ -378,7 +351,7 @@ type secretLaunch struct {
 // secretLaunchOf is how launcher takes a hand-off, false when it cannot: a Claude Code launcher this computer lists
 // (owner decision 2026-12-02: any launcher script, and shell functions and aliases), never another agent or a runtime.
 func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
-	if l, managed := n.managedLauncher(launcher); managed {
+	if l, managed := n.managed.Launcher(launcher); managed {
 		return secretLaunch{managed: true}, l.AgentType() == "claude"
 	}
 	if launcher == "claude" {
@@ -387,15 +360,10 @@ func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
 	if !shellcmd.NameRe.MatchString(launcher) {
 		return secretLaunch{}, false
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
-		if l.Name != launcher || l.Agent != "" || l.External != nil {
-			continue
-		}
-		switch l.Source {
+	if source, p, found := mprobe.DefaultDiscovery.SecretLaunch(launcher); found {
+		switch source {
 		case "path":
-			if p := launcherCache.scripts[launcher]; filepath.IsAbs(p) {
+			if filepath.IsAbs(p) {
 				return secretLaunch{script: p}, true
 			}
 		case "", "zshrc":
@@ -453,7 +421,7 @@ func (n *Node) withSecretTicket(line, launcher, ticket string, q func(string) st
 // one connection (--stdio) would forget them while its Agents still run.
 func (n *Node) capabilities() []string {
 	capabilities := slices.Clone(nodeproto.Announced)
-	if n.keeper() == nil {
+	if n.handsOn == nil {
 		capabilities = slices.DeleteFunc(capabilities, func(c string) bool {
 			return c == nodeproto.SecretEnv || c == nodeproto.BrowserSecretFill || c == nodeproto.SecretEnvLaunchers ||
 				c == nodeproto.ComputerSecretFill

@@ -4,13 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
+
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
+	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -31,34 +34,6 @@ func errManagerReadOnly(path string) error {
 
 func errReadOnly(path string) error {
 	return &rpc.Error{Code: proto.CodeReadOnly, Message: fmt.Sprintf("%s is read-only from the phone (only folders in the home are writable)", path)}
-}
-
-func isPersonaScratchRel(rel string) bool {
-	for _, stateDir := range []string{".persona", strings.ToLower(compat.StateDir)} {
-		scratch := stateDir + "/scratch"
-		if rel == scratch || strings.HasPrefix(rel, scratch+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func isPersonaScratchRoot(rel string) bool {
-	for _, stateDir := range []string{".persona", strings.ToLower(compat.StateDir)} {
-		if rel == stateDir+"/scratch" {
-			return true
-		}
-	}
-	return false
-}
-
-func isDataDirScratch(p, dir string) bool {
-	scratch := dir + "/scratch"
-	return p == scratch || strings.HasPrefix(p, scratch+"/")
-}
-
-func isDataDirScratchRoot(p, dir string) bool {
-	return p == dir+"/scratch"
 }
 
 // writable says whether real (absolute, clean, links already followed) is a place a client may change.
@@ -90,14 +65,20 @@ func (n *Node) writable(real string) error {
 	p := fold(real)
 	rel, ok := homeRel(p, n.home)
 	if !ok {
-		if isHome(p, n.home) {
+		if isHome(p, n.home) || n.workRoots.IsConfiguredWorkScratch(p, n.home, n.dir) {
+			return nil
+		}
+		return errReadOnly(real)
+	}
+	if n.workRoots.IsInConfiguredWorkDir(p, n.home, n.dir) {
+		if n.workRoots.IsConfiguredWorkScratch(p, n.home, n.dir) {
 			return nil
 		}
 		return errReadOnly(real)
 	}
 	for _, d := range noWriteDirs {
 		if d = strings.ToLower(d); rel == d || strings.HasPrefix(rel, d+"/") {
-			if isPersonaScratchRel(rel) {
+			if machineops.IsPersonaScratchRel(rel) {
 				continue
 			}
 			return errReadOnly(real)
@@ -107,10 +88,10 @@ func (n *Node) writable(real string) error {
 	// finds it (#5694). With PERSONA_HOME=~ it is the home itself, which stays writable.
 	for _, dir := range n.dataDirs.Get(n.home) {
 		if !isHome(dir, n.home) {
-			if (p == dir || strings.HasPrefix(p, dir+"/")) && !isDataDirScratch(p, dir) {
+			if (p == dir || strings.HasPrefix(p, dir+"/")) && !machineops.IsDataDirScratch(p, dir) {
 				return errReadOnly(real)
 			}
-			if drel, ok := homeRel(dir, n.home); ok && (rel == drel || strings.HasPrefix(rel, drel+"/")) && !isDataDirScratch(rel, drel) {
+			if drel, ok := homeRel(dir, n.home); ok && (rel == drel || strings.HasPrefix(rel, drel+"/")) && !machineops.IsDataDirScratch(rel, drel) {
 				return errReadOnly(real)
 			}
 		}
@@ -168,12 +149,12 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 	if n.home != "" {
 		rel, hasRel = homeRel(p, n.home)
 		if hasRel {
-			for _, d := range secretDirs {
+			for _, d := range machinefile.SecretHomeDirs {
 				if pathIsOrContains(rel, strings.ToLower(d)) {
 					return true
 				}
 			}
-			for _, f := range secretFiles {
+			for _, f := range machinefile.SecretHomeFiles {
 				if pathIsOrContains(rel, strings.ToLower(f)) {
 					return true
 				}
@@ -183,18 +164,21 @@ func (n *Node) hasProtectedDescendant(real string) bool {
 					return true
 				}
 			}
-			if isPersonaScratchRoot(rel) {
+			if machineops.IsPersonaScratchRoot(rel) {
 				return true
 			}
 		}
 	}
+	if n.workRoots.HasProtectedWorkDescendant(p, rel, hasRel, n.home, n.dir, homeRel) {
+		return true
+	}
 	for _, dir := range n.dataDirs.Get(n.home) {
 		if !isHome(dir, n.home) {
-			if pathIsOrContains(p, dir) || isDataDirScratchRoot(p, dir) {
+			if pathIsOrContains(p, dir) || machineops.IsDataDirScratchRoot(p, dir) {
 				return true
 			}
 			if hasRel {
-				if drel, ok := homeRel(dir, n.home); ok && (pathIsOrContains(rel, drel) || isDataDirScratchRoot(rel, drel)) {
+				if drel, ok := homeRel(dir, n.home); ok && (pathIsOrContains(rel, drel) || machineops.IsDataDirScratchRoot(rel, drel)) {
 					return true
 				}
 			}
@@ -275,14 +259,3 @@ func errExists(name string) error {
 	data, _ := json.Marshal(map[string]any{"name": name})
 	return &rpc.Error{Code: proto.CodeExists, Message: fmt.Sprintf("%s already exists", name), Data: data}
 }
-
-// The exclusive-rename foundation (platform renameat2 / RenameatxNp /
-// MoveFileEx plus the link-and-remove fallback) converged into
-// node/workspace in W8-1a (#33387). The node root keeps these thin lowercase
-// shims so the file/edit/memory call sites and their white-box tests are
-// unchanged; the sentinel is the same value, so errors.Is still matches.
-
-// errNoReplaceRename is workspace.ErrNoReplaceRename.
-var errNoReplaceRename = workspace.ErrNoReplaceRename
-
-func renameExcl(from, to string) error { return workspace.RenameExclusive(from, to) }

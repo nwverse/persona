@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -33,8 +34,8 @@ func TestCodexAutomaticCompactOriginSurvivesReload(t *testing.T) {
 					`{"timestamp":"2026-01-01T00:00:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"ContextCompaction","id":"` + name + `"}}}` + "\n"
 			}
 			writeFile(t, path, `{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"`+id+`","cwd":"/example"}}`+"\n"+boundary("before"))
-			n.setPath(id, path)
-			n.state.put(id, sessionState{Launcher: "codex"})
+			n.localTranscripts.Paths().SetNow(id, path)
+			recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex"})
 			appendLine := func(s string) {
 				t.Helper()
 				f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
@@ -96,7 +97,7 @@ func TestCodexAutomaticCompactOriginSurvivesReload(t *testing.T) {
 					t.Fatal("projection mutated the native transcript cache")
 				}
 			}
-			state, _ := n.state.get(id)
+			state, _ := recordtest.Get(n.state, id)
 			if tc.origin == "auto" && !tc.failed {
 				if len(state.AutomaticCompacts) != 1 || state.AutomaticCompacts[0].Boundary != items[2].ID {
 					t.Fatalf("lost exact binding: %+v", state.AutomaticCompacts)
@@ -111,12 +112,12 @@ func TestCodexAutomaticCompactOriginSurvivesReload(t *testing.T) {
 				t.Fatal(err)
 			}
 			raw, _ = json.Marshal(stored)
-			var restored sessionState
+			var restored recordtest.Row
 			if err = json.Unmarshal(raw, &restored); err != nil {
 				t.Fatal(err)
 			}
 			restarted := assistantNode(t)
-			restarted.state.put(id, restored)
+			recordtest.Put(restarted.state, id, restored)
 			reopened := transcript.NewFile(path)
 			if _, err = reopened.Refresh(); err != nil {
 				t.Fatal(err)

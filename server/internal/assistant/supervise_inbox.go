@@ -4,9 +4,11 @@ import (
 	"context"
 	"slices"
 
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -46,7 +48,7 @@ func (m inboxModule) taskReceivesReminder(t Todo, in *prompts.SuperviseInbox) bo
 }
 
 func (m inboxModule) eventUnhandled(ctx context.Context, key string) bool {
-	return m.s.taskInboxUnhandled(ctx, key)
+	return m.s.tasks.turns.InboxUnhandled(ctx, key)
 }
 
 // superviseInbox raises the inbox signal for those of items (the twin's pass just took new content into them) that are
@@ -57,18 +59,18 @@ func (m inboxModule) eventUnhandled(ctx context.Context, key string) bool {
 // (followContinuations), whatever the switch says: the link and the signal belong to the task doing the work now. A
 // message is counted as told only once a signal took it, so one that came while its task could not hear it (closed,
 // unsupervised, waiting for the owner) is not lost to the task that can.
-func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem, linked map[*record.InboxItem]bool) {
+func (s *Service) superviseInbox(ctx context.Context, items []ledger.Ref, linked map[ledger.Ref]bool) {
 	if len(items) == 0 {
 		return
 	}
-	visible := make([]*record.InboxItem, 0, len(items))
-	for _, it := range items {
-		allowed, err := s.inboxVisibilityModelAllowed(ctx, it)
+	visible := make([]ledger.Ref, 0, len(items))
+	for _, r := range items {
+		allowed, err := s.inboxRefModelAllowed(ctx, r)
 		if err != nil || !allowed {
 			continue
 		}
-		if todoID := s.inboxLinks().TaskOf(it); todoID != "" && taskapp.InboxLinkAllowsAutomation(ctx, s.store(), todoID, it.ID, "") {
-			visible = append(visible, it)
+		if todoID := s.inboxLinks().TaskOf(r); todoID != "" && taskapp.InboxLinkAllowsAutomation(ctx, s.store(), todoID, r.ID(), "") {
+			visible = append(visible, r)
 		}
 	}
 	items = visible
@@ -80,8 +82,8 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 		return
 	}
 	todos, news := s.inboxLinks().Look(items, linked)
-	for i, it := range items {
-		if todos[i] != "" && !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), todos[i], it.ID, "") {
+	for i, r := range items {
+		if todos[i] != "" && !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), todos[i], r.ID(), "") {
 			todos[i] = ""
 		}
 	}
@@ -104,8 +106,8 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 	foreign, unread, hidden := make([]bool, len(items)), make([]bool, len(items)), make([]bool, len(items))
 	for i, g := range news { // the PR roles and visibility of the task that can hear an item's new content, read once
 		r, in := tasks[todos[i]], g.Inbox()
-		if in != nil && r.needsUser && s.inboxLinks().ClaimedCI(items[i], s.claimedCIPRs(ctx, r.task)) {
-			unread[i] = true // the PR status claim tells the supervisor; uncounted, it is news again once the task goes on
+		if in != nil && (r.active || r.needsUser) && s.ciToldElsewhere(ctx, r.task, items[i]) {
+			unread[i] = true // uncounted, it is news again once the PR status no longer tells of it
 		} else if in != nil && (r.active || r.accepted || r.needsUser) {
 			f, err := s.inboxForeignPRChecked(ctx, r.task, in.Item, in.PRs)
 			foreign[i], unread[i] = f, err != nil
@@ -192,26 +194,21 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 			return
 		}
 		v := t.Supervision
-		active := v != nil && (v.state(t) == "" || v.state(t) == reviewRework) && v.Waits == nil
-		e := taskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
+		active := v != nil && (v.StateOf(t) == "" || v.StateOf(t) == todobook.ReviewRework) && v.Waits == nil
+		e := turns.TaskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
 		e.Prompt = prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: in.Sender,
 			Preview: in.Preview, URL: in.URL, Count: in.Count, Event: e.ID})
 		_, err = s.sendTaskInput(ctx, t, e.Prompt, true, &e, false, nil)
 		if err != nil {
-			_ = s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
-				if cur, ok := events[e.ID]; ok && !cur.Retried {
-					delete(events, e.ID) // the unchanged supervisor fallback owns failed initial delivery
-					return true
-				}
-				return false
-			})
+			// Only an unretried event is abandoned: if a late no-output end already retried it, the resend owns it.
+			_, _ = s.tasks.turns.AbandonInboxEvent(ctx, e.ID)
 			s.logf("task %s: inbox %s not sent to its agent: %v", t.ID, in.Item, err)
 		} else {
 			in.ToAgent = "sent"
 			s.logf("task %s: inbox %s sent to its agent", t.ID, in.Item)
 			// Delivery already recorded the routed feed. A wait before or during the send still needs supervision.
 			if cur, ok := s.todoNow(t.ID); active && ok && taskOpen(cur) {
-				if v := cur.Supervision; v != nil && (v.state(cur) == "" || v.state(cur) == reviewRework) && v.Waits == nil {
+				if v := cur.Supervision; v != nil && (v.StateOf(cur) == "" || v.StateOf(cur) == todobook.ReviewRework) && v.Waits == nil {
 					return
 				}
 			}
@@ -252,8 +249,9 @@ func (s *Service) currentTaskOf(id string) (string, bool) {
 	})
 }
 
-func (s *Service) followContinuations(ctx context.Context, items []*record.InboxItem) {
-	s.inboxLinks().FollowContinuations(ctx, items, s.currentTaskOf, s.store(), s.logf)
+func (s *Service) followContinuations(ctx context.Context, items []ledger.Ref) {
+	writes := s.inboxLinks().FollowContinuations(ctx, items, s.currentTaskOf, s.store(), s.logf)
+	s.inbox.SaveWrites(ctx, writes, "its link to the task that carries on its closed one")
 }
 
 // taskOpen: t is neither done nor cancelled.
@@ -263,7 +261,7 @@ func taskOpen(t Todo) bool { return t.DoneAt == nil && !t.Cancelled() }
 // does not wait for the owner's decision.
 func (s *Service) inboxSignalHolds(t Todo) bool {
 	v := t.Supervision
-	return v != nil && t.DoneAt == nil && v.state(t) != reviewNeedsUser && !s.agentSupervised(t)
+	return v != nil && t.DoneAt == nil && v.StateOf(t) != todobook.ReviewNeedsUser && !s.agentSupervised(t)
 }
 
 func inboxSignal(n inboxlink.News) superviseSignal {

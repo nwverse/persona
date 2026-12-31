@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,11 +46,11 @@ func TestWriteBoundaryStartsKeptEvidence(t *testing.T) {
 		t.Fatalf("the record granted directories: %+v", loaded)
 	}
 	sandboxed := proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce, OSSandbox: true}
-	k := newAssistantKeeper()
-	k.mu.Lock()
-	k.launches.Keep("conv", sandboxed)
-	k.mu.Unlock()
-	k.adopt(after)
+	before := assistantNode(t)
+	residentOf(before, after)
+	before.policy.Keep("conv", sandboxed)
+	before.leaves()
+	after.takeOverAssistants()
 	adopted := after.policy.Launch("conv")
 	if !adopted.Equal(sandboxed) {
 		t.Fatalf("after the hand-over kept %+v, want the connection's own %+v", adopted, sandboxed)
@@ -76,7 +77,7 @@ func TestWriteBoundaryStartsAfterARestart(t *testing.T) {
 	}
 	n.loadWriteBoundaryStarts() // a new Node
 	for _, id := range []string{"conv", "other"} {
-		n.state.put(id, sessionState{Origin: "", OriginKnown: true}) // the main mark lost, as after a reconnect
+		recordtest.Put(n.state, id, recordtest.Row{Origin: "", OriginKnown: true}) // the main mark lost, as after a reconnect
 	}
 	ctx := context.Background()
 	main := modelExecution{IsMain: true}

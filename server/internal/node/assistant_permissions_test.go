@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -67,7 +68,7 @@ func TestAssistantLarkAlwaysRechecksHub(t *testing.T) {
 	n.processes.Register(session, "", testProc(agentexec.ProcessStart{ID: session}))
 	n.setPolicy(olCfg(), time.Now().Add(time.Hour))
 	// A grant cached before the upgrade must not bypass the hub either.
-	n.rememberLarkAlways(session, "POST /conversations/*/messages")
+	n.gateAlways.Remember(session, "POST /conversations/*/messages")
 	allow := true
 	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &allow, Always: true} }
 	ix := proto.Interaction{SessionID: session, ExpiresAt: time.Now().Add(time.Minute)}
@@ -124,16 +125,16 @@ func TestResetAssistantPermissionsWaitsForExit(t *testing.T) {
 			n.processes.Register(session, "", p)
 			go func() { _ = cmd.Wait(); exits(p) }()
 			t.Cleanup(func() { p.Stop() })
-			n.state.put(session, sessionState{Cwd: filepath.Join(n.home, ".persona", "assistant")})
-			n.rememberLarkAlways(session, "POST /messages")
-			n.rememberLarkAlways("other", "POST /messages")
+			recordtest.Put(n.state, session, recordtest.Row{Cwd: filepath.Join(n.home, ".persona", "assistant")})
+			n.gateAlways.Remember(session, "POST /messages")
+			n.gateAlways.Remember("other", "POST /messages")
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			restart, err := n.resetAssistantPermissions(ctx, session)
 			if err != nil || restart || p.Alive() {
 				t.Fatalf("reset returned before exit: restart %v, err %v, alive %v", restart, err, p.Alive())
 			}
-			if n.larkAlways(session, "POST /messages") || !n.larkAlways("other", "POST /messages") {
+			if n.gateAlways.Covers(session, "POST /messages") || !n.gateAlways.Covers("other", "POST /messages") {
 				t.Fatal("reset did not isolate the conversation's cached grants")
 			}
 			n.processes.Forget(session, "", n.processes.Session(session))
@@ -237,7 +238,7 @@ func TestInboxBashOmitsAlwaysKeys(t *testing.T) {
 		fh := withFakeHub(t, n)
 		const session = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		cwd := filepath.Join(t.TempDir(), ".persona", "assistant")
-		n.state.put(session, sessionState{Launcher: "claude", Cwd: cwd, Origin: originInbox, OriginKnown: true})
+		recordtest.Put(n.state, session, recordtest.Row{Launcher: "claude", Cwd: cwd, Origin: originInbox, OriginKnown: true})
 		yes := true
 		fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: &yes} }
 

@@ -111,6 +111,11 @@ type Options struct {
 	Build      update.Build
 	Hub        Host
 	Devices    Devices
+	// KeepsChatTitle is the title policy for the Orca bots' chats (agents.HeldBots); nil keeps every title back.
+	KeepsChatTitle agents.KeepsChatTitle
+	// BlocksAgentSession is the block of a computer's Agent folder rules, for its Orca bots; nil blocks nothing (tests).
+	BlocksAgentSession agents.BlocksSession
+	BlocksAgentFolder  agents.BlocksFolder // the same of a folder alone: a bot that lives there is refused
 	// ManagerID is the manager's id ("" is the built-in one's, the assistant).
 	ManagerID string
 	// HubURL and HubClient are how the manager reaches the hub (its manager.json's hub, and the client that pins the
@@ -371,11 +376,9 @@ type Manager struct {
 	// The lease round's clock (nil: time.Now; tests move it).
 	extensionLeaseNow func() time.Time
 
-	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
-	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
-	purgeMu                sync.Mutex
-	purgeOnce              sync.Once
-	purgeWake              chan struct{}
+	purgeMu   sync.Mutex
+	purgeOnce sync.Once
+	purgeWake chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -750,12 +753,11 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 	// behavior. The production assistant supplies AskPrepared for clarification.
 	r, err := h.opts.Ask(ctx, ix)
 	if err != nil {
-		// The legacy wait never entered Apply. Keep the original error while making
-		// that definite outcome distinguishable from an uncertain Apply failure.
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		// The legacy wait never entered Apply, and the embedder does not report whether a card was shown.
+		return approval.Outcome{CardRegistrationUnknown: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		return approval.Outcome{CardRegistered: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
 		return approval.Outcome{Text: op.Unanswered}, nil
@@ -768,7 +770,7 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 	switch {
 	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(autoIx, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
-		return approval.Outcome{Text: text}, err
+		return approval.Outcome{Text: text, CardRegistered: true}, err
 	case r.UserDenied():
 		text := op.Denied
 		if text == "" {

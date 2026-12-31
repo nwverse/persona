@@ -537,6 +537,8 @@ body {
   background: var(--page);
   color: var(--ink);
   font-family: var(--font-sans);
+  font-size: var(--text-meta);
+  line-height: var(--text-meta--line-height);
   font-synthesis: style;
   line-break: strict;
   font-optical-sizing: auto;
@@ -546,7 +548,6 @@ body {
 }
 
 /* ── Keyframes & Interactive Surfaces ──────────────────── */
-@keyframes shimmer-text{0%{background-position:150%}to{background-position:-50%}}
 /* the band is four labels wide and moves two to the right; its copy, one label wide, moves two back */
 @keyframes chat-shimmer-band{0%{transform:translateX(-87.5%)}to{transform:translateX(-37.5%)}}
 @keyframes chat-shimmer-hold{0%{transform:translateX(350%)}to{transform:translateX(150%)}}
@@ -559,7 +560,6 @@ body {
    animationiteration event, and the page a style recalc, every cycle; at 100 turns that is once a minute or so, not every
    turn. --busy-cycles tells the reduced-motion rule below how many turns one cycle is. */
 @keyframes spin-long{to{transform:rotate(100turn)}}
-@keyframes orbit-dash-long{to{stroke-dashoffset:-10000}}
 @property --busy-cycles { syntax: "<number>"; inherits: false; initial-value: 1; }
 @keyframes indeterminate{0%{transform:translateX(-100%)}to{transform:translateX(300%)}}
 @keyframes pixel-on{0%,to{opacity:.15}18%,42%{opacity:1}62%{opacity:.15}}
@@ -1140,6 +1140,9 @@ body {
 [data-conv-indent="dot"] .sidebar-direction-children { padding-inline-start: calc(var(--sidebar-disclosure) + --spacing(2)); }
 [data-conv-indent="dot"] .sidebar-conversation-children::before,
 [data-conv-indent="dot"] .sidebar-direction-children::before { inset-inline-start: calc(8px - var(--sidebar-disclosure) / 2); }
+/* When core/navigation.conversation-direction-todo-tree restores the pre-#45605 to-do tree, let TreeBranch own its own indent without a duplicate vertical guide. */
+.sidebar-direction-children:has(> [data-direction-todo-tree]) { padding-inline-start: 0; }
+.sidebar-direction-children:has(> [data-direction-todo-tree])::before { display: none; }
 /* The sidebar's top-level headings (#10637): Pages, Persona chats, Personal Agents and Agents each take a box this tall,
    whatever they carry beside their title, so they stand evenly apart, folded or not (iOS's SidebarHeadingBox, #10561).
    24px is the tallest control a heading carries, the Agents title row's fold-all button (`size-6`); a touch screen's 44
@@ -1211,12 +1214,11 @@ body {
     animation: chat-shimmer-hold 2.2s linear infinite;
   }
   .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
-    background-size: 220% 100%;
-    animation: shimmer-text 1.5s linear infinite;
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 85%);
+    animation: indeterminate 1.5s linear infinite;
   }
   .dark .attachment-shimmer {
-    background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 78%);
+    background: linear-gradient(105deg, transparent 15%, color-mix(in srgb, var(--ink) 14%, transparent) 50%, transparent 85%);
   }
   .attachment-progress-fill {
     width: 34%;
@@ -1738,7 +1740,7 @@ a.path-link { text-decoration-color: transparent; }
   @media (pointer: coarse) { --tool-gap-max: 8px; }
   @container composer (width >= 420px) { --tool-words: 56px; }
   .touch-hit::before { inset-inline: min(0px, max(50% - 22px, 1px - var(--tool-gap))); }
-  &:not([data-dictating]):has(> :nth-child(10)) {
+  &:not([data-dictating]):has(> :nth-child(9)):where(:has(> :nth-child(10), > [data-ui-placement="core/composer.quota-ring"])) {
     --tools: 8;
     .touch-hit::before { inset-inline: calc(var(--tool-gap) / -2); }
     [data-ui-placement="core/composer.model"] { min-width: 0; }
@@ -1755,8 +1757,18 @@ a.path-link { text-decoration-color: transparent; }
       [data-ui-placement="core/composer.model"] > :last-child > * { height: 100%; align-items: center; }
       [data-ui-placement="core/composer.model"] [data-pill-engine] { order: -1; }
     }
+    @container composer (width < 297px) { [data-ui-placement="core/composer.model"] { padding-inline: 0; } }
   }
   &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
+  /* The quota ring gives way first (ComposerQuotaRing.tsx wraps its words away), and leaves a row that has no room for
+     one button more: Stop and Send stay in reach. */
+  @container composer (width < 297px) { &:has(> :nth-child(11)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 328px) { &:has(> :nth-child(12)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 359px) { &:has(> :nth-child(13)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 390px) { &:has(> :nth-child(14)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  @container composer (width < 421px) { &:has(> :nth-child(15)) > [data-ui-placement="core/composer.quota-ring"] { display: none; } }
+  /* Send's area for a finger then ends with the row. */
+  &:not([data-dictating]):has(> :nth-child(9)):has(> [data-ui-placement="core/composer.quota-ring"]) > :last-child::before { inset-inline-end: 0; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up
    through the 6 px gap above a row of tiles (no further) and right as far as touch-hit reaches, and only --hit-in-x /
@@ -1883,12 +1895,21 @@ select:not([multiple], [size], .appearance-none) {
 .status-mark.sidebar-persona-orbit[data-orbit-shape="tile"] {
   --mark-spin-size: var(--sidebar-tile-orbit, 24px);
   inset: calc((100% - var(--mark-spin-size)) / 2);
+  border-radius: calc(var(--mark-spin-size) / 4 + 1px);
+  padding: 1.5px;
+  overflow: hidden;
   will-change: auto;
   animation: none;
+  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask-composite: exclude;
 }
 .sidebar-tile-orbit-track {
+  position: absolute;
+  inset: -50%;
+  background: conic-gradient(transparent 255deg, currentColor 260deg 355deg, transparent);
+  will-change: transform;
   --busy-cycles: 100;
-  animation: orbit-dash-long calc(var(--mark-spin-dur) * 100) linear infinite;
+  animation: spin-long calc(var(--mark-spin-dur) * 100) linear infinite;
 }
 /* Under reduced motion the arc carries .busy-motion (lib/busy-motion.ts): it turns at 2.4s instead of freezing. */
 /* A folded group's tally: the mark, then a monospace count (ui/StatusMark.tsx StateTally). */

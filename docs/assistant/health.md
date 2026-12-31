@@ -75,8 +75,9 @@ See [App Intents](../apple/intents.md) for the action and receipt behavior.
 
 ## Ongoing Health conversation
 
-In Web Settings › Labs, **Ongoing Health conversation** is off until you turn it on. It is
-for people who want Tell Health and automatic workout reports in one place over time.
+Open Health and use **Ongoing health conversation** in its **Settings** section to keep Tell Health
+and automatic workout reports in one place over time. The first visit imports the former choice
+for existing users. The default on the Stable channel is off.
 The setting applies to the default assistant, so Tell Health and workout reports from any
 device go to the same Health conversation. Web also opens that conversation when you enter
 Health. A conversation link, the history picker, and **New Chat** still open the chat or
@@ -104,7 +105,7 @@ With a separate directory, Claude Code's per-directory auto memory, CLAUDE.md an
 
 | What ChatGPT Health does | What Persona v1 does | Later |
 | --- | --- | --- |
-| A separate Health entry in the sidebar (desktop) / menu (phone), opening an independent space ([1]) | A separate **Health** entry in the web sidebar, `/health`; **Health** in the iOS, Mac and Android assistant sidebar | Android: the rest of the Health home (memory, reports, sources) |
+| A separate Health entry in the sidebar (desktop) / menu (phone), opening an independent space ([1]) | **Health** in Web's **All chats** list (the writable space while the hub serves `module.health`; stored history opens the read-only archive otherwise); **Health** in the iOS, Mac and Android assistant sidebar | Android: the rest of the Health home (memory, reports, sources) |
 | Health home: recent data and trends, synced records, suggested questions, past health chats, connected accounts ([2]) | Health home: Today with water and protein, Activity rings on iPhone, trends on iPhone and iPad with Apple Health data, data sources, suggested questions, past health chats and health memory | More connected data sources |
 | Health memory is stored separately and does not flow back into regular chats; users can view and delete it ([3]) | The Health space has its own directory and its auto memory belongs only to it; viewable and deletable on the web; the main chat's tools cannot see health chats | Give the Health space only health-related tools |
 | Talking about health in a regular chat suggests moving to Health ([4]) | Not done | Suggest "Continue in Health" when the main chat touches on health |
@@ -125,9 +126,12 @@ Sources:
   When the hub asks node to prepare the directory (`assistant.prepare`), the relative path it passes is `.persona/health`.
   `identity.HealthDir`, `identity.SpaceHealth`, `identity.SpaceOf` are in `server/internal/identity/paths.go`; `IsAssistantDir` also holds for the health directory,
   so health chats, like assistant chats, are "assistant chats" (`assistant: true`) and use the same tools, authorization and questions.
-- **CLAUDE.md**: the Health space has its own `server/internal/prompts/assistant/health_claude_md.md` (golden: `server/internal/assistant/testdata/prompts/health_claude_md.without_module.golden`):
+- **CLAUDE.md**: the Health space has its own `server/internal/prompts/assistant/health_claude_md.md`:
   talk only about health; read system data with `phone_health_summary` and shared medications with `phone_medications` (read only); log Persona water and protein with `health_intake`, and other data such as weight and sleep with `phone_health_write_sample` (confirmed on the phone); do not write to the knowledge base or send health content to other chats; when the user wants to share with someone (doctor, coach, family), help send it, with the send confirmed on the phone;
   no diagnosis, no prescribing; on danger signs, tell the user to seek medical care first; when discussing numbers, attach a `persona-view` chart by default ("Charts" below). Like the main assistant's, it comes in two forms: the full one, and a views-guide variant (`views_guide_md`) that refers to the managed `persona-views` skill instead of the inline example; the node uses the variant only once that skill is ready in the health directory (`assistantskills.ViewsGuideReady`) and the full one otherwise. Connector and plugin skills are installed the same way as in the assistant directory, but the instructions plugins give the assistant (`plugins.Instructions`) are not added to the health CLAUDE.md: those were written for the main chat's work scenarios, and v1 deliberately leaves them out.
+  For the expected output in each language, see the golden tests for the
+  [full prompt](../../server/internal/assistant/health_test.go#L116) and the
+  [views-guide variant](../../server/internal/prompts/health_views_test.go#L54).
 - **Memory**: Claude Code's auto memory is per working directory (`~/.claude/projects/<encoded dir>/memory/`). Only health chats read and write the health directory's memory; it is not in the main chat's context, and vice versa.
 - **Files** (#3282): the main chat's Claude can read files on the computer with Read / Bash; separate directories do not mean unreadable. So the main chat (not the Health space's assistant chat) starts with deny rules:
   Read and Edit may not touch the health directory or its Claude project directory (memory, transcripts), `server/internal/node/healthdeny.go`; the CLI gets them via `--disallowedTools`. This includes project directories in temporary Claude config roots that session discovery has retired as expired: root expiry must not make prior health transcripts or memory readable. The same rules cover the track directories the manager names on `assistant.prepare` (`deny_dirs`, capability `deny_dirs_v1`, #13177).
@@ -283,15 +287,17 @@ the strength workout report and its plan stay in that chat. Saying that strength
 to review the last session and prepare a plan draft for confirmation. Only these two entry points select the
 training chat; an ordinary Health conversation does not become it. The target is always Health, even if extra
 request fields name a different space or chat. A gone, deleted or invalid chat is replaced. An offline computer waits
-in receipt order; the original sentence stays in storage until delivery is confirmed. Each sentence's failed attempts
-are at least 30 seconds apart, even when a new receipt wakes the worker; later sentences wait behind it.
+in receipt order without using an attempt. Each sentence's failed attempts are at least 30 seconds apart, even when a
+new receipt wakes the worker; later sentences wait behind it.
 
-Before continuing a chat, the sentence's destination is saved. An uncertain continuation retries only that original
-computer and chat with the same once-only key, even if the training-chat pointer changes, a lookup fails or the
-manager restarts. Only a definite refusal before delivery, including a deleted chat, permits a new Health chat.
-The hub's lookup does not expose whether the current connection's session list is complete. A transient lookup
-failure before a sentence is bound to a chat can therefore replace the pointer and split one day's training across
-chats; it does not redirect a sentence already bound for continuation.
+The Health extension keeps the sentences and their order; the manager chooses the chat and sends. Before anything goes
+out the manager records the sentence's key and its chat in its send ledger, so a lost answer, a changed training chat or
+a restart never sends a sentence twice. When it cannot tell whether a sentence went out, it is only looked up again.
+Only a definite refusal, including a deleted chat, permits a new Health chat.
+
+Delivery is not execution. When the node reports the turn that ran the sentence ended, the manager sends the extension
+its execution receipt (the turn and conversation); a sentence that was only accepted stays delivered. Repeated receipts
+are idempotent and never move a received sentence to executed.
 
 The day uses the owner's time zone. Sentences use receipt time; reports use workout start time. A workout begun
 at 23:30 and reported at 00:40 continues the previous day's chat unless a sentence after midnight has already opened
@@ -301,13 +307,11 @@ Only the latest day's chat pointer is retained; late older reports cannot take i
 sentences and reports can start separate chats. Shortcuts actions and automation setup are client features.
 
 Replies use the Health space's fixed notification text, even when answered quickly. After 24 hours or five failed
-attempts, a fixed notification says delivery could not be confirmed; at most one notice is sent per worker round for
-newly failed sentences. It includes no sentence content and the stored originals are retained. Claude Code starts
-can reuse a reserved conversation ID after a restart. Other launchers may choose their own IDs: a reported uncertain
-start is abandoned, but a manager restart after the chat starts and before delivery is recorded can repeat the sentence
-once. Tell Health and the `health_tell` capability are available only while the Health data module is present and
-enabled; without it the route is absent, but stored receipts and conversations stay readable. The strength report and
-plan guidance require the module and an added strength item.
+attempts a sentence is marked failed on the extension's Tell page with its original words; there is no notification for
+it, so it is seen only there. When the words may have arrived after all, the page says that delivery is not confirmed
+instead of that they were not delivered. Sentences an older extension version left waiting are not sent by themselves: the owner can send them one by one from
+that page during the first 24 hours. Tell Health and the `health_tell` capability are available only while a claimed
+Health extension is enabled; without it the route is absent, but stored conversations stay readable.
 
 For the exact protocol, see the "Assistant" table in `docs/protocol/protocol.md`.
 
@@ -360,7 +364,7 @@ In the health space the decision always depends on the chat's space (the trusted
 | `agent_send` / `agent_start` | Confirmed on the phone every time. `agent_send` accepts targets in the conversation’s own space. The card explains that the Agent keeps its copy after the health chat is deleted | `assistant/outboundonce` `Gate` |
 | `task_plan` | Never starts automatically; always waits for the user to tap start on the plan card | `assistant/tasks.go` |
 | `mail_send` and connector write operations | Confirmed on the phone every time; gate allow rules do not let it through (deny still rejects) | `connector.ConfirmEach`, `callConnector` in `extmgr/connectors.go` |
-| Lark write operations (lark-cli, command gate) | Confirmed on the phone every time; allow rules do not let it through, and there is no **Always Allow in Session**; reads work as usual (deny still rejects). Both entrances hold it: the gated command (`larkCheck`) and the node's gate proxy, which a script can call without the command: a health process's proxy address lets a write through only with the one-time grant `larkCheck` leaves once the phone confirmed it. Both decide the space from a record made when the conversation's process is started, not from the directory a command runs in (a `cd` moves it); a hook directory that is itself a health space counts too, so a mix-up can only ask more | `node/larkgate.go` `larkCheck`, `node/gateproxy.go` `ServeHTTP` |
+| Lark write operations (lark-cli, command gate) | Confirmed on the phone every time; allow rules do not let it through, and there is no **Always Allow in Session**; reads work as usual (deny still rejects). Both entrances hold it: the gated command (`larkCheck`) and the node's gate proxy, which a script can call without the command: a health process's proxy address lets a write through only with the one-time grant `larkCheck` leaves once the phone confirmed it. Both decide the space from a record made when the conversation's process is started, not from the directory a command runs in (a `cd` moves it); a hook directory that is itself a health space counts too, so a mix-up can only ask more | `node/larkgate.go` `larkCheck`, `node/larkgate/gate_proxy.go` `ServeHTTP` |
 
 The health CLAUDE.md directs the model to use `notify_user` for notices. Both notification tools use the existing Health title and generic message in English, Simplified Chinese or Japanese.
 Explicit reminders created with `phone_reminders_create` keep the user-requested text and require confirmation on the phone. Memory and chats within the same space need no confirmation.
@@ -382,7 +386,7 @@ Known limit: a gate proxy address does not know who calls it. A process in a hea
 ## Entering Health (#4329)
 
 The original rule from #4329 (implemented in #4385) resumed the latest health chat when one existed, falling back to the home when there was no history.
-#13273 changes the entry to open the **Health home** directly. Apple, Android, and Web open the home with past chats one tap away.
+#13273 changes the entry to open the **Health home** directly. Apple and Android open the overview with past chats one tap away. On Web, Health is reached from **All chats**; the writable space is available while the hub advertises `module.health` (the claimed official Health extension), and stored data stays in the read-only archive otherwise.
 
 - **Health overview**: opens the home whether or not there are previous chats. Its **Health Chats** list keeps open (not archived) chats newest first by last activity (`updated_at`), and tapping a row opens that chat.
   The list is `GET /api/v1/assistant?space=health`; pushed sessions carry `space: "health"`.
@@ -391,7 +395,7 @@ The original rule from #4329 (implemented in #4385) resumed the latest health ch
 
 | Client | Where |
 | --- | --- |
-| Web | The legacy built-in Web Health module (`modules/health/Health.tsx`) and its browser-local layout trial were retired (#41609). `/health`, `/health/new`, `/tracks/health`, and `/tracks/health/new` route through `web/src/lib/router.ts` and `web/src/lib/health-archive.ts` to `Space` (`web/src/views/spaces/Space.tsx`). When the hub advertises `module.health`, `/health` and `/health/new` open the writable Health space home (composer starts a new conversation with `POST /assistant/conversations?space=health` and `space: "health"` and enters `/tracks/health/<id>`), and `/health/<id>` / `/tracks/health/<id>` open the writable `ChatView` with **New chat** returning to `/tracks/health/new`. Without `module.health`, the same `/health…` and `/tracks/health…` addresses open the default-panel read-only archive (`Space` + `HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` and `ReadOnlyChatView`) for existing conversations, reports and memory. Tests: `web/src/views/spaces/HealthReadOnly.test.tsx`, `web/src/lib/router.health-archive.test.ts`, `web/src/views/PersonaAssistant.health-archive.test.tsx` (`web/src/views/spaces/entry.test.ts` covers generic `spaceEntry`). |
+| Web | The legacy built-in Web Health module (`modules/health/Health.tsx`) and its browser-local layout trial were retired (#41609); there is no dedicated Web sidebar entry. **Health** appears in **All chats** (`/history`). While the hub advertises `module.health` it is always shown (even with no conversations) and opens the writable space home `/tracks/health/new` (alias `/health/new`); the composer starts a conversation with `POST /assistant/conversations?space=health` and navigates to `/tracks/health/<id>`. Otherwise the row appears only with stored conversations, marked **View only**, and the same addresses open the default-panel read-only archive (`Space` + `HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` and `ReadOnlyChatView`) for conversations, reports and memory. `/health/<id>` and `/tracks/health/<id>` both preserve a message link's `?at=`. The flag is read from the hub hello/selected manager and switches the entry, space and route live without reload; the retired module's `persona.modules.off` browser switch is ignored. Tests: `web/src/views/spaces/HealthReadOnly.test.tsx`, `web/src/views/spaces/HealthReadOnly.files.test.tsx`, `web/src/lib/router.health-archive.test.ts`, `web/src/views/PersonaAssistant.health-archive.test.tsx`, `web/src/views/StarredMessages.route.test.ts` (`web/src/views/spaces/entry.test.ts` covers generic `spaceEntry`). |
 | iOS (iPhone and iPad) | the sidebar's **Health** opens the home, with all open health conversations listed newest first. `AssistantView.enterHealth()` synchronously returns to the root and presents the home; the embedded Sidebar layout selects Health as its page root. Entry does not wait for the conversation list. **New Chat** in a health conversation still returns to the home (`HealthModel.newOpensHealth`); the first message in its composer starts a new health conversation. `-openAssistantPage health` / `-openShellPage health` still open the home. Tests: `HealthModelTests`, `HealthEntryUITests`, the Health upload case in `TreeSwapFoldTests` |
 | Android | the assistant sidebar's **Health** opens the home immediately (`AssistantScreen.openHealth`); `HealthEntry.history` keeps its chat list ordered. See "Android entry point" below |
 
@@ -511,8 +515,8 @@ hub's database only. The built-in Health archive remains read-only after the cla
 
 ### How a claim moves the data
 
-The Manager reads the frozen tables in pages of about 4 MiB (`db.WalkHealthLegacy`) and the installed package converts
-one page at a time in its isolated process, so the size of a history is not bounded by a protocol frame. A page stands
+The Manager reads the frozen tables into pages of about 4 MiB (`db.ReadHealthLegacyPages`), checks the digest and ends
+the transaction. Then the installed package converts one page at a time in its isolated process, so the size of a history is not bounded by a protocol frame. A page stands
 on its own: it repeats the sources, devices or sets its rows refer to, and the Manager keeps one copy of a record that
 several pages produce. A workout report that does not fit one record is stored in `devices_workout_parts`, as an
 uploaded report is, after insignificant spaces and HTML escapes are taken out. One that is still over the 1 MiB the
@@ -541,6 +545,31 @@ Going on needs the confirmed installation, unchanged. An undo does not: switchin
 replacing its package does not stand in its way. It needs proof that the records are its own: the writer lease, the frozen
 epoch, the migration id, the storage space of that installation, no ordinary write, and the count and digest of what was
 imported. An extension that was removed during a freeze under an older release is not restored by itself.
+
+Once a storage space is frozen, or has been part of any takeover, even an undone one, it takes no ordinary write until a
+claim (`checkHealthMigrationWriteFenceTx` in `server/internal/db/health_migration.go`). A program writes there when it
+starts. One that was running before the freeze goes on, drained. One that is started again during the freeze, or after an
+undo, fails and is given up on after a few tries. So a committed claim turns the module's switch on and then starts the
+program once. The request whose transaction moved the ownership does that. Another request that finishes the same
+takeover succeeds and starts nothing, and one that fails starts nothing.
+
+The answer is a success as soon as the owner has changed. The ownership is read back once, also when the caller has gone,
+and only one that does not match is an error. What is left to know about the program is told in `guidance`, which the
+claim, its resume and the undo all carry. While the extension is switched off its page shows no takeover section, so the
+notice of the finished step says it.
+
+When the claimed extension was installed again, the page asks to reconnect the records first and leaves that guidance out,
+as a program without its records cannot work. Reconnecting forgets it: the restore starts the program itself.
+
+| `guidance` code | Meaning |
+| --- | --- |
+| `extension_starting` | not up yet when the wait of 45 seconds ended |
+| `extension_start_failed` | did not start, or did not take up its work after an undo; restart it on its page |
+| `extension_off` | the extension or its module is switched off |
+| `restore_legacy_module` | undone; the official package records nothing until a claim |
+
+An undo starts nothing and only tells a program that runs to go on. A development package, built locally and from no market,
+works without a claim, so `restore_legacy_module` is not said of it.
 
 ## Water and protein
 
@@ -750,13 +779,14 @@ Details, anchors and platform differences: `docs/apple/phone-tools.md`, "Every h
 
 ## Web entry point
 
-The legacy built-in Web Health module (`modules/health/Health.tsx`) and its browser-local **Health chat and dashboard** Labs trial (#30935) were retired (#41609).
+The legacy built-in Web Health module (`modules/health/Health.tsx`) and its browser-local **Health chat and dashboard** Labs trial (#30935) were retired (#41609); Web has no dedicated Health sidebar entry. The standalone Health extension (`extensions/health`) is installed and claimed, and the hub advertises `module.health`.
 
-- **Extension entry**: when the standalone Health extension (`extensions/health`) is installed and claimed, the hub advertises `module.health`, and the extension contributes the sidebar **Health** page (`nav_page` `home`).
+- **All chats entry**: `HealthArchiveLink` (`web/src/views/spaces/HealthArchiveLink.tsx`) in **All chats** (`/history`) follows the hub flag. With `module.health` served it is always shown (even with no conversations) and opens the writable space; without it, the row appears only when stored Health conversations exist and is marked **View only**, opening the read-only archive.
 - **Health space routes**: `/health`, `/health/new`, `/tracks/health`, and `/tracks/health/new` route via `web/src/lib/router.ts` and `web/src/lib/health-archive.ts` to `Space` (`web/src/views/spaces/Space.tsx`).
-  - When `module.health` is advertised, `Space` opens the writable Health home with a composer, recent Health conversations, and default categories. Sending the first message calls `POST /assistant/conversations?space=health` with `space: "health"` and navigates to `/tracks/health/<id>`. `/health/<id>` and `/tracks/health/<id>` open the writable `ChatView` (preserving `?at=` on `/health/<id>`), with history and **New chat** returning to `/tracks/health/new`.
-  - When `module.health` is not advertised, the same `/health…` and `/tracks/health…` addresses open the permanent Core read-only archive in `Space` (`HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` for stored checkup reports and Health memory, `ReadOnlyChatView` for stored transcripts, and `HealthArchiveLink` in All chats).
-- **Labs**: in Web Settings › Labs, **Ongoing Health conversation** (`web/src/lib/labs-health-main-chat.ts`) is gated on `module.health` (see "Ongoing Health conversation" above). Health chats stay out of the main chat's history list.
+  - When `module.health` is advertised, `Space` opens the writable Health home with a composer, recent Health conversations, and default categories. Sending the first message calls `POST /assistant/conversations?space=health` with `space: "health"` and navigates to `/tracks/health/<id>`. `/health/<id>` and `/tracks/health/<id>` open the writable `ChatView`; both aliases preserve a message link's `?at=`, and history and **New chat** return to `/tracks/health/new`.
+  - When `module.health` is not advertised, the same `/health…` and `/tracks/health…` addresses open the permanent Core read-only archive in `Space` (`HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` for stored checkup reports and Health memory, and `ReadOnlyChatView` for stored transcripts).
+- **Live flag and stale switch**: the entry, space and route subscribe to the hub hello and the selected manager's module list, so changing `module.health` switches the UI without a reload. The retired Web module's browser switch `persona.modules.off` is not read for Health; a leftover value cannot lock the space read-only.
+- **Chat history**: Health chats stay out of the main chat's history list.
 
 
 Verification image removed; see the associated PR.
@@ -966,11 +996,18 @@ The device atomically stores its HealthKit cursor with a bounded upload outbox.
 Failed uploads are retried on the next foreground visit, except a report the hub
 rejects as invalid (HTTP 400, 413 or 422): the same data gets the same answer, so
 the device drops it and keeps going, and Settings → Health says some workouts were
-skipped. Without that, one bad report would hold back every later workout. The hub
+skipped. Without that, one bad report would hold back every later workout. Only a report
+that arrived whole and is wrong, or is too large, is rejected; a broken-off upload or
+trouble of the server's own is 503. The hub
 accepts end times up to a day past its own clock, so ordinary clock drift between
-the phone and the hub is never a rejection. The assistant stores a
-workout UUID receipt in PostgreSQL so retries, restarts, and deletion of an old task
-do not recreate it. Turning the switch off clears the local pending uploads; already
+the phone and the hub is never a rejection. The Health
+extension keeps a receipt for each workout UUID, and the manager records the workout
+before its report task may be deleted or cleaned up, so retries, restarts and deletion
+do not recreate it even when the extension's receipt was lost. While that record cannot
+be written, or Health is being handed over, the task stays. A task the owner moved out of
+Health or switched off still counts as the workout's and is left as it is. A manager from this version
+on needs an extension that asks for the task itself; an older one answers 503 without
+keeping anything, and the phone sends the report again after the extension is updated. Turning the switch off clears the local pending uploads; already
 accepted reports may still complete. Re-enabling starts a new consent window.
 
 ## Offline daily summary cache

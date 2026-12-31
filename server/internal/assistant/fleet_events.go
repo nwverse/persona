@@ -99,7 +99,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		}
 		return false // the hub gets the list as the apps do (fleet.sessions)
 	case nodeproto.EventSessionTurn: // which message a turn runs: its third-party mark is that turn's (autonomy/taint)
-		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params)
+		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params, s.healthTell())
 		return false
 	case "sessions.revs":
 		s.syncPlanInteractions(machine)
@@ -157,7 +157,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
 		cur, exists := s.todoNow(origin.ID)
-		p := cur.Supervision.parking()
+		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
 			matched = matched || changed
@@ -355,7 +355,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		t, ok := s.todos.activeTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":
@@ -497,7 +497,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case nodeproto.DeliveryConfirmed:
 		return s.fleet.batchDelivery.Confirmed(machine, params), true, nil
-	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/gateproxy.go)
+	case proto.MethodLarkSent: // a write the gate proxy forwarded and the API took (node/larkgate/gate_proxy.go)
 		if s.ext == nil {
 			return nil, true, errors.New("lark.sent: no extensions, there is no ledger")
 		}
@@ -578,6 +578,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		listCtx, listed, side := s.toolListingSource(ctx, machine, session, p.Assistant && !guest)
 		effectiveAssistant := p.Assistant && s.assistantDiscovery(listCtx, machine, listed)
 		compact := p.WithSOTASurface && effectiveAssistant && !guest && !side && s.sotaToolSurfaceOn(ctx)
+		var workerTask Todo
+		if !effectiveAssistant && !guest && session != "" {
+			if task, ok := s.taskOf(ctx, s.canonical(machine), session); ok {
+				workerTask, folding = task, folding || (task.Supervision != nil && task.Supervision.Supervisor != "")
+			}
+		}
 		var scene toolfold.Scene
 		if compact || folding && full {
 			scene = s.toolFoldingScene(listCtx, machine, listed, effectiveAssistant, guest, tools)
@@ -587,18 +593,16 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		} else if compact && scene == toolfold.SceneMain {
 			s.fleet.telemetry.ApplyMainSurface(ctx, out, visibility, session, s.toolLanguage(ctx), p.SOTAClient, s.capabilitySensitivity())
 		} else if full {
-			// Legacy path defers only an assistant non-guest; with tool_folding on toolfold decides per Scene (Agents too).
+			// Legacy path defers only an assistant non-guest; with tool_folding on (or supervised task workers) toolfold decides per Scene.
 			deferring := effectiveAssistant && !guest
 			if folding {
-				marked, folded := s.withToolFolding(listCtx, listed, scene, tools, deferring)
+				marked, folded := s.withToolFolding(listCtx, machine, listed, scene, tools, deferring)
 				out["tools"] = marked
 				if folded {
 					out["folding"] = true
 					if !effectiveAssistant && !guest && session != "" {
-						mid := s.canonical(machine)
-						task, _ := s.taskOf(ctx, mid, session)
-						if policy := s.todoPolicy(ctx, task); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
-							out["read_hints"] = readAccess(s).Hints(ctx, mid, session, tools, visibility)
+						if policy := s.todoPolicy(ctx, workerTask); !policy.HidesFromExtensions() && !policy.DeniesMainRead() {
+							out["read_hints"] = readAccess(s).Hints(ctx, s.canonical(machine), session, tools, visibility)
 						}
 					}
 				}

@@ -137,11 +137,7 @@ func TestAssistantRunnerGateCredentialsStayInNode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer prepared.Close()
-	gp := n.gates()
-	gp.mu.Lock()
-	local := gp.ln.Addr().String()
-	gp.mu.Unlock()
-	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, local)
+	env = nodeassistant.RunnerGateEnv(env, prepared.Endpoints().GateBase, n.gates().Addr())
 	base, _ := envOf(env, "EXAMPLE_BASE")
 	if code, _ := send(t, "GET", base+"/api/v1/me", ""); code != 200 {
 		t.Fatalf("forwarded gate status %d", code)
@@ -192,7 +188,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cwd := t.TempDir()
-	id, err := f.n.assistantSend(ctx, "", cwd, launcher, "initial turn", nil, "", "", e)
+	id, err := f.n.admitAssistant(ctx, assistantMessage{cwd: cwd, launcher: launcher, text: "initial turn"}, e)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -203,7 +199,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	}
 	path := filepath.Join(cwd, id+".jsonl")
 	writeFile(t, path, `{"type":"user","message":{"role":"user","content":"initial turn"}}`+"\n")
-	f.n.setPath(id, path)
+	f.n.localTranscripts.Paths().SetNow(id, path)
 
 	for i := range 2 {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cacheBase(first)+"/v1/messages", strings.NewReader(cacheFixtureBody))
@@ -222,7 +218,7 @@ func TestAssistantRunnerCacheWarmTripPropagatesAndBypasses(t *testing.T) {
 	}
 	cliWait(t, "runner cache trip propagates to node", first.CacheWarmTripped)
 
-	if _, err := f.n.assistantSend(ctx, id, cwd, launcher, "continue directly", nil, "", "", e); err != nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: launcher, text: "continue directly"}, e); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)

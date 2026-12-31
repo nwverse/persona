@@ -4,6 +4,7 @@ import { Component, createContext, Fragment, Suspense, useCallback, useContext, 
 import ReactMarkdown, { type Components } from "react-markdown";
 import { cardOffer, offersHandBack } from "../../lib/card-actions";
 import { api, ApiError, enc } from "../../lib/api";
+import { canonicalAskRound } from "../../lib/ask-round";
 import { answerCard, interruptCardAnswer, usePendingLine, type AnswerFrom } from "../../lib/card-answer";
 import { isCommandPrompt } from "../../lib/command-prompt";
 import { cardKeyAction, focusComposer } from "../../lib/card-keys";
@@ -27,7 +28,7 @@ import type { Interaction, ScreenDialog } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
 import { answerBlock, cardToRead, handsBackOnly, isNativeAsyncQuestion } from "../../lib/answer-target";
-import { safeWebURL, sessionCan } from "../../lib/format";
+import { cardChatName, safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
 import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -49,7 +50,7 @@ import { cardLine } from "./dock";
 import { ANSWERED_LIST_MAX, cardFold, nextWaiting, showsAnswered } from "./dock-cards";
 import { scrollBox, useCardCut, useFitsAboveRow } from "./card-cut";
 import { FoldRow } from "./FoldRow";
-import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
+import { answeredShown, answeredTally, keepPlaces, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
 import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
@@ -72,7 +73,7 @@ import { isChunkError } from "../PageBoundary";
 import { OverlayBoundary } from "../LazyOverlay";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
-import { readQuestionCardDraft, writeQuestionCardDraft } from "../../lib/card-drafts";
+import { readQuestionCardDraft, writeQuestionCardDraft, type TodoAskDraftBinding } from "../../lib/card-drafts";
 import { isConversationReplyCard } from "../../lib/conversation-reply-card";
 import { ApprovalHostChat } from "./chat-context";
 import { DecisionCardContext, editorVersion, useDecisionEditor } from "./decision-card";
@@ -506,6 +507,8 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
 }
 
 const SessionReviewCard = lazyPage(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
+/** Where the answer goes when the bot's chat that asked is closed (#50239): loads with such a card. */
+const BotAnswerPlace = lazyPage(() => import("./BotAnswerPlace").then((m) => m.BotAnswerPlace));
 
 /** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing; web
  *  addresses outside them are links (card-links.tsx), as the chat links none inside code. */
@@ -708,20 +711,24 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   );
 }
 
-export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
+export function QuestionCard({ ix, canApprove, onAnswer, todoAsk, persistDraft = true }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean>; todoAsk?: TodoAskDraftBinding; persistDraft?: boolean }) {
   const ime = useComposition();
   const qs = ix.questions ?? [];
   const localOnly = ix.tool_name === "persona_triage" && !canApprove;
   const decision = useContext(DecisionCardContext);
   const cardKey = decisionKey(ix);
   const draftKey = decision && cardKey;
-  const version = `${ix.created_at ?? ""}\0${JSON.stringify(qs)}`;
+  const todoAskId = todoAsk?.todoId;
+  const todoAskRound = todoAsk?.round;
+  const canonicalRound = todoAskRound ? canonicalAskRound(todoAskRound) : undefined;
+  const version = `${canonicalRound ?? ix.created_at ?? ""}\0${JSON.stringify(qs)}`;
+  const scopeCardKey = todoAskId && canonicalRound ? `${ix.manager ?? ""}\0${todoAskId}:${canonicalRound}` : cardKey;
   const readInitial = () => {
     const pagerDraft = draftKey ? decision?.drafts.get(draftKey) : undefined;
     if (pagerDraft?.version === version) return pagerDraft;
-    return readQuestionCardDraft(ix, version);
+    return readQuestionCardDraft(ix, version, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
   };
-  const [scope, setScope] = useState(() => `${cardKey}\0${version}`);
+  const [scope, setScope] = useState(() => `${scopeCardKey}\0${version}`);
   const initialDraft = readInitial();
   const [qi, setQi] = useState(() => {
     const page = initialDraft?.page ?? 0;
@@ -732,7 +739,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   const [busy, setBusy] = useState(false);
   const [skipError, setSkipError] = useState<string>();
   const submitting = useRef(false);
-  const nextScope = `${cardKey}\0${version}`;
+  const nextScope = `${scopeCardKey}\0${version}`;
   if (scope !== nextScope) {
     const nextDraft = readInitial();
     const nextPage = nextDraft?.page ?? 0;
@@ -748,10 +755,14 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
   const slide = useRef<number | undefined>(undefined);
   const drafts = decision?.drafts;
   useLayoutEffect(() => {
+    if (!persistDraft) {
+      if (draftKey) drafts?.delete(draftKey);
+      return;
+    }
     const snapshot = { version, page: qi, picks: picked, custom };
     if (draftKey) drafts?.set(draftKey, snapshot);
-    writeQuestionCardDraft(ix, snapshot);
-  }, [drafts, draftKey, ix, version, qi, picked, custom]);
+    writeQuestionCardDraft(ix, snapshot, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
+  }, [drafts, draftKey, ix, version, qi, picked, custom, todoAskId, todoAskRound, persistDraft]);
   const clearSlide = () => clearTimeout(slide.current);
   useEffect(() => () => clearTimeout(slide.current), [ix.id]);
   const goTo = (next: number | ((i: number) => number)) => {
@@ -851,7 +862,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       const ok = onAnswer ? await onAnswer(answers) : await resolve(ix, { answers });
       if (ok) {
         if (draftKey) drafts?.delete(draftKey);
-        writeQuestionCardDraft(ix, undefined);
+        writeQuestionCardDraft(ix, undefined, todoAskId && todoAskRound ? { todoId: todoAskId, round: todoAskRound } : undefined);
       }
     } finally {
       submitting.current = false;
@@ -948,6 +959,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       <DelegateContext lines={context} />
       {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
       {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
+      {ix.bot && !ix.bot.home && <Suspense fallback={null}><BotAnswerPlace ix={ix} /></Suspense>}
       {/* with previews, more room between one option and the next than between an option and its own preview */}
       <div key={qi} className={cx("flex flex-col", q.options?.some((o) => optionPreviewText(o.preview)) ? "gap-3" : "gap-1.5")} style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => {
@@ -1327,7 +1339,7 @@ const FROM_MAX = 48;
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
  *  worker's (#5180, `folded_as`), "From side session · <title>" for a side session's (#7944) and "From <title>" for
  *  another Persona conversation's (`from_conversation`); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation">>): string {
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation" | "bot">>): string {
   if (ix.kind && isConversationReplyCard({
     kind: ix.kind,
     tool_name: ix.tool_name,
@@ -1339,7 +1351,7 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
     return "";
   }
   const oneLine = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
-  const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
+  const name = ix.folded_under ? oneLine(cardChatName(ix)) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
   const agent = name.length > FROM_MAX ? `${name.slice(0, FROM_MAX - 1)}…` : name;
   if (ix.from_conversation) return t("lib-elicitation.from_conversation", { agent });
@@ -1450,7 +1462,7 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
   };
   if (!confirming) return <Button className="min-h-11" disabled={disabled} onClick={() => setConfirming(true)}>{t("chat-interactions.close_agent")}</Button>;
   return <div className="flex min-w-0 flex-col gap-2">
-    <p className="text-ink-2">{t("chat-interactions.close_agent_hint")}</p>
+    <p className="text-meta text-ink-2">{t("chat-interactions.close_agent_hint")}</p>
     <div className="flex flex-wrap gap-2">
       <Button className="min-h-11" disabled={disabled || closing} onClick={() => setConfirming(false)}>{t("chat-interactions.close_agent_cancel")}</Button>
       <Button className="min-h-11" tone="danger" busy={closing} disabled={disabled || closing} onClick={() => void close()}>{t("chat-interactions.close_agent_confirm")}</Button>
@@ -1503,12 +1515,14 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   const multi = toRead && ix.kind === "question" && isMultiReadQuestion(ix.questions);
   const singleQ = toRead && ix.kind === "question" && !multi ? ix.questions?.[0] : undefined;
   const kicker = toRead
-    ? (ix.kind === "plan" ? t("chat-interactions.plan_kicker")
+    ? (ix.bot?.blocked ? t("chat-interactions.question")
+      : ix.kind === "plan" ? t("chat-interactions.plan_kicker")
       : ix.kind === "permission" ? t("chat-interactions.permission_kicker")
       : (singleQ?.header || t("chat-interactions.question")))
     : t("chat-delegate.supervisor_held");
   const title = toRead
-    ? (ix.kind === "plan" ? t("chat-interactions.plan_title")
+    ? (ix.bot?.blocked ? t("chat-interactions.question")
+      : ix.kind === "plan" ? t("chat-interactions.plan_title")
       : ix.kind === "permission" ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
       : multi ? t("chat-interactions.question")
       : singleQ ? singleQ.question
@@ -1525,7 +1539,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
       looking={supHeld}
       kicker={kicker}
       title={title}
-      titleContent={multi ? <Suspense fallback={title}><CardToReadMultiTitle /></Suspense> : undefined}
+      titleContent={multi || ix.bot?.blocked ? <Suspense fallback={title}><CardToReadTitle ix={ix} /></Suspense> : undefined}
       footer={toRead ? (
         <Suspense fallback={null}><CardToReadFooter ix={ix} /></Suspense>
       ) : (
@@ -1535,7 +1549,7 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {toRead || ix.kind === "permission" ? (
+      {ix.bot?.blocked ? null : toRead || ix.kind === "permission" ? (
         <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
       ) : (
         detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
@@ -1852,7 +1866,7 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
 const CardToReadBody = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadBody));
 const CardToReadFooter = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadFooter));
-const CardToReadMultiTitle = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadMultiTitle));
+const CardToReadTitle = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadTitle));
 
 function QueuedAnswerAction({ ix }: { ix: Interaction }) {
   const [sending, setSending] = useState(false);
@@ -1918,7 +1932,10 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const marks = <InteractionMarks interaction={ix} />;
   // a permission card says it in its body (PermissionBody); a secret run's, hand-off's or command input's card has none,
   // so it says it here
-  const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
+  // A bot's closed chat is folded too, but on its own page the card is not from elsewhere (#50239).
+  const page = useContext(ApprovalHostChat);
+  const ownPage = Boolean(ix.bot) && page?.sid === ix.session_id && page.mid === ix.machine_id;
+  const from = ix.folded_under && !ownPage && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
   // a held or read-only card has no answers to lock, and its Expand and Details must work where the session cannot be answered
@@ -2010,7 +2027,7 @@ export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean
  * screen (#1996) they sit in a box that scrolls on its own; while the keyboard is up, one line for all of them (tapping
  * it puts the keyboard away), and on a phone on its side one line until tapped.
  */
-export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
+export function PendingCards({ interactions: waiting, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
   interactions: Interaction[];
   answered: Answered[];
   /** The questions the assistant answered for the user (#544): shown with the answered ones, until put away. */
@@ -2028,6 +2045,9 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const [placed, setPlaced] = useState(waiting);
+  const interactions = keepPlaces(placed, waiting);
+  if (interactions !== placed) setPlaced(interactions); // as useRun: adjusted while rendering
   const count = interactions.length;
   // stamp the chat the dock belongs to before any card paints, so a card that arrives after opening is judged against
   // the open-grace rather than mistaken for the opening itself

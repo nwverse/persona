@@ -1,5 +1,7 @@
 import {
   directionAttentionCount,
+  directionDeferredCount,
+  directionDeferredTitles,
   directionHasChildren,
   DirectionAgentLine,
   DirectionAgentNode,
@@ -7,6 +9,7 @@ import {
   DirectionNode,
   DirectionTaskNode,
   directionTaskAgents,
+  directionTaskLeadAgent,
   directionTaskSingleAgent,
   directionTaskStateLabelKey,
   directionTaskStateTone,
@@ -81,8 +84,21 @@ export struct DirectionBranchStatus {
     return this.node?.counts.user_check || 0;
   }
 
+  @Computed get deferredCount(): number {
+    return this.node ? directionDeferredCount(this.node) : 0;
+  }
+
+  @Computed get deferredTitles(): string[] {
+    return this.node ? directionDeferredTitles(this.node) : [];
+  }
+
+  private deferredWords(): string {
+    const count = tr('directions_count_deferred').replace('{count}', String(this.deferredCount));
+    return this.deferredTitles.length > 0 ? count + ' · ' + this.deferredTitles.join(' · ') : count;
+  }
+
   build() {
-    if (this.running || this.node?.running || this.attention > 0 || this.verifyCount > 0) {
+    if (this.running || this.node?.running || this.attention > 0 || this.verifyCount > 0 || this.deferredCount > 0) {
       Row({ space: Tokens.spaceXs }) {
         if (this.running || this.node?.running) {
           Row() {
@@ -112,6 +128,16 @@ export struct DirectionBranchStatus {
           .accessibilityGroup(true)
           .accessibilityText(tr('session_brief_accept_count').replace('{count}', String(this.verifyCount)))
           .id('direction.branch.verify.' + (this.node?.id || 'main'))
+        }
+        if (this.deferredCount > 0) {
+          PersonaStatusPill({
+            tone: 'neutral',
+            label: String(this.deferredCount),
+            symbol: Symbols.waiting
+          })
+          .accessibilityGroup(true)
+          .accessibilityText(this.deferredWords())
+          .id('direction.branch.deferred.' + (this.node?.id || 'main'))
         }
       }
     }
@@ -189,6 +215,9 @@ struct DirectionBranchTask {
   @Computed get single(): DirectionAgentNode | undefined {
     return directionTaskSingleAgent(this.agentLines);
   }
+  @Computed get leadAgent(): DirectionAgentNode | undefined {
+    return directionTaskLeadAgent(this.agentLines);
+  }
   @Computed get title(): string { return this.task.title || tr('directions_untitled_todo'); }
 
   aboutToAppear(): void { this.syncAgents(); }
@@ -199,7 +228,14 @@ struct DirectionBranchTask {
       (line: DirectionAgentLine) => line.node.machine_id + '/' + line.node.session_id, this, this, '', '');
   }
 
-  private openTask(): void {
+  private openTask(backingTask: boolean = false): void {
+    if (!backingTask) {
+      const lead = this.leadAgent;
+      if (lead && this.task.state !== 'review') {
+        this.onOpenSession(lead.machine_id, lead.session_id, lead.title, false);
+        return;
+      }
+    }
     this.onOpenTask(this.task.id, this.title);
   }
 
@@ -235,7 +271,7 @@ struct DirectionBranchTask {
     .padding(0)
     .backgroundColor(Color.Transparent)
     .accessibilityText(tr(opensTask ? 'topics_open_todo' : 'assistant_feed_open_agent') + ' · ' + this.title)
-    .onClick(() => { if (opensTask) this.openTask(); else this.openSingle(); })
+    .onClick(() => { if (opensTask) this.openTask(true); else this.openSingle(); })
     .id((opensTask ? 'direction.branch.backing.task.' : 'direction.branch.task.agent.') + this.task.id)
   }
 

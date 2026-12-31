@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -131,7 +133,7 @@ func TestCodexTakeoverHandlesTrustAfterATransientComposer(t *testing.T) {
 	if len(f.trace("pane.send_keys")) != 1 {
 		t.Fatalf("late trust dialog was not handled once: %v", f.trace("pane.send_keys"))
 	}
-	if route, _ := n.codexRoute(startThread); route != codexRouteAppServer {
+	if route, _ := n.codexRoute(startThread); route != codexdaemon.RouteAppServer {
 		t.Fatalf("takeover returned without the shared route: %s", route)
 	}
 }
@@ -158,10 +160,7 @@ func TestCodexTakeoverSealedContextAfterLaunchOffersOnlyContinuation(t *testing.
 	if _, err := n.commitCodexTakeover(context.Background(), startThread, plan.Token, false); refusalCode(err) != "codex_takeover_continue_only" {
 		t.Fatalf("late encrypted-context failure was not made continuation-only: %v", err)
 	}
-	n.takeovers.mu.Lock()
-	failed := n.takeovers.failed[startThread]
-	n.takeovers.mu.Unlock()
-	if !failed {
+	if !n.takeovers.Failed(startThread) {
 		t.Fatal("sealed context was not remembered")
 	}
 }
@@ -181,6 +180,9 @@ func TestCodexTakeoverExitedWriterUsesSharedNewTab(t *testing.T) {
 	}
 	if want := []string{"codex", "--remote", "unix:///shared/socket", "-C", p.Cwd, "resume", startThread}; !slices.Equal(file().Argv, want) {
 		t.Fatalf("argv=%v, want %v", file().Argv, want)
+	}
+	if st, ok := recordtest.Get(n.state, startThread); !ok || st.Launcher != "codex" || st.Cwd != p.Cwd || st.Pane != "w1:p2" {
+		t.Fatalf("recorded %+v, want its launcher, directory and new terminal", st)
 	}
 	if _, err := n.commitCodexTakeover(context.Background(), startThread, p.Token, false); refusalCode(err) != "codex_takeover_expired" {
 		t.Fatalf("confirmation was reused: %v", err)
@@ -224,11 +226,7 @@ func TestCodexTakeoverRechecksWriterAndSource(t *testing.T) {
 			case "unreadable":
 				n.takeovers.writers = func(codexSource) ([]codexWriter, error) { return nil, errors.New("unreadable") }
 			case "expired":
-				n.takeovers.mu.Lock()
-				old := n.takeovers.plans[p.Token]
-				old.expires = time.Now().Add(-time.Second)
-				n.takeovers.plans[p.Token] = old
-				n.takeovers.mu.Unlock()
+				n.takeovers.Issue(p.Token, startThread, *p, time.Now(), time.Now().Add(-time.Second))
 			case "wrong session":
 				id = "different"
 			case "source changed":
@@ -274,7 +272,7 @@ func TestCodexTakeoverDoesNotResumeAWriterThatDoesNotExit(t *testing.T) {
 
 func TestCodexTakeoverEncryptedContextOnlyOffersNewSession(t *testing.T) {
 	n, _, calls := takeoverNode(t, false)
-	n.takeovers.failed = map[string]bool{startThread: true}
+	n.takeovers.Fail(startThread)
 	p, err := n.prepareCodexTakeover(context.Background(), startThread)
 	if err != nil {
 		t.Fatal(err)

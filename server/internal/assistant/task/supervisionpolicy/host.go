@@ -25,8 +25,8 @@ import (
 )
 
 // Settings is one snapshot of the assistant's settings, as the policy reads them. The root's Settings implements it
-// directly (the Sup-prefixed getters avoid its field names), read once per call; DirectionMachine and LeaderPolicy
-// receive the same snapshot back.
+// directly (the Sup-prefixed getters avoid its field names), read once per call; DirectionMachine and the leader-notes
+// composition read the same snapshot.
 type Settings interface {
 	// SupMain is the owner's main conversation's id; "" when there is none.
 	SupMain() string
@@ -55,10 +55,11 @@ type Host interface {
 	Settings(ctx context.Context) Settings
 	// SupervisionRoleOf is conversation id's role in the supervisor registry.
 	SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role
-	// SideEligible reports whether a non-main/background/leader Assistant conversation has an open task or active
-	// direction notes. A role already registered (WorkingSupervisionRole) is OR-ed by the decision, keeping the fixed
-	// side safety instruction stable across task close/transfer (#41245); per-call authorization stays live.
-	SideEligible(ctx context.Context, machine, id string) (bool, error)
+	// SideFacts reports the two facts the side-candidate eligibility combines: openTask says an open to-do is
+	// supervised by id, and activeNotes says the direction record for id has active conversation notes. A role
+	// already registered (WorkingSupervisionRole) is OR-ed by the decision, keeping the fixed side safety
+	// instruction stable across task close/transfer (#41245); per-call authorization stays live.
+	SideFacts(ctx context.Context, machine, id string) (openTask, activeNotes bool, err error)
 	// SameMachine says whether a and b name one computer.
 	SameMachine(a, b string) bool
 	// DirectionMachine is the computer hosting conversation id under cfg, a snapshot Settings answered.
@@ -75,10 +76,9 @@ type Host interface {
 	RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error
 	// WorkingSupervisionRole is the role machine's conversation id runs on now; false when none was recorded.
 	WorkingSupervisionRole(ctx context.Context, machine, id string) (supervisionrole.Role, bool)
-	// LeaderPolicy is policy as it is in effect for conversation id: with a leader's direction notes, and the notes
-	// and role that a busy send keeps. idle says the send finds the conversation idle; cfg is the snapshot Settings
-	// answered.
-	LeaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg Settings) (string, error)
+	// DirectionNotesForSend renders and applies the direction notes for this send, returning the notes block and the
+	// role the notes hold after the atomic notes/role move. The package decides the policy re-selection and append.
+	DirectionNotesForSend(ctx context.Context, id string, idle bool, role supervisionrole.Role) (block string, held supervisionrole.Role, err error)
 	// LeaderDirectOn says that direction leader id takes the direct prompt profile's launch.
 	LeaderDirectOn(ctx context.Context, id string) bool
 	// NodeAnnounced says that machine's node announced capability, as the physical devices know it.

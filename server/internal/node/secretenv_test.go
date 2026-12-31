@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,7 +28,7 @@ const handoffTestValue = "synthetic-handoff-value-5b1e9d"
 func handoffTestNode() *Node {
 	n := launchKeyTestNode()
 	n.secrets = newSecretStage()
-	n.keeperState = newAssistantKeeper() // resident: only such a node takes hand-offs
+	residentOf(n) // resident: only such a node takes hand-offs
 	return n
 }
 
@@ -213,12 +212,12 @@ func TestStagedValuesAreHidden(t *testing.T) {
 	if _, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue)); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.scrubBytes([]byte("out: " + handoffTestValue)); string(got) != "out: "+proto.Redacted {
+	if got := n.handoffs().scrub.Bytes([]byte("out: " + handoffTestValue)); string(got) != "out: "+proto.Redacted {
 		t.Fatalf("terminal bytes: %q", got)
 	}
 	for _, lead := range []string{"", "a", "ab"} { // every base64 alignment
 		frame := base64.StdEncoding.EncodeToString([]byte("\x1b[1m" + lead + handoffTestValue + "\r\n"))
-		dec, err := base64.StdEncoding.DecodeString(n.scrubB64(frame))
+		dec, err := base64.StdEncoding.DecodeString(n.handoffs().scrub.Base64(frame))
 		if err != nil || bytes.Contains(dec, []byte(handoffTestValue)) || !bytes.Contains(dec, []byte(lead+proto.Redacted)) {
 			t.Fatalf("frame with %q in front: %v %q", lead, err, dec)
 		}
@@ -282,18 +281,18 @@ func TestSecretStartCommand(t *testing.T) {
 	}
 
 	spec := claudeLaunch{Launcher: "gw"}
-	line := n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "gw", res.Ticket, shellQuote)
+	line := n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "gw", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket "+res.Ticket+" gw --session-id x") || strings.Contains(line, handoffTestValue) {
 		t.Fatalf("managed: %s", line)
 	}
 	spec.Launcher = "claude"
-	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
+	line = n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket "+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude: %s", line)
 	}
 	dir := "~/.claude-work"
 	n.claudeStartDir.Store(&dir)
-	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
+	line = n.withSecretTicket(n.claudeCommandLine(spec, "--session-id x", shellQuote), "claude", res.Ticket, shellQuote)
 	if !strings.HasPrefix(line, `CLAUDE_CONFIG_DIR="$HOME"/.claude-work /opt/persona/personad launch --ticket `+res.Ticket+" -- claude --session-id x") {
 		t.Fatalf("plain claude with its directory: %s", line)
 	}
@@ -306,9 +305,8 @@ func TestSecretStartCommand(t *testing.T) {
 func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.list, launcherCache.scripts = list, scripts
-	launcherCache.Unlock()
+	tkSetDiscoveryList(list)
+	tkSetDiscoveryScripts(scripts)
 }
 
 // A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
@@ -341,11 +339,11 @@ func TestSecretStartThroughScriptsAndShellLaunchers(t *testing.T) {
 			t.Errorf("%s took a hand-off", name)
 		}
 	}
-	line := n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
+	line := n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "claude-work"}, "--session-id x", shellQuote), "claude-work", "tk", shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk -- /home/me/.local/bin/claude-work --session-id x") {
 		t.Fatalf("script: %s", line)
 	}
-	line = n.withSecretTicket(termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
+	line = n.withSecretTicket(n.claudeCommandLine(claudeLaunch{Launcher: "ca"}, "--session-id x", shellQuote), "ca", "tk", shellQuote)
 	if !strings.HasPrefix(line, "/opt/persona/personad launch --ticket tk --shell -- ca --session-id x") {
 		t.Fatalf("function: %s", line)
 	}
@@ -392,7 +390,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 	if caps := (&Node{}).capabilities(); slices.Contains(caps, nodeproto.SecretEnv) || !slices.Contains(caps, nodeproto.SecretRun) {
 		t.Fatalf("one connection's node: %v", caps)
 	}
-	if caps := (&Node{keeperState: newAssistantKeeper()}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
+	if caps := (&Node{handsOn: newResidentShare().kept}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
 		t.Fatalf("a resident node: %v", caps)
 	}
 }
@@ -400,7 +398,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 // A node that serves one connection takes no hand-off: it would forget what it hides with that connection.
 func TestSecretStageNeedsAResidentNode(t *testing.T) {
 	n := handoffTestNode()
-	n.keeperState = nil
+	n.handsOn = nil
 	if _, err := n.secretStageCall(json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node: %v", err)
 	}

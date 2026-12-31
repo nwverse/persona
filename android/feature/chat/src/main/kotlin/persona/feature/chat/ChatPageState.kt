@@ -49,6 +49,7 @@ import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.lines.placeFailed
 import persona.core.domain.sort.READ_ONLY
 import persona.core.domain.sort.canApprove
+import persona.core.domain.sort.botCardName
 import persona.core.domain.sort.canChangeEffortOnly
 import persona.core.domain.sort.canChangeModes
 import persona.core.domain.sort.canInterrupt
@@ -60,6 +61,10 @@ import persona.core.domain.sort.isFoldedSide
 import persona.core.domain.sort.ownQueued
 import persona.core.domain.sort.sideHome
 import persona.core.domain.sort.shownCloseout
+import persona.core.domain.tasks.PassedUpFrom
+import persona.core.domain.tasks.otherConversations
+import persona.core.domain.tasks.passedUpAskers
+import persona.core.domain.tasks.passedUpFrom
 import persona.feature.chat.media.ChatImageViewer
 import persona.core.domain.rewind.Rewind
 import dagger.hilt.android.EntryPointAccessors
@@ -169,9 +174,14 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     // direction may be known before its row is read.
     val main by (tasks?.mainConversation ?: remember { kotlinx.coroutines.flow.MutableStateFlow<String?>(null) }).collectAsStateWithLifecycle()
     val isMain = key.sessionId == (main ?: chrome.mainConversation)
-    val passedUpFrom = remember(isMain, sessionList, session?.manager, chrome.leaderConversations, key) {
-        if (!isMain) emptySet() else persona.core.domain.tasks.otherConversations(sessionList, key.sessionId, session?.manager, null) +
-            (chrome.leaderConversations - key.sessionId)
+    val conversations = remember(isMain, sessionList, session?.manager, chrome.leaderConversations, key) {
+        if (!isMain) emptySet() else otherConversations(sessionList, key.sessionId, session?.manager, null, chrome.leaderConversations)
+    }
+    val askers = remember(conversations, allRequests, key) { passedUpAskers(allRequests, key, conversations) }
+    val askerRows by remember(tasks, askers) { tasks?.follow(askers) ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }
+        .collectAsStateWithLifecycle(emptyMap())
+    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, askerRows) {
+        passedUpFrom(conversations, sessionList, key, chrome.mutes, askerRows.values)
     }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
         if (!assistantChat) emptyList() else toDecideCards(
@@ -181,9 +191,10 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
             taps.shown(allRequests).filter { GroupKeys.namespaceOf(it.machineId) == GroupKeys.namespaceOf(key.machineId) }, taskKeys, passedUpFrom,
         ) { card ->
             val raw = GroupKeys.rawKey(card.sessionKey)
+            val asker = sessionList.firstOrNull { it.key == card.sessionKey }
             taskTodos.firstOrNull { todo -> todo.activeAgents.any { it.key == raw } }?.title?.takeIf(String::isNotBlank)
-                ?: card.taskTitle?.takeIf(String::isNotBlank) ?: card.sessionTitle?.takeIf(String::isNotBlank)
-                ?: sessionList.firstOrNull { it.key == card.sessionKey }?.displayTitle
+                ?: card.taskTitle?.takeIf(String::isNotBlank) ?: card.botCardName(asker) ?: card.sessionTitle?.takeIf(String::isNotBlank)
+                ?: asker?.displayTitle
         }
     }
     val queued = remember(session?.queued, session?.queuedRelayed) {
@@ -215,8 +226,8 @@ internal class ChatPageRequests(
     val requests: List<Interaction>,
     val assistantChat: Boolean,
     val decisions: List<ToDecideCard>,
-    /** The Persona conversations whose passed-up cards the main conversation shows too; empty in any other. */
-    val passedUpFrom: Set<String>,
+    /** Whose passed-up cards the main conversation shows too; nobody's in any other. */
+    val passedUpFrom: PassedUpFrom,
     val messages: List<OutboxMessage>,
     val composerDeliveries: State<Map<String, ComposerDelivery>>,
 )
@@ -231,9 +242,18 @@ internal fun chatPageCards(cards: List<Interaction>, key: SessionKey, taskKeys: 
     sidePage: Boolean): List<Interaction> = when {
     !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
     sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
-        .map { if (it.sessionKey == key && it.fromSide) it.copy(foldedUnder = null, foldedAs = null) else it }
+        .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
     else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
 }
+
+private fun Interaction.onOwnPage() = copy(foldedUnder = null, foldedAs = null)
+
+/**
+ * The hub's own copy of a card a side's page shows as the side's own ([chatPageCards]): an answer is sent only for a card that
+ * is still exactly the one [pending] lists. The card itself when it is shown as listed, or when the hub's has changed since.
+ */
+internal fun Interaction.listedIn(pending: List<Interaction>): Interaction =
+    pending.firstOrNull { it.id == id && it.fromSide && it.onOwnPage() == this } ?: this
 
 /** ChatPage's links and mentions: port links, the @ menu, the cards host, call jumps and tool names (moved as is). */
 @Composable
@@ -555,6 +575,10 @@ internal fun rememberChatPageLines(key: SessionKey, renderStyle: ChatRenderStyle
     val places = remember(children) { childPlaces.places(children) }
     val earliest = remember(snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading, snapshot.items) {
         loadedEarliest(snapshot.items, snapshot.hasOlder, snapshot.olderBoundaryKnown, snapshot.loading)
+    }
+    // The feed opens at its latest cards: older ones come as the messages around them do.
+    LaunchedEffect(key, tasks, earliest) {
+        if (snapshot.items.isNotEmpty() && earliest != java.time.Instant.MAX) tasks?.loadEarlierFeed(key.sessionId, earliest)
     }
     val plainMainChat = LocalNativeTemplateStore.current?.state?.collectAsStateWithLifecycle()?.value?.plainMainChat == true &&
         renderStyle == ChatRenderStyle.Assistant

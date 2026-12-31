@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,7 +22,7 @@ import (
 // Outage-scoped hold and cross-kind coalescing for supervision signals (#13158).
 //
 // During a provider-wide outage where typed provider/account-outage state and recovery metadata are
-// available, outage-caused sigInterrupted and sigUnjudged signals for the same task are held and
+// available, outage-caused sigInterrupted and supervisequeue.SigUnjudged signals for the same task are held and
 // coalesced into a single sigOutageRecovery entry per task. Once the recovery point is reached (or
 // positive recovery evidence appears earlier), one combined per-task recovery digest is delivered
 // containing the task identity, latest task state, and suppressed signal count. Signals requiring an
@@ -77,7 +79,7 @@ func (o *superviseOutage) clone() *superviseOutage {
 }
 
 func (s *Service) outageHoldCoversTurn(todo, kind, key string) bool {
-	if kind != sigInterrupted && kind != sigUnjudged {
+	if kind != sigInterrupted && kind != supervisequeue.SigUnjudged {
 		return false
 	}
 	b := &s.supervise
@@ -143,7 +145,7 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 	if g.Session != "" {
 		return sessionOutageCaused(supervisequeue.SessionForNotice(agents, g.Machine, g.Session, s.canonical, true))
 	}
-	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
+	for _, c := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
 		if sessionOutageCaused(c) {
 			return true
 		}
@@ -151,18 +153,18 @@ func (s *Service) isOutageCausedInterrupted(ctx context.Context, t Todo, g super
 	return false
 }
 
-func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c taskDoneCheck, err error) bool {
+func (s *Service) isOutageCausedUnjudged(ctx context.Context, t Todo, c turns.TaskDoneCheck, err error) bool {
 	if err != nil {
 		return models.OutageCaused(err)
 	}
 	if c.Verdict != verdictUnsure {
 		return false
 	}
-	if c.reasonKey == checkReasonNoReply {
+	if c.ReasonKey == checkReasonNoReply {
 		return true
 	}
 	agents := s.taskAgents(ctx, t)
-	for _, agent := range currentTaskAgents(agents, supersededAgents(t, agents)) {
+	for _, agent := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
 		if sessionOutageCaused(agent) {
 			return true
 		}
@@ -183,7 +185,7 @@ func (s *Service) taskOutageTargets(ctx context.Context, t Todo) (providers []st
 		}
 	}
 	agents := s.taskAgents(ctx, t)
-	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
+	for _, c := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
 		if c.Launcher != "" {
 			if pool, ok := s.gatewayPool(ctx, c.Launcher); ok {
 				addPool(pool)
@@ -317,7 +319,7 @@ func (s *Service) providerOutageFor(ctx context.Context, t Todo, g superviseSign
 			}, true
 		}
 	}
-	if g.Kind == sigUnjudged {
+	if g.Kind == supervisequeue.SigUnjudged {
 		if pause, prov := s.judgePause(ctx); pause != nil && pause.Until.After(now) {
 			if len(providers) > 0 {
 				prov = providers[0]
@@ -333,11 +335,11 @@ func (s *Service) providerOutageFor(ctx context.Context, t Todo, g superviseSign
 	return providerOutage{}, false
 }
 
-// signalOutageAware routes outage-caused sigInterrupted and sigUnjudged signals into a per-task
+// signalOutageAware routes outage-caused sigInterrupted and supervisequeue.SigUnjudged signals into a per-task
 // outage hold when typed outage state and recovery metadata are present, and falls back to ordinary
 // s.signal delivery otherwise.
 func (s *Service) signalOutageAware(ctx context.Context, t Todo, g superviseSignal, causeErr error, outageCaused bool) {
-	if !outageCaused || t.Supervision == nil || (g.Kind != sigInterrupted && g.Kind != sigUnjudged) || strings.HasPrefix(g.Key, "start-unknown@") {
+	if !outageCaused || t.Supervision == nil || (g.Kind != sigInterrupted && g.Kind != supervisequeue.SigUnjudged) || strings.HasPrefix(g.Key, "start-unknown@") {
 		s.signal(g)
 		return
 	}
@@ -355,7 +357,7 @@ func (s *Service) signalOutageAware(ctx context.Context, t Todo, g superviseSign
 	}
 	s.restoreSupervisePending(ctx)
 	if turnSignalKind(g) {
-		if told, held := s.turnSignalled(g); told {
+		if told, held := s.tasks.turns.RegisterSignal(g.Todo, g.To, turnNotice(g)); told {
 			b := &s.supervise
 			b.mu.Lock()
 			b.init()
@@ -379,7 +381,7 @@ func (s *Service) signalOutageAware(ctx context.Context, t Todo, g superviseSign
 	}
 	if g.Kind == sigInterrupted {
 		meta.Interrupted = 1
-	} else if g.Kind == sigUnjudged {
+	} else if g.Kind == supervisequeue.SigUnjudged {
 		meta.Unjudged = 1
 	}
 	meta.addTurnKey(g.Kind, g.Key)
@@ -477,7 +479,7 @@ func absorbPendingOutageSiblingLocked(b *superviseBook, held superviseSignal) (s
 	}
 	var removed []string
 	for id, sibling := range b.pending {
-		if sibling.Todo != held.Todo || (sibling.Kind != sigInterrupted && sibling.Kind != sigUnjudged) || strings.HasPrefix(sibling.Key, "start-unknown@") {
+		if sibling.Todo != held.Todo || (sibling.Kind != sigInterrupted && sibling.Kind != supervisequeue.SigUnjudged) || strings.HasPrefix(sibling.Key, "start-unknown@") {
 			continue
 		}
 		if !models.OutageCausedText(sibling.Detail) {
@@ -526,8 +528,8 @@ func (s *Service) outageHoldStillValid(ctx context.Context, g superviseSignal) (
 		return Todo{}, nil, false
 	}
 	v := t.Supervision
-	st := v.state(t)
-	if (st != "" && st != reviewRework) || v.Waits != nil || v.handoffResult() != nil {
+	st := v.StateOf(t)
+	if (st != "" && st != todobook.ReviewRework) || v.Waits != nil || v.HandoffResult() != nil {
 		return Todo{}, nil, false
 	}
 	var latestAt time.Time
@@ -543,7 +545,7 @@ func (s *Service) outageHoldStillValid(ctx context.Context, g superviseSignal) (
 		}
 	}
 	agents := s.taskAgents(ctx, t)
-	current := currentTaskAgents(agents, supersededAgents(t, agents))
+	current := todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents))
 	for _, c := range current {
 		if c.Status == proto.StatusWorking || c.State == proto.StateWorking {
 			return Todo{}, nil, false
@@ -616,7 +618,7 @@ func (s *Service) recheckOutageHolds(ctx context.Context, now time.Time) {
 			}
 		}
 		b.mu.Unlock()
-		s.turnsTold(ctx, drop)
+		s.tasks.turns.SettleReceipts(ctx, turnReceipts(drop), turns.Batch{})
 		s.ackSupervisePending(drop)
 	}
 	if len(release) > 0 {
@@ -665,11 +667,11 @@ func outageLang(language string) i18n.Lang {
 func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *superviseOutage, language string) string {
 	l := outageLang(language)
 	var parts []string
-	if t.Supervision != nil && t.Supervision.state(t) == reviewRework && t.Supervision.Round > 0 {
+	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewRework && t.Supervision.Round > 0 {
 		parts = append(parts, i18n.T(l, "assistant-supervise_outage.rework_round", i18n.Args{"round": t.Supervision.Round}))
 	}
 	var latest proto.Session
-	for _, c := range currentTaskAgents(agents, supersededAgents(t, agents)) {
+	for _, c := range todobook.CurrentTaskAgents(agents, todobook.SupersededAgents(t, agents)) {
 		if latest.SessionID == "" || c.UpdatedAt.After(latest.UpdatedAt) {
 			latest = c
 		}
@@ -685,14 +687,14 @@ func (s *Service) outageLatestState(t Todo, agents []proto.Session, o *supervise
 		default:
 			parts = append(parts, outageStateLabel(language, "stopped"))
 		}
-	} else if o != nil && o.LatestKind == sigUnjudged {
+	} else if o != nil && o.LatestKind == supervisequeue.SigUnjudged {
 		parts = append(parts, outageStateLabel(language, "unjudged"))
 	} else {
 		parts = append(parts, outageStateLabel(language, "interrupted"))
 	}
 	if o != nil && o.LatestKind != "" {
 		switch o.LatestKind {
-		case sigUnjudged:
+		case supervisequeue.SigUnjudged:
 			parts = append(parts, outageStateLabel(language, "awaiting_judgment"))
 		case sigInterrupted:
 			parts = append(parts, outageStateLabel(language, "last_interrupted"))

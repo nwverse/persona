@@ -23,7 +23,7 @@ func RowOf(machine, sid string, records map[string]Record) (proto.Session, bool)
 // Row is a record's row in its machine's list: the stored identity/display snapshot with the archive marks and the
 // read-only closed overlay settled onto it.
 func Row(rec Record) proto.Session {
-	s := rec.Session
+	s := rec.Session.Expand()
 	s.Archived = rec.Archived
 	s.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
 	if rec.Archived {
@@ -89,7 +89,7 @@ func (p *Publication) Project(machine string, list []proto.Session, mark uint64,
 		Tail: tail.Keys, Restored: tail.Restored, Archived: tail.Archived}
 }
 
-// PlanRestores marks rows during publication and records pending activity restores.
+// PlanRestores marks rows during publication and records pending activity restores, and whose chat a bot's is (record.withBot).
 // Activity includes a busy-to-idle transition without a timestamp change. The mark
 // excludes records changed since the inventory read began.
 // If it returns a new ledger, call MarkSessions after attempting to save it.
@@ -105,6 +105,13 @@ func PlanRestores(machine string, list []proto.Session, records map[string]Recor
 		if !ok {
 			Settle(&list[i])
 			continue
+		}
+		if known, was := rec.withBot(list[i]); was {
+			if next == nil {
+				next = maps.Clone(records)
+			}
+			rec = known
+			next[RuntimeListID(machine, rec.Session.SessionID)] = rec
 		}
 		if rec.Archived {
 			// The restore goes under the row's archive key, newer than the record that archived it (under that key, or
@@ -124,7 +131,7 @@ func PlanRestores(machine string, list []proto.Session, records map[string]Recor
 						Kind:   proto.ArchiveSourceAutoActive,
 						Action: proto.ArchiveActionActivityRestore,
 					}
-					restored.Session = Snapshot(list[i])
+					restored.Session = KeepSession(Snapshot(list[i]))
 					restored.Session.MachineID, restored.Session.SessionID = machine, sid
 					if next == nil {
 						next = maps.Clone(records)
@@ -228,12 +235,12 @@ func (p *Publication) ArchivedAtSession(machine, session string, aliases ...stri
 			if rec.Session.MachineID != machine {
 				continue
 			}
-			matched := session != "" && proto.SessionNamesID(rec.Session, session)
+			matched := session != "" && proto.SessionNamesID(rec.Session.Expand(), session)
 			for _, alias := range aliases {
 				if matched {
 					break
 				}
-				matched = alias != "" && proto.SessionNamesID(rec.Session, alias)
+				matched = alias != "" && proto.SessionNamesID(rec.Session.Expand(), alias)
 			}
 			if matched && (!ok || rec.ChangedAt.After(best.ChangedAt) || rec.ChangedAt.Equal(best.ChangedAt) && !rec.Archived && best.Archived) {
 				best, ok = rec, true

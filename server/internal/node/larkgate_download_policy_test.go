@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,11 +35,11 @@ func newDownloadPolicyTestNode(t *testing.T, policy proto.CommandGatePolicy, mod
 	n.home = home
 	n.dir = filepath.Join(home, ".persona")
 	n.writeModes(testThread, "", mode, "", false, false)
-	n.larkRisks = map[string]string{
+	knowsRisks(t, n, map[string]string{
 		"\x00im +messages-resources-download": "write",
 		"\x00im +messages-send":               "write",
 		"\x00im +chat-messages-list":          "read",
-	}
+	})
 	return n, fh, home, work
 }
 
@@ -269,9 +270,9 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 
 		// 3. Guest session -> card
 		nGuest, fhGuest, _, workGuest := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeBypass)
-		stGuest, _ := nGuest.state.get(testThread)
+		stGuest, _ := recordtest.Get(nGuest.state, testThread)
 		stGuest.Guest = []string{"kb_search"}
-		nGuest.state.put(testThread, stGuest)
+		recordtest.Put(nGuest.state, testThread, stGuest)
 		res, err = nGuest.larkCheckOutcome(context.Background(), testThread, workGuest, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || res.decision == "allow" || len(fhGuest.interactions()) != 1 {
@@ -280,7 +281,7 @@ func TestLarkDownloadPolicyMatrix(t *testing.T) {
 
 		// 4. Remote runtime session -> card
 		nRemote, fhRemote, _, workRemote := newDownloadPolicyTestNode(t, proto.CommandGatePolicy{AllowLocalDownloadPaths: true}, proto.ModeBypass)
-		nRemote.gates().markRemote(testThread)
+		nRemote.gates().MarkRemote(testThread)
 		res, err = nRemote.larkCheckOutcome(context.Background(), testThread, workRemote, cmd,
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil || res.decision == "allow" || len(fhRemote.interactions()) != 1 {

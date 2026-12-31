@@ -8,6 +8,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -99,11 +102,11 @@ func (s *Service) enqueueTodoWake(ctx context.Context, g superviseSignal, covers
 func hasTodoDelivery(g superviseSignal) bool { return len(g.Deliveries) != 0 }
 
 func (s *Service) outboxOwnsReviewWake(ctx context.Context, g superviseSignal) (bool, error) {
-	if g.Kind != sigReview || g.Recipient != "" {
+	if g.Kind != supervisequeue.SigReview || g.Recipient != "" {
 		return false, nil
 	}
 	t, ok := s.todoNow(g.Todo)
-	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != reviewParked {
+	if !ok || t.Supervision == nil || len(t.Supervision.Reviews) == 0 || t.Supervision.Reviews[len(t.Supervision.Reviews)-1].Verdict != todobook.ReviewParked {
 		return false, nil
 	}
 	box, ok := s.todoOutbox()
@@ -274,7 +277,7 @@ func (s *Service) replayTodoWake(ctx context.Context, box todoruntime.Outbox, e 
 		return nil
 	}
 	if !valid || !s.supervisionAllowed(ctx, g) {
-		return box.Discard(ctx, e)
+		return stages.DropDelivery(ctx, box, e, namedClientID)
 	}
 	if s.externalRunFollowUpPaused(ctx, g) {
 		return nil // the durable follow-up can resume once delivery is enabled again

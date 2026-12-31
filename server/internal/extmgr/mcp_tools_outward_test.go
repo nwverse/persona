@@ -142,6 +142,59 @@ func TestOutwardWriteTakesOwnerAnswerWithEditableTextAndAudit(t *testing.T) {
 	requireOutward(t, res.IsError && got.ID == "" && strings.Contains(strings.ToLower(mcpToolResultText(res)), "structure"), "structured field rejection: result=%+v card=%+v", res, got)
 }
 
+// An outward write whose describe summary exceeds mcpWriteSummaryRunes keeps the review floor and carries summary_cap
+// truncation metadata on its preview, including a metadata-only preview when extraction found no body text. A
+// summary at the cap is not marked truncated.
+func TestOutwardWriteSummaryCapMarksTruncatedPreview(t *testing.T) {
+	h, _ := installMCPOutwardExtension(t)
+	var got proto.Interaction
+	h.opts.AskPrepared = func(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		got = ix
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		return approval.Outcome{Text: text}, err
+	}
+	call := func(args string) proto.ToolResult {
+		got = proto.Interaction{}
+		res, _ := h.CallTool(t.Context(), "server", "sess-summary-cap", "mcptest_send", json.RawMessage(args), true)
+		return res
+	}
+
+	// Over 500 runes: the summary is cut at 500 and the preview records summary_cap with the full summary length.
+	res := call(`{"to":"long-summary","text":"Plan B."}`)
+	requireOutward(t, !res.IsError && got.RequiresReview && got.MessagePreview != nil, "over-cap card = %+v result=%+v", got, res)
+	requireOutward(t, got.MessagePreview.Truncated && got.MessagePreview.TruncationReason == proto.MessagePreviewTruncationSummary && got.MessagePreview.OriginalRunes == mcpWriteSummaryRunes+1, "over-cap preview = %+v", got.MessagePreview)
+	requireOutward(t, got.MessagePreview.Body == "Plan B." && got.MessagePreview.BodySHA256 == proto.DraftSHA256("Plan B."), "over-cap body changed: %+v", got.MessagePreview)
+	requireOutward(t, !strings.Contains(got.Summary, "Z"), "card summary was not cut to the cap: %q", got.Summary)
+
+	// Exactly 500 runes is not truncated and keeps the body's own rune count.
+	res = call(`{"to":"boundary-summary","text":"Plan B."}`)
+	requireOutward(t, !res.IsError && got.RequiresReview && got.MessagePreview != nil, "at-cap card = %+v result=%+v", got, res)
+	requireOutward(t, !got.MessagePreview.Truncated && got.MessagePreview.TruncationReason == "" && got.MessagePreview.OriginalRunes == len("Plan B."), "at-cap preview = %+v", got.MessagePreview)
+
+	// No extracted body: a metadata-only preview carries the truncation instead of being dropped as nil.
+	res = call(`{"to":"long-summary"}`)
+	requireOutward(t, !res.IsError && got.RequiresReview && got.MessagePreview != nil, "nil-preview card = %+v result=%+v", got, res)
+	requireOutward(t, got.MessagePreview.Body == "" && got.MessagePreview.BodySHA256 == "" && got.EditableText == "", "metadata-only preview fabricated body: preview=%+v editable=%q", got.MessagePreview, got.EditableText)
+	requireOutward(t, got.MessagePreview.Truncated && got.MessagePreview.TruncationReason == proto.MessagePreviewTruncationSummary && got.MessagePreview.OriginalRunes == mcpWriteSummaryRunes+1, "metadata-only preview = %+v", got.MessagePreview)
+}
+
+// A preview already truncated for its body keeps its more specific reason and original rune count when the summary cap
+// also applies; without a recorded original count the summary length fills it while the reason stays.
+func TestSummaryCapPreviewPreservesBodyTruncation(t *testing.T) {
+	body := &proto.ApprovalMessagePreview{Channel: "mcp_outward", Body: "cut", Truncated: true, TruncationReason: proto.MessagePreviewTruncationPreview, OriginalRunes: 900}
+	got := applySummaryCapPreview(body, 501, true)
+	requireOutward(t, got == body && got.Truncated && got.TruncationReason == proto.MessagePreviewTruncationPreview && got.OriginalRunes == 900, "body truncation overwritten: %+v", got)
+
+	unknown := &proto.ApprovalMessagePreview{Truncated: true, TruncationReason: proto.MessagePreviewTruncationPreview}
+	got = applySummaryCapPreview(unknown, 501, true)
+	requireOutward(t, got.TruncationReason == proto.MessagePreviewTruncationPreview && got.OriginalRunes == 501 && got.Truncated, "body truncation without count = %+v", got)
+
+	if got := applySummaryCapPreview(nil, 501, false); got != nil {
+		t.Fatalf("untruncated nil preview = %+v, want nil", got)
+	}
+}
+
 // Legacy Ask refuses autonomous allow by default, allows it with outbound_user_confirm=false, and blocks when preview is off.
 func TestOutwardWriteLegacyAskRefusesAutonomousAllow(t *testing.T) {
 	h, audit := installMCPOutwardExtension(t)
@@ -206,12 +259,14 @@ func TestOutwardWriteChecksItsWholeTextAgainstTheCardLint(t *testing.T) {
 		exttools.LintOutwardIngress(&ix, &op, proto.OutboundVoiceGateModeStrict, i18n.En, text)
 		card = ix
 		allow := true
-		out, err := op.Apply(ctx, proto.Resolution{Allow: &allow, EditedText: "Quick sync today",
-			ApprovedTextSHA256: proto.DraftSHA256("Quick sync today"), AckHardBlocks: ack})
+		out, err := op.Apply(ctx, proto.Resolution{Allow: &allow, AckHardBlocks: ack})
 		return approval.Outcome{Text: out}, err
 	}
 	res, _ := h.CallTool(t.Context(), "server", "sess-lint", "mcptest_mail", args, true)
-	if card.MessagePreview == nil || card.MessagePreview.Body != "Quick sync\n"+body || card.MessagePreview.BodySHA256 != proto.DraftSHA256("Quick sync\n"+body) || !card.HasVoiceLintHardBlocks() || !res.IsError || strings.Contains(mcpToolResultText(res), "sent:") {
+	if card.EditableText != "" || card.MessagePreview == nil || card.MessagePreview.Editable {
+		t.Fatalf("multi-field mail must not edit one segment: editable=%q preview=%+v", card.EditableText, card.MessagePreview)
+	}
+	if card.MessagePreview.Body != "Quick sync\n"+body || card.MessagePreview.BodySHA256 != proto.DraftSHA256("Quick sync\n"+body) || !card.HasVoiceLintHardBlocks() || !res.IsError || strings.Contains(mcpToolResultText(res), "sent:") {
 		t.Fatalf("mail preview=%+v hardBlocks=%v result=%q", card.MessagePreview, card.HasVoiceLintHardBlocks(), mcpToolResultText(res))
 	}
 	audit.mu.Lock()
@@ -221,8 +276,8 @@ func TestOutwardWriteChecksItsWholeTextAgainstTheCardLint(t *testing.T) {
 		t.Fatalf("a refused write left %d sent-as-user rows", n)
 	}
 	ack = true
-	if res, _ := h.CallTool(t.Context(), "server", "sess-lint", "mcptest_mail", args, true); res.IsError || !strings.Contains(mcpToolResultText(res), `"subject":"Quick sync today"`) {
-		t.Fatalf("acknowledged write = %q, want the edited subject sent", mcpToolResultText(res))
+	if res, _ := h.CallTool(t.Context(), "server", "sess-lint", "mcptest_mail", args, true); res.IsError || !strings.Contains(mcpToolResultText(res), `"subject":"Quick sync"`) {
+		t.Fatalf("acknowledged write = %q, want the original multi-field arguments sent unchanged", mcpToolResultText(res))
 	}
 	audit.mu.Lock()
 	defer audit.mu.Unlock()
@@ -286,20 +341,6 @@ func TestMCPOutwardArgs(t *testing.T) {
 	if err != nil || string(edited) != `{"n":10000000000000000001,"text":"bye"}` {
 		t.Fatalf("withMCPOutwardText = %s, %v, want the edit alone under any spelling of its name", edited, err)
 	}
-}
-
-func TestMCPOutwardTextField(t *testing.T) {
-	item := mcpOutwardItemForTest([]string{"blocks[].text", "subject", "text"})
-	field, text := mcpOutwardTextField(item, json.RawMessage(`{"subject":"  ","text":"hello","blocks":[{"text":"x"}]}`))
-	if field != "text" || text != "hello" {
-		t.Fatalf("mcpOutwardTextField = %q %q, want the first top-level non-blank string field", field, text)
-	}
-	if field, _ := mcpOutwardTextField(item, json.RawMessage(`{"blocks":[{"text":"x"}]}`)); field != "" {
-		t.Fatalf("nested-only text gave an editable field %q", field)
-	}
-	fallback := mcpOutwardItemForTest(nil)
-	preview, complete := mcpOutwardPreview("mcptest_send", "Ext", fallback, json.RawMessage(`{"body":{"nested":"x"}}`), "")
-	requireOutward(t, !complete && preview != nil && preview.Truncated, "default-field structural mismatch preview=%+v complete=%v", preview, complete)
 }
 
 func requireOutward(t *testing.T, ok bool, format string, args ...any) {
