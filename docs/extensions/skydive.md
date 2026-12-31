@@ -5,6 +5,32 @@ typed function calling and tool results, voice barge-in and physical-input preem
 Co-pilot / Autopilot / Emergency Stop state machine to the voice extension, the hub control plane and the
 clients. It is opt-in and hidden by default.
 
+## Core admission (Rung 4)
+
+Skydive is a Rung-4 Persona Core capability because its safety interlock spans surfaces that no isolated extension
+can hold together: the hub's credential and route authorization (`extwire` and Hub full-credentials enforcement),
+the Node `persona_native` control kernel, the Desktop native click-through overlay, the Web machine panel and the
+Voice real-time turn interruption. The physical HID preemption (`human_preempted`) and emergency-stop lease
+revocation must cross those boundaries atomically, and an extension that does not own the hub routes, node
+capability negotiation and voice turn cancellation could be bypassed or split-brain the fail-closed latch.
+
+Q1 — Why can this not be a standalone extension under top-level `extensions/<id>/`?
+An extension package cannot register hub-relayed extension routes or a node capability bit, cannot require every
+client (Web, Desktop, Voice) to honor the same authoritative state machine, and cannot interrupt another call's
+model turn or enforce the full-credentials-only owner reset. Splitting the control plane into an extension would
+leave the native HID preemption and emergency-stop interlock outside the components that must enforce it.
+
+Q2 — Why can it not be split into a minimal generic Core seam plus the business logic in an extension?
+The behavior is not a vertical vendor workflow with business policies that can live in a package: it is the
+fail-closed revocation and preemption interlock itself. A generic seam would still need to own the authoritative
+state transitions, route scopes, capability negotiation and synchronous cancellation hooks in Core; moving the
+state machine out would duplicate the invariant or weaken the safety boundary.
+
+Q3 — Does this hardcode one channel, one vendor or one vertical workflow?
+No. The shared state machine and wire types live in domain-neutral contract and controller packages, the voice
+wire is model-neutral with ordered provider adapters, and the hub seam reuses the existing `ControlBatch` channel.
+The core addition is the cross-surface safety interlock, not a vendor-specific integration.
+
 ## Module isolation and control channel
 
 The voice module (`server/internal/modules/voice`) never imports `server/internal/modules/computer-use`. Control
@@ -14,9 +40,9 @@ tools go through the hub HTTP API and the extension manager's thin seam into the
    `tree_revision`.
 2. The voice extension validates the batch locally and posts it to
    `POST /api/v1/machines/{mid}/skydive/batch` (extension scope `agents.control`).
-3. The extension manager (`server/internal/extmgr/skydive`) checks the state machine bindings, the node capability
-   bits and the protected-app policy, then calls the existing `computer.call` `batch` path on the `persona_native`
-   backend.
+3. The manager control plane (`server/internal/skydive/controlplane`) checks the state machine bindings, the node
+   capability bits and the protected-app policy, then calls the existing `computer.call` `batch` path on the
+   `persona_native` backend.
 4. The node's native control kernel re-checks the lease epoch, approval revision, tree revision, protected apps and
    HID arbiter before every step.
 
@@ -32,7 +58,9 @@ The channel preserves these boundaries fail-closed:
 
 ## Model-neutral wire interfaces
 
-The voice module defines optional interfaces alongside `quietContextWire`, `heardWire` and `typedWire`:
+The wire types live in `server/internal/skydive/contract`, the per-call state machine and bounded video input live
+in `server/internal/skydive/controller`, and the provider adapters live beside the voice wires. The optional
+interfaces extend the voice module's `quietContextWire`, `heardWire` and `typedWire`:
 
 - `VideoInputWire`: adaptive screen-frame input. `VideoInput` enforces size, dimension, format and rate caps and
   uses a bounded drop-oldest queue; backpressure steps the adaptive frame rate down toward its floor and a quiet
@@ -55,7 +83,8 @@ Provider adapters are added in the agreed order:
 
 ## State machine
 
-The shared state machine lives in `server/internal/skydive` and is safe for concurrent use:
+The shared state machine lives in `server/internal/skydive/controller` (with wire types in
+`server/internal/skydive/contract`) and is safe for concurrent use:
 
 - **Co-pilot** (`running`): assistive mode; the model may propose batches, but no batch executes outside
   Autopilot. The owner stays in the loop.
@@ -74,9 +103,12 @@ The shared state machine lives in `server/internal/skydive` and is safe for conc
 
 The hub control plane exposes `GET /api/v1/skydive/state`, `POST /api/v1/skydive/mode`,
 `POST /api/v1/skydive/emergency-stop` and the owner-only `POST /api/v1/skydive/reset`; the voice extension mirrors
-the state locally so Emergency Stop and human preemption cancel in-flight work and interrupt the upstream model
-turn at once. Machine identifiers are validated (1-128 characters of letters, digits, dot, underscore, colon, at
-or dash), and reading the state of an unknown machine returns the safe default without creating a controller entry.
+the state locally and polls the authoritative hub state on a bounded cadence independent of video input, so
+Emergency Stop, human preemption and ordinary mode changes reach an active call even when video is off, idle or
+unavailable, canceling in-flight work and interrupting the upstream model turn. Machine identifiers are validated
+(1-128 characters of letters, digits, dot, underscore, colon, at or dash); an identifier, name or ssh alias resolves
+to one canonical machine id, and reading the state of an unknown machine returns `machine_not_found` (HTTP 404)
+without creating a controller entry.
 
 ## Capability negotiation and rolling upgrades
 

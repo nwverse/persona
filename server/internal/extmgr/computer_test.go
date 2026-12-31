@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
 // fakeNoLock and fakeCursor are what each fake Mac (computerMac) was told by computer.nolock and computer.cursor, by
@@ -576,5 +578,36 @@ func TestMachineExtensionToggledWhileRead(t *testing.T) {
 	}
 	if !h.cua().On {
 		t.Fatal("cua on after the toggles")
+	}
+}
+
+func TestKeepComputerHumanPreemptedWithViewerDoesNotDeadlock(t *testing.T) {
+	h := newTestManager(t)
+	h.opts.Devices = &mirrorDevices{ids: []string{"mac-id"}, names: map[string]string{"mac-id": "MacBook"}}
+	ms, svc := h.machinesNow(), h.skydive()
+	if _, err := svc.SetMode("MacBook", skydivecore.ModeAutopilot, 7, 2, ""); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- h.keepComputer(ms[0], proto.Computer{Checked: time.Now(), PersonaControl: &proto.PersonaControlStatus{HumanEpoch: 9}}, time.Now())
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("deadlocked observing human preemption")
+	}
+	st, _, err := svc.State("MacBook")
+	if err != nil || st.Mode != skydivecore.ModeCopilot || st.Phase != skydivecore.PhasePaused || !st.HumanPreempted || st.HumanEpoch != 9 {
+		t.Fatalf("state=%+v err=%v", st, err)
+	}
+}
+
+func TestSkydiveHostBatchUnknownMachineReturnsTypedError(t *testing.T) {
+	h := newTestManager(t)
+	_, err := (skydiveManagerHost{h}).Batch(context.Background(), "missing-machine", "s", "c", "", proto.ControlBatch{})
+	var se *skydivecore.Error
+	if !errors.As(err, &se) || se.Code != skydivecore.CodeMachineNotFound {
+		t.Fatalf("Batch unknown machine error = %v, want machine_not_found", err)
 	}
 }
