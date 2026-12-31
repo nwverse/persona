@@ -34,15 +34,24 @@ class RuntimesParallelTests(unittest.TestCase):
         (tmp / "scripts/ci").mkdir(parents=True)
         (tmp / "sdk/ts").mkdir(parents=True)
         (tmp / "bin").mkdir()
-        for name in ("runtimes.sh", "common.sh", "run.py"):
+        for name in ("runtimes.sh", "common.sh", "run.py", "node-test-shard-hook.mjs"):
             shutil.copyfile(ROOT / "scripts/ci" / name, tmp / "scripts/ci" / name)
         (tmp / "scripts/ci/opencode-contract.mjs").write_text(
-            'console.log("OPENCODE_CONTRACT_OK");\n', encoding="utf-8"
+            'import fs from "node:fs";\n'
+            'fs.appendFileSync(process.env.MOCK_CALLS, `opencode:${process.argv.slice(2).join(" ")}\\n`);\n'
+            'console.log("OPENCODE_CONTRACT_OK");\n',
+            encoding="utf-8",
         )
         for pkg in ("antigravity", "alpha", "beta", "gamma"):
             d = tmp / "integrations" / pkg
             d.mkdir(parents=True)
             (d / "package.json").write_text(f'{{"name":"{pkg}"}}\n', encoding="utf-8")
+        agy_test_dir = tmp / "integrations/antigravity/test"
+        agy_test_dir.mkdir(parents=True)
+        (agy_test_dir / "big.test.js").write_text("// line\n" * 100, encoding="utf-8")
+        (agy_test_dir / "med1.test.js").write_text("// line\n" * 60, encoding="utf-8")
+        (agy_test_dir / "med2.test.js").write_text("// line\n" * 45, encoding="utf-8")
+        (agy_test_dir / "small.test.js").write_text("// line\n" * 10, encoding="utf-8")
 
         fail_list = " ".join(fail_pkgs)
         fake_exe.write(
@@ -148,6 +157,147 @@ echo "BUN_OK"
             )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("CI_RUNTIMES_JOBS must be a positive integer", proc.stderr)
+
+    def test_rejects_unknown_shard(self):
+        with tempfile.TemporaryDirectory(prefix="persona-runtimes-badshard-") as tmp_str:
+            tmp = Path(tmp_str)
+            env = self.make_fixture(tmp)
+            proc = subprocess.run(
+                [host_bash.bash(), str(tmp / "scripts/ci/runtimes.sh"), "bogus-shard"],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("unknown shard bogus-shard", proc.stderr)
+
+    def test_sharded_modes_cover_every_suite_disjointly(self):
+        with tempfile.TemporaryDirectory(prefix="persona-runtimes-shards-") as tmp_str:
+            tmp = Path(tmp_str)
+            env = self.make_fixture(tmp)
+            # Wrap real node so we can log `node --test` invocations inside antigravity shards while
+            # still executing scripts/ci/opencode-contract.mjs directly.
+            real_node = shutil.which("node")
+            self.assertIsNotNone(real_node)
+            fake_exe.write(
+                tmp / "bin/node",
+                f"""#!/usr/bin/env bash
+if [ "$1" = "--test" ]; then
+  printf 'node-test:%s:%s\\n' "$(basename "$PWD")" "$*" >> "$MOCK_CALLS"
+  exit 0
+fi
+exec {real_node!r} "$@"
+""",
+            )
+            env["CI_RUNTIMES_TEST_CONCURRENCY"] = "3"
+            seen_agy_files = []
+            for shard in ("antigravity-1", "antigravity-2", "antigravity-3", "opencode-1", "opencode-2", "sdk-and-integrations"):
+                (tmp / "calls.log").write_text("", encoding="utf-8")
+                proc = subprocess.run(
+                    [host_bash.bash(), str(tmp / "scripts/ci/runtimes.sh"), shard],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, f"shard={shard}\n{proc.stdout}\n{proc.stderr}")
+                calls = (tmp / "calls.log").read_text().splitlines()
+                if shard in ("antigravity-1", "antigravity-2", "antigravity-3"):
+                    self.assertIn("antigravity:run check:build", calls)
+                    self.assertNotIn("ts:ci --no-audit --no-fund", calls)
+                    test_calls = [c for c in calls if c.startswith("node-test:antigravity:")]
+                    self.assertEqual(len(test_calls), 1, calls)
+                    parts = test_calls[0].split(":")[-1].split()
+                    self.assertEqual(parts[:2], ["--test", "--test-concurrency=3"])
+                    seen_agy_files.extend(parts[2:])
+                elif shard == "opencode-1":
+                    self.assertEqual(calls, ["opencode:--version 1.19.6"])
+                elif shard == "opencode-2":
+                    self.assertEqual(calls, ["opencode:--version 2.5.1"])
+                elif shard == "sdk-and-integrations":
+                    self.assertIn("ts:ci --no-audit --no-fund", calls)
+                    self.assertIn("bun:test", calls)
+                    self.assertNotIn("antigravity:run check:build", calls)
+                    for pkg in ("alpha", "beta", "gamma"):
+                        self.assertIn(f"{pkg}:test -- --test-concurrency=3", calls)
+                    self.assertFalse(any(c.startswith("antigravity:test") for c in calls), calls)
+                    self.assertFalse(any(c.startswith("opencode:") for c in calls), calls)
+            expected_agy = [
+                "test/big.test.js",
+                "test/med1.test.js",
+                "test/med2.test.js",
+                "test/small.test.js",
+            ]
+            self.assertEqual(sorted(seen_agy_files), expected_agy)
+            self.assertEqual(len(seen_agy_files), len(set(seen_agy_files)))
+
+    def test_node_test_shard_hook_partitions_target_file_disjointly(self):
+        with tempfile.TemporaryDirectory(prefix="persona-node-hook-") as tmp_str:
+            tmp = Path(tmp_str)
+            hook = ROOT / "scripts/ci/node-test-shard-hook.mjs"
+            target = tmp / "queue-handoff.test.js"
+            other = tmp / "other.test.js"
+            target.write_text(
+                "import { test } from 'node:test'\n"
+                "for (const i of [1, 2, 3, 4, 5, 6, 7]) {\n"
+                "  test(`qh-${i}`, () => { console.log(`RAN_QH_${i}`) })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            other.write_text(
+                "import { test } from 'node:test'\n"
+                "test('other-1', () => { console.log('RAN_OTHER_1') })\n",
+                encoding="utf-8",
+            )
+            seen = []
+            for idx in (1, 2, 3):
+                env = dict(
+                    os.environ,
+                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js",
+                    PERSONA_NODE_TEST_SPLIT_SHARD=f"{idx}/3",
+                )
+                proc = subprocess.run(
+                    ["node", "--import", str(hook), "--test", str(target), str(other)],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                # Non-target file runs in full on every invocation (TAP prefixes console.log with `# `).
+                self.assertIn("RAN_OTHER_1", proc.stdout)
+                shard_ran = [
+                    line.lstrip("# ").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.lstrip("# ").strip().startswith("RAN_QH_")
+                ]
+                self.assertTrue(shard_ran, proc.stdout)
+                seen.extend(shard_ran)
+            self.assertEqual(sorted(seen), [f"RAN_QH_{i}" for i in range(1, 8)])
+            self.assertEqual(len(seen), len(set(seen)))
+
+    def test_opencode_contract_rejects_unknown_version_and_invalid_shard(self):
+        script = ROOT / "scripts/ci/opencode-contract.mjs"
+        for bad_args, needle in (
+            (["--version", "9.9.9"], "Unknown OpenCode contract version"),
+            (["--shard", "3/2"], "Invalid OpenCode contract shard"),
+            (["--shard", "bad"], "Invalid OpenCode contract shard"),
+            (["--unknown-flag"], "Unknown opencode-contract argument"),
+        ):
+            with self.subTest(bad_args=bad_args):
+                proc = subprocess.run(
+                    ["node", str(script), *bad_args],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(needle, proc.stderr)
 
 
 class ServerModuleBuildsTests(unittest.TestCase):
@@ -438,6 +588,9 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         text = (ROOT / "scripts/ci/core-install.py").read_text(encoding="utf-8")
         self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
+        self.assertIn("warm shared Go package exports", text)
+        self.assertIn("_default_gzip_level", text)
+        self.assertIn("_gzip_file", text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
         self.assertIn("_make_work_dir", text)
@@ -445,6 +598,23 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn("run_full_install_and_checks", text)
         self.assertIn("client_ip=core.ip", text)
         self.assertIn("client_ip=full.ip", text)
+
+    def test_core_install_stored_gzip_writes_valid_rfc1952_stream(self):
+        import gzip
+        spec = importlib.util.spec_from_file_location("core_install_gzip_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+        with tempfile.TemporaryDirectory(prefix="persona-core-gz-") as tmp_str:
+            src = Path(tmp_str) / "sample-bin"
+            payload = b"persona-core-install-stored-gzip-payload" * 1024
+            src.write_bytes(payload)
+            ci_mod._gzip_file(src, "-0")
+            gz_path = Path(str(src) + ".gz")
+            self.assertTrue(gz_path.exists())
+            with gzip.open(gz_path, "rb") as f:
+                self.assertEqual(f.read(), payload)
+            with mock.patch.dict(os.environ, {"PERSONA_CI_GZIP_LEVEL": "-9"}):
+                self.assertEqual(ci_mod._default_gzip_level(Path(tmp_str)), "-9")
 
     def test_server_vet_lpt_partition_covers_every_package_disjointly(self):
         spec = importlib.util.spec_from_file_location("server_vet_under_test", ROOT / "scripts/ci/server-vet.py")
@@ -495,6 +665,14 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertEqual(site.since(0, client_ip="172.18.0.3"), ["/dl/core-personad-linux-amd64.gz", "/dl/core-SHA256SUMS"])
         self.assertEqual(site.since(0, client_ip="172.18.0.4"), ["/dl/personad-linux-amd64.gz", "/dl/SHA256SUMS"])
         self.assertEqual(len(site.since(0)), 4)
+        self.assertEqual(
+            ci_mod.full_names(["/dl/core-latest.json", "/dl/android.json", "/dl/core-SHA256SUMS"]),
+            [],
+        )
+        self.assertEqual(
+            ci_mod.full_names(["/dl/android.json", "/dl/personad-linux-amd64.gz"]),
+            ["/dl/personad-linux-amd64.gz"],
+        )
 
     def test_core_smoke_and_samples_skip_dwarf_and_overlap_postgres(self):
         smoke_text = (ROOT / "scripts/ci/core-only-smoke.py").read_text(encoding="utf-8")

@@ -311,7 +311,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityChannelProxyPreserve, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withRecording(withPools(slices.Clone(capabilities), svc), svc)
@@ -1487,7 +1487,7 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		if err := decode(&p); err != nil {
 			return err
 		}
-		s.nameAgentTabLater(p)
+		s.agentNaming().NameAgentTabLater(p)
 	case assistantwire.EventConversationSent:
 		var p ConversationSent
 		if err := decode(&p); err != nil {

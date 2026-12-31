@@ -35,7 +35,9 @@ import (
 // effort max and a goal from done_when; the card's task records what ran and why.
 func TestStartDefaultsFillWhatTheTaskLeavesOpen(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep", "quick"), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return fullDefaults("deep", "quick"), true
+	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
@@ -80,7 +82,7 @@ func TestStartDefaultsYieldToTheCaller(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
 			task := defaultsTask()
 			c.edit(&task)
 			if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -101,7 +103,9 @@ func TestStartDefaultsNoneLeaveTheStartAsItWas(t *testing.T) {
 	run := func(stub bool) map[string]any {
 		s, f := defaultsHub(t)
 		if stub {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{}, false
+			})
 		}
 		task := defaultsTask()
 		if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -136,7 +140,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 	resets := time.Now().Add(2 * time.Hour)
 	s.models().RecordHealth(ctx, "box", "gateway", models.HealthResult{Err: "You've hit your usage limit", Source: models.HealthSourceSession,
 		Kind: models.ErrKindUsageLimit, ResetsAt: &resets})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		return fullDefaults("gone", "elsewhere", "limited", "plain"), true
 	})
 	task := defaultsTask()
@@ -154,7 +158,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 	}
 	// None usable: the task starts as it would have with no preset, and says why.
 	s, f = defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("gone"), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("gone"), true })
 	task = defaultsTask()
 	if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 		t.Fatal(err)
@@ -171,7 +175,7 @@ func TestStartDefaultsPassOverPresetsThatCannotRun(t *testing.T) {
 // Weights share starts among the usable presets in proportion; without weights the first usable one always wins.
 func TestStartDefaultsWeights(t *testing.T) {
 	ctx := context.Background()
-	pick := func(roll int, choices ...PresetChoice) any {
+	pick := func(roll int, choices ...models.PresetChoice) any {
 		s, f := defaultsHub(t)
 		old := presetIntN
 		presetIntN = func(n int) int {
@@ -183,14 +187,14 @@ func TestStartDefaultsWeights(t *testing.T) {
 		t.Cleanup(func() { presetIntN = old })
 		d := fullDefaults()
 		d.Presets = choices
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return d, true })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return d, true })
 		task := defaultsTask()
 		if _, _, err := s.startTaskAgent(ctx, &task, false); err != nil {
 			t.Fatal(err)
 		}
 		return startsOf(f)[0]["model"]
 	}
-	weighted := []PresetChoice{{Name: "deep", Weight: 1}, {Name: "gone", Weight: 5}, {Name: "quick", Weight: 3}}
+	weighted := []models.PresetChoice{{Name: "deep", Weight: 1}, {Name: "gone", Weight: 5}, {Name: "quick", Weight: 3}}
 	if got := pick(0, weighted...); got != "gw-deep" {
 		t.Fatalf("roll 0: %v", got)
 	}
@@ -205,7 +209,7 @@ func TestStartDefaultsWeights(t *testing.T) {
 // A goal goes only with criteria, to Claude Code and Codex alike; ultracode and effort max only to Claude Code.
 func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task := defaultsTask()
 	task.DoneWhen = nil
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -217,7 +221,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 
 	s, f = defaultsHub(t)
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task = defaultsTask()
 	task.Launcher = "cx"
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -233,7 +237,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 	// Codex without criteria: no goal either.
 	s, f = defaultsHub(t)
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task = defaultsTask()
 	task.Launcher, task.DoneWhen = "cx", nil
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -247,7 +251,7 @@ func TestStartDefaultsOnlyWhatTheAgentTakes(t *testing.T) {
 // A source can ask for the self-planning constraint in the prompt: for launches whose model does not act on effort.
 func TestStartDefaultsPlanFirstGoesInThePrompt(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		d := fullDefaults()
 		d.PlanFirst = true
 		return d, true
@@ -267,7 +271,7 @@ func TestStartDefaultsGoalRefusedStartsWithoutIt(t *testing.T) {
 	s, f := defaultsHub(t)
 	f.refuseGoal = &rpc.Error{Code: proto.CodeStartGoalUnsupported, Message: "the node is too old"}
 	f.refuseUltra = &rpc.Error{Code: "ultracode_unsupported", Message: "no ultracode here"}
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults(), true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults(), true })
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
@@ -294,7 +298,9 @@ func TestStartDefaultsFactsSayWhoSupervises(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	seen := stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+	seen := stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{}, false
+	})
 	ctx := context.Background()
 	plan := func(conversation, supervisor string, task map[string]any) {
 		t.Helper()
@@ -455,7 +461,7 @@ func TestStartDefaultsRoute(t *testing.T) {
 			t.Errorf("%s: %d %s", c.name, code, body)
 		}
 	}
-	if d, ok, _ := s.startDefaults(context.Background(), StartFacts{Role: "worker"}); !ok || d.By != "kit" {
+	if d, ok, _ := s.startDefaults(context.Background(), models.StartFacts{Role: "worker"}); !ok || d.By != "kit" {
 		t.Fatalf("the extension's policy is not the one in force: %+v", d)
 	}
 	// The policy in force reaches a task start.
@@ -494,8 +500,8 @@ func TestStartDefaultsRoute(t *testing.T) {
 func TestStartDefaultsDroppedKeepsTheCallersModelAndUltracode(t *testing.T) {
 	s, f := defaultsHub(t)
 	off := false
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Effort: "max", Presets: []PresetChoice{{Name: "plain"}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max", Presets: []models.PresetChoice{{Name: "plain"}}}, true
 	})
 	task := defaultsTask()
 	task.Model = "gw-own"
@@ -530,7 +536,9 @@ func TestStartDefaultsDroppedKeepsTheCallersModelAndUltracode(t *testing.T) {
 		t.Fatalf("the caller's explicit ultracode off was lost: %v", task.Ultracode)
 	}
 	on := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Ultracode: &on}, true })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Ultracode: &on}, true
+	})
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
 		t.Fatal(err)
 	}
@@ -547,8 +555,8 @@ func TestStartDefaultsPresetStartsAsIfTheTaskNamedIt(t *testing.T) {
 		s, f := defaultsHub(t)
 		task := defaultsTask()
 		if policy {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Presets: []PresetChoice{{Name: "plain"}}}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Presets: []models.PresetChoice{{Name: "plain"}}}, true
 			})
 		} else {
 			task.Tier = "plain"
@@ -605,8 +613,8 @@ func TestStartDefaultsRouteRejectsEmptyThenAndAnUnknownExtension(t *testing.T) {
 // The policy is visible only with its own scope: an assistant.ask extension reads GET /api/v1/assistant without it.
 func TestStartDefaultsHiddenFromTheGeneralSettingsRoute(t *testing.T) {
 	s, f := defaultsHub(t)
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Effort: "max"}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Effort: "max"}, true
 	})
 	storeStartDefaults(t, s, `{"rules":[{"then":{"effort":"max"}}]}`)
 	rec := httptest.NewRecorder()
@@ -626,11 +634,11 @@ func TestStartDefaultsDroppedWhenThePolicyNoLongerApplies(t *testing.T) {
 	s, f := defaultsHub(t)
 	on := func() bool { return true }
 	off := func() bool { return false }
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 		if on() {
-			return StartDefaults{Effort: "max", Presets: []PresetChoice{{Name: "deep"}}, PlanFirst: true}, true
+			return models.StartDefaults{Effort: "max", Presets: []models.PresetChoice{{Name: "deep"}}, PlanFirst: true}, true
 		}
-		return StartDefaults{}, false
+		return models.StartDefaults{}, false
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -666,8 +674,8 @@ func TestStartDefaultsPresetOnAHiddenLauncher(t *testing.T) {
 		t.Fatal(err)
 	}
 	saveTiers(t, s, map[string]models.ModelTier{"h": {Launcher: "secret", Model: "m-1"}})
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "h"}}}, true
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "h"}}}, true
 	})
 	task := defaultsTask()
 	if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -687,8 +695,11 @@ func TestStartDefaultsRoleAndLeaderWorkerFacts(t *testing.T) {
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
-	var got StartFacts
-	stubStartDefaults(s, func(facts StartFacts) (StartDefaults, bool) { got = facts; return StartDefaults{}, false })
+	var got models.StartFacts
+	stubStartDefaults(s, func(facts models.StartFacts) (models.StartDefaults, bool) {
+		got = facts
+		return models.StartDefaults{}, false
+	})
 	ctx := context.Background()
 
 	// The leader's own task, supervised by the leader conversation, with its coding agent (the session a worker's
@@ -739,11 +750,11 @@ func TestStartDefaultsRetryUnderAChangedRuleKeepsNothingOfTheOldRule(t *testing.
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
 			first := true
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
 				if first {
 					return fullDefaults("deep"), true // ultracode on, effort max, a goal, preset deep
 				}
-				return StartDefaults{PlanFirst: true}, true // a different rule: only the self-planning prompt
+				return models.StartDefaults{PlanFirst: true}, true // a different rule: only the self-planning prompt
 			})
 			task := defaultsTask()
 			c.edit(&task)
@@ -778,7 +789,9 @@ func TestStartDefaultsNotStoredWithTheTask(t *testing.T) {
 	s, f := defaultsHub(t)
 	ctx := context.Background()
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), policy })
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return fullDefaults("deep"), policy
+	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Fix the build","prompt":"fix the build",
 		"machine":"box","cwd":"/Users/me/code/app","why":"the repo is on box","permission":"bypassPermissions",
 		"done_when":["CI is green","the fix is merged"],"expect_minutes":30}]}`))
@@ -835,7 +848,7 @@ func TestStartDefaultsStoredTaskKeepsItsOwnValues(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f := defaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return fullDefaults("deep"), true })
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) { return fullDefaults("deep"), true })
 			task := defaultsTask()
 			task.Ultracode, task.Effort = c.ultracode, c.effort
 			if _, _, err := s.startTaskAgent(context.Background(), &task, false); err != nil {
@@ -862,8 +875,8 @@ func TestStartDefaultsPermissionOfThePolicysAgentNotStored(t *testing.T) {
 	f.zshrc["box"] = append(f.zshrc["box"], proto.Launcher{Name: "cx", Source: "zshrc", Agent: "codex"})
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.cx"}) // the task's own default runs Codex
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{Presets: []PresetChoice{{Name: "plain"}}, By: "Example"}, policy // a Claude Code preset
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{Presets: []models.PresetChoice{{Name: "plain"}}, By: "Example"}, policy // a Claude Code preset
 	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Fix the build","prompt":"fix the build",
 		"machine":"box","cwd":"/Users/me/code/app","why":"the repo is on box","permission":"acceptEdits",
@@ -914,8 +927,8 @@ func TestStartDefaultsARuleThatFillsNothingStoresAsWithout(t *testing.T) {
 		t.Helper()
 		s, _ := defaultsHub(t)
 		if rule {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
 			})
 		}
 		task := defaultsTask()
@@ -975,13 +988,17 @@ func TestStartDefaultsCodexGoalByDefault(t *testing.T) {
 	}
 	// A stub that finds no rule, and a rule that fits but says nothing about the goal: the default still applies.
 	none := func(s *Service) {
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{}, false })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{}, false
+		})
 	}
 	if st := codexStart(t, "cx", criteria, none); st["goal"] != want {
 		t.Fatalf("codex, no rule fits: %v", st)
 	}
 	silent := func(s *Service) {
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Effort: "max", By: "Example"}, true })
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{Effort: "max", By: "Example"}, true
+		})
 	}
 	if st := codexStart(t, "cx", criteria, silent); st["goal"] != want {
 		t.Fatalf("codex, a rule silent on the goal: %v", st)
@@ -1085,8 +1102,8 @@ func TestStartDefaultsRefusedDefaultGoalLeavesNoNote(t *testing.T) {
 	}
 	asked := func(s *Service, f *fakeHub) {
 		refuse(s, f)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
 		})
 	}
 	starts, task = codexStarts(t, "codex-app", criteria, asked)

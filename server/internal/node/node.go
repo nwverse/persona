@@ -71,6 +71,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/inputhelper"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	archiveops "github.com/nwverse/persona/server/internal/node/machineops/local/archive"
@@ -205,11 +206,7 @@ type Node struct {
 	serveCtx context.Context
 
 	// doctorAt replaces the places node.doctor looks at (tests; doctor_rpc.go).
-	doctorAt func() DoctorOptions
-	// machineProcs replaces process inspection and signaling in tests (machine_health.go).
-	machineProcs *machineProcsOps
-	// serviceRunner replaces service action commands in tests.
-	serviceRunner *machineServiceRunner
+	doctorAt func() doctor.Options
 	// fileReadDeps replaces file.read's filesystem operations in tests.
 	fileReadDeps   *filelocal.FileReadDeps
 	workspaceState localws.State
@@ -219,7 +216,7 @@ type Node struct {
 	home                string
 	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
 	pruneBeforeRelock   func() // test seam: mutate liveness/configuration after disk checks and before relocking
-	listHomeAlias       listHomeAlias
+	codexHomeAlias      codexhome.AliasCache
 	sessionScope        *nodeSessionScope
 	dir                 string // ~/.persona
 	exe                 string // this program's file, links followed: what an update replaces ("" in tests: bin)
@@ -397,7 +394,7 @@ type Node struct {
 	freshForks        map[string]bool
 	starts            startLog // sessions starting in the background (starting.go)
 	uploadsOnce       sync.Once
-	uploads           *filelocal.Uploads // files arriving from the phone (machineops/local)
+	uploads           *filelocal.Uploads // phone upload registry (machineops/local)
 	machineFilesOnce  sync.Once
 	machineFiles      *filelocal.Files // file operations and knowledge (machineops/local)
 	machineEditorOnce sync.Once
@@ -418,9 +415,9 @@ type Node struct {
 	// missingTranscripts: live Claudes seen working with no transcript found (transcript_missing.go).
 	missingTranscripts missingTranscripts
 
-	// share: what the node keeps of launcher switches outside the state records, shared by a resident node's Nodes
-	// (switch_share.go, attach.go); nil until the first use when attach set none (switches).
-	share atomic.Pointer[switchShare]
+	// carriedBooks are the resident node's books, set by attach; a node that serves one connection uses ownBooks (books).
+	carriedBooks *resident.Books
+	ownBooks     resident.Books
 
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
@@ -463,6 +460,7 @@ type Node struct {
 	mgrEpoch resident.ConnEpoch
 	// handsOn is what a resident node's connections hand on to each other; nil when this one is the node's only connection.
 	handsOn *nodeassistant.Resident
+	reviews *sessionexec.LoadedConnection[reviewSeat] // residentShare.reviews, nil like handsOn
 	// Resuming (attach_resume.go): a resident node keeps a connection whose transport ended resumeWindow for the
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
@@ -564,9 +562,8 @@ type Node struct {
 	// live in internal/modules/screen-share/nodescreen behind this port.
 	media screenport.Media
 	// links: the screen sessions (#6398, screenlink): a live screen whose phone asked for one has its RFB and video
-	// streams as channels of one session, so they can move between routes without losing a byte. nil: never.
-	links   screenport.Links
-	linksMu sync.Mutex // serialize session admission with module shutdown
+	// streams as channels of one session, so they can move between routes without losing a byte.
+	links machineops.ScreenLinks
 	// inputs: pixel scrolling (#7775, machineops/inputhelper): on a Mac, each paired 5900 stream is read for the phone's scroll
 	// records, which go to Persona Input. The RFB record parser is the screen-share module's InputWrap; without it the
 	// streams pass as they come.
@@ -758,14 +755,14 @@ func New(version string, args ...any) (*Node, error) {
 	// on this computer's LAN and Tailscale addresses, only while a session is live, and never when the macOS firewall
 	// would ask about it. Without the module a live screen is the plain relayed stream.
 	if newLinks := screenport.New(); newLinks != nil {
-		n.links = newLinks(n.logger.Printf)
+		n.links.Set(newLinks(n.logger.Printf))
 	}
 	n.configureCodex(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
 	n.state = newRecords()
-	go sweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
+	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
 		diskindex.ConfigureRoot(cacheDir, diskindex.DefaultMaxBytes)
 	}
@@ -843,6 +840,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.gateClosedSince, n.gateDropLogAt, n.gateDropCount, n.gateLoggedDrop = time.Now(), time.Time{}, 0, false
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
+	n.joinReviews()
+	n.books().Switches().Join(switchConnection{n})
 	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (admitAssistant)
 	n.peer.AcceptEpoch = true
@@ -969,14 +968,15 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.quotaWindows().Run(ctx)
 	go n.sampleMetrics(ctx)
 	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
-	go n.watchPorts(ctx)
+	go machineops.WatchPorts(ctx, &n.ports, portSources{n}, n.logger.Printf, n.notifySessions)
 	go n.processes.WatchMarks(ctx, markRecords{n})
 	go n.closeFinishedLoop(ctx) // finished Agents' terminals after their grace period (finished_close.go)
 	go n.localWorkspace().RunWorktreeCacheSweepLoop(ctx)
 	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
-	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
+	defer n.stopReviews()
+	defer n.books().Switches().Leave(switchConnection{n}) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
 	defer n.hookOut.Wait(5 * time.Second)
 	defer n.terms.RevokeOutput()
@@ -1073,7 +1073,7 @@ func (n *Node) persistState(id string, v record.Saved) {
 	}
 	if err := n.notifyStateVer(id, v, ver, sd.ConnEpoch()); err != nil {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "send_error")
-		n.switches().keep(n, v)
+		n.books().Switches().Keep(switchConnection{n}, v)
 	} else if v.NamesCreation() {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "sent_unacknowledged")
 	}
@@ -1109,7 +1109,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}
 	forgetOfflineScan()
 	n.flushSegmentInputs()
-	n.switches().receive(n)
+	n.books().Switches().Receive(switchConnection{n}, n.state)
+	n.takeReviews()
 	n.state.ClearStoppedTasks(n.takeStoppedTasks)
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.Panes()
@@ -1347,8 +1348,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return netdiag.Diagnose(ctx, params)
 	case proto.MethodMachineCleanup:
 		return netdiag.Cleanup(ctx, params)
-	case proto.MethodMachineStorageCleanup:
-		return n.machineStorageCleanup(ctx, params)
 	}
 	if method == codexTakeoverPrepare || method == codexTakeoverCommit {
 		return n.codexTakeoverCall(ctx, method, params)
@@ -1964,7 +1963,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, localext.SelectionError(assistantskills.ErrReference)
 		}
 		if err := n.switchNowElsewhere(method, p.SessionID, params); err != nil {
-			return nil, err // the runtime would take the message without the switch (launcher_switch.go)
+			return nil, err // the runtime would take the message without the switch (sessionexec/switchflow/launcher.go)
 		}
 		dctx := runtimeextras.WithRuntimeDispatchCtx(ctx, gen, false)
 		if isAgyDesktopSessionID(p.SessionID) {
@@ -2320,7 +2319,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.memoryOwner().Handle(a)
-	case "session.switch": // the switch picked a moment before, carried out now with no message (launcher_switch.go)
+	case "session.switch": // the switch picked a moment before, carried out now with no message (sessionexec/switchflow/launcher.go)
 		var to struct {
 			From string `json:"from"`
 		}
@@ -2524,7 +2523,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		until := time.Now().Add(claude.AnswerWait)
 		if dl.Multi || dl.Rev != "" { // no key lands in a message being typed, nor a message between the check and the key
-			if err := n.switchingRefusal(p.SessionID); err != nil { // a launcher switch, maybe on the last connection's Node
+			if err := n.switching().Refusal(p.SessionID); err != nil { // a launcher switch, maybe on the last connection's Node
 				return nil, err
 			}
 			unlock, err := n.execution().Writes().Enter(ctx, p.SessionID)
@@ -2992,8 +2991,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case methodPreviewServers: // a session folder's dev servers, from its .claude/launch.json (preview_launch.go)
 		return previewlocal.Servers(ctx, params)
 	case methodPreviewStart: // run one of them in a new terminal tab, after the user confirmed its command
-		return previewlocal.Start(ctx, params, panePrefix, n.previewTerminal, n.refreshPreview)
-	case methodPreviewOpen: // a headless browser tab on a dev-server port or a remote URL, on a stream (preview.go)
+
+		return previewlocal.Start(ctx, params, panePrefix,
+			func(ctx context.Context, kind, workspace, cwd, name string) (host.Launcher, *host.Created, error) {
+				return previewlocal.OpenTerminal(ctx, previewTerminalHost{n: n}, kind, workspace, cwd, name)
+			},
+			func(ctx context.Context, launch host.Launcher) {
+				previewlocal.RefreshHost(ctx, previewTerminalHost{n: n}, launch)
+			})
+	case methodPreviewOpen: // a headless browser tab on a port of this computer, on a stream (preview.go)
+
 		return n.preview.Open(ctx, params, n.streams, n.logf)
 	case "space.rename":
 		name, err := n.renameSpace(ctx, p.WorkspaceID, p.Name)

@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -272,7 +273,7 @@ func (n *Node) startWorkAgent(ctx context.Context, launch host.Launcher, cwd, la
 }
 
 // startWorkAgentWithResume is startWorkAgent with an optional native Antigravity conversation UUID to resume
-// (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (engine_switch.go).
+// (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (sessionexec/switchflow/move.go).
 func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string) (*proto.Session, error) {
 	return n.startWorkAgentWithConfig(ctx, launch, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv, nil)
 }
@@ -327,7 +328,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	cmd = start.commandEnv(ctx, cmd, shells...)
 	cmd = n.workAgentStartCommand(ctx, launch, kind, command, cmd, shells...)
-	if modelswitch.CdFirst(ctx) {
+	if switchflow.CdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}
 	if mark := start.startingMark(pane); mark != nil {
@@ -376,10 +377,12 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		start.beforeFirstMessage(ctx, pane)
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
-			if _, ok := modelswitch.EngineHistoryOf(ctx); ok && !maybeDelivered(err) {
-				n.state.TransferEngineHistory(id, nil)
+			err = fmt.Errorf("send first message: %w", err)
+			if adoptedPane(ctx) != nil && !errors.Is(err, host.ErrNotDelivered) && !errors.Is(err, host.ErrNoAgent) {
+				// A switch's message (sessionexec/switchflow/move.go) may be in the agent: the session it is for goes with it.
+				return &proto.Session{SessionID: id}, modelswitch.UnconfirmedStart(err)
 			}
-			return nil, fmt.Errorf("send first message: %w", err)
+			return nil, err
 		}
 	}
 	var session *proto.Session
@@ -474,7 +477,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 // cold start still registers within it; when the agy runtime package is missing or the companion never comes up, the
 // wait must end as a failed start instead of polling forever: the hub deadline does not cancel the node handler for
 // session.start, so an unbounded loop pinned the RPC, held the reload active slot and blocked node drain, and left the
-// task dispatching with no failed start for task_retry (#24107). A variable so tests shorten the bound.
+// task dispatching with no failed start for task_retry (#24107). A variable so tests doctor.Shorten the bound.
 var workAgentRegisterWait = 90 * time.Second
 
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
@@ -539,7 +542,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 }
 
 // abandonStartWait is how long each cleanup discovery window waits for herdr to report a slow-starting agent.
-// It is a variable so tests can shorten the no-agent path.
+// It is a variable so tests can doctor.Shorten the no-agent path.
 var abandonStartWait = time.Second
 
 func (n *Node) abandonStartAfterDone(ctx context.Context, created *host.Created, kind string, done func(), err error) error {
@@ -857,11 +860,11 @@ func (o agyPaneOwner) Interrupt(ctx context.Context, _ agentexec.Binding, _ agen
 
 func (o agyPaneOwner) ApplySwitch(ctx context.Context, id string, opts sendOpts, msg paneMessage) (bool, error) {
 	_ = o.n.state.Loaded(ctx)
-	ps := o.n.pendingSwitch(id)
+	ps := o.n.switching().Pending(id)
 	if ps == nil || ps.Agent == "" {
 		return false, nil
 	}
-	return o.n.applyEngineSwitch(ctx, id, o.agent.PaneID, agyAgent, *ps, msg.Text, msg.Images, opts)
+	return o.n.switchingFor(opts).Move(ctx, id, o.agent.PaneID, agyAgent, *ps, msg.Text, len(msg.Images) > 0)
 }
 
 func (o agyPaneOwner) Modes(ctx context.Context, id string, a host.Agent, params json.RawMessage) (any, error) {
