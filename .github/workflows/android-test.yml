@@ -181,23 +181,29 @@ jobs:
         if: steps.preinstalled.outputs.remote_gradle_cache == 'true'
         uses: actions/cache/restore@v4
         with:
-          # Include modules-2/metadata-* (module-metadata.bin, resource-at-url.bin, descriptors/), generated
-          # Gradle API JARs, and compiled Kotlin DSL scripts/accessors (~18 MB per build) alongside files-2.1 so
-          # Gradle skips Maven metadata re-resolution (#51345) and ~20s of Kotlin DSL script recompilation (#51961)
-          # on every ephemeral runner. Space Pro lanes use a separate entry populated by test-platform-spacepro so
-          # PICO Spatial BOM artifacts are cached too (#51464).
+          # Keep the exact 3-path layout of v2 so every PR immediately hits the pre-warmed main cache without
+          # changing actions/cache's path-derived version hash (#51345, #51961). Space Pro lanes use a separate
+          # entry populated by test-platform-spacepro so PICO Spatial BOM artifacts are cached too (#51464).
           path: |
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
             ~/.gradle/caches/9.8.2/generated-gradle-jars
-            ~/.gradle/caches/9.8.2/kotlin-dsl
-          key: ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v3' || 'v3' }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v2' || 'v2' }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v3' || 'v3' }}-
-            ${{ runner.os }}-gradle-deps-v3-
             ${{ runner.os }}-gradle-deps-${{ (matrix.lane == 'test-platform-spacepro' || matrix.lane == 'lint-spacepro') && 'spacepro-v2' || 'v2' }}-
             ${{ runner.os }}-gradle-deps-v2-
             ${{ runner.os }}-gradle-deps-v1-
+      - name: Restore compiled Gradle Kotlin DSL script cache
+        id: gradle-kotlin-dsl
+        if: steps.preinstalled.outputs.remote_gradle_cache == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          # Cache compiled Kotlin DSL scripts/accessors (~18 MB per build, zero workspace-path references) in its
+          # own small cache entry so adding it never invalidates the 500 MB gradle-deps v2 version hash (#51961).
+          path: ~/.gradle/caches/9.8.2/kotlin-dsl
+          key: ${{ runner.os }}-gradle-kotlin-dsl-v1-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-kotlin-dsl-v1-
       - uses: gradle/actions/setup-gradle@v4
         with:
           # When cluster-internal remote HTTP Build Cache is active, disable setup-gradle's slow full-home
@@ -313,8 +319,8 @@ jobs:
         if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-platform-spacepro') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          find "$HOME/.gradle/caches/modules-2" "$HOME/.gradle/caches/9.8.2/generated-gradle-jars" "$HOME/.gradle/caches/9.8.2/kotlin-dsl" \
-            -maxdepth 5 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+          find "$HOME/.gradle/caches/modules-2" "$HOME/.gradle/caches/9.8.2/generated-gradle-jars" \
+            -maxdepth 3 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
       - name: Save lightweight Gradle dependency JAR cache
         if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && (matrix.lane == 'build-apk' || matrix.lane == 'test-platform-spacepro') && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -323,8 +329,19 @@ jobs:
             ~/.gradle/caches/modules-2/files-2.1
             ~/.gradle/caches/modules-2/metadata-*
             ~/.gradle/caches/9.8.2/generated-gradle-jars
-            ~/.gradle/caches/9.8.2/kotlin-dsl
           key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+      - name: Clean Gradle Kotlin DSL cache locks before saving
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-kotlin-dsl.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          find "$HOME/.gradle/caches/9.8.2/kotlin-dsl" \
+            -maxdepth 5 \( -name '*.lock' -o -name 'gc.properties' \) -delete 2>/dev/null || true
+      - name: Save compiled Gradle Kotlin DSL script cache
+        if: success() && steps.preinstalled.outputs.remote_gradle_cache == 'true' && matrix.lane == 'build-apk' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.gradle-kotlin-dsl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.gradle/caches/9.8.2/kotlin-dsl
+          key: ${{ steps.gradle-kotlin-dsl.outputs.cache-primary-key }}
       - name: Save public Robolectric runtime dependencies
         if: success() && steps.preinstalled.outputs.robolectric != 'true' && (github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
