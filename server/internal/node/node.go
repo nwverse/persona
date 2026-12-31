@@ -54,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
+	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -323,8 +324,7 @@ type Node struct {
 	paneSeen            map[string]time.Time                    // claude pane without a host session id -> first seen (zero: there when node started)
 	settings            modelpool.Settings                      // the one mode/effort/model/confirmation ledger (modes.go)
 	ultracodes          map[string]*ultracodeState              // independent Claude ultracode workflow book (ultracode.go)
-	heldSends           heldSendLog                             // messages outside Claudes held, by session (heldsend.go)
-	heldScans           heldScanCache                           // memoized transcript-take verdicts for held records (held_scan_cache.go)
+	heldSends           claude.HeldSends                        // messages outside Claudes held, by session
 	terms               termhost.Streams                        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
 	fulls               map[string]*fullClient                  // client id -> a full herdr client running for the web (fullclient.go)
 	focus               focusState                              // focus sync for the full views (focus.go)
@@ -334,7 +334,7 @@ type Node struct {
 	watchBook           transcriptindex.WatchBook[*watch]
 	deltaOrder          transcriptindex.DeltaOrder
 	boxDrafts           inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
-	checkpoints         checkpointTracker          // per-turn working-tree snapshots (checkpoint.go)
+	checkpoints         checkpointrewind.Tracker   // per-turn working-tree snapshots (checkpoint.go)
 	blockedAt           map[string]time.Time       // session id -> when host status first became blocked without clearing
 	dialogs             paneDialogs                // pane -> the dialog its last screen read showed (dialogstatus.go)
 	pluginAsks          pluginAsks                 // pane -> "Turn on the plugin …?" taken up there (claudeplugin_ask.go)
@@ -449,7 +449,7 @@ type Node struct {
 	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
-	agyIdle           agy.IdleCompactor
+	agyIdle           agy.IdleCompactor[*runtimeConn]
 	pendingIxSessions atomic.Pointer[map[string]bool]
 	// carriedFailures came with the conversations taken over, resumed once this connection's session state is loaded.
 	carriedFailures []nodeassistant.Carried
@@ -1218,6 +1218,9 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 			defer done()
 		}
 	}
+	if answer, err, done := n.orcaBotCall(ctx, method, params); done {
+		return answer, err
+	}
 	if method == "session.image" {
 		return n.handleSessionImage(ctx, params)
 	}
@@ -1246,9 +1249,6 @@ func (n *Node) markHubServing(method string) {
 }
 
 func (n *Node) handleMethod(ctx context.Context, method string, params json.RawMessage) (result any, resultErr error) {
-	if strings.HasPrefix(method, "agentbot.") {
-		return n.handleAgentBot(ctx, method, params)
-	}
 	if strings.HasPrefix(method, "assistant.segment.") {
 		switch method {
 		case "assistant.segment.turn", "assistant.segment.interrupt":
@@ -1575,7 +1575,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	params = n.resolveCallAliases(method, &p.sessionStartParams, params)
 	if sessionSend {
-		if err := n.waitCheckpoint(ctx, p.SessionID); err != nil {
+		if err := n.checkpoints.Wait(ctx, p.SessionID); err != nil {
 			return nil, err
 		}
 	}
@@ -2611,8 +2611,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if rev := dialogRev(text, p.Lines, p.Source, p.Format); rev != "" {
 			res["dialog_rev"] = rev
 		}
-		if held, ok := n.heldSends.on(p.SessionID, text); p.Dialog && ok {
-			res["held"] = held // the message an outside Claude holds on this screen, sent by this node (heldsend.go)
+		if held, ok := n.heldSends.On(p.SessionID, text); p.Dialog && ok {
+			res["held"] = held // the message an outside Claude holds on this screen, sent by this node (claude.HeldSends)
 		} else if p.Dialog && text == "" && status == proto.StatusOffline {
 			// A Claude session Persona cannot read a terminal pane from (desktop app / IDE, #25972) reads as
 			// offline/empty and has no screen dialog to match against, but the node kept the peer message it sent
@@ -2622,19 +2622,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// record as a read-only held payload: a bare dialogwire.Held plus a stable "ro…" revision, no
 			// Deliver/Deny keys, so the assistant projects the existing HeldMessageCard in its no-action form. A
 			// kept send whose hold notice never appeared (unconfirmed/dropped) is not shown.
-			if c, found := n.outsideClaude(p.SessionID); found {
-				n.reconcileHeldSends(p.SessionID, c)
-			} else {
-				n.reconcileHeldSends(p.SessionID, claudeProc{SessionID: p.SessionID})
-			}
-			if h, ok := n.heldSends.latest(p.SessionID, time.Now()); ok && h.held {
+			c, _ := n.outsideClaude(p.SessionID)
+			n.heldSends.Reconcile(p.SessionID, n.transcriptPath(p.SessionID), c.Status, time.Now())
+			if card, rev, ok := n.heldSends.Card(p.SessionID, time.Now()); ok {
 				// The stable occurrence revision rides the ordinary dialog_rev field; the held payload is exactly a
 				// dialogwire.Held (cause + sender/text, no Deliver/Deny keys), so the hub projects the keyless card.
-				res["dialog_rev"] = h.cardRev()
-				res["held"] = dialogwire.Held{
-					Cause:    h.cause,
-					HeldSend: h.send,
-				}
+				res["dialog_rev"], res["held"] = rev, card
 			}
 		}
 		if ms := n.screenRefresh(p.SessionID); ms > 0 {
