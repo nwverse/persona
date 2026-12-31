@@ -255,16 +255,31 @@ func TestArtifactStateSecretsAreHiddenFromRealRequestLog(t *testing.T) {
 	}
 
 	stateURL := fmt.Sprintf("https://pages.example.com/s/%s/__state/mine/item?key=todos", pageToken)
-	write := do(http.MethodPut, stateURL, []byte(`{"value":["secret-egg"]}`), map[string]string{
+	writeHeaders := map[string]string{
 		"Content-Type":    "application/json",
 		"Origin":          "https://pages.example.com",
 		"X-Persona-State": "1",
-	}, ownerCookie)
+	}
+	write := do(http.MethodPut, stateURL, []byte(`{"value":["secret-egg"]}`), writeHeaders, ownerCookie)
 	if write.Code != http.StatusOK {
 		t.Fatalf("state write = %d %s", write.Code, write.Body.String())
 	}
 
+	conflictHeaders := make(map[string]string, len(writeHeaders)+1)
+	for k, v := range writeHeaders {
+		conflictHeaders[k] = v
+	}
+	conflictHeaders["If-Match"] = `"0"`
+	conflict := do(http.MethodPut, stateURL, []byte(`{"value":["secret-egg"]}`), conflictHeaders, ownerCookie)
+	if conflict.Code != http.StatusConflict {
+		t.Fatalf("stale If-Match write = %d %s, want 409", conflict.Code, conflict.Body.String())
+	}
+
 	logText := logs.String()
+	wantLog := "PUT /s/<capability> -> 409"
+	if !strings.Contains(logText, wantLog) {
+		t.Fatalf("request log does not contain %q: %s", wantLog, logText)
+	}
 	for _, secret := range []string{"todos", "secret-egg", ownerCookie.Value, pageToken} {
 		if strings.Contains(logText, secret) {
 			t.Fatalf("request log contains artifact secret %q: %s", secret, logText)
