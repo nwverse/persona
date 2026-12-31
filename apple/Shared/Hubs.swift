@@ -102,6 +102,48 @@ nonisolated struct PairedHub: Codable, Hashable, Sendable, Identifiable {
     var addedAt: Date = .now
     /// Its SSH tunnel, when the user set one up (docs/operations/network.md「Connecting to hub through SSH」).
     var ssh: SSHRoute?
+    /// Keep the first endpoint in the original field. Old pairings need no rewrite and old clients still see it.
+    private(set) var sshBackups: [SSHRoute]?
+
+    /// Each server keeps its own verified key and target. Always Use SSH belongs to the hub, even after a reorder.
+    var sshEndpoints: [SSHRoute] {
+        guard let ssh else { return [] }
+        guard let sshBackups else { return [ssh] }
+        // Pairing may replace the primary with a server that was previously a backup.
+        var seen = Set([ssh.server.lowercased()])
+        return [ssh] + sshBackups.filter { seen.insert($0.server.lowercased()).inserted }
+    }
+
+    mutating func setSSHEndpoints(_ endpoints: [SSHRoute], always: Bool) {
+        ssh = endpoints.first
+        ssh?.always = always
+        sshBackups = endpoints.count > 1 ? endpoints.dropFirst().map {
+            var backup = $0
+            backup.always = false
+            return backup
+        } : nil
+    }
+
+    /// Never dial an in-app-only endpoint over the device's own network, even on builds without the core.
+    func availableSSHEndpoints(hasCarrier: Bool) -> [SSHRoute] {
+        sshEndpoints.filter { $0.isUsable && (!$0.viaInAppTunnel || hasCarrier) }
+    }
+
+    /// Apply one confirmed form edit. Positions are one-based in the editor. Never replace a stale selection,
+    /// duplicate a host and port or insert an unverified server. Reordering moves the whole verified record.
+    func editingSSH(_ original: SSHRoute?, replacement: SSHRoute?, position: Int) -> [SSHRoute]? {
+        var next = sshEndpoints
+        if let original {
+            guard let index = next.firstIndex(of: original) else { return nil }
+            next.remove(at: index)
+        }
+        guard let replacement else { return original == nil ? nil : next }
+        guard replacement.isUsable, (1...(next.count + 1)).contains(position),
+              !next.contains(where: { $0.server.lowercased() == replacement.server.lowercased() }) else { return nil }
+        next.insert(replacement, at: position - 1)
+        return next
+    }
+
     /// Its in-app tunnel, when the hub has one (docs/operations/network.md「Connecting to hub through an in-app tunnel」).
     var inAppTunnel: InAppTunnelRoute?
     /// Its local SOCKS5 proxy, when the user set one up (docs/operations/network.md "Connecting to hub through a local

@@ -56,12 +56,68 @@ struct SSHTunnelRouteTests {
         hub.ssh = SSHRoute(host: "ssh.example.com", user: "me:hub", hostKey: "SHA256:abc", hostKeyAlgorithm: "ED25519", always: true)
         let back = try JSONDecoder().decode(PairedHub.self, from: JSONEncoder().encode(hub))
         #expect(back.ssh == hub.ssh)
+        #expect(back.sshBackups == nil && back.sshEndpoints == [hub.ssh!])
         let sparse = try JSONDecoder().decode(SSHRoute.self, from: Data(#"{"host":"h","user":"u"}"#.utf8))
         #expect(sparse.port == 22 && sparse.targetHost == "127.0.0.1" && sparse.targetPort == 18660 && !sparse.always)
         // Not used before its server's key is confirmed.
         #expect(!sparse.isUsable)
         #expect(SSHRoute(host: "h", user: "u", hostKey: "SHA256:x").isUsable)
         #expect(SSHRoute(host: "h", port: 2222, user: "u").label == "u@h:2222")
+    }
+
+    @Test func orderKeepsEachServersOwnKeyAndTargetAndOneHubPolicy() throws {
+        var paired = PairedHub(config: ServerConfig(url: hub, token: "test"))
+        let a = SSHRoute(host: "a.example.test", user: "one", hostKey: "SHA256:first", hostKeyAlgorithm: "ED25519")
+        let b = SSHRoute(host: "b.example.test", port: 2222, user: "two", targetHost: "hub.example.test",
+                         targetPort: 8080, hostKey: "SHA256:second", hostKeyAlgorithm: "RSA", viaInAppTunnel: true)
+        paired.setSSHEndpoints([a, b], always: true)
+        let saved = try JSONEncoder().encode(paired)
+        var restored = try JSONDecoder().decode(PairedHub.self, from: saved)
+        #expect(restored.sshEndpoints.map(\.hostKey) == [a.hostKey, b.hostKey])
+        #expect(restored.availableSSHEndpoints(hasCarrier: false).map(\.host) == [a.host])
+        restored.setSSHEndpoints(Array(restored.sshEndpoints.reversed()), always: true)
+        var first = b
+        first.always = true
+        #expect(restored.sshEndpoints == [first, a])
+        #expect(restored.availableSSHEndpoints(hasCarrier: false) == [a])
+        #expect(restored.availableSSHEndpoints(hasCarrier: true) == [first, a])
+        restored.setSSHEndpoints([a], always: false)
+        #expect(restored.sshBackups == nil && restored.sshEndpoints == [a])
+        restored.setSSHEndpoints([], always: false)
+        #expect(restored.ssh == nil && restored.sshEndpoints.isEmpty)
+    }
+
+    @Test func editingTheOrderKeepsPinsAndDoesNotMutateTheSavedList() {
+        var paired = PairedHub(config: ServerConfig(url: hub, token: "test"))
+        let a = SSHRoute(host: "a.example.test", user: "one", hostKey: "SHA256:first")
+        let b = SSHRoute(host: "b.example.test", user: "two", hostKey: "SHA256:second")
+        let c = SSHRoute(host: "c.example.test", user: "three", hostKey: "SHA256:third")
+        #expect(paired.editingSSH(nil, replacement: a, position: 1) == [a])
+        paired.setSSHEndpoints([a, b], always: false)
+        #expect(paired.editingSSH(nil, replacement: c, position: 2) == [a, c, b])
+        #expect(paired.editingSSH(b, replacement: b, position: 1) == [b, a])
+        #expect(paired.editingSSH(a, replacement: a, position: 2) == [b, a])
+        #expect(paired.editingSSH(a, replacement: c, position: 2) == [b, c])
+        #expect(paired.editingSSH(a, replacement: nil, position: 1) == [b])
+        #expect(paired.editingSSH(b, replacement: a, position: 2) == nil)
+        #expect(paired.editingSSH(c, replacement: nil, position: 1) == nil)
+        #expect(paired.editingSSH(nil, replacement: c, position: 0) == nil)
+        #expect(paired.editingSSH(b, replacement: b, position: 3) == nil)
+        #expect(paired.editingSSH(nil, replacement: SSHRoute(host: "x.example.test", user: "x"), position: 1) == nil)
+        #expect(paired.sshEndpoints == [a, b])
+    }
+
+    @Test func duplicateAndUnconfirmedServersAreNotDialled() {
+        var paired = PairedHub(config: ServerConfig(url: hub, token: "test"))
+        let a = SSHRoute(host: "a.example.test", user: "one", hostKey: "SHA256:first")
+        var duplicate = a
+        duplicate.host = a.host.uppercased()
+        duplicate.hostKey = "SHA256:other"
+        var anotherPort = a
+        anotherPort.port = 2222
+        anotherPort.hostKey = "SHA256:second"
+        paired.setSSHEndpoints([a, duplicate, SSHRoute(host: "b.example.test", user: "two"), anotherPort], always: false)
+        #expect(paired.availableSSHEndpoints(hasCarrier: true) == [a, anotherPort])
     }
 
     @Test func throughTheInAppTunnelIsKeptWithTheRoute() throws {

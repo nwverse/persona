@@ -277,7 +277,8 @@ struct ConnectionDetails: View {
         guard let t = model.tunnel(group) else { return inApp ?? proxy }
         var problem: String?
         if case .down(let why) = t.state { problem = why }
-        return SSHFact(server: t.hub.ssh?.label ?? "", routed: t.routed, problem: problem)
+        let server = SSHTunnels.shared.endpoint[t.hub.id] ?? t.hub.ssh
+        return SSHFact(server: server?.label ?? "", routed: t.routed, problem: problem)
     }
 
     static func explanation(_ phase: ConnectionStatus.Phase, stalled: Bool, incompatibleMessage: String? = nil) -> String {

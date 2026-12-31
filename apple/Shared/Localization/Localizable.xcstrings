@@ -4046,6 +4046,52 @@
         }
       }
     },
+    "SSH Servers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSH Servers"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSHサーバ"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSH 服务器"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Servers are tried in order when a connection times out or cannot be reached. A changed fingerprint or rejected key stops the attempt.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Servers are tried in order when a connection times out or cannot be reached. A changed fingerprint or rejected key stops the attempt."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続がタイムアウトするか、サーバに接続できない場合は、次のサーバを順番に試します。指紋が変わった場合や鍵が拒否された場合は停止します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接超时或服务器不可达时，会按顺序尝试下一台。如果指纹变更或密钥被拒绝，将停止尝试。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Standby": {
       "extractionState": "manual",
       "localizations": {
@@ -4160,6 +4206,29 @@
           }
         }
       }
+    },
+    "Add SSH Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Add SSH Server"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSHサーバを追加"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加 SSH 服务器"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "All reactions [Message Reactions]": {
       "extractionState": "manual",
@@ -4321,6 +4390,52 @@
           }
         }
       }
+    },
+    "Delete SSH Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete SSH Server"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSHサーバを削除"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除 SSH 服务器"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Delete SSH Server?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete SSH Server?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "SSHサーバを削除しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删除这台 SSH 服务器？"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "Done [Message Reactions]": {
       "extractionState": "manual",
@@ -4869,6 +4984,29 @@
           }
         }
       }
+    },
+    "The other SSH servers will remain available. Remove the authorized_keys entry on this server separately.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The other SSH servers will remain available. Remove the authorized_keys entry on this server separately."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかのSSHサーバは引き続き使えます。このサーバの authorized_keys の該当する行は別途削除してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "其他 SSH 服务器仍然可用。请另行移除此服务器上的 authorized_keys 条目。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "The switch didn't work. This chat still uses its earlier connection. You can try again.": {
       "localizations": {
@@ -144053,6 +144191,29 @@
         }
       }
     },
+    "Save Order": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "順序を保存"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存顺序"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Replace [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -145113,6 +145274,29 @@
           }
         }
       }
+    },
+    "This SSH host and port are already in the list.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This SSH host and port are already in the list."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このSSHホストとポートはすでにリストにあります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此 SSH 主机和端口已在列表中。"
+          }
+        }
+      },
+      "extractionState": "manual"
     },
     "This device only. [Settings Labs]": {
       "localizations": {

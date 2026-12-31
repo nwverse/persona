@@ -6,16 +6,31 @@ import PersonaWire
 struct HubSSHTunnelPage: View {
     @Environment(AppModel.self) private var model
     let hubID: String
+    @State private var expanded: SSHServerEditor?
 
     var body: some View {
         if let hub = model.registry.hubs.first(where: { $0.id == hubID }) {
-            SSHTunnelForm(saved: hub.ssh, onSave: { model.setSSH($0, hub: hubID) }, carrier: model.inAppCarrier(for: hub)) {
-                if hub.ssh?.isUsable == true { status(hub) }
-            }
-            .detailTitle(String(localized: "SSH Tunnel"))
+            form(hub)
+                .detailTitle(String(localized: "SSH Tunnel"))
         } else {
             EmptyStateView(symbol: Theme.Icon.sshTunnel, title: String(localized: "This Hub Is Disconnected"), message: String(localized: "Go back to Settings › Hub to pair again."))
         }
+    }
+
+    private func form(_ hub: PairedHub) -> some View {
+        let routes = hub.sshEndpoints
+        let original = expanded == nil && routes.count == 1 ? hub.ssh : expanded?.route
+        let policy = Binding(get: { hub.ssh?.always == true }, set: { model.setSSH(routes, always: $0, hub: hubID) })
+        return SSHTunnelForm(saved: original, onSave: { route, position in
+            guard let next = hub.editingSSH(original, replacement: route, position: position) else { return }
+            let always = expanded == nil ? route?.always == true : policy.wrappedValue
+            model.setSSH(next, always: always, hub: hubID)
+            expanded = nil
+        }, carrier: model.inAppCarrier(for: hub), servers: routes, expanded: $expanded, policy: policy) {
+            if hub.ssh?.isUsable == true { status(hub) }
+        }
+        // A new form state for each expansion. Never carry another server's draft or fingerprint into it.
+        .id(expanded)
     }
 
     private func status(_ hub: PairedHub) -> some View {
@@ -27,12 +42,25 @@ struct HubSSHTunnelPage: View {
         return Section {
             SettingsRow(title: now, symbol: routed ? Theme.Icon.sshTunnel : Theme.Icon.server, tint: routed ? Theme.positive : Theme.Hue.gray)
                 .accessibilityIdentifier("ssh.status")
+            if hub.sshEndpoints.count > 1, let server = tunnels.endpoint[hub.id] {
+                Text(verbatim: server.label).font(Theme.Font.code).lineLimit(1).truncationMode(.middle)
+            }
             if case .down(let why) = tunnels.states[hub.id] {
                 Text("Last failure: \(why)").font(Theme.Font.caption).foregroundStyle(Theme.danger)
             }
         } header: {
             SettingsHeading(String(localized: "Status"))
         }
+    }
+}
+
+enum SSHServerEditor: Hashable {
+    case add
+    case edit(SSHRoute)
+
+    var route: SSHRoute? {
+        if case .edit(let route) = self { return route }
+        return nil
     }
 }
 
@@ -46,11 +74,19 @@ struct SSHTunnelForm<Status: View>: View {
     /// What is kept now (nil: none yet).
     var saved: SSHRoute?
     /// The route to keep (tested, its server's key confirmed); nil: remove it.
-    var onSave: (SSHRoute?) -> Void
+    var onSave: (SSHRoute?, Int) -> Void
     /// The pairing page goes back to pairing once it is saved.
     var dismissOnSave = false
     /// The in-app route that can dial the SSH server (`SSHRoute.viaInAppTunnel`); nil: the switch is not shown.
     var carrier: InAppTunnelRoute?
+    /// Paired hub only. Expanding a server only reveals fields. Save commits the draft, including its position.
+    var servers: [SSHRoute] = []
+    var expanded: Binding<SSHServerEditor?> = .constant(nil)
+    var policy: Binding<Bool>?
+    @State private var position = 1
+    private var otherServers: [SSHRoute] { servers.filter { $0 != saved } }
+    private var savedPosition: Int { saved.flatMap { servers.firstIndex(of: $0) }.map { $0 + 1 } ?? servers.count + 1 }
+    private var orderOnly: Bool { saved != nil && position != savedPosition && opened == fields }
     @ViewBuilder var status: () -> Status
 
     // Empty port and target fields mean their defaults (shown as the prompt).
@@ -65,12 +101,13 @@ struct SSHTunnelForm<Status: View>: View {
     @State private var pinned: (fingerprint: String, algorithm: String)?
     @State private var loaded = false
     @State private var checking = false
+    @State private var verification: Task<Void, Never>?
     @State private var problem: String?
     @State private var confirm: Confirm?
     @State private var removing = false
     @State private var key: SSHIdentity?
     @State private var keyProblem: String?
-    /// The fields as the form opened: in its Mac sheet Cancel asks first once they differ.
+    /// Don't replace a single-server form with a list while it has unsaved edits.
     @State private var opened: [String]?
     private var fields: [String] { [host, port, user, targetHost, targetPort, always ? "1" : "0", viaInApp ? "1" : "0"] }
 
@@ -88,105 +125,54 @@ struct SSHTunnelForm<Status: View>: View {
     var body: some View {
         Form {
             status()
-            keySection
-            Section {
-                field(String(localized: "Host"), $host, prompt: "ssh.example.com", id: "ssh.host")
-                field(String(localized: "Port"), $port, prompt: "22", digits: true, id: "ssh.port")
-                field(String(localized: "Username"), $user, prompt: String(localized: "user or user:target"), id: "ssh.user")
-            } header: {
-                SettingsHeading(String(localized: "SSH Server"))
-            } footer: {
-                Text("An SSH server this device can reach and that can reach the hub. For bastion hosts like Warpgate, write the username as user:target.")
-            }
-            if let carrier {
+            if servers.count > 1 {
                 Section {
-                    Toggle(isOn: $viaInApp) {
-                        Text("Connect Through \(carrier.title)").lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                    .accessibilityIdentifier("ssh.viaInAppTunnel")
-                } footer: {
-                    Text("Reaches the SSH server through the in-app tunnel instead of this device's own network. It isn't a system VPN, so a VPN on this device (such as Tailscale) keeps working. The server's fingerprint is still checked.")
-                }
-            }
-            Section {
-                field(String(localized: "Address"), $targetHost, prompt: SSHRoute.defaultTargetHost, id: "ssh.targetHost")
-                field(String(localized: "Port"), $targetPort, prompt: String(SSHRoute.defaultTargetPort), digits: true, id: "ssh.targetPort")
-            } header: {
-                SettingsHeading(String(localized: "Tunnel Target"))
-            } footer: {
-                Text("The hub's address as seen from the SSH server. If the hub runs on that server, use 127.0.0.1:18660.")
-            }
-            if let pinned {
-                Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                            Text(pinned.algorithm.isEmpty ? String(localized: "Verified [S S H Tunnel View d56a51]") : String(localized: "\(pinned.algorithm) · Verified")).lineLimit(1)
-                            Text(pinned.fingerprint).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1)
-                                .truncationMode(.middle).textSelection(.enabled)
-                        }
-                    } icon: {
-                        ThemedIcon(Theme.Icon.hostKeyTrusted).foregroundStyle(Theme.positive)
-                    }
-                    .accessibilityIdentifier("ssh.hostKey")
+                    Text("Servers are tried in order when a connection times out or cannot be reached. A changed fingerprint or rejected key stops the attempt.")
+                        .font(Theme.Font.caption).foregroundStyle(.secondary)
                 } header: {
-                    SettingsHeading(String(localized: "Server Fingerprint"))
-                } footer: {
-                    Text("Verified on first connection. If the server's fingerprint changes later, the connection is refused, never accepted automatically.")
+                    SettingsHeading(String(localized: "SSH Servers"))
                 }
-            }
-            Section {
-                Toggle(isOn: $always) { Text("Always Use SSH").lineLimit(1) }
-                    .accessibilityIdentifier("ssh.always")
-            } footer: {
-                Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
-            }
-            if let problem {
-                Section {
-                    Label {
-                        Text(problem).font(Theme.Font.secondary).fixedSize(horizontal: false, vertical: true)
-                    } icon: {
-                        ThemedIcon(Theme.Icon.error).foregroundStyle(Theme.danger)
+                ForEach(Array(servers.enumerated()), id: \.element.server) { index, route in
+                    DisclosureSection(isExpanded: disclosure(.edit(route))) {
+                        editor
+                    } label: {
+                        Text(verbatim: route.label).lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth: .infinity, minHeight: Theme.Size.tapTarget, alignment: .leading)
                     }
-                    .accessibilityIdentifier("ssh.problem")
+                    .headerIdentifier("ssh.edit.\(index)")
                 }
             }
-            Section {
-                Button { Task { await testAndSave() } } label: {
-                    HStack(spacing: Theme.Space.s) {
-                        if checking { ProgressView() }
-                        Text(checking ? String(localized: "Testing…") : String(localized: "Test Connection and Save")).lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                    .frame(maxWidth: .infinity)
+            if !servers.isEmpty {
+                DisclosureSection(isExpanded: disclosure(.add)) {
+                    editor
+                } label: {
+                    Label("Add SSH Server", systemImage: Theme.Icon.add).lineLimit(1)
+                        .frame(minHeight: Theme.Size.tapTarget)
                 }
-                .themedButton(prominent: true)
-                .disabled(checking || draft == nil)
-                .accessibilityIdentifier("ssh.save")
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets())
-            } footer: {
-                Text("Signs in to the SSH server with the settings above and opens one forward to the tunnel target.")
+                .headerIdentifier("ssh.addServer")
+                .disabled(servers.count == 1 && expanded.wrappedValue == nil && opened != fields)
             }
-            if saved != nil {
-                Section {
-                    Button(role: .destructive) { removing = true } label: {
-                        SettingsRow(title: String(localized: "Delete SSH Tunnel"), symbol: Theme.Icon.delete, tint: Theme.danger)
-                    }
-                    .modifier(SettingsButtonLook())
-                    .bareListRow()
-                }
+            if servers.count < 2 && expanded.wrappedValue == nil {
+                editor
+            } else if servers.count > 1, expanded.wrappedValue == nil {
+                alwaysSection
             }
         }
         .themedPage()
+        .disabled(checking)
         .onAppear(perform: load)
+        .onDisappear { verification?.cancel() }
         .onChange(of: host) { _, _ in serverChanged() }
         .onChange(of: port) { _, _ in serverChanged() }
         .onChange(of: always) { _, now in alwaysChanged(now) }
         .alert(confirmTitle, isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }), presenting: confirm) { c in
             switch c {
             case .unknown(let fp, let alg):
-                Button("Trust and Save") { Task { await testAndSave(trusting: (fp, alg)) } }
+                Button("Trust and Save") { verification = Task { await testAndSave(trusting: (fp, alg)) } }
             case .changed(_, let fp):
-                Button("Trust New Fingerprint", role: .destructive) { Task { await testAndSave(trusting: (fp, pinned?.algorithm ?? "")) } }
+                Button("Trust New Fingerprint", role: .destructive) {
+                    verification = Task { await testAndSave(trusting: (fp, pinned?.algorithm ?? "")) }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { c in
@@ -197,11 +183,135 @@ struct SSHTunnelForm<Status: View>: View {
                 Text("Pinned: \(expected)\\nNow: \(actual)\\n\\nThe server may have been reinstalled or changed its key, or someone may be in the middle. Trust it only after confirming the server changed its key.")
             }
         }
-        .accessibleConfirmationDialog("Delete SSH Tunnel?", isPresented: $removing, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { onSave(nil); dismiss() }
+        .accessibleConfirmationDialog(otherServers.isEmpty ? "Delete SSH Tunnel?" : "Delete SSH Server?", isPresented: $removing, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                let leave = otherServers.isEmpty
+                onSave(nil, position)
+                if leave { dismiss() }
+            }
         } message: {
-            Text("From then on, the app connects to the hub directly only. You'll need to remove the authorized_keys line on the server yourself.")
+            if otherServers.isEmpty {
+                Text("From then on, the app connects to the hub directly only. You'll need to remove the authorized_keys line on the server yourself.")
+            } else {
+                Text("The other SSH servers will remain available. Remove the authorized_keys entry on this server separately.")
+            }
         }
+    }
+
+    private func disclosure(_ item: SSHServerEditor) -> Binding<Bool> {
+        Binding(get: { expanded.wrappedValue == item }, set: { open in
+            expanded.wrappedValue = open ? item : nil
+        })
+    }
+
+    private var alwaysSection: some View {
+        Section {
+            Toggle(isOn: $always) { Text("Always Use SSH").lineLimit(1) }
+                .accessibilityIdentifier("ssh.always")
+        } footer: {
+            Text("When off, the app connects to the hub directly first and only uses the SSH tunnel if that fails. The tunnel is rebuilt when the iPhone app returns to the foreground.")
+        }
+    }
+
+    @ViewBuilder private var editor: some View {
+        if !otherServers.isEmpty {
+            Section {
+                Stepper(value: $position, in: 1...(otherServers.count + 1)) {
+                    LabeledContent(String(localized: "Order to Try"), value: String(position))
+                }
+                .accessibilityIdentifier("ssh.position")
+            }
+        }
+        keySection
+        Section {
+            field(String(localized: "Host"), $host, prompt: "ssh.example.com", id: "ssh.host")
+            field(String(localized: "Port"), $port, prompt: "22", digits: true, id: "ssh.port")
+            field(String(localized: "Username"), $user, prompt: String(localized: "user or user:target"), id: "ssh.user")
+        } header: {
+            SettingsHeading(String(localized: "SSH Server"))
+        } footer: {
+            Text("An SSH server this device can reach and that can reach the hub. For bastion hosts like Warpgate, write the username as user:target.")
+        }
+        if let carrier {
+            Section {
+                Toggle(isOn: $viaInApp) {
+                    Text("Connect Through \(carrier.title)").lineLimit(1).minimumScaleFactor(0.8)
+                }
+                .accessibilityIdentifier("ssh.viaInAppTunnel")
+            } footer: {
+                Text("Reaches the SSH server through the in-app tunnel instead of this device's own network. It isn't a system VPN, so a VPN on this device (such as Tailscale) keeps working. The server's fingerprint is still checked.")
+            }
+        }
+        Section {
+            field(String(localized: "Address"), $targetHost, prompt: SSHRoute.defaultTargetHost, id: "ssh.targetHost")
+            field(String(localized: "Port"), $targetPort, prompt: String(SSHRoute.defaultTargetPort), digits: true, id: "ssh.targetPort")
+        } header: {
+            SettingsHeading(String(localized: "Tunnel Target"))
+        } footer: {
+            Text("The hub's address as seen from the SSH server. If the hub runs on that server, use 127.0.0.1:18660.")
+        }
+        if let pinned {
+            Section {
+                Label {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                        Text(pinned.algorithm.isEmpty ? String(localized: "Verified [S S H Tunnel View d56a51]") : String(localized: "\(pinned.algorithm) · Verified")).lineLimit(1)
+                        Text(pinned.fingerprint).font(Theme.Font.code).foregroundStyle(.secondary).lineLimit(1)
+                            .truncationMode(.middle).textSelection(.enabled)
+                    }
+                } icon: {
+                    ThemedIcon(Theme.Icon.hostKeyTrusted).foregroundStyle(Theme.positive)
+                }
+                .accessibilityIdentifier("ssh.hostKey")
+            } header: {
+                SettingsHeading(String(localized: "Server Fingerprint"))
+            } footer: {
+                Text("Verified on first connection. If the server's fingerprint changes later, the connection is refused, never accepted automatically.")
+            }
+        }
+        if otherServers.isEmpty { alwaysSection }
+        if let problem {
+            Section {
+                Label {
+                    Text(problem).font(Theme.Font.secondary).fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    ThemedIcon(Theme.Icon.error).foregroundStyle(Theme.danger)
+                }
+                .accessibilityIdentifier("ssh.problem")
+            }
+        }
+        Section {
+            Button { verification = Task { await testAndSave() } } label: {
+                HStack(spacing: Theme.Space.s) {
+                    if checking { ProgressView() }
+                    Text(saveTitle).lineLimit(1).minimumScaleFactor(0.8)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .themedButton(prominent: true)
+            .disabled(checking || draft == nil)
+            .accessibilityIdentifier("ssh.save")
+            .listRowBackground(Color.clear)
+            .listRowInsets(EdgeInsets())
+        } footer: {
+            if !orderOnly {
+                Text("Signs in to the SSH server with the settings above and opens one forward to the tunnel target.")
+            }
+        }
+        if saved != nil {
+            Section {
+                Button(role: .destructive) { removing = true } label: {
+                    SettingsRow(title: otherServers.isEmpty ? String(localized: "Delete SSH Tunnel") : String(localized: "Delete SSH Server"),
+                                symbol: Theme.Icon.delete, tint: Theme.danger)
+                }
+                .modifier(SettingsButtonLook())
+                .bareListRow()
+            }
+        }
+    }
+
+    private var saveTitle: String {
+        if checking { return String(localized: "Testing…") }
+        return orderOnly ? String(localized: "Save Order") : String(localized: "Test Connection and Save")
     }
 
     private var confirmTitle: String {
@@ -290,15 +400,20 @@ struct SSHTunnelForm<Status: View>: View {
         guard !h.isEmpty, !u.isEmpty, let p = Self.portValue(port, default: 22),
               let tp = Self.portValue(targetPort, default: SSHRoute.defaultTargetPort) else { return nil }
         return SSHRoute(host: h, port: p, user: u, targetHost: targetHostValue, targetPort: tp, hostKey: pinned?.fingerprint,
-                        hostKeyAlgorithm: pinned?.algorithm, always: always, viaInAppTunnel: carrier != nil && viaInApp)
+                        hostKeyAlgorithm: pinned?.algorithm, always: always, viaInAppTunnel: viaInApp)
     }
 
     private func load() {
+        if servers.count > 1, expanded.wrappedValue == nil {
+            always = policy?.wrappedValue == true
+            return
+        }
         if key == nil {
             do { key = try SSHKeys.identity() } catch { keyProblem = error.localizedDescription }
         }
         guard !loaded else { return }
         loaded = true
+        position = savedPosition
         defer { opened = fields }
         guard let saved else { return }
         host = saved.host
@@ -319,17 +434,31 @@ struct SSHTunnelForm<Status: View>: View {
 
     /// Always Use SSH on a tunnel already saved, nothing else changed: kept right away (no test needed for it).
     private func alwaysChanged(_ now: Bool) {
+        if servers.count > 1, expanded.wrappedValue == nil, let policy {
+            if policy.wrappedValue != now { policy.wrappedValue = now }
+            return
+        }
         guard loaded, var kept = saved, kept.isUsable, kept.always != now, var d = draft else { return }
         d.always = kept.always
         guard d == kept else { return }
         kept.always = now
-        onSave(kept)
+        opened = fields
+        onSave(kept, position)
     }
 
     // MARK: Test and save
 
     private func testAndSave(trusting key: (fingerprint: String, algorithm: String)? = nil) async {
-        guard var route = draft else { return }
+        guard !Task.isCancelled, !checking, var route = draft else { return }
+        // An offline primary must not prevent selecting another already verified route.
+        if orderOnly, let saved {
+            onSave(saved, position)
+            return
+        }
+        guard !otherServers.contains(where: { $0.server.lowercased() == route.server.lowercased() }) else {
+            problem = String(localized: "This SSH host and port are already in the list.")
+            return
+        }
         if let key {
             route.hostKey = key.fingerprint
             route.hostKeyAlgorithm = key.algorithm
@@ -339,20 +468,25 @@ struct SSHTunnelForm<Status: View>: View {
         defer { checking = false }
         do {
             let seen = try await SSHTunnels.shared.verify(route, carrier: carrier)
+            guard !Task.isCancelled else { return }
             route.hostKey = seen.fingerprint
             route.hostKeyAlgorithm = seen.algorithm
             pinned = seen
-            onSave(route)
+            opened = fields
+            onSave(route, position)
             Haptics.success()
             model.toast = Toast(String(localized: "SSH tunnel saved"), style: .success)
             if dismissOnSave { dismiss() }
         } catch SSHTunnelError.hostKeyUnknown(let fp, let alg) {
+            guard !Task.isCancelled else { return }
             Haptics.attention()
             confirm = .unknown(fingerprint: fp, algorithm: alg)
         } catch SSHTunnelError.hostKeyChanged(let expected, let actual) {
+            guard !Task.isCancelled else { return }
             Haptics.error()
             confirm = .changed(expected: expected, actual: actual)
         } catch {
+            guard !Task.isCancelled else { return }
             Haptics.error()
             problem = Self.advice(error, route)
         }
@@ -390,6 +524,6 @@ struct SSHTunnelForm<Status: View>: View {
 
 extension SSHTunnelForm where Status == EmptyView {
     init(saved: SSHRoute?, dismissOnSave: Bool = false, onSave: @escaping (SSHRoute?) -> Void) {
-        self.init(saved: saved, onSave: onSave, dismissOnSave: dismissOnSave, status: { EmptyView() })
+        self.init(saved: saved, onSave: { route, _ in onSave(route) }, dismissOnSave: dismissOnSave, status: { EmptyView() })
     }
 }

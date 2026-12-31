@@ -226,7 +226,7 @@ final class ConnectionStatus {
     /// counted, and only a different path rechecks the routes and pings the sockets (#41143). Another Wi-Fi network (its
     /// gateway), a VPN on or off (its interface), cellular, Low Data Mode or the network going down each differ.
     func received(_ signature: PathSignature, link: SDKLink.Path, up: Bool, transport: HubRoute.Transport) {
-        let changed = signature != lastPath
+        let changed = signature != lastPath || routeTransport != transport
         SDKLink.pathUpdated(changed: changed)
         guard changed else {
             // The same path said again: no recheck and no redial, but the sockets are still pinged (one frame each), so
@@ -235,14 +235,19 @@ final class ConnectionStatus {
             if up { pingSockets() }
             return
         }
+        let previous = lastPath
         lastPath = signature
         SDKLink.pathChanged(link)
-        pathChanged(up, transport: transport)
+        let changedInterface = previous.map {
+            $0.interfaces != signature.interfaces || $0.gateways != signature.gateways || routeTransport != transport
+        } ?? false
+        pathChanged(up, transport: transport, changedInterface: changedInterface)
     }
 
     #if DEBUG
     /// Counts the pings of an unchanged path's update instead of sending them (tests).
     @ObservationIgnored var pingSocketsForTests: (() -> Void)?
+    @ObservationIgnored var dropSSHForTests: (() -> Void)?
     #endif
 
     private func pingSockets() {
@@ -252,11 +257,20 @@ final class ConnectionStatus {
         for live in lives() { live.probe() }
     }
 
-    private func pathChanged(_ up: Bool, transport: HubRoute.Transport) {
+    private func dropSSH() {
+        #if DEBUG
+        if let dropSSHForTests { dropSSHForTests(); return }
+        #endif
+        SSHTunnels.shared.dropSessions()
+    }
+
+    private func pathChanged(_ up: Bool, transport: HubRoute.Transport, changedInterface: Bool) {
         #if DEBUG
         if offline { return }
         #endif
         let was = networkUp
+        // Retire the stale SSH socket before probing. Keep the listener and the verified endpoint.
+        if up && (!was || changedInterface) { dropSSH() }
         routeTransport = transport
         pathGeneration += 1
         networkUp = up
