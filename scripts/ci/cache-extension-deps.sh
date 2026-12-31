@@ -11,5 +11,10 @@ for mod in server/extensions/*/go.mod \
   extensions/openai-speech/go.mod \
   extensions/recording/go.mod; do
   [ -f "$mod" ] || continue
+  # Sparse checkouts (e.g. pr-fast-guards archguard-checks) may omit sibling
+  # modules such as pluginkit/; skip modules whose local replace target is absent.
+  if grep -Fq '=> ../../pluginkit' "$mod" && [ ! -f pluginkit/go.mod ]; then
+    continue
+  fi
   GOWORK=off go -C "${mod%/*}" mod download
 done
