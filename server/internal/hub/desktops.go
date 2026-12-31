@@ -380,14 +380,3 @@ func (h *Hub) phoneOpen(device string) bool {
 	}
 	return false
 }
-
-// alertWanted is which devices an alert push goes to: what their settings pick (wants; nil: every device, for what
-// was asked for explicitly), less those muted while a desktop is online.
-func alertWanted(wants func(NotifyPrefs) bool, desktopOnline bool) func(NotifyPrefs) bool {
-	return func(p NotifyPrefs) bool {
-		if wants == nil {
-			return true
-		}
-		return wants(p) && !(desktopOnline && p.MuteWhileDesktop)
-	}
-}

@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -179,7 +180,7 @@ func (n *Node) guestEnvForRuntime(h *runtimeConn) map[string]string {
 	if h == nil || !h.assistantEnvironment() {
 		return nil
 	}
-	return nodekit.GuestRuntimeEnv(n.dir, n.home, withOpGuardEnv)
+	return nodekit.GuestRuntimeEnv(n.dir, n.home, secgate.WithOpGuardEnv)
 }
 
 // assistantEnvForRuntimeLease builds the runtime assistant environment and returns lifecycle hooks when session is

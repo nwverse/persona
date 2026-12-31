@@ -832,6 +832,9 @@ class Connector:
         # with the roster cache and guarded by the same _account_gen.
         self._member_counts = {}
         self._account_gen = 0
+        # Wall time of the current sign-in (set in _begin). The long connection can reconnect without _begin, so a
+        # command sent during a disconnect window still counts as new for the catch-up path.
+        self._signed_in_at = 0.0
         self._reaction_failure = None
         self._recent_history = {}
         self._unreachable = False
@@ -968,6 +971,7 @@ class Connector:
             self._open_chat_ids = {}
             self._account_gen += 1
             generation = self._account_gen
+            self._signed_in_at = time.time()
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
@@ -1488,7 +1492,7 @@ class Connector:
                 for m in self.backend.history(item["id"], list(range(first, last_pos + 1))):
                     if self._catch_stop.is_set() or not self._generation_active(generation):
                         return
-                    self.on_message(m)
+                    self._ingest_catch_up_message(m, generation=generation)
             except Exception as e:
                 self._log("fetching a gap failed: %s" % type(e).__name__)
         # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
@@ -1498,7 +1502,7 @@ class Connector:
             if self._catch_stop.is_set() or not self._generation_active(generation):
                 return
             if isinstance(m, dict) and m.get("id") and m.get("chat") and m["chat"] not in gaps:
-                self.on_message(m)
+                self._ingest_catch_up_message(m, generation=generation)
         if chats:
             self._dirty.set()
 
@@ -1512,17 +1516,55 @@ class Connector:
             for m in self.backend.history(chat, list(range(first, newest + 1))):
                 if self._catch_stop.is_set() or not self._generation_active(generation):
                     return
-                self.on_message(m)
+                self._ingest_catch_up_message(m, generation=generation)
 
-    def _fetch_unpushed(self, chat, info):
+    def _fetch_unpushed(self, chat, info, generation=None):
         """Closes the gap of a group whose chat info the mute refresh just read. The long connection does not deliver
         every message while it is up (seen with some bot cards and with files sent together), and catch_up only runs
         on a reconnect over the CATCH_UP_CHATS newest chats, so such a message never reached the store. The refresh
         already holds the newest position, so this costs a request only when something is missing."""
         try:
-            self._fetch_gap(chat, info)
+            self._fetch_gap(chat, info, generation=generation)
         except Exception as e:
             self._log("fetching unpushed messages failed: %s" % type(e).__name__)
+
+    def _ingest_catch_up_message(self, m, generation=None):
+        """Store one message fetched by feed sync, gap pull or unpushed recovery, and hand over a fresh own /agent
+        command that the long connection missed.
+
+        Fetched history never runs hooks, guest DM, trusted-sender, auto-react or bot-mention paths: only the owner's
+        own message sent after this sign-in and still inside the freshness window can trigger the assistant. Returns
+        True when the message was new to the store.
+        """
+        if not isinstance(m, dict) or not m.get("id") or not m.get("chat"):
+            return False
+        with self._lock:
+            if generation is not None:
+                if not self._signed_in or self._account_gen != generation:
+                    return False
+                me = self._account_id
+            else:
+                if self._signed_in:
+                    generation = self._account_gen
+                me = self._account_id
+            signed_in_at = self._signed_in_at
+        prior_chat = self.store.chat(m["chat"])
+        fresh = self.on_message(m)
+        if not fresh:
+            return False
+        eligible = (
+            self._generation_active(generation, me)
+            and bool(me) and m.get("sender") == me
+            and m.get("type") in AGENT_TYPES
+            and not m.get("at_missing") and not m.get("recalled")
+            and not m.get("deleted") and not m.get("history_only")
+        )
+        at = float(m.get("at") or 0)
+        eligible = eligible and signed_in_at > 0 and at >= signed_in_at
+        eligible = eligible and time.time() - at <= AGENT_FRESH_SECONDS
+        if eligible:
+            self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me)
+        return True
 
     def on_message(self, m):
         """One message, live or fetched. True when it is new."""
@@ -2138,7 +2180,25 @@ class Connector:
             if resolved is None:
                 return False
             request, trigger, route = resolved
-            return self._dispatch_agent_request(m, me, request, trigger, route, generation=generation)
+            # One claim per message at the shared live/catch-up entry: a live push and a later pull of the same
+            # missed command, or two catch-up runs, hand it to the hub exactly once. The claim stays once the
+            # hand-over thread owns delivery; it is released when dispatch fails before that thread starts.
+            msg_id = str(m.get("id") or "")
+            key = "agent:" + msg_id if msg_id else ""
+            if key:
+                claimed, _ = self.store.claim_send(key)
+                if not claimed:
+                    return False
+            try:
+                dispatched = self._dispatch_agent_request(
+                    m, me, request, trigger, route, generation=generation)
+            except BaseException:
+                if key:
+                    self.store.release_send(key)
+                raise
+            if not dispatched and key:
+                self.store.release_send(key)
+            return dispatched
         # Never fall through to owner privileges, even when a guest filter rejects this message.
         if self._guarded_guest(m):
             return False
@@ -4169,6 +4229,8 @@ class Connector:
         with self._mute_lock:
             if not self._signed_in:
                 return
+            with self._lock:
+                generation = self._account_gen
             due, seen = [], set()
             for chat in chats:
                 if not chat:
@@ -4201,7 +4263,7 @@ class Connector:
                     if mute not in ("muted", "normal", "unknown"):
                         mute = "unknown"
                     self.store.mute_chat(cid, mute, now)
-                    self._fetch_unpushed(cid, infos.get(cid))
+                    self._fetch_unpushed(cid, infos.get(cid), generation=generation)
                 return
             for cid in target_ids:
                 # A failed check is unknown for this cycle and backs off until the next refresh window.
@@ -4215,7 +4277,7 @@ class Connector:
                 except Exception as e:
                     self._log("checking the chat mute state failed: %s" % type(e).__name__)
                 self.store.mute_chat(cid, mute, now)
-                self._fetch_unpushed(cid, info)
+                self._fetch_unpushed(cid, info, generation=generation)
 
     def _next_prune_wait(self):
         now = time.time()
@@ -6921,6 +6983,7 @@ class Connector:
             self._open_chat_ids = {}
             self._history_chats_synced_at = 0.0
             self._account_gen += 1
+            self._signed_in_at = 0.0
             self._bot_identity_cache.clear()
             self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None

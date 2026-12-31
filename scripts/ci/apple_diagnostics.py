@@ -37,12 +37,18 @@ def probe_context(output, regular, device, now):
         return {"unavailable": f"{device} probe context failed validation ({error.category})"}
 
 
+def started(output, scope, regular, name, log):
+    """The one predicate for which probes get context and postmortem evidence."""
+    if scope == "regular":
+        # The dedicated iPad diagnostic always reports its own probe, and only that probe.
+        return regular
+    return os.path.lexists(output / name) or (output / log).is_file()
+
+
 def retain_contexts(output, destination, scope, now):
     """Keep each attempted probe's input context whether or not any log query succeeds."""
     for regular, name, log, _, device in PROBES:
-        if scope == "regular" and not regular:
-            continue
-        if scope != "regular" and not (os.path.lexists(output / name) or (output / log).is_file()):
+        if not started(output, scope, regular, name, log):
             continue  # This probe never started in this job.
         data = json.dumps(probe_context(output, regular, device, now)) + "\n"
         archive = destination / "readiness-context"
@@ -56,8 +62,8 @@ def retain_contexts(output, destination, scope, now):
 
 def postmortem_logs(output, destination, scope):
     """One bounded simulator-side summary per started probe, before the simulators are deleted."""
-    for regular, name, _, folder, _ in PROBES:
-        if (scope == "regular" and not regular) or not os.path.lexists(output / name):
+    for regular, name, log, folder, _ in PROBES:
+        if not started(output, scope, regular, name, log):
             continue
         live = destination / folder
         if live.is_symlink():

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"

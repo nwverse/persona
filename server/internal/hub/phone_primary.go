@@ -37,9 +37,7 @@ func (h *Hub) phoneDeviceHints() (hints phoneDeviceHints) {
 	hints.appsOS = taskcaps.AppsOS(h.apps.byCred)
 	h.apps.mu.Unlock()
 	if h.push != nil {
-		h.push.mu.Lock()
-		hints.pushPad = taskcaps.PushIPads(h.push.devices)
-		h.push.mu.Unlock()
+		hints.pushPad = taskcaps.PushIPads(h.push.Snapshot())
 	}
 	return hints
 }

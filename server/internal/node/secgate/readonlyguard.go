@@ -1,9 +1,7 @@
 // Package secgate is the node security-gate domain: the fail-closed pre-execution
-// read-only tool classifier and the plan-then permission-mode validation, together
-// with the handed-over-secret redaction engine that hides values in node output.
-//
-// The Node root keeps the *Node-coupled staging and send-path wiring and thin entry
-// points; the pure classification and redaction logic lives here.
+// read-only tool classifier, the plan-then permission-mode validation and the
+// environment that keeps the 1Password CLI from Persona's Agents. How secrets reach a
+// command or an Agent is its secrets package's.
 //
 //persona:layer library
 package secgate

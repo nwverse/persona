@@ -5,99 +5,18 @@ import (
 	"encoding/json"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// TestOpGuardCoversPythonWhichAbsolutePathAndPathReorder proves the two-layer defense catches:
-//  1. Indirect invocation via Python `shutil.which("op")` (hits the shim and is refused);
-//  2. Direct absolute path `/path/to/real/op` (inherits OP_BIOMETRIC_UNLOCK_ENABLED=false + isolated OP_CONFIG_DIR);
-//  3. Interactive shell rc files reordering PATH (environment layer stays inherited, and codexstart.NativeStartScript
-//     restores both env vars and PATH ordering).
-func TestOpGuardCoversPythonWhichAbsolutePathAndPathReorder(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX shell and python3 test")
-	}
-	nodeDir := t.TempDir()
-	realBin := t.TempDir()
-	realOp := filepath.Join(realBin, "op")
-	fakeProgram(t, realOp, `
-printf 'REAL_OP|BIO=%s|CFG=%s\n' "${OP_BIOMETRIC_UNLOCK_ENABLED-unset}" "${OP_CONFIG_DIR-unset}"
-exit 0
-`)
-	env := withOpGuardEnv([]string{"HOME=" + t.TempDir(), "PATH=" + realBin + ":/usr/bin:/bin"}, nodeDir)
-
-	// 1. Direct absolute path call bypasses PATH shim, but inherits the process environment guard.
-	absCmd := exec.Command(realOp, "vault", "list")
-	absCmd.Env = env
-	absOut, err := absCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("absolute op run failed: %v (%s)", err, absOut)
-	}
-	wantAbs := "REAL_OP|BIO=false|CFG=" + secgate.OpGuardConfigDir(nodeDir)
-	if strings.TrimSpace(string(absOut)) != wantAbs {
-		t.Fatalf("absolute op env = %q, want %q", strings.TrimSpace(string(absOut)), wantAbs)
-	}
-
-	// 2. Python script using shutil.which('op') resolves the shim and is refused.
-	if py, err := exec.LookPath("python3"); err == nil {
-		pyCmd := exec.Command(py, "-c", `
-import shutil, subprocess, sys
-p = shutil.which("op")
-print("WHICH=" + str(p))
-r = subprocess.run([p, "item", "list"], capture_output=True, text=True)
-print("RC=" + str(r.returncode))
-print(r.stderr)
-`)
-		pyCmd.Env = env
-		pyOut, err := pyCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("python test script failed: %v\n%s", err, pyOut)
-		}
-		text := string(pyOut)
-		if !strings.Contains(text, "WHICH="+secgate.OpGuardShimPath(nodeDir)) || !strings.Contains(text, "RC=1") || !strings.Contains(text, "onepassword_search") {
-			t.Fatalf("python shutil.which('op') did not hit shim:\n%s", text)
-		}
-	}
-
-	// 3. codexstart.NativeStartScript restores guard env and shim PATH even after rc file overwrites both.
-	if bash, err := exec.LookPath("bash"); err == nil {
-		home := t.TempDir()
-		writeFile(t, filepath.Join(home, ".bashrc"),
-			"export PATH="+shellQuote(realBin+":/usr/bin:/bin")+"\nexport OP_BIOMETRIC_UNLOCK_ENABLED=true\nexport OP_CONFIG_DIR=/tmp/user-op\n")
-		cwd := t.TempDir()
-		explicit := append(secgate.OpGuardEnvList(nodeDir), secgate.OpGuardBinCarrierEnv+"="+secgate.OpGuardBinDir(nodeDir))
-		carriers, extraEnv := codexstart.ShellEnvCarriers(explicit)
-		probeBin := filepath.Join(t.TempDir(), "probe-codex")
-		fakeProgram(t, probeBin, `printf 'WHICH=%s|BIO=%s|CFG=%s\n' "$(command -v op)" "${OP_BIOMETRIC_UNLOCK_ENABLED-unset}" "${OP_CONFIG_DIR-unset}"`)
-		args := append([]string{"-ic", codexstart.NativeStartScript(secgate.OpGuardShellRestorePathSnippet), "persona-codex-start", cwd}, carriers...)
-		args = append(args, probeBin)
-		cmd := exec.Command(bash, args...)
-		cmd.Env = append(withOpGuardEnv([]string{"HOME=" + home, "PATH=" + realBin + ":/usr/bin:/bin"}, nodeDir), extraEnv...)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("codexstart.NativeStartScript failed: %v\n%s", err, out)
-		}
-		text := string(out)
-		if !strings.Contains(text, "WHICH="+secgate.OpGuardShimPath(nodeDir)) ||
-			!strings.Contains(text, "BIO=false") ||
-			!strings.Contains(text, "CFG="+secgate.OpGuardConfigDir(nodeDir)) {
-			t.Fatalf("codexstart.NativeStartScript did not restore op guard after rc:\n%s", text)
-		}
-	}
-}
 
 // TestOpGuardDoesNotPolluteNodeOrExtensionProcesses asserts the isolation boundary:
 // preparing/running the Agent guard never modifies the node's own process environment, and `pluginHost` (which starts
@@ -191,23 +110,6 @@ sleep 30
 	_ = context.Background()
 }
 
-// TestOpBashVerdictUsesCorrectToolNames ensures the Claude PreToolUse gate points to onepassword_search (not the
-// nonexistent onepassword_items).
-func TestOpBashVerdictUsesCorrectToolNames(t *testing.T) {
-	withOpGateOS(t, "darwin")
-	t.Setenv(opServiceAccountEnv, "")
-
-	why := opBashVerdict("op vault list")
-	for _, want := range []string{"onepassword_vaults", "onepassword_search", "onepassword_item", "secret_env", "secret_store"} {
-		if !strings.Contains(why, want) {
-			t.Errorf("opBashVerdict missing %q: %s", want, why)
-		}
-	}
-	if strings.Contains(why, "onepassword_items") {
-		t.Errorf("opBashVerdict still mentions nonexistent onepassword_items: %s", why)
-	}
-}
-
 // TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified verifies that Persona-started Agent sessions
 // can call `personad tool onepassword_vaults` / `onepassword_search` / `onepassword_item` (routed via mcp.call as a
 // verified non-assistant session, never returning the "assistant only" error), while unverified external callers are
@@ -285,17 +187,9 @@ func TestCliCallAllowsVerifiedAgentOnePasswordMetadataAndRejectsUnverified(t *te
 	}
 }
 
-func withOpGateOS(t *testing.T, os string) {
-	t.Helper()
-	old := opGateOS
-	opGateOS = os
-	t.Cleanup(func() { opGateOS = old })
-}
-
 // node.configure carries the switch; a call that says nothing of it (an older hub, another setting) keeps the last
 // choice, and the node keeps it across a restart (the marker) until the hub says again.
 func TestNodeConfigureOpGuard(t *testing.T) {
-	withOpGateOS(t, "darwin")
 	n, _ := testNode(t)
 	if _, err := request(t, n, "node.configure", map[string]any{"op_guard": false}); err != nil {
 		t.Fatal(err)
@@ -321,42 +215,5 @@ func TestNodeConfigureOpGuard(t *testing.T) {
 	}
 	if secgate.OpGuardAllowed(n.dir) {
 		t.Fatal("node.configure op_guard true did not turn the guard on")
-	}
-}
-
-// The Claude Code PreToolUse hook (in the node) follows the switch at once.
-func TestOpGuardSwitchReachesPreToolUseHook(t *testing.T) {
-	withOpGateOS(t, "darwin")
-	t.Setenv(opServiceAccountEnv, "")
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	const agent = "44444444-4444-4444-8444-444444444444"
-	hook := func(command string) string {
-		t.Helper()
-		input, _ := json.Marshal(map[string]string{"command": command})
-		raw, _ := json.Marshal(hookInput{HookEventName: "PreToolUse", SessionID: agent, ToolName: "Bash", ToolUseID: "toolu_1",
-			ToolInput: input})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		out, err := n.handleHook(ctx, sockRequest{Input: raw, Attempt: "a1"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out == nil {
-			return ""
-		}
-		b, _ := json.Marshal(out)
-		return string(b)
-	}
-	if out := hook("op vault list"); !strings.Contains(out, `"permissionDecision":"deny"`) || !strings.Contains(out, "1Password") {
-		t.Fatalf("guard on: op vault list must be denied: %s", out)
-	}
-	n.setOpGuard(false)
-	if out := hook("op vault list"); strings.Contains(out, "1Password CLI") || strings.Contains(out, "could not follow") {
-		t.Fatalf("guard off: the op gate still refused: %s", out)
-	}
-	n.setOpGuard(true)
-	if out := hook("op vault list"); !strings.Contains(out, `"permissionDecision":"deny"`) {
-		t.Fatalf("guard back on: op vault list must be denied again: %s", out)
 	}
 }

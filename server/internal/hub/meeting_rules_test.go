@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
@@ -42,7 +43,7 @@ func checkRecordingPushGate(t *testing.T, sender, other string) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, _, attempts := localizedHub(t)
-			if err := h.push.setPrefs("phone", NotifyPrefs{Input: true}); err != nil {
+			if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true}); err != nil {
 				t.Fatal(err)
 			}
 			features := []string{}
@@ -62,10 +63,10 @@ func checkRecordingPushGate(t *testing.T, sender, other string) {
 				t.Fatalf("deliver: %v", err)
 			}
 			if got := attempts.Load(); got != tc.wantPushes {
-				t.Fatalf("pushes = %d, want %d (dropped=%q)", got, tc.wantPushes, out.dropped)
+				t.Fatalf("pushes = %d, want %d (dropped=%q)", got, tc.wantPushes, out.Dropped)
 			}
-			if out.dropped != tc.wantDropped {
-				t.Fatalf("dropped = %q, want %q", out.dropped, tc.wantDropped)
+			if out.Dropped != tc.wantDropped {
+				t.Fatalf("dropped = %q, want %q", out.Dropped, tc.wantDropped)
 			}
 		})
 	}

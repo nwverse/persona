@@ -406,9 +406,9 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		}
 		out = assistantwire.SettingsCatalog{Settings: list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
-		out = map[string]bool{"quiet": h.push.quietNow()}
+		out = map[string]bool{"quiet": h.push.QuietNow()}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyPushReady:
-		out = assistantwire.NotifyPushReadyResult{Enabled: h.pushReady()}
+		out = assistantwire.NotifyPushReadyResult{Enabled: h.push.PushReady()}
 	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
 		var req assistantwire.DevicesDescribe
 		if err := json.Unmarshal(p.Params, &req); err != nil || len(req.Ids) > devicesDescribeMost {

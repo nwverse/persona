@@ -241,31 +241,6 @@ func TestPruneDeviceLocales(t *testing.T) {
 	}
 }
 
-// Each device's push reads in its language; one without falls back to the user's.
-func TestPushLanguagePerDevice(t *testing.T) {
-	p := &Pusher{userLang: func() i18n.Lang { return i18n.Ja }}
-	if p.langOf(Device{Locale: "en"}) != i18n.En || p.langOf(Device{}) != i18n.Ja {
-		t.Fatal("langOf")
-	}
-	ix := proto.Interaction{Kind: proto.IxPermission, Agent: "codex"}
-	title := func(l i18n.Lang) any {
-		return interactionPayloadIn(l, ix, "box")["aps"].(map[string]any)["alert"].(map[string]any)["title"]
-	}
-	if title(i18n.ZhHans) != "Codex 需要你授权" || title(i18n.En) != "Codex needs your permission" {
-		t.Fatalf("titles %v / %v", title(i18n.ZhHans), title(i18n.En))
-	}
-	if interactionPayload(ix, "box")["aps"].(map[string]any)["alert"].(map[string]any)["title"] != "Codex 需要你授权" {
-		t.Fatal("the default payload must stay Chinese")
-	}
-	done := donePayloadIn(i18n.En, "m", "box", "s", "title", "")
-	if done["aps"].(map[string]any)["alert"].(map[string]any)["body"] != "Done" {
-		t.Fatal("done body")
-	}
-	if done["aps"].(map[string]any)["category"] != "SESSION_DONE" {
-		t.Fatal("a done push carries the category iOS replies from")
-	}
-}
-
 // An i18n.Message error reads in the request's language; other errors are as they were.
 func TestErrorInRequestLanguage(t *testing.T) {
 	h := newTestHub(t)

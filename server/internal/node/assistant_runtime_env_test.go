@@ -95,7 +95,7 @@ func TestRuntimeAssistantEnvironmentCapable(t *testing.T) {
 	bin := n.assistantBin(cwd)
 	wantPath := bin + string(os.PathListSeparator) + os.Getenv("PATH")
 	if secgate.OpGuardActive(n.dir) {
-		wantPath = bin + string(os.PathListSeparator) + prependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
+		wantPath = bin + string(os.PathListSeparator) + secgate.PrependPathList(os.Getenv("PATH"), secgate.OpGuardBinDir(n.dir))
 	}
 	if path := env["PATH"]; path != wantPath {
 		t.Fatalf("PATH %q does not match expected %q", path, wantPath)

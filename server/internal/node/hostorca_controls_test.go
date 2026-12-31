@@ -291,12 +291,12 @@ func TestOrcaModelSwitchProbesTheBox(t *testing.T) {
 func TestOrcaUltracodeBoxClear(t *testing.T) {
 	n, o, _ := orcaSession(t)
 	orcaBoxReads(o, "run the tests", "", nil)
-	if err := n.ultracodeBoxClear(context.Background(), "orca:tab1:leaf1"); err != nil {
+	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); err != nil {
 		t.Fatalf("with Claude's suggestion: %v", err)
 	}
 	orcaBoxReads(o, "run the tests", "fix the flaky test", nil)
 	o.Reset()
-	if err := n.ultracodeBoxClear(context.Background(), "orca:tab1:leaf1"); refusalCode(err) != screen.InputDraft {
+	if err := n.checkPaneFor(context.Background(), "orca:tab1:leaf1", "claude", sendOpts{readBox: true}); refusalCode(err) != screen.InputDraft {
 		t.Fatalf("with a draft: %v", err)
 	}
 	if w := orcaWritten(o); strings.Join(w, "|") != "z|\x7f" {

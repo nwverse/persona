@@ -61,14 +61,28 @@ pack)
   host="$out/bin/personad-$plat"
   [ -x "$host" ] || { echo "no core-only personad for this machine ($plat) in $out/bin: it writes the manifest" >&2; exit 1; }
   # Every program says its edition in its build info: the core's the tag, the full ones never.
+  # Check all binaries concurrently (go version -m is read-only) while still reporting the exact offending file.
+  tag_pids=()
+  tag_files=()
   for f in "$out/bin"/*; do
     case "$f" in *.gz | *.json) continue ;; esac
-    built_with_core "$f" || { echo "$f was not built with $CORE_TAG" >&2; exit 1; }
+    built_with_core "$f" &
+    tag_pids+=($!)
+    tag_files+=("$f")
   done
+  for i in "${!tag_pids[@]}"; do
+    wait "${tag_pids[$i]}" || { echo "${tag_files[$i]} was not built with $CORE_TAG" >&2; exit 1; }
+  done
+  host_ver_v="$("$host" version -v)"
   [ "$("$host" version)" = "$version" ] || { echo "the core-only personad does not report $version" >&2; exit 1; }
-  for name in persona-link persona-node persona-hub persona-manager; do
-    [ "$("$out/bin/$name-$plat" version -v)" = "$("$host" version -v)" ] \
-      || { echo "the core edition's $name is not the same build as its personad" >&2; exit 1; }
+  ver_pids=()
+  ver_names=(persona-link persona-node persona-hub persona-manager)
+  for name in "${ver_names[@]}"; do
+    ( [ "$("$out/bin/$name-$plat" version -v)" = "$host_ver_v" ] ) &
+    ver_pids+=($!)
+  done
+  for i in "${!ver_pids[@]}"; do
+    wait "${ver_pids[$i]}" || { echo "the core edition's ${ver_names[$i]} is not the same build as its personad" >&2; exit 1; }
   done
   rm -f "$out/bin"/*.gz "$out/bin/latest.json"
   gzip_level="${PERSONA_CORE_GZIP_LEVEL:--9}"
@@ -89,26 +103,56 @@ pack)
   "$host" release manifest ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --notes "$notes" --dir "$out/bin" --version "$version" --build "$build" --commit "$commit" --channel "$channel" --out "$out/bin/latest.json" ${RELEASE_SUPERSEDES_ARGS[@]+"${RELEASE_SUPERSEDES_ARGS[@]}"}
   "$host" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$out/bin" --manifest "$out/bin/latest.json"
   if [ -n "$full" ]; then
-    [ "$("$full/personad-$plat" version -v)" = "$("$host" version -v)" ] \
+    [ "$("$full/personad-$plat" version -v)" = "$host_ver_v" ] \
       || { echo "the core edition is not the same build as the full release in $full" >&2; exit 1; }
+    full_tag_pids=()
+    full_tag_files=()
     for f in "$full"/personad-* "$full"/persona-link-* "$full"/persona-node-* "$full"/persona-hub-* "$full"/persona-manager-* "$full"/persona-sandbox-init-*; do
       case "$f" in *.gz) continue ;; esac
       [ -f "$f" ] || continue
-      if built_with_core "$f"; then echo "$f of the full release was built with $CORE_TAG" >&2; exit 1; fi
+      ( if built_with_core "$f"; then exit 1; fi ) &
+      full_tag_pids+=($!)
+      full_tag_files+=("$f")
     done
-    # Neither edition's personad takes the other's manifest.
-    if "$full/personad-$plat" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$out/bin" --manifest "$out/bin/latest.json" >/dev/null 2>&1; then
-      echo "the full personad took the core edition's manifest" >&2; exit 1
+    # Neither edition's personad takes the other's manifest: run both negative checks concurrently with full tag checks.
+    xver1_pid=""
+    xver2_pid=""
+    ( if "$full/personad-$plat" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$out/bin" --manifest "$out/bin/latest.json" >/dev/null 2>&1; then exit 1; fi ) &
+    xver1_pid=$!
+    if [ -f "$full/latest.json" ]; then
+      ( if "$host" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$full" --manifest "$full/latest.json" >/dev/null 2>&1; then exit 1; fi ) &
+      xver2_pid=$!
     fi
-    if [ -f "$full/latest.json" ] && "$host" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$full" --manifest "$full/latest.json" >/dev/null 2>&1; then
-      echo "the core edition's personad took the full manifest" >&2; exit 1
+    for i in "${!full_tag_pids[@]}"; do
+      wait "${full_tag_pids[$i]}" || { echo "${full_tag_files[$i]} of the full release was built with $CORE_TAG" >&2; exit 1; }
+    done
+    wait "$xver1_pid" || { echo "the full personad took the core edition's manifest" >&2; exit 1; }
+    if [ -n "$xver2_pid" ]; then
+      wait "$xver2_pid" || { echo "the core edition's personad took the full manifest" >&2; exit 1; }
     fi
   fi
   rm -rf "$out/dl"
   mkdir -p "$out/dl"
   for f in "$out/bin"/*.gz; do ln "$f" "$out/dl/core-${f##*/}" 2>/dev/null || cp "$f" "$out/dl/core-${f##*/}"; done
   cp "$out/bin/latest.json" "$out/dl/core-latest.json"
-  (cd "$out/dl" && shasum -a 256 core-*.gz > core-SHA256SUMS && printf '%s\n' "$version" > core-VERSION)
+  (
+    cd "$out/dl"
+    # Hash core-*.gz files in parallel while preserving sorted core-SHA256SUMS output order.
+    sha_dir="$(mktemp -d "${TMPDIR:-/tmp}/core-sha.XXXXXX")"
+    trap 'rm -rf "$sha_dir"' EXIT
+    sha_pids=()
+    idx=0
+    for gz in core-*.gz; do
+      shasum -a 256 "$gz" > "$sha_dir/$(printf '%04d' "$idx")" &
+      sha_pids+=($!)
+      idx=$((idx + 1))
+    done
+    for pid in "${sha_pids[@]}"; do
+      wait "$pid"
+    done
+    cat "$sha_dir"/* > core-SHA256SUMS
+    printf '%s\n' "$version" > core-VERSION
+  )
   echo "core edition $version: $(ls "$out/dl"/core-*.gz | wc -l | tr -d ' ') downloads in $out/dl"
   ;;
 *) usage ;;

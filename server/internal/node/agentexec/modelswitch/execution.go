@@ -147,7 +147,7 @@ type execution struct {
 	// FromRecovery marks a model chosen by automatic recovery or a temporary fallback hold rather than an explicit
 	// user/hub choice. Per-turn provenance only: never persisted or included in the execution fingerprint.
 	FromRecovery bool `json:"-"`
-	// SecretTicket: the hand-off a new Claude Code start puts in its environment (secretenv.go). Per start, never
+	// SecretTicket: the hand-off a new Claude Code start puts in its environment (node/secgate/secrets). Per start, never
 	// part of a fingerprint, never kept for a resume.
 	SecretTicket string `json:"-"`
 	// External is a manager-resolved, explicit main-chat pick. Nil preserves older fingerprints.

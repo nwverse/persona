@@ -22,7 +22,8 @@ WORKFLOW = re.compile(r"[A-Za-z0-9_.-]+\Z")
 WORKFLOW_FILE = "ci.yml"
 # Every job a release candidate's CI run must have passed, by its exact name (#28097). A run that lacks one is not green,
 # whatever else passed: the routine dispatch runs the server's compile checks only ("Server build-compile (no tests)",
-# "Server build-windows (no tests)", "Server build-tags (no tests)", "Server build-modules-1 (no tests)".."10",
+# "Server build-vet-1 (no tests)".."3", "Server build-windows (no tests)", "Server build-windows-vet-1 (no tests)".."3",
+# "Server build-tags (no tests)", "Server build-modules-1 (no tests)".."10",
 # "Server build-archguard (no tests)", "Server build-smoke (no tests)", "Server build-core-sample (no tests)",
 # "Server build-schedule-sample (no tests)", "Server build-n1 (no tests)", "Server core-other (no tests)") and none of
 # the server test shards below, so only a run dispatched with server_tests counts (ci-server-tests.yml dispatches one a day).
@@ -41,7 +42,13 @@ REQUIRED_JOBS = (
     "server / Server core-managers-large",
     "server / Server core-other",
     "server / Server build-compile (no tests)",
+    "server / Server build-vet-1 (no tests)",
+    "server / Server build-vet-2 (no tests)",
+    "server / Server build-vet-3 (no tests)",
     "server / Server build-windows (no tests)",
+    "server / Server build-windows-vet-1 (no tests)",
+    "server / Server build-windows-vet-2 (no tests)",
+    "server / Server build-windows-vet-3 (no tests)",
     "server / Server build-tags (no tests)",
     "server / Server build-modules-1 (no tests)",
     "server / Server build-modules-2 (no tests)",

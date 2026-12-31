@@ -241,6 +241,26 @@ def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_m
             "in_topic": in_topic}
 
 
+def sqlite_files_bytes(db_path):
+    """Bytes of the main database and its WAL sidecar (when present). In WAL mode recent writes may only be in -wal."""
+    chunks = []
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                chunks.append(handle.read())
+    return b"".join(chunks)
+
+
+def assert_no_plaintext_on_disk(testcase, db_path, secret):
+    """The privacy contract covers both the main file and the WAL sidecar after pruning/checkpointing."""
+    for suffix in ("", "-wal"):
+        path = db_path + suffix
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                testcase.assertNotIn(secret.encode(), handle.read(), "plaintext left in %s" % path)
+
+
 class MediaMimeTest(unittest.TestCase):
     def test_specific_hints_win_over_generic_byte_signatures(self):
         docx = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -267,6 +287,47 @@ class MediaMimeTest(unittest.TestCase):
         self.assertEqual(mime_type("text/html\r\nX-Evil: 1"), "")
         self.assertEqual(media_mime("file", b"unknown bytes", "text/html\r\nX-Evil: 1"), "application/octet-stream")
         self.assertEqual(media_mime("file", b"\x89PNG\r\n\x1a\n...", "application/octet-stream"), "image/png")
+
+
+class StoreWalTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.path = os.path.join(self.dir.name, "x.db")
+        self.store = Store(self.path)
+        self.addCleanup(self.store.close)
+
+    def test_wal_pragmas(self):
+        db = self.store._db
+        self.assertEqual(str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+        self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 1)  # NORMAL
+        self.assertEqual(db.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
+        self.assertEqual(db.execute("PRAGMA secure_delete").fetchone()[0], 1)
+
+    def test_prune_checkpoints_and_wipes_the_wal_sidecar(self):
+        secret = "WAL_PRUNE_SENTINEL_51421"
+        self.store.upsert_message(
+            message("m_old", "c1", 1, text=secret, at=time.time() - 9 * 86400), "u_me", True)
+        self.store.upsert_message(
+            message("m_new", "c1", 2, text="keep", at=time.time() - 2 * 86400), "u_me", True)
+        self.assertIn(secret.encode(), sqlite_files_bytes(self.path))
+        self.store.prune(time.time() - 7 * 86400)
+        self.assertEqual([m["id"] for m in self.store.after(0, 10)], ["m_new"])
+        assert_no_plaintext_on_disk(self, self.path, secret)
+
+    def test_close_checkpoints_the_wal_sidecar(self):
+        secret = "WAL_CLOSE_SENTINEL_51421"
+        self.store.upsert_message(message("m1", "c1", 1, text=secret), "u_me", True)
+        self.store.close()
+        wal_path = self.path + "-wal"
+        # A clean close checkpoints and truncates/removes the WAL sidecar; the retained row lives in the main file.
+        if os.path.exists(wal_path):
+            self.assertEqual(os.path.getsize(wal_path), 0)
+        reopened = Store(self.path)
+        try:
+            self.assertEqual([m["id"] for m in reopened.after(0, 10)], ["m1"])
+        finally:
+            reopened.close()
 
 
 class ConnectorTest(unittest.TestCase):
@@ -3093,15 +3154,15 @@ class ConnectorTest(unittest.TestCase):
         self.c.on_message(message("m_old", "c1", 1, text=sentinel, at=old))
         self.c.on_message(message("m_new", "c1", 2, text="keep me", at=recent))
         db_path = os.path.join(self.dir.name, "x.db")
-        with open(db_path, "rb") as f:
-            self.assertIn(sentinel.encode(), f.read())
+        # In WAL mode the just-written rows can still live only in the -wal sidecar, so scan both files.
+        self.assertIn(sentinel.encode(), sqlite_files_bytes(db_path))
 
         self.c._prune()
         kept = [m["id"] for m in self.c.store.after(0, 10)]
         self.assertEqual(kept, ["m_new"])
-        # PRAGMA secure_delete = ON + VACUUM removes deleted plaintext bytes from the SQLite file on disk.
-        with open(db_path, "rb") as f:
-            self.assertNotIn(sentinel.encode(), f.read())
+        # PRAGMA secure_delete = ON + VACUUM + wal_checkpoint(TRUNCATE) removes deleted plaintext from both the
+        # main database and the WAL sidecar file on disk.
+        assert_no_plaintext_on_disk(self, db_path, sentinel)
 
     def test_archive_idle_falls_back_to_age_pruning(self):
         self.sign_in()

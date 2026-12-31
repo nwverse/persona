@@ -102,6 +102,13 @@ class SimulatorServiceTests(unittest.TestCase):
                 observation = self.services(completed(output))
                 self.assertEqual((observation["query_status"], observation["service_state"]), (status, state))
                 self.assertEqual(observation["simulator_pids"], [])
+        crashed = self.services(completed(launchctl(("-", "(EXC_BAD_ACCESS)", f"UIKitApplication:{BUNDLE}[ab]"))))
+        self.assertEqual((crashed["service_state"], crashed["last_exit"]), ("listed-not-running", "(EXC_BAD_ACCESS)"))
+        # A CI row in a shape the parser does not know is unknown, never absent.
+        for row in (("-", "(exit:9)", BUNDLE), ("-", "-", f"{BUNDLE} extra")):
+            with self.subTest(row=row):
+                odd = self.services(completed(launchctl(("0", "-", "com.apple.example"), row)))
+                self.assertEqual((odd["query_status"], odd["service_state"]), ("unrecognized-output", "unknown"))
         # A row outside the services block, such as the trailing fixture row, never counts.
         self.assertEqual(self.services(completed(launchctl()))["service_state"], "absent")
         self.assertEqual(self.services(completed(launchctl(("0", "-9", BUNDLE))))["last_exit"], "-9")

@@ -8,12 +8,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"testing"
 	"testing/synctest"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -181,6 +183,20 @@ func (h *localOutputTestHost) Control(_ context.Context, _ host.PaneRef, _, _ in
 }
 
 func TestTerminalOutputFrameParity(t *testing.T) {
+	const sensitive = "fictional-test-value"
+	expectFirst := proto.Redacted
+	if runtime.GOOS == "windows" {
+		expectFirst = sensitive
+	} else {
+		var stager Node
+		residentOf(&stager)
+		ticket := stagedTicketWith(t, &stager, sensitive)
+		if start, err := secrets.Process().Reserve(ticket, "claude", "", stager.secretLauncher("claude")); err != nil {
+			t.Fatalf("reserve staged test secret: %v", err)
+		} else {
+			start.Drop()
+		}
+	}
 	for _, ctl := range []*termControl{nil, {Cols: 40, Rows: 2}} {
 		name := "observe"
 		if ctl != nil {
@@ -192,9 +208,7 @@ func TestTerminalOutputFrameParity(t *testing.T) {
 				defer cancel()
 				engine := &localOutputTestHost{callbacks: make(chan func(host.Frame), 1)}
 				n := &Node{machineID: "canonical", panes: panes.SeededForTest(nil, map[string]host.Agent{outputTestSession: {PaneID: "w:p"}}, nil),
-					hosts: host.NewRegistry(engine), secrets: newSecretStage()}
-				const sensitive = "fictional-test-value"
-				n.handoffs().scrub.Add([]byte(sensitive))
+					hosts: host.NewRegistry(engine)}
 				managerWire, nodeWire := net.Pipe()
 				defer managerWire.Close()
 				defer nodeWire.Close()
@@ -235,7 +249,7 @@ func TestTerminalOutputFrameParity(t *testing.T) {
 				push(gateFrame(sensitive, true))
 				push(gateFrame("delta-a", false))
 				push(gateFrame("delta-b", false))
-				for seq, content := range []string{proto.Redacted, "delta-adelta-b"} {
+				for seq, content := range []string{expectFirst, "delta-adelta-b"} {
 					fromHub := <-seen
 					var local devicewire.TerminalFrame
 					if err := s.dec.Decode(&local); err != nil {

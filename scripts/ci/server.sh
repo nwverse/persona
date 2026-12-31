@@ -2,9 +2,9 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 lane="${1:-all}"
-usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-windows|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
+usage='Usage: scripts/ci/server.sh [all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other]'
 [ "$#" -le 1 ] || { printf '%s\n' "$usage" >&2; exit 2; }
-case "$lane" in all|compile|build|build-compile|build-windows|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
+case "$lane" in all|compile|build|build-compile|build-vet-1|build-vet-2|build-vet-3|build-windows|build-windows-vet-1|build-windows-vet-2|build-windows-vet-3|build-tags|build-modules-1|build-modules-2|build-modules-3|build-modules-4|build-modules-5|build-modules-6|build-modules-7|build-modules-8|build-modules-9|build-modules-10|build-archguard|build-smoke|build-core-sample|build-schedule-sample|build-n1|node|managers|managers-large|other|core-node|core-managers|core-managers-large|core-other) ;; *) printf 'Unknown server lane: %s\n%s\n' "$lane" "$usage" >&2; exit 2 ;; esac
 # Go's build cache key holds each package's directory unless -trimpath is set: add it, so checkouts and worktrees
 # share compiled packages (#10614). The helper keeps the caller's GOFLAGS; vet clears -ldflags on its command line.
 GOFLAGS=$(sh scripts/test/go_trimpath.sh)
@@ -24,12 +24,25 @@ compile_host_steps() {
   ci_run 'Server build' 600 bash -c 'cd server && go build -ldflags=-w ./...'
 }
 
+compile_host_build_step() {
+  # Throwaway compile check (binaries are discarded); -ldflags=-w skips DWARF generation without invalidating GOCACHE.
+  # Hosted CI runs this separately from build-vet-1..3 so the shared `build` GOCACHE stays ~786 MB zstd (build-only)
+  # instead of ~2.22 GB (test-variant .a archives written by `go vet ./...`), speeding up every shard's cache restore.
+  ci_run 'Server build' 600 bash -c 'cd server && go build -ldflags=-w ./...'
+}
+
 compile_windows_step() {
   local vet_seconds="${CI_VET_SECONDS:-600}"
   # Run go vet before go build (matching compile_host_steps): go vet compiles packages and test variants in one action
   # graph and populates GOCACHE, so the subsequent go build hits cache and only links ./cmd/... binaries (skipping DWARF
   # generation with -ldflags=-w since this check discards output binaries).
   ci_run 'Windows node build and vet' "$vet_seconds" bash -c 'cd server && GOOS=windows GOARCH=amd64 go vet -ldflags= ./... && GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...'
+}
+
+compile_windows_build_step() {
+  # Hosted CI splits Windows cross-compile from build-windows-vet-1..3 so each lane finishes under 2m30s and the
+  # shared `build-windows` GOCACHE stays slim (~800 MB zstd instead of ~2.21 GB).
+  ci_run 'Windows node build' 600 bash -c 'cd server && GOOS=windows GOARCH=amd64 go build -ldflags=-w ./...'
 }
 
 compile_gofmt_step() {
@@ -117,14 +130,28 @@ fi
 if [ "$lane" = compile ]; then exit 0; fi
 
 if [ "$lane" = build-compile ]; then
-  compile_host_steps
+  compile_host_build_step
   compile_gofmt_step
   exit 0
 fi
+case "$lane" in
+  build-vet-[1-3])
+    vet_shard="${lane#build-vet-}"
+    ci_run "Server vet (${vet_shard}/3)" "${CI_VET_SECONDS:-600}" python3 scripts/ci/server-vet.py --shard "${vet_shard}/3"
+    exit 0
+    ;;
+esac
 if [ "$lane" = build-windows ]; then
-  compile_windows_step
+  compile_windows_build_step
   exit 0
 fi
+case "$lane" in
+  build-windows-vet-[1-3])
+    vet_shard="${lane#build-windows-vet-}"
+    ci_run "Windows node vet (${vet_shard}/3)" "${CI_VET_SECONDS:-600}" python3 scripts/ci/server-vet.py --goos windows --goarch amd64 --shard "${vet_shard}/3"
+    exit 0
+    ;;
+esac
 if [ "$lane" = build-tags ]; then
   build_tags_steps
   exit 0

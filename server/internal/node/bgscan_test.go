@@ -540,3 +540,50 @@ func TestBackgroundTasksKeepsCodexPlans(t *testing.T) {
 		}
 	})
 }
+
+func TestUltracodeBackgroundScanRetainsEarlyState(t *testing.T) {
+	n, home := testNode(t)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	path := filepath.Join(home, "session.jsonl")
+	on := []byte(`{"type":"attachment","timestamp":"2026-01-01T08:00:00Z","attachment":{"type":"ultra_effort_enter","reminderType":"full"}}` + "\n")
+	filler := bytes.Repeat([]byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"working"}]}}`+"\n"), quickTail/64)
+	if err := os.WriteFile(path, append(on, filler...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() <= quickTail {
+		t.Fatal("fixture must place the toggle before the quick tail")
+	}
+	if tail := readQuickMeta(path, st); tail.ultracode != nil {
+		t.Fatal("fixture accidentally left evidence in the head/tail read")
+	}
+	m := n.meta(path, st)
+	if m.ultracode == nil || !*m.ultracode || m.ultracodeAt.Format(time.RFC3339) != "2026-01-01T08:00:00Z" {
+		t.Fatalf("cold read lost early evidence: %+v", m)
+	}
+	appendLine := func(line string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.WriteString(line + "\n")
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.backgroundTasks(path)
+	}
+	appendLine(`{"type":"attachment","timestamp":"2026-01-01T09:00:00Z","attachment":{"type":"ultra_effort_exit"}}`)
+	if value, at := n.bgUltracode(path); value == nil || *value || at.Hour() != 9 {
+		t.Fatalf("appended off was not observed: %v at %v", value, at)
+	}
+	appendLine(`{"type":"attachment","timestamp":"2026-01-01T10:00:00Z","isSidechain":true,"attachment":{"type":"ultra_effort_enter","reminderType":"full"}}`)
+	appendLine(`{"type":"attachment","timestamp":"2026-01-01T08:30:00Z","attachment":{"type":"ultra_effort_enter","reminderType":"sparse"}}`)
+	if value, at := n.bgUltracode(path); value == nil || *value || at.Hour() != 9 {
+		t.Fatalf("sidechain or older evidence replaced off: %v at %v", value, at)
+	}
+}
