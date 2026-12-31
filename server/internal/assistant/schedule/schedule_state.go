@@ -333,7 +333,7 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("invalid_arguments", "", taskStateHistory{})
 		return "", err
 	}
-	if scheduleStateRunIDPrefix(input.RunKey) {
+	if input.RunKey != "" && scheduleStateRunIDPrefix(input.RunKey) {
 		c.logTaskStateRejection("run_id_instead_of_run_key", input.RunKey, taskStateHistory{})
 		return "", errTaskStateRunIDKey
 	}
@@ -342,16 +342,13 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		c.logTaskStateRejection("invalid_state_text", input.RunKey, taskStateHistory{})
 		return "", err
 	}
-	if input.RunKey == "" || text == nil || machine == "" || session == "" {
+	if text == nil || machine == "" || session == "" {
 		reason := "missing_caller"
-		switch {
-		case input.RunKey == "":
-			reason = "missing_run_key"
-		case text == nil:
+		if text == nil {
 			reason = "missing_text"
 		}
 		c.logTaskStateRejection(reason, input.RunKey, taskStateHistory{})
-		return "", fmt.Errorf("schedule_state_set requires the current run key and text")
+		return "", fmt.Errorf("schedule_state_set requires text and a scheduled conversation")
 	}
 	if err := validateTaskState(*text); err != nil {
 		c.logTaskStateRejection("state_too_large", input.RunKey, taskStateHistory{})
@@ -365,7 +362,15 @@ func (c *Component) ToolScheduleStateSet(ctx context.Context, machine, session s
 		return "", fmt.Errorf("could not read the current scheduled turn. Retry when the conversation is available")
 	}
 	idx, current := latestRunPrompt(history.items)
-	if idx >= 0 && current != input.RunKey {
+	if input.RunKey == "" {
+		// The hub binds the call to the conversation's latest scheduled prompt: a late old turn can only write the
+		// current run, and an explicit key is still checked against it below.
+		if idx < 0 || current == "" {
+			c.logTaskStateRejection("run_key_not_current", "", history)
+			return "", fmt.Errorf("schedule_state_set could not find the current scheduled run in this conversation; call it from a scheduled turn or copy the exact run_key from its prompt")
+		}
+		input.RunKey = current
+	} else if idx >= 0 && current != input.RunKey {
 		// Per #9043, when the history page contains a different latest scheduled prompt — including when the page
 		// covers the newest item and proves this run was superseded by a newer prompt — reject immediately even if
 		// LiveRound still matches the draft. Never include either key or any fragment of it in the error (#9043, #40662).

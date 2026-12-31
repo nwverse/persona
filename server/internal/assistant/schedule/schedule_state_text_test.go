@@ -113,7 +113,7 @@ func TestScheduleStateSetStateAlias(t *testing.T) {
 
 	// Neither payload is the existing missing-argument refusal.
 	if _, err := call(`{"run_key":"` + key + `"}`); err == nil ||
-		!strings.Contains(err.Error(), "requires the current run key and text") {
+		!strings.Contains(err.Error(), "requires text and a scheduled conversation") {
 		t.Fatalf("missing payload not rejected: %v", err)
 	}
 
