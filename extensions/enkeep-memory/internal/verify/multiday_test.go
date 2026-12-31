@@ -146,3 +146,55 @@ func TestWindowSingleDaySpecialCaseUnchanged(t *testing.T) {
 		t.Errorf("single-day LineFor = (wn=%d, speaker=%q, ok=%v)", wn, line.Speaker, ok)
 	}
 }
+
+func TestH10_MultiDayRelativeDateStrictlyBoundToPhraseLine(t *testing.T) {
+	// Counterexample from H10:
+	// Day 1 (2025-01-01) says "明天发布" (relative date phrase);
+	// Day 2 (2025-02-01) says "收到确认" (no relative phrase, no explicit date).
+	// Claiming when="2025-02-02" while citing BOTH lines MUST be rejected with
+	// DateMismatch (cannot borrow proximity from Day 2 for Day 1's relative phrase).
+	w := &Window{
+		Day:   "2025-02-01",
+		Kind:  "dm",
+		Owner: []string{"Owner"},
+		All: map[int]norm.Line{
+			1: {N: 1, Speaker: "Owner", Body: "明天发布项目 Cedar"},
+			2: {N: 2, Speaker: "Owner", Body: "收到确认无误"},
+		},
+		Shown:     map[int]bool{1: true, 2: true},
+		LineDay:   map[int]string{1: "2025-01-01", 2: "2025-02-01"},
+		LineOrigN: map[int]int{1: 1, 2: 1},
+	}
+
+	badItem := schema.Item{
+		Claim:      "项目 Cedar 发布",
+		About:      "projects/cedar",
+		When:       "2025-02-02",
+		Kind:       "plan",
+		Moment:     "kb_lookup",
+		Domain:     "work",
+		Confidence: "high",
+		Evidence: []schema.Evidence{
+			{N: 1, Quote: "明天发布项目 Cedar", Speaker: "Owner"},
+			{N: 2, Quote: "收到确认无误", Speaker: "Owner"},
+		},
+	}
+	if _, rej, flags := w.Item(badItem); rej != "" || !slices.Contains(flags, DateMismatch) {
+		t.Fatalf("H10 violation: cross-day relative phrase borrowed Day 2 proximity; rej=%q flags=%v, want flag %q", rej, flags, DateMismatch)
+	}
+
+	// Same check when the date appears in Claim text rather than When.
+	badClaimItem := badItem
+	badClaimItem.When = ""
+	badClaimItem.Claim = "项目 Cedar 将于 2025-02-02 发布"
+	if _, rej, flags := w.Item(badClaimItem); rej != "" || !slices.Contains(flags, DateMismatch) {
+		t.Fatalf("H10 violation: claim date borrowed Day 2 proximity for Day 1 relative phrase; rej=%q flags=%v, want flag %q", rej, flags, DateMismatch)
+	}
+
+	// Claiming when="2025-01-02" (1 day after the line that actually said "明天") MUST NOT flag DateMismatch.
+	goodItem := badItem
+	goodItem.When = "2025-01-02"
+	if _, rej, flags := w.Item(goodItem); rej != "" || slices.Contains(flags, DateMismatch) {
+		t.Fatalf("expected valid relative-date proximity to Day 1 to pass without DateMismatch, got rej=%q flags=%v", rej, flags)
+	}
+}

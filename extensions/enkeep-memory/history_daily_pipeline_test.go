@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -243,7 +244,8 @@ func TestRunHistoryExecuteReusesDailyPipelineAndPreservesInvariants(t *testing.T
 			liveEnt.Count, liveEnt.Status, liveEnt.First, liveEnt.Last)
 	}
 
-	// 3. Deleted, rejected, user-edited entries NEVER resurrected or overwritten.
+	// 3. Deleted, rejected, user-edited entries NEVER resurrected or overwritten
+	//    (neither at their original IDs nor duplicated under any other ID in state).
 	if e := st.S.Entries[delID]; e == nil || !e.Deleted {
 		t.Errorf("deleted entry resurrected: %+v", e)
 	}
@@ -252,6 +254,21 @@ func TestRunHistoryExecuteReusesDailyPipelineAndPreservesInvariants(t *testing.T
 	}
 	if e := st.S.Entries[editID]; e == nil || e.User == nil || e.User.Text != "User customized wording." {
 		t.Errorf("user-edited entry overwritten: %+v", e)
+	}
+	// H12: full-store scan ensures no protected entry was duplicated under another ID.
+	if len(st.S.Entries) != 5 {
+		t.Errorf("H12 violation: expected exactly 5 entries in store (live+del+rej+edit+feb), got %d", len(st.S.Entries))
+	}
+	for id, e := range st.S.Entries {
+		if id != delID && strings.Contains(e.Text, "Deleted legacy claim") {
+			t.Errorf("H12 violation: deleted claim resurrected under alternate id %s", id)
+		}
+		if id != rejID && strings.Contains(e.Text, "Rejected legacy claim") {
+			t.Errorf("H12 violation: rejected claim resurrected under alternate id %s", id)
+		}
+		if id != editID && strings.Contains(e.Text, "User edited legacy claim") {
+			t.Errorf("H12 violation: user-edited claim duplicated under alternate id %s", id)
+		}
 	}
 
 	// 4. Fabricated quote was rejected by verify.Window (never reached state).
@@ -453,13 +470,428 @@ func TestRunHistoryExecuteBisectsOnVerifyWindowFailureAndReplaysArchive(t *testi
 		t.Fatalf("report wrong: %+v", rep)
 	}
 
-	// Verify zero-model history-replay still reads the archived 2025-03 month cleanly.
+	// H12: verify exact canonical IDs, Evidence (Day, OrigN, Era=history), Claims,
+	// and zero-model history-replay idempotence (Added=0, Merged=0, SkippedUnchanged=2).
+	oakSQLiteID := curate.EntryID(entry.World, entry.Action, "Project Oak uses SQLite.", "")
+	oakNorthID := curate.EntryID(entry.World, entry.Action, "Project Oak deploys to harbor-north.", "")
+	st.Lock()
+	for _, tc := range []struct {
+		id, day string
+	}{
+		{oakSQLiteID, "2025-03-10"},
+		{oakNorthID, "2025-03-12"},
+	} {
+		ent := st.S.Entries[tc.id]
+		if ent == nil {
+			st.Unlock()
+			t.Fatalf("H12 violation: expected canonical entry %s in state", tc.id)
+		}
+		ev := st.S.EntryEvidence(ent)
+		if len(ev) != 1 || ev[0].Day != tc.day || ev[0].N != 1 || ev[0].Era != entry.EraHistory {
+			st.Unlock()
+			t.Fatalf("H12 violation: entry %s evidence = %+v, want (day=%s, n=1, era=history)", tc.id, ev, tc.day)
+		}
+		if ent.Claims != nil {
+			if ok, reason := ent.Claims.ReadableFor(ev); !ok {
+				st.Unlock()
+				t.Fatalf("H12 violation: entry %s Claims unreadable: %s", tc.id, reason)
+			}
+		}
+	}
+	st.Unlock()
+
 	rr, err := runHistoryReplay(st.Dir, "2025-03", "2026-12-05", true)
 	if err != nil {
 		t.Fatalf("runHistoryReplay: %v", err)
 	}
 	if rr.Report == nil || rr.Report.ModelCalls != 0 || rr.Report.Projections != 2 || rr.Report.Entries != 2 {
 		t.Fatalf("history-replay report = %+v, want 0 model calls / 2 projections / 2 entries", rr.Report)
+	}
+	if rr.Added != 0 || rr.Merged != 0 || rr.SkippedUnchanged != 2 {
+		t.Fatalf("H12 violation: history-replay dry-run added=%d merged=%d skipped_unchanged=%d, want 0/0/2",
+			rr.Added, rr.Merged, rr.SkippedUnchanged)
+	}
+}
+
+func TestH11_SpacePropagationAndPerDayProvenancePackSplit(t *testing.T) {
+	pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+
+	t.Run("health_space_propagates_to_verify_and_entry", func(t *testing.T) {
+		kbDir := t.TempDir()
+		stateDir := t.TempDir()
+		writeFile := func(rel, content string) {
+			t.Helper()
+			full := filepath.Join(kbDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+		writeFile("projects/proj-clinic/meta.json", `{"id":"proj-clinic","name":"East Clinic"}`)
+		writeFile("chats/health-dm/meta.json", `{
+			"id":"health-dm",
+			"source":"synth-im",
+			"kind":"dm",
+			"name":"Wellness Check",
+			"space":"health",
+			"projects":["proj-clinic"],
+			"messages":1,
+			"last_at":"2025-05-01T10:00:00Z"
+		}`)
+		writeFile("chats/health-dm/messages/2025-05-01.md", "- 10:00 我: East Clinic runs morning checkups every Monday.\n")
+
+		fx, err := kbsrc.LoadFixture(kbDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := curate.Defaults()
+		cfg.Language = "en"
+		cfg.HistoryLane.Enabled = true
+		cfg.HistoryLane.Mode = curate.HistoryModePilot
+		cfg.HistoryLane.PilotMonths = []string{"2025-05"}
+		cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+
+		a := newApp()
+		a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+		a.openLedger(st.Dir)
+		t.Cleanup(a.Close)
+
+		hs, err := history.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+			Chat: "health-dm", Day: "2025-05-01", Fingerprint: "fp-health-1", Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		a.histSeams = &historyRunSeams{
+			Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+				return `{
+				  "facts": [{
+				    "claim": "East Clinic runs morning checkups every Monday.",
+				    "about": "projects/proj-clinic",
+				    "when": "2025-05-01",
+				    "kind": "status",
+				    "moment": "kb_lookup",
+				    "impact": "remind about weekly checkup hours",
+				    "impact_object": "East Clinic",
+				    "domain": "life",
+				    "confidence": "high",
+				    "evidence": [{"n": 1, "quote": "East Clinic runs morning checkups every Monday.", "speaker": "我"}]
+				  }],
+				  "observations": []
+				}`, nil
+			}},
+			Now:          func() time.Time { return pinned },
+			MemorySample: func() int64 { return 12 },
+		}
+
+		rep, err := a.RunHistoryExecute(t.Context())
+		if err != nil {
+			t.Fatalf("RunHistoryExecute health space: %v", err)
+		}
+		if rep.Processed != 1 || rep.EntriesProduced != 1 {
+			t.Fatalf("health space rep unexpected: %+v", rep)
+		}
+		wantID := curate.EntryID(entry.World, entry.Action, "East Clinic runs morning checkups every Monday.", "")
+		st.Lock()
+		ent := st.S.Entries[wantID]
+		st.Unlock()
+		if ent == nil {
+			t.Fatalf("expected health entry %s in store", wantID)
+		}
+		if ent.OriginSpace != "health" {
+			t.Fatalf("H11 violation: OriginSpace = %q, want %q", ent.OriginSpace, "health")
+		}
+		if !slices.Contains(ent.Cats(), entry.CatHealth) {
+			t.Fatalf("H11 violation: health space entry Cats = %v, want %q", ent.Cats(), entry.CatHealth)
+		}
+		if ent.Resident(nil) {
+			t.Fatalf("H11 violation: health space fact must not be allowed in resident exits")
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotProvSpace string
+		if err := arch.StreamMonth("2025-05", func(e history.RawEntry) error {
+			if e.Provenance != nil {
+				gotProvSpace = e.Provenance.Space
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if gotProvSpace != "health" {
+			t.Fatalf("H11 violation: RawEntry.Provenance.Space = %q, want %q", gotProvSpace, "health")
+		}
+	})
+
+	t.Run("unequal_session_class_days_split_into_separate_packs", func(t *testing.T) {
+		kbDir := t.TempDir()
+		stateDir := t.TempDir()
+		writeFile := func(rel, content string) {
+			t.Helper()
+			full := filepath.Join(kbDir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+		// Persona assistant chat (chats/persona-*): Day 1 is a pure scheduled cron day,
+		// Day 2 is a normal direct human day -> archiveProvenance derives different SessionClass!
+		writeFile("chats/persona-assist-mix/meta.json", `{
+			"id":"persona-assist-mix",
+			"source":"persona",
+			"kind":"dm",
+			"name":"Persona Assistant Mix",
+			"messages":2,
+			"last_at":"2025-06-02T10:00:00Z"
+		}`)
+		writeFile("chats/persona-assist-mix/messages/2025-06-01.md", "- 02:00 我: [scheduled] Run daily patrol and send the summary report to the user.\n")
+		writeFile("chats/persona-assist-mix/messages/2025-06-02.md", "- 10:00 我: Please remember I prefer morning standups at 9am.\n")
+
+		fx, err := kbsrc.LoadFixture(kbDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := curate.Defaults()
+		cfg.Language = "en"
+		cfg.HistoryLane.Enabled = true
+		cfg.HistoryLane.Mode = curate.HistoryModeShadow
+		cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+
+		a := newApp()
+		a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+		a.openLedger(st.Dir)
+		t.Cleanup(a.Close)
+
+		hs, err := history.Open(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []struct{ day, fp string }{
+			{"2025-06-01", "fp-cron-1"},
+			{"2025-06-02", "fp-human-2"},
+		} {
+			if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+				Chat: "persona-assist-mix", Day: d.day, Fingerprint: d.fp, Era: history.EraHistory, Source: "persona", Kind: history.QueueKindEnqueued,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var calls atomic.Int32
+		a.histSeams = &historyRunSeams{
+			Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+				calls.Add(1)
+				return `{"facts":[],"observations":[]}`, nil
+			}},
+			Now:          func() time.Time { return pinned },
+			MemorySample: func() int64 { return 12 },
+		}
+
+		rep, err := a.RunHistoryExecute(t.Context())
+		if err != nil {
+			t.Fatalf("RunHistoryExecute provenance split: %v", err)
+		}
+		if calls.Load() != 2 || rep.Shadow != 2 {
+			t.Fatalf("H11 violation: expected 2 separate model calls when Day 1 (scheduled) and Day 2 (direct_human) have unequal provenance; calls=%d rep=%+v", calls.Load(), rep)
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		clsByDay := map[string]string{}
+		if err := arch.StreamMonth("2025-06", func(e history.RawEntry) error {
+			if e.Provenance != nil {
+				clsByDay[e.Day] = e.Provenance.SessionClass
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if clsByDay["2025-06-01"] != "scheduled" || clsByDay["2025-06-02"] == "scheduled" {
+			t.Fatalf("H11 violation: archived per-day SessionClass = %v, want 2025-06-01=scheduled and 2025-06-02!=scheduled", clsByDay)
+		}
+	})
+}
+
+func TestH12_H14_RealDailyPipelineCrossMonthPackReplayAndNonRealReconcile(t *testing.T) {
+	pinned := time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)
+	kbDir := t.TempDir()
+	stateDir := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(kbDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile("owner.json", `{"name":"Orion","aliases":["Ori"]}`)
+	writeFile("projects/proj-birch/meta.json", `{"id":"proj-birch","name":"Project Birch"}`)
+	writeFile("chats/xmonth-dm/meta.json", `{
+		"id":"xmonth-dm",
+		"source":"synth-im",
+		"kind":"dm",
+		"name":"Cross Month DM",
+		"projects":["proj-birch"],
+		"messages":3,
+		"last_at":"2025-02-04T11:00:00Z"
+	}`)
+	writeFile("chats/xmonth-dm/messages/2025-01-25.md", "- 09:00 我: Project Birch uses Postgres for state.\n")
+	writeFile("chats/xmonth-dm/messages/2025-01-30.md", "- 10:00 我: Routine check-in with no milestone changes today.\n")
+	writeFile("chats/xmonth-dm/messages/2025-02-04.md", "- 11:00 我: Project Birch runs in harbor-east.\n")
+
+	fx, err := kbsrc.LoadFixture(kbDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := curate.Defaults()
+	cfg.Language = "en"
+	cfg.HistoryLane.Enabled = true
+	cfg.HistoryLane.Mode = curate.HistoryModePilot
+	cfg.HistoryLane.PilotMonths = []string{"2025-01", "2025-02"}
+	cfg.HistoryLane.HistoryHorizon = "2026-03-01"
+
+	a := newApp()
+	a.c = &curate.Curator{Src: fx, St: st, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return pinned }}
+	a.openLedger(st.Dir)
+	t.Cleanup(a.Close)
+
+	hs, err := history.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []struct{ day, fp string }{
+		{"2025-01-25", "fp-xm-1"},
+		{"2025-01-30", "fp-xm-2"},
+		{"2025-02-04", "fp-xm-3"},
+	} {
+		if _, err := hs.TypedQueue().EnqueueIfNew(history.QueueItem{
+			Chat: "xmonth-dm", Day: d.day, Fingerprint: d.fp, Era: history.EraHistory, Source: "synth-im", Kind: history.QueueKindEnqueued,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls atomic.Int32
+	a.histSeams = &historyRunSeams{
+		Caller: &pipelineTestCaller{fn: func(_ context.Context, _ history.ContractRequest) (string, error) {
+			calls.Add(1)
+			// 2 real facts (one on 2025-01-25 line 1, one on 2025-02-04 line 3) +
+			// 3 NonReal items (1 citing line 1 -> 2025-01-25, 2 citing line 3 -> 2025-02-04).
+			return `{
+			  "facts": [
+			    {
+			      "claim": "Project Birch uses Postgres for state.",
+			      "about": "projects/proj-birch",
+			      "when": "2025-01-25",
+			      "kind": "decision",
+			      "moment": "kb_lookup",
+			      "impact": "report Project Birch database",
+			      "impact_object": "Project Birch",
+			      "domain": "work",
+			      "confidence": "high",
+			      "evidence": [{"n": 1, "quote": "Project Birch uses Postgres for state.", "speaker": "我"}]
+			    },
+			    {
+			      "ctx": "hypothetical",
+			      "claim": "Maybe Project Birch tries DynamoDB.",
+			      "evidence": [{"n": 1, "quote": "Project Birch uses Postgres for state.", "speaker": "我"}]
+			    },
+			    {
+			      "claim": "Project Birch runs in harbor-east.",
+			      "about": "projects/proj-birch",
+			      "when": "2025-02-04",
+			      "kind": "status",
+			      "moment": "kb_lookup",
+			      "impact": "report Project Birch region",
+			      "impact_object": "Project Birch",
+			      "domain": "work",
+			      "confidence": "high",
+			      "evidence": [{"n": 3, "quote": "Project Birch runs in harbor-east.", "speaker": "我"}]
+			    },
+			    {
+			      "ctx": "joke",
+			      "claim": "Project Birch runs on Mars.",
+			      "evidence": [{"n": 3, "quote": "Project Birch runs in harbor-east.", "speaker": "我"}]
+			    },
+			    {
+			      "ctx": "fiction",
+			      "claim": "Project Birch runs on Venus.",
+			      "evidence": [{"n": 3, "quote": "Project Birch runs in harbor-east.", "speaker": "我"}]
+			    }
+			  ],
+			  "observations": []
+			}`, nil
+		}},
+		Now:          func() time.Time { return pinned },
+		MemorySample: func() int64 { return 12 },
+	}
+
+	rep, err := a.RunHistoryExecute(t.Context())
+	if err != nil {
+		t.Fatalf("RunHistoryExecute cross-month: %v", err)
+	}
+	if calls.Load() != 1 || rep.Processed != 3 || rep.Acked != 3 || rep.EntriesProduced != 2 {
+		t.Fatalf("cross-month real daily pipeline rep unexpected: calls=%d rep=%+v", calls.Load(), rep)
+	}
+
+	// H14: verify per-day NonRealFiltered recorded in extract-done.jsonl reconciles (1, 0, 2).
+	nonRealByDay := map[string]int{}
+	if err := hs.ExtractDoneLog().Stream(func(line []byte) error {
+		var rec history.ExtractDoneRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return err
+		}
+		nonRealByDay[rec.Day] = rec.NonRealFiltered
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if nonRealByDay["2025-01-25"] != 1 || nonRealByDay["2025-01-30"] != 0 || nonRealByDay["2025-02-04"] != 2 {
+		t.Fatalf("H14 violation: per-day NonRealFiltered = %v, want {2025-01-25:1, 2025-01-30:0, 2025-02-04:2}", nonRealByDay)
+	}
+
+	// H12: verify zero-model history-replay on BOTH months restores exact canonical IDs,
+	// Evidence (day, origN=1, Era=history), and reports Added=0 / Merged=0 (idempotent).
+	janRep, err := runHistoryReplay(st.Dir, "2025-01", "2026-12-10", true)
+	if err != nil {
+		t.Fatalf("replay 2025-01: %v", err)
+	}
+	febRep, err := runHistoryReplay(st.Dir, "2025-02", "2026-12-10", true)
+	if err != nil {
+		t.Fatalf("replay 2025-02: %v", err)
+	}
+	if janRep.Report.ModelCalls != 0 || janRep.Report.Entries != 1 || janRep.Added != 0 || janRep.Merged != 0 || janRep.SkippedUnchanged != 1 {
+		t.Fatalf("H12 violation 2025-01 replay: %+v", janRep)
+	}
+	if febRep.Report.ModelCalls != 0 || febRep.Report.Entries != 1 || febRep.Added != 0 || febRep.Merged != 0 || febRep.SkippedUnchanged != 1 {
+		t.Fatalf("H12 violation 2025-02 replay: %+v", febRep)
 	}
 }
 

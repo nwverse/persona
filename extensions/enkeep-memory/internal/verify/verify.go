@@ -365,13 +365,16 @@ func (w *Window) datesOff(claim, when string, ev []store.Evidence) bool {
 	nearRelDay := func(d string, days int) bool {
 		return slices.ContainsFunc(relDays, func(evDay string) bool { return near(d, evDay, days) })
 	}
-	nearEvDay := func(d string, days int) bool {
-		return slices.ContainsFunc(evDays, func(evDay string) bool { return near(d, evDay, days) })
-	}
 	cited := text.String()
+	// H10: when must either equal one of the cited evidence days, appear as an
+	// explicit date in the cited text, or fall near the day of a cited line that
+	// actually contains a relative-time phrase (never borrowing proximity from an
+	// unrelated cited day that has no relative phrase).
 	if when != "" && !matchesEvDay(when) {
-		if !anyDate.MatchString(cited) && !relative.MatchString(cited) {
-			return true
+		if !anyDate.MatchString(cited) {
+			if len(relDays) == 0 || !nearRelDay(when, 14) {
+				return true
+			}
 		}
 	}
 	for _, d := range anyDate.FindAllString(claim, -1) {
@@ -382,9 +385,6 @@ func (w *Window) datesOff(claim, when string, ev []store.Evidence) bool {
 		if len(relDays) > 0 && nearRelDay(d, 14) {
 			continue
 		}
-		return true
-	}
-	if when != "" && !matchesEvDay(when) && !anyDate.MatchString(cited) && !nearEvDay(when, 14) {
 		return true
 	}
 	return false

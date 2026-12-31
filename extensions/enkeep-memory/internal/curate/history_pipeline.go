@@ -128,6 +128,30 @@ func isAnchorOrQuoteReject(code string) bool {
 	}
 }
 
+func rawItemCitedDay(raw json.RawMessage, lineDay map[int]string, fallback string) string {
+	if len(lineDay) == 0 {
+		return fallback
+	}
+	var head struct {
+		Evidence []struct {
+			N int `json:"n"`
+		} `json:"evidence"`
+	}
+	if err := json.Unmarshal(raw, &head); err != nil {
+		return fallback
+	}
+	best := ""
+	for _, ev := range head.Evidence {
+		if d := lineDay[ev.N]; d != "" && d > best {
+			best = d
+		}
+	}
+	if best != "" {
+		return best
+	}
+	return fallback
+}
+
 func canonicalHistoryEntryID(e *entry.Entry) string {
 	if e == nil {
 		return ""
@@ -300,6 +324,16 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		Observations: len(head.Observations),
 		Entries:      []*entry.Entry{},
 	}
+	recordNonReal := func(raw json.RawMessage) {
+		res.NonRealFiltered++
+		day := rawItemCitedDay(raw, req.LineDay, req.Day)
+		if day != "" {
+			if res.NonRealByDay == nil {
+				res.NonRealByDay = make(map[string]int)
+			}
+			res.NonRealByDay[day]++
+		}
+	}
 
 	anchorRejs := 0
 	parseRejs := 0
@@ -311,7 +345,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 		var env rawFactV2Envelope
 		_ = json.Unmarshal(trimmed, &env)
 		if settle.IsNonRealContext(env.Ctx) {
-			res.NonRealFiltered++
+			recordNonReal(trimmed)
 			continue
 		}
 		var it schema.Item
@@ -388,7 +422,7 @@ func (a *historyDailyPipelineAdapter) VerifyAndProject(req history.DailyVerifyRe
 			nv = v2Obs[i]
 		}
 		if nv.NonReal {
-			res.NonRealFiltered++
+			recordNonReal(trimmed)
 			continue
 		}
 		var o schema.Observation

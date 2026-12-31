@@ -1291,6 +1291,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				for _, l := range comp.ParsedLines {
 					shown[l.N] = true
 				}
+				replaySpace := strings.TrimSpace(ictx.Space)
+				if replaySpace == "" {
+					replaySpace = strings.TrimSpace(meta.Space)
+				}
+				if replaySpace == "" && archivedEntry.Provenance != nil {
+					replaySpace = strings.TrimSpace(archivedEntry.Provenance.Space)
+				}
 				vres, verr := cfg.DailyPipeline.VerifyAndProject(DailyVerifyRequest{
 					Chat:          it.Chat,
 					ChatName:      comp.Input.ChatName,
@@ -1299,6 +1306,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					Entity:        ictx.Entity,
 					MailSourceID:  ictx.MailSourceID,
 					Tags:          ictx.Tags,
+					Space:         replaySpace,
 					Day:           it.Day,
 					Language:      cfg.Language,
 					PromptVersion: answerPrompt,
@@ -1462,23 +1470,49 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			return nil
 		}
 		nowRFCUnit := cfg.Now().UTC().Format(time.RFC3339Nano)
+		packModelCalls := 0
 		bisect := func() []UnitOutcome {
+			// H14: reconcile failed parent packModelCalls onto the returned outcomes
+			// so sum(oc.ModelCalls) == rep.ModelCalls even across bisects or early stops.
+			attachParentCalls := func(out []UnitOutcome) []UnitOutcome {
+				if len(out) > 0 && packModelCalls > 0 {
+					out[0].ModelCalls += packModelCalls
+				}
+				return out
+			}
 			// H09: check cancel / checkpointStop / memory / yield before BOTH left
 			// and right subtrees so a stop signal never starts wasted bisect work.
 			if stopped, ok := checkPackStop(days, true); ok {
-				return stopped
+				return attachParentCalls(stopped)
 			}
 			mid := len(days) / 2
 			left := executeFreshPack(days[:mid], meta, ictx, privacy, depth+1)
 			if stopped, ok := checkPackStop(days[mid:], true); ok {
-				return append(left, stopped...)
+				return attachParentCalls(append(left, stopped...))
 			}
 			right := executeFreshPack(days[mid:], meta, ictx, privacy, depth+1)
-			return append(left, right...)
+			return attachParentCalls(append(left, right...))
 		}
 
+		// H11: compute/preserve each day's own provenance (all days in one pack
+		// share an equivalent provenancePackKey after buildChatDayPacks).
+		dayProvs := make([]*schema.Provenance, len(days))
+		for i, d := range days {
+			if d.Provenance != nil {
+				dayProvs[i] = d.Provenance
+			} else {
+				dayProvs[i] = archiveProvenance(ctx, deps, d.Ranked.Item, d.Day)
+			}
+		}
 		first := days[0]
-		prov := archiveProvenance(ctx, deps, first.Ranked.Item, first.Day)
+		prov := dayProvs[0]
+		packSpace := strings.TrimSpace(ictx.Space)
+		if packSpace == "" {
+			packSpace = strings.TrimSpace(meta.Space)
+		}
+		if packSpace == "" && prov != nil {
+			packSpace = strings.TrimSpace(prov.Space)
+		}
 		comp := buildCompositePackInput(days, ictx, cfg.Language, prov, privacy)
 
 		// Chunking: reuse dailyParts via DailyPipeline.ChunkLines for single days
@@ -1499,7 +1533,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		chunkRaws := make([]string, 0, len(chunks))
 		var verifiedEntries []*entry.Entry
 		totalObs, totalFacts, totalNonReal := 0, 0, 0
-		packModelCalls := 0
+		nonRealByDay := map[string]int{}
 
 		for chunkIdx, ch := range chunks {
 			// H09: check cancel / memory / yield / checkpointStop before subsequent chunks.
@@ -1606,6 +1640,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					Entity:        ictx.Entity,
 					MailSourceID:  ictx.MailSourceID,
 					Tags:          ictx.Tags,
+					Space:         packSpace,
 					Day:           comp.Input.Day,
 					Language:      cfg.Language,
 					PromptVersion: schema.DailyPrompt,
@@ -1640,6 +1675,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					totalObs += vres.Observations
 					totalFacts += vres.Facts
 					totalNonReal += vres.NonRealFiltered
+					for dayKey, cnt := range vres.NonRealByDay {
+						nonRealByDay[dayKey] += cnt
+					}
 					verifiedEntries = append(verifiedEntries, vres.Entries...)
 				}
 			}
@@ -1698,6 +1736,18 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 						idx = len(days) - 1
 					}
 					dayProjs[idx].Entries = append(dayProjs[idx].Entries, e)
+				}
+				// H14: reconcile multi-day NonRealFiltered per day so per-day
+				// projections and extract-done records match totalNonReal.
+				assignedNonReal := 0
+				for dayKey, cnt := range nonRealByDay {
+					if idx, ok := dayIdxByDay[dayKey]; ok {
+						dayProjs[idx].NonRealFiltered += cnt
+						assignedNonReal += cnt
+					}
+				}
+				if rem := totalNonReal - assignedNonReal; rem > 0 {
+					dayProjs[len(days)-1].NonRealFiltered += rem
 				}
 			}
 		} else {
@@ -1783,7 +1833,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 			if aerr := arch.Append(month, RawEntry{
 				Key: archiveKey, Chat: it.Chat, Day: it.Day, At: nowRFCUnit,
-				Step: "daily", Prompt: schema.DailyPrompt, Text: perDayRaws[i], Provenance: prov,
+				Step: "daily", Prompt: schema.DailyPrompt, Text: perDayRaws[i], Provenance: dayProvs[i],
 				LineWho: comp.DayLineWho[i], LineSpeaker: comp.DayLineSpeaker[i], InputMeta: comp.DayInputMeta[i],
 				VerifiedQuotes:  verifiedQuotes,
 				PipelineVersion: pipelineVer,
@@ -1914,9 +1964,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		if !ictxResolved {
 			ictx = speakerCtx.resolveUnit(ctx, meta)
 		}
-		// H08: re-pack admitted days strictly by their freshly read, post-filter
-		// token counts so content growth or scan-phase errors can never exceed
-		// DefaultPackMaxBodyTokens (8K) or DefaultPackMaxSpanDays (90d).
+		// H11: compute each day's own provenance BEFORE re-packing so days with
+		// unequal Space/Workspace/SessionClass (e.g. a cron-only day vs a normal
+		// human day of the same chat) split into separate packs and archive their
+		// true per-day provenance.
+		for i := range admitted {
+			admitted[i].Provenance = archiveProvenance(ctx, deps, admitted[i].Ranked.Item, admitted[i].Day)
+		}
+		// H08/H11/H13: re-pack admitted days strictly by freshly read post-filter
+		// token counts, provenance equivalence, and distinct calendar dates so
+		// content growth or duplicate-day fingerprints can never violate caps.
 		subPacks := buildChatDayPacks(admitted, DefaultPackMaxBodyTokens, DefaultPackMaxSpanDays)
 		for subIdx, sp := range subPacks {
 			if subIdx > 0 {

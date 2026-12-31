@@ -288,8 +288,28 @@ func TestRunExecuteBoundedDateBisectRetryIsolatesRefusalAndErrors(t *testing.T) 
 		t.Fatalf("bisect counts wrong: processed=%d refusal=%d acked=%d errors=%v report=%+v",
 			rep.Processed, rep.SkippedByRefusal, rep.Acked, rep.Errors, rep)
 	}
-	if rep.ModelCalls > 7 {
-		t.Fatalf("bisect model calls = %d, exceeded 2*N-1 bound (7)", rep.ModelCalls)
+	if rep.ModelCalls != 5 {
+		t.Fatalf("bisect model calls = %d, want 5 ([4] -> [2],[2] -> [1],[1])", rep.ModelCalls)
+	}
+	wantSeq := []int{4, 2, 2, 1, 1}
+	mu.Lock()
+	gotSeq := append([]int(nil), seenBatchSizes...)
+	mu.Unlock()
+	if len(gotSeq) != len(wantSeq) {
+		t.Fatalf("H12 violation: bisect sequence = %v, want %v", gotSeq, wantSeq)
+	}
+	for i := range wantSeq {
+		if gotSeq[i] != wantSeq[i] {
+			t.Fatalf("H12 violation: bisect sequence[%d] = %d (full=%v), want %v", i, gotSeq[i], gotSeq, wantSeq)
+		}
+	}
+	// H14: sum of per-outcome ModelCalls must equal rep.ModelCalls (failed parent calls reconciled).
+	outcomeCalls := 0
+	for _, oc := range rep.Outcomes {
+		outcomeCalls += oc.ModelCalls
+	}
+	if outcomeCalls != rep.ModelCalls {
+		t.Fatalf("H14 violation: sum(outcome.ModelCalls)=%d != rep.ModelCalls=%d (outcomes=%+v)", outcomeCalls, rep.ModelCalls, rep.Outcomes)
 	}
 	// Only day 3 must be recorded in refusal-skips.jsonl; days 1, 2, 4 must be in extract-done.jsonl.
 	refStore := hs.RefusalSkips()
@@ -331,11 +351,13 @@ func TestRunExecuteBoundedDateBisectOnTruncationAndVerificationFailure(t *testin
 	}
 
 	// Composite 2-day request returns truncated invalid output; each 1-day retry succeeds cleanly.
+	var seenSizes []int
 	caller := funcCaller(func(_ context.Context, req ContractRequest) (string, error) {
 		var in schema.DailyInput
 		if err := json.Unmarshal([]byte(req.UserJSON), &in); err != nil {
 			return "", err
 		}
+		seenSizes = append(seenSizes, len(in.Lines))
 		if len(in.Lines) > 1 {
 			return "", &model.UnreadableOutputError{Message: "output cut off at max_tokens"}
 		}
@@ -358,6 +380,17 @@ func TestRunExecuteBoundedDateBisectOnTruncationAndVerificationFailure(t *testin
 	// 1 failed 2-day call + 2 single-day retries = 3 calls, 2 processed, 0 errors!
 	if rep.ModelCalls != 3 || rep.Processed != 2 || rep.Acked != 2 || len(rep.Errors) != 0 {
 		t.Fatalf("bisect truncation report wrong: %+v", rep)
+	}
+	wantSizes := []int{2, 1, 1}
+	if len(seenSizes) != len(wantSizes) || seenSizes[0] != 2 || seenSizes[1] != 1 || seenSizes[2] != 1 {
+		t.Fatalf("H12 violation: truncation bisect sequence = %v, want %v", seenSizes, wantSizes)
+	}
+	outcomeCalls := 0
+	for _, oc := range rep.Outcomes {
+		outcomeCalls += oc.ModelCalls
+	}
+	if outcomeCalls != rep.ModelCalls {
+		t.Fatalf("H14 violation: truncation sum(outcome.ModelCalls)=%d != rep.ModelCalls=%d", outcomeCalls, rep.ModelCalls)
 	}
 }
 

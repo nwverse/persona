@@ -57,10 +57,14 @@ type DailyVerifyResult struct {
 	Observations    int
 	Facts           int
 	NonRealFiltered int
-	Rejected        int
-	// NeedsBisect signals that a multi-day composite answer failed clean citation
-	// verification (zero entries passed despite non-empty model output and at least
-	// one anchor/line-mapping rejection) and should trigger bounded date-bisect retry.
+	// NonRealByDay attributes non-real filtered items to their cited calendar day
+	// (YYYY-MM-DD) for multi-day composite packs so per-day done/projection counts
+	// reconcile with NonRealFiltered.
+	NonRealByDay map[string]int
+	Rejected     int
+	// NeedsBisect signals that a multi-day composite answer encountered a
+	// citation-mapping/anchor/quote or item parse rejection and should trigger
+	// bounded date-bisect retry before marking any day done.
 	NeedsBisect bool
 	Entries     []*entry.Entry
 }

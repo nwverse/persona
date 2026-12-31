@@ -24,7 +24,11 @@ const (
 	DefaultPackMaxBodyTokens = 8000
 
 	// DefaultPackMaxSpanDays is the maximum calendar-day span (lastDay - firstDay)
-	// allowed inside one multi-day composite pack.
+	// allowed inside one multi-day composite pack. "Consecutive days" here means
+	// chronologically sorted active message days of the same chat with distinct
+	// calendar dates per pack (gaps with no messages do not split a pack as long
+	// as lastDay - firstDay <= DefaultPackMaxSpanDays; duplicate calendar dates
+	// with different fingerprints are never packed together).
 	DefaultPackMaxSpanDays = 90
 
 	// maxPackBisectDepth caps recursive date-bisect depth (2^8 = 256 > 91 max days).
@@ -36,6 +40,18 @@ type packCandidate struct {
 	Day          KBDay
 	RemovedLines int
 	Tokens       int
+	// Provenance holds the day's derived birth-context provenance (System, Space,
+	// Workspace, SessionClass) when known. Days with different provenance keys
+	// never pack together so a scheduled/cron day cannot share classification with
+	// a direct human day of the same chat.
+	Provenance *schema.Provenance
+}
+
+func provenancePackKey(p *schema.Provenance) string {
+	if p == nil {
+		return ""
+	}
+	return p.System + "\x00" + p.Space + "\x00" + p.Workspace + "\x00" + p.SessionClass
 }
 
 type chatDayPack struct {
@@ -66,9 +82,16 @@ func spanDaysInclusive(firstDay, lastDay string) (int, bool) {
 }
 
 // buildChatDayPacks groups fresh-extraction candidates of the same chat (preserving
-// first-appearance chat priority order), sorts each chat's days chronologically, and
-// greedily packs consecutive days up to maxBodyTokens and maxSpanDays. A single day
-// is the exact 1-day special case.
+// first-appearance chat priority order), sorts each chat's active message days
+// chronologically, and greedily packs consecutive active days up to maxBodyTokens
+// and maxSpanDays (calendar span lastDay - firstDay <= maxSpanDays).
+//
+// Invariants enforced by packing:
+//   - Single-day units are the exact 1-day special case.
+//   - Duplicate calendar dates with distinct fingerprints (H13) are NEVER placed
+//     in the same composite pack so per-day maps and raw archives never collide.
+//   - Days with unequal provenance (System, Space, Workspace, SessionClass) (H11)
+//     are NEVER packed together so each day retains its true classification.
 func buildChatDayPacks(cands []packCandidate, maxBodyTokens, maxSpanDays int) []chatDayPack {
 	if len(cands) == 0 {
 		return nil
@@ -119,8 +142,13 @@ func buildChatDayPacks(cands []packCandidate, maxBodyTokens, maxSpanDays int) []
 				curTokens = d.Tokens
 				continue
 			}
+			// H13: never merge duplicate calendar dates (different fingerprints) into
+			// the same pack (days are sorted by Day, so checking cur's tail is exact).
+			sameDay := cur[len(cur)-1].Ranked.Item.Day == d.Ranked.Item.Day
+			// H11: never merge days with different provenance/space/session-class.
+			sameProv := provenancePackKey(cur[0].Provenance) == provenancePackKey(d.Provenance)
 			span, ok := spanDaysInclusive(cur[0].Ranked.Item.Day, d.Ranked.Item.Day)
-			if ok && span <= maxSpanDays && curTokens+d.Tokens <= maxBodyTokens {
+			if !sameDay && sameProv && ok && span <= maxSpanDays && curTokens+d.Tokens <= maxBodyTokens {
 				cur = append(cur, d)
 				curTokens += d.Tokens
 				continue

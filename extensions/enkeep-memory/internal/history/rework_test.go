@@ -373,5 +373,98 @@ func TestH09_RateLimitDoesNotBisectAndMidBisectCancelStops(t *testing.T) {
 		if rep.Acked != 0 {
 			t.Fatalf("H09 violation: Acked = %d, want 0", rep.Acked)
 		}
+		// H14: even when bisect stops early on cancellation, parent + left calls reconcile!
+		outcomeCalls := 0
+		for _, oc := range rep.Outcomes {
+			outcomeCalls += oc.ModelCalls
+		}
+		if outcomeCalls != rep.ModelCalls || rep.ModelCalls != 2 {
+			t.Fatalf("H14 violation: mid-bisect cancel sum(outcome.ModelCalls)=%d rep.ModelCalls=%d, want 2/2", outcomeCalls, rep.ModelCalls)
+		}
 	})
+}
+
+func TestH13_DuplicateDayMultipleFingerprintsNeverPackTogether(t *testing.T) {
+	// 1. Unit check on buildChatDayPacks: same chat & same Day with two fingerprints
+	//    must split into 2 distinct packs so dayIdxByDay[day] never collides.
+	cands := []packCandidate{
+		{
+			Ranked: RankedQueueItem{Item: QueueItem{Chat: "dup-chat", Day: "2025-09-01", Fingerprint: "fp-a", Era: EraHistory}},
+			Day:    KBDay{Day: "2025-09-01", Messages: []KBMessage{{N: 1, Text: "09:00 A: first fingerprint version of day"}}},
+			Tokens: 20,
+		},
+		{
+			Ranked: RankedQueueItem{Item: QueueItem{Chat: "dup-chat", Day: "2025-09-01", Fingerprint: "fp-b", Era: EraHistory}},
+			Day:    KBDay{Day: "2025-09-01", Messages: []KBMessage{{N: 1, Text: "09:00 A: second fingerprint version of day"}}},
+			Tokens: 20,
+		},
+		{
+			Ranked: RankedQueueItem{Item: QueueItem{Chat: "dup-chat", Day: "2025-09-02", Fingerprint: "fp-c", Era: EraHistory}},
+			Day:    KBDay{Day: "2025-09-02", Messages: []KBMessage{{N: 1, Text: "09:00 A: next distinct calendar day"}}},
+			Tokens: 20,
+		},
+	}
+	packs := buildChatDayPacks(cands, DefaultPackMaxBodyTokens, DefaultPackMaxSpanDays)
+	if len(packs) != 2 {
+		t.Fatalf("H13 violation: expected 2 packs ([fp-a], [fp-b, fp-c]) so duplicate day never collides, got %d", len(packs))
+	}
+	for pi, pk := range packs {
+		seenDay := map[string]bool{}
+		for _, d := range pk.Days {
+			if seenDay[d.Ranked.Item.Day] {
+				t.Fatalf("H13 violation: pack %d contains duplicate day %s", pi, d.Ranked.Item.Day)
+			}
+			seenDay[d.Ranked.Item.Day] = true
+		}
+	}
+
+	// 2. End-to-end RunExecute: two queued fingerprints for the same day both run
+	//    and write distinct archive keys without overwriting each other.
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	kb.addDay("dup-chat", "2025-09-01", []string{"09:00 A: Same day message long enough for admission."}, "")
+	q := hs.TypedQueue()
+	for _, fp := range []string{"fp-dup-1", "fp-dup-2"} {
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "dup-chat", Day: "2025-09-01", Fingerprint: fp, Era: EraHistory, Kind: QueueKindEnqueued}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var calls atomic.Int32
+	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+		calls.Add(1)
+		return `{"observations":[],"facts":[]}`, nil
+	})
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModeShadow
+	cfg.Now = fixedClock()
+	cfg.Model = caller
+	cfg.MaxUnitsPerRun = 10
+	cfg.MemorySample = func() int64 { return 10 }
+	cfg.Sleep = func(context.Context, time.Duration) error { return nil }
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute dup-day: %v", err)
+	}
+	if calls.Load() != 2 || rep.Shadow != 2 || rep.Archived != 2 || rep.DoneMarked != 2 {
+		t.Fatalf("H13 violation: duplicate-day multi-fingerprint execution wrong: calls=%d rep=%+v", calls.Load(), rep)
+	}
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]bool{}
+	if err := arch.StreamMonth("2025-09", func(e RawEntry) error {
+		keys[e.Key] = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 2 {
+		t.Fatalf("H13 violation: expected 2 distinct archived keys for same-day multi-fingerprint items, got %d (%v)", len(keys), keys)
+	}
 }

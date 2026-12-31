@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/verify"
 )
 
 func TestH01_TrimEvidenceNeverEvictsLiveEvidenceAndSurvivesPurge(t *testing.T) {
@@ -454,5 +455,59 @@ func TestH07_HistoryMergePreservesUnreadableAndRejectedClaims(t *testing.T) {
 	gotB := st.S.Entries[idB]
 	if gotB.Claims == nil || !gotB.Claims.Rejected() {
 		t.Fatalf("H07 violation: Rejected Claims on entB were cleared by history merge: %+v", gotB.Claims)
+	}
+}
+
+func TestH10_WorkflowGateUsesCompositeWindowAuthorityAndDayDedupeKey(t *testing.T) {
+	// Counterexample from H10:
+	// Two days both have day-local line N=1:
+	//   - Composite window line 1 (Day 1, 2025-01-01, origN=1): AuthAutomatedDispatch
+	//   - Composite window line 2 (Day 2, 2025-01-02, origN=1): AuthDirectSelfStatement
+	// directUserWorkflowLinesForUnit MUST query u.WhoAuthority[x.winN()] (not x.N),
+	// so Day 2's direct human line (N=1, windowN=2) is kept while Day 1's automated
+	// line (N=1, windowN=1) is filtered out.
+	u := &Unit{
+		Ref: "chats/h10-wf",
+		WhoAuthority: map[int]entry.SpeakerAuthority{
+			1: entry.AuthAutomatedDispatch,
+			2: entry.AuthDirectSelfStatement,
+		},
+	}
+	w := &verify.Window{
+		Day:   "2025-01-02",
+		Kind:  "dm",
+		Owner: []string{"Owner"},
+		All: map[int]norm.Line{
+			1: {N: 1, Speaker: norm.Me, Body: "Automated dispatch reminder: always run lint first.", AutomatedAuthor: true},
+			2: {N: 2, Speaker: norm.Me, Body: "Always run unit tests before opening a PR."},
+		},
+		Shown:     map[int]bool{1: true, 2: true},
+		LineDay:   map[int]string{1: "2025-01-01", 2: "2025-01-02"},
+		LineOrigN: map[int]int{1: 1, 2: 1},
+	}
+	own := []obsEvidence{
+		{
+			Evidence: store.Evidence{Day: "2025-01-01", N: 1, Speaker: norm.Me, Role: "user", Quote: "Automated dispatch reminder: always run lint first."},
+			who:      entry.WhoSelf,
+			windowN:  1,
+		},
+		{
+			Evidence: store.Evidence{Day: "2025-01-02", N: 1, Speaker: norm.Me, Role: "user", Quote: "Always run unit tests before opening a PR."},
+			who:      entry.WhoSelf,
+			windowN:  2,
+		},
+	}
+	direct := directUserWorkflowLinesForUnit(u, w, own)
+	if len(direct) != 1 || direct[0].Day != "2025-01-02" || direct[0].winN() != 2 {
+		t.Fatalf("H10 violation: directUserWorkflowLinesForUnit = %+v, want only Day 2 (windowN=2)", direct)
+	}
+
+	// withWorkflowStimulus dedupe key MUST include Day so cross-day rows sharing
+	// day-local N=1 and identical Quote are NOT collapsed into one row.
+	day1Stim := obsEvidence{Evidence: store.Evidence{Day: "2025-01-01", N: 1, Quote: "Confirmed rollout checklist."}}
+	day2Stim := obsEvidence{Evidence: store.Evidence{Day: "2025-01-02", N: 1, Quote: "Confirmed rollout checklist."}}
+	merged := withWorkflowStimulus([]obsEvidence{day1Stim}, []obsEvidence{day1Stim, day2Stim})
+	if len(merged) != 2 || merged[0].Day != "2025-01-01" || merged[1].Day != "2025-01-02" {
+		t.Fatalf("H10 violation: withWorkflowStimulus collapsed cross-day evidence with same N/Quote: %+v", merged)
 	}
 }

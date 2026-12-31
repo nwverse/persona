@@ -278,6 +278,9 @@ type DailyInputContext struct {
 	Entity string
 	// MailSourceID is meta.source_id for mail units.
 	MailSourceID string
+	// Space is the chat's KB space (meta.space, e.g. "health", "work", "family")
+	// used for default sensitivity and standing-exit classification.
+	Space string
 	// Tags are chat metadata tags for speaker resolution.
 	Tags []string
 	// Owner is the resolved user identity (kb.owner + owner_aliases) used by
@@ -490,6 +493,7 @@ func (c *speakerContextCache) resolveUnit(ctx context.Context, meta KBMeta) Dail
 		Kind:         meta.Kind,
 		Source:       meta.Source,
 		MailSourceID: meta.SourceID,
+		Space:        meta.Space,
 		Tags:         meta.Tags,
 		Owner:        owner,
 		OwnerNames:   ownerNames,
