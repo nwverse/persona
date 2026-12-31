@@ -150,7 +150,7 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string,
 	if sess, ok := s.nodeSession(canon, session); !isGuest && ok {
 		isGuest = sess.Origin == OriginMeeting || (sess.Cwd != "" && (sessionauth.IsMeetingRoomCwd(sess.Cwd) || sessionauth.IsGuestCwd(sess.Cwd, "", "")))
 	}
-	_, waking := s.inbox.sources.ActiveWatchWake(canon, session, time.Now())
+	_, waking := s.activeExternalWatchWake(canon, session, time.Now())
 	_, meetingRefused := s.meetingRefuses(ctx, canon, session, settings.ToolName, true)
 	meetingRunning, meetingErr := s.meetingHooks().TurnRunning(ctx, canon, session)
 	inboxAgent, inboxErr := s.inboxHasAgentSession(ctx, session)

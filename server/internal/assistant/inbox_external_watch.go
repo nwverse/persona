@@ -16,6 +16,27 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// Thin wiring from the conversations, scheduling and notification flows to the watch wake state owned by the source
+// desk. The state, liveness and subscription decisions live in inbox/source; these only keep the book out of those
+// files.
+func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at, triggeredAt time.Time) {
+	s.inbox.sources.NoteWatchWake(machine, session, watchID, at, triggeredAt)
+}
+
+func (s *Service) clearExternalWatchWake(session string) {
+	s.inbox.sources.ClearWatchWake(session)
+}
+
+func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (w.ExternalWatchID, bool) {
+	mark, ok := s.inbox.sources.ActiveWatchWake(machine, session, now)
+	return mark.WatchID(), ok
+}
+
+func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, session string, now time.Time) bool {
+	store, ok := s.store().(externalWatchStore)
+	return ok && s.inbox.sources.OwnerSubscribedWatch(ctx, store, machine, session, now)
+}
+
 func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
 	var failures []error
 	for _, watch := range watches {
@@ -120,13 +141,13 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		err = safetyrefusal.ErrWaits
 		if coding || !s.refusalStops(ctx, machine, session) {
 			if !coding {
-				s.inbox.sources.NoteWatchWake(machine, session, watch.ID, now, watch.LastTriggeredAt)
+				s.noteExternalWatchWake(machine, session, watch.ID, now, watch.LastTriggeredAt)
 			}
 			err = s.call(safetyrefusal.Automatic(ctx), machine, method, params, nil)
 		}
 		handled, queue, clear, logMsg, outErr := externalsources.ClassifyWatchWakeError(watch.ID, session, explicit, coding, sendUnknown(err), err)
 		if clear {
-			s.inbox.sources.ClearWatchWake(session)
+			s.clearExternalWatchWake(session)
 		}
 		if logMsg != "" {
 			s.logf("%s", logMsg)
@@ -158,7 +179,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			})
 		})
 	if sess.SessionID != "" {
-		s.inbox.sources.NoteWatchWake(cmp.Or(sess.MachineID, machine), sess.SessionID, watch.ID, now, watch.LastTriggeredAt)
+		s.noteExternalWatchWake(cmp.Or(sess.MachineID, machine), sess.SessionID, watch.ID, now, watch.LastTriggeredAt)
 	}
 	if err != nil {
 		if sess.SessionID != "" || startResultUnknown(err) || sendUnknown(err) {

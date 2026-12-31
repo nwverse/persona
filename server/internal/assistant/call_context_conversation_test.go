@@ -131,7 +131,7 @@ func TestExtensionDiscoverSessionBoundary(t *testing.T) {
 		!service.mcpCallWithOrigin(ctx, "server", "main", name, nil, true, conversationhistory.OriginExtension).IsError || reader.searches != before {
 		t.Fatal("discovery escaped the owner session boundary")
 	}
-	service.inbox.sources.NoteWatchWake("server", "personal", "w_1", time.Now(), time.Now())
+	service.noteExternalWatchWake("server", "personal", "w_1", time.Now(), time.Now())
 	if booked(tainted, "main", "") || booked(ctx, "main", conversationhistory.OriginExtension) || booked(ctx, "main", conversationhistory.OriginChannel) || booked(ctx, "background", "") || booked(ctx, "personal", "") {
 		t.Fatal("a meeting tool acted outside the owner's own turn")
 	}
