@@ -404,6 +404,31 @@ func slicesContainsString(xs []string, want string) bool {
 	return false
 }
 
+func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(false)
+	first := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	second := h.observe("2026-12-03", 3, h.quote, "chats/persona-main")
+	if first == "" || first == h.oldID || second != first {
+		t.Fatalf("first=%q second=%q old=%q; want one reused R", first, second, h.oldID)
+	}
+	h.st.Lock()
+	defer h.st.Unlock()
+	live := 0
+	for id, e := range h.st.S.Entries {
+		if e != nil && e.Text == h.quote && e.Live() {
+			live++
+			if id != first {
+				t.Fatalf("unexpected live restatement %s", id)
+			}
+		}
+	}
+	if live != 1 {
+		t.Fatalf("live same-text entries=%d, want 1", live)
+	}
+}
+
 func TestAfterWrongClassDoesNotCarryActionEvidence(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	a := &entry.Entry{ID: "action-no-evidence-class", Facet: entry.Interaction, Grain: entry.Action,

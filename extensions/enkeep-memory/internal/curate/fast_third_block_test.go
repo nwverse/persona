@@ -18,6 +18,7 @@ import (
 
 type fastRequirementModel struct {
 	calls int
+	last  bool
 }
 
 func (m *fastRequirementModel) Complete(_ context.Context, r model.Request) (model.Response, error) {
@@ -33,7 +34,9 @@ func (m *fastRequirementModel) Complete(_ context.Context, r model.Request) (mod
 	for _, l := range in.Lines {
 		if l.Speaker == norm.Me || l.Who == "self" {
 			ev = append(ev, schema.Evidence{N: l.N, Quote: l.Text})
-			break
+			if !m.last {
+				break
+			}
 		}
 	}
 	out := schema.DailyOutput{
