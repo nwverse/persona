@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import module from "node:module";
 import {
   WeightedShardSequencer,
+  crossPassShardBiases,
   selectWeightedShard,
   testCompileCacheEnv,
   testFileWeight,
@@ -82,6 +83,10 @@ it("partitions test files disjointly with LPT weighting and spreads the heaviest
   expect(sorted.length).toBeGreaterThan(0);
   const sortedWeights = sorted.map((s) => testFileWeight(s.moduleId.replace("/repo/web/", ""), 4096));
   expect(sortedWeights).toEqual([...sortedWeights].sort((a, b) => b - a));
+  // Cross-pass biases activate for large matrices (N >= 6) and stay empty for small ones.
+  expect(crossPassShardBiases(4, false)).toEqual({});
+  expect(Object.keys(crossPassShardBiases(20, false)).map(Number).sort((a, b) => a - b)).toEqual([19, 20]);
+  expect(Object.keys(crossPassShardBiases(20, true)).map(Number).sort((a, b) => a - b)).toEqual([2, 3]);
 });
 
 it("keeps the test workers' compile cache under node_modules/.cache unless the caller chose one", () => {

@@ -76,6 +76,11 @@ export interface ShardableItem {
 // Extra initial load assigned to shard 1/N so it carries fewer Vitest files in exchange for running the
 // Node regression scripts in web/scripts/run-tests.mjs (~8–10s).
 const SHARD_ONE_NODE_OVERHEAD_MS = 10_000;
+// Cross-pass load offsets for large shard matrices (N >= 6): the shard holding InterfaceLayoutPage.test.tsx
+// (~81s single-file floor) or ChatView.send-outcome.test.tsx (~61s) in one pass receives a pre-loaded bias in
+// the opposite pass so it gets a tiny complementary slice instead of adding ~45-52s on top of an ~89s pass.
+const CROSS_PASS_ILP_BIAS_MS = 280_000;
+const CROSS_PASS_SEND_BIAS_MS = 180_000;
 
 /**
  * Deterministic LPT (Longest Processing Time first) disjoint partition into `count` shards.
@@ -83,13 +88,14 @@ const SHARD_ONE_NODE_OVERHEAD_MS = 10_000;
  * When `reverseBuckets` is true (used in the core-only pass where `PERSONA_WEB_MODULES=none`), bucket `i` maps
  * to shard `count - i` so the heaviest files (e.g. InterfaceLayoutPage.test.tsx ~81s full + ~62s core-only,
  * ChatView.send-outcome.test.tsx ~63s + ~60s) never hit the same runner twice across the full and core-only passes.
- * `firstShardBias` pre-loads shard 1's bucket so shard 1 stays balanced despite running the Node regression scripts.
+ * `shardBiases` (keyed by 1-based shard index) pre-loads specific shards' buckets to balance fixed per-shard
+ * work (shard 1's Node regression scripts and cross-pass single-file floors).
  */
 export function selectWeightedShard<T extends ShardableItem>(
   items: readonly T[],
   index: number,
   count: number,
-  options: { reverseBuckets?: boolean; firstShardBias?: number } = {},
+  options: { reverseBuckets?: boolean; firstShardBias?: number; shardBiases?: Readonly<Record<number, number>> } = {},
 ): T[] {
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || index < 1 || count < 1 || index > count) {
     throw new Error(`invalid shard ${index}/${count}`);
@@ -99,9 +105,16 @@ export function selectWeightedShard<T extends ShardableItem>(
   const ordered = [...items].sort((a, b) => (b.weight - a.weight) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const loads = new Array<number>(count).fill(0);
   const counts = new Array<number>(count).fill(0);
-  if (firstShardBias > 0) {
-    const shardOneBucket = reverseBuckets ? count - 1 : 0;
-    loads[shardOneBucket] = firstShardBias;
+  const addShardBias = (shardOneBased: number, bias: number) => {
+    if (bias <= 0 || shardOneBased < 1 || shardOneBased > count) return;
+    const bucket = reverseBuckets ? count - shardOneBased : shardOneBased - 1;
+    loads[bucket] = loads[bucket]! + bias;
+  };
+  addShardBias(1, firstShardBias);
+  if (options.shardBiases) {
+    for (const [k, bias] of Object.entries(options.shardBiases)) {
+      addShardBias(Number(k), bias);
+    }
   }
   const picked: T[] = [];
   const target = reverseBuckets ? count - index : index - 1;
@@ -119,6 +132,17 @@ export function selectWeightedShard<T extends ShardableItem>(
   return picked;
 }
 
+/**
+ * Compute per-pass shard biases so the shards that pay the single-file floor in one pass (2 and 3 in full;
+ * N and N-1 in core-only) receive a much lighter complementary slice in the other pass.
+ */
+export function crossPassShardBiases(count: number, coreOnly: boolean): Record<number, number> {
+  if (count < 6) return {};
+  return coreOnly
+    ? { 2: CROSS_PASS_ILP_BIAS_MS, 3: CROSS_PASS_SEND_BIAS_MS }
+    : { [count]: CROSS_PASS_ILP_BIAS_MS, [count - 1]: CROSS_PASS_SEND_BIAS_MS };
+}
+
 interface SequencerSpecLike {
   moduleId: string;
   project?: { name?: string; config?: { isolate?: boolean; sequence?: { groupOrder?: number } } };
@@ -131,8 +155,8 @@ interface SequencerCtxLike {
 /**
  * Vitest TestSequencer that uses deterministic LPT weighted sharding (`shard`) and longest-first execution (`sort`)
  * so the heaviest files start immediately on worker 0 instead of creating a long single-file tail at the end of a shard.
- * In core-only runs (`PERSONA_WEB_MODULES=none`), bucket indices reverse so no runner receives the #1 heaviest suite
- * in both the ordinary and core-only passes.
+ * In core-only runs (`PERSONA_WEB_MODULES=none`), bucket indices reverse and cross-pass biases lighten the complementary
+ * slice of the shards carrying the two largest single-file suites.
  */
 export class WeightedShardSequencer {
   private readonly ctx: SequencerCtxLike;
@@ -162,6 +186,7 @@ export class WeightedShardSequencer {
     return selectWeightedShard(this.annotate(files), shard.index, shard.count, {
       reverseBuckets: coreOnly,
       firstShardBias: SHARD_ONE_NODE_OVERHEAD_MS,
+      shardBiases: crossPassShardBiases(shard.count, coreOnly),
     }).map((entry) => entry.spec);
   }
 
