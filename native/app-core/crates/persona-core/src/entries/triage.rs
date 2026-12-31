@@ -236,6 +236,11 @@ impl Slot<'_> {
         if ask.is_some() || review == ReviewState::NeedsUser || section == Some("needs_you") {
             return Place::Decision;
         }
+        // A supervised interruption stays open for the supervisor to retry. An owner interruption
+        // already went to Needs you above; a parked review suppresses the interruption in Agents::work.
+        if work.status == Status::Interrupted {
+            return Place::Running;
+        }
         let awaiting_acceptance = review == ReviewState::PendingReview
             || (work.status == Status::Unread && (supervised || t.seen_at.is_none_or(|seen| seen < work.last)));
         if work.status.resting() && (review == ReviewState::PendingReview || unblock == Some("supervisor")) {

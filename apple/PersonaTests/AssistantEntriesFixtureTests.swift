@@ -59,7 +59,7 @@ final class AssistantEntriesFixtureTests: XCTestCase {
         let data = try Data(contentsOf: Self.repo.appending(path: "spec/fixtures/entries/cases.json"))
         let fixture = try JSON.decoder.decode(Fixture.self, from: data)
         XCTAssertEqual(fixture.version, 1)
-        XCTAssertGreaterThanOrEqual(fixture.cases.count, 63)
+        XCTAssertGreaterThanOrEqual(fixture.cases.count, 64)
         for c in fixture.cases {
             let i = c.input
             let now = try XCTUnwrap(JSON.parseDate(i.now), c.name)

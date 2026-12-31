@@ -1194,6 +1194,87 @@
           }
         }
       }
+    },
+    {
+      "name": "a_working_child_outranks_an_earlier_acceptance",
+      "description": "The manager tray counts the task once while its idle Agent has a working child, even without a background command or a separate child session.",
+      "source": [
+        "server/internal/assistant/tray/sessions.go foldedStateWith",
+        "server/internal/assistant/tray/triage.go triageDetail",
+        "web/src/lib/todos.ts todoStatus",
+        "web/src/lib/todo-triage.ts triage"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "check",
+            "title": "Check the results",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "lead"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "accepted",
+              "reviews": [
+                {
+                  "verdict": "accepted",
+                  "at": "2026-11-10T09:00:00Z"
+                }
+              ]
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:30:00Z",
+            "children": {
+              "total": 1,
+              "working": 1
+            }
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "tray": {
+          "running": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:check"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
     }
   ]
 }

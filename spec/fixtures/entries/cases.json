@@ -6491,6 +6491,110 @@
           }
         }
       }
+    },
+    {
+      "name": "folded_child_keeps_a_parked_task_in_progress_once",
+      "description": "A working child makes its idle parent active despite a supervisor park. The same child in the summary and on another machine adds neither a second command nor a dock row.",
+      "source": [
+        "server/internal/assistant/tray/sessions.go foldedStateWith and foldRows",
+        "web/src/lib/side-fold.ts foldedStateWith",
+        "android/core/domain/src/main/kotlin/persona/core/domain/sort/ChildSessions.kt foldedSessions",
+        "apple/Shared/ChildSessions.swift fold"
+      ],
+      "derived": true,
+      "input": {
+        "conversation": "main",
+        "main": "main",
+        "now": "2026-11-10T10:00:00Z",
+        "todos": [
+          {
+            "id": "draft",
+            "title": "Review the draft",
+            "origin": "main",
+            "created_at": "2026-11-10T08:00:00Z",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "agents": [
+              {
+                "machine_id": "m",
+                "session_id": "lead"
+              }
+            ],
+            "supervision": {
+              "supervisor": "main",
+              "state": "parked",
+              "parked": {
+                "reason": "Waiting for a reply",
+                "waiting_on": "someone_else",
+                "until": "2026-11-11T08:00:00Z",
+                "count": 1
+              }
+            }
+          }
+        ],
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "lead",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "waiting": false,
+            "running_subagents": 1,
+            "children": {
+              "total": 1,
+              "working": 1
+            }
+          },
+          {
+            "machine_id": "other",
+            "session_id": "helper",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T09:00:00Z",
+            "folded_under": "lead",
+            "folded_under_machine_id": "m"
+          }
+        ],
+        "interactions": [],
+        "plans": {},
+        "feed": []
+      },
+      "expected": {
+        "needs_you": [],
+        "running": [
+          "task:draft"
+        ],
+        "shelved": [],
+        "activity": {
+          "task:draft": {
+            "tasks": 0,
+            "subagents": 1,
+            "workflows": 0
+          }
+        },
+        "tray": {
+          "running": {
+            "n": 1,
+            "rows": [
+              {
+                "key": "task:draft"
+              }
+            ]
+          },
+          "verify": {
+            "n": 0
+          },
+          "parked": {
+            "n": 0
+          },
+          "review": {
+            "n": 0
+          },
+          "finished": {
+            "n": 0
+          }
+        }
+      }
     }
   ]
 }

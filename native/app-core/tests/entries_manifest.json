@@ -62,7 +62,8 @@
     "bodyless_and_empty_messages_wait_until_handled",
     "supervisor_progress_resets_the_shelving_clock",
     "supervisor_progress_keeps_a_delivery_review_counted",
-    "residual_counts_do_not_override_shelving_or_parking"
+    "residual_counts_do_not_override_shelving_or_parking",
+    "folded_child_keeps_a_parked_task_in_progress_once"
   ],
   "tray/cases.json": [
     "steps_fold_under_their_parent",
@@ -74,6 +75,7 @@
     "a_step_stays_in_progress_while_a_step_below_it_works",
     "another_conversation_groups_only_its_own_tasks",
     "a_group_with_nothing_started_does_not_count",
-    "a_finished_check_supervised_elsewhere_is_to_verify_not_in_progress"
+    "a_finished_check_supervised_elsewhere_is_to_verify_not_in_progress",
+    "a_working_child_outranks_an_earlier_acceptance"
   ]
 }

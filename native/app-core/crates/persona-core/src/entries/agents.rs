@@ -4,8 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use super::input::{Key, ReviewState, Session, Time, Todo, Workflow};
+use super::input::{Pair, ReviewState, Session, Time, Todo, Workflow};
 use super::{Input, Slot, Status};
+use crate::agent_view_wire::{AgentPhase, AgentReason};
 use crate::ids_wire::TodoID;
 use crate::state::{AgentState, CardOwner};
 
@@ -93,8 +94,39 @@ impl<'a> Background<'a> {
 }
 
 impl Session {
-    pub(super) fn state(&self) -> AgentState {
+    // A manager view is already folded. Read it as activityOf does, without applying the child counts twice.
+    fn state(&self) -> AgentState {
+        if let Some(view) = &self.view {
+            return match (&view.phase, &view.reason) {
+                (AgentPhase::Working, _) => AgentState::Working,
+                (AgentPhase::NeedsYou, _) => AgentState::NeedsYou,
+                (AgentPhase::Unknown(_), _) => AgentState::Unknown,
+                (_, Some(AgentReason::Unseen(_))) => AgentState::Unread,
+                (_, Some(AgentReason::Asks(ask))) if ask.unseen == Some(true) => AgentState::Unread,
+                (_, Some(AgentReason::NotRunning(_))) => AgentState::Offline,
+                (_, Some(AgentReason::HostUnknown(_))) => AgentState::Unknown,
+                _ => AgentState::Idle,
+            };
+        }
         AgentState::from_client(self.state.as_deref(), self.status.as_deref())
+    }
+
+    // A legacy parent's effective state, not its displayed number of subagents (tray.foldedStateWith).
+    fn folded_state(&self, own: AgentState) -> AgentState {
+        let Some(children) = &self.children else { return own };
+        if self.view.is_some() || own == AgentState::NeedsYou {
+            return own;
+        }
+        if children.needs_you.unwrap_or_default() > 0 {
+            return AgentState::NeedsYou;
+        }
+        if children.working.unwrap_or_default() > 0
+            && own != AgentState::Unread
+            && !(own == AgentState::Idle && self.awaits_reply == Some(true))
+        {
+            return AgentState::Working;
+        }
+        own
     }
 
     pub(super) fn row_key(&self) -> String {
@@ -108,26 +140,29 @@ impl Session {
     }
 
     fn status(&self, multiple: bool) -> Status {
-        let state = self.state();
+        let own = self.state();
+        let state = self.folded_state(own);
         if state == AgentState::NeedsYou {
             return Status::NeedsYou;
         }
-        if state == AgentState::Working || self.starting == Some(true) {
+        if own == AgentState::Working || self.starting == Some(true) {
             return if self.background_working == Some(true) {
                 Status::Waiting
             } else {
                 Status::Working
             };
         }
-        let stopped = matches!(state, AgentState::Idle | AgentState::Unread);
+        // Turn errors and waits belong to the parent itself, not to its children.
+        let stopped = matches!(own, AgentState::Idle | AgentState::Unread);
         let error = stopped
             && self.turn_error.as_ref().is_some_and(|e| !e.is_empty())
             && !self.work.as_ref().is_some_and(|work| work.deferred == Some(true));
-        let waiting = state != AgentState::Unread
-            && (self.waiting == Some(true)
-                || self.work.as_ref().is_some_and(|w| {
-                    w.phase == "blocked" && matches!(w.on.as_deref(), Some("agent" | "external" | "transient"))
-                }));
+        // The summary's `waiting` bit selects the count format; only a blocked turn makes an idle
+        // parent wait in tray.agentWaits. A folded child does not suppress a real parent error.
+        let waiting = own != AgentState::Unread
+            && self.work.as_ref().is_some_and(|w| {
+                w.phase == "blocked" && matches!(w.on.as_deref(), Some("agent" | "external" | "transient"))
+            });
         // A replacement may itself be retrying. A sealed attempt's stale retry record is not a replacement.
         if error {
             if self.turn_error_kind.as_deref() == Some("usage_limit") {
@@ -145,6 +180,8 @@ impl Session {
             Status::Unread
         } else if waiting {
             Status::Waiting
+        } else if state == AgentState::Working {
+            Status::Working
         } else {
             Status::FollowUp
         }
@@ -152,10 +189,10 @@ impl Session {
 }
 
 pub(super) struct Agents<'a> {
-    sessions: HashMap<&'a Key, &'a Session>,
+    sessions: HashMap<Pair<'a>, &'a Session>,
     // A pending card without an owner timestamp is held by the Assistant or supervisor.
-    cards: HashMap<&'a Key, Option<Time>>,
-    homes: HashMap<&'a Key, &'a TodoID>,
+    cards: HashMap<Pair<'a>, Option<Time>>,
+    homes: HashMap<Pair<'a>, &'a TodoID>,
 }
 
 pub(super) struct Work {
@@ -170,20 +207,7 @@ pub(super) struct Work {
 
 impl<'a> Agents<'a> {
     pub fn new(input: &'a Input, slots: &[Slot<'a>]) -> Self {
-        let sessions: HashMap<_, _> = input.sessions.iter().map(|s| (&s.key, s)).collect();
-        let mut cards = HashMap::new();
-        for c in &input.interactions {
-            if c.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
-                || c.question_source_unavailable == Some(true)
-                || matches!(c.answer_delivery.as_deref(), Some("queued" | "unconfirmed"))
-            {
-                continue;
-            }
-            let first = cards.entry(&c.key).or_insert(None::<Time>);
-            if CardOwner::of(&c.kind, c.delegating == Some(true)) == CardOwner::User {
-                *first = Some(first.unwrap_or(c.created_at).min(c.created_at));
-            }
-        }
+        let sessions: HashMap<_, _> = input.sessions.iter().map(|s| (s.key.pair(), s)).collect();
         // Oldest card first, using numeric plan slots rather than task ids or the input array's order.
         let mut ordered: Vec<_> = slots.iter().collect();
         ordered.sort_by_key(|s| (s.at, &s.order));
@@ -193,22 +217,53 @@ impl<'a> Agents<'a> {
                 continue;
             }
             for agent in slot.todo.current() {
-                let tied = sessions.get(&agent.key).and_then(|s| s.todo.as_ref());
-                let home = homes.entry(&agent.key).or_insert(&slot.todo.id);
+                let key = agent.key.pair();
+                let tied = sessions.get(&key).and_then(|s| s.todo.as_ref());
+                let home = homes.entry(key).or_insert(&slot.todo.id);
                 if tied.is_some_and(|tie| tie.id == slot.todo.id) {
                     *home = &slot.todo.id;
                 }
+            }
+        }
+        let mut cards = HashMap::new();
+        for c in &input.interactions {
+            if c.mirror_of.as_ref().is_some_and(|id| !id.as_str().is_empty())
+                || c.question_source_unavailable == Some(true)
+                || matches!(c.answer_delivery.as_deref(), Some("queued" | "unconfirmed"))
+            {
+                continue;
+            }
+            // A folded child's card belongs to its parent. An Agent folded into the conversation
+            // itself can still be the only one of the two with a task row.
+            let origin = c.key.pair();
+            let home = c.fold.parent(&c.key).filter(|key| {
+                key.1.as_str() != input.conversation.as_str() || homes.contains_key(key) || !homes.contains_key(&origin)
+            });
+            let first = cards.entry(home.unwrap_or(origin)).or_insert(None::<Time>);
+            if CardOwner::of(&c.kind, c.delegating == Some(true)) == CardOwner::User {
+                *first = Some(first.unwrap_or(c.created_at).min(c.created_at));
             }
         }
         Self { sessions, cards, homes }
     }
 
     pub fn dock(&self, session: &Session) -> Option<Status> {
-        if session.assistant == Some(true) || self.homes.contains_key(&session.key) {
+        let key = session.key.pair();
+        if session.assistant == Some(true) || self.homes.contains_key(&key) {
             return None;
         }
-        match session.state() {
-            AgentState::NeedsYou if self.cards.get(&session.key) == Some(&None) => Some(Status::Working),
+        // A counted manager view can represent an independent request on another computer.
+        if !session.view.as_ref().is_some_and(|view| view.counted == Some(true))
+            && (session.is_subagent == Some(true)
+                || session
+                    .fold
+                    .parent(&session.key)
+                    .is_some_and(|parent| self.sessions.contains_key(&parent)))
+        {
+            return None;
+        }
+        match session.folded_state(session.state()) {
+            AgentState::NeedsYou if self.cards.get(&key) == Some(&None) => Some(Status::Working),
             AgentState::NeedsYou => Some(Status::NeedsYou),
             AgentState::Working => Some(Status::Working),
             _ => None,
@@ -216,7 +271,11 @@ impl<'a> Agents<'a> {
     }
 
     pub fn first_ask(&self, session: &Session) -> Time {
-        self.cards.get(&session.key).copied().flatten().unwrap_or_default()
+        self.cards
+            .get(&session.key.pair())
+            .copied()
+            .flatten()
+            .unwrap_or_default()
     }
 
     pub fn work(&self, todo: &Todo) -> Work {
@@ -232,15 +291,16 @@ impl<'a> Agents<'a> {
             .next()
             .is_some_and(|first| current.any(|other| other.key != first.key));
         for agent in todo.current() {
-            if !seen.insert(&agent.key) {
+            let key = agent.key.pair();
+            if !seen.insert(key) {
                 continue;
             }
-            let own = self.homes.get(&agent.key).copied() == Some(&todo.id);
-            let card = self.cards.get(&agent.key);
+            let own = self.homes.get(&key).copied() == Some(&todo.id);
+            let card = self.cards.get(&key);
             if own && let Some(&Some(at)) = card {
                 first_ask = Some(first_ask.unwrap_or(at).min(at));
             }
-            let Some(session) = self.sessions.get(&agent.key) else {
+            let Some(session) = self.sessions.get(&key) else {
                 continue;
             };
             last = last
@@ -267,7 +327,7 @@ impl<'a> Agents<'a> {
         let live = activity.is_some() || active_turn;
         let status = if first_ask.is_some() || states.contains(&Status::NeedsYou) {
             Status::NeedsYou
-        } else if states.contains(&Status::Interrupted) && !live && todo.review() != ReviewState::Parked {
+        } else if states.contains(&Status::Interrupted) && !active_turn && todo.review() != ReviewState::Parked {
             Status::Interrupted
         } else if states.contains(&Status::UsageLimit) {
             Status::UsageLimit

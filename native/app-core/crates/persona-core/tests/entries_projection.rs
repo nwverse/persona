@@ -69,7 +69,7 @@ fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     let mut names = HashSet::new();
-    for (file, count) in [("cases.json", 63), ("tray/cases.json", 10)] {
+    for (file, count) in [("cases.json", 64), ("tray/cases.json", 11)] {
         let doc = read(file);
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
@@ -91,7 +91,7 @@ fn exact_manifest_and_complete_entries() {
             assert_eq!(got, c["expected"], "{file}/{name}");
         }
     }
-    assert_eq!(names.len(), 73);
+    assert_eq!(names.len(), 75);
 }
 
 /// Exhaustive finite model, independent of the projection's status, time and bucket helpers. The tray
@@ -227,6 +227,171 @@ fn an_active_agent_overrides_a_park_unless_delivery_settled_the_turn() {
             assert_unique(&got);
         }
     }
+}
+
+/// Two independent dimensions: who needs attention and whether a turn is running. A manager view
+/// already includes its children. Without one, a child asking wins, but child work cannot override an
+/// unread reply or a parent waiting for the user's reply. A parked or accepted task tests both edges.
+#[test]
+fn bounded_folded_child_precedence() {
+    let base = &case("folded_child_keeps_a_parked_task_in_progress_once")["input"];
+    let mut checked = 0;
+    for parent in ["idle", "unread", "working", "needs_you", "offline"] {
+        for (view, authoritative) in [
+            (Value::Null, None),
+            (json!({"phase":"idle", "rank":40}), Some("idle")),
+            (json!({"phase":"working", "rank":30}), Some("working")),
+            (json!({"phase":"needs_you", "rank":10}), Some("needs_you")),
+            (
+                json!({"phase":"done", "reason":{"kind":"unseen"}, "rank":20}),
+                Some("unread"),
+            ),
+        ] {
+            for flags in 0..16 {
+                let accepted = flags & 1 != 0;
+                let awaits = flags & 2 != 0;
+                let asking = flags & 4 != 0;
+                let working = flags & 8 != 0;
+                let mut input = base.clone();
+                input["sessions"].as_array_mut().unwrap().truncate(1);
+                let lead = &mut input["sessions"][0];
+                lead["state"] = json!(parent);
+                lead["view"] = view.clone();
+                lead["awaits_reply"] = json!(awaits);
+                lead["children"] = json!({"working": u8::from(working), "needs_you": u8::from(asking)});
+                // Keep the old subagent total even with no child working. A display count is not a turn.
+                if accepted {
+                    input["todos"][0]["supervision"] = json!({"supervisor":"main", "state":"accepted",
+                        "reviews":[{"verdict":"accepted", "at":"2026-11-10T09:00:00Z"}]});
+                }
+                let got = result(&input).unwrap();
+                let needs = authoritative.map_or(asking || parent == "needs_you", |s| s == "needs_you");
+                let can_resume = parent == "offline" || (parent == "idle" && !awaits);
+                let runs =
+                    !needs && authoritative.map_or(parent == "working" || (working && can_resume), |s| s == "working");
+                let resting = !needs && !runs;
+                assert_eq!(
+                    got["needs_you"].as_array().unwrap().len(),
+                    usize::from(needs),
+                    "{input}"
+                );
+                for (list, present) in [
+                    ("running", runs),
+                    ("parked", resting && !accepted),
+                    ("finished", resting && accepted),
+                ] {
+                    assert_eq!(got["tray"][list]["n"], usize::from(present), "{list}: {input}");
+                }
+                assert_unique(&got);
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 400);
+}
+
+#[test]
+fn a_summary_flag_is_not_a_wait_and_a_supervised_interruption_is_not_acceptance() {
+    let base = &case("folded_child_keeps_a_parked_task_in_progress_once")["input"];
+    for flags in 0..32 {
+        let accepted = flags & 1 != 0;
+        let child = flags & 2 != 0;
+        let summary_wait = flags & 4 != 0;
+        let external = flags & 8 != 0;
+        let interrupted = flags & 16 != 0;
+        let mut input = base.clone();
+        input["sessions"].as_array_mut().unwrap().truncate(1);
+        let lead = &mut input["sessions"][0];
+        lead["waiting"] = json!(summary_wait);
+        lead["children"]["working"] = json!(u8::from(child));
+        if external {
+            lead["work"] = json!({"phase":"blocked", "on":"external"});
+        }
+        if interrupted {
+            lead["turn_error"] = json!("Turn interrupted");
+            lead["turn_error_kind"] = json!("unrecoverable");
+        }
+        if accepted {
+            input["todos"][0]["supervision"] = json!({"supervisor":"main", "state":"accepted",
+                "reviews":[{"verdict":"accepted", "at":"2026-11-10T09:00:00Z"}]});
+        }
+        let got = result(&input).unwrap();
+        let running = if interrupted { accepted } else { child || external };
+        assert_eq!(got["needs_you"], json!([]), "{input}");
+        assert_eq!(got["tray"]["running"]["n"], usize::from(running), "{input}");
+        assert_eq!(
+            got["tray"]["parked"]["n"],
+            usize::from(!accepted && !running),
+            "{input}"
+        );
+        assert_eq!(
+            got["tray"]["finished"]["n"],
+            usize::from(accepted && !running),
+            "{input}"
+        );
+        assert_unique(&got);
+    }
+}
+
+#[test]
+fn folded_child_cards_keep_one_home_with_or_without_the_child_row() {
+    let base = &case("folded_child_keeps_a_parked_task_in_progress_once")["input"];
+    for flags in 0..32 {
+        let bound = flags & 1 != 0;
+        let held = flags & 2 != 0;
+        let listed = flags & 4 != 0;
+        let cross_machine = flags & 8 != 0;
+        let reversed = flags & 16 != 0;
+        let mut input = base.clone();
+        if !bound {
+            input["todos"] = json!([]);
+        }
+        let home = if bound { "task:draft" } else { "agent:m/lead" };
+        input["sessions"][0]["children"] = json!({"total":1, "needs_you":1});
+        input["sessions"][0]["running_subagents"] = json!(0);
+        let child = &mut input["sessions"][1];
+        child["state"] = json!("needs_you");
+        if !cross_machine {
+            child["machine_id"] = json!("m");
+            child.as_object_mut().unwrap().remove("folded_under_machine_id");
+        }
+        input["interactions"] = json!([{
+            "id":"card", "kind":"permission", "created_at":"2026-11-10T09:30:00Z", "delegating":held,
+            "machine_id":child["machine_id"], "session_id":"helper", "folded_under":"lead",
+            "folded_under_machine_id":child["folded_under_machine_id"]
+        }]);
+        let rows = input["sessions"].as_array_mut().unwrap();
+        if !listed {
+            rows.truncate(1);
+        } else if reversed {
+            rows.reverse();
+        }
+        let got = result(&input).unwrap();
+        assert_eq!(
+            got["needs_you"],
+            if held { json!([]) } else { json!([home]) },
+            "{input}"
+        );
+        assert_eq!(got["running"], if held { json!([home]) } else { json!([]) }, "{input}");
+        assert_eq!(got["tray"]["running"]["n"], usize::from(held), "{input}");
+        assert_unique(&got);
+    }
+}
+
+#[test]
+fn a_counted_child_view_keeps_its_request_and_needs_no_legacy_state() {
+    let mut input = case("folded_child_keeps_a_parked_task_in_progress_once")["input"].clone();
+    let child = &mut input["sessions"][1];
+    child.as_object_mut().unwrap().remove("state");
+    child.as_object_mut().unwrap().remove("status");
+    assert!(result(&input).is_err());
+    input["sessions"][1]["view"] = json!({"phase":"needs_you", "rank":10, "counted":true});
+    let got = result(&input).unwrap();
+    assert_eq!(got["needs_you"], json!(["agent:other/helper"]));
+    assert_eq!(got["running"], json!(["task:draft"]));
+    assert_unique(&got);
+    input["sessions"][1]["view"]["counted"] = json!(false);
+    assert_eq!(result(&input).unwrap()["needs_you"], json!([]));
 }
 
 #[test]

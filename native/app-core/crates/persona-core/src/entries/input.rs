@@ -67,7 +67,13 @@ pub(super) struct Key {
     pub session_id: SessionID,
 }
 
+pub(super) type Pair<'a> = (&'a MachineID, &'a SessionID);
+
 impl Key {
+    pub fn pair(&self) -> Pair<'_> {
+        (&self.machine_id, &self.session_id)
+    }
+
     fn valid(&self) -> bool {
         !self.machine_id.as_str().trim().is_empty()
             && !self.machine_id.as_str().contains('/')
@@ -83,8 +89,36 @@ pub(super) struct Binding {
     pub start_error: Option<String>,
 }
 
+/// Session rows and their cards use the same fold target. Entries snapshots do not enable side folding.
+#[derive(Debug, Deserialize)]
+pub(super) struct Fold {
+    folded_under: Option<SessionID>,
+    folded_under_machine_id: Option<MachineID>,
+    folded_as: Option<String>,
+    folded_side: Option<SessionID>,
+}
+
+impl Fold {
+    pub fn parent<'a>(&'a self, key: &'a Key) -> Option<Pair<'a>> {
+        if self.folded_as.as_deref() == Some("side") {
+            return None;
+        }
+        if let Some(side) = self.folded_side.as_ref().filter(|id| !id.as_str().is_empty()) {
+            return Some((&key.machine_id, side));
+        }
+        let id = self.folded_under.as_ref().filter(|id| !id.as_str().is_empty())?;
+        let machine = self
+            .folded_under_machine_id
+            .as_ref()
+            .filter(|id| !id.as_str().is_empty());
+        Some((machine.unwrap_or(&key.machine_id), id))
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct Card {
+    #[serde(flatten)]
+    pub fold: Fold,
     pub id: InteractionID,
     pub kind: String,
     pub mirror_of: Option<InteractionID>,
@@ -100,6 +134,11 @@ pub(super) struct Card {
 pub(super) struct Session {
     #[serde(flatten)]
     pub key: Key,
+    #[serde(flatten)]
+    pub fold: Fold,
+    pub is_subagent: Option<bool>,
+    pub awaits_reply: Option<bool>,
+    pub view: Option<crate::agent_view_wire::AgentView>,
     pub state: Option<String>,
     pub status: Option<String>,
     pub state_since: Option<Time>,
@@ -146,6 +185,7 @@ pub(super) struct Background {
 #[derive(Debug, Deserialize)]
 pub(super) struct Children {
     pub working: Option<u32>,
+    pub needs_you: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -321,7 +361,8 @@ impl Input {
         }
         let mut keys = HashSet::new();
         for s in &self.sessions {
-            if !s.key.valid() || !keys.insert(&s.key) || s.state.is_none() && s.status.is_none() {
+            let missing_state = s.view.is_none() && s.state.is_none() && s.status.is_none();
+            if !s.key.valid() || !keys.insert(&s.key) || missing_state {
                 return Err("invalid or duplicate session");
             }
         }

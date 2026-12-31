@@ -20,6 +20,7 @@ counts for each entry and the documented platform differences. Each client suppl
 | In the main conversation an Agent that belongs to no task (`dockAgents`) is a row: Needs you while it asks, In progress while it works; idle, unread and the assistant's own sessions are in neither. Other conversations have no such rows. | `dockAgents` | `manual_agent_question_only_in_needs_you`, `manual_agent_working_only_in_progress`, `manual_agents_only_in_the_main_conversation` |
 | An unaccepted live delivery or unread turn stays open even after a day. `finished_unseen` is a To-dos rule, not a closed task. | `tray.bucket`, `todoBucket`, `TodoTriageLogic.bucket` | `unread_turn_and_live_delivery_still_await_acceptance`, `unaccepted_work_outlives_the_finished_window` |
 | A stopped Agent's residual background counts cannot undo acceptance. Use the accepting review for freshness and the exclusive 24-hour cutoff. Actual resumed work wins. | `tray.triageDetail`, `triage`, `finishedAt` | `acceptance_beats_residual_background_counts`, `accepted_unread_expires_at_the_review_day_boundary`, `resumed_agent_outranks_an_earlier_acceptance` |
+| Folded child work outranks a previous acceptance or a park. Only the parent appears when both sessions are listed. | `tray.foldedStateWith`, `foldedStateWith`, `foldedSessions`, `ChildSessions.fold` | `folded_child_keeps_a_parked_task_in_progress_once`, `tray/a_working_child_outranks_an_earlier_acceptance` |
 | A command count alone cannot override a current park or prevent shelving at 48 hours. Go and web check for a hold record (`supervision.parked`) and distinguish active work from the activity the row displays. | `tray.hasActiveAgentWork`, `triage`, `isParkedAssistantTodo` | `residual_counts_do_not_override_shelving_or_parking` |
 | A pending plan counts once. Main also includes other conversations' plans except those in the health space. Android lists local plans only. | `plansWaiting`, `waitingPlans` | `plan_and_message_wait_for_the_user`, `main_includes_non_health_space_plans`, `a_space_keeps_its_own_pending_plan` |
 | Referenced messages await Send even with a missing, null or empty body. A sent, filed or dismissed card no longer waits. | `messageWaits`, `TasksStore.messageState`, `FeedItem.canSend` | `bodyless_and_empty_messages_wait_until_handled` |
@@ -65,8 +66,8 @@ counts for each entry and the documented platform differences. Each client suppl
 
 ## Replay the shared cases
 
-`cases.json` contains 63 full snapshots, including eleven source-derived boundaries from #51978. All readers
-use that file directly. `tray/cases.json` adds ten tests of grouping only. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
+`cases.json` contains 64 full snapshots, including twelve source-derived boundaries from #51978. All readers
+use that file directly. `tray/cases.json` adds eleven manager tray tests. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
 contains names, not inputs or expected results. Apple uses the action bar's message state decision without
 local Inbox or Later overrides. Android applies `expected.android` before separating parked and verify rows.
 
@@ -78,7 +79,17 @@ local Inbox or Later overrides. Android applies `expected.android` before separa
 | Apple | `AssistantEntriesFixtureTests` in `PersonaTests` |
 | Rust, independent C11 and ArkTS host (direct and registered) | `scripts/ci/core.sh` |
 
-Rust also checks the acceptance and inactivity rules over a bounded product of review states and verdicts,
+For the manager tray, `session.view` already includes child activity. Without a view, a folded child's request
+wins over its work. Working children keep an idle parent working unless it awaits a reply; they do not override an
+unread reply. With no legacy state, a valid Agent view still supplies the state. In Main, an independently
+counted view can keep its own request; otherwise a listed parent carries the folded row and its cards. The
+activity count takes the larger of the reported and folded subagent counts, not their sum.
+`folded_child_keeps_a_parked_task_in_progress_once` covers a listed child on another machine. A summary's
+`waiting` flag alone does not make an idle turn wait; the tray checks blocked work. A supervised interruption
+stays open for the supervisor unless a replacement is working or waiting, or the supervisor parked it.
+The earlier acceptance example is tray-only: Apple reads the raw bound session for task triage, not the manager's folded row.
+
+Rust also checks the acceptance, folded-child and inactivity rules over a bounded product of review states and verdicts,
 Agent states, independent delivery, background-working and command-count flags, Seen receipts and times
 around the 24- and 48-hour thresholds.
 
@@ -110,7 +121,8 @@ Apple compares its own split without reading `tray`.
   - `fresh: true` marks a Finished row nobody has opened since it finished.
 - `shelved` (In progress only) lists the folded rows nobody worked on for 48 hours. They are never counted, but a
   counted step under a shelved parent counts as the parent's group.
-- `tray/cases.json` holds the grouping cases, with `expected.tray` only: steps under their parent, steps whose parent
+- `tray/cases.json` holds the manager tray cases, with `expected.tray` only: working children after an earlier
+  acceptance, steps under their parent, steps whose parent
   is missing, closed, parked or waiting for the owner, folding through a closed step, cycles, a stale parent, a parked
   task's idle steps, another conversation's own tasks, and a group with nothing started. It sits in a folder of its own
   so that Android's `FixtureReader`, which reads every JSON file in `entries/`, and Apple do not replay it until they
