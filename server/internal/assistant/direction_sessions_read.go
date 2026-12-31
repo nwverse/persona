@@ -406,12 +406,6 @@ func (s *Service) computerState(machine string) directionComputer {
 	return c
 }
 
-// directionSessionBackgroundWaiting includes folded work that may have no row of its own in the tree.
-func directionSessionBackgroundWaiting(state string, session *proto.Session) bool {
-	kids := session.Children()
-	return state == proto.StateWorking && session.BackgroundWaiting && kids.Working == 0 && kids.NeedsYou == 0
-}
-
 // sessionRows are the placed sessions' rows by direction, in computer and session order.
 func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandidate) map[string][]directionSession {
 	titles, _ := l.s.titles.Snapshot()
@@ -429,7 +423,7 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
-		row.BackgroundWaiting = found && directionSessionBackgroundWaiting(state, &live)
+		row.BackgroundWaiting = found && sidebar.SessionBackgroundWaiting(state, &live)
 		if l.includeAgent {
 			row.Agent, row.Assistant = live.Agent, c.source == directionSourceLeader && live.Assistant
 		}

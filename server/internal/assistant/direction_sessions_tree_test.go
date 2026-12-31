@@ -114,48 +114,6 @@ func TestDirectionTreeSessionsAreAdditiveActiveOnlyAndCountsUnchanged(t *testing
 	}
 }
 
-func TestDirectionTreeFiledWaitIncludesFoldedChildren(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		kids        *proto.SessionChildren
-		wantWaiting bool
-	}{
-		{name: "only the timer", wantWaiting: true},
-		{name: "idle folded child", kids: &proto.SessionChildren{Total: 1}, wantWaiting: true},
-		{name: "working folded child", kids: &proto.SessionChildren{Total: 1, Working: 1}},
-		{name: "folded child needs the user", kids: &proto.SessionChildren{Total: 1, NeedsYou: 1}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := directionFilingEnv(t, nil)
-			directionFilingMustPut(t, e.s, "server", "chat-a", "conv_lead_a")
-			e.f.mu.Lock()
-			for i := range e.f.sessions["server"] {
-				row := &e.f.sessions["server"][i]
-				if row.SessionID == "chat-a" {
-					row.Status, row.State = proto.StatusWorking, proto.StateWorking
-					row.BackgroundWorking, row.BackgroundWaiting = true, true
-					row.SetFold("", "", "", tc.kids)
-				}
-			}
-			e.f.mu.Unlock()
-			w := httptest.NewRecorder()
-			e.s.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/assistant/directions/tree?conversation_homes=1", nil))
-			var tree directionTree
-			if err := json.Unmarshal(w.Body.Bytes(), &tree); w.Code != http.StatusOK || err != nil || len(tree.Directions) == 0 {
-				t.Fatalf("direction tree HTTP %d: %s (%v)", w.Code, w.Body, err)
-			}
-			d := tree.Directions[0]
-			if d.ID != "conv_lead_a" || len(d.Sessions) != 1 || len(d.Tasks) != 0 {
-				t.Fatalf("want one filed parent and no independently placed child: %+v", d)
-			}
-			row := d.Sessions[0]
-			if row.SessionID != "chat-a" || row.BackgroundWaiting != tc.wantWaiting || d.Running != !tc.wantWaiting {
-				t.Fatalf("filed row %+v, running = %v, want waiting = %v", row, d.Running, tc.wantWaiting)
-			}
-		})
-	}
-}
-
 func TestDirectionTreeOwnTodoAgentNotDuplicatedButReadKeepsFiling(t *testing.T) {
 	e := directionFilingEnv(t, nil)
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "agent-own-todo", Agent: "claude",

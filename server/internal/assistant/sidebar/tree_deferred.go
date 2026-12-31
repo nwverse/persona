@@ -154,6 +154,12 @@ func SortDeferred(tasks []deferredTask) []deferredTask {
 	return unique
 }
 
+// SessionBackgroundWaiting reports whether a session is only waiting, including folded children without tree rows.
+func SessionBackgroundWaiting(state string, session *proto.Session) bool {
+	kids := session.Children()
+	return state == proto.StateWorking && session.BackgroundWaiting && kids.Working == 0 && kids.NeedsYou == 0
+}
+
 // SetSessions sets a direction's sessions and marks it running when a session is executing.
 func (d *treeDirection) SetSessions(sessions []directionSession) {
 	d.Sessions = sessions

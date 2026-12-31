@@ -219,8 +219,6 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 		proto.Session{MachineID: "mac", SessionID: "s-ask", State: proto.StateNeedsYou},
 		proto.Session{MachineID: "mac", SessionID: "s-run", State: proto.StateWorking},
 		proto.Session{MachineID: "mac", SessionID: "s-wait", State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true},
-		proto.Session{MachineID: "mac", SessionID: "s-folded", State: proto.StateWorking, BackgroundWorking: true, BackgroundWaiting: true,
-			Hierarchy: &proto.SessionHierarchy{Children: &proto.SessionChildren{Total: 1, Working: 1}}},
 		proto.Session{MachineID: "mac", SessionID: "s-p", State: proto.StateIdle,
 			Subagents: []proto.Subagent{{ID: "a1", SessionID: "s-p@a1", Description: "Search", Running: true}}})
 	on := func(lead string, sids ...string) func(*Todo) {
@@ -244,15 +242,6 @@ func TestDirectionTreeRunningIsAnAgentAtWork(t *testing.T) {
 	}
 	if sec.Running {
 		t.Fatal("the secretary's group holds nothing")
-	}
-
-	e.task("Folded child at work", on(treeMain, "s-folded"))
-	sec = e.tree().Directions[2]
-	if !sec.Running || len(sec.Tasks) != 1 || len(sec.Tasks[0].Agents) != 1 {
-		t.Fatalf("secretary's group with an unlisted folded child at work: %+v", sec)
-	}
-	if a := sec.Tasks[0].Agents[0]; a.BackgroundWaiting || len(a.Children) != 0 {
-		t.Fatalf("folded work must count even without a child row: %+v", a)
 	}
 
 	e.task("Sub-agent at work", on("conv_lead_a", "s-p"))

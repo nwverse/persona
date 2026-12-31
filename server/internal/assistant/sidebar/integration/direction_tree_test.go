@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -14,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/sidebar"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -156,6 +158,66 @@ func directionTreeGET[T any](t *testing.T, svc *assistant.Service, path string) 
 		t.Fatalf("GET %s: %d %s (%v)", path, w.Code, w.Body, err)
 	}
 	return out
+}
+
+func TestDirectionTreeScheduledWaitIncludesFoldedChildren(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		kids        *proto.SessionChildren
+		wantWaiting bool
+	}{
+		{name: "only the timer", wantWaiting: true},
+		{name: "idle folded child", kids: &proto.SessionChildren{Total: 1}, wantWaiting: true},
+		{name: "working folded child", kids: &proto.SessionChildren{Total: 1, Working: 1}},
+		{name: "folded child needs the user", kids: &proto.SessionChildren{Total: 1, NeedsYou: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newDirectionTreeStore(t, assistant.Settings{
+				MachineID: "box", MainMachineID: "box", Main: "main", Leaders: []string{"direction"},
+			})
+			now := time.Now().UTC()
+			store.todos = []db.TodoRow{{ID: "task", Title: "Timer task", CreatedAt: now, UpdatedAt: now}}
+			store.agents = []db.TodoAgentRow{{TodoID: "task", MachineID: "box", SessionID: "task-agent", LinkedAt: now}}
+			filed := proto.Session{MachineID: "box", SessionID: "filed", Assistant: true, Title: "Filed timer",
+				State: proto.StateWorking, Status: proto.StatusWorking, BackgroundWorking: true, BackgroundWaiting: true}
+			filed.SetFold("", "", "", tc.kids)
+			agent := filed
+			agent.SessionID, agent.Assistant = "task-agent", false
+			h := &hub{rows: []proto.Session{
+				{MachineID: "box", SessionID: "main", Assistant: true, Title: "Main"},
+				{MachineID: "box", SessionID: "direction", Assistant: true, Title: "Direction"},
+				filed, agent,
+			}}
+			svc := newDirectionTreeService(t, store, h)
+			w := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/assistant/sessions/box/filed/direction", strings.NewReader(`{"direction":"direction"}`))
+			req.Header.Set(assistant.RoleHeader, "full")
+			svc.ServeHTTP(w, req)
+			if w.Code != http.StatusOK {
+				t.Fatalf("file session: %d %s", w.Code, w.Body)
+			}
+			tree := directionTreeGET[sidebar.DirectionTree](t, svc, conversationTreePath)
+			if len(tree.Directions) != 2 {
+				t.Fatalf("directions = %+v", tree.Directions)
+			}
+			d, sec := tree.Directions[0], tree.Directions[1]
+			if d.ID != "direction" || len(d.Sessions) != 1 || len(d.Tasks) != 0 {
+				t.Fatalf("want one filed parent and no independently placed child: %+v", d)
+			}
+			row := d.Sessions[0]
+			if row.SessionID != "filed" || row.BackgroundWaiting != tc.wantWaiting || d.Running != !tc.wantWaiting {
+				t.Fatalf("filed row %+v, running = %v, want waiting = %v", row, d.Running, tc.wantWaiting)
+			}
+			if !sec.Secretary || len(sec.Tasks) != 1 || len(sec.Tasks[0].Agents) != 1 {
+				t.Fatalf("want one task agent in the secretary group: %+v", sec)
+			}
+			taskAgent := sec.Tasks[0].Agents[0]
+			if taskAgent.SessionID != "task-agent" || len(taskAgent.Children) != 0 ||
+				taskAgent.BackgroundWaiting != tc.wantWaiting || sec.Running != !tc.wantWaiting {
+				t.Fatalf("task agent %+v, running = %v, want waiting = %v", taskAgent, sec.Running, tc.wantWaiting)
+			}
+		})
+	}
 }
 
 func TestDirectionTreePlacesTasksWithTheirLiveConversation(t *testing.T) {
