@@ -710,7 +710,7 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	wantReason := para1 + "\n\n" + para2
 	longLeads := "Assigns service-alpha reviewers now and enables automated checks across every release branch immediately without waiting."
 	longCost := "Leaving the release train paused delays downstream verification and extends the freeze window across two cycles."
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
+	reviewTask(t, s, todo.ID, map[string]any{"why_owner": whyPriority, "prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"reason":          rawReason,
 		"recommend":       "Assign reviewers now",

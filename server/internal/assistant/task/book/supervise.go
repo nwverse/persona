@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The ledger states and verdicts a review records.
@@ -170,6 +171,8 @@ type TaskReview struct {
 	// they were kept.
 	Deadline   *time.Time `json:"deadline,omitempty"`
 	Reversible *bool      `json:"reversible,omitempty"`
+	// HeldAsks are the owner-only asks this needs_user review replaced before the owner settled them.
+	HeldAsks []assistantwire.PendingOwnerAsk `json:"held_asks,omitempty"`
 	// A parked review's (parked.go): until when it waits, what kind of thing it waits on (Reason says what), how many
 	// identical wait readings this one records (legacy: parks without a turn), and when parked_due was delivered.
 	Until     time.Time `json:"until,omitzero"`
@@ -231,7 +234,9 @@ type TaskReview struct {
 // owner (noteOwnerWait). PushPending and NotifiedAt are what earlier versions recorded of their own push to the owner;
 // they are read and kept, never set. CardlessToldAt records this wait's own card-less hand-back independently of the
 // pending_review round marker on Supervision. InteractionID names the exact pending ask_user card this wait is bound
-// to; the answer to that card ends the wait.
+// to; the answer to that card ends the wait. DecisionClass is what that card asks of the owner, kept because the card can
+// expire before its wait ends; empty for a judge's wait, whose reason is free text. HeldAsks are the other owner-only
+// asks still open: the ones this wait replaced and the cards sent out while it stood.
 type OwnerWait struct {
 	Work           time.Time  `json:"work"`
 	At             time.Time  `json:"at"`
@@ -240,6 +245,10 @@ type OwnerWait struct {
 	NotifiedAt     *time.Time `json:"notified_at,omitempty"`
 	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
 	InteractionID  string     `json:"interaction_id,omitempty"`
+
+	DecisionClass proto.DecisionClass             `json:"decision_class,omitempty"`
+	Round         time.Time                       `json:"round,omitzero"` // when the ask was put, as its answer names it (assistantwire.PendingOwnerAsk)
+	HeldAsks      []assistantwire.PendingOwnerAsk `json:"held_asks,omitempty"`
 }
 
 type ReviewCheck = assistantwire.ReviewCheck
@@ -334,6 +343,7 @@ func (v *Supervision) Clone() *Supervision {
 		w := *v.Waits
 		w.NotifiedAt = taskapp.CloneTime(v.Waits.NotifiedAt)
 		w.CardlessToldAt = taskapp.CloneTime(v.Waits.CardlessToldAt)
+		w.HeldAsks = taskapp.CloneAsks(v.Waits.HeldAsks)
 		out.Waits = &w
 	}
 	out.PendingSince = taskapp.CloneTime(v.PendingSince)

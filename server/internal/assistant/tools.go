@@ -2162,7 +2162,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}
 	// An owner-facing linked card is the task's owner wait; internal execution questions are the supervisor's own.
 	if a.TodoID != "" && ix.TodoID != "" && a.DecisionScope != "internal" && len(a.Questions) > 0 {
-		s.registerAskUserOwnerWait(ctx, string(ix.TodoID), ix.ID, a.Questions[0].Question)
+		s.registerAskUserOwnerWait(ctx, string(ix.TodoID), ix, a.Questions[0].Question)
 	}
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {

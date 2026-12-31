@@ -764,6 +764,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 			}
 		}
 		if !stays && v.State == todobook.ReviewNeedsUser {
+			v.KeepHeldAsks()
 			v.State = ""
 			if v.Round > 0 {
 				v.State = todobook.ReviewRework

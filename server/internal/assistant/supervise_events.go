@@ -366,7 +366,7 @@ func (s *Service) noteOwnerWait(ctx context.Context, t Todo, work time.Time, rea
 			untold = v.State != todobook.ReviewUserCheck && ok && e.State == turns.Done && e.Work.Equal(work) && !(e.Signal != nil && taskapp.TurnSignalMatches(e.Signal.Kind, e.Signal.Key, e.Signal.Recipient, g.Kind, g.Key, g.Recipient, g.To)) // a manager stopped right after saving it
 			return false
 		}
-		v.Waits = &OwnerWait{Work: work.UTC(), At: time.Now().UTC(), Reason: clip(oneLine(reason), 200)}
+		v.Waits = &OwnerWait{Work: work.UTC(), At: time.Now().UTC(), Reason: clip(oneLine(reason), 200), HeldAsks: v.Waits.Held(t)}
 		v.ResumedAt = nil
 		if v.State != todobook.ReviewNeedsUser && !keepAutoHold {
 			v.State = ""

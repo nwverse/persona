@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -111,6 +112,7 @@ func cloneRolePipeline(p *assistantwire.RolePipelineSummary) *assistantwire.Role
 }
 
 func (r TaskReview) clone() TaskReview {
+	r.HeldAsks = taskapp.CloneAsks(r.HeldAsks)
 	if r.WaitReading = OwnCopy(r.WaitReading); r.WaitReading != nil {
 		r.WaitReading.Criteria = slices.Clone(r.WaitReading.Criteria)
 		r.WaitReading.Artifacts = slices.Clone(r.WaitReading.Artifacts)

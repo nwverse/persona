@@ -270,7 +270,7 @@ func TestDecisionRefreshGraceDoesNotPushAndFreshReviewAnswers(t *testing.T) {
 	}
 
 	again := dropTableDecision()
-	again["reason"] = "Facts checked: may the old table be dropped now?"
+	again["headline"], again["reason"] = again["reason"], "Facts checked: may the old table be dropped now?"
 	if _, err := reviewErr(s, todo.ID, again); err != nil {
 		t.Fatal(err)
 	}

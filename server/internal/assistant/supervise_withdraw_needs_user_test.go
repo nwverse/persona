@@ -139,12 +139,12 @@ func TestWithdrawNeedsUserNeedsANeedsUser(t *testing.T) {
 		isMain bool
 		ok     bool
 	}{{"conv1", false, true}, {"main", true, true}, {"conv2", false, false}} {
-		if err := withdrawNeedsUserError(waiting, tc.self, tc.isMain); (err == nil) != tc.ok {
+		if err := todobook.WithdrawNeedsUserError(waiting, tc.self, tc.isMain); (err == nil) != tc.ok {
 			t.Errorf("%s (main %v): %v", tc.self, tc.isMain, err)
 		}
 	}
 	waiting.Supervision.State = todobook.ReviewRework
-	if withdrawNeedsUserError(waiting, "conv1", false) == nil {
+	if todobook.WithdrawNeedsUserError(waiting, "conv1", false) == nil {
 		t.Error("withdrew a needs_user from a task in rework")
 	}
 }

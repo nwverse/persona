@@ -1054,6 +1054,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			}
 		}
 		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition, EvidenceDetail: strings.TrimSpace(acceptedGaps.SkippedNote())}
+		if verdict == todobook.ReviewNeedsUser {
+			r.HeldAsks = v.HoldOwnerAsks(t)
+		}
 		if verdict == todobook.ReviewAccepted && t.DoneAt == nil {
 			r.UnconfirmedOwnerInstructions = v.UnconfirmedOwnerInstructions(t.Agents)
 		}

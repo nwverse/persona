@@ -364,7 +364,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"why_owner": whyPriority, "prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	pushes := decidePushes(t, f)
 	if len(pushes) != 1 {
 		t.Fatalf("%d decide pushes", len(pushes))

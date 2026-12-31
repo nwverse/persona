@@ -1,6 +1,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -729,6 +730,41 @@ func TestReviewTodoCheckTxRunsBeforeWritesAndRollsBackClosure(t *testing.T) {
 	}
 	if result, err := d.FeedItem(ctx, "checktx-success"); err != nil || result == nil || result.Ref != id {
 		t.Fatalf("successful commit lost notice: %+v %v", result, err)
+	}
+}
+
+func TestPutTodoSupervisionCheckTxReadsDecisionsBeforeTheWrite(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	const id = "ledger-checktx"
+	createTodoState(t, d, id, at)
+	initial := TodoSupervisionRow{TodoID: id, Supervisor: "main", State: "needs_user", UpdatedAt: at}
+	if err := d.PutTodoSupervision(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	if inserted, err := d.InsertTodoDecision(ctx, TodoDecisionRow{ID: "dec_ledger", TodoID: id, Choice: "Keep it", Source: DecisionCard, SourceMachine: "box", SourceSession: "conv1", CreatedAt: at}); err != nil || !inserted {
+		t.Fatalf("insert: inserted=%v err=%v", inserted, err)
+	}
+	refused := errors.New("the owner's answer is no longer in effect")
+	next := initial
+	next.State, next.UpdatedAt = "user_check", at.Add(time.Second)
+	for _, verdict := range []error{refused, nil} {
+		seen := 0
+		next.StateGuard = TodoSupervisionGuard{Delivery: &TodoReviewGuard{CheckTx: func(ctx context.Context, reads TodoReviewReads) error {
+			rows, err := reads.TodoDecisionsForReview(ctx, id)
+			seen = len(rows)
+			return cmp.Or(err, verdict)
+		}}}
+		err := d.PutTodoSupervision(ctx, next)
+		want := "user_check"
+		if verdict != nil {
+			want = "needs_user"
+		}
+		ledger, listErr := d.ListTodoSupervision(ctx)
+		if !errors.Is(err, verdict) || seen != 1 || listErr != nil || len(ledger) != 1 || ledger[0].State != want {
+			t.Fatalf("verdict %v: err=%v decisions=%d ledger=%+v %v", verdict, err, seen, ledger, listErr)
+		}
 	}
 }
 

@@ -35,6 +35,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "type":"string"
     },
     "owner_delivery_decision_id": {"type":"string"},
+    "owner_withdraw_decision_id": {"type":"string"},
     "findings_review": {
       "type": "object",
       "required": ["version"],
@@ -196,15 +197,14 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "required": ["reason"],
       "properties": {
         "reason": {
-          "type": "string",
-          "description": "why override a failed review"
+          "type": "string"
         }
       }
     },
     "deferred_scope": {
       "type": "string",
       "maxLength": 600,
-      "description": "accepted only; user_check Pass"
+      "description": "accepted; user_check Pass"
     },
     "follow_up_todo_id": { "type": "string" },
     "follow_up_mode": {

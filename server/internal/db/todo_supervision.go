@@ -323,6 +323,11 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
 				return ErrTodoRepositoryRevision
 			}
+			if delivery.CheckTx != nil {
+				if err := delivery.CheckTx(ctx, reviewTxReads{tx: tx, cur: *current}); err != nil {
+					return err
+				}
+			}
 			if err := delivery.checkDelivery(ctx, tx, r.TodoID); err != nil {
 				return err
 			}

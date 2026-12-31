@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
-	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -47,20 +46,15 @@ const (
 	reworkLowROIEdge     = "low_roi_edge"
 )
 
-func (s *Service) registerAskUserOwnerWait(ctx context.Context, id, ixID, reason string) {
-	if id == "" || ixID == "" {
+func (s *Service) registerAskUserOwnerWait(ctx context.Context, id string, ix proto.Interaction, reason string) {
+	if id == "" || ix.ID == "" {
 		return
 	}
 	now := time.Now().UTC()
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		work, ok := ownerwait.RegisterDecision(v.Waits != nil, v.State, v.UpdatedAt, now, ixID)
-		if !ok {
-			return false
-		}
-		v.Waits = &OwnerWait{Work: work, At: now, Reason: ownerwait.ClipReason(reason), InteractionID: ixID}
-		return true
+		return v.RegisterOwnerCard(ix, reason, now)
 	}); err != nil {
-		s.logf("task %s: register ask_user owner wait %s: %v", id, ixID, err)
+		s.logf("task %s: register ask_user owner wait %s: %v", id, ix.ID, err)
 	}
 }
 func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interaction, r proto.Resolution) bool {
@@ -70,15 +64,8 @@ func (s *Service) clearAskUserOwnerWait(ctx context.Context, ix proto.Interactio
 	}
 	cleared := false
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		bound := ""
-		if v.Waits != nil {
-			bound = v.Waits.InteractionID
-		}
-		if !ownerwait.MatchesAnswer(bound, ix, r) {
-			return false
-		}
-		v.Waits, cleared = nil, true
-		return true
+		cleared = v.AnswerOwnerCard(ix, r)
+		return cleared
 	}); err != nil {
 		s.logf("task %s: clear ask_user owner wait %s: %v", id, ix.ID, err)
 		return false

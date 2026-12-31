@@ -39,6 +39,11 @@ func (s *Service) taskTerminalPlan(ctx context.Context, t Todo) (PlanTask, int, 
 	return p.Tasks[i], i, nil
 }
 
+func (s *Service) taskOwnerStep(ctx context.Context, t Todo) (string, error) {
+	task, _, err := s.taskTerminalPlan(ctx, t)
+	return task.OwnerStep, err
+}
+
 func (s *Service) taskTerminalRoute() {
 	taskRoutesOf(s).HandleTask(assistantwire.RouteTaskTerminalCleanup, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {

@@ -111,6 +111,7 @@ type taskReviewArgs struct {
 	TodoID                  string        `json:"todo_id"`
 	OwnerCancelDecisionID   string        `json:"owner_cancel_decision_id"`
 	OwnerDeliveryDecisionID string        `json:"owner_delivery_decision_id"`
+	OwnerWithdrawDecisionID string        `json:"owner_withdraw_decision_id"`
 	Verdict                 string        `json:"verdict"`
 	ReworkKind              string        `json:"rework_kind"`
 	QualityDefect           bool          `json:"quality_defect"`
@@ -475,10 +476,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if a.Findings != nil {
 		return "", errors.New("record findings_review with verdict findings before changing task state")
 	}
-	if withdraw {
-		if err := withdrawNeedsUserError(t, self, isMain); err != nil {
-			return "", err
-		}
+	ownerFacts := todobook.NewWithdrawalFacts(s.taskOwnerStep, s.accept.Read, s.pendingQuestions, s.todoDB())
+	withdrawal, err := todobook.BeginWithdrawal(ctx, withdraw, t, self, isMain, a.OwnerWithdrawDecisionID, ownerFacts)
+	if err != nil {
+		return "", err
 	}
 	if a.Verdict == todobook.ReviewRework && t.DoneAt != nil && !t.FollowUpStartFailed() || (a.Verdict == todobook.ReviewNeedsUser || parkRequested) && t.ClosedForGood() {
 		return "", fmt.Errorf("task %s is done already (%s): hand out a new task for what is left", t.ID, cmp.Or(t.DoneReason, "closed"))
@@ -517,6 +518,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", errors.New("Resume on a terminal page is an action only the owner can perform. Put that instruction in the reason and give options the supervisor can carry out, such as starting a replacement or waiting for the owner. A decision button cannot resume an Agent")
 	}
 	if err := restated(t, a.Verdict, decision); err != nil {
+		return "", err
+	}
+	raised, err := todobook.RaiseOwnerAsk(ctx, t, a.Verdict, decision.WhyOwner, a.Reversible, ownerFacts, a.Headline, a.Reason, decision.Headline, decision.Reason)
+	if err != nil {
 		return "", err
 	}
 	if a.Verdict == todobook.ReviewRework {
@@ -874,7 +879,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var autoDisposition *assistantwire.AutoReviewDisposition
 	var closing *taskReviewClose
 	if closesTask {
-		closing = &taskReviewClose{reason: taskapp.ReviewCloseReason(verdict, note), accepted: verdict == todobook.ReviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: reviewDeliveryGuard(delivery, db.TodoReviewGuard{Run: run, CoveredBy: coverReg.targetID, CoveredByScope: &db.CoveredByScopeGuard{Fingerprint: coverReg.fingerprint, RequireActiveAgent: true}})}
+		closing = &taskReviewClose{reason: taskapp.ReviewCloseReason(verdict, note), accepted: verdict == todobook.ReviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: reviewDeliveryGuard(delivery, db.TodoReviewGuard{Run: run, CoveredBy: coverReg.targetID, CoveredByScope: &db.CoveredByScopeGuard{Fingerprint: coverReg.fingerprint, RequireActiveAgent: true}, CheckTx: withdrawal.TxCheck(nil)})}
 	}
 	if a.OwnerCancelDecisionID != "" {
 		if err := s.recordFollowUpAbandonment(ctx, self, t, strings.TrimSpace(a.OwnerCancelDecisionID)); err != nil {
@@ -1013,6 +1018,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					if findingErr == nil {
 						findingErr = deliveryHoldAcceptError(cur, a.Outcome, a.UserCheck, withdraw, false, note, a.Reason)
 					}
+					if findingErr == nil {
+						findingErr = withdrawal.Recheck(ctx, cur)
+					}
 					if findingErr == nil && !a.UserCheck {
 						findingErr = s.acceptMatterStep(ctx, cur, gapDisposition, coverReg.targetID != "", false)
 					}
@@ -1044,7 +1052,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if closing == nil {
 			s.tasks.completionMu.Lock()
 		}
-		sg := db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard}
+		sg := db.TodoSupervisionGuard{Run: run, Delivery: withdrawal.Guard(pendingGuard)}
 		if closing == nil {
 			sg.Pipeline, sg.ClearStartFailureAt = pipelineWrite, taskapp.StartFailureAt(t.FailedStart(), t.DoneAt)
 			if coverReg.targetID != "" { // atomic covered_by edge + scope/agent guard
@@ -1077,7 +1085,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 				autoDisposition = codereview.AcceptDispositionRecord(in, v.AutoReview.Round, v.Round, disposition)
 				if closing != nil {
-					closing.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck(ownerDecisionID, t.ID, t.CreatedAt, t.ReopenedAt, autoTargetReviewStartedAt, string(autoTargetReviewID), autoTargetReviewRound, autoTargetTaskRound)
+					closing.expected.CheckTx = withdrawal.TxCheck(taskapp.AutoReviewAcceptTxCheck(ownerDecisionID, t.ID, t.CreatedAt, t.ReopenedAt, autoTargetReviewStartedAt, string(autoTargetReviewID), autoTargetReviewRound, autoTargetTaskRound))
 				}
 			}
 			if verdict == todobook.ReviewCancelled && closing != nil {
@@ -1166,6 +1174,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			v.ApplyChecks(checks, r.At, "supervisor:"+self)
 			if verdict == todobook.ReviewNeedsUser {
+				if r.HeldAsks, findingErr = raised.Held(t, v); findingErr != nil {
+					return false
+				}
 				r.DecisionKey = intent.Key()
 				r.WhyOwner, r.Headline, r.Reason, r.EvidenceDetail, r.Recommend = decision.WhyOwner, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend
 				r.VisualEvidence = decision.VisualEvidence.Clone()
@@ -1704,21 +1715,13 @@ func (s *Service) ReworkOwner(ctx context.Context, id, reason string) error {
 		if v.State == todobook.ReviewNeedsUser {
 			return false
 		}
-		v.State, v.Waits = todobook.ReviewNeedsUser, nil
+		v.State, v.Waits = todobook.ReviewNeedsUser, v.Waits.OwnerOnly()
 		return true
 	})
 	if err == nil {
 		s.push(withCard(ctx, cardOwnerDirection), Notification{Title: "Task needs you", Body: reason}) // i18n-ignore: ladder owner exit
 	}
 	return err
-}
-
-func withdrawNeedsUserError(t Todo, self string, isMain bool) error {
-	sup := ""
-	if t.Supervision != nil {
-		sup = t.Supervision.Supervisor
-	}
-	return taskapp.WithdrawNeedsUserError(t.ID, t.Supervision != nil, isMain, sup, self, t.DoneAt != nil, t.Supervision.StateOf(t), t.Supervision != nil && t.Supervision.Waits != nil)
 }
 
 // followUpDecisionPiece permits an authorized supervisor of an ordinary supervised parent to open needs_user on a linked child.
