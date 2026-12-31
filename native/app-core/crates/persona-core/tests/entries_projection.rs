@@ -69,7 +69,7 @@ fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
     assert_eq!(manifest.as_object().unwrap().len(), 2);
     let mut names = HashSet::new();
-    for (file, count) in [("cases.json", 62), ("tray/cases.json", 10)] {
+    for (file, count) in [("cases.json", 63), ("tray/cases.json", 10)] {
         let doc = read(file);
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
@@ -91,7 +91,7 @@ fn exact_manifest_and_complete_entries() {
             assert_eq!(got, c["expected"], "{file}/{name}");
         }
     }
-    assert_eq!(names.len(), 72);
+    assert_eq!(names.len(), 73);
 }
 
 /// Exhaustive finite model, independent of the projection's status, time and bucket helpers. The tray
@@ -123,7 +123,10 @@ fn bounded_acceptance_precedence_and_age_windows() {
         ("rework", "rework", false),
     ] {
         for (turn, resumed) in [("idle", false), ("unread", false), ("working", true), ("waiting", true)] {
-            for (live, residual) in [(false, false), (false, true), (true, false), (true, true)] {
+            for flags in 0..8 {
+                let live = flags & 1 != 0;
+                let background_working = flags & 2 != 0;
+                let residual_count = flags & 4 != 0;
                 let mut input = json!({
                     "main": "main", "conversation": "main", "feed": [], "plans": {}, "interactions": [],
                     "todos": [{"id":"t", "title":"Check the result", "origin":"main",
@@ -139,8 +142,10 @@ fn bounded_acceptance_precedence_and_age_windows() {
                     input["sessions"][0]["state"] = json!("idle");
                     input["sessions"][0]["work"] = json!({"phase":"blocked", "on":"external"});
                 }
-                if residual {
+                if background_working {
                     input["sessions"][0]["background_working"] = json!(true);
+                }
+                if residual_count {
                     input["sessions"][0]["background_tasks_count"] = json!(2);
                 }
                 if live {
@@ -153,7 +158,7 @@ fn bounded_acceptance_precedence_and_age_windows() {
                         let got = result(&input).unwrap();
                         let closed = accepted && !resumed;
                         let finished = closed && in_day;
-                        let shelved = !accepted && inactive && turn == "idle" && !live && !residual;
+                        let shelved = !accepted && inactive && turn == "idle" && !live && !background_working;
                         let running = !closed && !shelved;
                         for (list, visible) in [
                             ("running", running),
@@ -167,7 +172,15 @@ fn bounded_acceptance_precedence_and_age_windows() {
                         assert_eq!(got["needs_you"], json!([]), "{input}");
                         assert_eq!(got["tray"]["running"]["n"], usize::from(running), "{input}");
                         assert_eq!(got["tray"]["finished"]["n"], usize::from(finished && fresh), "{input}");
-                        assert_eq!(got["activity"]["task:t"].is_object(), running && residual, "{input}");
+                        let activity = &got["activity"]["task:t"];
+                        assert_eq!(
+                            activity.is_object(),
+                            running && (background_working || residual_count),
+                            "{input}"
+                        );
+                        if activity.is_object() {
+                            assert_eq!(activity["tasks"], if residual_count { 2 } else { 0 }, "{input}");
+                        }
                         assert_unique(&got);
                         checked += 1;
                     }
@@ -175,7 +188,45 @@ fn bounded_acceptance_precedence_and_age_windows() {
             }
         }
     }
-    assert_eq!(checked, 1_536);
+    assert_eq!(checked, 3_072);
+}
+
+#[test]
+fn an_active_agent_overrides_a_park_unless_delivery_settled_the_turn() {
+    let base = &case("residual_counts_do_not_override_shelving_or_parking")["input"];
+    for state in ["idle", "unread", "working"] {
+        for flags in 0..16 {
+            let hold = flags & 1 != 0;
+            let background = flags & 2 != 0;
+            let live = flags & 4 != 0;
+            let count = flags & 8 != 0;
+            let mut input = base.clone();
+            if !hold {
+                // The state string alone is not a hold in either tray reader.
+                input["todos"][1]["supervision"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("parked");
+            }
+            if live {
+                input["todos"][1]["delivery"] = json!({"state":"live", "at":"2026-11-12T08:30:00Z"});
+            }
+            input["sessions"][1]["state"] = json!(state);
+            input["sessions"][1]["background_working"] = json!(background);
+            input["sessions"][1]["background_tasks_count"] = json!(u8::from(count));
+            let got = result(&input).unwrap();
+            let parked = hold && state != "working" && (!background || live);
+            assert_eq!(got["tray"]["parked"]["n"], usize::from(parked), "{input}");
+            assert_eq!(got["tray"]["running"]["n"], usize::from(!parked), "{input}");
+            assert_eq!(got["shelved"], json!(["task:stale"]), "{input}");
+            assert_eq!(
+                got["activity"]["task:park"].is_object(),
+                !parked && (count || background),
+                "{input}"
+            );
+            assert_unique(&got);
+        }
+    }
 }
 
 #[test]
@@ -273,6 +324,9 @@ fn rejects_missing_time_wrong_types_and_ambiguous_snapshots() {
     let mut progress = input.clone();
     progress["todos"][0]["supervision"] = json!({"progress":{"at":"invalid"}});
     assert!(result(&progress).is_err());
+    let mut parked = input.clone();
+    parked["todos"][0]["supervision"] = json!({"state":"parked", "parked":true});
+    assert!(result(&parked).is_err());
     let mut injected = input.clone();
     injected["expected"] = json!({});
     assert!(result(&injected).is_err());
@@ -345,6 +399,11 @@ fn supervisor_hold_remains_visible_but_only_open_work_counts() {
         json!({"n":0,"rows":[{"key":"task:t-held","uncounted":true}]})
     );
     assert_unique(&got);
+    let mut residual = input.clone();
+    residual["sessions"][0]["background_tasks_count"] = json!(1);
+    assert_eq!(result(&residual).unwrap()["tray"]["review"], got["tray"]["review"]);
+    residual["sessions"][0]["background_working"] = json!(true);
+    assert_eq!(result(&residual).unwrap()["tray"]["review"]["n"], 1);
     input["todos"][0]["supervision"]["state"] = json!("pending_review");
     assert_eq!(result(&input).unwrap()["tray"]["review"]["n"], 1);
 }

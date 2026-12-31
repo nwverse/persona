@@ -163,6 +163,8 @@ pub(super) struct Work {
     pub first_ask: Option<Time>,
     pub last: Time,
     pub activity: Option<Activity>,
+    // Triage checks active bindings. The entry display and parent grouping also use activity summaries.
+    pub active_agent: bool,
     pub live: bool,
 }
 
@@ -220,6 +222,7 @@ impl<'a> Agents<'a> {
     pub fn work(&self, todo: &Todo) -> Work {
         let mut last = todo.last_move();
         let mut background = Background::default();
+        let mut background_working = false;
         let mut first_ask = None::<Time>;
         let mut states = HashSet::new();
         let mut seen = HashSet::new();
@@ -247,6 +250,7 @@ impl<'a> Agents<'a> {
             if agent.start_error.as_ref().is_some_and(|error| !error.is_empty()) {
                 continue;
             }
+            background_working |= session.background_working == Some(true);
             let state = match card {
                 Some(Some(_)) => Status::NeedsYou,
                 Some(None) => Status::Working,
@@ -259,7 +263,8 @@ impl<'a> Agents<'a> {
             }
         }
         let activity = background.finish();
-        let live = activity.is_some() || states.contains(&Status::Working) || states.contains(&Status::Waiting);
+        let active_turn = states.contains(&Status::Working) || states.contains(&Status::Waiting);
+        let live = activity.is_some() || active_turn;
         let status = if first_ask.is_some() || states.contains(&Status::NeedsYou) {
             Status::NeedsYou
         } else if states.contains(&Status::Interrupted) && !live && todo.review() != ReviewState::Parked {
@@ -282,6 +287,7 @@ impl<'a> Agents<'a> {
             first_ask,
             last,
             activity,
+            active_agent: active_turn || background_working,
             live,
         }
     }

@@ -61,7 +61,8 @@
     "a_space_keeps_its_own_pending_plan",
     "bodyless_and_empty_messages_wait_until_handled",
     "supervisor_progress_resets_the_shelving_clock",
-    "supervisor_progress_keeps_a_delivery_review_counted"
+    "supervisor_progress_keeps_a_delivery_review_counted",
+    "residual_counts_do_not_override_shelving_or_parking"
   ],
   "tray/cases.json": [
     "steps_fold_under_their_parent",

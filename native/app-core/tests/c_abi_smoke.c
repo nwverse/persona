@@ -1824,7 +1824,7 @@ static void check_needs_you(const char *fixtures) {
 
 static void check_entries(const char *fixtures, const char *manifest_path) {
     static const struct { const char *file; size_t count; int tray_only; } suites[] = {
-        {"cases.json", 62, 0}, {"tray/cases.json", 10, 1},
+        {"cases.json", 63, 0}, {"tray/cases.json", 10, 1},
     };
     char path[4096];
     JValue *manifest = load_json(manifest_path);
@@ -2349,6 +2349,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 62+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 63+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

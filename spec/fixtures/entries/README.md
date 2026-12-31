@@ -20,6 +20,7 @@ counts for each entry and the documented platform differences. Each client suppl
 | In the main conversation an Agent that belongs to no task (`dockAgents`) is a row: Needs you while it asks, In progress while it works; idle, unread and the assistant's own sessions are in neither. Other conversations have no such rows. | `dockAgents` | `manual_agent_question_only_in_needs_you`, `manual_agent_working_only_in_progress`, `manual_agents_only_in_the_main_conversation` |
 | An unaccepted live delivery or unread turn stays open even after a day. `finished_unseen` is a To-dos rule, not a closed task. | `tray.bucket`, `todoBucket`, `TodoTriageLogic.bucket` | `unread_turn_and_live_delivery_still_await_acceptance`, `unaccepted_work_outlives_the_finished_window` |
 | A stopped Agent's residual background counts cannot undo acceptance. Use the accepting review for freshness and the exclusive 24-hour cutoff. Actual resumed work wins. | `tray.triageDetail`, `triage`, `finishedAt` | `acceptance_beats_residual_background_counts`, `accepted_unread_expires_at_the_review_day_boundary`, `resumed_agent_outranks_an_earlier_acceptance` |
+| A command count alone cannot override a current park or prevent shelving at 48 hours. Go and web check for a hold record (`supervision.parked`) and distinguish active work from the activity the row displays. | `tray.hasActiveAgentWork`, `triage`, `isParkedAssistantTodo` | `residual_counts_do_not_override_shelving_or_parking` |
 | A pending plan counts once. Main also includes other conversations' plans except those in the health space. Android lists local plans only. | `plansWaiting`, `waitingPlans` | `plan_and_message_wait_for_the_user`, `main_includes_non_health_space_plans`, `a_space_keeps_its_own_pending_plan` |
 | Referenced messages await Send even with a missing, null or empty body. A sent, filed or dismissed card no longer waits. | `messageWaits`, `TasksStore.messageState`, `FeedItem.canSend` | `bodyless_and_empty_messages_wait_until_handled` |
 | `supervision.progress.at` contributes to the latest activity time for the 48-hour shelving threshold and review count. It does not replace `pending_since`. | `lastActivity`, `countsAsOpen` | `supervisor_progress_resets_the_shelving_clock`, `supervisor_progress_keeps_a_delivery_review_counted` |
@@ -64,7 +65,7 @@ counts for each entry and the documented platform differences. Each client suppl
 
 ## Replay the shared cases
 
-`cases.json` contains 62 full snapshots, including ten source-derived boundaries from #51978. All readers
+`cases.json` contains 63 full snapshots, including eleven source-derived boundaries from #51978. All readers
 use that file directly. `tray/cases.json` adds ten tests of grouping only. The native [ordered manifest](../../../native/app-core/tests/entries_manifest.json)
 contains names, not inputs or expected results. Apple uses the action bar's message state decision without
 local Inbox or Later overrides. Android applies `expected.android` before separating parked and verify rows.
@@ -78,7 +79,8 @@ local Inbox or Later overrides. Android applies `expected.android` before separa
 | Rust, independent C11 and ArkTS host (direct and registered) | `scripts/ci/core.sh` |
 
 Rust also checks the acceptance and inactivity rules over a bounded product of review states and verdicts,
-Agent states, delivery and background flags, Seen receipts and times around the 24- and 48-hour thresholds.
+Agent states, independent delivery, background-working and command-count flags, Seen receipts and times
+around the 24- and 48-hour thresholds.
 
 ## The tray (#25810)
 

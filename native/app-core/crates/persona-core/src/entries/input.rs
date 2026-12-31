@@ -233,9 +233,14 @@ pub(super) struct Supervision {
     pub pending_since: Option<String>,
     pub updated_at: Option<Time>,
     pub progress: Option<Progress>,
+    pub parked: Option<Parked>,
     #[serde(default)]
     pub reviews: Vec<Review>,
 }
+
+// Only the presence of a current hold matters to the tray, not its waiting text or fallback time.
+#[derive(Debug, Deserialize)]
+pub(super) struct Parked {}
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Progress {

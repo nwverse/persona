@@ -23,7 +23,12 @@ fn pr(url: &str) -> String {
 
 impl Todo {
     pub(super) fn review(&self) -> ReviewState {
-        self.supervision.as_ref().and_then(|s| s.state).unwrap_or_default()
+        // A stale state string without a hold is not a current park (tray.reviewState).
+        match self.supervision.as_ref() {
+            Some(s) if s.state == Some(ReviewState::Parked) && s.parked.is_none() => ReviewState::Unknown,
+            Some(s) => s.state.unwrap_or_default(),
+            None => ReviewState::Unknown,
+        }
     }
 
     pub(super) fn current(&self) -> impl Iterator<Item = &Binding> {
@@ -248,7 +253,7 @@ impl Slot<'_> {
                 && !awaiting_acceptance
                 && t.wait.is_none()
                 && !t.merge_wait(now)
-                && !work.live;
+                && !work.active_agent;
             return Place::Review { overdue, uncounted };
         }
         if t.wait
@@ -269,7 +274,10 @@ impl Slot<'_> {
         {
             return self.finished(r.at, now);
         }
-        if work.live {
+        // An unaccepted live delivery is already settled for the per-Agent fallback. A current park
+        // still wins over that delivery. Summary counts alone do not prevent parking or shelving.
+        let delivered = !concern && t.delivery.as_ref().is_some_and(|d| d.state == "live");
+        if !delivered && work.active_agent {
             return Place::Running;
         }
         if review == ReviewState::Parked {
@@ -277,7 +285,7 @@ impl Slot<'_> {
         }
         // `finished_unseen` describes a turn or delivery, not a closed task. The tray checks the
         // open bucket before Finished, even beyond 24 hours (todo-status-sop.md, rules 7 and 8).
-        if awaiting_acceptance || (!concern && t.delivery.as_ref().is_some_and(|d| d.state == "live")) {
+        if awaiting_acceptance || delivered {
             return Place::Running;
         }
         if t.merge_wait(now) {
