@@ -6,8 +6,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -33,6 +35,7 @@ import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.SessionChanges
 import persona.core.contracts.api.SessionListExpired
 import persona.core.contracts.api.TasksApi
@@ -99,7 +102,8 @@ class AskerWithoutRowTest {
     }
 
     /** The main chat of one pairing, as its page and its widget ask what to show. */
-    private inner class Phone(val test: TestScope, val hub: SimHub = SimHub(), disk: Disk? = null, val group: String = "") {
+    private inner class Phone(val test: TestScope, val hub: SimHub = SimHub(), disk: Disk? = null, val group: String = "",
+        listed: Flow<List<Session>>? = null, given: Flow<HubPreferenceSet?>? = null) {
         val main = SessionKey(if (group.isEmpty()) "hub" else "hub~$group", "main")
         val state = MutableStateFlow(ConnectionState.Online)
         val events = MutableSharedFlow<ServerEvent>(extraBufferCapacity = 16)
@@ -109,7 +113,7 @@ class AskerWithoutRowTest {
             override val events = this@Phone.events
             override fun reconnect() = Unit
             override fun send(message: JsonObject) = error("must not send")
-        }, scope, askerCache = disk)
+        }, scope, askerCache = disk, listed = listed, mutes = given)
         var mutes = AgentPreferences()
         var window = listOf<Session>()
         private var following: Job? = null
@@ -128,7 +132,8 @@ class AskerWithoutRowTest {
         fun hint() { events.tryEmit(SessionsListEvent("r")); test.runCurrent() }
         fun reconnects() { state.value = ConnectionState.Connecting; test.runCurrent(); state.value = ConnectionState.Online; test.runCurrent() }
         fun from(opened: Set<String> = emptySet()) =
-            passedUpFrom(setOf("trip"), window, main, mutes, store.askers.value, passedUpAskers(cards, main, setOf("trip")), opened)
+            passedUpFrom(setOf("trip"), window, main, mutes, store.askers.value, passedUpAskers(cards, main, setOf("trip")), opened,
+                rowsDecide = !store.hearsList)
         fun tray(opened: Set<String> = emptySet()): TrayNeedsYou {
             val from = from(opened)
             val requests = trayRequests(main, cards, window, emptySet(), "assistant", "assistant", includeSessionlessOwnerCards = true, passedUpFrom = from)
@@ -137,8 +142,8 @@ class AskerWithoutRowTest {
         }
         /** Each card the tray lists; in brackets one without its words. They are all counted. */
         val shown: List<String> get() = tray().let { tray ->
-            assertEquals(tray.own.size, tray.count)
-            tray.own.map { if (it.toString().contains("SECRET")) it.id else "(${it.id})" }
+            assertEquals(tray.own.size + tray.asking.size, tray.count)
+            (tray.own + tray.asking.flatMap { (it as NeedsYouEntry.Agent).asks }).map { if (it.toString().contains("SECRET")) it.id else "(${it.id})" }
         }
     }
 
@@ -288,6 +293,59 @@ class AskerWithoutRowTest {
     @Test fun anArchivedAskersRowCounts() = runTest {
         assertEquals(emptyList<String>(), Phone(this).apply { hub.put(hidden.copy(archived = true)); card("h"); open() }.shown)
         assertEquals(listOf("box-h"), Phone(this).apply { hub.put(Session("box", "h", archived = true)); card("h"); open() }.shown)
+    }
+
+    /** The page has the rows the phone kept until the hub gives its list: nothing in them says what was hidden or muted since. */
+    @Test fun aKeptVisibleRowLetsNothingInUntilTheHubGivesItsList() = runTest {
+        val solo = Session("box", "solo", title = "SECRET", state = "needs_you", status = "blocked", spaceName = "yard")
+        val helper = Session("box", "h", title = "SECRET", spaceName = "yard")
+        fun phone(list: Flow<List<Session>>, given: Flow<HubPreferenceSet?>) = Phone(this, SimHub().apply { managerUp = false }, listed = list, given = given).apply {
+            card("h"); cards += card("solo").also { cards.removeLast() }.copy(foldedUnder = null, delegate = null)
+            window = listOf(Session("hub", "trip", assistant = true), helper, solo)
+            open()
+        }
+        val none = HubPreferenceSet()
+        for ((hides, after) in listOf(emptyList<Session>() to listOf("(box-h)"), listOf(helper, solo) to listOf("box-h", "box-solo"))) {
+            val list = MutableSharedFlow<List<Session>>(replay = 1); val mutes = MutableStateFlow<HubPreferenceSet?>(null)
+            val phone = phone(list, mutes)
+            assertEquals("listed and counted, without a word", listOf("(box-h)", "(box-solo)"), phone.shown.sorted())
+            assertTrue("the user opens one", phone.tray(opened = setOf("box-solo")).asking.toString().contains("SECRET summary"))
+            mutes.value = none; runCurrent()
+            assertEquals("the mutes alone say nothing of being hidden", listOf("(box-h)", "(box-solo)"), phone.shown.sorted())
+            list.emit(hides); runCurrent()
+            if (hides.isEmpty()) phone.window = phone.window.take(1) // the page's list follows
+            assertEquals(after, phone.shown.sorted())
+        }
+        // a direction that passed up a card of its own, whose row is kept as well
+        val list = MutableSharedFlow<List<Session>>(replay = 1)
+        val direction = phone(list, flowOf(none)).apply { cards.clear(); cards += card("trip", "hub").also { cards.clear() }.copy(foldedUnder = null) }
+        assertEquals(listOf("(hub-trip)"), direction.shown)
+        list.emit(direction.window); runCurrent()
+        assertEquals(listOf("hub-trip"), direction.shown)
+        // the list is there and the mutes are not: an Agent's own card goes by its being hidden alone, as before
+        val mutes = MutableStateFlow<HubPreferenceSet?>(null)
+        val phone = phone(flowOf(listOf(helper, solo)), mutes)
+        assertEquals(listOf("(box-h)", "box-solo"), phone.shown.sorted())
+        mutes.value = HubPreferenceSet(spaces = listOf("box/yard")); runCurrent()
+        assertEquals("muted elsewhere, which the kept mutes of the page do not know", listOf("box-solo"), phone.shown)
+        mutes.value = none; runCurrent()
+        assertEquals(listOf("box-h", "box-solo"), phone.shown.sorted())
+    }
+
+    /** What an earlier run knew to be hidden gives way to the hub's list of this one, not to a kept row. */
+    @Test fun aKnownHiddenOneStaysOutUntilTheHubsListHasItAgain() = runTest {
+        val solo = Session("box", "h", title = "SECRET", state = "needs_you", status = "blocked")
+        val disk = Disk().apply { kept = listOf(KeptAsker("box", "h", hidden = true)) }
+        val list = MutableSharedFlow<List<Session>>(replay = 1)
+        val phone = Phone(this, SimHub().apply { managerUp = false }, disk, listed = list, given = flowOf(HubPreferenceSet())).apply { window = listOf(solo) }
+        phone.card("h"); phone.open()
+        assertEquals("passed up", emptyList<String>(), phone.shown)
+        phone.cards[0] = phone.cards[0].copy(foldedUnder = null, delegate = null)
+        assertEquals("its own", emptyList<String>(), phone.shown)
+        list.emit(listOf(solo)); runCurrent()
+        assertEquals(listOf("box-h"), phone.shown)
+        list.emit(listOf(solo.copy(sessionHidden = true))); runCurrent()
+        assertEquals("the page's list is a moment behind", emptyList<String>(), phone.shown)
     }
 
     @Test fun aSessionThatIsDeletedForGoodIsForgotten() = runTest {

@@ -32,9 +32,14 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope,
     val sessions = rows.asStateFlow()
     private val failed = MutableStateFlow<Map<SessionKey, Exception>>(emptyMap())
     val failures = failed.asStateFlow()
-    private val ended = MutableStateFlow<Set<SessionKey>>(emptySet())
     /** The agents that were put away for good, as their archived rows say. They are over, and no row of [sessions]. */
-    val archived = ended.asStateFlow()
+    private val ended = MutableStateFlow<Set<SessionKey>>(emptySet())
+    private val unread = MutableStateFlow<Set<SessionKey>>(emptySet())
+    /**
+     * The agents nothing says a word of: followed, and without a row, not even an archived one. A state of its own, as a first
+     * answer without a row changes neither [sessions] nor [failures] and still says that the agent is not known to have stopped.
+     */
+    val unconfirmed = unread.asStateFlow()
     private val wanted = MutableStateFlow(emptySet<SessionKey>())
     private val invalidations = Channel<Unit>(Channel.CONFLATED)
     private val generation = AtomicLong()
@@ -106,6 +111,7 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope,
                     ended.value = over
                     failed.value = errors
                     rows.value = next
+                    unread.value = keys - next.keys - over
                     checkpoint = changes?.let { epoch to it.revision }
                 }
             }
@@ -119,6 +125,7 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope,
         rows.value = rows.value.filterKeys { it in keys }
         failed.value = failed.value.filterKeys { it in keys }
         ended.value = ended.value.filterTo(mutableSetOf()) { it in keys }
+        unread.value = keys - rows.value.keys - ended.value
         refresh()
     }
 
@@ -127,9 +134,6 @@ internal class TaskAgentLookup(private val api: TasksApi, scope: CoroutineScope,
         if (connected) reconnected.set(true)
         invalidations.trySend(Unit)
     }
-
-    /** Whether nothing says how [key] is: it is followed, and has no row, not even an archived one. */
-    fun unconfirmed(key: SessionKey): Boolean = key in wanted.value && key !in rows.value && key !in ended.value
 
     private suspend fun baseline() = try { api.sessionChanges(null) }
     catch (cancelled: CancellationException) { throw cancelled }

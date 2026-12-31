@@ -163,6 +163,9 @@ class NeedsYouAutoOpenTrayTest {
     @Test fun optedInOpensForACardOnceItsAskerIsKnownToBelongHere() = enteredWithoutKnowingTheAsker(AssistantTray.NeedsYou) { it }
     @Test fun optedInStaysClosedForACardWhoseAskerIsHidden() = enteredWithoutKnowingTheAsker(null) { it.copy(silenced = setOf("computer-1/garden")) }
 
+    /** Opening it by hand settles nothing, and the tray does not come back over what the user just went to. */
+    @Test fun optedInStaysClosedOverACardTheUserOpened() = enteredWithoutKnowingTheAsker(null) { it.copy(unsettled = setOf("computer-1/garden"), opened = setOf("req-1")) }
+
     private fun enteredWithoutKnowingTheAsker(expected: AssistantTray?, settled: (PassedUpFrom) -> PassedUpFrom) {
         val store = AppStyleStore(rule.activity).apply { setNeedsYouAutoOpen(true) }
         val card = pendingInteraction("garden").copy(delegate = Delegate(reason = "Only the owner knows."))

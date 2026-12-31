@@ -172,6 +172,21 @@ class MainChatWidgetTrayTest {
         )) assertEquals(why, 0 to null, got.pendingCount to got.pending)
     }
 
+    /** A start with the rows of the last run: neither the tray's inputs nor their lack let the banner say what a session asks. */
+    @Test fun aKeptRowGivesTheBannerNoWords() {
+        val solo = Session("box", "solo", title = "SECRET", state = "needs_you", status = "blocked", manager = main.manager, startedByPersona = true)
+        val card = Interaction("own", "box", "solo", sessionTitle = "SECRET", kind = "question", summary = "SECRET", manager = main.manager, createdAt = at)
+        fun widget(tray: MainChatTray?) = MainChatWidgetState.build(paired = true, assistant = AssistantSnapshot(mainSession = mainKey, conversations = listOf(main)),
+            sessions = listOf(main, solo), interactions = listOf(card), resources = context.resources, tray = tray, now = now, manager = manager)
+        val owner = manager.shown ?: "assistant"
+        for ((why, tray) in listOf("the hub has given no list" to MainChatTray(rowsDecide = false), "what was kept is not read yet" to MainChatTray(askers = null, rowsDecide = false), "no inputs" to null))
+            assertEquals("$why ($owner)", false, widget(tray).toString().contains("SECRET"))
+        assertEquals("counted without the inputs too", 1 to "Has a question", widget(null).let { it.pendingCount to it.pending?.title })
+        assertEquals(1 to "Has a question", widget(MainChatTray(rowsDecide = false)).let { it.pendingCount to it.pending?.title })
+        assertEquals(1 to "SECRET", widget(MainChatTray(askers = mapOf(solo.key to Asker.of(solo)), rowsDecide = false)).let { it.pendingCount to it.pending?.title })
+        assertEquals("known to be hidden", 0, widget(MainChatTray(askers = mapOf(solo.key to Asker(hidden = true, current = false)), rowsDecide = false)).pendingCount)
+    }
+
     /** The stored widget stands in until the app is there: it does not say again what another session asked. */
     @Test fun aStoredBannerSaysNothingOfAnotherSession() {
         fun stored(session: SessionKey, target: MainChatPendingTarget = MainChatPendingTarget.Request) = MainChatWidgetState.withoutOthersWords(MainChatWidgetSnapshot(

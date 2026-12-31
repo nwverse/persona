@@ -184,8 +184,8 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val _ = remember(tasks, asked) { tasks?.follow(asked) ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }.collectAsStateWithLifecycle(emptyMap())
     val askers by (tasks?.askers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap()) }).collectAsStateWithLifecycle()
     val openedState = remember(key) { mutableStateOf(emptySet<String>()) }
-    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, askers, asked, openedState.value) {
-        passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value)
+    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, tasks, askers, asked, openedState.value) {
+        passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value, rowsDecide = tasks?.hearsList != true)
     }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
         if (!assistantChat) emptyList() else toDecideCards(

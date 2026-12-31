@@ -130,14 +130,18 @@ internal fun shouldAutoOpenNeedsYou(
 ): Boolean = isMain && autoOpenEnabled && !handled && expanded == null && needsCount > 0
 
 @Composable
-private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, needsCount: Int, own: List<Interaction>, withheld: Set<String>) {
+private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, needsCount: Int, asks: List<Interaction>, from: PassedUpFrom) {
     val autoOpen = LocalAppStyleStore.current?.needsYouAutoOpen?.collectAsStateWithLifecycle()?.value ?: false
     val latestAutoOpen by rememberUpdatedState(autoOpen)
     val latestNeedsCount by rememberUpdatedState(needsCount)
-    LaunchedEffect(isMain, withheld) {
+    val withheld = remember(asks, from) { asks.filter(from::withholds).mapTo(HashSet()) { it.id } }
+    val byHand = from.opened.isNotEmpty()
+    LaunchedEffect(isMain, withheld, byHand) {
         if (!isMain || state.entryAutoOpenHandled) return@LaunchedEffect
+        // The user went to a card on their own: nothing is settled by that, and nothing is to open over it.
+        if (byHand) { state.entryAutoOpenHandled = true; return@LaunchedEffect }
         val entered = state.entryWithheld
-        val settled = if (entered == null) latestNeedsCount - withheld.size else own.count { it.id in entered && it.id !in withheld }
+        val settled = if (entered == null) latestNeedsCount - withheld.size else asks.count { it.id in entered && it.id !in withheld }
         if (settled == 0 && withheld.any { entered == null || it in entered }) {
             state.entryWithheld = entered ?: withheld
             return@LaunchedEffect
@@ -379,7 +383,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     val everyTodo = !main.isNullOrBlank() && main == host.conversation
     val conversationTaskCards = taskCards[host.conversation].orEmpty()
-    val progress = remember(todos, plans, host.conversation, host.sessions, host.archived, host.tasks, feed, conversationTaskCards, everyTodo, requests) {
+    val progress = remember(todos, plans, host.conversation, host.sessions, host.unconfirmed, host.tasks, feed, conversationTaskCards, everyTodo, requests) {
         trayProgress(todos, plans.values.toList(), host, feed, conversationTaskCards, everyTodo = everyTodo, requests = requests)
     }
     val progressByTodo = remember(progress) {
@@ -474,8 +478,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val shownRequests = remember(own, asking) {
         own + asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as NeedsYouEntry.Agent).asks }
     }
-    val approvals = remember(shownRequests, bySession) {
-        shownRequests.mapNotNull { r -> trayApproval(r, bySession[GroupKeys.rawKey(r.sessionKey)])?.let { r to it } }
+    val approvals = remember(shownRequests, bySession, passedUpFrom) {
+        shownRequests.filterNot(passedUpFrom::withholds).mapNotNull { r -> trayApproval(r, bySession[GroupKeys.rawKey(r.sessionKey)])?.let { r to it } }
     }
     val acceptVerificationsUi = remember(host.conversation) { AcceptVerificationsUiState() }
     val acceptingVerifications = TasksStore.acceptVerificationsKey(host.conversation) in taskBusy
@@ -491,7 +495,8 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     }
     // Every style folds tasks idle for 48h into one quiet shortcut line under In progress (iOS `shelvedLine`, #4339 C18).
     val shelvedLine = true
-    NeedsYouAutoOpenEffect(everyTodo, state, needsCount, own, remember(own, passedUpFrom) { own.filter(passedUpFrom::withholds).mapTo(HashSet()) { it.id } })
+    val firstAsks = remember(own, asking) { own + asking.mapNotNull { (it as? NeedsYouEntry.Agent)?.asks?.firstOrNull() } }
+    NeedsYouAutoOpenEffect(everyTodo, state, needsCount, firstAsks, passedUpFrom)
     // the tray closes once its last thing is handled; tapped while empty it still opens "All caught up"
     LaunchedEffect(needsCount) { if (needsCount == 0 && state.expanded == AssistantTray.NeedsYou) state.expanded = null }
     BackHandler(state.expanded != null || pipelineDock.open) {
@@ -917,16 +922,17 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
             }
             // one row for the task or Agent: its oldest card, the next one once that is answered
             val request = asks.first()
-            val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            val withheld = entry is NeedsYouEntry.Agent && withholds(request)
+            val approval = if (withheld) null else trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
             Box(Modifier.testTag(tag)) {
-                TrayDecisionRow(title, request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
+                TrayDecisionRow(if (withheld) stringResource(R.string.chat_tray_other_conversation) else title, request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
                     "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
                     if (approval != null) onApprove(listOf(request to approval)) else onReview(request)
                 }
             }
         }
         items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
-            val approval = trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            val approval = if (withholds(request)) null else trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
             val asker = bySession[GroupKeys.rawKey(request.sessionKey)]
             TrayDecisionRow(if (withholds(request)) stringResource(R.string.chat_tray_other_conversation)
                 else request.trayTitle(asker) { request.sessionTitle ?: asker?.displayTitle },

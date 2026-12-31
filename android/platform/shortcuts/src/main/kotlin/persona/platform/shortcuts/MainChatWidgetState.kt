@@ -245,9 +245,8 @@ object MainChatWidgetState {
                 sessionId = ix.sessionId,
                 assistant = isAssistant,
                 kind = ix.kind,
-                // Without the tray's inputs nothing says whether another session is hidden or muted, but for its own row.
-                title = if (ix.sessionKey == mainKey || liveByKey[ix.sessionKey]?.let { !it.hiddenByDirectory && !it.sessionHidden } == true)
-                    MainChatText.pendingTitle(ix, resources) else MainChatText.pendingFallback(ix.kind, resources),
+                // Without the tray's inputs nothing says whether another session is hidden or muted: its row may be one the phone kept.
+                title = if (ix.sessionKey == mainKey) MainChatText.pendingTitle(ix, resources) else MainChatText.pendingFallback(ix.kind, resources),
             )
         }
 
@@ -334,7 +333,8 @@ object MainChatWidgetState {
         val conversation = mainKey.sessionId
         val owner = mainSession?.manager ?: manager.shown
         val conversations = passedUpConversations(mainKey, mainSession, sessions, manager)
-        val passedUpFrom = passedUpFrom(conversations, sessions, mainKey, tray.mutes, tray.askers, passedUpAskers(interactions, mainKey, conversations))
+        val passedUpFrom = passedUpFrom(conversations, sessions, mainKey, tray.mutes, tray.askers,
+            passedUpAskers(interactions, mainKey, conversations), rowsDecide = tray.rowsDecide)
         val requests = trayRequests(mainKey, interactions, sessions, conversationTaskKeys(tray.todos, mainKey), owner,
             manager.defaultId, includeSessionlessOwnerCards = true, passedUpFrom = passedUpFrom)
         val feed = tray.feeds[conversation].orEmpty().filterNot { it.id in tray.later }

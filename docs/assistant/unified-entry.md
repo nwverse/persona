@@ -181,7 +181,9 @@ rule below. Native clients keep their existing two-entry presentation until they
   counts it on the asking conversation's row while that row is shown, else on the main chat's.
   Whether the asking session is hidden can be unknown for a while: its row is not read yet, or the hub answered without
   one, which proves nothing. Android then keeps out what it knew to be hidden or muted, over a restart too, and lists and
-  counts any other card without its words, closed, until a row settles it or the user opens it (#51926).
+  counts any other card without its words, closed, until a row settles it or the user opens it (#51926). The list and the
+  mutes a phone kept from its last run settle nothing either: until the hub has given its own in this run they can only
+  keep a card out. The same goes for an Agent that asks by itself in the main chat (#52029).
   `spec/fixtures/passed-up-cards` pins the settled cases. iOS and HarmonyOS do not follow it yet.
 - **A supervisor's review is not the owner's.** A supervised task judged finished waits in `pending_review` for its
   supervisor (the background supervisor, a leader, or the conversation that handed it out; "Supervision" and

@@ -385,9 +385,21 @@ class TaskLaunchReconciliationTest {
         api.agent = running.copy(state = "idle", archived = true)
         connection.events.emit(SessionsListEvent("r4")); runCurrent()
         assertEquals(TaskState.Followup, store.stateOf(linked, emptyList()))
-        assertEquals("put away: no row of the conversation, as before", emptyMap<SessionKey, Session>() to setOf(key), store.agentSessions.value to store.archivedAgents.value)
+        assertEquals("put away: no row of the conversation, as before", emptyMap<SessionKey, Session>() to emptySet<SessionKey>(), store.agentSessions.value to store.unconfirmedAgents.value)
         assertEquals(0, api.retries)
         assertTrue(api.launcherRetries.isEmpty() && api.answers.isEmpty())
+    }
+
+    /** A first answer without a row changes neither the rows nor the failures: what changed is told by itself, or no page draws it. */
+    @Test fun aFirstAnswerWithoutARowIsTold() = runTest {
+        val store = TasksStore(Api().apply { features.value += "sessions_lookup" }, Connection(), backgroundScope)
+        val told = mutableListOf<Set<SessionKey>>()
+        backgroundScope.launch { store.unconfirmedAgents.collect(told::add) }; runCurrent()
+        store.watchAgents(setOf(key)); runCurrent()
+        assertEquals(listOf(emptySet(), setOf(key)), told)
+        assertEquals(TaskState.Unknown, store.stateOf(linked, emptyList()))
+        store.watchAgents(emptySet()); runCurrent()
+        assertEquals(emptySet<SessionKey>(), told.last())
     }
 
     /** A hub that has no exact reads lists every session itself: one that is not there is as before. */

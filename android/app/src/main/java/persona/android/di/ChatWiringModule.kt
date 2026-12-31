@@ -145,6 +145,8 @@ internal suspend fun createChatWiring(
             externalTodoSendSettlements = repositories.todoSendReceipts.settlements,
             sessions = repositories.sessions.sessions,
             askerCache = repositories.snapshots.askerCache(),
+            listed = repositories.sessions.given,
+            mutes = repositories.preferences?.mutesGiven,
         ),
         execution = persona.core.hub.HttpExecutionConfig(connection),
         review = persona.core.hub.HttpReviewApi(connection, ::current),

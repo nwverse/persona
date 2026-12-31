@@ -74,7 +74,7 @@ fun trayRequests(
         inGroup && (
             request.sessionKey == conversation ||
                 request.sessionKey in taskKeys ||
-                GroupKeys.rawKey(request.sessionKey) in ownedAgents ||
+                (GroupKeys.rawKey(request.sessionKey) in ownedAgents && request.sessionKey.path !in passedUpFrom.hidden) ||
                 (includeSessionlessOwnerCards && ownsCard && request.isSessionlessOwnerDecision) ||
                 (ownsCard && request.isPassedUpFrom(passedUpFrom))
         )
@@ -95,11 +95,12 @@ fun otherConversations(
  * Whose passed-up cards the main conversation shows ([isPassedUpFrom]): the other Persona [conversations]' and their
  * folded Agents', but not one asked by a [silenced] session (`machine/session`). A card of an [unsettled] one, of which
  * nothing says yet whether it is silenced, is listed and counted without its words ([withholds]) until the user opens it:
- * [opened] are the ids of those cards.
+ * [opened] are the ids of those cards. An Agent that asks by itself is [hidden] or [unsettled] too while the list still has the
+ * row an earlier run kept of it.
  */
 data class PassedUpFrom(
     val conversations: Set<String> = emptySet(), val silenced: Set<String> = emptySet(),
-    val unsettled: Set<String> = emptySet(), val opened: Set<String> = emptySet(),
+    val unsettled: Set<String> = emptySet(), val opened: Set<String> = emptySet(), val hidden: Set<String> = emptySet(),
 ) {
     fun withholds(card: Interaction): Boolean = card.sessionKey.path in unsettled && card.id !in opened
 }
@@ -113,24 +114,33 @@ data class PassedUpFrom(
  * leave an asking session out, and never holds a hidden one. They keep the ids of [main]'s own hub. What an earlier run knew
  * can only silence one. Of [asked] ([passedUpAskers]), those neither has are unsettled: having no row proves nothing. While
  * [askers] is null, for the moment it takes to read what was kept, they stay out: one of them may be known to be hidden.
+ *
+ * [rowsDecide]: [sessions] are the hub's word. A page has them from the list the phone kept, until the hub has given its own, and
+ * a session can have been hidden since: there [askers] has what the hub gave in this run, and a row can only silence.
  */
 fun passedUpFrom(
     conversations: Set<String>, sessions: List<Session>, main: SessionKey, mutes: AgentPreferences,
     askers: Map<SessionKey, Asker>? = emptyMap(), asked: Set<SessionKey> = emptySet(), opened: Set<String> = emptySet(),
+    rowsDecide: Boolean = true,
 ): PassedUpFrom {
-    if (conversations.isEmpty()) return PassedUpFrom()
+    if (conversations.isEmpty() && rowsDecide) return PassedUpFrom()
     val namespace = GroupKeys.namespaceOf(main.machineId)
     val silent = HashMap<String, Boolean>()
-    for (row in sessions) silent[row.key.path] = row.hiddenByDirectory || row.sessionHidden || mutes.mutes(AgentSession(row))
+    if (rowsDecide) sessions.associateTo(silent) { it.key.path to false }
+    sessions.filter { it.hiddenByDirectory || it.sessionHidden || mutes.mutes(AgentSession(it)) }.associateTo(silent) { it.key.path to true }
     for ((raw, asker) in askers.orEmpty()) {
         val key = GroupKeys.key(raw, namespace)
-        val silenced = asker.silencedBy(key, mutes)
-        if (asker.current || silenced) silent[key.path] = silenced
+        if (asker.silencedBy(key, mutes)) silent[key.path] = true
+        else if (asker.current) { if (asker.muted == null) silent -= key.path else silent[key.path] = false }
     }
     val asking = asked.mapTo(HashSet()) { GroupKeys.key(it, namespace).path }
     val silenced = silent.filterValues { it }.keys + mutes.sessions
-    return if (askers == null) PassedUpFrom(conversations, silenced + asking)
-    else PassedUpFrom(conversations, silenced, unsettled = asking - silent.keys, opened = opened)
+    // An Agent's own card goes by its being hidden alone, as the hub's list does: a muted one is still listed.
+    val agents = if (rowsDecide) emptyList() else sessions.filter { !it.assistant && !it.hiddenByDirectory && !it.sessionHidden && GroupKeys.namespaceOf(it.machineId) == namespace }
+    val (hidden, unheard) = agents.map { it.key.path to askers?.get(GroupKeys.rawKey(it.key)) }.filter { it.second?.let { known -> known.current && !known.hidden } != true }
+        .partition { (_, known) -> askers == null || known?.hidden == true }
+    return PassedUpFrom(conversations, if (askers == null) silenced + asking else silenced,
+        unsettled = if (askers == null) emptySet() else asking - silent.keys + unheard.map { it.first }, opened = opened, hidden = hidden.mapTo(HashSet()) { it.first })
 }
 
 /**
@@ -268,6 +278,7 @@ fun trayNeedsYou(
 ): TrayNeedsYou {
     val needs = entries.needsYou
     val asking = needs.filter { (it as? NeedsYouEntry.Task)?.asks?.isNotEmpty() == true || (it as? NeedsYouEntry.Agent)?.asks?.isNotEmpty() == true }
+        .map { if (it is NeedsYouEntry.Agent && it.asks.any(passedUpFrom::withholds)) it.copy(asks = it.asks.map(Interaction::withoutWords)) else it }
     val askingKeys = asking.mapTo(HashSet()) { it.key }
     // a passed-up card a task's or an Agent's row already asks is not listed again
     val inRows = asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as? NeedsYouEntry.Agent)?.asks.orEmpty() }.mapTo(HashSet()) { it.id }

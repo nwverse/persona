@@ -100,6 +100,7 @@ class ChatDataRepositories internal constructor(
             }
         }
     }
+    init { preferences?.let { mine -> scope.launch { mine.askUntilAnswered(connection) } } }
     val interactions = HubInteractionCenter(transport, connection, scope, snapshots, sessions.sessions)
     /** Null until this phone has read what it kept of it. */
     private val orcaOnly = MutableStateFlow(OrcaOnly().takeUnless { bots })

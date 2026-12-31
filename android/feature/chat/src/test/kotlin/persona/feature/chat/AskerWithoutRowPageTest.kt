@@ -43,6 +43,7 @@ import persona.core.contracts.SessionsListEvent
 import persona.core.contracts.api.ChatSnapshot
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.TasksApi
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.tasks.TasksStore
@@ -94,6 +95,11 @@ class AskerWithoutRowPageTest {
     private var dock = "closed"
     private val docks = CopyOnWriteArrayList<String>()
     private var there by mutableStateOf(true)
+    private var allRequests by mutableStateOf(listOf(card))
+    /** What the page has from the phone's own memory; the hub's list and mutes of this run are [listed] and [mutes]. */
+    private var sessionList by mutableStateOf(sessions)
+    private var listed: MutableSharedFlow<List<Session>>? = null
+    private val mutes = MutableStateFlow<HubPreferenceSet?>(null)
 
     @After fun stop() { waits = false; scope.cancel(); server.shutdown() }
 
@@ -111,13 +117,13 @@ class AskerWithoutRowPageTest {
             override val events = this@AskerWithoutRowPageTest.events
             override fun reconnect() = Unit
             override fun send(message: JsonObject): Boolean = error("must not send")
-        }, scope)
+        }, scope, listed = listed, mutes = mutes.takeIf { listed != null })
         val main = SessionKey("hub", "main")
         rule.setContent {
             if (there) {
                 page = rememberChatPageRequests(key = main, chrome = ChatChromeBindings(mainConversation = "main", tasks = store),
                     renderStyle = ChatRenderStyle.Assistant, composerService = null, snapshot = ChatSnapshot(items = emptyList(), loading = false),
-                    sessionList = sessions, machines = emptyList(), allRequests = listOf(card), allMessages = emptyList(), session = sessions.first())
+                    sessionList = sessionList, machines = emptyList(), allRequests = allRequests, allMessages = emptyList(), session = sessions.first())
                 // as ChatScreen reads and drives it
                 stack = rememberChatPageDecisionBundle(main, page.decisions, LocalContext.current.applicationContext)
                 val index = stack.state.selected(stack.ids)
@@ -209,6 +215,40 @@ class AskerWithoutRowPageTest {
         state.value = ConnectionState.Connecting; rule.waitForIdle(); state.value = ConnectionState.Online
         until { cards.isEmpty() }
         assertEquals(emptyList<String>(), docks)
+    }
+
+    /** A cold start with the rows of the last run, in which the session was still visible. The hub's answer takes its time. */
+    @Test fun aKeptVisibleRowNeitherShowsTheQuestionNorOpensTheStackNorCountsAsShown() {
+        waits = true
+        listed = MutableSharedFlow(replay = 1)
+        sessionList = sessions + Session("box", "h", title = "SECRET", status = "idle", state = "idle")
+        open()
+        assertEquals("closed" to listOf("(c1)"), dock to cards)
+        waits = false; row = ""
+        hint()
+        assertEquals("an empty answer settles nothing", "closed" to listOf("(c1)"), dock to cards)
+        // hidden elsewhere: the hub's list is without it, and its own row says so
+        rule.runOnIdle { sessionList = sessions; listed!!.tryEmit(sessions); mutes.value = HubPreferenceSet() }
+        row = hidden; hint(names = true)
+        until { cards.isEmpty() }
+        assertEquals("it never opened", emptyList<String>(), docks)
+        // and once it is shown again it still has its one opening
+        row = plain; hint(names = true)
+        until { dock == "open c1" }
+        assertEquals(listOf("open c1"), docks)
+    }
+
+    @Test fun anOrdinaryKeptRowOpensTheStackOnceTheHubHasGivenItsList() {
+        waits = true
+        listed = MutableSharedFlow(replay = 1)
+        sessionList = sessions + Session("box", "h", status = "idle", state = "idle")
+        open()
+        assertEquals("closed" to listOf("(c1)"), dock to cards)
+        rule.runOnIdle { listed!!.tryEmit(sessionList) }; Thread.sleep(200); rule.waitForIdle()
+        assertEquals("it can still be muted", "closed" to listOf("(c1)"), dock to cards)
+        rule.runOnIdle { mutes.value = HubPreferenceSet() }
+        until { dock == "open c1" }
+        assertEquals(listOf("open c1") to listOf("c1"), docks to cards)
     }
 
     @Test fun whatWasWrittenOutlastsTheCard() {

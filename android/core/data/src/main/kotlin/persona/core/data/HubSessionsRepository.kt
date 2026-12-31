@@ -86,6 +86,12 @@ class HubSessionsRepository(
     /** [sessions] from the kept list on: what changes in it afterwards is the hub's word, not this phone's memory. */
     val sinceRestored: Flow<List<Session>> = flow { restored.await(); emitAll(sessions) }
 
+    /**
+     * [sessions] from the hub's first list of this run on. The kept list is an earlier run's, and nothing in it says what the
+     * owner has hidden since. The list is there before it counts as loaded, so no kept row is ever among these.
+     */
+    val given: Flow<List<Session>> = flow { listStatus.first { it.loaded }; emitAll(sessions) }
+
     private suspend fun persist() {
         snapshots.save("machines", mutableMachines.value)
         // A cache is a first-paint hint, not a row checkpoint or a complete verified baseline. Keep folded rows' parents
@@ -146,6 +152,9 @@ class HubSessionsRepository(
                                 }
                                 verifiedLists.value = VerifiedSessionLists()
                                 mutableListStatus.update { SessionListStatus(filter = it.filter) }
+                                invalidations.trySend(ListInvalidation(""))
+                            } else if (mutableListStatus.value.run { failed && !loaded }) {
+                                // A connection that is back at once stays online all the while: only this says that the first list can be read now.
                                 invalidations.trySend(ListInvalidation(""))
                             } else if (hasSpaceOrder && !hadSpaceOrder && (mode == Mode.Paged || mode == Mode.Complete)) {
                                 invalidations.trySend(ListInvalidation(checkpoint.orEmpty(), spaceOrder = true))

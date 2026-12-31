@@ -18,15 +18,21 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,6 +75,7 @@ import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.FeedPageReader
 import persona.core.contracts.api.HubConnection
+import persona.core.contracts.api.HubPreferenceSet
 import persona.core.contracts.api.LauncherRetryUnsupportedException
 import persona.core.contracts.api.PhoneQuickResults
 import persona.core.contracts.api.RepositoryCatalog
@@ -86,6 +93,7 @@ import persona.core.contracts.api.TodoReportContent
 import persona.core.contracts.api.TodoSendReceiptSource
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.TasksApi
+import persona.core.domain.sort.AgentPreferences
 import persona.core.contracts.generated.ConversationTray
 import persona.core.contracts.generated.OwnerAsk
 import persona.core.contracts.generated.TodoCounts
@@ -213,6 +221,10 @@ class TasksStore(
     private val sessions: StateFlow<List<Session>>? = null,
     /** Which sessions keep their cards out of the main chat, over a restart; null: only for as long as this store lives. */
     askerCache: AskerCache? = null,
+    /** The rows of the hub's list from its first answer of this run on; null: the pages' rows are its word themselves ([hearsList]). */
+    listed: Flow<List<Session>>? = null,
+    /** The mutes from the hub's first answer of this run on, null before; null: there are none but the pages'. */
+    mutes: Flow<HubPreferenceSet?>? = null,
 ) : TodoDecisionsSource, TodoImagesSource, TodoRepositoriesSource, TodoSendReceiptSource {
     override val todoAnswerDeliveries: StateFlow<Map<String, TodoAnswerDeliveryRecord>> =
         answerDeliveryTracker.todoAnswerDeliveries
@@ -253,13 +265,23 @@ class TasksStore(
     private var reloadImmediate = false
     private var reloadSettleWake: CompletableDeferred<Unit>? = null
     private val askerBook = AskerBook(askerCache, scope)
-    /** What is known of the sessions read here, by their hub's own ids ([passedUpFrom]); null until what was kept of it is read. */
-    val askers: StateFlow<Map<SessionKey, Asker>?> = askerBook.known
+    /** Whether [askers] has what the hub's list says, so that the rows of a page need not be taken for it. */
+    val hearsList: Boolean = listed != null
+    /**
+     * What is known of the hub's sessions, by its own ids ([passedUpFrom]): of one that was read by itself what that row said, else what
+     * the hub's list says in this run, else what was kept of an earlier one. Null until the last has been read.
+     */
+    val askers: StateFlow<Map<SessionKey, Asker>?> = if (listed == null && mutes == null) askerBook.known else combine(
+        askerBook.known, listed?.map { rows -> rows.associate { it.key to Asker.of(it) } }?.onStart { emit(emptyMap()) }?.distinctUntilChanged() ?: flowOf(emptyMap()),
+        mutes?.map { given -> given?.let { AgentPreferences(it.spaces, it.sessions, it.allowed) } } ?: flowOf(AgentPreferences()),
+    ) { read, rows, given ->
+        read?.let { (it.filterValues { known -> !known.current } + rows + it.filterValues(Asker::current)).mapValues { (key, known) -> known.mutedBy(key, given) } }
+    }.stateIn(scope, SharingStarted.Eagerly, null)
     private val agentLookup = TaskAgentLookup(api, scope, askerBook)
     val agentSessions = agentLookup.sessions
     val agentLookupFailures = agentLookup.failures
-    /** The bound agents that were put away for good; [agentsOf] calls no other one without a row ended. */
-    val archivedAgents = agentLookup.archived
+    /** The bound agents nothing says a word of: [agentsOf] calls them unknown, and any other one without a row ended. */
+    val unconfirmedAgents = agentLookup.unconfirmed
     /** The hub's session list changed, or (true) the connection came back: what [follow] reads may have too. */
     private val sessionHints = MutableSharedFlow<Boolean>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
@@ -2195,7 +2217,7 @@ class TasksStore(
 
     /** Whether [key] is a bound agent the hub should have a row of, and none could be read: it may be at work or over. */
     private fun isUnconfirmed(key: SessionKey): Boolean =
-        agentLookup.unconfirmed(key) && features?.value.let { it.isNullOrEmpty() || "sessions_lookup" in it }
+        key in agentLookup.unconfirmed.value && features?.value.let { it.isNullOrEmpty() || "sessions_lookup" in it }
 
     /** Resolves currently loaded [Session] snapshots keyed by [SessionKey] (merging [sessions] with [agentSessions]
      *  by higher rev, without synthesizing offline placeholders for unloaded sessions). */

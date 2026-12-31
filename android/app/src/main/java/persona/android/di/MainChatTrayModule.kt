@@ -79,7 +79,7 @@ internal class StoreMainChatTray(
         // Their rows are read for as long as the tray is; what is known of them outlasts a read that gives none.
         val known = combine(tasks.askers, askers.flatMapLatest(tasks::follow).onStart { emit(emptyMap()) }) { it, _ -> it }
         combine(lists, inbox.drafts(bindings.scope.path), restored, mutes, known) { base, drafts, restoredMap, muted, rows ->
-            base.copy(inboxDrafts = drafts, restored = restoredMap, mutes = muted, askers = rows)
+            base.copy(inboxDrafts = drafts, restored = restoredMap, mutes = muted, askers = rows, rowsDecide = !tasks.hearsList)
         }
     }.distinctUntilChanged().stateIn(scope, SharingStarted.Eagerly, null)
 

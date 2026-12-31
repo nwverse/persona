@@ -15,6 +15,7 @@ import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
@@ -55,9 +56,11 @@ import persona.core.contracts.api.TasksApi
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.AgentPreferences
+import persona.core.domain.tasks.Asker
 import persona.core.domain.tasks.TasksStore
 import persona.core.domain.tasks.passedUpAskers
 import persona.core.domain.tasks.passedUpFrom
+import persona.core.domain.tasks.trayRequests
 
 /** What is drawn while nothing says whether a card belongs in the main chat, and of a task whose Agent's row is lost (#51926). */
 @RunWith(AndroidJUnit4::class)
@@ -101,13 +104,11 @@ class WithheldCardUiTest {
                 }
             }
         }
-        rule.onNodeWithText("Another conversation").assertIsDisplayed()
+        rule.onNodeWithText("Another conversation", substring = true).assertIsDisplayed()
         for (words in listOf("Which seeds should I order?", "Quiet garden", "Only the owner knows.")) rule.onAllNodesWithText(words, substring = true).assertCountEquals(0)
         shoot("stack")
-        rule.onNodeWithTag("to-decide-withheld-open").performClick()
+        rule.onNodeWithContentDescription("Expand").performClick()
         rule.onAllNodesWithText("Which seeds should I order?").onFirst().assertIsDisplayed()
-        rule.runOnIdle { opened = emptySet() }
-        rule.onNodeWithText("Collapse").performClick()
         rule.onNodeWithTag("to-decide-withheld").assertDoesNotExist()
     }
 
@@ -162,6 +163,37 @@ class WithheldCardUiTest {
         rule.onNodeWithTag("assistant-decision-up").performClick()
         assertEquals("the way to it is its own", SessionKey("box", "helper") to "up", reviewed?.let { it.sessionKey to it.id })
         assertFalse(reviewed.toString().contains("seeds"))
+    }
+
+    /** An Agent that asks by itself, with the row an earlier run kept: neither its name nor its request, and nothing to approve unseen. */
+    @Test fun aKeptRowOffersNoApproval() {
+        val solo = Session("box", "solo", title = "Quiet garden", state = "needs_you", status = "blocked", manager = "assistant")
+        val permission = Interaction("own", "box", "solo", sessionTitle = "Quiet garden", kind = "permission", toolName = "Bash", summary = "rm -r seeds", createdAt = "2026-11-10T08:00:00Z")
+        val main = SessionKey("hub", "main")
+        var heard by mutableStateOf(emptyMap<SessionKey, Asker>())
+        val state = AssistantTrayState().apply { expanded = AssistantTray.NeedsYou }
+        val host = AssistantTaskHost(host().tasks, "main", listOf(solo), { "Computer" }, {}, {}, {}, sheet = mutableStateOf(null))
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background)) {
+                    val from = passedUpFrom(emptySet(), listOf(solo), main, AgentPreferences(), heard, rowsDecide = false)
+                    AssistantTrays(host, state, trayRequests(main, listOf(permission), listOf(solo), emptySet(), "assistant", "assistant", passedUpFrom = from), emptyList(), { 600.dp },
+                        busy = false, enabled = true, onApprove = { error("never unseen") }, onReview = {}, onSend = {}, passedUpFrom = from)
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Another conversation").assertIsDisplayed()
+        rule.onNodeWithText("Review").assertIsDisplayed()
+        for (words in listOf("Approve", "Quiet garden", "seeds")) rule.onAllNodesWithText(words, substring = true).assertCountEquals(0)
+        shoot("agent")
+        rule.runOnIdle { heard = mapOf(solo.key to Asker.of(solo)) }
+        rule.waitForIdle()
+        rule.onNodeWithText("Quiet garden").assertIsDisplayed()
+        rule.onNodeWithText("Approve").assertIsDisplayed()
+        rule.runOnIdle { heard = mapOf(solo.key to Asker(hidden = true, current = false)) }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("Another conversation").assertCountEquals(0)
     }
 
     @Test fun aTaskWhoseAgentHasNoRowIsNotCalledStopped() {

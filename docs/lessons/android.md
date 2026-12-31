@@ -1519,6 +1519,12 @@ lifts it, and let time, silence and an older answer lift nothing. What is not kn
 and can be opened, but says nothing and opens nothing by itself. Hiding every card without a row would lose the ordinary ones.
 Asking again needs a bound that does not depend on being right: 1, 2, 4, ... hints apart costs a deleted session a handful of reads.
 
+A row can also be there and be out of date (#52029). After a restart the list and the mutes come from the last run, in which the session was still
+visible, and a flag like `loaded` beside them can be seen before the list it is about: collectors run apart. Take what lets a card in from
+the source itself, after its first answer of this run (`HubSessionsRepository.given`, `HubPreferencesRepository.mutesGiven`), and let what was
+kept only keep one out. A connection that is lost and back within its grace stays `Online` throughout, so a first read that failed was not
+tried again; only the new hello tells.
+
 ## A click is not always a touch (#50669)
 
 Holding back early touches on a question card's Skip (#36795) left the other way in open: `ACTION_CLICK` from an accessibility service
