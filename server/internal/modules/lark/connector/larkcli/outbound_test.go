@@ -3159,3 +3159,343 @@ func TestVerifiedInboxChatExchange(t *testing.T) {
 		t.Fatal("sender discovery sent a message")
 	}
 }
+
+func TestDirectChatPeerNameHelpers(t *testing.T) {
+	const (
+		chatID  = "oc_example_p2p"
+		ownerID = "ou_example_owner"
+		peerID  = "ou_example_peer"
+		botID   = "ou_example_bot"
+	)
+	owner := adapter.ChatMember{OpenID: ownerID, Name: "Example Owner"}
+	peer := adapter.ChatMember{OpenID: peerID, Name: "Example Peer"}
+	bot := adapter.ChatMember{OpenID: botID, AppID: "cli_example", Name: "Example Bot", IsBot: true}
+
+	t.Run("directChatPeerNameForOwner", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			members adapter.ChatMembers
+			ownerID string
+			want    string
+		}{
+			{
+				name:    "colleague 1:1 DM",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, peer}},
+				ownerID: ownerID,
+				want:    "Example Peer",
+			},
+			{
+				name:    "user to bot 1:1 DM",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner}, Bots: []adapter.ChatMember{bot}},
+				ownerID: ownerID,
+				want:    "Example Bot",
+			},
+			{
+				name:    "owner self-chat",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner}},
+				ownerID: ownerID,
+				want:    "Example Owner",
+			},
+			{
+				name:    "incomplete roster fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, peer}, Incomplete: true},
+				ownerID: ownerID,
+				want:    "",
+			},
+			{
+				name:    "missing owner open_id fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, peer}},
+				ownerID: "",
+				want:    "",
+			},
+			{
+				name:    "owner absent from roster fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{peer}},
+				ownerID: ownerID,
+				want:    "",
+			},
+			{
+				name:    "more than one peer fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, peer, {OpenID: "ou_example_third", Name: "Third"}}},
+				ownerID: ownerID,
+				want:    "",
+			},
+			{
+				name:    "chat id mismatch fails closed",
+				members: adapter.ChatMembers{ChatID: "oc_other_chat", Users: []adapter.ChatMember{owner, peer}},
+				ownerID: ownerID,
+				want:    "",
+			},
+			{
+				name:    "raw open_id or chat_id as peer name fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, {OpenID: peerID, Name: peerID}}},
+				ownerID: ownerID,
+				want:    "",
+			},
+			{
+				name:    "raw app_id as bot peer name fails closed",
+				members: adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner}, Bots: []adapter.ChatMember{{OpenID: botID, AppID: "cli_example", Name: "cli_example", IsBot: true}}},
+				ownerID: ownerID,
+				want:    "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := directChatPeerNameForOwner(tc.members, tc.ownerID, chatID); got != tc.want {
+					t.Fatalf("directChatPeerNameForOwner() = %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("directChatPeerNameForBot", func(t *testing.T) {
+		if got := directChatPeerNameForBot(adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner}, Bots: []adapter.ChatMember{bot}}, "cli_example", chatID); got != "Example Owner" {
+			t.Fatalf("matching bot dm = %q, want Example Owner", got)
+		}
+		if got := directChatPeerNameForBot(adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner}, Bots: []adapter.ChatMember{bot}}, "cli_other", chatID); got != "" {
+			t.Fatalf("mismatched app id = %q, want empty", got)
+		}
+		if got := directChatPeerNameForBot(adapter.ChatMembers{ChatID: chatID, Users: []adapter.ChatMember{owner, peer}, Bots: []adapter.ChatMember{bot}}, "cli_example", chatID); got != "" {
+			t.Fatalf("multi-user roster = %q, want empty", got)
+		}
+	})
+}
+
+func writeFakeUnnamedDMOutboundCLI(t *testing.T, logPath string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "fake-lark-unnamed-dm.sh")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + logPath + `"
+if [ "${1:-}" = "--profile" ]; then
+  shift 2
+fi
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  case "${LARKCLI_DM_AUTH:-with_members}" in
+    no_members_scope)
+      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user"]}}}'
+      ;;
+    *)
+      printf '%s\n' '{"appId":"cli_example","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_example_owner","userName":"Example Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:read","im:message:readonly","im:message","im:message.send_as_user"]}}}'
+      ;;
+  esac
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
+  chat=""
+  ident=""
+  prev=""
+  for arg in "$@"; do
+    case "$arg" in
+      --chat-id=*) chat="${arg#--chat-id=}" ;;
+    esac
+    if [ "$prev" = "--chat-id" ]; then chat="$arg"; fi
+    if [ "$prev" = "--as" ]; then ident="$arg"; fi
+    prev="$arg"
+  done
+  case "$ident:$chat" in
+    bot:oc_example_bot_dm|user:oc_example_bot_dm|:oc_example_bot_dm)
+      printf '%s\n' '{"ok":true,"data":{"chat_mode":"p2p","i18n_names":{"en_us":"","ja_jp":"","zh_cn":""}}}'
+      ;;
+    bot:*)
+      printf '%s\n' '{"code":230002,"msg":"Bot not in the chat"}' >&2
+      exit 1
+      ;;
+    *)
+      printf '%s\n' '{"ok":true,"data":{"chat_mode":"p2p","i18n_names":{"en_us":"","ja_jp":"","zh_cn":""}}}'
+      ;;
+  esac
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "+chat-members-list" ]; then
+  chat=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--chat-id" ]; then chat="$arg"; fi
+    prev="$arg"
+  done
+  case "${LARKCLI_DM_MEMBERS_MODE:-ok}" in
+    error)
+      printf '%s\n' '{"error":{"type":"permission","subtype":"missing_scope","message":"missing im:chat.members:read"}}' >&2
+      exit 1
+      ;;
+    incomplete)
+      printf '{"ok":true,"data":{"chat_id":"%s","users":[{"member_id":"ou_example_owner","name":"Example Owner"},{"member_id":"ou_example_peer","name":"Example Peer"}],"bots":[],"has_more":true}}\n' "$chat"
+      exit 0
+      ;;
+  esac
+  case "$chat" in
+    oc_example_peer_dm)
+      printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_peer_dm","users":[{"member_id":"ou_example_peer","name":"Example Peer"},{"member_id":"ou_example_owner","name":"Example Owner"}],"bots":[],"user_total":0,"bot_total":0,"has_more":false,"truncations":[]}}'
+      ;;
+    oc_example_other_bot_dm)
+      printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_other_bot_dm","users":[{"member_id":"ou_example_owner","name":"Example Owner"}],"bots":[{"app_id":"cli_other_bot","member_id":"ou_other_bot","name":"Example Helper Bot"}],"user_total":0,"bot_total":0,"has_more":false,"truncations":[]}}'
+      ;;
+    oc_example_self_dm)
+      printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_self_dm","users":[{"member_id":"ou_example_owner","name":"Example Owner"}],"bots":[],"user_total":0,"bot_total":0,"has_more":false,"truncations":[]}}'
+      ;;
+    oc_example_bot_dm)
+      printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_example_bot_dm","users":[{"member_id":"ou_example_owner","name":"Example Owner"}],"bots":[{"app_id":"cli_example","member_id":"ou_example_bot","name":"Example Bot"}],"user_total":0,"bot_total":0,"has_more":false,"truncations":[]}}'
+      ;;
+    *)
+      printf '{"ok":true,"data":{"chat_id":"%s","users":[],"bots":[],"has_more":false}}\n' "$chat"
+      ;;
+  esac
+  exit 0
+fi
+printf '%s\n' '{"ok":true,"data":{}}'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+func TestLarkCLIOutboundPrepareUnnamedDirectChatPeerNameFallback(t *testing.T) {
+	requirePOSIXThreadTest(t)
+	enCtx := i18n.With(context.Background(), i18n.En)
+	zhCtx := i18n.With(context.Background(), i18n.ZhHans)
+
+	t.Run("colleague DM resolves peer name from user member list and caches result", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "dm-peer.log")
+		bin := writeFakeUnnamedDMOutboundCLI(t, logPath)
+		c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+
+		res, err := c.PrepareOutbound(zhCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_peer_dm", Text: "hello",
+		})
+		if err != nil || !res.Supported || len(res.Options) != 2 {
+			t.Fatalf("colleague dm prepare = %+v, err=%v", res, err)
+		}
+		if botOpt := res.Options[0]; !botOpt.Disabled || botOpt.ChatScope != connectorwire.OutboundChatScopeOwnerDM ||
+			botOpt.ResolvedName != "Example Peer" || botOpt.Detail != "你 ↔ Example Peer 1:1 私聊" {
+			t.Fatalf("bot option = %+v", botOpt)
+		}
+		if userOpt := res.Options[1]; userOpt.Disabled || userOpt.ChatScope != connectorwire.OutboundChatScopeOwnerDM ||
+			userOpt.ResolvedName != "Example Peer" || userOpt.Detail != "你 ↔ Example Peer 1:1 私聊" {
+			t.Fatalf("user option = %+v", userOpt)
+		}
+		if _, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_peer_dm", Text: "hello again",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := countCLILogLines(t, logPath, "+chat-members-list"); got != 1 {
+			t.Fatalf("expected 1 cached +chat-members-list call, got %d", got)
+		}
+	})
+
+	t.Run("other bot DM and self-chat resolve peer names", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "dm-other-bot-self.log")
+		bin := writeFakeUnnamedDMOutboundCLI(t, logPath)
+		c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+
+		botPeerRes, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_other_bot_dm", Text: "hello",
+		})
+		if err != nil || len(botPeerRes.Options) != 2 || botPeerRes.Options[1].Disabled ||
+			botPeerRes.Options[1].ResolvedName != "Example Helper Bot" ||
+			botPeerRes.Options[1].Detail != "1:1 direct chat with Example Helper Bot" {
+			t.Fatalf("other bot dm prepare = %+v, err=%v", botPeerRes, err)
+		}
+
+		selfRes, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_self_dm", Text: "note",
+		})
+		if err != nil || len(selfRes.Options) != 2 || selfRes.Options[1].Disabled ||
+			selfRes.Options[1].ResolvedName != "Example Owner" ||
+			selfRes.Options[1].Detail != "1:1 direct chat with Example Owner" {
+			t.Fatalf("self dm prepare = %+v, err=%v", selfRes, err)
+		}
+	})
+
+	t.Run("bot DM resolves distinct bot and owner peer names", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "dm-bot.log")
+		bin := writeFakeUnnamedDMOutboundCLI(t, logPath)
+		c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+
+		res, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_bot_dm", Text: "hello",
+		})
+		if err != nil || len(res.Options) != 2 {
+			t.Fatalf("bot dm prepare = %+v, err=%v", res, err)
+		}
+		if botOpt := res.Options[0]; botOpt.Disabled || botOpt.ChatScope != connectorwire.OutboundChatScopeBotDM ||
+			botOpt.ResolvedName != "Example Owner" || botOpt.Detail != "Bot 1:1 chat with Example Owner (not your direct chat)" {
+			t.Fatalf("bot dm bot option = %+v", botOpt)
+		}
+		if userOpt := res.Options[1]; userOpt.Disabled || userOpt.ChatScope != connectorwire.OutboundChatScopeOwnerDM ||
+			userOpt.ResolvedName != "Example Bot" || userOpt.Detail != "1:1 direct chat with Example Bot" {
+			t.Fatalf("bot dm user option = %+v", userOpt)
+		}
+	})
+
+	t.Run("skips member list when scope missing, inbox cached, or direct chats excluded", func(t *testing.T) {
+		logNoScope := filepath.Join(t.TempDir(), "dm-no-scope.log")
+		binNoScope := writeFakeUnnamedDMOutboundCLI(t, logNoScope)
+		t.Setenv("LARKCLI_DM_AUTH", "no_members_scope")
+		cNoScope := connectorWithRunner(adapter.New(adapter.Config{Bin: binNoScope, Profile: "example", Timeout: 5 * time.Second}))
+		resNoScope, err := cNoScope.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_peer_dm", Text: "hello",
+		})
+		if err != nil || len(resNoScope.Options) != 2 || resNoScope.Options[1].Disabled || resNoScope.Options[1].ResolvedName != "" {
+			t.Fatalf("no-scope prepare = %+v, err=%v", resNoScope, err)
+		}
+		if got := countCLILogLines(t, logNoScope, "+chat-members-list"); got != 0 {
+			t.Fatalf("expected 0 +chat-members-list calls without scope, got %d", got)
+		}
+
+		t.Setenv("LARKCLI_DM_AUTH", "with_members")
+		logCached := filepath.Join(t.TempDir(), "dm-cached.log")
+		binCached := writeFakeUnnamedDMOutboundCLI(t, logCached)
+		cCached := connectorWithRunner(adapter.New(adapter.Config{Bin: binCached, Profile: "example", Timeout: 5 * time.Second}))
+		collecting(t, cCached, map[string]connectorwire.InboxThing{
+			"larkcli:chat:oc_example_peer_dm": {Kind: "dm", Title: "Cached Peer"},
+		})
+		resCached, err := cCached.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_peer_dm", Text: "hello",
+		})
+		if err != nil || len(resCached.Options) != 2 || resCached.Options[1].ResolvedName != "Cached Peer" {
+			t.Fatalf("cached prepare = %+v, err=%v", resCached, err)
+		}
+		if got := countCLILogLines(t, logCached, "+chat-members-list"); got != 0 {
+			t.Fatalf("expected 0 +chat-members-list calls when inbox title cached, got %d", got)
+		}
+
+		logExcluded := filepath.Join(t.TempDir(), "dm-excluded.log")
+		binExcluded := writeFakeUnnamedDMOutboundCLI(t, logExcluded)
+		cExcluded := connectorWithRunner(adapter.New(adapter.Config{Bin: binExcluded, Profile: "example", Timeout: 5 * time.Second}))
+		if err := cExcluded.SetManagedInboxVisibility(nil, true); err != nil {
+			t.Fatal(err)
+		}
+		resExcluded, err := cExcluded.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+			Channel: "lark", Target: "oc_example_peer_dm", Text: "hello",
+		})
+		if err != nil || len(resExcluded.Options) == 0 {
+			t.Fatalf("excluded prepare = %+v, err=%v", resExcluded, err)
+		}
+		for _, opt := range resExcluded.Options {
+			if !opt.Disabled || opt.ResolvedName != "" || opt.Detail != "" {
+				t.Fatalf("excluded option leaked metadata: %+v", opt)
+			}
+		}
+		if got := countCLILogLines(t, logExcluded, "+chat-members-list"); got != 0 {
+			t.Fatalf("expected 0 +chat-members-list calls when direct chats excluded, got %d", got)
+		}
+	})
+
+	t.Run("member list error or incomplete roster degrades gracefully", func(t *testing.T) {
+		for _, mode := range []string{"error", "incomplete"} {
+			t.Setenv("LARKCLI_DM_MEMBERS_MODE", mode)
+			logPath := filepath.Join(t.TempDir(), "dm-"+mode+".log")
+			bin := writeFakeUnnamedDMOutboundCLI(t, logPath)
+			c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+			res, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+				Channel: "lark", Target: "oc_example_peer_dm", Text: "hello",
+			})
+			if err != nil || len(res.Options) != 2 || res.Options[1].Disabled || res.Options[1].ResolvedName != "" {
+				t.Fatalf("mode=%s prepare = %+v, err=%v", mode, res, err)
+			}
+		}
+	})
+}
