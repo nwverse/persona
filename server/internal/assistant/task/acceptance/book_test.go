@@ -1,6 +1,7 @@
 package acceptance
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -600,9 +601,9 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 	errStale := errors.New("stale")
 	errReleased := errors.New("released")
 
-	mkBlocked := func(probeMid, probeSid string, probeLinkedAt, tempLinkedAt time.Time) Ask {
+	mkBlocked := func(probeMid, probeSid, linkSid string, probeLinkedAt, tempLinkedAt time.Time) Ask {
 		a := decision(asked)
-		a.MachineID, a.SessionID = probeMid, probeSid
+		a.MachineID, a.SessionID = probeMid, cmp.Or(linkSid, probeSid)
 		a.AcceptedAt = answered
 		a.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery:          "blocked",
@@ -611,13 +612,14 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 			DecisionAskedAt:   asked,
 			ProbeMachine:      probeMid,
 			ProbeSession:      probeSid,
+			ProbeLinkSession:  linkSid,
 			ProbeLinkedAt:     probeLinkedAt,
 			TemporaryLinkedAt: tempLinkedAt,
 		}
 		return a
 	}
 
-	a := mkBlocked("box", "s1", time.Time{}, time.Time{})
+	a := mkBlocked("box", "s1", "", time.Time{}, time.Time{})
 	for _, tc := range []struct {
 		name         string
 		ask          Ask
@@ -628,6 +630,10 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 	}{
 		{"active_target_retryable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}}, true, false, nil},
 		{"active_target_with_new_helper_still_waits", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
+		{"alias_target_recorded_link_active_with_helper_stays_open", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, true, false, nil},
+		{"alias_target_recorded_link_released_and_continuation_clears", mkBlocked("box", "current", "old", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
+		{"alias_target_preupgrade_unique_alias_active_with_helper_stays_open", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "helper", LinkedAt: contAt}}, true, false, nil},
+		{"alias_target_ambiguous_aliases_do_not_relax_guard", mkBlocked("box", "current", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "old1", Aliases: []string{"current"}, LinkedAt: base}, {MachineID: "box", SessionID: "old2", Aliases: []string{"current"}, LinkedAt: base}}, true, true, errReleased},
 		{"released_after_answer_no_continuation", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}}, true, true, errReleased},
 		{"hard_unlinked_explicit_target_guards_resend", a, []AgentLink{{MachineID: "box", SessionID: "h1", LinkedAt: base}}, true, true, errReleased},
 		{"released_before_answer_no_continuation_resumable", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}}, true, false, nil},
@@ -635,10 +641,10 @@ func TestBlockedContinuationAndReplayGuard(t *testing.T) {
 		{"released_before_answer_then_continuation_clears", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relBefore}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, false, errStale},
 		{"failed_start_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, StartError: "spawn failed"}}, true, true, errReleased},
 		{"rolled_back_continuation_does_not_clear", a, []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt, ReleasedAt: &contAt}}, true, true, errReleased},
-		{"agy_same_pane_new_generation_clears", mkBlocked("box", "agy-w1-p1", base, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, true, errStale},
-		{"agy_temporary_relink_stays_active", mkBlocked("box", "agy-w1-p1", base, contAt), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, true, false, nil},
-		{"unrecorded_target_all_pre_answer_released_plus_continuation", mkBlocked("", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
-		{"unrecorded_target_pre_answer_active_stays_open", mkBlocked("", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
+		{"agy_same_pane_new_generation_clears", mkBlocked("box", "agy-w1-p1", "", base, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, false, true, errStale},
+		{"agy_temporary_relink_stays_active", mkBlocked("box", "agy-w1-p1", "", base, contAt), []AgentLink{{MachineID: "box", SessionID: "agy-w1-p1", LinkedAt: contAt}}, true, false, nil},
+		{"unrecorded_target_all_pre_answer_released_plus_continuation", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base, ReleasedAt: &relAfter}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, false, true, errStale},
+		{"unrecorded_target_pre_answer_active_stays_open", mkBlocked("", "", "", time.Time{}, time.Time{}), []AgentLink{{MachineID: "box", SessionID: "s1", LinkedAt: base}, {MachineID: "box", SessionID: "s2", LinkedAt: contAt}}, true, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			task := NewTask(nil, nil, "").WithAgents(tc.agents)
@@ -667,16 +673,23 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		explicitTarget := rapid.Bool().Draw(rt, "explicitTarget")
 		boundAGY := explicitTarget && rapid.Bool().Draw(rt, "boundAGY")
+		aliased := explicitTarget && !boundAGY && rapid.Bool().Draw(rt, "aliased")
+		recordedLink := aliased && rapid.Bool().Draw(rt, "recordedLink")
 		tempRelink := boundAGY && rapid.Bool().Draw(rt, "tempRelink")
 
-		targetMid, targetSid := "", ""
+		targetMid, targetSid, probeSid, linkSid := "", "", "", ""
 		var probeLinkedAt, tempLinkedAt time.Time
 		if explicitTarget {
 			targetMid = "box"
-			targetSid = "s1"
+			targetSid, probeSid = "s1", "s1"
 			if boundAGY {
-				targetSid = "agy-w1-p1"
+				targetSid, probeSid = "agy-w1-p1", "agy-w1-p1"
 				probeLinkedAt = base
+			} else if aliased {
+				probeSid = "current"
+				if recordedLink {
+					linkSid = "s1"
+				}
 			}
 		}
 
@@ -705,8 +718,12 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 			if tempRelink && sid == targetSid && relAt == nil && disAt == nil {
 				tempLinkedAt = linkedAt
 			}
+			var aliases []string
+			if aliased && !recordedLink && sid == "s1" && rapid.Bool().Draw(rt, "hasAlias") {
+				aliases = []string{"current"}
+			}
 			agents = append(agents, AgentLink{
-				MachineID: "box", SessionID: sid, LinkedAt: linkedAt,
+				MachineID: "box", SessionID: sid, Aliases: aliases, LinkedAt: linkedAt,
 				ReleasedAt: relAt, DismissedAt: disAt, StartError: startErr,
 			})
 		}
@@ -715,7 +732,8 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 		ask.MachineID, ask.SessionID, ask.AcceptedAt = targetMid, targetSid, answered
 		ask.Answer = &agentdelivery.DecisionAnswerReceipt{
 			Delivery: "blocked", Choice: "A", Answer: "A", DecisionAskedAt: asked,
-			ProbeMachine: targetMid, ProbeSession: targetSid, ProbeLinkedAt: probeLinkedAt, TemporaryLinkedAt: tempLinkedAt,
+			ProbeMachine: targetMid, ProbeSession: probeSid, ProbeLinkSession: linkSid,
+			ProbeLinkedAt: probeLinkedAt, TemporaryLinkedAt: tempLinkedAt,
 		}
 		task := NewTask(nil, nil, "").WithAgents(agents)
 
@@ -744,18 +762,18 @@ func TestRapidBlockedContinuationAndReplayGuard(t *testing.T) {
 			rt.Fatalf("BlockedSubmitErr(completed)=%v, want %v", got, replayErr)
 		}
 		// Invariant 5: Active matching target always keeps BlockedWaits=true and BlockedTargetReleased=false.
-		for _, ag := range agents {
-			if ag.ReleasedAt != nil || ag.DismissedAt != nil {
-				continue
+		if explicitTarget {
+			if idx, ok := ask.blockedTargetLink(task, targetMid, cmp.Or(linkSid, probeSid)); ok {
+				ag := agents[idx]
+				if ag.ReleasedAt == nil && ag.DismissedAt == nil && ask.matchesTargetLink(ag.LinkedAt) && (!waits || released || replayErr != nil) {
+					rt.Fatalf("active matching target %+v blocked retry: waits=%v released=%v err=%v", ag, waits, released, replayErr)
+				}
 			}
-			activeMatch := false
-			if explicitTarget {
-				activeMatch = ag.MachineID == targetMid && ag.SessionID == targetSid && ask.matchesTargetLink(ag.LinkedAt)
-			} else {
-				activeMatch = !ag.LinkedAt.After(answered)
-			}
-			if activeMatch && (!waits || released || replayErr != nil) {
-				rt.Fatalf("active matching target %+v blocked retry: waits=%v released=%v err=%v", ag, waits, released, replayErr)
+		} else {
+			for _, ag := range agents {
+				if ag.ReleasedAt == nil && ag.DismissedAt == nil && !ag.LinkedAt.After(answered) && (!waits || released || replayErr != nil) {
+					rt.Fatalf("active pre-answer target %+v blocked retry: waits=%v released=%v err=%v", ag, waits, released, replayErr)
+				}
 			}
 		}
 	})

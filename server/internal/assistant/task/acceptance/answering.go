@@ -15,6 +15,15 @@ import (
 // ErrRoundOver says that the round named is not the one that waits: it was answered, ended or asked anew.
 var ErrRoundOver = i18n.ErrEnglish("assistant-tasks.ask_stale")
 
+type roundOverMessage struct{ msg error }
+
+func (e roundOverMessage) Error() string     { return e.msg.Error() }
+func (e roundOverMessage) Unwrap() error     { return e.msg }
+func (e roundOverMessage) Is(err error) bool { return err == ErrRoundOver }
+
+// RoundOverAs wraps msg so it preserves msg's localized text while still matching ErrRoundOver.
+func RoundOverAs(msg error) error { return roundOverMessage{msg: msg} }
+
 var errFeedbackRoundChanged = errors.New("the verification round changed; the feedback was not sent")
 
 // ---- passing a round, or taking its recommendation ----
@@ -421,12 +430,12 @@ func (b *Book) StoredDecisionAnswer(id, asked, layout string, recordedErr func(*
 }
 
 // BlockedDecisionAnswer returns task's blocked decision round if it still waits under the latest task facts.
-func (b *Book) BlockedDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*Ask, error) {
+func (b *Book) BlockedDecisionAnswer(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*Ask, error) {
 	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
 	if err != nil || a == nil || !a.Blocked() {
 		return nil, err
 	}
-	t, ok, err := load()
+	t, ok, err := load(a)
 	if err != nil {
 		return nil, ErrStore
 	}
@@ -437,7 +446,7 @@ func (b *Book) BlockedDecisionAnswer(id, asked, layout string, recordedErr func(
 }
 
 // BlockedDecisionReceipt returns the receipt of task's blocked decision round if it still waits.
-func (b *Book) BlockedDecisionReceipt(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*agentdelivery.DecisionAnswerReceipt, error) {
+func (b *Book) BlockedDecisionReceipt(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*agentdelivery.DecisionAnswerReceipt, error) {
 	a, err := b.BlockedDecisionAnswer(id, asked, layout, recordedErr, load)
 	if err != nil || a == nil {
 		return nil, err
@@ -446,12 +455,12 @@ func (b *Book) BlockedDecisionReceipt(id, asked, layout string, recordedErr func
 }
 
 // ReplayDecisionAsk loads task's stored decision answer and rejects blocked rounds that no longer wait.
-func (b *Book) ReplayDecisionAsk(id, asked, layout string, recordedErr func(*Ask) error, load func() (Task, bool, error)) (*Ask, bool, error) {
+func (b *Book) ReplayDecisionAsk(id, asked, layout string, recordedErr func(*Ask) error, load func(*Ask) (Task, bool, error)) (*Ask, bool, error) {
 	a, err := b.StoredDecisionAnswer(id, asked, layout, recordedErr)
 	if err != nil || a == nil {
 		return nil, a != nil, err
 	}
-	t, ok, err := load()
+	t, ok, err := load(a)
 	if err != nil {
 		return nil, true, err
 	}

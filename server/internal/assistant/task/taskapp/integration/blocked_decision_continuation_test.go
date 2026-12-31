@@ -251,14 +251,152 @@ func TestBlockedDecisionClearedOnContinuationSession(t *testing.T) {
 		}
 		routeCode, routeBody := resumeHTTPJSON(t, reloaded3, http.MethodPost, "/api/v1/assistant/conversations/main0001/route",
 			map[string]any{"todo_id": env.todoID, "text": "Compact", "asked_at": env.askedAt})
-		if routeCode != http.StatusConflict {
-			t.Fatalf("conversation route after continuation = %d %s, want 409", routeCode, routeBody)
+		var routeResp struct {
+			Code      string          `json:"code"`
+			Delivered string          `json:"delivered"`
+			Todo      *blockedTodoRow `json:"todo"`
+		}
+		if err := json.Unmarshal(routeBody, &routeResp); err != nil || routeCode != http.StatusConflict ||
+			routeResp.Code != "ask_stale" || routeResp.Delivered != "none" ||
+			routeResp.Todo == nil || routeResp.Todo.ID != env.todoID || routeResp.Todo.Ask != nil {
+			t.Fatalf("conversation route after continuation = %d %s, want 409 ask_stale with refreshed todo without ask", routeCode, routeBody)
 		}
 		env.hub.mu.Lock()
 		sends, starts := len(env.hub.sends), len(env.hub.starts)
 		env.hub.mu.Unlock()
 		if sends != 0 || starts != 0 {
 			t.Fatalf("unexpected RPCs: sends=%d starts=%d", sends, starts)
+		}
+	})
+
+	t.Run("AliasTargetActiveAllowsResendAndHelperDoesNotClear", func(t *testing.T) {
+		env := setupDecisionReplyImageEnv(t)
+		// Node now advertises primary session "wrk_current" with alias "wrk00001" (the linked task member).
+		aliasedSess := proto.Session{
+			SessionID: "wrk_current", MachineID: "box", Agent: "claude", Launcher: "claude",
+			Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle,
+			UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true},
+		}
+		aliasedSess.SetAliases([]string{env.session})
+		env.hub.setSessions("box",
+			aliasedSess,
+			proto.Session{
+				SessionID: "wrk_helper", MachineID: "box", Agent: "claude", Launcher: "claude",
+				Cwd: "/code/app", Status: proto.StatusWorking, State: proto.StateWorking,
+				UpdatedAt: time.Now().UTC(), Capabilities: &proto.SessionCapabilities{Send: true},
+			},
+		)
+		env.hub.mu.Lock()
+		env.hub.refuseSend = &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}
+		env.hub.mu.Unlock()
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusLocked {
+			t.Fatalf("blocked alias answer = %d %s, want 423", code, body)
+		}
+		// Linking a new helper must NOT clear the blocked card while aliased target "old" is still active.
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/wrk_helper", nil); code != http.StatusOK {
+			t.Fatalf("link helper: %d %s", code, body)
+		}
+		if row := fetchBlockedTodoRow(t, env.svc, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("aliased active target cleared prematurely after adding helper: %+v", row)
+		}
+		// Also verify pre-upgrade receipt (missing probe_link_session) stays open and retryable via unique live alias.
+		rawAcc, ok := env.store.Raw("assistant.acceptance")
+		if !ok {
+			t.Fatal("missing assistant.acceptance")
+		}
+		var rawMap map[string]map[string]any
+		if err := json.Unmarshal(rawAcc, &rawMap); err != nil {
+			t.Fatal(err)
+		}
+		ans, _ := rawMap[env.todoID]["answer_receipt"].(map[string]any)
+		if ans == nil || ans["probe_session"] != "wrk_current" || ans["probe_link_session"] != env.session {
+			t.Fatalf("unexpected recorded probe fields: %+v", ans)
+		}
+		delete(ans, "probe_link_session")
+		if err := env.store.PutSetting(t.Context(), "assistant.acceptance", rawMap); err != nil {
+			t.Fatal(err)
+		}
+		reloaded := newService(assistant.Options{Hub: env.hub, Store: func() assistant.Store { return env.store }, Logf: t.Logf})
+		t.Cleanup(reloaded.Close)
+		if row := fetchBlockedTodoRow(t, reloaded, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("pre-upgrade alias receipt cleared prematurely: %+v", row)
+		}
+		env.hub.mu.Lock()
+		env.hub.refuseSend = nil
+		env.hub.sends = nil
+		env.hub.mu.Unlock()
+		if code, resp := resumeHTTPJSON(t, reloaded, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusOK {
+			t.Fatalf("resend to active aliased target failed: %d %s", code, resp)
+		}
+		env.hub.mu.Lock()
+		sends := len(env.hub.sends)
+		env.hub.mu.Unlock()
+		if sends != 1 {
+			t.Fatalf("expected 1 send to active aliased target, got %d", sends)
+		}
+	})
+
+	t.Run("HistoricalHelperRefreshDoesNotClearButRelinkAfterReleaseDoes", func(t *testing.T) {
+		env := setupDecisionReplyImageEnv(t)
+		const helperID = "wrk_hist_helper"
+		now := time.Now().UTC()
+		env.hub.setSessions("box",
+			proto.Session{SessionID: env.session, MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now, Capabilities: &proto.SessionCapabilities{Send: true}},
+			proto.Session{SessionID: helperID, MachineID: "box", Agent: "claude", Launcher: "claude", Cwd: "/code/app", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now.Add(-time.Minute), Capabilities: &proto.SessionCapabilities{Send: true}},
+		)
+		// Link historical helper H BEFORE the owner answers.
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("link pre-answer helper H: %d %s", code, body)
+		}
+		env.hub.mu.Lock()
+		env.hub.refuseSend = &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}
+		env.hub.mu.Unlock()
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPost,
+			"/api/v1/todos/"+env.todoID+"/asks/"+url.PathEscape(env.askID)+"/answer",
+			map[string]any{"option": "Compact"}); code != http.StatusLocked {
+			t.Fatalf("blocked answer = %d %s, want 423", code, body)
+		}
+		rawAcc, ok := env.store.Raw("assistant.acceptance")
+		if !ok {
+			t.Fatal("missing assistant.acceptance")
+		}
+		var saved map[string]struct {
+			Answer struct {
+				ProbeSession string `json:"probe_session"`
+			} `json:"answer_receipt"`
+		}
+		if err := json.Unmarshal(rawAcc, &saved); err != nil || saved[env.todoID].Answer.ProbeSession != env.session {
+			t.Fatalf("expected target A (%s) to be blocked target, got %+v (err=%v)", env.session, saved[env.todoID], err)
+		}
+		// Release target A, then repeatedly refresh active historical helper H.
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodDelete, "/api/v1/todos/"+env.todoID+"/agents/box/"+env.session, nil); code != http.StatusOK {
+			t.Fatalf("release A: %d %s", code, body)
+		}
+		if code, body := resumeHTTPJSON(t, env.svc, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("refresh active helper H: %d %s", code, body)
+		}
+		// Must stay open both in-memory and after reloading from store.
+		if row := fetchBlockedTodoRow(t, env.svc, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("refreshing pre-answer active helper H cleared blocked card in memory: %+v", row)
+		}
+		reloaded := newService(assistant.Options{Hub: env.hub, Store: func() assistant.Store { return env.store }, Logf: t.Logf})
+		t.Cleanup(reloaded.Close)
+		if row := fetchBlockedTodoRow(t, reloaded, env.todoID); row.Ask == nil || row.Ask.Delivery != "blocked" {
+			t.Fatalf("refreshing pre-answer active helper H cleared blocked card after reload: %+v", row)
+		}
+		// Contrast: releasing H and genuinely relinking it after release DOES advance LinkedAt and clear the card.
+		if code, body := resumeHTTPJSON(t, reloaded, http.MethodDelete, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("release H: %d %s", code, body)
+		}
+		if code, body := resumeHTTPJSON(t, reloaded, http.MethodPut, "/api/v1/todos/"+env.todoID+"/agents/box/"+helperID, nil); code != http.StatusOK {
+			t.Fatalf("relink H after release: %d %s", code, body)
+		}
+		if row := fetchBlockedTodoRow(t, reloaded, env.todoID); row.Ask != nil {
+			t.Fatalf("genuine relink after release did not clear blocked card: %+v", row)
 		}
 	})
 

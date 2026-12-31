@@ -17,6 +17,20 @@ import (
 )
 
 type decisionLinkKey struct{}
+type decisionLinkSessionKey struct{}
+
+// WithDecisionLinkSession records the task-member session address bound to a non-AGY alias delivery.
+func WithDecisionLinkSession(ctx context.Context, session string) context.Context {
+	if session == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, decisionLinkSessionKey{}, session)
+}
+
+func decisionLinkSession(ctx context.Context) string {
+	s, _ := ctx.Value(decisionLinkSessionKey{}).(string)
+	return s
+}
 
 type decisionLink struct {
 	linkedAt          time.Time

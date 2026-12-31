@@ -14,12 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // AgentLink is the membership timeline of one Agent linked to a to-do, as acceptance rules read it.
 type AgentLink struct {
 	MachineID   string
 	SessionID   string
+	Aliases     []string
 	LinkedAt    time.Time
 	ReleasedAt  *time.Time
 	DismissedAt *time.Time
@@ -62,6 +64,54 @@ func WithAgentLinks[T any](t Task, agents []T, extract func(T) AgentLink) Task {
 	return t
 }
 
+// WithSessionAliases attaches unique machine-known session aliases to each matching AgentLink on machine
+// so pre-upgrade receipts recording an alias primary ID still resolve their exact bound member row.
+func (t Task) WithSessionAliases(machine string, sessions []proto.Session) Task {
+	if machine == "" || len(t.agents) == 0 || len(sessions) == 0 {
+		return t
+	}
+	out := slices.Clone(t.agents)
+	changed := false
+	for i := range out {
+		if out[i].MachineID != machine || out[i].SessionID == "" {
+			continue
+		}
+		match := -1
+		ambiguous := false
+		for j := range sessions {
+			if proto.SessionNamesID(sessions[j], out[i].SessionID) {
+				if match >= 0 {
+					ambiguous = true
+					break
+				}
+				match = j
+			}
+		}
+		if match < 0 || ambiguous {
+			continue
+		}
+		row := sessions[match]
+		aliases := slices.Clone(out[i].Aliases)
+		add := func(id string) {
+			if id != "" && id != out[i].SessionID && !slices.Contains(aliases, id) {
+				aliases = append(aliases, id)
+			}
+		}
+		add(row.SessionID)
+		for _, alias := range row.Aliases() {
+			add(alias)
+		}
+		if len(aliases) != len(out[i].Aliases) {
+			out[i].Aliases = aliases
+			changed = true
+		}
+	}
+	if changed {
+		t.agents = out
+	}
+	return t
+}
+
 // Reviewed is t with what its supervision says: the review state; when its latest review did not accept the work (zero:
 // it did, or there is none); whether an old owner-priority park is still on top of its reviews; whether its decision is
 // back with its supervisor; and whether the owner is still to verify it, their recorded Pass included.
@@ -91,12 +141,42 @@ func (a *Ask) PendingFeedback() *acceptfeedback.Round {
 // Blocked: the recorded answer was refused by the Agent's computer before anything was typed (#25490).
 func (a *Ask) Blocked() bool { return a.Answer != nil && a.Answer.Delivery == "blocked" }
 
+// NeedsAliasLookup reports the target machine when a blocked receipt predates ProbeLinkSession
+// and may need unique live session alias resolution to locate its bound member row.
+func (a *Ask) NeedsAliasLookup() (string, bool) {
+	if !a.Blocked() || a.Answer.ProbeMachine == "" || a.Answer.ProbeSession == "" || a.Answer.ProbeLinkSession != "" {
+		return "", false
+	}
+	return a.Answer.ProbeMachine, true
+}
+
+// WithLiveAliases enriches t with unique machine-known session aliases only when a needs alias lookup.
+func WithLiveAliases(t Task, a *Ask, list func(string) ([]proto.Session, error)) Task {
+	if mid, ok := a.NeedsAliasLookup(); ok {
+		if sessions, err := list(mid); err == nil {
+			return t.WithSessionAliases(mid, sessions)
+		}
+	}
+	return t
+}
+
+// DecisionOutcome returns the recorded answer's transport outcome, or empty when no receipt exists.
+func (a *Ask) DecisionOutcome() (string, error, bool) {
+	if a == nil || a.Answer == nil {
+		return "", nil, false
+	}
+	delivery, err := a.Answer.Outcome()
+	return delivery, err, true
+}
+
 func (a *Ask) blockedTarget() (machine, session string) {
 	if a == nil {
 		return "", ""
 	}
-	if a.Answer != nil && a.Answer.ProbeMachine != "" && a.Answer.ProbeSession != "" {
-		return a.Answer.ProbeMachine, a.Answer.ProbeSession
+	if a.Answer != nil && a.Answer.ProbeMachine != "" {
+		if sid := cmp.Or(a.Answer.ProbeLinkSession, a.Answer.ProbeSession); sid != "" {
+			return a.Answer.ProbeMachine, sid
+		}
 	}
 	if a.Answer != nil && a.Answer.SourceMachine != "" && a.Answer.SourceSession != "" {
 		return a.Answer.SourceMachine, a.Answer.SourceSession
@@ -114,14 +194,38 @@ func (a *Ask) matchesTargetLink(linkedAt time.Time) bool {
 	return a.Answer.MatchesLink(linkedAt)
 }
 
+func (a *Ask) blockedTargetLink(t Task, mid, sid string) (int, bool) {
+	exact := -1
+	for i, ag := range t.agents {
+		if ag.MachineID != mid || ag.SessionID != sid {
+			continue
+		}
+		if ag.ReleasedAt == nil && ag.DismissedAt == nil && a.matchesTargetLink(ag.LinkedAt) {
+			return i, true
+		}
+		if exact < 0 {
+			exact = i
+		}
+	}
+	if exact >= 0 {
+		return exact, true
+	}
+	alias := -1
+	for i, ag := range t.agents {
+		if ag.MachineID == mid && slices.Contains(ag.Aliases, sid) {
+			if alias >= 0 {
+				return -1, false // ambiguous alias mapping never relaxes target matching
+			}
+			alias = i
+		}
+	}
+	return alias, alias >= 0
+}
+
 func (a *Ask) blockedTargetActive(t Task, mid, sid string, answerAt time.Time) bool {
 	if mid != "" && sid != "" {
-		for _, ag := range t.agents {
-			if ag.ReleasedAt == nil && ag.DismissedAt == nil && ag.MachineID == mid && ag.SessionID == sid && a.matchesTargetLink(ag.LinkedAt) {
-				return true
-			}
-		}
-		return false
+		idx, ok := a.blockedTargetLink(t, mid, sid)
+		return ok && t.agents[idx].ReleasedAt == nil && t.agents[idx].DismissedAt == nil && a.matchesTargetLink(t.agents[idx].LinkedAt)
 	}
 	for _, ag := range t.agents {
 		if ag.ReleasedAt == nil && ag.DismissedAt == nil && !ag.LinkedAt.After(answerAt) {
@@ -146,11 +250,15 @@ func (a *Ask) BlockedSupersededByContinuation(t Task) bool {
 	if a.blockedTargetActive(t, mid, sid, answerAt) {
 		return false
 	}
-	for _, ag := range t.agents {
+	targetIdx, hasTarget := -1, false
+	if mid != "" && sid != "" {
+		targetIdx, hasTarget = a.blockedTargetLink(t, mid, sid)
+	}
+	for i, ag := range t.agents {
 		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.StartError != "" {
 			continue
 		}
-		if ag.LinkedAt.After(answerAt) && !(mid != "" && ag.MachineID == mid && ag.SessionID == sid && a.matchesTargetLink(ag.LinkedAt)) {
+		if ag.LinkedAt.After(answerAt) && !(hasTarget && i == targetIdx && a.matchesTargetLink(ag.LinkedAt)) {
 			return true
 		}
 	}
@@ -170,8 +278,9 @@ func (a *Ask) BlockedTargetReleased(t Task) bool {
 		return false
 	}
 	if mid != "" && sid != "" {
-		for _, ag := range t.agents {
-			if ag.MachineID == mid && ag.SessionID == sid && ag.DismissedAt == nil && ag.ReleasedAt != nil && !answerAt.IsZero() && ag.ReleasedAt.Before(answerAt) {
+		if idx, ok := a.blockedTargetLink(t, mid, sid); ok {
+			ag := t.agents[idx]
+			if ag.DismissedAt == nil && ag.ReleasedAt != nil && !answerAt.IsZero() && ag.ReleasedAt.Before(answerAt) {
 				return false
 			}
 		}

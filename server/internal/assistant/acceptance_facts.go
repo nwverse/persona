@@ -1,12 +1,14 @@
 package assistant
 
 import (
+	"context"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // acceptanceHost is the service as the acceptance book asks for it.
@@ -46,4 +48,8 @@ func taskFacts(t Todo) acceptance.Task {
 		t.Agents, func(a TodoAgent) acceptance.AgentLink {
 			return acceptance.AgentLink{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt, ReleasedAt: a.ReleasedAt, DismissedAt: a.DismissedAt, StartError: a.StartError}
 		})
+}
+
+func askTaskFacts(ctx context.Context, s *Service, t Todo, a *acceptance.Ask) acceptance.Task {
+	return acceptance.WithLiveAliases(taskFacts(t), a, func(m string) ([]proto.Session, error) { return s.sessions(ctx, m) })
 }

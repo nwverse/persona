@@ -34,13 +34,13 @@ func errAnswerRecorded(a *acceptance.Ask) error { return errRecordedChoice(a.Ans
 func errRecordedChoice(choice string) error {
 	return answerRecorded{i18n.Err("assistant-reports.answer_recorded", i18n.Args{"answer": clip(oneLine(choice), 80)})}
 }
-func taskFactsLoader(ctx context.Context, s *Service, id string) func() (acceptance.Task, bool, error) {
-	return func() (acceptance.Task, bool, error) {
+func taskFactsLoader(ctx context.Context, s *Service, id string) func(*acceptance.Ask) (acceptance.Task, bool, error) {
+	return func(a *acceptance.Ask) (acceptance.Task, bool, error) {
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return acceptance.Task{}, false, err
 		}
 		t, ok := s.todoNow(id)
-		return taskFacts(t), ok, nil
+		return askTaskFacts(ctx, s, t, a), ok, nil
 	}
 }
 func (s *Service) blockedDecisionAnswer(ctx context.Context, id, asked string) (*acceptance.Ask, error) {
@@ -59,11 +59,8 @@ func decisionReceiptKey(askedAt time.Time) string {
 	return agentdelivery.ReceiptKey(askedAt, timeKeyLayout)
 }
 func decisionAnswerResult(a *acceptance.Ask) acceptResult {
-	if a == nil || a.Answer == nil {
-		return acceptResult{}
-	}
-	delivery, err := a.Answer.Outcome()
-	return acceptResult{taken: true, delivery: delivery, undelivered: err}
+	delivery, err, ok := a.DecisionOutcome()
+	return acceptResult{taken: ok, delivery: delivery, undelivered: err}
 }
 func (s *Service) storedDecisionAnswer(_ context.Context, id, asked string) (*acceptance.Ask, error) {
 	return s.accept.StoredDecisionAnswer(id, asked, timeKeyLayout, errAnswerRecorded)
@@ -423,7 +420,7 @@ func (o decisionAskOps) Reason(ctx context.Context, err error) string {
 // Restarts and explicit retries use the same receipt and echo policy.
 func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acceptance.Ask) (acceptResult, error) {
 	t, ok := s.todoNow(id)
-	if err := a.BlockedReplayErr(taskFacts(t), ok, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); err != nil {
+	if err := a.BlockedReplayErr(askTaskFacts(ctx, s, t, a), ok, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); err != nil {
 		return acceptResult{}, err
 	}
 	r := *a.Answer
@@ -518,7 +515,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask,
 			return acceptResult{}, acceptance.ErrStore
 		}
 	}
-	guard := func(cur Todo) bool { return a.BlockedGuard(taskFacts(cur)) }
+	guard := func(cur Todo) bool { return a.BlockedGuard(askTaskFacts(ctx, s, cur, a)) }
 	relay := ""
 	if r.Answer != "" {
 		relay = routedRelay
@@ -565,7 +562,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptance.Ask,
 		},
 		func() acceptResult { return decisionAnswerResult(a) })
 	if tNow, ok := s.todoNow(t.ID); a.Blocked() {
-		if berr := a.BlockedSubmitErr(taskFacts(tNow), ok, err, hasEarly, db.ErrTodoCompleted, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); berr != nil {
+		if berr := a.BlockedSubmitErr(askTaskFacts(ctx, s, tNow, a), ok, err, hasEarly, db.ErrTodoCompleted, acceptance.ErrRoundOver, agentUnavailable("assistant-tasks.route_agents_stopped")); berr != nil {
 			return acceptResult{}, berr
 		}
 	}

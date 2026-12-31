@@ -149,7 +149,11 @@ func (m *LinkRows) linkLocked(todoID, mid, sid, title, cwd, agent, startError, s
 		return a.TodoID == todoID && a.MachineID == mid && a.SessionID == sid
 	})
 	if idx >= 0 {
-		m.agents[idx].LinkedAt = linkedAt
+		keepLinkedAt := m.agents[idx].ReleasedAt == nil && m.agents[idx].DismissedAt == nil &&
+			(m.agents[idx].StartError == "" || startError != "")
+		if !keepLinkedAt {
+			m.agents[idx].LinkedAt = linkedAt
+		}
 		m.agents[idx].ReleasedAt = nil
 		m.agents[idx].DismissedAt = nil
 		m.agents[idx].Source = source

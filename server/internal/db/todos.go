@@ -2325,11 +2325,16 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 			}
 		}
 
-		// Upsert link on target todo. Clears dismissed_at and sets source/via.
+		// Upsert link on target todo. Clears dismissed_at and sets source/via; preserves linked_at when refreshing an already-active healthy link.
 		_, err = tx.Exec(ctx, `INSERT INTO todo_agents (todo_id, machine_id, session_id, linked_at, released_at, title, cwd, agent, start_error, source, via, dismissed_at)
 			VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8, $9, $10, NULL)
 			ON CONFLICT (todo_id, machine_id, session_id) DO UPDATE SET
-				linked_at = $4,
+				linked_at = CASE
+					WHEN todo_agents.released_at IS NULL AND todo_agents.dismissed_at IS NULL
+						AND (todo_agents.start_error = '' OR $8 != '')
+					THEN todo_agents.linked_at
+					ELSE $4
+				END,
 				released_at = NULL,
 				dismissed_at = NULL,
 				source = $9,
