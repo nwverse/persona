@@ -859,6 +859,9 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 		return n.sendCursorInput(ctx, target, cursorH, id, cwd, rl, text, images, mode, effort, execution, isMain, callerModeExplicit, origin, originKnown, selected)
 	}
 	onRuntime, runs := n.assistantRuntimeRoute(id, rl, strictRuntime)
+	if expected, ok := ctx.Value(workspaceRuntimeKey{}).(*runtimeConn); ok && onRuntime != expected {
+		return "", errors.New("workspace runtime changed")
+	}
 	if nodekit.VisitorBinding(ctx) != "" && !n.runtimeSupportsGuest(onRuntime) || nodekit.VisitorRuntime(ctx) != "" && (onRuntime == nil || id != "") {
 		return "", nodekit.ErrVisitorMismatch
 	}
