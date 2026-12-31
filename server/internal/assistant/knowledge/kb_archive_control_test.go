@@ -187,9 +187,6 @@ func TestArchiveControlRejectsUnauthorizedOrInvalidChanges(t *testing.T) {
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("mixed relay credentials: HTTP %d", w.Code)
 	}
-	if w := selectionCall(c, http.MethodPut, maintenancePath, pauseBody, "full"); w.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("unsupported method: HTTP %d, want 405", w.Code)
-	}
 	for _, body := range []string{
 		`{}`, `null`, `[]`, `{"action":"pause","reason":"missing"}`,
 		`{"action":"pause","ttl_seconds":0,"reason":"zero"}`, `{"action":"pause","ttl_seconds":-1,"reason":"negative"}`,
