@@ -2,6 +2,7 @@ package todolist
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -11,29 +12,39 @@ import (
 
 type slowVersionStore struct {
 	version string
-	delay   time.Duration
+	rounds  int
 	calls   atomic.Int64
+	sink    atomic.Uint64
 }
 
 func (s *slowVersionStore) TodoListSourceVersion(context.Context) (string, error) {
 	s.calls.Add(1)
-	if s.delay > 0 {
-		time.Sleep(s.delay)
+	if s.rounds > 0 {
+		s.sink.Add(spinHashWork(s.rounds))
 	}
 	return s.version, nil
+}
+
+func spinHashWork(rounds int) uint64 {
+	var buf [32]byte
+	for i := range rounds {
+		buf[0] = byte(i)
+		buf = sha256.Sum256(buf[:])
+	}
+	return uint64(buf[0])
 }
 
 // BenchmarkProjectionConcurrentReadHit measures concurrent warm cache hits under a realistic
 // source-version check latency. Popping the kept entry before running validation forces sibling
 // readers to miss the cache and execute redundant builds.
 func BenchmarkProjectionConcurrentReadHit(b *testing.B) {
-	store := &slowVersionStore{version: "100", delay: 200 * time.Microsecond}
+	store := &slowVersionStore{version: "100", rounds: 200}
 	src := NewSource(store, false, time.Now, func() Version { return NewVersion(10, 2, 5, "") })
 	var cache Projection[string]
 	var builds atomic.Int64
 	build := func(ctx context.Context) (string, error) {
 		builds.Add(1)
-		time.Sleep(500 * time.Microsecond)
+		store.sink.Add(spinHashWork(500))
 		return "projected-snapshot", nil
 	}
 	if _, err := cache.Read(context.Background(), src, "open", build); err != nil {
@@ -60,7 +71,7 @@ func BenchmarkProjectionConcurrentReadHit(b *testing.B) {
 // BenchmarkSourceServeConcurrentWarm304 measures concurrent conditional 304 reads against
 // FlightCache. Holding the per-key exclusive flight slot across validation serializes readers.
 func BenchmarkSourceServeConcurrentWarm304(b *testing.B) {
-	store := &slowVersionStore{version: "100", delay: 200 * time.Microsecond}
+	store := &slowVersionStore{version: "100", rounds: 200}
 	src := NewSource(store, false, time.Now, func() Version { return NewVersion(10, 2, 5, "") })
 	var fc FlightCache[string]
 	var builds atomic.Int64
