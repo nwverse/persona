@@ -18,6 +18,13 @@ https://github.com/user-attachments/assets/1c16db32-72e3-4d74-8cbf-1976d27b0b78
 
 [HD video and subtitles](https://github.com/nwverse/persona/releases/tag/promo-v1) · [Persona Extensions video tour](https://github.com/nwverse/persona-extensions#video-tour) · Some screens show an earlier version.
 
+<details>
+<summary>Preview the iPhone app</summary>
+
+![Persona’s Inbox and a plan awaiting approval on iPhone](site/public/img/recording-en.webp)
+
+</details>
+
 ## Features
 
 - **[Assistant](docs/assistant/assistant.md)** can plan a trip or draft a reply.
