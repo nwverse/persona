@@ -225,14 +225,15 @@ func TestOwnerRestatementRequiresEveryMatchingTombstone(t *testing.T) {
 func TestOwnerRestatementOverlayAndDrainUseSameID(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
-	markedAt := h.markWrong(true)
-	newID := store.RestatementID(h.oldID, markedAt, string(entry.Action))
+	h.markWrong(true)
+	newID := "i-overlay-released"
 	in := &entry.Entry{
 		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Text: h.quote,
 		Status: entry.Candidate, Evidence: []entry.Evidence{
 			ownerEvidence("chats/persona-main", "2026-12-02", 2, h.quote+" latest", entry.WhoSelf),
 		},
 	}
+	entry.SetOwnerRelease(in, h.markAt.Add(time.Hour).Format(time.RFC3339Nano), "2026-12-02")
 	if _, _, err := h.st.LiveDelta().Append(store.LiveDeltaEvent{
 		Kind: store.LiveDeltaFastObserve, At: h.markAt.Add(time.Hour).Format(time.RFC3339),
 		Day: "2026-12-02", Entry: in,
@@ -377,11 +378,10 @@ func TestOwnerRestatementRemarkSameDayUsesNewID(t *testing.T) {
 func TestOwnerRestatementPendingMarkVisibleBeforeAndAfterDrain(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
-	markedAt := h.markWrong(false)
-	newID := store.RestatementID(h.oldID, markedAt, string(entry.Action))
+	h.markWrong(false)
 	id := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
-	if id != newID {
-		t.Fatalf("pending-mark ID %q != %q", id, newID)
+	if id == "" || id == h.oldID {
+		t.Fatalf("pending-mark restatement ID=%q old=%q", id, h.oldID)
 	}
 	eff, _, _ := h.c.EffectiveState(h.st.S)
 	if eff.Entries[id] == nil || !eff.Entries[id].Live() {

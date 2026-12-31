@@ -284,7 +284,13 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	st.Lock()
 	eAfter := st.S.Entries[targetID]
 	appliedAt := st.S.AppliedLiveDelta[ev.EventID]
-	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
+	successorID := ""
+	for id, cand := range st.S.Entries {
+		if id != targetID && cand != nil && cand.Grain == entry.Action && norm.Q(cand.Text) == norm.Q(ruleText) {
+			successorID = id
+			break
+		}
+	}
 	successorAfter := st.S.Entries[successorID]
 	var oldEvidence, successorEvidence []entry.Evidence
 	if eAfter != nil {

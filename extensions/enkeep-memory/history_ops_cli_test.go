@@ -25,12 +25,13 @@ func TestHistoryLineageChecksCombinePersistedAndPending(t *testing.T) {
 	}
 	older := mkTS("2026-12-29T10:00:00Z")
 	newer := mkTS("2026-12-30T10:00:00Z")
-	newID := store.RestatementID(store.LineageStableKey(newer), newer.MarkedAt, string(entry.Action))
+	newID := "i-history-released"
 	e := &entry.Entry{
 		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Text: text,
 		Status: entry.Candidate, Origin: entry.Behavior, First: "2026-12-31", Last: "2026-12-31",
 		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/history-lineage", Day: "2026-12-31", N: 1, Who: entry.WhoSelf, Role: "user"}},
 	}
+	entry.SetOwnerRelease(e, "2026-12-31T00:00:00Z", "2026-12-31")
 	st, err := store.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
