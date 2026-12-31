@@ -392,14 +392,66 @@ describe("sending from another page", () => {
     expect(fetcher.mock.calls.map(([, init]) => new Headers(init?.headers).get("X-Persona-Op-Id"))).toEqual([id, retried.id]);
   });
 
-  it("waits a send refused while compacting and sends it again by itself (#25317)", async () => {
+  it.each([["direct", false], ["saved", false], ["saved", true]] as const)("honors a %s compaction result with retryable=%s", async (source, retryable) => {
+    const refusal = { code: "compacting", delivered: "none", retryable };
+    const unknown = { code: "node_unreachable", delivered: "unknown", retryable: false };
     const fetcher = vi.fn()
-      .mockResolvedValueOnce(response({ code: "compacting", error: "对话仍在压缩中。", delivered: "none" }, 409))
+      .mockResolvedValueOnce(source === "direct" ? response(refusal, 409) : response(unknown, 502))
+      .mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "fixture" });
+    expect(await sent).toBe(false);
+    if (source === "saved") {
+      fetcher.mockResolvedValueOnce(response({
+        id, kind: "message", target: { path: "/api/v1/sessions/m/s/messages" }, state: "failed",
+        result: { status: 409, body: btoa(JSON.stringify(refusal)) },
+      }));
+      expect(await checkOutbox("m", "s", id)).toBe("not_applied");
+    }
+    const [waiting] = outbox()["m/s"];
+    expect(waiting).toMatchObject({ id, state: "failed", code: "compacting", inDoubt: false });
+    expect(waitsForCompaction(waiting)).toBe(retryable);
+    retryCompactionWaiters("m", "s");
+    await Promise.resolve();
+    const posts = fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+    if (retryable) {
+      await vi.waitFor(() => expect(outbox()["m/s"][0].state).toBe("sent"));
+      expect(posts).toHaveLength(2);
+      expect(posts[1][1].headers.get("X-Persona-Op-Id")).not.toBe(id);
+    } else {
+      expect(posts.map(([, init]) => init.headers.get("X-Persona-Op-Id"))).toEqual([id]);
+    }
+  });
+
+  it.each(["safeguards_refusal", "account_hold"])("keeps %s through a conflicting compaction receipt until model read", async (code) => {
+    const fetcher = vi.fn().mockResolvedValueOnce(response({ code, delivered: "unknown" }, 502))
+      .mockResolvedValue(response({ ok: true }));
+    vi.stubGlobal("fetch", fetcher);
+    const { id, sent } = queueToSession("m", "s", { text: "fixture" });
+    expect(await sent).toBe(false);
+    const receipt = { id, kind: "message", target: { path: "/api/v1/sessions/m/s/messages" } };
+    const body = btoa(JSON.stringify({ code: "compacting", delivered: "none" }));
+    fetcher.mockResolvedValueOnce(response({ ...receipt, state: "failed", result: { status: 409, body } }));
+    await checkOutbox("m", "s", id);
+    retryCompactionWaiters("m", "s");
+    await Promise.resolve();
+    const posts = fetcher.mock.calls.filter(([, init]) => init.method === "POST");
+    expect(posts.map(([, init]) => init.headers.get("X-Persona-Op-Id"))).toEqual([id]);
+    expect(outbox()["m/s"]).toMatchObject([{ id, text: "fixture", state: "failed", code, inDoubt: true }]);
+    fetcher.mockResolvedValueOnce(response({ ...receipt, state: "done", model_input: "read" }));
+    expect(await checkOutbox("m", "s", id)).toBe("applied");
+    expect(outbox()["m/s"]).toBeUndefined();
+  });
+
+  it.each([true, undefined])("waits and resends after compaction with retryable=%s (#25317)", async (retryable) => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: "compacting", error: "对话仍在压缩中。", delivered: "none", retryable }, 409))
       .mockResolvedValueOnce(response({ ok: true }));
     vi.stubGlobal("fetch", fetcher);
     expect(await sendToSession("m", "s", { text: "压缩时发的" })).toBe(false);
     const waiting = outbox()["m/s"][0];
     expect(waiting).toMatchObject({ state: "failed", code: "compacting" });
+    expect(waiting.autoRetryBlocked).toBeUndefined();
     expect(waitsForCompaction(waiting)).toBe(true);
     expect(waitsForCompaction({ ...waiting, code: "input_draft" })).toBe(false);
     expect(waitsForCompaction({ ...waiting, inDoubt: true })).toBe(false);
