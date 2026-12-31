@@ -102,7 +102,7 @@ func newNoticeTurn(t *testing.T, words string, vouched bool, tasks ...Task) (*Co
 	c := newServiceOnL4(t, newFakeHubL4().withMachine(), st)
 	c.host.(*hostL4).models = models.New(&tagsModelHost{&modelsTestHost{base: c.host.(*hostL4).FakeBase}})
 	pause := &tagsPauseHost{tagsTestHost: &tagsTestHost{c.host.(*hostL4)}}
-	turn := &ownerTurnHost{Host: pause, opened: true, sent: map[string]string{},
+	turn := &ownerTurnHost{hostDefaults: hostDefaults{Host: pause}, opened: true, sent: map[string]string{},
 		items: []proto.Item{{ID: "u1", Role: "user", Kind: proto.KindText, ClientMsgID: "c-owner", Text: words}}}
 	if vouched {
 		turn.sent["c-owner"] = words

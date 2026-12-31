@@ -18,7 +18,7 @@ import (
 //
 // The Host is embedded nil: a method no test here needs panics instead of answering a guess, and whoever moves the next
 // test adds it the way the root's Service answers it. The base is a platformtest.FakeBase.
-type serviceHostStub struct{ Host }
+type serviceHostStub struct{ hostDefaults }
 
 type serviceHost struct {
 	serviceHostStub

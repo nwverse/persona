@@ -21,7 +21,7 @@ func (c *Component) NoteRoundOverlap(ctx context.Context, machine, session strin
 		return
 	}
 	todo, ok := c.host.ScheduledTodo(todoID)
-	if !ok || todo.Origin == "" || todo.Origin == session {
+	if !ok || todo.Origin() == "" || todo.Origin() == session {
 		return
 	}
 	sc, err := c.LockedSchedule(ctx)
@@ -38,7 +38,7 @@ func (c *Component) NoteRoundOverlap(ctx context.Context, machine, session strin
 		if r.SessionID == session && !found {
 			current, found = r, true
 		}
-		if r.SessionID == todo.Origin {
+		if r.SessionID == todo.Origin() {
 			earlier = true
 		}
 	}
@@ -46,5 +46,5 @@ func (c *Component) NoteRoundOverlap(ctx context.Context, machine, session strin
 	if !found || !earlier || current.Status != RunOK {
 		return
 	}
-	c.UpdateRun(current, RunSkipped, i18n.Err("assistant-schedule.previous_round_task_running", i18n.Args{"title": todo.Title}).Error())
+	c.UpdateRun(current, RunSkipped, i18n.Err("assistant-schedule.previous_round_task_running", i18n.Args{"title": todo.Title()}).Error())
 }

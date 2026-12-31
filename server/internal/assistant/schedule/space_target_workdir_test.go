@@ -12,7 +12,7 @@ import (
 )
 
 type spaceCwdCheckHost struct {
-	Host
+	hostDefaults
 	denied  bool
 	err     error
 	machine string

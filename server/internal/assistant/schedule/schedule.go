@@ -3208,7 +3208,7 @@ func (c *Component) SkipRun(run ScheduleRun, why error) error {
 // caller left it empty, so a follow-up notice can attach to exactly this skipped run.
 func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
-	run.NotReady = errors.Is(why, errNotReady)
+	run.NotReady = errors.Is(why, ErrNotReady)
 	run.BusySkipped = errors.Is(why, ErrTaskBusy)
 	return c.RecordRun(run), why
 }

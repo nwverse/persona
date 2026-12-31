@@ -57,18 +57,6 @@ type Host interface {
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
 	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
 	DefaultPermissionMode(ctx context.Context) string
-	// DirectionClearInProgress is the logical-switch owner's fact that the conversation's context is being cleared.
-	DirectionClearInProgress(ctx context.Context, machine string, session string) bool
-	// RefusalStops is the relay owner's operation: the conversation's latest turn is a safety refusal; it also marks
-	// the refusal as told (the relay owner's side effect).
-	RefusalStops(ctx context.Context, machine string, session string) bool
-	// DispatchOverlapTodo classifies a task-plan refusal as a same-schedule round overlap, returning the covering
-	// to-do id (the dispatch owner recognizes its own error).
-	DispatchOverlapTodo(err error) (todoID string, ok bool)
-	// IsDirectionLeader is the direction owner's leadership fact for a session.
-	IsDirectionLeader(ctx context.Context, sessionID string) bool
-	// UnassignedDirectionTodos is the direction owner's list of to-dos its leader still has to hand out.
-	UnassignedDirectionTodos(ctx context.Context, lead string) string
 	// EnsureFanoutLoaded is Service.ensureFanoutLoaded (1 uses).
 	EnsureFanoutLoaded(ctx context.Context)
 	// ExitRedact is Service.exitRedact (4 uses).
@@ -101,14 +89,6 @@ type Host interface {
 	LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool)
 	// LoadWork is Service.loadWork (1 uses).
 	LoadWork(ctx context.Context) bool
-	// MachineFallbackConfig is the machine owner's fallback candidates and the offline threshold.
-	MachineFallbackConfig(ctx context.Context) (machines []string, threshold time.Duration)
-	// MachinePhysicallyOffline reports the physical link state used for failover (not the logical segment).
-	MachinePhysicallyOffline(ctx context.Context, machine string) bool
-	// MachinePhysicallyOnline reports whether a candidate's physical link is online or reachable.
-	MachinePhysicallyOnline(ctx context.Context, machine string) bool
-	// MachineOfflineSince is when the machine's node recovery ledger last saw it offline.
-	MachineOfflineSince(machine string) (time.Time, bool)
 	// ManagerOriginDecision is Service.managerOriginDecision (1 uses).
 	ManagerOriginDecision(ctx context.Context, machine string, session string, startOrigin string, newConversation bool) (string, bool)
 	// MissingAssistantMachine is Service.missingAssistantMachine (1 uses).
@@ -202,26 +182,59 @@ type Host interface {
 	// SettingCardWait is how long a settings card waits for the owner (settings_tool.go).
 	SettingCardWait() time.Duration
 
-	// ReadinessAssess is the readiness owner's assessment of what the main conversation can answer with.
-	ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness
-	// RoutinesWaiting sets (on) or clears (off) the readiness record's scheduled-routines-waiting mark. changed is
-	// true when the mark actually changed; for off, it is true when the mark was cleared (the first run that goes again).
-	RoutinesWaiting(ctx context.Context, on bool) (changed bool)
-	// MainConversationID is the settings' main conversation id.
-	MainConversationID(ctx context.Context) string
-	// SpaceRedacts reports whether the space's track policy redacts notice text.
-	SpaceRedacts(ctx context.Context, space string) bool
-	// AppendFeedNotice writes a conversation feed notice with text now (the shared assistantwire.FeedNotice shape).
-	AppendFeedNotice(ctx context.Context, conversation, text string) error
+	// Narrow collaborator ports for the judgments the scheduler owns; each is a separate owner's small interface.
+	ConversationWaits
+	DirectionSource
+	MachineFallback
+	ReadyGate
+	TodoBook
+}
 
-	// Scheduled to-do seam: the root still owns the to-do row/ledger (task/book is not yet the book owner). The
-	// schedule owns the evidence, open-state, supervision-permission and escalation rules; these are the narrow
-	// named operations over the root book. They switch to book.Book when that owner lands.
+// ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
+// run waits or was refused for same-round overlap.
+type ConversationWaits interface {
+	// DirectionClearInProgress is the logical-switch owner's fact that the conversation's context is being cleared.
+	DirectionClearInProgress(ctx context.Context, machine, session string) bool
+	// RefusalStops is the relay owner's operation: the latest turn is a safety refusal; it also marks the refusal told.
+	RefusalStops(ctx context.Context, machine, session string) bool
+	// DispatchOverlapTodo classifies a task-plan refusal as a same-schedule round overlap, returning the covering todo.
+	DispatchOverlapTodo(err error) (todoID string, ok bool)
+}
+
+// DirectionSource is the direction owner's leadership fact and unassigned-todo list.
+type DirectionSource interface {
+	IsDirectionLeader(ctx context.Context, sessionID string) bool
+	UnassignedDirectionTodos(ctx context.Context, lead string) string
+}
+
+// MachineFallback is the machine owner's fallback policy and physical link state.
+type MachineFallback interface {
+	MachineFallbackConfig(ctx context.Context) (machines []string, threshold time.Duration)
+	MachinePhysicallyOffline(ctx context.Context, machine string) bool
+	MachinePhysicallyOnline(ctx context.Context, machine string) bool
+	MachineOfflineSince(machine string) (time.Time, bool)
+}
+
+// ReadyGate is the readiness owner's assessment and the schedule-run waiting mark, plus the main-conversation facts
+// the recovery notice needs. The readiness record and its stored JSON shape stay with readiness.
+type ReadyGate interface {
+	ReadinessAssess(ctx context.Context, probe bool, wait time.Duration) readiness.Readiness
+	// RoutinesWaiting sets (on) or clears (off) the scheduled-routines-waiting mark; changed is true when it changed.
+	RoutinesWaiting(ctx context.Context, on bool) (changed bool)
+	MainConversationID(ctx context.Context) string
+	SpaceRedacts(ctx context.Context, space string) bool
+	AppendFeedNotice(ctx context.Context, conversation, text string) error
+}
+
+// TodoBook is the to-do seam while the root still owns the row/ledger (task/book is not yet the book owner). The
+// schedule owns evidence, open-state, supervision-permission and escalation rules; these are the named operations over
+// the root book. They switch to book.Book when that owner lands.
+type TodoBook interface {
 	EnsureScheduledTodos(ctx context.Context) error
 	ScheduledTodo(id string) (ScheduledTodo, bool)
 	CanSuperviseScheduledTodo(ctx context.Context, self, id string) bool
 	ScheduledTodoAgent(id string) (machine, session string)
-	SignalScheduledCheck(sig ScheduledCheckSignal)
+	SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string)
 	BackfillScheduledReview(ctx context.Context, todoID string, at time.Time, note, verdict string) error
 	RaiseScheduledDecision(ctx context.Context, supervisor string, args json.RawMessage) error
 	SavedPermissionPolicy(ctx context.Context) string

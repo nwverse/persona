@@ -25,8 +25,8 @@ import (
 // The wait is marked (and the notice written) only for a step the user has to set up or fix: a computer that is just
 // asleep or offline skips the run too, but its waking is not news, and the notice would say something untrue.
 
-// errNotReady: the run was skipped because the computer or the model is not set up yet.
-var errNotReady = i18n.Err("assistant-schedule.not_ready_skipped")
+// ErrNotReady: the run was skipped because the computer or the model is not set up yet.
+var ErrNotReady = i18n.Err("assistant-schedule.not_ready_skipped")
 
 // taskTarget is where the run of t would go: the machine and launcher, and whether it starts or continues the task's
 // own conversation on the assistant's machine (own) rather than going into the conversation it came from.
@@ -76,7 +76,7 @@ func transientStep(st readiness.ReadinessStep) bool {
 	return st.ID == readiness.StepComputer && st.Code == readiness.CodeNodeUnreachable
 }
 
-// gateRun is what a scheduled (not manual) run checks before it is sent: an error (errNotReady) when it is to be
+// gateRun is what a scheduled (not manual) run checks before it is sent: an error (ErrNotReady) when it is to be
 // skipped. Ready again after a skip, it writes the one-line notice into the main conversation first.
 func (c *Component) gateRun(ctx context.Context, t Task) error {
 	r := c.host.ReadinessAssess(ctx, false, readiness.WaitGet)
@@ -84,7 +84,7 @@ func (c *Component) gateRun(ctx context.Context, t Task) error {
 		if !transientStep(st) {
 			c.host.RoutinesWaiting(ctx, true)
 		}
-		return errNotReady
+		return ErrNotReady
 	}
 	if r.Mode == readiness.ReadinessFull && c.host.RoutinesWaiting(ctx, false) {
 		c.noteReady(ctx, t)

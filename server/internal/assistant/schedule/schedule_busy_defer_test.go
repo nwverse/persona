@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,7 +35,7 @@ type busyCallRecord struct {
 // rest of the 126-method interface; every method the exercised paths reach is overridden below.
 type busyScheduleHost struct {
 	refused atomic.Bool
-	Host
+	hostDefaults
 	t      *testing.T
 	base   *platformtest.FakeBase
 	models *models.Component
@@ -138,8 +139,57 @@ func (h *busyScheduleHost) PublishSessions(string)                       {}
 func (h *busyScheduleHost) NoteReportTurn(string)                        {}
 func (h *busyScheduleHost) NoteAsked(string)                             {}
 func (h *busyScheduleHost) ClearConversationOriginDevice(string)         {}
-func (h *busyScheduleHost) RunWaits(_ context.Context, _, _ string, due bool) bool {
-	return due && h.refused.Load()
+func (h *busyScheduleHost) RefusalStops(_ context.Context, _, _ string) bool {
+	return h.refused.Load()
+}
+func (h *busyScheduleHost) DirectionClearInProgress(_ context.Context, _, _ string) bool {
+	return false
+}
+
+// Defaults for the ports the scheduler asks during a due run; the busy tests exercise dispatch and waiting.
+func (h *busyScheduleHost) ReadinessAssess(_ context.Context, _ bool, _ time.Duration) readiness.Readiness {
+	return readiness.Readiness{Mode: readiness.ReadinessFull}
+}
+func (h *busyScheduleHost) RoutinesWaiting(_ context.Context, _ bool) bool { return false }
+func (h *busyScheduleHost) MainConversationID(context.Context) string      { return "" }
+func (h *busyScheduleHost) SpaceRedacts(context.Context, string) bool      { return false }
+func (h *busyScheduleHost) AppendFeedNotice(context.Context, string, string) error {
+	return nil
+}
+func (h *busyScheduleHost) EnsureScheduledTodos(context.Context) error { return nil }
+func (h *busyScheduleHost) ScheduledTodo(string) (ScheduledTodo, bool) {
+	return nil, false
+}
+func (h *busyScheduleHost) CanSuperviseScheduledTodo(context.Context, string, string) bool {
+	return false
+}
+func (h *busyScheduleHost) ScheduledTodoAgent(string) (string, string) { return "", "" }
+func (h *busyScheduleHost) SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string) {
+}
+func (h *busyScheduleHost) BackfillScheduledReview(context.Context, string, time.Time, string, string) error {
+	return nil
+}
+func (h *busyScheduleHost) RaiseScheduledDecision(context.Context, string, json.RawMessage) error {
+	return nil
+}
+func (h *busyScheduleHost) SavedPermissionPolicy(context.Context) string { return "" }
+func (h *busyScheduleHost) ResolveScheduledTodoSupervisor(context.Context, string) string {
+	return ""
+}
+func (h *busyScheduleHost) TaskOrigins(context.Context) (map[string]TaskOrigin, bool) {
+	return map[string]TaskOrigin{}, true
+}
+func (h *busyScheduleHost) ScheduledAskAfterOverride() time.Duration { return 0 }
+func (h *busyScheduleHost) DispatchOverlapTodo(error) (string, bool) { return "", false }
+func (h *busyScheduleHost) MachineFallbackConfig(context.Context) ([]string, time.Duration) {
+	return nil, 0
+}
+func (h *busyScheduleHost) MachinePhysicallyOffline(context.Context, string) bool { return false }
+func (h *busyScheduleHost) MachinePhysicallyOnline(context.Context, string) bool  { return false }
+func (h *busyScheduleHost) MachineOfflineSince(string) (time.Time, bool)          { return time.Time{}, false }
+func (h *busyScheduleHost) IsDirectionLeader(context.Context, string) bool        { return false }
+func (h *busyScheduleHost) UnassignedDirectionTodos(context.Context, string) string {
+	return ""
 }
 func (h *busyScheduleHost) DirectionTaskPrompt(context.Context, Task, time.Time, time.Time, *time.Location, bool, bool) string {
 	return "scheduled test prompt"

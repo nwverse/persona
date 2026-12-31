@@ -12,7 +12,7 @@ import (
 // deliveryGuardTestHost supplies only KnownMain; TaskDeliveryForConversation's main guard and
 // LockedSchedule touch nothing else on the host.
 type deliveryGuardTestHost struct {
-	Host
+	hostDefaults
 	main  string
 	known bool
 }

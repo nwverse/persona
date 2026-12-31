@@ -10,7 +10,7 @@ import (
 )
 
 type radarAckTestHost struct {
-	Host
+	hostDefaults
 	target    string
 	onLookup  func()
 	denySpace bool

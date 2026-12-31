@@ -89,7 +89,7 @@ func TestTraexAssistantLauncherScope(t *testing.T) {
 }
 
 type variantDispatchHost struct {
-	Host
+	hostDefaults
 	started TaskExecution
 }
 
@@ -127,7 +127,7 @@ func TestScheduleModelVariantAndTierDispatch(t *testing.T) {
 		t.Fatalf("saved binding = %+v", saved)
 	}
 	putTierProfiles(t, c, "economy", map[string]models.ModelTier{"bulk": {Launcher: name, Model: model, Effort: effort}}, nil)
-	host := &variantDispatchHost{Host: c.host}
+	host := &variantDispatchHost{hostDefaults: hostDefaults{Host: c.host}}
 	dispatch := New(host)
 	for _, tier := range []string{"", "bulk"} {
 		task.Tier = tier

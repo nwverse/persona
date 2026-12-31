@@ -105,7 +105,7 @@ func TestScheduledQuestionReceipts(t *testing.T) {
 func TestScheduledQuestionOriginAndLegacyKey(t *testing.T) {
 	ctx, now := t.Context(), time.Now().UTC()
 	c, host, _ := newTransientHarness(t, "job", ctx)
-	source := &turnOriginTestHost{Host: host}
+	source := &turnOriginTestHost{hostDefaults: hostDefaults{Host: host}}
 	c.host = source
 	task := Task{ID: "job", Title: "Patrol", Prompt: "Check", Enabled: true, Repeat: RepeatInterval, RunMachineID: "mac", RunSessionID: "chat", Tier: "standard", promptRunID: "run-one"}
 	c.sched.Tasks = []Task{task}

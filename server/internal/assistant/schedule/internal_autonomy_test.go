@@ -14,7 +14,7 @@ import (
 )
 
 type autonomyTestHost struct {
-	Host
+	hostDefaults
 	base   *platformtest.FakeBase
 	models *models.Component
 	items  []proto.Item

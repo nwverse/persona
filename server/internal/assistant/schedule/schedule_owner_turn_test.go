@@ -16,7 +16,7 @@ import (
 // pictures), a new conversation's first message, and what makes a call unattended. afterRead runs once the node
 // answered, for a round or a handover that begins while the check reads the turn.
 type ownerTurnHost struct {
-	Host
+	hostDefaults
 	items                                     []proto.Item
 	turnOrigin                                *proto.TurnOrigin
 	partial, fallback                         bool

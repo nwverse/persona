@@ -426,53 +426,130 @@ func (h scheduleHost) EnsureScheduledTodos(ctx context.Context) error {
 
 func (h scheduleHost) ScheduledTodo(id string) (schedule.ScheduledTodo, bool) {
 	t, ok := h.s.todoNow(id)
+	if !ok {
+		return nil, false
+	}
 	t = h.s.withBrief(t)
-	return scheduledTodoSnapshot(t), ok
+	return scheduledTodoView{t}, true
 }
 
-// scheduledTodoSnapshot maps the root to-do row into the narrow snapshot the schedule's rules read.
-func scheduledTodoSnapshot(t Todo) schedule.ScheduledTodo {
-	out := schedule.ScheduledTodo{
-		ID:          t.ID,
-		Origin:      t.Origin,
-		Title:       t.Title,
-		WaitingKind: t.WaitingKind,
-		DoneAt:      t.DoneAt,
-		CancelledAt: t.CancelledAt,
-	}
-	for _, a := range t.Agents {
-		out.Agents = append(out.Agents, schedule.ScheduledTodoAgent{
-			MachineID: a.MachineID, SessionID: a.SessionID, ReleasedAt: a.ReleasedAt, DismissedAt: a.DismissedAt,
+// scheduledTodoView adapts the root to-do row to the narrow read interface the schedule rules use. Its fields are
+// unexported, so it is not another exported record; the root book keeps ownership.
+type scheduledTodoView struct{ t Todo }
+
+func (v scheduledTodoView) ID() string              { return v.t.ID }
+func (v scheduledTodoView) Origin() string          { return v.t.Origin }
+func (v scheduledTodoView) Title() string           { return v.t.Title }
+func (v scheduledTodoView) WaitingKind() string     { return v.t.WaitingKind }
+func (v scheduledTodoView) DoneAt() *time.Time      { return v.t.DoneAt }
+func (v scheduledTodoView) CancelledAt() *time.Time { return v.t.CancelledAt }
+func (v scheduledTodoView) Agents() []schedule.ScheduledTodoAgent {
+	out := make([]schedule.ScheduledTodoAgent, 0, len(v.t.Agents))
+	for _, a := range v.t.Agents {
+		out = append(out, todoAgentView{
+			machine: a.MachineID, session: a.SessionID, released: a.ReleasedAt, dismissed: a.DismissedAt,
 		})
 	}
-	for _, l := range t.Lineage {
-		out.Lineage = append(out.Lineage, schedule.ScheduledTodoLineage{TodoID: l.TodoID, SupersededBy: l.SupersededBy})
-	}
-	if v := t.Supervision; v != nil {
-		sv := &schedule.ScheduledTodoSupervision{
-			Supervisor:    v.Supervisor,
-			State:         v.State,
-			ExpectMinutes: v.ExpectMinutes,
-		}
-		for _, c := range v.Criteria {
-			sv.Criteria = append(sv.Criteria, schedule.ScheduledCriterion{Criterion: c.Criterion, State: c.State})
-		}
-		if p := v.Progress; p != nil {
-			sv.Progress = &schedule.ScheduledProgressReport{
-				Kind: p.Kind, Text: p.Text, Detail: p.Detail, Step: p.Step, Steps: p.Steps,
-			}
-		}
-		for _, r := range v.Reviews {
-			sv.Reviews = append(sv.Reviews, schedule.ScheduledReview{At: r.At, Verdict: r.Verdict, By: r.By, Note: r.Note})
-		}
-		if p := v.Parking(); p != nil && p.Evidence != nil {
-			sv.Parking = &schedule.ScheduledParking{
-				Until: p.Until, NextActor: p.Evidence.NextActor, InteractionID: p.Evidence.InteractionID,
-			}
-		}
-		out.Supervision = sv
+	return out
+}
+func (v scheduledTodoView) Lineage() []schedule.ScheduledTodoLineage {
+	out := make([]schedule.ScheduledTodoLineage, 0, len(v.t.Lineage))
+	for _, l := range v.t.Lineage {
+		out = append(out, todoLineageView{id: l.TodoID, superseded: l.SupersededBy})
 	}
 	return out
+}
+func (v scheduledTodoView) Supervision() schedule.ScheduledTodoSupervision {
+	if v.t.Supervision == nil {
+		return nil
+	}
+	return todoSupervisionView{v.t.Supervision}
+}
+
+type todoAgentView struct {
+	machine, session    string
+	released, dismissed *time.Time
+}
+
+func (v todoAgentView) MachineID() string      { return v.machine }
+func (v todoAgentView) SessionID() string      { return v.session }
+func (v todoAgentView) ReleasedAt() *time.Time { return v.released }
+func (v todoAgentView) DismissedAt() *time.Time {
+	return v.dismissed
+}
+
+type todoLineageView struct{ id, superseded string }
+
+func (v todoLineageView) TodoID() string       { return v.id }
+func (v todoLineageView) SupersededBy() string { return v.superseded }
+
+type todoCriterionView struct{ criterion, state string }
+
+func (v todoCriterionView) Criterion() string { return v.criterion }
+func (v todoCriterionView) State() string     { return v.state }
+
+type todoProgressView struct {
+	kind, text, detail string
+	step, steps        int
+}
+
+func (v todoProgressView) Kind() string   { return v.kind }
+func (v todoProgressView) Text() string   { return v.text }
+func (v todoProgressView) Detail() string { return v.detail }
+func (v todoProgressView) Step() int      { return v.step }
+func (v todoProgressView) Steps() int     { return v.steps }
+
+type todoReviewView struct {
+	at                time.Time
+	verdict, by, note string
+}
+
+func (v todoReviewView) At() time.Time   { return v.at }
+func (v todoReviewView) Verdict() string { return v.verdict }
+func (v todoReviewView) By() string      { return v.by }
+func (v todoReviewView) Note() string    { return v.note }
+
+type todoParkingView struct {
+	until                  time.Time
+	nextActor, interaction string
+}
+
+func (v todoParkingView) Until() time.Time      { return v.until }
+func (v todoParkingView) NextActor() string     { return v.nextActor }
+func (v todoParkingView) InteractionID() string { return v.interaction }
+
+type todoSupervisionView struct{ s *Supervision }
+
+func (v todoSupervisionView) Supervisor() string { return v.s.Supervisor }
+func (v todoSupervisionView) State() string      { return v.s.State }
+func (v todoSupervisionView) ExpectMinutes() int { return v.s.ExpectMinutes }
+func (v todoSupervisionView) Criteria() []schedule.ScheduledCriterion {
+	out := make([]schedule.ScheduledCriterion, 0, len(v.s.Criteria))
+	for _, c := range v.s.Criteria {
+		out = append(out, todoCriterionView{criterion: c.Criterion, state: c.State})
+	}
+	return out
+}
+func (v todoSupervisionView) Progress() schedule.ScheduledProgressReport {
+	p := v.s.Progress
+	if p == nil {
+		return nil
+	}
+	return todoProgressView{kind: p.Kind, text: p.Text, detail: p.Detail, step: p.Step, steps: p.Steps}
+}
+func (v todoSupervisionView) Reviews() []schedule.ScheduledReview {
+	out := make([]schedule.ScheduledReview, 0, len(v.s.Reviews))
+	for _, r := range v.s.Reviews {
+		out = append(out, todoReviewView{at: r.At, verdict: r.Verdict, by: r.By, note: r.Note})
+	}
+	return out
+}
+func (v todoSupervisionView) Parking() schedule.ScheduledParking {
+	p := v.s.Parking()
+	if p == nil || p.Evidence == nil {
+		return nil
+	}
+	return todoParkingView{until: p.Until, nextActor: p.Evidence.NextActor, interaction: p.Evidence.InteractionID}
 }
 
 func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, self, id string) bool {
@@ -480,6 +557,7 @@ func (h scheduleHost) CanSuperviseScheduledTodo(ctx context.Context, self, id st
 	if !ok {
 		return false
 	}
+	t = h.s.withBrief(t)
 	return t.Origin == self || t.Supervision.Supervisor == self || h.s.isMain(ctx, self) ||
 		h.s.backgroundSupervises(ctx, self, t) || h.s.mayReviewForLeader(ctx, self, t)
 }
@@ -489,14 +567,15 @@ func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
 	if !ok {
 		return "", ""
 	}
+	t = h.s.withBrief(t)
 	ag := scheduleAgent(t)
 	return ag.MachineID, ag.SessionID
 }
 
-func (h scheduleHost) SignalScheduledCheck(sig schedule.ScheduledCheckSignal) {
+func (h scheduleHost) SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string) {
 	h.s.signal(superviseSignal{
-		Todo: sig.TodoID, Kind: sigCheck, Report: sig.Report, Key: sig.Key, At: sig.At,
-		Detail: sig.Detail, Minutes: int(sig.Minutes), Machine: sig.Machine, Session: sig.Session,
+		Todo: todoID, Kind: sigCheck, Report: report, Key: key, At: at,
+		Detail: detail, Minutes: int(minutes), Machine: machine, Session: session,
 	})
 }
 
@@ -529,6 +608,7 @@ func (h scheduleHost) ResolveScheduledTodoSupervisor(ctx context.Context, id str
 	if !ok {
 		return ""
 	}
+	t = h.s.withBrief(t)
 	supervisor := t.Supervision.Supervisor
 	if h.s.agentSupervised(t) {
 		supervisor, _ = h.s.supervisorAboveTask(ctx, t)
@@ -542,12 +622,20 @@ func (h scheduleHost) TaskOrigins(_ context.Context) (map[string]schedule.TaskOr
 	all, read := h.s.origins().All(context.Background())
 	out := make(map[string]schedule.TaskOrigin, len(all))
 	for sid, o := range all {
-		out[sid] = schedule.TaskOrigin{
-			Machine: o.Machine(), IsTask: o.Is(conversationhistory.OriginTask), Ref: o.Ref(),
-		}
+		out[sid] = taskOriginView{machine: o.Machine(), isTask: o.Is(conversationhistory.OriginTask), ref: o.Ref()}
 	}
 	return out, read
 }
+
+type taskOriginView struct {
+	machine string
+	isTask  bool
+	ref     string
+}
+
+func (v taskOriginView) Machine() string { return v.machine }
+func (v taskOriginView) IsTask() bool    { return v.isTask }
+func (v taskOriginView) Ref() string     { return v.ref }
 
 func (h scheduleHost) ScheduledAskAfterOverride() time.Duration { return h.s.todoAskAfter }
 

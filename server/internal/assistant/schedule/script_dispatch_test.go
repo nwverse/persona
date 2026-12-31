@@ -28,7 +28,7 @@ import (
 
 // scriptZeroModelHost panics if any model, knowledge, or Agent conversation path is touched.
 type scriptZeroModelHost struct {
-	Host
+	hostDefaults
 	t    *testing.T
 	base *platformtest.FakeBase
 

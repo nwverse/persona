@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,24 +25,19 @@ const (
 	reviewNeedsUser       = "needs_user"
 )
 
-// ScheduledCheckSignal is the narrow supervision signal a scheduled progress check raises. The root signal owner maps
-// it onto its queue value; no internal queue type crosses into this package.
-type ScheduledCheckSignal struct {
-	TodoID  string
-	Report  string
-	Key     string
-	At      time.Time
-	Detail  string
-	Minutes int64
-	Machine string
-	Session string
+// TaskOrigin is the origin fact for one conversation the scheduled evidence reads.
+type TaskOrigin interface {
+	Machine() string
+	IsTask() bool
+	Ref() string
 }
 
-// TaskOrigin is the origin fact for one conversation the scheduled evidence reads.
-type TaskOrigin struct {
-	Machine string
-	IsTask  bool
-	Ref     string
+// scheduledCheckSignal is the internal builder for the narrow signal the root queue receives. It stays unexported:
+// the port method takes the individual values so no exported record is added.
+type scheduledCheckSignal struct {
+	todoID, report, key, detail, machine, session string
+	at                                            time.Time
+	minutes                                       int64
 }
 
 // validateScheduleTodo checks todo_id on a scheduled script/tool call: the named to-do must be open and the calling
@@ -61,18 +57,18 @@ func (c *Component) validateScheduleTodo(ctx context.Context, self string, id *s
 	if !ok || !scheduledTodoOpen(t) {
 		return errors.New("todo_id must name an open, supervised to-do")
 	}
-	if !c.host.CanSuperviseScheduledTodo(ctx, self, t.ID) {
+	if !c.host.CanSuperviseScheduledTodo(ctx, self, t.ID()) {
 		return errors.New("this conversation does not supervise todo_id")
 	}
 	return nil
 }
 
 func scheduledTodoOpen(t ScheduledTodo) bool {
-	if t.DoneAt != nil || t.CancelledAt != nil || t.Supervision == nil {
+	if t.DoneAt() != nil || t.CancelledAt() != nil || t.Supervision() == nil {
 		return false
 	}
-	for _, step := range t.Lineage {
-		if step.TodoID == t.ID && step.SupersededBy != "" {
+	for _, step := range t.Lineage() {
+		if step.TodoID() == t.ID() && step.SupersededBy() != "" {
 			return false
 		}
 	}
@@ -81,7 +77,7 @@ func scheduledTodoOpen(t ScheduledTodo) bool {
 
 func (c *Component) scheduledTodoSnapshot(ctx context.Context, task Task, run ScheduleRun) (ScheduleTodoSnapshot, bool) {
 	// Read before the turns are: a call made while they are read is in them, or comes after this time.
-	out := ScheduleTodoSnapshot{Answers: map[string]string{}, Criteria: map[string]string{}, At: time.Now().UTC()}
+	out := ScheduleTodoSnapshot{Answers: map[string]string{}, Criteria: map[string]string{}, At: c.scheduleNow().UTC()}
 	if err := c.host.EnsureScheduledTodos(ctx); err != nil {
 		out.Unknown, out.GlobalUnknown = true, true
 		return out, true
@@ -90,36 +86,39 @@ func (c *Component) scheduledTodoSnapshot(ctx context.Context, task Task, run Sc
 	if !ok || !scheduledTodoOpen(t) {
 		return out, false
 	}
-	out.Waiting = t.WaitingKind // a keep_waiting schedule's hold needs an external wait (stall_policy)
-	for _, cr := range t.Supervision.Criteria {
-		out.Criteria[cr.Criterion] = cr.State
+	sv := t.Supervision()
+	out.Waiting = t.WaitingKind() // a keep_waiting schedule's hold needs an external wait (stall_policy)
+	for _, cr := range sv.Criteria() {
+		out.Criteria[cr.Criterion()] = cr.State()
 	}
-	if p := t.Supervision.Progress; p != nil && p.Kind == progressKindReport {
-		out.Report = EvidenceHash([]any{p.Text, p.Detail, p.Step, p.Steps})
+	if p := sv.Progress(); p != nil && p.Kind() == progressKindReport {
+		out.Report = EvidenceHash([]any{p.Text(), p.Detail(), p.Step(), p.Steps()})
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	opened, read := c.host.TaskOrigins(ctx)
-	if len(t.Agents) > 0 && !read {
+	agents := t.Agents()
+	if len(agents) > 0 && !read {
 		out.Unknown, out.GlobalUnknown = true, true
 		out.Unreadable = map[string]bool{}
-		for _, a := range t.Agents {
-			out.Unreadable[EvidenceHash([2]string{a.MachineID, a.SessionID})] = true
+		for _, a := range agents {
+			out.Unreadable[EvidenceHash([2]string{a.MachineID(), a.SessionID()})] = true
 		}
 		return out, true
 	}
-	for _, a := range t.Agents {
-		if a.ReleasedAt != nil || a.DismissedAt != nil ||
-			a.MachineID == run.MachineID && a.SessionID == run.SessionID ||
-			a.MachineID == task.MachineID && a.SessionID == task.SessionID ||
-			a.MachineID == task.RunMachineID && a.SessionID == task.RunSessionID {
+	for _, a := range agents {
+		if a.ReleasedAt() != nil || a.DismissedAt() != nil ||
+			a.MachineID() == run.MachineID && a.SessionID() == run.SessionID ||
+			a.MachineID() == task.MachineID && a.SessionID() == task.SessionID ||
+			a.MachineID() == task.RunMachineID && a.SessionID() == task.RunSessionID {
 			continue
 		}
-		if o := opened[a.SessionID]; o.Machine == a.MachineID && o.IsTask && o.Ref == task.ID {
+		if o, known := opened[a.SessionID()]; known && o != nil &&
+			o.Machine() == a.MachineID() && o.IsTask() && o.Ref() == task.ID {
 			continue // Origin ownership outlives rotation, bounded run history and manager restarts.
 		}
-		items, read := c.host.LastTurnItems(ctx, a.MachineID, a.SessionID)
-		key := EvidenceHash([2]string{a.MachineID, a.SessionID})
+		items, read := c.host.LastTurnItems(ctx, a.MachineID(), a.SessionID())
+		key := EvidenceHash([2]string{a.MachineID(), a.SessionID()})
 		if !read {
 			out.Unknown = true
 			if out.Unreadable == nil {
@@ -165,23 +164,27 @@ func (c *Component) raiseScheduledTodo(ctx context.Context, task Task, run Sched
 	if !progress.Signaled {
 		// The hub's check, about the task's Agent: its computer and session, not those of the conversation the run
 		// went to, and never worded as the Agent's own report (#11587).
-		g := ScheduledCheckSignal{TodoID: t.ID, Report: checkReportNoProgress, Key: run.ID, At: run.At,
-			Detail: detail + "\n" + run.ID, Minutes: int64(quiet.Minutes())}
-		if m, sid := c.host.ScheduledTodoAgent(t.ID); sid != "" {
-			g.Machine, g.Session = m, sid
+		g := scheduledCheckSignal{
+			todoID: t.ID(), report: checkReportNoProgress, key: run.ID, at: run.At,
+			detail: detail + "\n" + run.ID, minutes: int64(quiet.Minutes()),
 		}
-		c.host.SignalScheduledCheck(g)
+		if m, sid := c.host.ScheduledTodoAgent(t.ID()); sid != "" {
+			g.machine, g.session = m, sid
+		}
+		c.host.SignalScheduledCheck(g.todoID, g.report, g.key, g.detail, g.at, g.minutes, g.machine, g.session)
 		progress.Signaled = true
 	}
 	// A committed review is the outcome; its marker may still need saving after a partial write or restart.
-	if n := len(t.Supervision.Reviews); result.NoProgress >= 2 && t.Supervision.State == reviewNeedsUser && n > 0 {
-		review := t.Supervision.Reviews[n-1]
-		if review.Verdict == reviewNeedsUser && strings.HasSuffix(review.Note, "\n"+progress.EscalationRun) {
-			if review.By == "" {
-				err := c.host.BackfillScheduledReview(ctx, t.ID, review.At, review.Note, review.Verdict)
+	sv := t.Supervision()
+	reviews := sv.Reviews()
+	if n := len(reviews); result.NoProgress >= 2 && sv.State() == reviewNeedsUser && n > 0 {
+		review := reviews[n-1]
+		if review.Verdict() == reviewNeedsUser && strings.HasSuffix(review.Note(), "\n"+progress.EscalationRun) {
+			if review.By() == "" {
+				err := c.host.BackfillScheduledReview(ctx, t.ID(), review.At(), review.Note(), review.Verdict())
 				progress.Escalated = err == nil
 				if err != nil {
-					c.host.Logf("task %s: backfill scheduled check review: %v", t.ID, err)
+					c.host.Logf("task %s: backfill scheduled check review: %v", t.ID(), err)
 				}
 			}
 		}
@@ -193,11 +196,11 @@ func (c *Component) raiseScheduledTodo(ctx context.Context, task Task, run Sched
 	due := quiet > 0 && quiet >= c.askAfter(t) &&
 		!autonomy.StallStaysWithSupervisor(policy, task.StallPolicy, progress.Snapshot.Waiting) &&
 		!autonomy.ParkedStallStaysWithSupervisor(policy, parkedExternally(t, time.Now()))
-	if result.NoProgress >= 2 && due && !progress.Escalated && t.Supervision.State != reviewNeedsUser {
+	if result.NoProgress >= 2 && due && !progress.Escalated && sv.State() != reviewNeedsUser {
 		change := i18n.T(lang, "assistant-schedule.todo_change")
 		wait := i18n.T(lang, "assistant-schedule.todo_wait")
 		args, _ := json.Marshal(map[string]any{
-			"todo_id": t.ID, "verdict": reviewNeedsUser, "why_owner": whyOwnerPriority,
+			"todo_id": t.ID(), "verdict": reviewNeedsUser, "why_owner": whyOwnerPriority,
 			"note":           detail + "\n" + progress.EscalationRun,
 			"reason":         i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
 			"prior_decision": i18n.T(lang, "assistant-decision_brief.none_recorded"),
@@ -210,10 +213,11 @@ func (c *Component) raiseScheduledTodo(ctx context.Context, task Task, run Sched
 			// Revisit the decision, never silently change the owner's approved strategy.
 			"deadline": time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339), "reversible": false,
 		})
-		supervisor := c.host.ResolveScheduledTodoSupervisor(ctx, t.ID)
+		supervisor := c.host.ResolveScheduledTodoSupervisor(ctx, t.ID())
 		// Marked as the check's: the owner's answer goes to the supervisor, not the Agent at work (checkDecided). A new
 		// no-progress streak is a new round, so its decision is raised even when it reads like the last one.
-		if err := c.host.RaiseScheduledDecision(ctx, supervisor, args); err != nil {
+		checkCtx := decisionbrief.WithScheduledCheck(ctx, task.ID, progress.EscalationRun)
+		if err := c.host.RaiseScheduledDecision(checkCtx, supervisor, args); err != nil {
 			c.host.Logf("task %s: no-progress decision: %v", task.ID, err)
 		} else {
 			progress.Escalated = true
@@ -225,9 +229,9 @@ func (c *Component) raiseScheduledTodo(ctx context.Context, task Task, run Sched
 // parkedExternally: t's supervisor parked it until a time still ahead, and the next step is neither the owner's nor
 // the Agent's. A quiet to-do is then as expected; when the time comes parked_due hands it back to the supervisor.
 func parkedExternally(t ScheduledTodo, now time.Time) bool {
-	p := t.Supervision.Parking
-	return p != nil && p.NextActor == nextActorExternal && p.InteractionID == "" &&
-		now.Before(p.Until) && t.WaitingKind != db.WaitingKindOwnerDecision && t.WaitingKind != db.WaitingKindOwnerAction
+	p := t.Supervision().Parking()
+	return p != nil && p.NextActor() == nextActorExternal && p.InteractionID() == "" &&
+		now.Before(p.Until()) && t.WaitingKind() != db.WaitingKindOwnerDecision && t.WaitingKind() != db.WaitingKindOwnerAction
 }
 
 // signalScheduledTodoSaveFailed tells task's linked to-do's supervision that run's progress could not be saved
@@ -235,14 +239,16 @@ func parkedExternally(t ScheduledTodo, now time.Time) bool {
 func (c *Component) signalScheduledTodoSaveFailed(task Task, run ScheduleRun, detail string) {
 	// A failed write must reach supervision; a committed assessment keeps its evidence and count. It is the hub's
 	// check that failed, about the task's Agent, not the conversation the run went to (#11587).
-	g := ScheduledCheckSignal{TodoID: task.TodoID, Report: checkReportError,
-		Key: run.ID + ":progress_error", At: run.At, Detail: detail + "\n" + run.ID}
+	g := scheduledCheckSignal{
+		todoID: task.TodoID, report: checkReportError, key: run.ID + ":progress_error",
+		at: run.At, detail: detail + "\n" + run.ID,
+	}
 	if _, ok := c.host.ScheduledTodo(task.TodoID); ok {
 		if m, sid := c.host.ScheduledTodoAgent(task.TodoID); sid != "" {
-			g.Machine, g.Session = m, sid
+			g.machine, g.session = m, sid
 		}
 	}
-	c.host.SignalScheduledCheck(g)
+	c.host.SignalScheduledCheck(g.todoID, g.report, g.key, g.detail, g.at, g.minutes, g.machine, g.session)
 }
 
 // askAfter is how long a linked to-do may go without progress before its check asks the owner: the floor the
@@ -253,8 +259,8 @@ func (c *Component) askAfter(t ScheduledTodo) time.Duration {
 		return override
 	}
 	expect := 0
-	if t.Supervision != nil {
-		expect = t.Supervision.ExpectMinutes
+	if sv := t.Supervision(); sv != nil {
+		expect = sv.ExpectMinutes()
 	}
 	return supervisepure.SpinAfter(expect)
 }
