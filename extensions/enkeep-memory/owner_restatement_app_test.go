@@ -173,6 +173,96 @@ func TestOwnerRestatementListAndRecallThenRemarkBlocksAgain(t *testing.T) {
 	}
 }
 
+func TestOwnerRestatementWithoutEvidenceIDsReachesListAndRecall(t *testing.T) {
+	for _, ledgerOnly := range []bool{true, false} {
+		name := "text_only"
+		if ledgerOnly {
+			name = "ledger_only"
+		}
+		t.Run(name, func(t *testing.T) {
+			a, _ := newDispositionApp(t, nil)
+			a.c.Loc = time.UTC
+			a.c.Now = func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
+			text := "Keep deployment notes concise and factual"
+			ledgerRef := ""
+			if ledgerOnly {
+				ledgerRef = "lr-restatement-without-evidence-ids"
+			}
+			oldID := rootObserveOwner(t, a, text, "2026-12-28", 1, text)
+			markedAt := "2026-12-29T10:00:00Z"
+			ts := entry.LineageTombstone{MarkedAt: markedAt, MarkedBy: "user"}
+			if ledgerOnly {
+				ts.LedgerRef = ledgerRef
+			} else {
+				ts.TextFingerprint = text
+			}
+
+			a.c.St.Lock()
+			old := a.c.St.S.Entries[oldID]
+			old.LedgerRef = ledgerRef
+			old.MarkWrong(entry.Verdict{Mark: "wrong", At: markedAt, By: "user"})
+			a.c.St.S.RememberWrongLineage(ts)
+			if err := a.c.St.Save(); err != nil {
+				a.c.St.Unlock()
+				t.Fatal(err)
+			}
+			a.c.St.Unlock()
+
+			day := "2026-12-30"
+			in := &entry.Entry{
+				Facet: entry.Interaction, Grain: entry.Action, Text: text, Status: entry.Candidate,
+				LedgerRef: ledgerRef,
+				Evidence: []entry.Evidence{
+					rootOwnerEvidence(day, 2, text+" latest wording"),
+					rootOwnerEvidence(day, 3, text+" another direct wording"),
+				},
+			}
+			a.c.St.Lock()
+			newID := a.c.Observe(in, "test-run")
+			a.c.St.Unlock()
+			if newID == "" || newID == oldID {
+				t.Fatalf("restatement ID=%q old=%q", newID, oldID)
+			}
+
+			st := a.dispositionSnapshot()
+			if store.IsCurrentLineageBlocked(st.Entries[newID], newID, st.WrongLineages) {
+				t.Fatal("read path blocked the released restatement without evidence IDs")
+			}
+			if got := st.Entries[oldID]; got == nil || got.Live() {
+				t.Fatalf("old entry revived: %+v", got)
+			}
+			if got := st.Entries[newID]; got == nil || len(got.Evidence) != 2 {
+				t.Fatalf("new entry did not carry only its two new evidence rows: %+v", got)
+			} else {
+				for _, ev := range got.Evidence {
+					if ev.Day != day {
+						t.Fatalf("old evidence carried into restatement: %+v", ev)
+					}
+				}
+			}
+
+			a.c.St.Lock()
+			a.c.Publish()
+			if err := a.c.St.Save(); err != nil {
+				a.c.St.Unlock()
+				t.Fatal(err)
+			}
+			a.c.St.Unlock()
+			raw, _ := json.Marshal(correctionListArgs{State: "pending", Limit: 50})
+			listText, err := a.callTool(context.Background(), "enkeep_correction_list", raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(listText, newID) {
+				t.Fatalf("released restatement missing from pending list: %s", listText)
+			}
+			if ids := recallOwnerIDs(t, a, text, "sess-no-evidence-ids", newID); !containsID(ids, newID) {
+				t.Fatalf("real recall omitted released restatement: %v", ids)
+			}
+		})
+	}
+}
+
 func TestOwnerRestatementSharedLedgerTombstoneSameDayAndNextDay(t *testing.T) {
 	for _, day := range []string{"2026-12-29", "2026-12-30"} {
 		t.Run(day, func(t *testing.T) {

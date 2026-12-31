@@ -16,6 +16,47 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
+func TestHistoryLineageChecksCombinePersistedAndPending(t *testing.T) {
+	text := "synthetic history lineage successor"
+	mkTS := func(at string) entry.LineageTombstone {
+		ts := entry.NewLineageTombstone("", []string{"i-old-history-lineage"}, at, "")
+		ts.TextFingerprint = text
+		return ts
+	}
+	older := mkTS("2026-12-29T10:00:00Z")
+	newer := mkTS("2026-12-30T10:00:00Z")
+	newID := store.RestatementID(store.LineageStableKey(newer), newer.MarkedAt, string(entry.Action))
+	e := &entry.Entry{
+		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Text: text,
+		Status: entry.Candidate, Origin: entry.Behavior, First: "2026-12-31", Last: "2026-12-31",
+		Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/history-lineage", Day: "2026-12-31", N: 1, Who: entry.WhoSelf, Role: "user"}},
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.S.WrongLineages = []entry.LineageTombstone{older}
+
+	if isAuditProtectedEntry(st, e, []entry.LineageTombstone{newer}) {
+		t.Fatal("audit protection judged persisted and pending lineages separately")
+	}
+	snap := history.EntrySnapshot{Existed: true, Entry: e}
+	if err := snapshotRestoreConflict(st, snap, []entry.LineageTombstone{newer}); err != nil {
+		t.Fatalf("snapshot restore used separate lineage judgments: %v", err)
+	}
+
+	proj := &history.UnitProjection{Entries: []*entry.Entry{e.Clone()}}
+	st.Lock()
+	plan, planErr := planHistoryUnitCommit(st, proj, []entry.LineageTombstone{newer}, nil)
+	st.Unlock()
+	if planErr != nil {
+		t.Fatal(planErr)
+	}
+	if plan.SkippedProtected != 0 || len(plan.AddedIDs) != 1 || plan.AddedIDs[0] != newID {
+		t.Fatalf("history plan did not use the latest combined lineage: skipped=%d added=%v", plan.SkippedProtected, plan.AddedIDs)
+	}
+}
+
 const opsTestSecretMarker = "SYNTH_PRIVATE_BODY_DO_NOT_LEAK_43170"
 
 func buildReplayApplyFixture(t *testing.T) (dir string, ids map[string]string) {

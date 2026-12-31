@@ -476,14 +476,45 @@ func TestRestoreRemarkKeepsOriginalRetiredAndMergesOriginalOnRestore(t *testing.
 	if _, err := h.c.RestoreLiveDelta([]string{h.oldID}, "user", "restore original"); err != nil {
 		t.Fatal(err)
 	}
+	eff, _, _ := h.c.EffectiveState(h.st.S)
+	if got := eff.Entries[h.oldID]; got == nil || got.Live() {
+		t.Fatalf("pending restore revived original alongside live successor before drain: %+v", got)
+	}
+	if got := eff.Entries[r]; got == nil || !got.Live() {
+		t.Fatalf("successor missing in pending restore overlay: %+v", got)
+	}
 	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
 		t.Fatalf("drain original restore ok=%v err=%v", ok, err)
 	}
-	if got := h.entry(h.oldID); got != nil && got.Live() {
-		t.Fatalf("original restored alongside successor: %+v", got)
+	if got := h.entry(h.oldID); got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
+		t.Fatalf("original was not retired and merged into successor: %+v", got)
 	}
 	if got := h.entry(r); got == nil || !got.Live() {
 		t.Fatalf("successor missing after original restore: %+v", got)
+	}
+}
+
+func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(true)
+	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if r == "" || r == h.oldID {
+		t.Fatalf("restatement ID=%q", r)
+	}
+
+	h.st.Lock()
+	defer h.st.Unlock()
+	a := h.st.S.Entries[h.oldID]
+	a.Origin = entry.Seed // user-touched entries refuse automatic merges.
+	spec := store.WrongLineageForEntry(a)
+	err := h.c.restoreWrongLineages([]entry.LineageTombstone{spec}, entry.Verdict{Mark: "right", At: "2026-12-03T11:00:00Z", By: "user"})
+	if err == nil {
+		t.Fatal("expected merge failure")
+	}
+	got := h.st.S.Entries[h.oldID]
+	if got == nil || got.Status != entry.Retired || got.MergedInto != "" || got.Live() {
+		t.Fatalf("original changed after failed merge: %+v", got)
 	}
 }
 
