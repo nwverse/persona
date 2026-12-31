@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -76,28 +77,6 @@ func (n *Node) BindScreenProvider(selected wireids.MachineID, dial func(context.
 	return n.links.BindProvider(screenLinksOn, selected, dial)
 }
 
-// nodeScreenHost adapts the live Node to screenport.Host for the screen-share module's per-node service. Every method
-// reads n lazily: n.streams is created when the node starts serving, after New builds the media service.
-type nodeScreenHost struct{ n *Node }
-
-func (h *nodeScreenHost) Logf() func(string, ...any) {
-	if h.n.logger != nil {
-		return h.n.logger.Printf
-	}
-	return func(string, ...any) {}
-}
-
-func (h *nodeScreenHost) Streams() screenport.StreamHost { return h.n.streams }
-
-func (h *nodeScreenHost) AwakeWatch() func() { return awake.watch() }
-
-func (h *nodeScreenHost) Session(pair string) screenport.Session {
-	if links := h.n.screenLinks(); links != nil {
-		return links.Get(pair)
-	}
-	return nil
-}
-
 // screenMedia returns the per-node screen-share media service when this build has the module and the hub has it on;
 // nil in a trimmed build or after the switch turns it off. Callers treat nil as "plain RFB relay only".
 func (n *Node) screenMedia() screenport.Media {
@@ -119,6 +98,9 @@ func (n *Node) screenMethod(ctx context.Context, method string, params json.RawM
 func init() {
 	nodeRPC("screen.helper_install", func(n *Node, ctx context.Context, params json.RawMessage) (any, error) {
 		return n.screenMethod(ctx, "screen.helper_install", params)
+	})
+	nodeRPC("preview.rtc.signal", func(n *Node, ctx context.Context, sig nodeproto.PreviewRTCSignal) (nodeproto.PreviewRTCSignalResult, error) {
+		return screenport.PreviewRTCSignal(n.screenMedia(), ctx, sig)
 	})
 }
 

@@ -83,6 +83,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	previewlocal "github.com/nwverse/persona/server/internal/node/preview/local"
+	"github.com/nwverse/persona/server/internal/node/preview/previewhost"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/resident/listpush"
 	"github.com/nwverse/persona/server/internal/node/resident/ownerlines"
@@ -715,10 +716,22 @@ func New(version string, args ...any) (*Node, error) {
 	n.ownerLines.Bind(ownerLineNode{n}, dir, n.logger.Printf)
 	n.initFileEngines()
 	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
-	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
-	// logger, awake hold and screen sessions lazily (n.streams is built when the node starts serving), so it is safe to
-	// construct here. Nil in a build without the module; the switch is applied at each use via screenMedia().
-	n.media = screenport.NewMedia(&nodeScreenHost{n: n})
+	// The screen-share module's per-node media service (live video, Phone Screen, RFB login, preview WebRTC peer). The
+	// host reads n's mux, logger, awake hold, screen sessions and preview tab bridge lazily (n.streams is built when
+	// the node starts serving), so it is safe to construct here. Nil in a build without the module; the switch is
+	// applied at each use via screenMedia().
+	n.media = screenport.NewMedia(previewhost.New(
+		n.logger,
+		func() screenport.StreamHost { return n.streams },
+		awake.watch,
+		func(pair string) screenport.Session {
+			if links := n.screenLinks(); links != nil {
+				return links.Get(pair)
+			}
+			return nil
+		},
+		&n.preview,
+	))
 	if runtime.GOOS == "darwin" && n.media != nil {
 		n.inputs = personaInput.Streams(n.logger.Printf, n.media.SignedIn) // Persona Input (#7775)
 	}
@@ -3435,6 +3448,9 @@ func (n *Node) capabilities() []string {
 	// older nodes and the hub's retained legacy deployment path.
 	if n.announcesHotUpdate() {
 		capabilities = append(capabilities, nodeproto.SessionHost)
+	}
+	if screenport.PreviewWebRTCSupported(n.screenMedia()) {
+		capabilities = append(capabilities, nodeproto.PreviewWebRTCV1)
 	}
 	return nodeproto.WithOptionalCapability(capabilities, os.Getenv("PERSONA_SKYDIVE") == "1", nodeproto.PersonaSkydiveV1)
 }

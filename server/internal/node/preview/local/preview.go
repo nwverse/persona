@@ -172,6 +172,12 @@ type previewTab struct {
 	allowPrivate bool
 	proxyAuth    remoteProxyAuth
 
+	// bridge, streamID and tabID bind the active tab to the preview input bridge (input_bridge.go). streamID is
+	// preview.open's stream/session id and tabID is the tab label bound in WebRTC signaling.
+	bridge   *previewInputBridge
+	streamID string
+	tabID    string
+
 	featPNG            bool
 	frameGen           uint64
 	stillTimer         *time.Timer
@@ -254,6 +260,7 @@ func (t *previewTab) async(method string, params any, then func(json.RawMessage,
 func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams.Mux, logf func(string, ...any)) (any, error) {
 	var p struct {
 		ID     string  `json:"id"`
+		Tab    string  `json:"tab"`
 		Port   int     `json:"port"`
 		Path   string  `json:"path"`
 		W      int     `json:"w"`
@@ -264,6 +271,11 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 	if err := json.Unmarshal(params, &p); err != nil || p.ID == "" || p.Port <= 0 || p.Port > 65535 {
 		return nil, errors.New("preview.open: need id and port")
 	}
+	tab, err := normalizePreviewTab(p.Tab)
+	if err != nil {
+		return nil, &rpc.Error{Code: "invalid_argument", Message: err.Error()}
+	}
+	p.Tab = tab
 	if p.Path == "" || p.Path[0] != '/' {
 		p.Path = "/" + p.Path
 	}
@@ -292,10 +304,16 @@ func (host *Host) Open(ctx context.Context, params json.RawMessage, mux *streams
 		host.release(logf)
 		return nil, &rpc.Error{Code: "browser_failed", Message: err.Error()}
 	}
+	if _, err := host.bindPreviewTab(p.ID, p.Tab, t); err != nil {
+		t.close()
+		host.release(logf)
+		return nil, &rpc.Error{Code: "failed", Message: err.Error()}
+	}
 	mine, theirs := net.Pipe()
 	if err := mux.Open(p.ID); err != nil {
 		mine.Close()
 		theirs.Close()
+		t.stopInputBridge()
 		t.close()
 		host.release(logf)
 		return nil, err
@@ -477,6 +495,7 @@ func (t *previewTab) close() {
 // run serves the tab until the web leaves or the tab goes away.
 func (t *previewTab) run(start string) {
 	defer t.conn.Close()
+	defer t.stopInputBridge()
 	defer t.stopStill()
 	defer t.close()
 	go t.readWeb()

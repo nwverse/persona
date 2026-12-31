@@ -1,0 +1,621 @@
+package nodescreen
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+
+	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+type rtcTestHost struct {
+	bridge screenport.PreviewInputBridge
+}
+
+func (h rtcTestHost) Logf() func(string, ...any)                        { return func(string, ...any) {} }
+func (h rtcTestHost) Streams() screenport.StreamHost                    { return nil }
+func (h rtcTestHost) AwakeWatch() func()                                { return func() {} }
+func (h rtcTestHost) Session(string) screenport.Session                 { return nil }
+func (h rtcTestHost) PreviewInputBridge() screenport.PreviewInputBridge { return h.bridge }
+
+var _ screenport.PreviewRTCSignaler = (*Service)(nil)
+
+func newRTCTestService(bridge screenport.PreviewInputBridge) *Service {
+	return New(rtcTestHost{bridge: bridge})
+}
+
+func rtcRPCCode(err error) string {
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
+func rtcTestCandidate() *nodeproto.PreviewRTCICECandidate {
+	mid := "0"
+	idx := uint16(0)
+	return &nodeproto.PreviewRTCICECandidate{
+		Candidate:     "candidate:1 1 udp 2122260223 127.0.0.1 54400 typ host",
+		SDPMid:        mid,
+		SDPMLineIndex: &idx,
+	}
+}
+
+func rtcSignal(kind, session, tab string, epoch, generation uint64) nodeproto.PreviewRTCSignal {
+	sig := nodeproto.PreviewRTCSignal{
+		Version: nodeproto.PreviewRTCSignalVersion, Kind: kind,
+		Session: session, Tab: tab, Epoch: epoch, Generation: generation,
+	}
+	switch kind {
+	case nodeproto.PreviewRTCSignalOffer, nodeproto.PreviewRTCSignalAnswer:
+		sig.SDP = "v=0\r\n"
+	case nodeproto.PreviewRTCSignalCandidate:
+		sig.Candidate = rtcTestCandidate()
+	case nodeproto.PreviewRTCSignalDegrade:
+		sig.Degrade = &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCFallbackError}
+	}
+	return sig
+}
+
+func rtcPeerForTest(t *testing.T, svc *Service, key rtcPeerKey) *rtcPeer {
+	t.Helper()
+	m := svc.rtcManager()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.peers[key]
+}
+
+func rtcPeerSnapshotForTest(svc *Service, key rtcPeerKey) (rtcPeerSnapshot, bool) {
+	m := svc.rtcManager()
+	m.mu.Lock()
+	p := m.peers[key]
+	m.mu.Unlock()
+	if p == nil {
+		return rtcPeerSnapshot{}, false
+	}
+	return p.snapshot(), true
+}
+
+func TestRTCSignalFixtureReplay(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "spec", "fixtures", "preview-rtc", "signaling.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name    string          `json:"name"`
+			Valid   bool            `json:"valid"`
+			Error   string          `json:"error"`
+			Payload json.RawMessage `json:"payload"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.Version != nodeproto.PreviewRTCSignalVersion || len(fixture.Cases) == 0 {
+		t.Fatalf("signaling fixture version %d with %d cases", fixture.Version, len(fixture.Cases))
+	}
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var sig nodeproto.PreviewRTCSignal
+			if err := json.Unmarshal(tc.Payload, &sig); err != nil {
+				t.Fatalf("fixture payload does not decode into the typed envelope: %v", err)
+			}
+			err := validateRTCSignal(sig)
+			if tc.Valid {
+				if err != nil {
+					t.Fatalf("valid fixture rejected: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("invalid fixture accepted: %+v", sig)
+			}
+			if tc.Error == "" || !strings.Contains(err.Error(), tc.Error) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.Error)
+			}
+		})
+	}
+}
+
+func TestRTCFSMFixtureReplay(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "spec", "fixtures", "preview-rtc", "fsm-cases.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name      string `json:"name"`
+			Capable   bool   `json:"capable"`
+			TimeoutMS int    `json:"timeout_ms"`
+			Initial   struct {
+				State  string `json:"state"`
+				Reason string `json:"reason"`
+			} `json:"initial"`
+			Steps []struct {
+				Op            string  `json:"op"`
+				AtMS          int64   `json:"at_ms"`
+				Epoch         uint64  `json:"epoch"`
+				Generation    uint64  `json:"generation"`
+				DegradeReason string  `json:"degrade_reason"`
+				State         string  `json:"state"`
+				Reason        *string `json:"reason"`
+				Accepted      *bool   `json:"accepted"`
+				Changed       *bool   `json:"changed"`
+			} `json:"steps"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil {
+		t.Fatal(err)
+	}
+	if fixture.Version != 1 || len(fixture.Cases) == 0 {
+		t.Fatalf("fsm fixture version %d with %d cases", fixture.Version, len(fixture.Cases))
+	}
+	base := time.Unix(0, 0).UTC()
+	for _, tc := range fixture.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			f := newRTCFSM(tc.Capable, time.Duration(tc.TimeoutMS)*time.Millisecond)
+			initial := f.snapshot()
+			if initial.State != tc.Initial.State || initial.Reason != tc.Initial.Reason {
+				t.Fatalf("initial = %s/%q, want %s/%q", initial.State, initial.Reason, tc.Initial.State, tc.Initial.Reason)
+			}
+			lastRank := rtcTestStateRank(initial.State)
+			for i, step := range tc.Steps {
+				at := base.Add(time.Duration(step.AtMS) * time.Millisecond)
+				var res rtcFSMStep
+				switch step.Op {
+				case "offer":
+					res = f.offer(at, step.Epoch, step.Generation)
+				case "answer":
+					res = f.answer(at, step.Epoch, step.Generation)
+				case "candidate":
+					res = f.candidate(at, step.Epoch, step.Generation)
+				case "connected":
+					res = f.connected(at, step.Epoch, step.Generation)
+				case "degrade":
+					res = f.degrade(at, step.Epoch, step.Generation, step.DegradeReason)
+				case "tick":
+					res = f.tick(at)
+				case "close":
+					res = f.close()
+				default:
+					t.Fatalf("step %d: unknown op %q", i, step.Op)
+				}
+				snap := f.snapshot()
+				if snap.State != step.State {
+					t.Fatalf("step %d (%s): state = %s, want %s", i, step.Op, snap.State, step.State)
+				}
+				rank := rtcTestStateRank(snap.State)
+				if rank < lastRank {
+					t.Fatalf("step %d (%s): state rank fell from %d to %d", i, step.Op, lastRank, rank)
+				}
+				lastRank = rank
+				if step.Reason != nil && snap.Reason != *step.Reason {
+					t.Fatalf("step %d (%s): reason = %q, want %q", i, step.Op, snap.Reason, *step.Reason)
+				}
+				if step.Accepted != nil && res.Accepted != *step.Accepted {
+					t.Fatalf("step %d (%s): accepted = %v, want %v", i, step.Op, res.Accepted, *step.Accepted)
+				}
+				if step.Changed != nil && res.Changed != *step.Changed {
+					t.Fatalf("step %d (%s): changed = %v, want %v", i, step.Op, res.Changed, *step.Changed)
+				}
+			}
+		})
+	}
+}
+
+func rtcTestStateRank(state string) int {
+	switch state {
+	case nodeproto.PreviewRTCStateIdle:
+		return 0
+	case nodeproto.PreviewRTCStateConnecting:
+		return 1
+	case nodeproto.PreviewRTCStateWebRTC:
+		return 2
+	case nodeproto.PreviewRTCStateDegradedCDP:
+		return 3
+	case nodeproto.PreviewRTCStateClosed:
+		return 4
+	}
+	return -1
+}
+
+func TestRTCPeerInvalidSignalReturnsStructuredRPCError(t *testing.T) {
+	key := rtcPeerKey{session: "v1", tab: "tab-1"}
+	bridge := newRTCTestBridge(key)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	bad := []nodeproto.PreviewRTCSignal{
+		{Version: 2, Kind: nodeproto.PreviewRTCSignalOffer, Session: "v1", Tab: "tab-1", Epoch: 1, Generation: 1, SDP: "v=0\r\n"},
+		{Version: 1, Kind: nodeproto.PreviewRTCSignalOffer, Session: "", Tab: "tab-1", Epoch: 1, Generation: 1, SDP: "v=0\r\n"},
+		{Version: 1, Kind: "bye", Session: "v1", Tab: "tab-1", Epoch: 1, Generation: 1},
+		{Version: 1, Kind: nodeproto.PreviewRTCSignalOffer, Session: "v1", Tab: "tab-1", Epoch: 0, Generation: 1, SDP: "v=0\r\n"},
+	}
+	for _, sig := range bad {
+		if _, err := svc.Signal(context.Background(), sig); rtcRPCCode(err) != "invalid_argument" {
+			t.Fatalf("Signal(%+v) error = %v, want invalid_argument", sig, err)
+		}
+	}
+	if svc.rtcManager().peerCount() != 0 || bridge.boundCount() != 0 {
+		t.Fatalf("invalid signals created peers: peers=%d bound=%d", svc.rtcManager().peerCount(), bridge.boundCount())
+	}
+	// Unknown tab fails closed before creating a peer.
+	if _, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "missing", 1, 1)); rtcRPCCode(err) != "not_found" {
+		t.Fatalf("unknown tab error = %v, want not_found", err)
+	}
+}
+
+func TestRTCPeerStaleAndPerSessionOrdering(t *testing.T) {
+	k1 := rtcPeerKey{session: "v1", tab: "tab-1"}
+	k2 := rtcPeerKey{session: "v1", tab: "tab-2"}
+	bridge := newRTCTestBridge(k1, k2)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	ctx := context.Background()
+
+	// First tab accepts epoch 2 generation 5 and degrades.
+	res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalDegrade, "v1", "tab-1", 2, 5))
+	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateDegradedCDP || res.Transport != nodeproto.PreviewRTCTransportCDP {
+		t.Fatalf("degrade = %+v, %v", res, err)
+	}
+	// Same pair, older epoch and older generation are stale for the whole session, including another tab.
+	for _, stale := range []nodeproto.PreviewRTCSignal{
+		rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-1", 2, 5),
+		rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-2", 1, 99),
+		rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-2", 2, 4),
+	} {
+		res, err := svc.Signal(ctx, stale)
+		if err != nil || res.Accepted || res.Epoch != 2 || res.Generation != 5 {
+			t.Fatalf("stale signal %+v = %+v, %v, want accepted=false at 2/5", stale, res, err)
+		}
+	}
+	// A strictly newer pair is accepted on the second tab and never resurrects the degraded first tab.
+	res, err = svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-2", 2, 6))
+	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateIdle {
+		t.Fatalf("fresh candidate on tab-2 = %+v, %v", res, err)
+	}
+	res, err = svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalOffer, "v1", "tab-1", 3, 1))
+	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateDegradedCDP || res.Fallback != nodeproto.PreviewRTCFallbackError {
+		t.Fatalf("offer after degrade = %+v, %v", res, err)
+	}
+}
+
+func TestRTCPeerTimeoutDegradesToCDP(t *testing.T) {
+	key := rtcPeerKey{session: "v1", tab: "tab-1"}
+	bridge := newRTCTestBridge(key)
+	svc := newRTCTestService(bridge)
+	svc.rtcTimeout = 60 * time.Millisecond
+	defer svc.EndAll()
+	if got := svc.rtcManager().timeout(); got != svc.rtcTimeout {
+		t.Fatalf("test timeout override = %s, want %s", got, svc.rtcTimeout)
+	}
+	res, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalAnswer, "v1", "tab-1", 1, 1))
+	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateConnecting {
+		t.Fatalf("answer = %+v, %v", res, err)
+	}
+	eventually(t, "connect timeout transitions to degraded_cdp/ice_timeout", func() bool {
+		snap, ok := rtcPeerSnapshotForTest(svc, key)
+		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == nodeproto.PreviewRTCFallbackICETimeout
+	})
+	res, err = svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalOffer, "v1", "tab-1", 2, 1))
+	if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateDegradedCDP ||
+		res.Transport != nodeproto.PreviewRTCTransportCDP || res.Fallback != nodeproto.PreviewRTCFallbackICETimeout || res.AnswerSDP != "" {
+		t.Fatalf("offer after timeout = %+v, %v", res, err)
+	}
+	// Default timeout stays the contract's 4 s.
+	plain := newRTCTestService(nil)
+	defer plain.EndAll()
+	if got := plain.rtcManager().timeout(); got != 4*time.Second {
+		t.Fatalf("default connect timeout = %s, want 4s", got)
+	}
+	if screenport.PreviewRTCConnectTimeout != 4*time.Second {
+		t.Fatalf("PreviewRTCConnectTimeout = %s, want 4s", screenport.PreviewRTCConnectTimeout)
+	}
+}
+
+func TestRTCPeerBoundsPeersAndCandidates(t *testing.T) {
+	keys := make([]rtcPeerKey, 0, rtcMaxPeers+1)
+	for i := 0; i < rtcMaxPeers+1; i++ {
+		keys = append(keys, rtcPeerKey{session: "s", tab: "tab-" + string(rune('a'+i))})
+	}
+	bridge := newRTCTestBridge(keys...)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	ctx := context.Background()
+	for i := 0; i < rtcMaxPeers; i++ {
+		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", keys[i].tab, uint64(i+1), 1))
+		if err != nil || !res.Accepted {
+			t.Fatalf("peer %d: %+v, %v", i, res, err)
+		}
+	}
+	if _, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "s", keys[rtcMaxPeers].tab, 100, 1)); rtcRPCCode(err) != "resource_exhausted" {
+		t.Fatalf("peer cap error = %v, want resource_exhausted", err)
+	}
+	svc.EndAll()
+	if svc.rtcManager().peerCount() != 0 || bridge.boundCount() != 0 {
+		t.Fatalf("EndAll left peers=%d bound=%d", svc.rtcManager().peerCount(), bridge.boundCount())
+	}
+
+	// Candidate flood: bounded pending candidates degrade the peer instead of growing memory.
+	key := rtcPeerKey{session: "c", tab: "tab-1"}
+	cb := newRTCTestBridge(key)
+	cs := newRTCTestService(cb)
+	defer cs.EndAll()
+	var lastErr error
+	for i := 1; i <= rtcMaxRemoteCandidates+1; i++ {
+		_, lastErr = cs.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "c", "tab-1", 1, uint64(i)))
+	}
+	if rtcRPCCode(lastErr) != "resource_exhausted" {
+		t.Fatalf("candidate cap error = %v, want resource_exhausted", lastErr)
+	}
+	snap, ok := rtcPeerSnapshotForTest(cs, key)
+	if !ok || snap.State != nodeproto.PreviewRTCStateDegradedCDP || snap.Reason != nodeproto.PreviewRTCFallbackError {
+		t.Fatalf("candidate flood snapshot = %+v/%v", snap, ok)
+	}
+}
+
+func TestRTCPeerTabCloseAndEndAllTeardown(t *testing.T) {
+	k1 := rtcPeerKey{session: "v1", tab: "tab-1"}
+	k2 := rtcPeerKey{session: "v2", tab: "tab-1"}
+	k3 := rtcPeerKey{session: "v3", tab: "tab-1"}
+	bridge := newRTCTestBridge(k1, k2, k3)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	ctx := context.Background()
+	for _, key := range []rtcPeerKey{k1, k2, k3} {
+		res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalAnswer, key.session, key.tab, 1, 1))
+		if err != nil || !res.Accepted || res.State != nodeproto.PreviewRTCStateConnecting {
+			t.Fatalf("connect %+v = %+v, %v", key, res, err)
+		}
+	}
+	p1 := rtcPeerForTest(t, svc, k1)
+	if p1 == nil {
+		t.Fatal("no peer for tab-1")
+	}
+	bridge.closeTab("v1", "tab-1")
+	select {
+	case <-p1.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tab close did not close the bound peer")
+	}
+	if !p1.isClosed() || svc.rtcManager().peerCount() != 2 || bridge.boundCount() != 2 {
+		t.Fatalf("after tab close closed=%v peers=%d bound=%d", p1.isClosed(), svc.rtcManager().peerCount(), bridge.boundCount())
+	}
+	if _, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v1", "tab-1", 2, 1)); rtcRPCCode(err) != "not_found" {
+		t.Fatalf("signal to closed tab error = %v, want not_found", err)
+	}
+	p2 := rtcPeerForTest(t, svc, k2)
+	p3 := rtcPeerForTest(t, svc, k3)
+	svc.EndAll()
+	for _, p := range []*rtcPeer{p2, p3} {
+		if p == nil {
+			t.Fatal("missing peer before EndAll")
+		}
+		select {
+		case <-p.done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("EndAll did not close a peer")
+		}
+	}
+	if svc.rtcManager().peerCount() != 0 || bridge.boundCount() != 0 {
+		t.Fatalf("EndAll left peers=%d bound=%d", svc.rtcManager().peerCount(), bridge.boundCount())
+	}
+	// The service remains usable after EndAll and starts fresh ordering state.
+	res, err := svc.Signal(ctx, rtcSignal(nodeproto.PreviewRTCSignalCandidate, "v2", "tab-1", 1, 1))
+	if err != nil || !res.Accepted {
+		t.Fatalf("signal after EndAll = %+v, %v", res, err)
+	}
+}
+
+func TestRTCPeerDataChannelDegradeEventTeardown(t *testing.T) {
+	key := rtcPeerKey{session: "v1", tab: "tab-1"}
+	bridge := newRTCTestBridge(key)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	if _, err := svc.Signal(context.Background(), rtcSignal(nodeproto.PreviewRTCSignalAnswer, "v1", "tab-1", 1, 1)); err != nil {
+		t.Fatal(err)
+	}
+	p := rtcPeerForTest(t, svc, key)
+	if p == nil {
+		t.Fatal("missing peer")
+	}
+	p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: nodeproto.PreviewRTCFallbackUnsupported})
+	eventually(t, "data channel degrade transitions to degraded_cdp", func() bool {
+		snap, ok := rtcPeerSnapshotForTest(svc, key)
+		return ok && snap.State == nodeproto.PreviewRTCStateDegradedCDP && snap.Reason == nodeproto.PreviewRTCFallbackUnsupported
+	})
+}
+
+func candidateFromInit(init webrtc.ICECandidateInit) nodeproto.PreviewRTCICECandidate {
+	c := nodeproto.PreviewRTCICECandidate{Candidate: init.Candidate}
+	if init.SDPMid != nil {
+		c.SDPMid = *init.SDPMid
+	}
+	if init.SDPMLineIndex != nil {
+		idx := *init.SDPMLineIndex
+		c.SDPMLineIndex = &idx
+	}
+	if init.UsernameFragment != nil {
+		c.UsernameFragment = *init.UsernameFragment
+	}
+	return c
+}
+
+func TestRTCLoopbackDataChannelIntegration(t *testing.T) {
+	key := rtcPeerKey{session: "v1", tab: "tab-1"}
+	bridge := newRTCTestBridge(key)
+	svc := newRTCTestService(bridge)
+	defer svc.EndAll()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	api, err := defaultRTCAPI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := api.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	clientCandidates := make(chan webrtc.ICECandidateInit, 64)
+	client.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			return
+		}
+		select {
+		case clientCandidates <- c.ToJSON():
+		default:
+		}
+	})
+	dc, err := client.CreateDataChannel(rtcDataChannelInput, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := make(chan struct{})
+	var openOnce sync.Once
+	dc.OnOpen(func() { openOnce.Do(func() { close(opened) }) })
+	offer, err := client.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.Signal(ctx, nodeproto.PreviewRTCSignal{
+		Version: nodeproto.PreviewRTCSignalVersion, Kind: nodeproto.PreviewRTCSignalOffer,
+		Session: "v1", Tab: "tab-1", Epoch: 1, Generation: 1, SDP: offer.SDP,
+	})
+	if err != nil {
+		t.Fatalf("offer signal: %v", err)
+	}
+	if !res.Accepted || res.State != nodeproto.PreviewRTCStateConnecting || res.AnswerSDP == "" || len(res.Candidates) == 0 {
+		t.Fatalf("offer result = %+v", res)
+	}
+	if err := client.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: res.AnswerSDP}); err != nil {
+		t.Fatalf("set remote answer: %v", err)
+	}
+	for _, c := range res.Candidates {
+		if err := client.AddICECandidate(candidateInit(c)); err != nil {
+			t.Fatalf("add node candidate %+v: %v", c, err)
+		}
+	}
+
+	var genMu sync.Mutex
+	generation := uint64(1)
+	nextGeneration := func() uint64 {
+		genMu.Lock()
+		defer genMu.Unlock()
+		generation++
+		return generation
+	}
+	stopTrickle := make(chan struct{})
+	trickleDone := make(chan struct{})
+	trickleErr := make(chan error, 1)
+	go func() {
+		defer close(trickleDone)
+		for {
+			select {
+			case <-stopTrickle:
+				return
+			case init := <-clientCandidates:
+				sig := nodeproto.PreviewRTCSignal{
+					Version: nodeproto.PreviewRTCSignalVersion, Kind: nodeproto.PreviewRTCSignalCandidate,
+					Session: "v1", Tab: "tab-1", Epoch: 1, Generation: nextGeneration(),
+					Candidate: rtcTestCandidateFromValue(candidateFromInit(init)),
+				}
+				if _, err := svc.Signal(ctx, sig); err != nil {
+					select {
+					case trickleErr <- err:
+					default:
+					}
+					return
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("client DataChannel never opened")
+	}
+	waitWithin(t, 5*time.Second, "node peer reaches webrtc", func() bool {
+		snap, ok := rtcPeerSnapshotForTest(svc, key)
+		return ok && snap.State == nodeproto.PreviewRTCStateWebRTC
+	})
+	if err := dc.SendText(`{"t":"mouse","type":"down","x":10,"y":20,"button":"left","buttons":1,"clicks":1}`); err != nil {
+		t.Fatalf("send mouse: %v", err)
+	}
+	waitWithin(t, 5*time.Second, "mouse event delivered to bridge", func() bool {
+		for _, ev := range bridge.deliveredEvents() {
+			if ev.Kind == "mouse" && ev.Type == "down" && ev.X == 10 && ev.Y == 20 && ev.Button == "left" {
+				return true
+			}
+		}
+		return false
+	})
+	binaryEv := nodeproto.PreviewInputEvent{Kind: "resize", W: 500, H: 600, DPR: 2}
+	frame, err := encodeRTCDataChannelBinary(binaryEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dc.Send(frame); err != nil {
+		t.Fatalf("send binary resize: %v", err)
+	}
+	waitWithin(t, 5*time.Second, "binary resize event delivered to bridge", func() bool {
+		for _, ev := range bridge.deliveredEvents() {
+			if ev.Kind == "resize" && ev.W == 500 && ev.H == 600 && ev.DPR == 2 {
+				return true
+			}
+		}
+		return false
+	})
+	close(stopTrickle)
+	<-trickleDone
+	select {
+	case err := <-trickleErr:
+		t.Fatalf("trickle candidate signal failed: %v", err)
+	default:
+	}
+
+	// Explicit degrade tears the peer down one-way to CDP.
+	degrade, err := svc.Signal(ctx, nodeproto.PreviewRTCSignal{
+		Version: nodeproto.PreviewRTCSignalVersion, Kind: nodeproto.PreviewRTCSignalDegrade,
+		Session: "v1", Tab: "tab-1", Epoch: 2, Generation: 1,
+		Degrade: &nodeproto.PreviewRTCDegrade{Reason: nodeproto.PreviewRTCFallbackError, Detail: "viewer chose cdp"},
+	})
+	if err != nil || !degrade.Accepted || degrade.State != nodeproto.PreviewRTCStateDegradedCDP ||
+		degrade.Transport != nodeproto.PreviewRTCTransportCDP || degrade.Fallback != nodeproto.PreviewRTCFallbackError {
+		t.Fatalf("degrade result = %+v, %v", degrade, err)
+	}
+	after, err := svc.Signal(ctx, nodeproto.PreviewRTCSignal{
+		Version: nodeproto.PreviewRTCSignalVersion, Kind: nodeproto.PreviewRTCSignalOffer,
+		Session: "v1", Tab: "tab-1", Epoch: 3, Generation: 1, SDP: offer.SDP,
+	})
+	if err != nil || !after.Accepted || after.State != nodeproto.PreviewRTCStateDegradedCDP || after.AnswerSDP != "" {
+		t.Fatalf("offer after degrade = %+v, %v", after, err)
+	}
+	svc.EndAll()
+	if svc.rtcManager().peerCount() != 0 || bridge.boundCount() != 0 {
+		t.Fatalf("EndAll left peers=%d bound=%d", svc.rtcManager().peerCount(), bridge.boundCount())
+	}
+}
+
+func rtcTestCandidateFromValue(c nodeproto.PreviewRTCICECandidate) *nodeproto.PreviewRTCICECandidate {
+	return &c
+}
