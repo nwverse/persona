@@ -276,7 +276,7 @@ type Manager struct {
 	logger        *log.Logger
 	store         Store
 	kbHealth      kbHealthCache
-	voiceModels   xcall.VoiceModelCache
+	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
