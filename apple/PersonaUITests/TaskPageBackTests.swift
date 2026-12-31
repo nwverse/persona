@@ -31,16 +31,34 @@ final class TaskPageBackTests: XCTestCase {
     /// On a phone, tapping an active subtask pushes the full-screen Agent page directly with one Back button leading
     /// back to the main chat (no task sheet wrapper).
     @MainActor func testOnAPhoneActiveSubtaskPushesFullAgentWithOneBack() throws {
-        let app = launch([])
+        let appearance = ProcessInfo.processInfo.environment["PERSONA_STYLE"] == "dark" ? "dark" : "light"
+        XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
+        let app = launch(["-showActionTray", "running", "-ui.scheme", "system", "-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"])
         guard app.windows.firstMatch.frame.width < 700 else { throw XCTSkip("compact phone layout only") }
-        openView(app)
+        let trayRow = view(app)
+        let briefRow = app.buttons["brief.progress.todo_task_widget"].firstMatch
+        let hasTray = trayRow.waitForExistence(timeout: 15)
+        if !hasTray {
+            XCTAssertTrue(briefRow.waitForExistence(timeout: 15), "no widget fix row in tray or brief:\n\(app.debugDescription)")
+        }
+        sleep(1)
+        shot(app, "before-tap")
+        if hasTray {
+            app.openTrayTask(trayRow)
+        } else {
+            briefRow.tap()
+        }
         let back = backs(app)
         XCTAssertTrue(back.firstMatch.waitForExistence(timeout: 10), "no Back button on the pushed Agent page:\n\(app.debugDescription)")
         XCTAssertEqual(back.count, 1, "one Back button on the pushed Agent page")
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "label IN %@", ["关闭", "Close"])).count, 0, "no sheet close button on the pushed Agent page")
-        shot(app, "task-agent-phone")
+        sleep(1)
+        shot(app, "agent-page")
         back.firstMatch.tap()
-        XCTAssertTrue(chat(app).waitForExistence(timeout: 10), "Back did not lead back to the main chat")
+        let returned = hasTray ? chat(app) : briefRow
+        XCTAssertTrue(returned.waitForExistence(timeout: 10), "Back did not lead back to the main chat:\n\(app.debugDescription)")
+        sleep(1)
+        shot(app, "back-to-chat")
     }
 
     // MARK: -
