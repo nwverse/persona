@@ -33,6 +33,11 @@ type ExtractDoneRecord struct {
 	// marker records. Optional/omitempty so pre-E2 markers decode empty.
 	Prompt string `json:"prompt,omitempty"`
 	At     string `json:"at"`
+	// ExtractAt is the immutable extraction-batch timestamp matching RawEntry.At
+	// from the original fresh extraction. Mode-switch replays update At without
+	// overwriting ExtractAt so peer-pack recovery remains stable across mode
+	// transitions (R5-P0-1). Legacy records without ExtractAt fall back to At.
+	ExtractAt string `json:"extract_at,omitempty"`
 	// Month is the YYYY-MM archive month.
 	Month string `json:"month"`
 	// ArchiveKey is RawEntry.Key inside the monthly archive.
@@ -148,11 +153,20 @@ func (d *ExtractDoneStore) AppendBatch(recs []ExtractDoneRecord) error {
 	return nil
 }
 
+// EffectiveExtractAt returns the immutable extraction-batch timestamp for r,
+// falling back to At for legacy done records written before ExtractAt existed.
+func (r ExtractDoneRecord) EffectiveExtractAt() string {
+	if r.ExtractAt != "" {
+		return r.ExtractAt
+	}
+	return r.At
+}
+
 // PeerRecordsForDay returns committed ExtractDoneRecords of the same chat
 // whose multi-day pack SourceDays/SourceDayFingerprints cover (day, fp),
-// ordered newest-first by At. Used as defense-in-depth recovery when a crash
-// persisted a peer day's done marker in a multi-day pack before this day's
-// own done marker was written (R4-P0-2).
+// ordered newest-first by EffectiveExtractAt. Used as defense-in-depth recovery
+// when a crash persisted a peer day's done marker in a multi-day pack before
+// this day's own done marker was written (R4-P0-2 & R5-P0-1).
 func (d *ExtractDoneStore) PeerRecordsForDay(chat, day, fp string) ([]ExtractDoneRecord, error) {
 	if chat == "" || day == "" || fp == "" {
 		return nil, nil
@@ -176,8 +190,9 @@ func (d *ExtractDoneStore) PeerRecordsForDay(chat, day, fp string) ([]ExtractDon
 		out = append(out, rec)
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].At != out[j].At {
-			return out[i].At > out[j].At
+		ei, ej := out[i].EffectiveExtractAt(), out[j].EffectiveExtractAt()
+		if ei != ej {
+			return ei > ej
 		}
 		return out[i].Key > out[j].Key
 	})

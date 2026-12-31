@@ -438,11 +438,11 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			preEv = inPlanEvByID[e.ID]
 			needHydrate = false
 		}
-		// R4-P1-2: align CLI/replay commit planning with runtime Curator.Observe
-		// overlap-twin merging so two different-ID candidates citing the same
-		// line/quote with high text similarity merge into the lexicographically
-		// smallest matching live twin instead of splitting into a second entry.
-		if preBase == nil && entry.ToolErrorKey(e) == "" {
+		// R4-P1-2 & R5-P1-2: align CLI/replay commit planning with runtime
+		// Curator.Observe overlap-twin merging strictly for DailyPipeline
+		// projections (p.ViaDailyPipeline == true), leaving legacy h3- archive
+		// exact-ID semantics unchanged.
+		if p.ViaDailyPipeline && preBase == nil && entry.ToolErrorKey(e) == "" {
 			var bestTwin *entry.Entry
 			var bestSrc string // "plan", "overlay", or "hot"
 			consider := func(t *entry.Entry, src string) {

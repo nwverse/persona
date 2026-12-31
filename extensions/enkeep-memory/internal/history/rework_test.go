@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -996,14 +997,18 @@ func TestR4_P0_2_AppendBatchAtomicRollbackAndSlotsCount(t *testing.T) {
 		t.Fatalf("R4-P0-2 violation: failed AppendBatch left %d bytes on disk, want 0 after Truncate rollback", fi.Size())
 	}
 
-	// 2. R4-P2-1: Multi-day fresh pack persists accurate settled Slots > 0 in ExtractDoneRecord.
+	// 2. R4-P2-1 & R5-P1-3: Multi-day fresh pack in ModePilot where Day 1 and
+	//    Day 2 update the SAME single-value slot (self|edu.highest). Day 2 MUST
+	//    settle against the live popIdx containing Day 1's committed entry (seeing
+	//    both records and classifying Current + Historical), and persisted
+	//    ExtractDoneRecord.Slots MUST match outcome.Slots > 0!
 	hs2, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
 	kb := newFakeKB()
-	kb.addDay("slots-chat", "2025-10-01", []string{"09:00 " + norm.Me + ": I completed my master degree in computer science at Harbor University."}, "")
-	kb.addDay("slots-chat", "2025-10-02", []string{"10:00 " + norm.Me + ": I currently live in Seattle near the waterfront."}, "")
+	kb.addDay("slots-chat", "2025-10-01", []string{"09:00 " + norm.Me + ": I completed my bachelor degree at Harbor College in 2018."}, "")
+	kb.addDay("slots-chat", "2025-10-02", []string{"10:00 " + norm.Me + ": I completed my master degree in computer science at Harbor University in 2022."}, "")
 	q := hs2.TypedQueue()
 	for _, it := range []QueueItem{
 		{Chat: "slots-chat", Day: "2025-10-01", Fingerprint: "fp-slot-1", Era: EraHistory, Kind: QueueKindEnqueued},
@@ -1018,26 +1023,29 @@ func TestR4_P0_2_AppendBatchAtomicRollbackAndSlotsCount(t *testing.T) {
 			"observations": [
 				{
 					"facet":"persona","type":"edu.highest",
-					"text":"My highest education is a master degree in computer science at Harbor University.",
-					"domain":"life","kind":"state","vt":{"f":"2020","p":"year","b":"event"},"ctx":"real",
+					"text":"My highest education is a bachelor degree at Harbor College graduated in 2018.",
+					"domain":"life","kind":"state","vt":{"f":"2018","p":"year","b":"event"},"ctx":"real",
 					"impact":{"moment":"kb_lookup","action":"answer education history","object":"education"},
-					"evidence":[{"n":1,"quote":"I completed my master degree in computer science at Harbor University.","speaker":"Me"}]
+					"evidence":[{"n":1,"quote":"I completed my bachelor degree at Harbor College in 2018.","speaker":"Me"}]
 				},
 				{
 					"facet":"persona","type":"edu.highest",
-					"text":"My highest education is a master degree in computer science confirmed.",
-					"domain":"life","kind":"state","vt":{"f":"2020","p":"year","b":"event"},"ctx":"real",
+					"text":"My highest education is a master degree in computer science at Harbor University graduated in 2022.",
+					"domain":"life","kind":"state","vt":{"f":"2022","p":"year","b":"event"},"ctx":"real",
 					"impact":{"moment":"kb_lookup","action":"answer education history","object":"education"},
-					"evidence":[{"n":2,"quote":"I currently live in Seattle near the waterfront.","speaker":"Me"}]
+					"evidence":[{"n":2,"quote":"I completed my master degree in computer science at Harbor University in 2022.","speaker":"Me"}]
 				}
 			],
 			"facts": []
 		}`, nil
 	})
+	sink := &memorySink{}
 	cfg := DefaultExecConfig()
-	cfg.Mode = ModeShadow
+	cfg.Mode = ModePilot
 	cfg.Now = fixedClock()
 	cfg.Model = caller
+	cfg.Sink = sink
+	cfg.Population = &fakePopulation{}
 	cfg.MaxUnitsPerRun = 10
 	cfg.MemorySample = func() int64 { return 10 }
 
@@ -1045,8 +1053,28 @@ func TestR4_P0_2_AppendBatchAtomicRollbackAndSlotsCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunExecute slots check: %v", err)
 	}
-	if len(rep.Outcomes) != 2 {
-		t.Fatalf("expected 2 outcomes, got %d", len(rep.Outcomes))
+	if len(rep.Outcomes) != 2 || len(sink.commits) != 2 {
+		t.Fatalf("expected 2 outcomes and 2 commits, got outcomes=%d commits=%d", len(rep.Outcomes), len(sink.commits))
+	}
+	// Verify sequential same-slot visibility under commitMu (R5-P1-3):
+	// Day 1 settles with 1 record; Day 2 MUST see Day 1's committed record in popIdx (2 records total)
+	// and classify both Current (2022 master) and Historical (2018 bachelor)!
+	if len(sink.commits[0].SlotResults) != 1 || len(sink.commits[0].SlotResults[0].Records) != 1 {
+		t.Fatalf("R5-P1-3 violation: Day 1 slot records = %+v, want 1 record", sink.commits[0].SlotResults)
+	}
+	if len(sink.commits[1].SlotResults) != 1 || len(sink.commits[1].SlotResults[0].Records) != 2 {
+		t.Fatalf("R5-P1-3 violation: Day 2 failed to see Day 1 committed same-slot record in popIdx! SlotResults=%+v", sink.commits[1].SlotResults)
+	}
+	day2Dec := sink.commits[1].SlotResults[0].Decision
+	if len(day2Dec.Current) != 1 || len(day2Dec.Disputed) != 1 || len(day2Dec.Historical) != 0 {
+		t.Fatalf("R5-P1-3 violation: Day 2 same-slot settlement Current=%d Disputed=%d Historical=%d, want 1/1/0 (dec=%+v)",
+			len(day2Dec.Current), len(day2Dec.Disputed), len(day2Dec.Historical), day2Dec)
+	}
+	if len(day2Dec.Current[0].Sources) == 0 || day2Dec.Current[0].Sources[0].Day != "2025-10-01" {
+		t.Fatalf("R5-P1-3 violation: Day 2 Current should preserve Day 1 (2025-10-01) record from live popIdx; got %+v", day2Dec.Current[0])
+	}
+	if len(day2Dec.Disputed[0].Sources) == 0 || day2Dec.Disputed[0].Sources[0].Day != "2025-10-02" {
+		t.Fatalf("R5-P1-3 violation: Day 2 Disputed should reflect Day 2 (2025-10-02) competing against Day 1; got %+v", day2Dec.Disputed[0])
 	}
 	for _, oc := range rep.Outcomes {
 		rec, ok, derr := hs2.ExtractDone().Latest(oc.Chat, oc.Day, oc.Fingerprint)
@@ -1205,30 +1233,384 @@ func TestR3_P1_3_SingleDayCommitAndArchiveReplayRespectYieldCheck(t *testing.T) 
 			t.Fatal(err)
 		}
 
-		// Trigger YieldCheck on the 3rd call (1=pre-run, 2=processWork, 3=right before replay finalizeDay!).
-		var yc atomic.Int32
+		// R5-P1-4: trigger YieldCheck DETERMINISTICALLY only AFTER prepareDay
+		// has entered the replay path (2nd ReadDay call: 1st is scan-phase,
+		// 2nd is inside prepareDay AFTER processWork's YieldCheck already
+		// returned false and right BEFORE prepareDay's replay checkPackStop!).
+		// Deleting the checkPackStop before finalizeDay guarantees this test fails.
+		var dayReads atomic.Int32
+		var enteredReplayPrepare atomic.Bool
+		hookKB := &hookedKBReader{
+			KBReader: kb,
+			onReadDay: func(_ context.Context, chat, day string) (KBDay, error) {
+				d, derr := kb.ReadDay(context.Background(), chat, day)
+				if dayReads.Add(1) >= 2 {
+					enteredReplayPrepare.Store(true)
+				}
+				return d, derr
+			},
+		}
 		sink := &memorySink{}
 		cfg := DefaultExecConfig()
 		cfg.Mode = ModePilot
 		cfg.Now = fixedClock()
 		cfg.Model = &fakeCaller{failIfCalled: true}
 		cfg.Sink = sink
+		cfg.PrivacyKeywords = []string{"nonmatching-trigger-privacy-read"}
 		cfg.MaxUnitsPerRun = 10
 		cfg.MemorySample = func() int64 { return 10 }
 		cfg.YieldCheck = func(context.Context) (bool, string) {
-			if yc.Add(1) >= 3 {
+			if enteredReplayPrepare.Load() {
 				return true, "daily_run_active"
 			}
 			return false, ""
 		}
 
-		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: hookKB, Queue: q, Config: cfg})
 		if err != nil {
 			t.Fatalf("RunExecute replay yield: %v", err)
 		}
+		if !enteredReplayPrepare.Load() {
+			t.Fatalf("R5-P1-4 setup error: YieldCheck fired before prepareDay entered replay path (dayReads=%d)", dayReads.Load())
+		}
 		if !rep.Yielded || rep.Acked != 0 || len(sink.commits) != 0 {
-			t.Fatalf("R3-P1-3 violation: archive replay bypassed YieldCheck before finalize (Yielded=%v Acked=%d commits=%d rep=%+v)",
+			t.Fatalf("R3-P1-3/R5-P1-4 violation: archive replay bypassed YieldCheck before finalize (Yielded=%v Acked=%d commits=%d rep=%+v)",
 				rep.Yielded, rep.Acked, len(sink.commits), rep)
+		}
+	})
+}
+
+type hookedKBReader struct {
+	KBReader
+	onReadDay func(ctx context.Context, chat, day string) (KBDay, error)
+}
+
+func (h *hookedKBReader) ReadDay(ctx context.Context, chat, day string) (KBDay, error) {
+	if h.onReadDay != nil {
+		return h.onReadDay(ctx, chat, day)
+	}
+	return h.KBReader.ReadDay(ctx, chat, day)
+}
+
+type failingIOAfterN struct {
+	data    []byte
+	pos     int64
+	failAt  int64
+	failErr error
+}
+
+func (f *failingIOAfterN) Read(p []byte) (int, error) {
+	if f.pos >= f.failAt {
+		return 0, f.failErr
+	}
+	rem := f.failAt - f.pos
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	if f.pos+int64(len(p)) > int64(len(f.data)) {
+		p = p[:int64(len(f.data))-f.pos]
+	}
+	n := copy(p, f.data[f.pos:])
+	f.pos += int64(n)
+	if f.pos >= f.failAt {
+		return n, f.failErr
+	}
+	return n, nil
+}
+
+func (f *failingIOAfterN) ReadAt(p []byte, off int64) (int, error) {
+	if off >= f.failAt {
+		return 0, f.failErr
+	}
+	if off >= int64(len(f.data)) {
+		return 0, io.EOF
+	}
+	end := off + int64(len(p))
+	if end > f.failAt {
+		n := copy(p, f.data[off:f.failAt])
+		return n, f.failErr
+	}
+	if end > int64(len(f.data)) {
+		n := copy(p, f.data[off:])
+		return n, io.EOF
+	}
+	return copy(p, f.data[off:end]), nil
+}
+
+func (f *failingIOAfterN) Close() error { return nil }
+
+func TestR5_P0_2_MultiLineGzipAfterCorruptionAndIOErrorNeverTruncate(t *testing.T) {
+	buildGzipMember := func(lines ...RawEntry) []byte {
+		t.Helper()
+		var raw bytes.Buffer
+		enc := json.NewEncoder(&raw)
+		enc.SetEscapeHTML(false)
+		for _, r := range lines {
+			if err := enc.Encode(r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		if _, err := gz.Write(raw.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return gzBuf.Bytes()
+	}
+
+	t.Run("valid_multiline_gzip_member_passes_cleanly", func(t *testing.T) {
+		arch, err := NewMonthlyRawArchive(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(arch.Dir(), "2025-04.jsonl.gz")
+		ml := buildGzipMember(
+			RawEntry{Key: "k-ml-1", Chat: "c1", Day: "2025-04-01", Text: `{"observations":[],"facts":[]}`},
+			RawEntry{Key: "k-ml-2", Chat: "c1", Day: "2025-04-02", Text: `{"observations":[],"facts":[]}`},
+		)
+		if err := os.WriteFile(p, ml, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repaired, rerr := arch.RepairCorruptTail("2025-04")
+		if rerr != nil || repaired {
+			t.Fatalf("R5-P0-2 violation: valid multi-line gzip member returned (%v, %v), want (false, nil)", repaired, rerr)
+		}
+	})
+
+	t.Run("valid_A_corrupt_B_multiline_valid_C_refuses_truncation", func(t *testing.T) {
+		arch, err := NewMonthlyRawArchive(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(arch.Dir(), "2025-05.jsonl.gz")
+		memA := buildGzipMember(RawEntry{Key: "k-A", Chat: "c1", Day: "2025-05-01", Text: `{"observations":[],"facts":[]}`})
+		corruptB := []byte{0x1f, 0x8b, 0x08, 0x00, 0xba, 0xad, 0xf0, 0x0d}
+		// Member C is physically intact and holds TWO JSONL records!
+		memC := buildGzipMember(
+			RawEntry{Key: "k-C1", Chat: "c1", Day: "2025-05-03", Text: `{"observations":[],"facts":[]}`},
+			RawEntry{Key: "k-C2", Chat: "c1", Day: "2025-05-04", Text: `{"observations":[],"facts":[]}`},
+		)
+		combined := append(append(append([]byte(nil), memA...), corruptB...), memC...)
+		if err := os.WriteFile(p, combined, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		repaired, rerr := arch.RepairCorruptTail("2025-05")
+		if rerr == nil || repaired {
+			t.Fatalf("R5-P0-2 violation: mid-archive corruption before intact multi-line member C should refuse truncation; got (%v, %v)", repaired, rerr)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != int64(len(combined)) {
+			t.Fatalf("R5-P0-2 violation: intact multi-line member C was truncated! size=%d want=%d", fi.Size(), len(combined))
+		}
+		if aerr := arch.Append("2025-05", RawEntry{Key: "k-after", Chat: "c1", Day: "2025-05-05", Text: `{}`}); aerr == nil {
+			t.Fatalf("R5-P0-2/R4-P1-3 violation: Append succeeded into corrupt month 2025-05")
+		}
+	})
+
+	t.Run("underlying_io_error_preserves_file_untouched", func(t *testing.T) {
+		arch, err := NewMonthlyRawArchive(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := filepath.Join(arch.Dir(), "2025-06.jsonl.gz")
+		memA := buildGzipMember(RawEntry{Key: "k-io-A", Chat: "c1", Day: "2025-06-01", Text: `{"observations":[],"facts":[]}`})
+		memB := buildGzipMember(RawEntry{Key: "k-io-B", Chat: "c1", Day: "2025-06-02", Text: `{"observations":[],"facts":[]}`})
+		combined := append(append([]byte(nil), memA...), memB...)
+		if err := os.WriteFile(p, combined, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ioErr := errors.New("simulated underlying EIO")
+		arch.openForRepairHook = func(string) (repairFile, int64, error) {
+			return &failingIOAfterN{
+				data:    combined,
+				failAt:  int64(len(memA) + 4),
+				failErr: ioErr,
+			}, int64(len(combined)), nil
+		}
+		repaired, rerr := arch.RepairCorruptTail("2025-06")
+		if !errors.Is(rerr, ioErr) || repaired {
+			t.Fatalf("R5-P0-2 violation: expected underlying EIO without truncation, got (%v, %v)", repaired, rerr)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Size() != int64(len(combined)) {
+			t.Fatalf("R5-P0-2 violation: file truncated on underlying I/O error (%d -> %d)", len(combined), fi.Size())
+		}
+		// Clearing transient I/O hook allows clean verification without permanent poison!
+		arch.openForRepairHook = nil
+		repaired2, rerr2 := arch.RepairCorruptTail("2025-06")
+		if rerr2 != nil || repaired2 {
+			t.Fatalf("R5-P0-2 violation: clean retry after transient I/O error failed: (%v, %v)", repaired2, rerr2)
+		}
+	})
+}
+
+func TestR5_P1_1_PrivacyScanRepairsTornTailAndNeverPersistsTransientReadError(t *testing.T) {
+	t.Run("torn_tail_repaired_before_privacy_scan_replays_cleanly", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.addDay("r5p11-a", "2025-11-10", []string{"09:00 " + norm.Me + ": Public milestone line for torn tail privacy scan."}, "")
+		day, _ := kb.ReadDay(context.Background(), "r5p11-a", "2025-11-10")
+		fp := FingerprintDay("r5p11-a", "2025-11-10", CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
+		it := QueueItem{Chat: "r5p11-a", Day: "2025-11-10", Fingerprint: fp, Era: EraHistory, Kind: QueueKindEnqueued}
+		if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+		re := RawEntry{
+			Key: ak, Chat: it.Chat, Day: it.Day, At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: schema.DailyPrompt,
+			Text: `{"observations":[],"facts":[]}`, InputMeta: []string{"chat:r5p11-a"},
+			SourceDays: []string{it.Day}, SourceDayFingerprints: map[string]string{it.Day: fp},
+		}
+		if err := arch.Append("2025-11", re); err != nil {
+			t.Fatal(err)
+		}
+		// Append torn trailing gzip bytes AFTER valid member re!
+		p := filepath.Join(arch.Dir(), "2025-11.jsonl.gz")
+		f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = f.Write([]byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad})
+		_ = f.Close()
+
+		if err := hs.ExtractDone().Append(ExtractDoneRecord{
+			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+			Mode: "shadow", Prompt: schema.DailyPrompt, At: "2026-12-01T00:00:00Z", ExtractAt: "2026-12-01T00:00:00Z",
+			Month: "2025-11", ArchiveKey: ak, ArchiveDigest: ArchiveDigest(re),
+			PrivacyGuard: PrivacyGuardID([]string{"old-unrelated"}, nil), InputHasContext: true,
+			SourceDays: []string{it.Day}, SourceDayFingerprints: map[string]string{it.Day: fp},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		sink := &memorySink{}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.Model = &fakeCaller{failIfCalled: true}
+		cfg.Sink = sink
+		cfg.PrivacyKeywords = []string{"nonmatching-policy-word"}
+		cfg.MaxUnitsPerRun = 10
+		cfg.MemorySample = func() int64 { return 10 }
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: hs.TypedQueue(), Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.Replayed != 1 || rep.SkippedUnsafeArchive != 0 || rep.Acked != 1 {
+			t.Fatalf("R5-P1-1 violation: torn tail was not repaired before privacy scan; rep=%+v", rep)
+		}
+		ps := hs.PrivacySkips()
+		if err := ps.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if rec, ok := ps.Match(QueueKey(it.Chat, it.Day, it.Fingerprint), PrivacyGuardID(cfg.PrivacyKeywords, nil)); ok {
+			t.Fatalf("R5-P1-1 violation: unexpected privacy skip persisted: %+v", rec)
+		}
+	})
+
+	t.Run("transient_read_error_never_persisted_as_privacy_skip", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.addDay("r5p11-b", "2025-11-01", []string{"09:00 " + norm.Me + ": Day one public milestone message for cross-day source check."}, "")
+		kb.addDay("r5p11-b", "2025-11-02", []string{"09:00 " + norm.Me + ": Day two public milestone message for cross-day source check."}, "")
+		d1, _ := kb.ReadDay(context.Background(), "r5p11-b", "2025-11-01")
+		d2, _ := kb.ReadDay(context.Background(), "r5p11-b", "2025-11-02")
+		fp1 := FingerprintDay("r5p11-b", "2025-11-01", CanonicalDayLines(d1.Messages), time.Time{}).Fingerprint
+		fp2 := FingerprintDay("r5p11-b", "2025-11-02", CanonicalDayLines(d2.Messages), time.Time{}).Fingerprint
+		it := QueueItem{Chat: "r5p11-b", Day: "2025-11-02", Fingerprint: fp2, Era: EraHistory, Kind: QueueKindEnqueued}
+		if _, err := hs.TypedQueue().EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+		arch, err := hs.RawArchive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		ak := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+		re := RawEntry{
+			Key: ak, Chat: it.Chat, Day: it.Day, At: "2026-12-01T00:00:00Z", Step: "daily", Prompt: schema.DailyPrompt,
+			Text:                  `{"observations":[],"facts":[]}`,
+			SourceDays:            []string{"2025-11-01", "2025-11-02"},
+			SourceDayFingerprints: map[string]string{"2025-11-01": fp1, "2025-11-02": fp2},
+		}
+		if err := arch.Append("2025-11", re); err != nil {
+			t.Fatal(err)
+		}
+		if err := hs.ExtractDone().Append(ExtractDoneRecord{
+			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+			Mode: "shadow", Prompt: schema.DailyPrompt, At: "2026-12-01T00:00:00Z", ExtractAt: "2026-12-01T00:00:00Z",
+			Month: "2025-11", ArchiveKey: ak, ArchiveDigest: ArchiveDigest(re),
+			PrivacyGuard:          PrivacyGuardID([]string{"old-unrelated"}, nil),
+			SourceDays:            []string{"2025-11-01", "2025-11-02"},
+			SourceDayFingerprints: map[string]string{"2025-11-01": fp1, "2025-11-02": fp2},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		var failDay1 atomic.Bool
+		failDay1.Store(true)
+		flakyKB := &hookedKBReader{
+			KBReader: kb,
+			onReadDay: func(ctx context.Context, chat, day string) (KBDay, error) {
+				if day == "2025-11-01" && failDay1.Load() {
+					return KBDay{}, errors.New("transient filesystem I/O timeout")
+				}
+				return kb.ReadDay(ctx, chat, day)
+			},
+		}
+		sink := &memorySink{}
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModePilot
+		cfg.Now = fixedClock()
+		cfg.Model = &fakeCaller{failIfCalled: true}
+		cfg.Sink = sink
+		cfg.PrivacyKeywords = []string{"nonmatching-policy-word"}
+		cfg.MaxUnitsPerRun = 10
+		cfg.MemorySample = func() int64 { return 10 }
+
+		// Round 1: transient error fails closed (0 replayed, 0 committed) AND writes ZERO privacy skips!
+		rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: flakyKB, Queue: hs.TypedQueue(), Config: cfg})
+		if err != nil {
+			t.Fatalf("Round 1 RunExecute: %v", err)
+		}
+		if rep1.Replayed != 0 || rep1.Committed != 0 || rep1.SkippedUnsafeArchive != 0 || len(rep1.Errors) == 0 {
+			t.Fatalf("R5-P1-1 violation: transient read error should fail closed with error, not unsafe skip; rep1=%+v", rep1)
+		}
+		ps := hs.PrivacySkips()
+		if err := ps.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if rec, ok := ps.Match(QueueKey(it.Chat, it.Day, it.Fingerprint), PrivacyGuardID(cfg.PrivacyKeywords, nil)); ok {
+			t.Fatalf("R5-P1-1 violation: transient read error was persisted into privacy-skip.jsonl: %+v", rec)
+		}
+
+		// Round 2: once transient I/O error clears, Day 2 replays cleanly!
+		failDay1.Store(false)
+		rep2, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: flakyKB, Queue: hs.TypedQueue(), Config: cfg})
+		if err != nil {
+			t.Fatalf("Round 2 RunExecute: %v", err)
+		}
+		if rep2.Replayed != 1 || rep2.Committed != 1 || rep2.Acked != 1 {
+			t.Fatalf("R5-P1-1 violation: unit did not recover on clean retry after transient I/O error; rep2=%+v", rep2)
 		}
 	})
 }

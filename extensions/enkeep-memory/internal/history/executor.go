@@ -821,11 +821,20 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				hasDoneRecord = has
 				if has && rec.PrivacyGuard != guardID {
 					unsafe := removedLines > 0 || chatPrivate
+					var privReadErr error
 					if !unsafe && rec.InputHasContext {
-						unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, rec, inputPrivacy)
+						unsafe, privReadErr = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, rec, inputPrivacy)
 					}
-					if !unsafe {
-						unsafe = archiveSourceDaysUnsafe(ctx, deps.KB, deps.Store, it, rec, nil, inputPrivacy)
+					if !unsafe && privReadErr == nil {
+						unsafe, privReadErr = archiveSourceDaysUnsafe(ctx, deps.KB, deps.Store, it, rec, nil, inputPrivacy)
+					}
+					if privReadErr != nil {
+						// R5-P1-1: never persist transient I/O or corrupt-archive
+						// read failures as permanent privacy-skip markers; fail
+						// closed for this round only and report the error.
+						addError("privacy check archive %s: %v", key, privReadErr)
+						policySkipped[key] = true
+						continue
 					}
 					if unsafe {
 						// A legacy/differently guarded archive may contain newly
@@ -1113,8 +1122,8 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	// finalizeDay executes the serialized state-touching tail (settlement,
 	// extraction-done marker, sink commit, periodic checkpoint flush) for one
 	// projected day. Callers do not hold commitMu.
-	finalizeDay := func(r RankedQueueItem, p *UnitProjection, raw, answerPrompt, month, archiveKey, archiveDigest string,
-		replayed, hadDone, skipDoneAppend, alreadySettled bool, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, sourceDayFPs map[string]string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
+	finalizeDay := func(r RankedQueueItem, p *UnitProjection, raw, answerPrompt, month, archiveKey, archiveDigest, extractAt string,
+		replayed, hadDone, skipDoneAppend, alreadySettled bool, preMarkedSlots int, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, sourceDayFPs map[string]string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
 		it := r.Item
 		oc := UnitOutcome{
 			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -1148,7 +1157,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		oc.Current = cur
 		oc.Historical = hist
 
-		appendMarker := !skipDoneAppend && (!replayed || (hadDone && existingRec.Mode != string(cfg.Mode)))
+		// R5-P1-3: if Phase A2 pre-marked Slots from a preview settlement and
+		// live lock-held settlement produced a different slot count, append an
+		// updated done marker preserving the immutable ExtractAt & ArchiveDigest.
+		slotsDiverged := skipDoneAppend && preMarkedSlots >= 0 && len(p.SlotResults) != preMarkedSlots
+		appendMarker := (!skipDoneAppend && (!replayed || (hadDone && existingRec.Mode != string(cfg.Mode)))) || slotsDiverged
 		if appendMarker {
 			donePrompt := answerPrompt
 			if replayed && existingRec.Prompt != "" {
@@ -1160,6 +1173,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			markerSourceDayFPs := sourceDayFPs
 			markerViaDaily := viaDailyPipeline
 			markerDigest := archiveDigest
+			markerExtractAt := extractAt
+			if markerExtractAt == "" {
+				markerExtractAt = nowRFCUnit
+			}
 			if replayed {
 				guardForMarker = existingRec.PrivacyGuard
 				inputHasContext = existingRec.InputHasContext
@@ -1172,11 +1189,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				if markerDigest == "" {
 					markerDigest = existingRec.ArchiveDigest
 				}
+				// R5-P0-1: preserve the immutable extraction-batch timestamp
+				// across mode-switch replays so peer-pack recovery still matches!
+				if ea := existingRec.EffectiveExtractAt(); ea != "" {
+					markerExtractAt = ea
+				}
 				markerViaDaily = markerViaDaily || existingRec.ViaDailyPipeline
 			}
 			doneRec := ExtractDoneRecord{
 				Key: oc.Key, Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
-				Batch: it.Batch, Mode: string(cfg.Mode), Prompt: donePrompt, At: nowRFCUnit,
+				Batch: it.Batch, Mode: string(cfg.Mode), Prompt: donePrompt, At: nowRFCUnit, ExtractAt: markerExtractAt,
 				Month: month, ArchiveKey: archiveKey, ArchiveDigest: markerDigest, AnswerBytes: len(raw),
 				Observations: p.Observations, Facts: p.Facts, NonRealFiltered: p.NonRealFiltered,
 				Entries: len(p.Entries), Slots: len(p.SlotResults),
@@ -1306,7 +1328,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			// (falling back to last valid row only for legacy done records without
 			// ArchiveDigest) so a later uncommitted Phase-A archive row can never
 			// be silently vouchsafed by an older done marker.
-			if archived, aerr := loadArchivedAnswerForDone(deps.Store, existingRec); aerr == nil && archived.Text != "" {
+			if archived, aerr := loadArchivedAnswerForDone(ctx, deps.Store, existingRec); aerr == nil && archived.Text != "" {
 				archivedEntry = archived
 				raw = archived.Text
 				replayed = true
@@ -1319,7 +1341,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			} else if aerr != nil {
 				addError("archive replay %s: %v", oc.Key, aerr)
 			}
-		} else if peerRaw, synthRec, ok := findPeerPackArchiveForDay(deps.Store, done, it); ok {
+		} else if peerRaw, synthRec, ok := findPeerPackArchiveForDay(ctx, deps.Store, done, it); ok {
 			// R4-P0-2 defense-in-depth: if a crash persisted a peer day's done
 			// marker in a multi-day pack before this day's own done marker landed,
 			// recover this day's exact archived cross-day RawEntry through the
@@ -1379,15 +1401,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				(replayed && !sameStringSlice(archivedEntry.SourceDays, existingRec.SourceDays)))
 			if needSourceCheck {
 				unsafe := removedLines > 0 || chatPrivate
+				var privReadErr error
 				if !unsafe && existingRec.InputHasContext {
-					unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, existingRec, privacy)
+					unsafe, privReadErr = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, existingRec, privacy)
 				}
-				if !unsafe {
+				if !unsafe && privReadErr == nil {
 					var archPtr *RawEntry
 					if replayed {
 						archPtr = &archivedEntry
 					}
-					unsafe = archiveSourceDaysUnsafe(ctx, deps.KB, deps.Store, it, existingRec, archPtr, privacy)
+					unsafe, privReadErr = archiveSourceDaysUnsafe(ctx, deps.KB, deps.Store, it, existingRec, archPtr, privacy)
+				}
+				if privReadErr != nil {
+					// R5-P1-1: never persist transient I/O or corrupt-archive
+					// read failures as permanent privacy-skip markers.
+					oc.Status = "error"
+					oc.Error = "privacy check archive: " + privReadErr.Error()
+					return packCandidate{}, &oc
 				}
 				if unsafe {
 					recordSkip(it, skipReasonUnsafeArchivedAnswer)
@@ -1472,7 +1502,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				if stopped, ok := checkPackStop([]packCandidate{{Ranked: r}}, true); ok && len(stopped) > 0 {
 					return packCandidate{}, &stopped[0]
 				}
-				doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, ArchiveDigest(archivedEntry), true, hadDone, false, false, existingRec, 0, sourceDays, sourceDayFPs, p.ViaDailyPipeline, nowRFCUnit)
+				extractAt := archivedEntry.At
+				if ea := existingRec.EffectiveExtractAt(); ea != "" {
+					extractAt = ea
+				}
+				doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, ArchiveDigest(archivedEntry), extractAt, true, hadDone, false, false, -1, existingRec, 0, sourceDays, sourceDayFPs, p.ViaDailyPipeline, nowRFCUnit)
 				return packCandidate{}, &doneOc
 			}
 		}
@@ -1967,13 +2001,17 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 		}
 
-		// Phase A2 (R3-P0-2, R4-P0-2, R4-P2-1): for multi-day packs, check stop
-		// ONCE before Phase A2, pre-settle all projections under commitMu so
-		// Slots counts match final outcomes, and durably persist ALL days'
-		// ArchiveDigest-bound ExtractDoneRecords in ONE atomic AppendBatch call
-		// BEFORE Phase B commits or Acks any day.
+		// Phase A2 (R3-P0-2, R4-P0-2, R4-P2-1, R5-P0-1, R5-P1-3): for multi-day
+		// packs, check stop ONCE before Phase A2, compute initial preview Slots
+		// under commitMu without mutating popIdx, and write ALL days'
+		// ArchiveDigest- and ExtractAt-bound ExtractDoneRecords in one contiguous
+		// AppendBatch write+fsync (with truncate rollback on failure) BEFORE
+		// Phase B commits or Acks any day. In Pilot/Active modes, Phase B still
+		// re-settles each day sequentially under commitMu against the live
+		// updated popIdx so same-slot commits remain visible to subsequent days!
 		preMarked := false
 		alreadySettled := false
+		var preMarkedSlots []int
 		if len(days) > 1 {
 			if stopped, ok := checkPackStop(days, true); ok {
 				if len(stopped) > 0 && packModelCalls > 0 {
@@ -1992,11 +2030,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				}
 			}
 			asOf := cfg.Now().Format("2006-01-02")
+			preMarkedSlots = make([]int, len(days))
 			for i := range days {
 				settleUnitProjectionWithIndex(dayProjs[i], popIdx, cfg.Corrections, asOf, cfg.Aliases)
+				preMarkedSlots[i] = len(dayProjs[i].SlotResults)
 			}
 			commitMu.Unlock()
-			alreadySettled = true
+			// Only Shadow mode skips re-settlement in Phase B (Shadow never
+			// commits entries into popIdx). Pilot/Active MUST re-settle each day
+			// under commitMu in Phase B so earlier days' commits update popIdx!
+			alreadySettled = cfg.Mode == ModeShadow
 
 			doneRecs := make([]ExtractDoneRecord, len(days))
 			for i, d := range days {
@@ -2008,11 +2051,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				}
 				doneRecs[i] = ExtractDoneRecord{
 					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
-					Batch: it.Batch, Mode: string(cfg.Mode), Prompt: schema.DailyPrompt, At: nowRFCUnit,
+					Batch: it.Batch, Mode: string(cfg.Mode), Prompt: schema.DailyPrompt, At: nowRFCUnit, ExtractAt: nowRFCUnit,
 					Month: pd.month, ArchiveKey: pd.archiveKey, ArchiveDigest: pd.archiveDigest,
 					AnswerBytes: len(perDayRaws[i]), Observations: dayProjs[i].Observations,
 					Facts: dayProjs[i].Facts, NonRealFiltered: dayProjs[i].NonRealFiltered,
-					Entries: len(dayProjs[i].Entries), Slots: len(dayProjs[i].SlotResults),
+					Entries: len(dayProjs[i].Entries), Slots: preMarkedSlots[i],
 					ModelCalls: unitMC, Replayed: false,
 					PrivacyGuard: guardID, InputHasContext: true,
 					SourceDays: pd.sourceDays, SourceDayFingerprints: pd.sourceFPs, ViaDailyPipeline: pipelineVer != "",
@@ -2042,7 +2085,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				unitMC = packModelCalls
 			}
 			pd := preparedDays[i]
-			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, pd.month, pd.archiveKey, pd.archiveDigest, false, false, preMarked, alreadySettled, ExtractDoneRecord{}, unitMC, pd.sourceDays, pd.sourceFPs, pipelineVer != "", nowRFCUnit)
+			pSlots := -1
+			if preMarked && i < len(preMarkedSlots) {
+				pSlots = preMarkedSlots[i]
+			}
+			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, pd.month, pd.archiveKey, pd.archiveDigest, nowRFCUnit, false, false, preMarked, alreadySettled, pSlots, ExtractDoneRecord{}, unitMC, pd.sourceDays, pd.sourceFPs, pipelineVer != "", nowRFCUnit)
 			outcomes = append(outcomes, oc)
 		}
 		return outcomes
@@ -2394,16 +2441,22 @@ func sameStringSlice(a, b []string) bool {
 	return true
 }
 
+// errArchivedAnswerNotFound distinguishes a cleanly absent archive key/digest
+// from transient I/O or gzip corruption errors so privacy checks never persist
+// transient read errors as permanent privacy skips (R5-P1-1).
+var errArchivedAnswerNotFound = errors.New("history: archived answer not found")
+
 // archiveSourceDaysUnsafe checks every contributing day of the ACTUALLY
 // selected archived RawEntry (not solely ExtractDoneRecord) against pf AND
 // verifies its extraction-time canonical SHA-256 content fingerprint so
 // edited/drifted source days or newer uncommitted Phase-A raw rows cannot
-// bypass privacy rules on replay (P0-2/R3-P0-1). Fails closed whenever the
-// bound archive or any contributing day cannot be read, lacks a fingerprint,
-// disagrees between done and archive, has drifted, or loses any line.
-func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it QueueItem, rec ExtractDoneRecord, archivedPtr *RawEntry, pf InputPrivacy) bool {
+// bypass privacy rules on replay (P0-2/R3-P0-1). Distinguishes genuine policy /
+// drift / missing-day failures (returns true, nil) from transient archive or KB
+// read errors (returns false, err) so callers never persist transient I/O errors
+// as permanent privacy skips (R5-P1-1).
+func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it QueueItem, rec ExtractDoneRecord, archivedPtr *RawEntry, pf InputPrivacy) (bool, error) {
 	if !pf.contentActive() {
-		return false
+		return false, nil
 	}
 	// R3-P0-1: ALWAYS resolve and validate the ACTUAL selected RawEntry itself
 	// rather than trusting ExtractDoneRecord.SourceDays alone.
@@ -2413,15 +2466,18 @@ func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it 
 		archived = *archivedPtr
 		hasArchived = true
 	} else if store != nil && rec.Month != "" && rec.ArchiveKey != "" {
-		if loaded, err := loadArchivedAnswerForDone(store, rec); err == nil {
-			archived = loaded
-			hasArchived = true
-		} else {
-			return true
+		loaded, err := loadArchivedAnswerForDone(ctx, store, rec)
+		if err != nil {
+			if errors.Is(err, errArchivedAnswerNotFound) {
+				return true, nil
+			}
+			return false, err
 		}
+		archived = loaded
+		hasArchived = true
 	}
 	if hasArchived && rec.ArchiveDigest != "" && ArchiveDigest(archived) != rec.ArchiveDigest {
-		return true
+		return true, nil
 	}
 
 	seenDay := map[string]bool{}
@@ -2451,7 +2507,7 @@ func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it 
 		for k, v := range archived.SourceDayFingerprints {
 			if prev, ok := sourceDayFPs[k]; ok && prev != "" && v != "" && prev != v {
 				// Done marker and selected archive disagree on source day fingerprint: fail closed.
-				return true
+				return true, nil
 			}
 			sourceDayFPs[k] = v
 		}
@@ -2466,11 +2522,14 @@ func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it 
 		if wantPrimaryFP != "" {
 			day, err := kb.ReadDay(ctx, it.Chat, it.Day)
 			if err != nil {
-				return true
+				if errors.Is(err, ErrDayNotFound) {
+					return true, nil
+				}
+				return false, err
 			}
 			gotFP := FingerprintDay(it.Chat, it.Day, CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
 			if gotFP != wantPrimaryFP {
-				return true
+				return true, nil
 			}
 		}
 	}
@@ -2479,70 +2538,81 @@ func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it 
 			continue
 		}
 		if kb == nil {
-			return true
+			return true, nil
 		}
 		day, err := kb.ReadDay(ctx, it.Chat, sd)
 		if err != nil {
-			return true
+			if errors.Is(err, ErrDayNotFound) {
+				return true, nil
+			}
+			return false, err
 		}
 		wantFP := strings.TrimSpace(sourceDayFPs[sd])
 		gotFP := FingerprintDay(it.Chat, sd, CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
 		if wantFP == "" || gotFP != wantFP {
-			return true
+			return true, nil
 		}
 		if _, removed := pf.filterMessages(day.Messages); removed > 0 {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // archiveMetadataUnsafe evaluates whether a metadata-bearing archived answer
 // (InputHasContext == true) may contain metadata that now matches pf after a
 // privacy policy change. It checks BOTH the archived extraction-time metadata
 // snapshot (catching renamed or deleted chats/people/projects) and current KB
-// metadata strictly, failing closed whenever safety cannot be established.
-func archiveMetadataUnsafe(ctx context.Context, store *Store, chatNames *chatNameResolver, speakerCtx *speakerContextCache, it QueueItem, rec ExtractDoneRecord, pf InputPrivacy) bool {
+// metadata strictly, distinguishing genuine policy matches (true, nil) from
+// transient I/O or corrupt-archive read errors (false, err) (R5-P1-1).
+func archiveMetadataUnsafe(ctx context.Context, store *Store, chatNames *chatNameResolver, speakerCtx *speakerContextCache, it QueueItem, rec ExtractDoneRecord, pf InputPrivacy) (bool, error) {
 	if !pf.contentActive() || !rec.InputHasContext {
-		return false
+		return false, nil
 	}
-	archived, aerr := loadArchivedAnswerForDone(store, rec)
+	archived, aerr := loadArchivedAnswerForDone(ctx, store, rec)
 	if aerr != nil {
-		return true
+		if errors.Is(aerr, errArchivedAnswerNotFound) {
+			return true, nil
+		}
+		return false, aerr
 	}
 	if archivedMetadataMatchesPrivacy(archived, pf) {
-		return true
+		return true, nil
 	}
 	meta, merr := chatNames.resolveMeta(ctx, it.Chat)
 	if merr != nil {
-		if !errors.Is(merr, ErrKBChatNotFound) || len(archived.InputMeta) == 0 {
-			return true
+		if errors.Is(merr, ErrKBChatNotFound) {
+			return len(archived.InputMeta) == 0, nil
 		}
-		return false
+		return false, merr
 	}
 	matched, serr := speakerCtx.contextHasPrivacyMatchStrict(ctx, meta, pf)
 	if matched {
-		return true
+		return true, nil
 	}
 	if serr != nil {
-		if !errors.Is(serr, kbsrc.ErrNotFound) || len(archived.InputMeta) == 0 {
-			return true
+		if errors.Is(serr, kbsrc.ErrNotFound) {
+			return len(archived.InputMeta) == 0, nil
 		}
+		return false, serr
 	}
-	return false
+	return false, nil
 }
 
-// loadArchivedAnswerForDone returns the exact RawEntry bound to rec.ArchiveDigest
-// when present (preventing an older done marker from silently vouchsafing a
-// newer uncommitted Phase-A raw entry appended under the same ArchiveKey, R3-P0-1),
-// or falls back to selectLastValidRawEntry for legacy done markers without a digest.
-func loadArchivedAnswerForDone(store *Store, rec ExtractDoneRecord) (RawEntry, error) {
-	if strings.TrimSpace(rec.ArchiveDigest) == "" {
-		return loadArchivedAnswer(store, rec.Month, rec.ArchiveKey)
-	}
+// loadArchivedAnswerForDone repairs any proven trailing gzip tear on rec.Month
+// BEFORE reading the monthly archive (R5-P1-1), then returns the exact RawEntry
+// bound to rec.ArchiveDigest when present (R3-P0-1), or falls back to
+// selectLastValidRawEntry for legacy done markers without a digest.
+func loadArchivedAnswerForDone(ctx context.Context, store *Store, rec ExtractDoneRecord) (RawEntry, error) {
 	arch, err := store.RawArchive()
 	if err != nil {
 		return RawEntry{}, err
+	}
+	if _, rerr := arch.EnsureMonthReady(ctx, rec.Month); rerr != nil {
+		return RawEntry{}, rerr
+	}
+	if strings.TrimSpace(rec.ArchiveDigest) == "" {
+		return loadArchivedAnswer(store, rec.Month, rec.ArchiveKey)
 	}
 	var matched []RawEntry
 	err = arch.StreamMonth(rec.Month, func(e RawEntry) error {
@@ -2557,7 +2627,7 @@ func loadArchivedAnswerForDone(store *Store, rec ExtractDoneRecord) (RawEntry, e
 	if chosen, ok := selectRawEntryByDigest(matched, rec.ArchiveDigest); ok {
 		return chosen, nil
 	}
-	return RawEntry{}, fmt.Errorf("archived answer key %q digest %q not found in %s", rec.ArchiveKey, rec.ArchiveDigest, rec.Month)
+	return RawEntry{}, fmt.Errorf("%w: key %q digest %q in %s", errArchivedAnswerNotFound, rec.ArchiveKey, rec.ArchiveDigest, rec.Month)
 }
 
 func sameStringMap(a, b map[string]string) bool {
@@ -2585,9 +2655,11 @@ func cloneStringMap(m map[string]string) map[string]string {
 
 // findPeerPackArchiveForDay locates a multi-day archived RawEntry for it when
 // a peer day from the same pack already has a committed ExtractDoneRecord
-// vouching for (At, SourceDays, SourceDayFingerprints, ViaDailyPipeline),
-// allowing full cross-day fact recovery even if a crash split Phase A2 (R4-P0-2).
-func findPeerPackArchiveForDay(store *Store, done *ExtractDoneStore, it QueueItem) (RawEntry, ExtractDoneRecord, bool) {
+// vouching for (EffectiveExtractAt, SourceDays, SourceDayFingerprints,
+// ViaDailyPipeline), allowing full cross-day fact recovery even if a crash
+// split Phase A2 and a subsequent mode switch updated the peer's At timestamp
+// (R4-P0-2 & R5-P0-1).
+func findPeerPackArchiveForDay(ctx context.Context, store *Store, done *ExtractDoneStore, it QueueItem) (RawEntry, ExtractDoneRecord, bool) {
 	if store == nil || done == nil || len(it.Day) < 7 {
 		return RawEntry{}, ExtractDoneRecord{}, false
 	}
@@ -2601,6 +2673,9 @@ func findPeerPackArchiveForDay(store *Store, done *ExtractDoneStore, it QueueIte
 	if err != nil {
 		return RawEntry{}, ExtractDoneRecord{}, false
 	}
+	if _, rerr := arch.EnsureMonthReady(ctx, month); rerr != nil {
+		return RawEntry{}, ExtractDoneRecord{}, false
+	}
 	var cands []RawEntry
 	if err := arch.StreamMonth(month, func(e RawEntry) error {
 		if e.Key == archiveKey && e.Text != "" {
@@ -2611,9 +2686,10 @@ func findPeerPackArchiveForDay(store *Store, done *ExtractDoneStore, it QueueIte
 		return RawEntry{}, ExtractDoneRecord{}, false
 	}
 	for _, peer := range peers {
+		peerExtractAt := peer.EffectiveExtractAt()
 		for i := len(cands) - 1; i >= 0; i-- {
 			e := cands[i]
-			if peer.At != "" && e.At != peer.At {
+			if peerExtractAt != "" && e.At != peerExtractAt {
 				continue
 			}
 			if !sameStringSlice(e.SourceDays, peer.SourceDays) {
@@ -2634,6 +2710,7 @@ func findPeerPackArchiveForDay(store *Store, done *ExtractDoneStore, it QueueIte
 				Mode:                  "", // force finalizeDay to persist this day's own done record
 				Prompt:                e.Prompt,
 				At:                    e.At,
+				ExtractAt:             e.At,
 				Month:                 month,
 				ArchiveKey:            archiveKey,
 				ArchiveDigest:         ArchiveDigest(e),
@@ -2669,7 +2746,7 @@ func loadArchivedAnswer(store *Store, month, key string) (RawEntry, error) {
 		return RawEntry{}, err
 	}
 	if len(matched) == 0 {
-		return RawEntry{}, fmt.Errorf("archived answer key %q not found in %s", key, month)
+		return RawEntry{}, fmt.Errorf("%w: key %q in %s", errArchivedAnswerNotFound, key, month)
 	}
 	return selectLastValidRawEntry(matched)
 }
