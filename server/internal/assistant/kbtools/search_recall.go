@@ -85,6 +85,28 @@ var (
 
 func (s recallStatus) failed() bool { return s.err != nil }
 
+// searchSceneReader keeps automatic recall's caller scene and visibility
+// checks. Explicit searches must reject a provider budget cut before the
+// automatic context window can trim the response to a successful prefix.
+type searchSceneReader struct {
+	memorySearchReader
+	status recallStatus
+}
+
+func (r *searchSceneReader) PrimaryMemorySceneReads(ctx context.Context, bounds extmgr.MemoryReadBounds, params wire.MemoryEntriesParams, private bool) []extmgr.MemorySourceRead {
+	bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch
+	reads := r.memorySearchReader.PrimaryMemorySceneReads(ctx, bounds, params, private)
+	for _, read := range reads {
+		if errors.Is(read.Err, memoryhost.ErrReadNotGranted) && len(reads) == 1 {
+			r.status = recallDenied
+		}
+		if errors.Is(read.Err, context.DeadlineExceeded) {
+			r.status = recallTimeout
+		}
+	}
+	return reads
+}
+
 func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool) ([]assistantwire.KBSemanticMatch, recallStatus) {
 	caller := kbrel.CallerFromContext(ctx)
 	guest := guestPartition(ctx)
@@ -120,28 +142,40 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if readCtx.Err() != nil {
 		return nil, recallTimeout
 	}
-	bounds := extmgr.DefaultMemoryReadBounds()
-	bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch
-	bounds.MaxPages = 0
 	versioned, hasGeneration := reader.(interface{ MemorySourcesGeneration() uint64 })
 	var generation uint64
 	if hasGeneration {
 		generation = versioned.MemorySourcesGeneration()
 	}
-	reads := reader.PrimaryMemorySceneReads(readCtx, bounds, params, includeAssistantOnly)
-	for _, r := range reads {
-		if errors.Is(r.Err, memoryhost.ErrReadNotGranted) && len(reads) == 1 {
-			return nil, recallDenied
+	eligible := kind == "" && messages && CanReadProjectWorkspaces(ctx)
+	reuse := eligible && len(params.Projects) == 1
+	if eligible && !reuse && c.callerAuthority != nil {
+		if facts, err := c.callerAuthority.RetireCallerFacts(readCtx); err == nil && facts.isMain {
+			readCtx = WithOwnerMain(readCtx, nil)
+			reuse = true
 		}
-		if errors.Is(r.Err, context.DeadlineExceeded) {
-			return nil, recallTimeout
-		}
+	}
+	// Both paths use the search budget and the same provider generation fence.
+	source := &searchSceneReader{memorySearchReader: reader}
+	var entries []memoryapp.Entry
+	var completed bool
+	if reuse {
+		facts := semanticMainFacts(readCtx, c.sessionPlaces, e, source, query, personal)
+		entries, completed = facts.entries, facts.completed
+	} else {
+		bounds := extmgr.DefaultMemoryReadBounds()
+		bounds.MaxPages = 0
+		reads := source.PrimaryMemorySceneReads(readCtx, bounds, params, includeAssistantOnly)
+		merged, ok := mergePrimaryRecall(readCtx, reads, false)
+		entries, completed = merged.Entries(), ok
 	}
 	if readCtx.Err() != nil {
 		return nil, recallTimeout
 	}
-	merged, ok := mergePrimaryRecall(readCtx, reads, false)
-	if !ok {
+	if source.status != recallComplete {
+		return nil, source.status
+	}
+	if !completed {
 		return nil, recallFailed
 	}
 	if space == "main" {
@@ -167,13 +201,12 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		}
 	}
 	var out []assistantwire.KBSemanticMatch
-	for _, entry := range merged.Entries() {
+	for _, entry := range entries {
 		picked := entry.Assistant("")
-		ref := entry.SourceRef()
-		if !entry.Searchable() || (c.todoCheck && !memoryapp.TodoWhenAllows(picked.When, todoState)) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") || !searchSourceMatches(ref, kind, space, messages) {
+		if !entry.Searchable() || (c.todoCheck && !memoryapp.TodoWhenAllows(picked.When, todoState)) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") {
 			continue
 		}
-		if !entry.AllSources(func(src string) bool {
+		if !reuse && !entry.AllSources(func(src string) bool {
 			if guest != "" {
 				if scope, scoped := ScopeOf(ctx); scoped && scope.SkipPath(e)(src) {
 					return false

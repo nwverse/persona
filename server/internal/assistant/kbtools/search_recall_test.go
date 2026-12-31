@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -1041,7 +1043,7 @@ func TestMainFactsTrustedRulePriority(t *testing.T) {
 		reads++
 		return "Write report summaries in the requested language."
 	}
-	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), read)
+	ctx := WithOwnerMain(WithMemoryPersonal(t.Context(), true), read)
 	const q = "orchard testing report language"
 	for _, x := range []context.Context{WithMemoryPersonal(ctx, false), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Guest: true}), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Space: "other"})} {
 		if got := c.MainFacts(x, q); len(got) != 0 {
@@ -1060,7 +1062,7 @@ func TestMainFactsTrustedRulePriority(t *testing.T) {
 }
 
 func TestMainRulesRejectIncidentalTopic(t *testing.T) {
-	ctx := WithMainWorkingRules(t.Context(), func(context.Context) string { return "Verify deployment reports before reviewing a release." })
+	ctx := WithOwnerMain(t.Context(), func(context.Context) string { return "Verify deployment reports before reviewing a release." })
 	if len(mainWorkingFacts(ctx, "Which lighthouse deployment earned the glass award?")) != 0 {
 		t.Error("unrelated deployment rule")
 	}
@@ -1185,7 +1187,7 @@ func TestLeaderFactsPassAuthenticatedProject(t *testing.T) {
 
 func TestSlowSummaryKeepsAuthorizedRule(t *testing.T) {
 	h := newHost(t)
-	ctx, cancel := context.WithTimeout(WithMainWorkingRules(t.Context(), func(context.Context) string { return "Only run targeted tests, never all tests." }), 160*time.Millisecond)
+	ctx, cancel := context.WithTimeout(WithOwnerMain(t.Context(), func(context.Context) string { return "Only run targeted tests, never all tests." }), 160*time.Millisecond)
 	defer cancel()
 	got := collectMainFacts(ctx, h.e, "Can I run targeted tests?", func(ctx context.Context, _ string, _ int, _ func(string) bool) []kb.Hit { <-ctx.Done(); return nil })
 	if len(got) != 1 || ctx.Err() != nil {
@@ -1336,4 +1338,84 @@ func TestKBSearchStructuredMemoryInCodeExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("hidden", func(t *testing.T) { check(t, tool, false) })
+}
+
+type reuseSearchReader struct {
+	factRead
+	scene  wire.MemoryCallerScene
+	scope  extwire.MemoryTimeoutScope
+	calls  int
+	change bool
+}
+
+func (r *reuseSearchReader) MemorySourcesGeneration() uint64 {
+	if r.change {
+		return uint64(r.calls)
+	}
+	return 1
+}
+
+func (r *reuseSearchReader) PrimaryMemorySceneReads(_ context.Context, b extmgr.MemoryReadBounds, p wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	r.calls++
+	r.scene, r.scope = p.CallerScene, b.TimeoutScope
+	return r.factRead
+}
+
+func TestKBSearchReuseCompleteness(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.e.Store.PutSummary(kb.KindProject, "atlas", "Warehouse delivery details"); err != nil {
+		t.Fatal(err)
+	}
+	owner := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	empty := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}
+	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{{ID: "answer", Text: "Warehouse delivery details", Status: "active", Layer: "fact", SourceRef: "conversation:work"}}}
+	prefix := page
+	prefix.HasMore, prefix.After = true, "next"
+	for _, scene := range []wire.MemoryCallerScene{wire.MemoryCallerSceneOwnerMain, wire.MemoryCallerSceneOwnerLeader} {
+		ctx := owner
+		if scene == wire.MemoryCallerSceneOwnerLeader {
+			ctx = WithMemoryProject(ctx, "atlas")
+		}
+		for _, tc := range []struct {
+			name   string
+			reads  factRead
+			status recallStatus
+		}{
+			{"complete empty", factRead{empty}, recallComplete},
+			{"denied", factRead{{Err: memoryhost.ErrReadNotGranted}}, recallDenied},
+			{"timeout", factRead{{Err: context.DeadlineExceeded}}, recallTimeout},
+			{"missing response", nil, recallFailed},
+			{"unfinished page", factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{prefix}}}, recallFailed},
+			{"failed sibling", factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{page}}, {Err: kb.ErrSearchIncomplete}}, recallFailed},
+			{"generation changed", factRead{empty}, recallFailed},
+		} {
+			t.Run(string(scene)+"/"+tc.name, func(t *testing.T) {
+				reader := &reuseSearchReader{factRead: tc.reads, change: tc.name == "generation changed"}
+				c := NewWithSync(h, reader, WithCallerAuthority(h), WithSessionPlaces(h.SessionPlaces))
+				hits, status := c.searchRecall(ctx, h.e, "warehouse", "", true)
+				if status != tc.status || len(hits) != 0 {
+					t.Fatalf("status=%+v hits=%v", status, hits)
+				}
+				for _, query := range []string{"warehouse", "absentterm"} {
+					for _, format := range []string{"text", "structured"} {
+						args := json.RawMessage(fmt.Sprintf(`{"query":%q,"format":%q}`, query, format))
+						out, err := c.Tool(ctx, "kb_search", args)
+						if tc.status.failed() {
+							if out != "" || err == nil || err.Error() != c.searchFailure(ctx).Error() {
+								t.Fatalf("incomplete %s: %q %v", format, out, err)
+							}
+						} else if err != nil || !strings.Contains(out, `"stop_reason":"complete"`) || strings.Contains(out, `"partial"`) {
+							t.Fatalf("completed %s: %q %v", format, out, err)
+						}
+					}
+				}
+				if reader.calls != 5 || reader.scene != scene || reader.scope != extwire.MemoryTimeoutScopeSearch {
+					t.Fatalf("calls=%d scene=%q scope=%q", reader.calls, reader.scene, reader.scope)
+				}
+			})
+		}
+	}
 }
