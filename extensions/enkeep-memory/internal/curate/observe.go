@@ -871,6 +871,67 @@ func scopesOf(f entry.Facet, scope, object string, k *known) []entry.Scope {
 	return []entry.Scope{{Kind: entry.ScopeProject, Name: scope}}
 }
 
+// scopesOfAtBirth keeps older answers on scopesOf and applies the daily/26 typed scope protocol to new ones.
+func scopesOfAtBirth(promptVer string, f entry.Facet, scope, object, workspace string, k *known) []entry.Scope {
+	if !schema.DailyAtLeast(promptVer, 26) {
+		return scopesOf(f, scope, object, k)
+	}
+	scope = strings.TrimSpace(scope)
+	if kind, name, ok := typedScope(scope); ok {
+		switch kind {
+		case entry.ScopeObject, entry.ScopeRuntime:
+			return []entry.Scope{{Kind: kind, Name: name}}
+		case entry.ScopeProject:
+			if knownProjectName(name, workspace, k) {
+				return []entry.Scope{{Kind: entry.ScopeProject, Name: name}}
+			}
+			return []entry.Scope{{Kind: entry.ScopeObject, Name: name}}
+		}
+	}
+	if f == entry.Tools && strings.TrimSpace(object) != "" {
+		return []entry.Scope{{Kind: entry.ScopeObject, Name: strings.TrimSpace(object)}}
+	}
+	return []entry.Scope{{Kind: entry.ScopeGlobal}}
+}
+
+// typedScope parses the closed scope-kind protocol, not a list of place or tool names.
+func typedScope(raw string) (kind, name string, ok bool) {
+	prefix, rest, found := strings.Cut(raw, ":")
+	if !found {
+		return "", "", false
+	}
+	kind = strings.ToLower(strings.TrimSpace(prefix))
+	name = strings.TrimSpace(rest)
+	if name == "" {
+		return "", "", false
+	}
+	switch kind {
+	case entry.ScopeProject, entry.ScopeRuntime, entry.ScopeObject:
+		return kind, name, true
+	}
+	return "", "", false
+}
+
+func reachAtBirth(promptVer, reach string) string {
+	if schema.DailyAtLeast(promptVer, 26) && strings.EqualFold(strings.TrimSpace(reach), entry.ReachProject) {
+		return ""
+	}
+	return reach
+}
+
+func knownProjectName(name, workspace string, k *known) bool {
+	q := norm.Q(name)
+	if q == "" {
+		return false
+	}
+	if norm.Q(workspace) == q {
+		return true
+	}
+	return k != nil && slices.ContainsFunc(k.byName[q], func(ref string) bool {
+		return strings.HasPrefix(ref, "projects/")
+	})
+}
+
 // runtimeName says whether a canonical scope names an assistant or agent runtime. q is the canonical form
 // from norm.Q (lower-cased, whitespace/punctuation removed), so the candidates are canonical tokens too; the
 // prefix match covers each runtime's variants and suffixed ids (claude-code, cursor-cli, dsh-files, pi-web,
@@ -1007,7 +1068,7 @@ func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClas
 }
 
 // checkObservation runs every check but the wording on one observation and builds its entry.
-func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier string, o schema.Observation, langOverride ...string) observation {
+func (c *Curator) checkObservation(promptVer string, w *verify.Window, u *Unit, k *known, tier string, o schema.Observation, langOverride ...string) observation {
 	lang := c.language()
 	if len(langOverride) > 0 && strings.TrimSpace(langOverride[0]) != "" {
 		lang = strings.TrimSpace(langOverride[0])
@@ -1132,7 +1193,7 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 		Steps: slices.Clone(o.Steps), AntiPatterns: slices.Clone(o.AntiPatterns), ExitCriteria: o.ExitCriteria,
 		Impact: entry.Impact{Moment: strings.TrimSpace(o.Impact.Moment), Action: strings.TrimSpace(o.Impact.Action), Object: strings.TrimSpace(o.Impact.Object)},
 		Origin: origin, OriginVersion: schema.DailyPrompt + "@" + schema.Ruleset,
-		Scopes: scopesOf(f, o.Scope, o.Object, k), Flags: flags}
+		Scopes: scopesOfAtBirth(promptVer, f, o.Scope, o.Object, unitWorkspace(u, c.state()), k), Flags: flags}
 	var kept []obsEvidence
 	var reportedOf func(obsEvidence) bool
 	switch f {
@@ -1360,7 +1421,7 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 	if o.Durable {
 		e.Flags = append(e.Flags, flagDurable)
 	}
-	e.Leverage = (&entry.Leverage{Reach: o.Reach, Horizon: o.Horizon, Principle: o.Principle,
+	e.Leverage = (&entry.Leverage{Reach: reachAtBirth(promptVer, o.Reach), Horizon: o.Horizon, Principle: o.Principle,
 		PrincipleInferred: o.PrincipleInferred, Dimension: o.Dimension, Hint: o.Hint}).Normalize()
 	if o.Confidence == "low" && !slices.Contains(e.Flags, verify.LowConfidence) {
 		e.Flags = append(e.Flags, verify.LowConfidence)
@@ -1806,7 +1867,7 @@ func (c *Curator) ingestObservations(w *verify.Window, u *Unit, k *known, tier s
 			run.Counts["obs_filtered_ctx:"+nv.Ctx]++
 			continue
 		}
-		r := c.checkObservation(w, u, k, tier, o)
+		r := c.checkObservation(done.Prompt, w, u, k, tier, o)
 		if r.rej == "" {
 			co := o
 			co.Text = r.e.Text // checkObservation may have synthesized Text from Object/Pitfall/Fix; check that text

@@ -13,6 +13,7 @@ import (
 // the same chat-day is digested again only when the prompt actually changed (and raw answers stay comparable).
 const (
 	TriagePrompt = "triage/2"
+	// DailyPrompt daily/26 uses cited-word, typed scope and no reach=project; older answers keep their rule.
 	// DailyPrompt daily/25 requires visible arguments for retry advice.
 	// DailyPrompt daily/24 adds the three workflow kinds, coarse task types,
 	// ordered steps, anti-patterns and completion criteria, and states the
@@ -28,7 +29,7 @@ const (
 	// the main behavior (empty scope -> global default); the transitional
 	// entry.ScopeDefaulted marker records that default for daily/21+ answers. daily/20
 	// answers stay readable and replayable with their own version (DailyAtLeast).
-	DailyPrompt  = "daily/25"
+	DailyPrompt  = "daily/26"
 	WeeklyPrompt = "weekly/2"
 	// MemoryPrompt memory/4 refreshes illustrative examples in the prompt with neutral ones; the rules are unchanged.
 	// MemoryPrompt memory/3 rewords the example pair in the profile section with neutral ones.
@@ -209,7 +210,7 @@ type Observation struct {
 	ReportedBy string         `json:"reported_by,omitempty"`
 	Domain     string         `json:"domain"`              // work | life
 	Sensitive  string         `json:"sensitive,omitempty"` // emotion | finance | health | family, or ""
-	Scope      string         `json:"scope,omitempty"`     // model-stated reach: global, or a project/workspace/runtime/machine/tool name; empty is defaulted to global by scopesOf and recorded on Entry.ScopeDefaulted for daily/21+
+	Scope      string         `json:"scope,omitempty"`     // daily/26+: empty/global, or typed project:/runtime:/object: limit from the cited words; older versions use bare names
 	Durable    bool           `json:"durable,omitempty"`   // the user said it holds from now on ("always", "remember this")
 	// v0.5 optional ledger, authority, guardrail-exemption, and software-spec clues (daily/20).
 	GuardrailExempt bool   `json:"guardrail_exempt,omitempty"`
@@ -218,7 +219,8 @@ type Observation struct {
 	LedgerRel       string `json:"ledger_rel,omitempty"` // reinforce | violation | counter
 	Authority       string `json:"authority,omitempty"`  // entry.SpeakerAuthority value when clear
 	// daily/17 (and on): how far it reaches and how long it holds, the principle behind it, and for a way of thinking its
-	// dimension and a few words naming the behaviour (entry.Leverage).
+	// dimension and a few words naming the behaviour (entry.Leverage). daily/26 never uses project here; project place
+	// belongs to Scope.
 	Reach             string     `json:"reach,omitempty"`
 	Horizon           string     `json:"horizon,omitempty"`
 	Principle         string     `json:"principle,omitempty"`

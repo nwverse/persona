@@ -24,6 +24,14 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+func claimsGardenKnown() *known {
+	return &known{byName: map[string][]string{
+		"bakehouse": {"projects/bakehouse"},
+		"herbbed":   {"projects/herbbed"},
+		"pantry":    {"projects/pantry"},
+	}}
+}
+
 // memClaimsBank is a synthetic hot+cold claimsBank for verifying all four
 // rules of the day re-read contract before wiring Entry.Claims into Curator.
 type memClaimsBank struct {
@@ -690,7 +698,7 @@ func TestClaimsRereadTriageDropForgetsAndModelRefusalPreserves(t *testing.T) {
 		return model.Response{}, errDeclined
 	})
 	if err := c.batch("daily", u, dec, "", 0, runRefuse, func(d triage.Decision, part string) error {
-		return c.digest(context.Background(), refusing, b, u, d, part, owner, nil, runRefuse)
+		return c.digest(context.Background(), refusing, b, u, d, part, owner, claimsGardenKnown(), runRefuse)
 	}); err != nil {
 		t.Fatalf("refused batch returned unexpected error: %v", err)
 	}
@@ -719,7 +727,7 @@ func TestClaimsRereadTriageDropForgetsAndModelRefusalPreserves(t *testing.T) {
       "choice": "Check soil moisture first",
       "domain": "life",
       "confidence": "high",
-      "scope": "Bakehouse",
+      "scope": "project:Bakehouse",
       "evidence": [
         {"n": 1, "quote": "check soil moisture first before watering greenhouse seedlings"}
       ],
@@ -734,7 +742,7 @@ func TestClaimsRereadTriageDropForgetsAndModelRefusalPreserves(t *testing.T) {
 		return model.Response{Text: answerJSON}, nil
 	})
 	if err := c.batch("daily", u, dec, "", 0, runOK, func(d triage.Decision, part string) error {
-		return c.digest(context.Background(), succeeding, b, u, d, part, owner, nil, runOK)
+		return c.digest(context.Background(), succeeding, b, u, d, part, owner, claimsGardenKnown(), runOK)
 	}); err != nil {
 		t.Fatalf("succeeding rerun digest failed: %v", err)
 	}
@@ -930,7 +938,7 @@ func TestClaimsPartialRefusalRestoresPreRoundGroupsAndCheckpointResume(t *testin
       "choice": "Check soil moisture first",
       "domain": "life",
       "confidence": "high",
-      "scope": "Bakehouse",
+      "scope": "project:Bakehouse",
       "evidence": [
         {"n": 1, "quote": "check soil moisture before watering seedling trays"}
       ],
@@ -951,7 +959,7 @@ func TestClaimsPartialRefusalRestoresPreRoundGroupsAndCheckpointResume(t *testin
 		c.beginDailyClaimsReread(day, "daily/21", "rules/5", "daily-partial-1")
 		runPartial := &store.Run{ID: "daily-partial-1", Counts: map[string]int{}}
 		err := c.batch("daily", u, dec, "", 0, runPartial, func(d triage.Decision, part string) error {
-			return c.digest(context.Background(), partialModel, b, u, d, part, owner, nil, runPartial)
+			return c.digest(context.Background(), partialModel, b, u, d, part, owner, claimsGardenKnown(), runPartial)
 		})
 		if !errors.Is(err, model.ErrUnreadableOutput) || runPartial.Counts["daily_unreadable_pending"] == 0 {
 			t.Fatalf("partial unreadable batch = %v, counts = %+v, want pending work", err, runPartial.Counts)
@@ -1008,7 +1016,7 @@ func TestClaimsPartialRefusalRestoresPreRoundGroupsAndCheckpointResume(t *testin
       "choice": "Check soil moisture first",
       "domain": "life",
       "confidence": "high",
-      "scope": "HerbBed",
+      "scope": "project:HerbBed",
       "evidence": [
         {"n": 1, "quote": "check soil moisture before watering seedling trays"}
       ],
@@ -1024,7 +1032,7 @@ func TestClaimsPartialRefusalRestoresPreRoundGroupsAndCheckpointResume(t *testin
       "choice": "Wipe glass panels before dawn",
       "domain": "life",
       "confidence": "high",
-      "scope": "HerbBed",
+      "scope": "project:HerbBed",
       "evidence": [
         {"n": 6, "quote": "Wipe greenhouse glass panels before dawn"}
       ],
@@ -1041,7 +1049,7 @@ func TestClaimsPartialRefusalRestoresPreRoundGroupsAndCheckpointResume(t *testin
 		c.beginDailyClaimsReread(day, "daily/21", "rules/5", "daily-full-2")
 		runFull := &store.Run{ID: "daily-full-2", Counts: map[string]int{}}
 		if err := c.batch("daily", u, dec, "", 0, runFull, func(d triage.Decision, part string) error {
-			return c.digest(context.Background(), fullModel, b, u, d, part, owner, nil, runFull)
+			return c.digest(context.Background(), fullModel, b, u, d, part, owner, claimsGardenKnown(), runFull)
 		}); err != nil {
 			t.Fatalf("full rerun digest failed: %v", err)
 		}
@@ -1207,7 +1215,7 @@ func TestClaimsDailyModelDownMidUnitRollsBackAndResumeSupersedesFastEvent(t *tes
       "choice": "Check soil moisture first",
       "domain": "life",
       "confidence": "high",
-      "scope": "Bakehouse",
+      "scope": "project:Bakehouse",
       "evidence": [
         {"n": 1, "quote": "check soil moisture before watering seedling trays"}
       ],
@@ -1227,7 +1235,7 @@ func TestClaimsDailyModelDownMidUnitRollsBackAndResumeSupersedesFastEvent(t *tes
       "choice": "Wipe glass panels before dawn",
       "domain": "life",
       "confidence": "high",
-      "scope": "HerbBed",
+      "scope": "project:HerbBed",
       "evidence": [
         {"n": 30, "quote": "wipe greenhouse glass panels before dawn"}
       ],
