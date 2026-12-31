@@ -18,7 +18,6 @@ import (
 // metas across reconnects avoids re-reading gigabytes of unchanged transcripts on every hub slot switch. Each carried
 // scan is revalidated on first use (os.SameFile + hashed head); carried quick metas clear readAt so changed files are
 // never skipped by metaMinInterval and only size+mtime matches reuse cached head+tail metadata.
-type bgCarry = transcriptindex.Carry[quickMeta, *bgScan]
 
 // finishedCarry preserves a resident node's in-memory finished-terminal grace clocks and ownership fallbacks across
 // hub reconnects (attach.go) so a transient reconnect never resets a 30-minute idle reclaim timer to zero. A full
@@ -35,7 +34,7 @@ type finishedCarry struct {
 
 // connectionCarry bundles the resident cross-connection carriers; unread is the per-replacement one-shot DTO.
 type connectionCarry struct {
-	bg         *bgCarry
+	bg         *transcriptindex.Carry[quickMeta, *bgScan]
 	finished   *finishedCarry
 	unread     *unreadCarry
 	ownerLines *ownerlines.Report
@@ -109,7 +108,7 @@ func (n *Node) handOverFinishedTerminals(c *finishedCarry) {
 }
 
 // adoptBgScans gives n the quick metas and scans the last connection's Node handed over. Called before Serve.
-func (n *Node) adoptBgScans(c *bgCarry) {
+func (n *Node) adoptBgScans(c *transcriptindex.Carry[quickMeta, *bgScan]) {
 	metas, scans := c.Take()
 	if len(metas) == 0 && len(scans) == 0 {
 		return
@@ -127,7 +126,7 @@ func (n *Node) adoptBgScans(c *bgCarry) {
 }
 
 // handOverBgScans leaves n's quick metas and scans for the next connection's Node once Serve has returned.
-func (n *Node) handOverBgScans(c *bgCarry) {
+func (n *Node) handOverBgScans(c *transcriptindex.Carry[quickMeta, *bgScan]) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	c.HandOver(&n.transcriptMetaCache)

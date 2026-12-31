@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -81,7 +82,7 @@ func TestCarriedScanRevalidated(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "s.jsonl")
 			writeFile(t, path, string(src))
-			n1, n2, carry := &Node{}, &Node{}, &bgCarry{}
+			n1, n2, carry := &Node{}, &Node{}, &transcriptindex.Carry[quickMeta, *bgScan]{}
 			if tasks, _, _, _ := n1.backgroundTasks(path); len(tasks) != 1 {
 				t.Fatalf("first connection: %d background tasks, want 1", len(tasks))
 			}
@@ -115,7 +116,7 @@ func TestCarriedScanRevalidated(t *testing.T) {
 	t.Run("deleted", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "s.jsonl")
 		writeFile(t, path, string(src))
-		n1, n2, carry := &Node{}, &Node{}, &bgCarry{}
+		n1, n2, carry := &Node{}, &Node{}, &transcriptindex.Carry[quickMeta, *bgScan]{}
 		st, _ := os.Stat(path)
 		n1.meta(path, st)
 		n1.handOverBgScans(carry)
@@ -134,7 +135,7 @@ func TestCarriedQuickMetaReuseAndInvalidation(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	writeFile(t, path, string(carryTranscript(now, 'a')))
 	st, _ := os.Stat(path)
-	n1, n2, carry := &Node{}, &Node{}, &bgCarry{}
+	n1, n2, carry := &Node{}, &Node{}, &transcriptindex.Carry[quickMeta, *bgScan]{}
 	if m1 := n1.metaQuick(path, st); m1.cwd != "/work/carry" || m1.readAt.IsZero() {
 		t.Fatalf("unexpected initial quickMeta: cwd=%q readAt=%v", m1.cwd, m1.readAt)
 	}
@@ -218,7 +219,9 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 			mu.Unlock()
 			previous.appendOffline(nil, nil)
 		}
-		var reply struct{ Sessions []proto.Session `json:"sessions"` }
+		var reply struct {
+			Sessions []proto.Session `json:"sessions"`
+		}
 		if err := hub.Call(ctx, "sessions.list", map[string]any{}, &reply); err != nil {
 			t.Fatal(err)
 		}
@@ -232,10 +235,7 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 		m := n.transcriptMetaCache.Metas().Value(path)
 		n.mu.Unlock()
 		if readMeta {
-			st, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			st, _ := os.Stat(path)
 			m = n.meta(path, st)
 		}
 		return !m.bgWait && len(m.bg) == 1 && strings.Contains(m.bg[0].Command, "sleep 600")
@@ -269,7 +269,7 @@ func TestAttachCarriesBackgroundScans(t *testing.T) {
 
 // Concurrent reconnects handing carry maps across one resident bundle must stay race-free.
 func TestCarryConcurrentReconnects(t *testing.T) {
-	c := &connectionCarry{bg: &bgCarry{}, finished: &finishedCarry{}}
+	c := &connectionCarry{bg: &transcriptindex.Carry[quickMeta, *bgScan]{}, finished: &finishedCarry{}}
 	var wg sync.WaitGroup
 	for range 32 {
 		wg.Add(1)
