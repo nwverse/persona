@@ -48,6 +48,7 @@ func (c *Curator) retireWrongLineages(specs []entry.LineageTombstone, v entry.Ve
 			continue
 		}
 		e = c.mutateEntry(id)
+		if e.MarkWrong(v) {
 			c.commitFullAt(entry.EvUser, e, "", ActWrong+" by "+v.By, "", v.At)
 		}
 	}
