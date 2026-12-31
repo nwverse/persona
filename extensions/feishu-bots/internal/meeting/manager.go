@@ -968,7 +968,18 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		rec.Status = "failed"
 		rec.Error = err.Error()
 		rec.EndedAt = m.now().UTC()
-		_ = m.store.SaveMeeting(rec)
+		if hasCalendarIdentity(rec) {
+			// Retries of a calendar instance before it starts (e.g. Feishu
+			// 121014) update one failed row instead of appending one per scan.
+			if saved, saveErr := m.store.SaveFailedMeetingAttempt(rec); saveErr == nil {
+				rec = saved
+			} else {
+				_ = m.store.SaveMeeting(rec)
+			}
+		} else {
+			// Manual number joins and invites keep one row per attempt.
+			_ = m.store.SaveMeeting(rec)
+		}
 		return rec, err
 	}
 

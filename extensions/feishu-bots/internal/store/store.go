@@ -1796,13 +1796,28 @@ func (s *Store) MarkChatsSeen(botID string, chatIDs []string) ([]string, bool, e
 // removes persisted transcript JSONL files for any evicted finished meetings.
 // Still-active/joining meetings are never evicted so live transcript files stay intact.
 func (s *Store) SaveMeeting(rec MeetingRecord) error {
-	var evictedIDs []string
-
 	s.mu.Lock()
+	_, evictedIDs, err := s.saveMeetingLocked(rec)
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, id := range evictedIDs {
+		_ = s.DeleteMeetingTranscript(id)
+	}
+	return nil
+}
+
+// saveMeetingLocked inserts or replaces rec by its ID and applies the
+// latest-100 cap. The caller must hold s.mu. It returns the stored record
+// (with its ID filled in) and evicted IDs so transcript files can be removed
+// after the lock is released.
+func (s *Store) saveMeetingLocked(rec MeetingRecord) (MeetingRecord, []string, error) {
 	prevMeetings := append([]MeetingRecord(nil), s.data.Meetings...)
 	if rec.ID == "" {
 		rec.ID = NewID("mt")
 	}
+	var evictedIDs []string
 	replaced := false
 	for i := range s.data.Meetings {
 		if s.data.Meetings[i].ID == rec.ID {
@@ -1829,18 +1844,75 @@ func (s *Store) SaveMeeting(rec MeetingRecord) error {
 			s.data.Meetings = kept
 		}
 	}
-	err := s.saveLocked()
-	if err != nil {
+	if err := s.saveLocked(); err != nil {
 		s.data.Meetings = prevMeetings
+		return rec, nil, err
 	}
+	return rec, evictedIDs, nil
+}
+
+// meetingHasCalendarIdentity reports whether a row carries the calendar
+// instance identity used to merge repeated failed join attempts.
+func meetingHasCalendarIdentity(rec MeetingRecord) bool {
+	return strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero()
+}
+
+// sameCalendarInstance identifies one calendar occurrence for failed-attempt
+// merging: same bot, same start time, and the same event id when both rows
+// carry one. When an event id is missing on either side, the meeting number is
+// the fallback, mirroring the calendar dedup ledger identity.
+func sameCalendarInstance(a, b MeetingRecord) bool {
+	if !a.CalendarStartAt.Equal(b.CalendarStartAt) {
+		return false
+	}
+	eventA := strings.TrimSpace(a.CalendarEventID)
+	eventB := strings.TrimSpace(b.CalendarEventID)
+	if eventA != "" && eventB != "" {
+		return eventA == eventB
+	}
+	return digitsOnly(a.MeetingNo) != "" && digitsOnly(a.MeetingNo) == digitsOnly(b.MeetingNo)
+}
+
+// SaveFailedMeetingAttempt records a failed calendar-triggered join attempt.
+// Repeated failures for the same bot + calendar instance + start time update a
+// single failed row in place (reusing its ID and refreshing the error and
+// timestamps) instead of appending one row per scan. The lookup and write run
+// under the same store lock so concurrent scans cannot fork rows. Rows without
+// a calendar identity (manual number joins and invites) keep the original
+// append behavior of SaveMeeting. The stored record (with its resolved ID) is
+// returned.
+func (s *Store) SaveFailedMeetingAttempt(rec MeetingRecord) (MeetingRecord, error) {
+	s.mu.Lock()
+	if meetingHasCalendarIdentity(rec) {
+		prevMeetings := append([]MeetingRecord(nil), s.data.Meetings...)
+		for i := range s.data.Meetings {
+			existing := s.data.Meetings[i]
+			if existing.Status != "failed" || existing.BotID != rec.BotID || !meetingHasCalendarIdentity(existing) {
+				continue
+			}
+			if !sameCalendarInstance(existing, rec) {
+				continue
+			}
+			rec.ID = existing.ID
+			s.data.Meetings[i] = rec
+			if err := s.saveLocked(); err != nil {
+				s.data.Meetings = prevMeetings
+				s.mu.Unlock()
+				return rec, err
+			}
+			s.mu.Unlock()
+			return rec, nil
+		}
+	}
+	stored, evictedIDs, err := s.saveMeetingLocked(rec)
 	s.mu.Unlock()
 	if err != nil {
-		return err
+		return rec, err
 	}
 	for _, id := range evictedIDs {
 		_ = s.DeleteMeetingTranscript(id)
 	}
-	return nil
+	return stored, nil
 }
 
 // FindMeeting resolves a meeting record by record ID ("mt_..."), Feishu meeting_id,
