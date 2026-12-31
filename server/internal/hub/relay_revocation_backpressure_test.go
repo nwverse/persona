@@ -99,7 +99,7 @@ func TestRevokingMachineRelayWithFullWindow(t *testing.T) {
 					t.Fatalf("relay did not fill its window: consumed=%d streams=%d", acknowledged, hubMux.Len())
 				}
 				before := time.Now()
-				h.revoked(id)
+				h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 				synctest.Wait()
 				select {
 				case <-ended:

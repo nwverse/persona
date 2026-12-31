@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"strings"
 	"testing"
@@ -15,11 +16,11 @@ func TestSavedAgentSearchReadScopeAndOwnerRelay(t *testing.T) {
 		t.Fatal("saved searches must expose read scope only")
 	}
 	for _, role := range []string{roleFull, roleAnswer} {
-		if !allowed(principal{Role: role}, "GET", path) {
+		if !httpauth.Allowed(role, "GET", path) {
 			t.Fatalf("%s cannot read", role)
 		}
 	}
-	if allowed(principal{Role: roleAnswer}, "POST", path) || allowed(principal{Role: roleLink}, "GET", path) {
+	if httpauth.Allowed(roleAnswer, "POST", path) || httpauth.Allowed(roleLink, "GET", path) {
 		t.Fatal("saved searches widened unrelated permissions")
 	}
 	_, base, _, _ := reachHub(t)

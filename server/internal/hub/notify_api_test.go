@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -267,7 +268,7 @@ func TestNotifyAPI(t *testing.T) {
 
 // An answer-only credential (the watch) cannot send notifications.
 func TestNotifyNotForAnswerOnly(t *testing.T) {
-	if allowed(principal{Role: roleAnswer}, http.MethodPost, "/api/v1/notify") {
+	if httpauth.Allowed(roleAnswer, http.MethodPost, "/api/v1/notify") {
 		t.Fatal("answer-only credential may notify")
 	}
 }

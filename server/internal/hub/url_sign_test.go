@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -154,7 +155,7 @@ func TestURLSignRoundTripAndScoping(t *testing.T) {
 	store.mu.Lock()
 	store.revokedIDs[devID] = true
 	store.mu.Unlock()
-	h.revoked(devID)
+	h.devtok.devices.RevokeCredential(devID, h.revocationDeps())
 
 	revokedRec := admissionRequest(routes, http.MethodGet, signedTarget, "", nil)
 	if revokedRec.Code != http.StatusUnauthorized {

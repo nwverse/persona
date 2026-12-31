@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -424,7 +425,8 @@ func (h *Hub) revokeComputer(ctx context.Context, id string) (int, error) {
 		return 0, err
 	}
 	for _, cred := range revoked {
-		h.revoked(cred) // its open link goes too
+		// its open link goes too
+		h.devtok.devices.RevokeCredential(cred, h.revocationDeps())
 	}
 	return len(revoked), nil
 }

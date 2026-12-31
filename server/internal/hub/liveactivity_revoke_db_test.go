@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
@@ -94,7 +95,7 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 				h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
 				h.push.direct.Base = server.URL
 			}
-			if _, ok := h.authenticate(ctx, "jd_dev_revoked"); !ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, "jd_dev_revoked", h.credentialLookupDeps()); !ok {
 				t.Fatal("credential did not authenticate before revocation")
 			}
 			mux := h.routes()
@@ -146,7 +147,7 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 			if len(seen) != 2 || !seen["phone-one-update"] || !seen["phone-two-update"] {
 				t.Fatalf("wrong activity tokens ended: %v", seen)
 			}
-			if _, ok := h.authenticate(ctx, "jd_dev_revoked"); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, "jd_dev_revoked", h.credentialLookupDeps()); ok {
 				t.Fatal("revoked credential still authenticates")
 			}
 			if got := h.push.list(); len(got) != 1 || got[0].DeviceID != "phone-kept" {
