@@ -167,6 +167,8 @@ struct ChatViewModularizationTests {
         #expect(footer.contains("private struct ChatFooterPendingCardsView: View"))
         #expect(footer.contains("private struct ChatCardSourcesTaskView: View"))
         #expect(footer.contains("private struct ChatFooterComposerView: View"))
+        #expect(footer.components(separatedBy: ".modifier(BotAnswers(key: key").count == 3 && footer.contains("BotFooterNotice(key: key)"),
+                "a bot's moved Home Chat is said on both platforms' footers (#50237)")
 
         let footerStackStart = try #require(footer.range(of: "struct ChatFooterStack<ActiveFooter: View>: View {")?.lowerBound)
         let activeStackStart = try #require(footer.range(of: "struct ChatActiveFooterStack<SourceReason: View>: View {")?.lowerBound)

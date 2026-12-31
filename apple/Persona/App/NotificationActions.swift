@@ -201,6 +201,7 @@ nonisolated enum NotificationActions {
                 try await $0.send(key, text: text, clientMsgID: id.uuidString, opID: id)
             }
         } catch {
+            if BotBlocked.refused(error) { await AppModel.shared.keepAsDraft(text, for: key) }
             await reportFailure(id: id.uuidString, title: failureTitle(action: reply), error: error)
         }
     }

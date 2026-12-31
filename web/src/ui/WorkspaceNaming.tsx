@@ -77,7 +77,7 @@ export function WorkspaceNamingPreview({ result, loading, error, repositories = 
         {t(`workspace-naming.${diagnosticCode(d, result.branch_sources)}`, { field: RULE_FIELDS.includes(d.field as typeof RULE_FIELDS[number]) ? t(`workspace-naming.${d.field}`) : t("workspace-naming.title") })}
       </p>)}
       {plan && <div className="min-w-0 space-y-2 rounded-control bg-inset px-3 py-2.5">
-        <p className="text-meta text-ink-3">{t("workspace-naming.result_folder")}</p>
+        <p className="text-label text-ink-3">{t("workspace-naming.result_folder")}</p>
         <p data-naming-root className="break-all font-mono text-label text-ink">{plan.root_path}</p>
         {plan.repositories?.length ? <ul className="space-y-2 border-t border-line pt-2">
           {plan.repositories.map((repo) => {
@@ -85,10 +85,10 @@ export function WorkspaceNamingPreview({ result, loading, error, repositories = 
             return <li key={repo.repo_id} data-naming-repo className="min-w-0 space-y-1">
               <p className="flex flex-wrap items-baseline gap-x-2">
                 <span data-naming-folder className="break-all font-medium text-ink">{repo.relative_path === "." ? repoName(repo.repo_id) : repo.relative_path}</span>
-                <span className="text-meta text-ink-3">{t("workspace-naming.result_branch")}</span>
+                <span className="text-label text-ink-3">{t("workspace-naming.result_branch")}</span>
                 <span data-naming-branch className="break-all font-mono text-label">{repo.task_branch}</span>
               </p>
-              {source && <p className="break-words text-meta text-ink-3">{source}</p>}
+              {source && <p className="break-words text-label text-ink-3">{source}</p>}
             </li>;
           })}
         </ul> : <p className="text-meta text-ink-3">{t("workspace-naming.folder_only")}</p>}

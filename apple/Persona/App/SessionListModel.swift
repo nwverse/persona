@@ -50,6 +50,8 @@ import PersonaWire
     @ObservationIgnored private var cursor: String?
     @ObservationIgnored private var overlays: [String: Row] = [:]
     @ObservationIgnored private var removed = Set<String>()
+    /// The rows of answers that are not committed yet, or never were as a later page or the counts failed (`takeBack`).
+    @ObservationIgnored private var uncommitted: [String: Row] = [:]
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var recoveries = 0
     @ObservationIgnored private var dirty = false
@@ -81,6 +83,10 @@ import PersonaWire
     /// stay out of `rows`, as the window is frozen, but what looks sessions up by id still needs them (#2003: a
     /// to-do's new agent was missing and shown as Follow Up while it worked).
     @ObservationIgnored var outside: (([Row]) -> Void)?
+    /// A held row without what the same row in a newer answer takes back, and otherwise as it is. An answer is committed
+    /// whole or not at all, but what the hub no longer lets the app show does not wait for the rest of it. Nil: nothing
+    /// is taken back early.
+    @ObservationIgnored var withdraw: ((_ held: Row, _ newer: Row) -> Row)?
 
     init(id: @escaping (Row) -> String, removalID: @escaping (String) -> String?,
          fetch: @escaping Fetch, counts: @escaping @MainActor (SessionListQuery) async throws -> SessionListCounts,
@@ -129,8 +135,17 @@ import PersonaWire
         cursor = nil
         overlays = [:]
         removed = []
+        uncommitted = [:]
         error = nil
         dirty = false
+    }
+
+    /// Rows of an answer newer than `rows`, each as it arrives. Never those of the frozen window's next page.
+    private func takeBack(_ newer: [Row]) {
+        guard let withdraw, !newer.isEmpty else { return }
+        for row in newer { uncommitted[id(row)] = row }
+        let kept = rows.map { row in uncommitted[id(row)].map { withdraw(row, $0) } ?? row }
+        if kept != rows { rows = kept; changed?(kept) }
     }
 
     func load() async {
@@ -257,6 +272,7 @@ import PersonaWire
                 }
                 if first {
                     self.rows = self.unique(page.sessions)
+                    self.uncommitted = [:]
                     self.complete = complete
                     self.paged = page.isPaged && !complete
                     if !self.paged { self.setHubCounts(nil) }
@@ -268,7 +284,8 @@ import PersonaWire
                     let added = page.sessions.compactMap { row -> Row? in
                         let key = self.id(row)
                         guard !ids.contains(key), !self.removed.contains(key) else { return nil }
-                        return self.overlays[key] ?? row
+                        let held = self.overlays[key] ?? row
+                        return self.uncommitted[key].flatMap { self.withdraw?(held, $0) } ?? held
                     }
                     self.rows += self.unique(added)
                 }
@@ -357,6 +374,7 @@ import PersonaWire
                     let page = try await self.fetch(self.query, next, since)
                     try Task.checkCancellation()
                     guard self.generation == gen else { return }
+                    self.takeBack(page.sessions)
                     if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
                     target = page.revision
                     if let counts = page.counts {
@@ -391,6 +409,7 @@ import PersonaWire
                 if !self.complete { self.setHubCounts(counts) }
                 self.keep(order)
                 if let rows = merged.rows { self.rows = rows }
+                self.uncommitted = [:]
                 if !self.complete, let changedRows = self.changedRows {
                     if merged.rows != nil || !beyond.isEmpty { changedRows(merged.changed + beyond) }
                 } else {
@@ -460,6 +479,7 @@ import PersonaWire
         let first = try await fetch(query, nil, nil)
         try Task.checkCancellation()
         guard generation == gen else { return }
+        takeBack(first.sessions)
         var fresh = unique(first.sessions)
         var page = first
         var pager = CursorPager()
@@ -468,12 +488,14 @@ import PersonaWire
             page = try await fetch(query, next, nil)
             try Task.checkCancellation()
             guard generation == gen else { return }
+            takeBack(page.sessions)
             // Not a 409: the recovery below would start over from the first page and shrink the list after all.
             guard page.revision == first.revision else { throw APIError(status: 0, message: "List snapshot changed") }
             let seen = Set(fresh.map(id))
             fresh += unique(page.sessions.filter { !seen.contains(id($0)) })
         }
         rows = fresh
+        uncommitted = [:]
         keep(page.spaceOrder ?? first.spaceOrder)
         paged = first.isPaged
         snapshotRevision = first.revision

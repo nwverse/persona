@@ -13,7 +13,12 @@ struct CardToReadForm: View {
     var interaction: Interaction
     @Binding var showFullPlan: Bool
 
+    /// Nothing for a blocked bot's: the card's title and the line under it say it all (#50237).
     var body: some View {
+        if !interaction.isWithheld { content }
+    }
+
+    @ViewBuilder private var content: some View {
         switch interaction.kind {
         case .plan:
             CardToReadScroll {

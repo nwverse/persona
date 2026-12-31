@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,7 +21,7 @@ func (h *Hub) importLegacy(ctx context.Context) {
 		return h.store.ReplacePhoneTools(ctx, db.PhoneToolRegistration{DeviceID: "legacy", Tools: tools})
 	})
 	h.importFile("devices.json", func(b []byte) error {
-		var devices map[string]Device
+		var devices map[string]push.Device
 		if err := json.Unmarshal(b, &devices); err != nil {
 			return err
 		}

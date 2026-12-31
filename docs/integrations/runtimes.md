@@ -1348,6 +1348,20 @@ session continuously stuck at `unknown` / `summary_behind` for 20 seconds, it st
 apply; recent external writes can defer the check further. A confirmed rewind masks the abandoned export tail without
 truncating files. Observation stops when the state recovers, the session leaves the list, or the runtime stops.
 
+The companion lists a conversation the agy CLI has open in a terminal too, but leaves it to that agy (#13451,
+`integrations/antigravity/src/cli-presence.ts`). It reads the presence lock the way the node does and never takes it
+(#14561): on Linux it matches the lock file's device and inode against `/proc/locks`. Where it cannot read the lock, a
+presence file counts as open while another process wrote the conversation in the last minute. For a conversation whose
+lock is held or cannot be read, the companion runs no native cut check and reads no native tail. It also refuses a send,
+Send Now, fork, rewind or mode change while the CLI has the conversation open, with `agy_in_terminal`
+(`delivered: none`), the code the node gives a call it stops itself (#13635). A cut check whose transcript changed while
+the native snapshot was taken installs no cut and retries later. A session the companion resumed only to read it is
+closed again with `session/close`, unless a call of its own is loading it at that moment. While agy's summary lags
+(`summary_behind`), or has no run state, for a conversation a CLI opened, the status comes from the transcript. The
+conversation reads `working` while another process wrote it in the last minute. It reads `done` once its last step is a
+complete reply and the CLI closed it or nobody wrote it for a minute. Anything else stays `unknown`. A status agy sets
+that the companion does not know stays `unknown` too.
+
 Foreground completion lets the runtime offer the first queued message to the same open ACP worker. The worker,
 model, mode, policy and origin must match. The runtime removes the queue head when it writes the request and keeps its
 message ID and input ordinal for matching against the native export. The new foreground settles on its own ACP result

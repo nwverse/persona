@@ -537,6 +537,79 @@ class LaunchDiagnosticsTests(unittest.TestCase):
         self.assertEqual(context["udid"], UDID)
         self.assertEqual(datetime.fromisoformat(context["started_at"]).utcoffset(), timedelta(0))
 
+    # Apple's leading notices and offset styles must not discard otherwise scoped evidence.
+    HEADER = 'Filtering the log data using "process == \\"launchd_sim\\""'
+
+    def raw(self, *lines):
+        return ("\n".join(lines) + "\n").encode()
+
+    def test_timestamps_accept_each_offset_style_and_reject_naive_times(self):
+        expected = datetime(2026, 1, 1, 12, 0, 0, 123456, tzinfo=timezone.utc)
+        for value in ("2026-01-01 12:00:00.123456+0000", "2026-01-01 04:00:00.123456789-0800",
+                      "2026-01-01T17:30:00.123456+05:30", "2026-01-01T12:00:00.123456Z",
+                      "2026-01-01 12:00:00.123456 +00:00"):
+            with self.subTest(value=value):
+                stamp = launch.log_timestamp(value)
+                self.assertIsNotNone(stamp.utcoffset())
+                self.assertEqual(stamp, expected)
+        self.assertEqual(launch.log_timestamp("2026-01-01 12:00:00-0130").utcoffset(),
+                         -timedelta(hours=1, minutes=30))
+        for value in ("2026-01-01 12:00:00", "2026-01-01 12:00:00+24:00", "12:00:00+0000",
+                      "2026-01-01 12:00:00+0000 trailing", None, 1767268800):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                launch.log_timestamp(value)
+
+    def test_relevant_keeps_an_owned_event_reported_in_another_time_zone(self):
+        local = self.entry(timestamp="2026-01-01 04:01:00.000000-0800")
+        item = launch.relevant(local, UDID, launch.BUNDLE, START, START + timedelta(minutes=15))
+        self.assertEqual(datetime.fromisoformat(item["timestamp"]), START + timedelta(minutes=1))
+        late = self.entry(timestamp="2026-01-01 04:16:00.000000-0800")
+        self.assertIsNone(launch.relevant(late, UDID, launch.BUNDLE, START, START + timedelta(minutes=15)))
+        self.assertIsNone(launch.relevant(self.entry(eventMessage=None), UDID, launch.BUNDLE,
+                                          START, START + timedelta(minutes=15)))
+
+    def test_leading_filter_notice_and_count_record_are_not_parse_failures(self):
+        records = [json.dumps(self.entry()), json.dumps(self.entry(timestamp="2026-01-01T07:02:00-05:00"))]
+        self.collect(reader=lambda command: self.raw(self.HEADER, "", *records, '{"count":2,"finished":1}'))
+        self.assertIn("captured 2 scoped events", self.status())
+        self.assertEqual(launch.log_entry(b"Skipping info and debug messages, pass --info", True), None)
+        self.assertTrue(launch.log_summary_record({"count": 0, "finished": 1}))
+        self.assertFalse(launch.log_summary_record({"count": True, "finished": 1}))
+
+    def test_a_notice_after_the_first_record_still_fails_closed(self):
+        self.collect(reader=lambda command: self.raw(json.dumps(self.entry()), self.HEADER))
+        self.assertIn("stream-parse-failure", self.status())
+        self.assertFalse((self.destination / "simulator-launch.json").exists())
+        with self.assertRaises(launch.StreamParseError):
+            launch.log_entry(b"not json", True)
+
+    def test_streamed_query_skips_the_leading_notice(self):
+        script = ("import json, sys\n"
+                  f"print({self.HEADER!r})\n"
+                  f"print(json.dumps({self.entry()!r}))\n"
+                  "print(json.dumps({'count': 1, 'finished': 1}), end='')\n")
+        kept = launch.stream_output([sys.executable, "-c", script], START, START + timedelta(minutes=15),
+                                    UDID, launch.BUNDLE)
+        self.assertEqual(len(kept), 1)
+        self.assertNotIn("DO NOT EXPORT", json.dumps(kept))
+
+    def test_live_stream_skips_only_its_leading_notice(self):
+        live = launch.LiveLog(launch.live_command(), self.destination, START + timedelta(minutes=15),
+                              UDID, launch.BUNDLE)
+        live.start = START
+        live.consume(self.raw(self.HEADER, "", json.dumps(self.entry())))
+        self.assertEqual(len(live.kept), 1)
+        with self.assertRaises(launch.StreamParseError):
+            live.consume(self.raw(self.HEADER))
+
+    def test_simctl_failure_reports_only_fixed_categories(self):
+        for stderr, category in ((b"Unable to lookup in current state: Shutdown", "device-not-booted"),
+                                 ("Invalid device: private-name", "invalid-device"),
+                                 (b"synthetic private detail", "unrecognized-stderr"),
+                                 (b"", "no-stderr"), (None, "no-stderr")):
+            with self.subTest(category=category):
+                self.assertEqual(launch.simctl_failure(stderr), category)
+
 
 class LiveLaunchTests(unittest.TestCase):
     def setUp(self):

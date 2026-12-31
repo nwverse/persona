@@ -961,7 +961,13 @@ func (d *DB) PrepareExtensionReinstall(ctx context.Context, candidate *extension
 	if err != nil {
 		return err
 	}
-	if id != candidate.ID || !candidate.AcceptsData(provider, version) {
+	if id != candidate.ID {
+		return extension.ErrIdentity
+	}
+	if !candidate.AcceptsData(provider, version) {
+		if provider != "" && provider == candidate.DataProvider() {
+			return extension.ErrRetainedDataVersion
+		}
 		return extension.ErrIdentity
 	}
 	if slot != id {

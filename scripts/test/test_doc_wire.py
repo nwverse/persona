@@ -45,7 +45,7 @@ MANIFEST_SCHEMA = "schema/extension/manifest.schema.json"
 
 # hubMessageTypes keys that never go to an app over the WebSocket.
 NOT_ON_THE_WEBSOCKET = {
-    # An APNs push type (relayproto.PushRequest{Type: "liveactivity"} in hub/push_send.go), not a WebSocket message:
+    # An APNs push type (relayproto.PushRequest{Type: "liveactivity"} in hub/push/push_send.go), not a WebSocket message:
     # it is reserved in hubMessageTypes only because TestBroadcastTypes' scan of the hub's code reads that Type.
     "liveactivity",
 }

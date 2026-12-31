@@ -656,6 +656,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         AppModel.shared.start()
         AppIconBadgeWatcher.shared.start(AppModel.shared)
         LiveActivityController.shared.start()
+        // A client made anywhere in the app (a notification's button, an intent) knows the blocked bots too (#50237).
+        APIClient.bots = AppModel.shared.botBlocks
         // A hub that retired this device's push registration answers its writes 409 (#9612): register again, then retry.
         APIClient.onPushRegistrationRequired = { group in await PushRegistrar.shared.registrationRequired(group: group).value }
         // Registers only where notifications are already allowed: the system's prompt waits for Persona's own ask
@@ -797,8 +799,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                     let model = AppModel.shared
                     let key = ref.flatMap(Self.sessionKey)
                     // A quiet task's agent (#1731) is the main conversation's to tell; a hub that knows sends no push for it.
-                    let shown = ForegroundPresentation.of(key: key, visible: model.visibleSession,
-                                                          quiet: key.map(model.isQuiet) ?? false, urgent: urgent)
+                    let shown = model.presentation(of: key, urgent: urgent)
                     // Another chat's, not urgent: a light banner in the app instead of the system's banner and sound.
                     if shown == .inApp, let ref, !words.isEmpty, ForegroundPresentation.mayReplace(model.toast) {
                         model.toast = .foreground(words) {

@@ -1085,6 +1085,7 @@ final class HubPairingCoordinator {
             if removalRevision == model.machineRemovalRevision[group] { replaceMachines(group, machines, in: model) }
             // refresh() already reconciles the loaded paging window and its counts.
             model.replaceInteractions(group, ixs, askedAt: asked)
+            model.summariesChanged() // the watch and the widgets keep no title a card no longer has
             link.live.ensureConnected()
         } catch {
             // The title says Waiting for Network / Connecting…; with several groups one unreachable is not an error to show.

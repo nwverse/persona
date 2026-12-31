@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/previeworigin"
 )
 
 // featureSandboxOrigin is advertised in hello.features and trusted /api/v1/health ONLY when hub.json
@@ -91,7 +93,7 @@ func (c *Config) checkSandboxOrigin() error {
 		}
 	}
 	if previewDom, err := previewDomainOf(c.Preview.Domain); err == nil && previewDom != "" {
-		if hostMatchesPreviewDomain(sandboxHost, previewDom) {
+		if previeworigin.MatchesDomain(sandboxHost, previewDom) {
 			return fmt.Errorf("sandbox_origin %q must not overlap preview.domain %q", sandboxOrig, previewDom)
 		}
 	}

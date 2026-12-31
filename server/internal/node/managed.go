@@ -29,7 +29,9 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -449,7 +451,7 @@ func localProgram(program string) (string, error) {
 }
 
 // Launch is `personad launch [--ticket <ticket>] <name> [claude args…]`: the managed launcher's settings from the
-// local node, a hand-off's values with a ticket (secretenv.go), then claude.
+// local node, a hand-off's values with a ticket (secgate/secrets), then claude.
 func Launch(ctx context.Context, name string, args []string, ticket string) error {
 	line, err := nodeclient.Dial(ctx, launcherEnvRequest(name))
 	if err != nil {
@@ -494,16 +496,16 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		return err
 	}
 	if ticket != "" { // last: a launcher that fails above leaves the ticket for nothing else
-		secrets, err := fetchSecretEnv(ctx, ticket)
+		handed, err := secrets.FetchEnv(ctx, ticket, shownLaunchKey())
 		if err != nil {
 			return errors.New("personad launch " + name + ": " + err.Error())
 		}
-		for _, k := range envNames(secrets) { // the launcher's own settings are never replaced by a hand-off
+		for _, k := range envNames(handed) { // the launcher's own settings are never replaced by a hand-off
 			if slices.Contains(envNames(resp.Env), k) {
 				return errors.New("personad launch " + name + ": " + k + " is the provider's own setting, not a secret to hand over")
 			}
 		}
-		env = append(withoutEnv(env, envNames(secrets)), secrets...)
+		env = append(withoutEnv(env, envNames(handed)), handed...)
 	}
 	catalog := resp.CodexCatalogURL
 	// The node checked another codex than this one (another PATH): this one is asked, within the version probe timeout. That
@@ -520,7 +522,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if err != nil {
 		return err
 	}
-	env = withOpGuardEnv(env, nodeDir)
+	env = secgate.WithOpGuardEnv(env, nodeDir)
 	exe, argv, env, _, err = launchExecWithHook(ctx, name, agent, owner, exe, argv, env)
 	if err != nil {
 		return fmt.Errorf("personad launch %s: %w", name, err)
@@ -535,8 +537,8 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	return osproc.Exec(exe, argv, env)
 }
 
-// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (withSecretTicket): the
-// command with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
+// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (secrets.Start.Command): the
+// command with a hand-off's values in its environment (secgate/secrets), the rest of the environment as the shell gave it.
 // The command is plain claude, a launcher script by its absolute path, or with shell a function or alias of the login
 // shell, which personad starts the way the launchers are listed (loginShellProgram, shellFlag) to run it
 // (secretLaunchArgv). The values are fetched only once the command is known to be one of these.
@@ -554,12 +556,12 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	if err != nil {
 		return err
 	}
-	secrets, err := fetchSecretEnv(ctx, ticket)
+	handed, err := secrets.FetchEnv(ctx, ticket, shownLaunchKey())
 	if err != nil {
 		return errors.New("personad launch " + argv[0] + ": " + err.Error())
 	}
-	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
-	env = withOpGuardEnv(env, nodeclient.DataDir())
+	env := append(withoutEnv(os.Environ(), envNames(handed)), handed...)
+	env = secgate.WithOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
 		if err := readonlyreport.LaunchHookGuard(env); err != nil {
 			return err

@@ -1,6 +1,7 @@
 """Observe one CI app-hosted test launch without changing its readiness contract."""
 
 import argparse
+from collections import Counter, deque
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -11,12 +12,23 @@ import subprocess
 import time
 
 import apple_launch_diagnostics as launch
+import apple_simulator_logs as simulator_logs
 
 COMMAND_TIMEOUT = 20
 POLL_SECONDS = 1
 SAMPLE_AFTER = 30
 FINISH_BEFORE = 35
 MAX_SAMPLE_BYTES = 128 * 1024
+# The owned simulator's launchd is queried at checkpoints and every 30 seconds
+# while no host process is visible, never on every one-second host poll.
+SERVICE_TIMEOUT = 5
+SERVICE_POLL_SECONDS = 30
+MAX_SERVICE_BYTES = 4 * 1024 * 1024
+RECENT_POLLS = 16
+# One in-window simulator log summary runs this long before polling ends, so a
+# probe that is still waiting has evidence before Xcode timeout cleanup.
+LOG_LEAD = 30
+SERVICE_ROW = re.compile(r"\s*(-|\d+)\s+(-|-?\d+|\([A-Za-z0-9_]+\))\s+(\S+)\s*")
 
 
 def bounded_file(command, path, timeout=COMMAND_TIMEOUT, limit=MAX_SAMPLE_BYTES):
@@ -83,6 +95,99 @@ def host_pids(udid, runner=subprocess.run):
     return {"query_status": "completed", "host_pids": pids}
 
 
+def service_label(label):
+    """The CI app's own launchd job, directly or as a UIKitApplication instance."""
+    bundle = re.escape(launch.BUNDLE)
+    return re.fullmatch(bundle + r"|UIKitApplication:" + bundle + r"(?:\[[^\[\]\s]*\])*", label) is not None
+
+
+def simulator_services(udid, runner=subprocess.run):
+    """Query only the owned simulator's launchd and keep a failed query distinct from an absent service.
+
+    Only the matching row's PID and last exit token leave here; service labels, programs,
+    arguments and stderr are never exported.
+    """
+    launch.identity(udid, launch.BUNDLE)
+    unknown = {"service_state": "unknown", "simulator_pids": []}
+    try:
+        result = runner(["xcrun", "simctl", "spawn", udid, "launchctl", "print", "system"],
+                        capture_output=True, timeout=SERVICE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"query_status": "query-timeout", "exit_code": None, **unknown}
+    except (OSError, subprocess.SubprocessError):
+        return {"query_status": "query-failed", "exit_code": None,
+                "failure_reason": "command-unavailable", **unknown}
+    if result.returncode:
+        return {"query_status": "query-failed", "exit_code": result.returncode,
+                "failure_reason": launch.simctl_failure(result.stderr), **unknown}
+    output = result.stdout or b""
+    if isinstance(output, str):
+        output = output.encode()
+    if len(output) > MAX_SERVICE_BYTES:
+        return {"query_status": "output-limit", "exit_code": 0, **unknown}
+    rows = None
+    pids = set()
+    listed = []
+    unparsed = False
+    for line in output.decode("utf-8", "replace").splitlines():
+        stripped = line.strip()
+        if rows is None:
+            rows = 0 if stripped == "services = {" else None
+            continue
+        if stripped == "}":
+            break
+        match = SERVICE_ROW.fullmatch(line)
+        if not match:
+            # A row naming the CI bundle in an unexpected shape is not proof of absence.
+            unparsed = unparsed or launch.BUNDLE in line
+            continue
+        rows += 1
+        if service_label(match[3]):
+            listed.append(match[2])
+            if match[1] not in ("-", "0"):
+                pids.add(int(match[1]))
+    if rows is None or (unparsed and not pids):
+        # A successful command whose service list cannot be fully read is not an absent service.
+        return {"query_status": "unrecognized-output", "exit_code": 0, **unknown}
+    state = "running" if pids else ("listed-not-running" if listed else "absent")
+    observation = {"query_status": "completed", "exit_code": 0, "service_state": state,
+                   "services_listed": rows, "simulator_pids": sorted(pids)}
+    if listed:
+        observation["last_exit"] = listed[-1]
+    return observation
+
+
+class Polls:
+    """Bounded poll counts and recent observations, rewritten atomically after each poll."""
+
+    def __init__(self, path):
+        self.path = path
+        self.counts = Counter()
+        self.recent = deque(maxlen=RECENT_POLLS)
+
+    def add(self, kind, observation):
+        outcome = observation["query_status"]
+        if outcome == "completed" and kind == "simulator":
+            outcome = observation["service_state"]
+        elif outcome == "completed":
+            outcome = "running" if observation["host_pids"] else "absent"
+        self.counts[kind + ":" + outcome] += 1
+        self.recent.append({"captured_at": datetime.now(timezone.utc).isoformat(), "kind": kind, **observation})
+        launch.publish(self.path, json.dumps({
+            "counts": dict(self.counts), "recent": list(self.recent),
+            "note": "Host polls run every second; owned simulator service polls run every 30 seconds "
+                    "until a host process is seen."}, indent=2) + "\n")
+
+
+def simulator_log(scope_root, destination, timeout):
+    """Publication failure must not skip the final host and launch collection."""
+    try:
+        simulator_logs.collect(scope_root, destination, regular=destination.name == "live-regular-readiness",
+                               phase="live", timeout=timeout)
+    except OSError:
+        pass
+
+
 def start_live_log(scope_root, destination, deadline=None):
     """A scope failure must not remove the existing final collection."""
     try:
@@ -110,17 +215,23 @@ def stop_live_log(live):
 
 
 def correlate_live(live, observation):
-    if live is not None and observation["host_pids"]:
-        live.correlate(observation["host_pids"])
+    # A running launchd row is anchored to the CI bundle label on the owned simulator.
+    pids = sorted(set(observation["host_pids"]) |
+                  set(observation.get("simulator", {}).get("simulator_pids", [])))
+    if live is not None and pids:
+        live.correlate(pids)
 
 
-def sample_host(udid, destination, label, runner=subprocess.run):
-    observation = host_pids(udid, runner)
+def sample_host(udid, destination, label, runner=subprocess.run, observation=None):
+    if observation is None:
+        observation = host_pids(udid, runner)
+    observation = {**observation, "simulator": simulator_services(udid, runner)}
     pids = observation["host_pids"]
     destination.mkdir(parents=True, exist_ok=True)
     launch.publish(destination / (label + ".json"), json.dumps({
         "captured_at": datetime.now(timezone.utc).isoformat(), **observation,
-        "note": "Process presence is not test-bundle or readiness evidence."}, indent=2) + "\n")
+        "note": "Process presence is not test-bundle or readiness evidence. A simulator query_status other "
+                "than completed means the service state is unknown, not absent."}, indent=2) + "\n")
     for pid in pids:
         bounded_file(["sample", str(pid), "2", "-file", "/dev/stdout"],
                      destination / (label + f"-pid-{pid}.sample.txt"), timeout=10)
@@ -163,6 +274,11 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
     sampled = False
     host_seen_at = None
     deadline = monotonic() + seconds
+    poll_end = deadline - FINISH_BEFORE
+    log_at = poll_end - LOG_LEAD
+    logged = scope_root is None
+    next_services = 0
+    polls = Polls(destination / "host-polls.json")
     live = None
     first = None
     stopped = (destination / "observer.stop").exists()
@@ -172,12 +288,13 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
                 live = start_live_log(scope_root, destination,
                                       deadline=datetime.now(timezone.utc) + timedelta(seconds=seconds))
                 first = sample_host(udid, destination, "host-first", runner)
+                next_services = monotonic() + SERVICE_POLL_SECONDS
                 correlate_live(live, first)
             product_evidence(app, test_bundle, destination)
             launch.publish(destination / "product-ready", "bounded product phase finished\n")
             if (destination / "observer.stop").exists():
                 stopped = True
-            while not stopped and monotonic() < deadline - FINISH_BEFORE:
+            while not stopped and monotonic() < poll_end:
                 if (destination / "observer.stop").exists():
                     stopped = True
                     break
@@ -189,18 +306,34 @@ def observe(udid, bundle, app, test_bundle, destination, seconds, runner=subproc
                     stopped = True
                     break
                 now = monotonic()
+                if not logged and now >= log_at:
+                    logged = True
+                    if now < poll_end:
+                        simulator_log(scope_root, destination, min(simulator_logs.TIMEOUT, poll_end - now))
+                        now = monotonic()
                 if host_seen_at is not None and not sampled and now - host_seen_at >= SAMPLE_AFTER:
                     observation = sample_host(udid, destination, "host-after-30s", runner)
                     correlate_live(live, observation)
                     sampled = True
                 elif host_seen_at is None:
-                    observation = first if first is not None else sample_host(
-                        udid, destination, "host-first", runner)
-                    first = None
+                    if first is not None:
+                        observation, first = first, None
+                    else:
+                        observation = host_pids(udid, runner)
+                        polls.add("host", observation)
+                        if observation["host_pids"]:
+                            # The detecting poll gets the same stack and service evidence as host-first.
+                            observation = sample_host(udid, destination, "host-detected", runner,
+                                                      observation=observation)
+                        elif now >= next_services:
+                            services = simulator_services(udid, runner)
+                            polls.add("simulator", services)
+                            observation = {**observation, "simulator": services}
+                            next_services = now + SERVICE_POLL_SECONDS
                     correlate_live(live, observation)
                     if observation["host_pids"]:
                         host_seen_at = now
-                sleep(min(POLL_SECONDS, max(0, deadline - FINISH_BEFORE - monotonic())))
+                sleep(min(POLL_SECONDS, max(0, poll_end - monotonic())))
         except KeyboardInterrupt:
             stopped = True
         final_observation = sample_host(udid, destination, "host-final", runner)

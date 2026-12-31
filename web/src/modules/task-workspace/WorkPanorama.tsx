@@ -107,7 +107,7 @@ export default function WorkPanorama(props: Props) {
           </button>)}
         </div>}
         <div className="mb-1 text-submeta font-medium text-ink-2">{status(task, summaries.get(task.id), bucketLabel)}</div>
-        <h2 className="text-lg font-semibold leading-snug text-ink">{task.title}</h2>
+        <h2 className="text-body font-semibold leading-snug text-ink">{task.title}</h2>
         <Scene key={JSON.stringify([task.manager, task.id])} task={task} summary={summaries.get(task.id)} refreshTick={refreshTick} />
         <Button tone="secondary" size="sm" icon="chevronRight" className="mt-4" onClick={() => onSelectTask(task.id, task.manager)}>
           {t("task-workspace.story_open")}

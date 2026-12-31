@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -82,7 +83,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 		}
 		argv := managedLaunchArgv("codex", args, respArgs, provider.CodexProvider, provider.Model, managed, "")
 		argv[0] = bin
-		cmd, err := n.resolvedCodexCommand(ctx, bin, argv, withOpGuardEnv(env, n.dir), dir, input)
+		cmd, err := n.resolvedCodexCommand(ctx, bin, argv, secgate.WithOpGuardEnv(env, n.dir), dir, input)
 		return cmd, true, err
 	}
 	if cmd, handled, err := n.nativeModelRunCodexCommand(ctx, launcher, args, dir, input); handled {

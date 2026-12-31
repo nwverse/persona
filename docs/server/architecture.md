@@ -1403,6 +1403,18 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
   rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
   connection binding is the responsibility of the in-app remote browser (PR2).
   The hub answers `node_outdated` for a node that does not announce the capability.
+- The in-app remote browser (cross-machine link routing PR2) extends the existing preview routes instead of adding
+  routes: `previeworigin` validates a `url` + `allow_private_network` request with `internal/netaddr`, gates it on
+  the node's `preview_url_v1` capability, audits only scheme/host/port through the machine audit store, and relays
+  `preview.open` with the URL mode parameters. On the node, `node/preview/local` runs separate Persona-managed
+  browser Hosts and profiles (`persona/remote-browser/strict` and `persona/remote-browser/private-allowed`, each
+  0700 with parent/child symlink and owner checks, no downloads, own idle timeout and tab ceiling) behind a
+  loopback policy proxy with a random per-instance Basic credential (never on the Chromium command line; answered
+  over CDP only for `Proxy` auth challenges) whose dialer re-checks the resolved IP before connect, plus CDP
+  navigation/popup checks; the dev-server preview path and its profile are unchanged. The web rule engine and
+  governed picker add the optional `open_mode: in_app` on `open_machine` rules (decision kind `app`) gated on
+  the machine list's optional `preview_url` field; URL previews require the own registered full-device credential,
+  and policy or outdated-node refusals to WebSocket upgrades arrive as one structured error frame.
 
 ### Resident session execution
 

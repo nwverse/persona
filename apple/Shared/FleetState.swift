@@ -279,6 +279,19 @@ nonisolated struct FleetState: Codable, Hashable, Sendable {
         return s
     }
 
+    /// The items `name` gives one are a blocked bot's (#50237): each stays where it is and is counted, under that name, and says
+    /// `words` where it said what the chat asks or does. Its folder goes from it, and its buttons.
+    func withholding(saying words: String, _ name: (Item) -> String?) -> FleetState {
+        var s = self
+        for i in s.items.indices {
+            guard let name = name(s.items[i]) else { continue }
+            (s.items[i].title, s.items[i].place) = (name, "")
+            s.items[i].detail = s.items[i].needsYou ? words : ""
+            (s.items[i].interaction, s.items[i].interactionCreatedAt, s.items[i].allowBlocked, s.items[i].progress) = (nil, nil, false, nil)
+        }
+        return s
+    }
+
     var isEmpty: Bool { phase == .none }
     /// A device's version of the fleet (`tailored`) has nothing to draw: no agent counts, and the assistant is not
     /// answering on a side of its island. Only the assistant answering is something to show where the island shows it

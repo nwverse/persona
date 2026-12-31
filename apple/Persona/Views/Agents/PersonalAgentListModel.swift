@@ -14,11 +14,20 @@ import PersonaWire
     private struct KnownSession: Equatable {
         var source: String
         var botChat: SessionKey?
+        /// It waits for the user (`PersonalAgentBot.waits`).
+        var waits: Bool
+
+        init(_ row: PersonalAgentSession, group: String) {
+            source = row.source
+            botChat = row.botChat(group: group)
+            waits = row.bot?.waits == true
+        }
     }
 
     private var connection: Connection?
     private var available = false
     private var sessions: Int?
+    private var waiting = 0
     /// Open Home Chat keys (`botChat(group:)`) of configured bots currently listed in Bots (#42034).
     /// Empty until both `/api/v1/agents` and `/api/v1/agents/sessions` succeed, and cleared on error or hub switch.
     private var listedBots: Set<SessionKey> = []
@@ -48,6 +57,9 @@ import PersonaWire
         guard isAvailable(for: api) else { return nil }
         return sessions
     }
+
+    /// How many bots wait for the user, as many as the page behind the entry shows under Needs You (#50237). Never Unread.
+    func waiting(for api: APIClient?) -> Int { isAvailable(for: api) ? waiting : 0 }
 
     /// Open Home Chats of bots that currently have a visible row in Bots for `api`; empty until loaded or when Bots is hidden.
     func botChats(for api: APIClient?) -> Set<SessionKey> {
@@ -89,8 +101,11 @@ import PersonaWire
         return readAt.duration(to: time) >= PersonalAgentSync.sourcesFreshness
     }
 
-    private func publish(available nextAvailable: Bool, sessions nextSessions: Int?, botChats nextBots: Set<SessionKey>) {
-        let resolvedBots = nextAvailable ? nextBots : []
+    /// `rows`: every row of a configured source that is known, for the bots among them.
+    private func publish(available nextAvailable: Bool, sessions nextSessions: Int?, rows: [KnownSession] = []) {
+        let resolvedBots = nextAvailable ? Set(rows.compactMap(\.botChat)) : []
+        let nextWaiting = nextAvailable ? rows.count(where: \.waits) : 0
+        if waiting != nextWaiting { waiting = nextWaiting }
         if available != nextAvailable { available = nextAvailable }
         if sessions != nextSessions { sessions = nextSessions }
         if listedBots != resolvedBots { listedBots = resolvedBots }
@@ -102,7 +117,7 @@ import PersonaWire
         configuredBotSources = []
         sourcesReadAt = nil
         clearListBaseline()
-        publish(available: false, sessions: nil, botChats: [])
+        publish(available: false, sessions: nil)
     }
 
     private func clearListBaseline() {
@@ -128,29 +143,14 @@ import PersonaWire
         }.map(\.source))
     }
 
-    private static func botChats(in known: [String: KnownSession], configured: Set<String>) -> Set<SessionKey> {
-        var out: Set<SessionKey> = []
-        for item in known.values where configured.contains(item.source) {
-            if let chat = item.botChat { out.insert(chat) }
-        }
-        return out
-    }
-
     /// Reads the `provider=bot` subset only when the main list has more pages and a configured bot source exists,
     /// so bots beyond page 1 are still recognized without adding network traffic to non-bot or single-page lists.
-    private func fetchPagedBotChats(_ api: APIClient, configured: Set<String>, group: String) async -> Set<SessionKey> {
-        var out: Set<SessionKey> = []
-        do {
-            let pages = try await CursorPager.collectAll(maxPages: 5) { cursor -> ([SessionKey], String?) in
-                let page = try await api.personalAgentListPage(SessionListQuery(provider: "bot"), cursor: cursor)
-                let keys = page.sessions.compactMap { row in
-                    configured.contains(row.source) ? row.botChat(group: group) : nil
-                }
-                return (keys, page.hasMore == true ? page.nextCursor : nil)
-            }
-            for keys in pages { out.formUnion(keys) }
-        } catch {}
-        return out
+    private func fetchPagedBots(_ api: APIClient, configured: Set<String>, group: String) async -> [String: KnownSession] {
+        let pages = try? await CursorPager.collectAll(maxPages: 5) { cursor -> ([PersonalAgentSession], String?) in
+            let page = try await api.personalAgentListPage(SessionListQuery(provider: "bot"), cursor: cursor)
+            return (page.sessions.filter { configured.contains($0.source) }, page.hasMore == true ? page.nextCursor : nil)
+        }
+        return Dictionary((pages ?? []).joined().map { ($0.id, KnownSession($0, group: group)) }, uniquingKeysWith: { _, latest in latest })
     }
 
     private func performRefresh(_ api: APIClient, includeSources: Bool, incremental: Bool) async {
@@ -180,7 +180,7 @@ import PersonaWire
             if configured.isEmpty {
                 guard !Task.isCancelled, connection == key, revision == request else { return }
                 clearListBaseline()
-                publish(available: false, sessions: 0, botChats: [])
+                publish(available: false, sessions: 0)
                 return
             }
             if incremental && sameConnection, let since = listRevision {
@@ -191,18 +191,18 @@ import PersonaWire
             }
             let page = try await api.personalAgentListPage(SessionListQuery())
             guard !Task.isCancelled, connection == key, revision == request else { return }
-            let extra: Set<SessionKey>
+            let extra: [String: KnownSession]
             if page.hasMore == true && !botSources.isEmpty {
-                extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+                extra = await fetchPagedBots(api, configured: configured, group: key.group)
                 guard !Task.isCancelled, connection == key, revision == request else { return }
             } else {
-                extra = []
+                extra = [:]
             }
-            applyBasePage(page, configured: configured, group: key.group, extraBotChats: extra)
+            applyBasePage(page, configured: configured, group: key.group, extraBots: extra)
         } catch {
             guard !Task.isCancelled, connection == key, revision == request else { return }
             clearListBaseline()
-            publish(available: false, sessions: nil, botChats: [])
+            publish(available: false, sessions: nil)
         }
     }
 
@@ -222,20 +222,20 @@ import PersonaWire
                 let page = try await api.personalAgentListPage(SessionListQuery(), cursor: next, since: since)
                 guard !Task.isCancelled, connection == key, revision == request else { return true }
                 if !page.isPaged {
-                    let extra: Set<SessionKey>
+                    let extra: [String: KnownSession]
                     if page.hasMore == true && !botSources.isEmpty {
-                        extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+                        extra = await fetchPagedBots(api, configured: configured, group: key.group)
                         guard !Task.isCancelled, connection == key, revision == request else { return true }
                     } else {
-                        extra = []
+                        extra = [:]
                     }
-                    applyBasePage(page, configured: configured, group: key.group, extraBotChats: extra)
+                    applyBasePage(page, configured: configured, group: key.group, extraBots: extra)
                     return true
                 }
                 if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
                 target = page.revision
                 for row in page.sessions {
-                    upserts[row.id] = KnownSession(source: row.source, botChat: row.botChat(group: key.group))
+                    upserts[row.id] = KnownSession(row, group: key.group)
                 }
                 removals.formUnion(page.remove ?? [])
                 deltaTotal = page.total ?? deltaTotal
@@ -262,12 +262,12 @@ import PersonaWire
         }
         let unconfigured = updatedKnown.count - shown
         let updatedHasMore = updatedTotal.map { $0 > updatedKnown.count } ?? listHasMore
-        let extra: Set<SessionKey>
+        let extra: [String: KnownSession]
         if updatedHasMore && !botSources.isEmpty {
-            extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+            extra = await fetchPagedBots(api, configured: configured, group: key.group)
             guard !Task.isCancelled, connection == key, revision == request else { return true }
         } else {
-            extra = []
+            extra = [:]
         }
         knownSessions = updatedKnown
         listRevision = target
@@ -275,15 +275,14 @@ import PersonaWire
         listTotal = updatedTotal
         let nextAvailable = shown > 0
         let nextSessions = updatedHasMore ? updatedTotal.map { max(shown, $0 - unconfigured) } : shown
-        let nextBots = Self.botChats(in: updatedKnown, configured: configured).union(extra)
-        publish(available: nextAvailable, sessions: nextSessions, botChats: nextBots)
+        publish(available: nextAvailable, sessions: nextSessions, rows: Self.rows(updatedKnown, configured: configured, extraBots: extra))
         return true
     }
 
     private func applyBasePage(_ page: SessionListPage<PersonalAgentSession>, configured: Set<String>,
-                               group: String, extraBotChats: Set<SessionKey>) {
+                               group: String, extraBots: [String: KnownSession]) {
         let known = Dictionary(
-            page.sessions.map { ($0.id, KnownSession(source: $0.source, botChat: $0.botChat(group: group))) },
+            page.sessions.map { ($0.id, KnownSession($0, group: group)) },
             uniquingKeysWith: { _, latest in latest }
         )
         knownSessions = known
@@ -295,8 +294,12 @@ import PersonaWire
         let nextAvailable = shown > 0
         // A first page with more after it counts what the hub says there is in all, excluding known unconfigured rows.
         let nextSessions = listHasMore ? listTotal.map { max(shown, $0 - unconfigured) } : shown
-        let nextBots = Self.botChats(in: known, configured: configured).union(extraBotChats)
-        publish(available: nextAvailable, sessions: nextSessions, botChats: nextBots)
+        publish(available: nextAvailable, sessions: nextSessions, rows: Self.rows(known, configured: configured, extraBots: extraBots))
+    }
+
+    /// Each configured source's row once; a bot read again beyond the first page is the later answer.
+    private static func rows(_ known: [String: KnownSession], configured: Set<String>, extraBots: [String: KnownSession]) -> [KnownSession] {
+        known.filter { configured.contains($0.value.source) }.merging(extraBots) { _, later in later }.map(\.value)
     }
 }
 
@@ -375,6 +378,7 @@ import PersonaWire
             counts: { try await api.sessionListCounts($0, personal: true) },
             waitForHints: hintWait)
         listPage.changed = { PersonalAgentIndex.update($0) }
+        listPage.withdraw = { $0.withoutWhatIsGone(from: $1) }
         listPage.outside = { [weak self, weak listPage] rows in
             guard let self, let listPage, self.page === listPage else { return }
             self.pendingDeltaOutsideRows.append(contentsOf: rows)
@@ -383,9 +387,11 @@ import PersonaWire
             guard let self, let listPage, self.page === listPage, self.matches(api) else { return }
             let outside = self.pendingDeltaOutsideRows
             self.pendingDeltaOutsideRows = []
-            // Match server ordering (sessionlist/query.go): newer rankTimeMs first, then id ascending.
+            // The hub's order: bots that wait for the user first (#50238), then newer rankTimeMs, then id ascending.
+            // A pin needs no word here: with one the list is a complete copy, never a window.
             let ranksBefore: (PersonalAgentSession, PersonalAgentSession) -> Bool = { a, b in
-                a.rankTimeMs != b.rankTimeMs ? a.rankTimeMs > b.rankTimeMs : a.id < b.id
+                let first = a.bot?.waits == true, second = b.bot?.waits == true
+                return first != second ? first : PersonalAgentArrange.newer(a, b)
             }
             let currentBoundary = listPage.rows.max(by: ranksBefore)
             if !outside.isEmpty {

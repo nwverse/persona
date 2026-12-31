@@ -24,11 +24,13 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -508,7 +510,7 @@ var agentGone = procGone
 
 func bashNamesCua(input json.RawMessage) bool {
 	cmd, ok := nodekit.BashCommandFromInput(input)
-	return ok && shellWordsMention(cmd, "cua-driver")
+	return ok && shellcmd.MentionsWord(cmd, "cua-driver")
 }
 
 func bashNamesOp(input json.RawMessage) bool {
@@ -516,8 +518,7 @@ func bashNamesOp(input json.RawMessage) bool {
 	if !ok {
 		return false
 	}
-	calls, parsed := opCalls(cmd)
-	return len(calls) > 0 || !parsed
+	return secrets.RunsOp(cmd)
 }
 
 func (n *Node) watchAgent(ctx context.Context, req sockRequest) (context.Context, func()) {

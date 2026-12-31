@@ -76,7 +76,7 @@ function BoardPage({ onToggleSidebar, children }: { onToggleSidebar?: () => void
         /* host-protected sidebar toggle */
         <IconButton icon="sidebar" label={t("workspace-board.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
       )}
-      <h1 className="min-w-0 flex-1 truncate text-base font-semibold text-ink">{t("workspace-board.title")}</h1>
+      <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">{t("workspace-board.title")}</h1>
     </header>
     {children}
   </div>;
@@ -283,7 +283,7 @@ function Board({ onToggleSidebar }: { onToggleSidebar?: () => void }) {
           /* host-protected sidebar toggle */
           <IconButton icon="sidebar" label={t("agents-agentsview.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         )}
-        <div className="min-w-0 flex-1"><h1 className="truncate text-base font-semibold text-ink">{t("workspaceboard.title")}</h1><p className="truncate text-xs text-ink-3">{t("workspaceboard.subtitle")}</p></div>
+        <div className="min-w-0 flex-1"><h1 className="truncate text-card-title font-semibold text-ink">{t("workspaceboard.title")}</h1><p className="truncate text-xs text-ink-3">{t("workspaceboard.subtitle")}</p></div>
       </div>
       <div className="flex shrink-0 items-center gap-2">
         <div className="flex shrink-0 items-center gap-1 rounded-[12px] bg-field p-1" role="group" aria-label={t("workspaceboard.view_label")}>

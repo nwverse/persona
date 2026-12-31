@@ -149,7 +149,7 @@
 .ar-state-title {
   margin: 0;
   font-family: var(--ar-serif);
-  font-size: clamp(1.15rem, 2.2vw, 1.35rem);
+  font-size: calc(clamp(1.15rem, 2.2vw, 1.35rem) * var(--text-scale, 1));
   font-weight: 600;
   color: var(--ar-ink);
 }
@@ -193,7 +193,7 @@
 .ar-hero-title {
   margin: 0;
   font-family: var(--ar-serif);
-  font-size: clamp(1.35rem, 2.6vw, 1.75rem);
+  font-size: calc(clamp(1.35rem, 2.6vw, 1.75rem) * var(--text-scale, 1));
   font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.015em;
@@ -214,7 +214,7 @@
 }
 
 .ar-hero-total {
-  font-size: clamp(2.5rem, 5.4vw, 3.65rem);
+  font-size: calc(clamp(2.5rem, 5.4vw, 3.65rem) * var(--text-scale, 1));
   font-weight: 700;
   line-height: 1.02;
   letter-spacing: -0.035em;
@@ -348,7 +348,7 @@
 }
 
 .ar-kpi-value {
-  font-size: clamp(1.2rem, 2.2vw, 1.5rem);
+  font-size: calc(clamp(1.2rem, 2.2vw, 1.5rem) * var(--text-scale, 1));
   font-weight: 700;
   line-height: 1.2;
   letter-spacing: -0.02em;
@@ -610,7 +610,7 @@
 .ar-letter-heading {
   margin: 0;
   font-family: var(--ar-serif);
-  font-size: clamp(1.12rem, 2.1vw, 1.35rem);
+  font-size: calc(clamp(1.12rem, 2.1vw, 1.35rem) * var(--text-scale, 1));
   font-weight: 600;
   line-height: 1.3;
   color: var(--ar-ink);

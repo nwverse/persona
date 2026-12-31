@@ -57,7 +57,12 @@ func (t *previewTab) resolve(s string) string {
 }
 
 func (t *previewTab) navigate(u string) {
-	if !allowedTop(u) {
+	if t.remote {
+		if err := remoteTopError(u, t.allowPrivate); err != nil {
+			t.sendBlocked(u, err)
+			return
+		}
+	} else if !allowedTop(u) {
 		t.send(map[string]any{"t": "external", "url": u})
 		return
 	}

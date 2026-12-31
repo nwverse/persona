@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 
 	"cmp"
@@ -223,7 +224,7 @@ type sessionStartParams struct {
 	EnforceReadonly         bool                       `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
 	SkipLiveReplies         bool                       `json:"skip_live_replies,omitempty"`
 	PlanThen                string                     `json:"plan_then"`     // session.start in plan mode: the mode after its plan (planthen.go)
-	SecretTicket            string                     `json:"secret_ticket"` // session.start: a hand-off's values for this new Claude Code start (secretenv.go)
+	SecretTicket            string                     `json:"secret_ticket"` // session.start: a hand-off's values for this new Claude Code start (secgate/secrets)
 	Effort                  string                     `json:"effort"`
 	Orchestrator            *proto.OrchestratorConfig  `json:"orchestrator"`
 	Speed                   string                     `json:"speed"`
@@ -759,13 +760,13 @@ func (n *Node) startSession(ctx context.Context, method string, p sessionStartPa
 		// Preserve the hub ID for recovery after a lost start response.
 		rp.SessionID = p.SessionID
 	}
-	if p.SecretTicket != "" { // only a new Claude Code start in a terminal takes one (control.go secretStartProblem)
+	if p.SecretTicket != "" { // only a new Claude Code start in a terminal takes one (secrets.Stage.Reserve)
 		_, onRuntime := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
 		if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil || onRuntime || p.ResumeSessionID != "" || isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) {
-			return nil, refusal(secretEnvAgentCode, secretEnvAgentText, nil)
+			return nil, secrets.RefuseStart()
 		}
-		if !n.handoffs().has(p.SecretTicket) {
-			return nil, refusal(secretEnvGoneCode, errSecretTicket.Error(), nil)
+		if err := secrets.Process().CheckTicket(p.SecretTicket); err != nil {
+			return nil, err
 		}
 	}
 	if !p.Orchestrator.Empty() && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher)) {

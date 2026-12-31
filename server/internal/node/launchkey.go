@@ -89,6 +89,11 @@ func (n *Node) launchKeyRefusal(req sockRequest) map[string]any {
 // launcherEnvRequest is what `personad launch` asks the node for: name's settings, with the launch key when this
 // process can read it. When it cannot, the request goes without one and the node's answer says why.
 func launcherEnvRequest(name string) sockRequest {
+	return sockRequest{Kind: "launcher.env", Name: name, LaunchKey: shownLaunchKey()}
+}
+
+// shownLaunchKey is the machine's launch key as this process can read it, "" when it cannot.
+func shownLaunchKey() string {
 	key, _ := readLaunchKey(nodeclient.LaunchKeyPath())
-	return sockRequest{Kind: "launcher.env", Name: name, LaunchKey: key}
+	return key
 }
