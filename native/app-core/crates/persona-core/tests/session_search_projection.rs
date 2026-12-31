@@ -388,6 +388,49 @@ fn harness_aliases_labels_and_raw_model_operators_have_separate_matching_rules()
 }
 
 #[test]
+fn interrupted_legacy_rows_are_idle_unless_a_card_or_explicit_state_takes_precedence() {
+    let mut row = json!({"machine_id":"m", "session_id":"s", "status":"interrupted"});
+    check_row(
+        &row,
+        &[
+            ("state:idle", 35),
+            ("is:idle", 35),
+            ("status:unknown", 0),
+            ("is:error", 0),
+        ],
+    );
+    row["pending_interactions"] = json!(1);
+    check_row(&row, &[("state:idle", 0), ("is:needs_you", 35), ("is:error", 35)]);
+    row["state"] = json!("offline");
+    check_row(&row, &[("is:idle", 0), ("status:offline", 30)]);
+    row["view"] = json!({"phase":"working", "rank":30});
+    check_row(&row, &[("state:working", 35), ("status:offline", 0)]);
+    let future = json!({"machine_id":"m", "session_id":"s", "status":"future"});
+    check_row(&future, &[("state:unknown", 35), ("state:idle", 0)]);
+}
+
+#[test]
+fn cli_selectors_and_reported_runtime_names_fold_the_same_separators_but_not_the_desktop() {
+    let spellings = ["traex", "traecli", "trae-cli", "trae_cli", "TRAE.CLI", "Trae_X"];
+    for name in spellings.into_iter().chain(["TRAE CLI"]) {
+        for (agent, launcher) in [(name, ""), ("", name), ("paseo", name)] {
+            let row = json!({"machine_id":"m", "session_id":"s", "state":"idle", "agent":agent, "launcher":launcher});
+            check_row(&row, &[("harness:trae", 0), ("traecli", 45)]);
+            for selector in spellings {
+                check_row(&row, &[(&format!("agent:{selector}"), 35)]);
+            }
+        }
+    }
+    for agent in ["trae", "trae_cli_custom", "not-traex"] {
+        let row = json!({"machine_id":"m", "session_id":"s", "state":"idle", "agent":agent, "launcher":"trae_cli"});
+        check_row(
+            &row,
+            &[("agent:traex", 0), ("launcher:trae_cli", 0), ("harness:trae-cli", 0)],
+        );
+    }
+}
+
+#[test]
 fn work_and_error_evidence_do_not_revive_an_earlier_turn() {
     let mut row = json!({"machine_id":"m", "session_id":"s", "status":"working", "last_text":"live",
         "failure_reason":"⚠️ earlier", "work":{"phase":"done", "closeout":{"status":"blocked","waiting":"prior"}}});

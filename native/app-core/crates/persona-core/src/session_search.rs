@@ -179,7 +179,7 @@ impl<'a> Query<'a> {
             match (key, value) {
                 ("machine" | "host", _) => q.machines.push(value),
                 ("project" | "repo" | "cwd" | "path", _) => q.projects.push(value),
-                ("harness" | "agent" | "launcher", _) => q.harnesses.push(value),
+                ("harness" | "agent" | "launcher", _) => q.harnesses.push(document::cli_alias(value)),
                 ("model", _) => q.models.push(value),
                 ("is", "pin" | "pinned") => q.pinned = true,
                 ("is", "error" | "errors" | "failed" | "blocked") => q.errors = true,

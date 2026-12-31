@@ -115,8 +115,14 @@ impl Session {
     fn activity_state(&self) -> AgentState {
         let Some(view) = &self.view else {
             let state = self.state.as_deref().filter(|s| !s.is_empty());
-            if state.is_none() && self.pending_interactions > 0 {
-                return AgentState::NeedsYou;
+            if state.is_none() {
+                if self.pending_interactions > 0 {
+                    return AgentState::NeedsYou;
+                }
+                // In the palette a legacy restart interruption is idle, not a host of unknown status.
+                if self.status.as_deref() == Some("interrupted") {
+                    return AgentState::Idle;
+                }
             }
             return AgentState::from_client(state, self.status.as_deref());
         };
@@ -290,10 +296,22 @@ impl Runtime {
     fn matches(&self, target: &str) -> bool {
         // The desktop and CLI names share a prefix but their exact selectors are disjoint.
         match target {
-            "trae" => self.id == "trae",
-            "traex" | "trae-cli" | "traecli" => self.id == "traex",
+            "trae" | "traex" => self.id == target,
             _ => self.id.contains(target) || self.label.contains(target),
         }
+    }
+}
+
+// Web's isTraeCli folds the same separators for selectors, agent IDs and launcher-only rows.
+// Never normalize a partial match or turn the distinct desktop selector into a CLI match.
+pub(super) fn cli_alias(raw: &str) -> &str {
+    let key = raw
+        .chars()
+        .filter(|&c| !c.is_whitespace() && !matches!(c, '.' | '_' | '-' | '\u{feff}'));
+    if key.clone().eq("traex".chars()) || key.eq("traecli".chars()) {
+        "traex"
+    } else {
+        raw
     }
 }
 
@@ -304,8 +322,7 @@ fn canonical(raw: &str) -> &str {
         "gemini-cli" => "gemini",
         "cursor-agent" => "cursor",
         "pi-web" => "pi",
-        "trae-cli" | "traecli" | "trae cli" => "traex",
-        _ => raw,
+        _ => cli_alias(raw),
     }
 }
 
