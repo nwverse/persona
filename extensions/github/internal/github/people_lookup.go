@@ -1,0 +1,278 @@
+package github
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+const (
+	peoplePositiveTTL = 10 * time.Minute
+	peopleNegativeTTL = 2 * time.Minute
+	peopleCacheMax    = 512
+	peopleBatchMax    = 30
+)
+
+// githubLoginRE matches GitHub's login syntax: 1–39 ASCII alphanumerics or single internal hyphens.
+var githubLoginRE = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
+
+type githubUserProfile struct {
+	Login     string `json:"login"`
+	Type      string `json:"type"`
+	Name      string `json:"name"`
+	Company   string `json:"company"`
+	Location  string `json:"location"`
+	Bio       string `json:"bio"`
+	Blog      string `json:"blog"`
+	Email     string `json:"email"`
+	AvatarURL string `json:"avatar_url"`
+	HTMLURL   string `json:"html_url"`
+	Followers int    `json:"followers"`
+	Repos     int    `json:"public_repos"`
+}
+
+type peopleCacheEntry struct {
+	profile *githubUserProfile
+	expires time.Time
+}
+
+type peopleCache struct {
+	mu      sync.Mutex
+	gen     uint64
+	entries map[string]peopleCacheEntry
+}
+
+func (c *Connector) syncPeopleCacheGenLocked() {
+	cur := c.authGeneration()
+	if c.people.gen != cur {
+		c.people.entries = nil
+		c.people.gen = cur
+	}
+}
+
+// ParseGitHubPersonQuery extracts an exact GitHub login candidate from a raw query
+// ("@octocat", "octocat", "github:octocat", or "persona://person/github/octocat").
+// Returns ("", false) for anything that is not a strict GitHub login.
+func ParseGitHubPersonQuery(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if rest, ok := strings.CutPrefix(strings.ToLower(s), "persona://person/"); ok {
+		origRest := s[len("persona://person/"):]
+		prefix, id, hasSlash := strings.Cut(origRest, "/")
+		if !hasSlash || (strings.ToLower(prefix) != "github" && strings.ToLower(prefix) != "gh") {
+			_ = rest
+			return "", false
+		}
+		s = strings.TrimSpace(id)
+	} else if idx := strings.IndexByte(s, ':'); idx > 0 {
+		prefix := strings.ToLower(s[:idx])
+		if prefix != "github" && prefix != "gh" {
+			return "", false
+		}
+		s = strings.TrimSpace(s[idx+1:])
+	}
+	s = strings.TrimPrefix(s, "@")
+	if !githubLoginRE.MatchString(s) {
+		return "", false
+	}
+	return s, true
+}
+
+// ResolvePeople implements the people_lookup.resolve RPC contract for GitHub logins.
+// Only exact, unambiguous GitHub users (not organizations or bots) are returned.
+func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupResolveParams) (wire.PeopleLookupResolveResult, error) {
+	if len(params.Queries) == 0 {
+		return wire.PeopleLookupResolveResult{Matches: []wire.PeopleLookupMatch{}}, nil
+	}
+	limit := min(len(params.Queries), peopleBatchMax)
+	matches := make([]wire.PeopleLookupMatch, 0, limit)
+	seen := make(map[string]bool, limit)
+	for _, raw := range params.Queries[:limit] {
+		if seen[raw] {
+			continue
+		}
+		seen[raw] = true
+		login, ok := ParseGitHubPersonQuery(raw)
+		if !ok {
+			continue
+		}
+		profile, found := c.lookupGitHubUser(ctx, login)
+		if !found || profile == nil {
+			continue
+		}
+		matches = append(matches, c.githubUserToMatch(raw, profile))
+	}
+	return wire.PeopleLookupResolveResult{Matches: matches}, nil
+}
+
+// PeopleCard implements the people_lookup.card RPC contract for one GitHub login.
+func (c *Connector) PeopleCard(ctx context.Context, params wire.PeopleLookupCardParams) (wire.PeopleLookupCardResult, error) {
+	login, ok := ParseGitHubPersonQuery(params.ID)
+	if !ok {
+		return wire.PeopleLookupCardResult{Found: false}, nil
+	}
+	profile, found := c.lookupGitHubUser(ctx, login)
+	if !found || profile == nil {
+		return wire.PeopleLookupCardResult{Found: false}, nil
+	}
+	return c.githubUserToCard(profile), nil
+}
+
+func (c *Connector) lookupGitHubUser(ctx context.Context, login string) (*githubUserProfile, bool) {
+	key := strings.ToLower(login)
+	now := c.clockNow()
+
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	if entry, ok := c.people.entries[key]; ok && now.Before(entry.expires) {
+		c.people.mu.Unlock()
+		return entry.profile, entry.profile != nil
+	}
+	c.people.mu.Unlock()
+
+	if !c.limitedUntil(now).IsZero() {
+		return nil, false
+	}
+
+	var u githubUserProfile
+	code, _, gen, err := c.requestWithGen(ctx, http.MethodGet, "/users/"+url.PathEscape(login), nil, nil, &u, nil)
+	if err != nil {
+		if code == http.StatusNotFound {
+			c.storePeopleCache(gen, key, nil, peopleNegativeTTL)
+		}
+		return nil, false
+	}
+	if u.Login == "" || !strings.EqualFold(u.Login, login) {
+		c.storePeopleCache(gen, key, nil, peopleNegativeTTL)
+		return nil, false
+	}
+	if u.Type != "" && !strings.EqualFold(u.Type, "User") {
+		c.storePeopleCache(gen, key, nil, peopleNegativeTTL)
+		return nil, false
+	}
+	c.storePeopleCache(gen, key, &u, peoplePositiveTTL)
+	return &u, true
+}
+
+func (c *Connector) storePeopleCache(gen uint64, key string, profile *githubUserProfile, ttl time.Duration) {
+	now := c.clockNow()
+	c.people.mu.Lock()
+	defer c.people.mu.Unlock()
+	c.syncPeopleCacheGenLocked()
+	if gen != 0 && c.people.gen != gen {
+		return
+	}
+	if c.people.entries == nil || len(c.people.entries) >= peopleCacheMax {
+		c.people.entries = map[string]peopleCacheEntry{}
+	}
+	c.people.entries[key] = peopleCacheEntry{profile: profile, expires: now.Add(ttl)}
+}
+
+func (c *Connector) clockNow() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Connector) githubUserToMatch(query string, u *githubUserProfile) wire.PeopleLookupMatch {
+	displayName := cmp.Or(strings.TrimSpace(u.Name), u.Login)
+	profileURL := githubProfileURL(c.cfg.host(), u)
+	avatar := c.avatarRef(u.Login, u.AvatarURL)
+	subtitle := githubUserSubtitle(u)
+	return wire.PeopleLookupMatch{
+		Query:       query,
+		ID:          u.Login,
+		Name:        displayName,
+		Handle:      "@" + u.Login,
+		Subtitle:    subtitle,
+		AvatarRef:   avatar,
+		URL:         profileURL,
+		SourceLabel: "GitHub",
+		CardFields:  githubUserFields(u, 4),
+		Actions:     githubUserActions(u, profileURL),
+		HasCard:     true,
+	}
+}
+
+func (c *Connector) githubUserToCard(u *githubUserProfile) wire.PeopleLookupCardResult {
+	displayName := cmp.Or(strings.TrimSpace(u.Name), u.Login)
+	profileURL := githubProfileURL(c.cfg.host(), u)
+	avatar := c.avatarRef(u.Login, u.AvatarURL)
+	return wire.PeopleLookupCardResult{
+		Found:       true,
+		ID:          u.Login,
+		Name:        displayName,
+		Handle:      "@" + u.Login,
+		Subtitle:    githubUserSubtitle(u),
+		AvatarRef:   avatar,
+		URL:         profileURL,
+		SourceLabel: "GitHub",
+		CardFields:  githubUserFields(u, 8),
+		Actions:     githubUserActions(u, profileURL),
+	}
+}
+
+func githubProfileURL(host string, u *githubUserProfile) string {
+	if strings.HasPrefix(u.HTMLURL, "https://") {
+		return u.HTMLURL
+	}
+	return fmt.Sprintf("https://%s/%s", cmp.Or(host, "github.com"), url.PathEscape(u.Login))
+}
+
+func githubUserSubtitle(u *githubUserProfile) string {
+	var parts []string
+	if company := strings.TrimSpace(u.Company); company != "" {
+		parts = append(parts, company)
+	}
+	if location := strings.TrimSpace(u.Location); location != "" {
+		parts = append(parts, location)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func githubUserFields(u *githubUserProfile, limit int) []wire.PeopleLookupField {
+	var fields []wire.PeopleLookupField
+	add := func(label, value string) {
+		value = strings.TrimSpace(value)
+		if value == "" || len(fields) >= limit {
+			return
+		}
+		fields = append(fields, wire.PeopleLookupField{Label: label, Value: value})
+	}
+	add("Bio", u.Bio)
+	add("Company", u.Company)
+	add("Location", u.Location)
+	add("Email", u.Email)
+	if u.Followers > 0 || u.Repos > 0 {
+		add("GitHub", fmt.Sprintf("%d repos · %d followers", u.Repos, u.Followers))
+	}
+	return fields
+}
+
+func githubUserActions(u *githubUserProfile, profileURL string) []wire.PeopleLookupAction {
+	var actions []wire.PeopleLookupAction
+	if profileURL != "" {
+		actions = append(actions, wire.PeopleLookupAction{
+			Kind:  wire.PeopleLookupActionKindOpenURL,
+			Label: "GitHub",
+			URL:   profileURL,
+		})
+	}
+	actions = append(actions, wire.PeopleLookupAction{
+		Kind:  wire.PeopleLookupActionKindCopyID,
+		Label: "Copy handle",
+		Value: "@" + u.Login,
+	})
+	return actions
+}

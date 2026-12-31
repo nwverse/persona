@@ -30,6 +30,7 @@ PROTOCOL = 1
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 NAMESPACE = "connector."
 CHANNEL_NAMESPACE = "channel."
+PEOPLE_LOOKUP_NAMESPACE = "people_lookup."
 
 
 class Hub:
@@ -66,7 +67,11 @@ class Plugin:
             return {}
         if method == "drain":
             return self.connector.drain(params)
-        for namespace, methods in ((NAMESPACE, self.connector.methods), (CHANNEL_NAMESPACE, self.connector.channel_methods)):
+        for namespace, methods in (
+            (NAMESPACE, self.connector.methods),
+            (CHANNEL_NAMESPACE, self.connector.channel_methods),
+            (PEOPLE_LOOKUP_NAMESPACE, self.connector.people_lookup_methods),
+        ):
             if not method.startswith(namespace):
                 continue
             name = method[len(namespace):]

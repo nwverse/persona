@@ -1,0 +1,300 @@
+"""Exact, unambiguous person resolution for the people_lookup extension point."""
+import re
+import threading
+import time
+
+POSITIVE_TTL = 300.0
+NEGATIVE_TTL = 60.0
+CACHE_MAX = 512
+BATCH_MAX = 30
+
+_PREFIXES = frozenset(("lark", "feishu", "larkx"))
+_SAFE_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+
+
+def parse_lark_person_query(raw):
+    """Extract a normalized query token if raw is eligible for larkx people lookup.
+
+    Accepts plain handles/names/emails, @handle, lark:<id>/feishu:<id>/larkx:<id>,
+    or persona://person/<prefix>/<id>. Rejects queries explicitly scoped to other
+    providers (for example persona://person/github/... or github:...).
+    """
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or len(s) > 128 or "\n" in s or "\r" in s:
+        return ""
+    low = s.lower()
+    if low.startswith("persona://person/"):
+        rest = s[len("persona://person/"):]
+        if "/" not in rest:
+            return ""
+        prefix, ident = rest.split("/", 1)
+        if prefix.lower() not in _PREFIXES:
+            return ""
+        s = ident.strip()
+    elif ":" in s and not s.startswith("@"):
+        prefix, ident = s.split(":", 1)
+        if prefix.lower() not in _PREFIXES:
+            return ""
+        s = ident.strip()
+    if s.startswith("@"):
+        s = s[1:].strip()
+    if not s or "/" in s or "\\" in s:
+        return ""
+    return s
+
+
+def _normalize_candidate(item):
+    """Normalize a backend search / contact record into a common dict, or None if not a human user."""
+    if not isinstance(item, dict):
+        return None
+    kind = str(item.get("type") or item.get("kind") or "user").strip().lower()
+    if kind not in ("user", "person", "member", ""):
+        return None
+    uid = str(item.get("id") or item.get("user_id") or "").strip()
+    name = str(item.get("name") or item.get("title") or item.get("real_name") or "").strip()
+    if not uid or not name:
+        return None
+    email = str(item.get("email") or item.get("enterprise_email") or "").strip()
+    handle = str(item.get("handle") or item.get("username") or item.get("alias") or "").strip()
+    if not handle and "@" in email:
+        handle = email.split("@", 1)[0].strip()
+    en_name = str(item.get("en_name") or item.get("enUsName") or "").strip()
+    department = str(item.get("department") or item.get("dept") or item.get("subtitle") or "").strip()
+    description = str(item.get("description") or item.get("signature") or item.get("bio") or "").strip()
+    avatar = str(item.get("avatar_url") or item.get("avatar_ref") or item.get("avatar") or "").strip()
+    if avatar and not avatar.startswith("https://") and not avatar.startswith("media/"):
+        avatar = ""
+    url = str(item.get("url") or "").strip()
+    if url and not url.startswith("https://"):
+        url = ""
+    return {
+        "id": uid,
+        "name": name,
+        "en_name": en_name,
+        "handle": handle,
+        "email": email,
+        "department": department,
+        "description": description,
+        "avatar_ref": avatar,
+        "url": url,
+    }
+
+
+def _candidate_keys(cand):
+    """Exact match keys (case-insensitive) for a normalized user candidate."""
+    keys = set()
+    for val in (cand["id"], cand["name"], cand["en_name"], cand["handle"], cand["email"]):
+        v = val.strip().lower()
+        if v:
+            keys.add(v)
+    if "@" in cand["email"]:
+        prefix = cand["email"].split("@", 1)[0].strip().lower()
+        if prefix:
+            keys.add(prefix)
+    return keys
+
+
+class PeopleLookup:
+    """Bounded TTL cache and exact-unique person resolver backed by larkx's store and backend."""
+
+    def __init__(self, connector, *, clock=time.monotonic):
+        self._connector = connector
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._cache = {}  # (account_gen, normalized_query_lower) -> (expires, candidate_or_None)
+        self._by_id = {}  # (account_gen, user_id) -> (expires, candidate)
+
+    def clear(self):
+        with self._lock:
+            self._cache.clear()
+            self._by_id.clear()
+
+    def resolve(self, params):
+        raw_queries = params.get("queries") if isinstance(params, dict) else None
+        if not isinstance(raw_queries, list) or not raw_queries:
+            return {"matches": []}
+        matches = []
+        seen = set()
+        for raw in raw_queries[:BATCH_MAX]:
+            if not isinstance(raw, str) or raw in seen:
+                continue
+            seen.add(raw)
+            token = parse_lark_person_query(raw)
+            if not token:
+                continue
+            cand = self._resolve_one(token)
+            if cand is not None:
+                matches.append(self._to_match(raw, cand))
+        return {"matches": matches}
+
+    def card(self, params):
+        raw_id = params.get("id") if isinstance(params, dict) else ""
+        uid = parse_lark_person_query(str(raw_id or ""))
+        if not uid:
+            return {"found": False}
+        gen = self._account_gen()
+        now = self._clock()
+        with self._lock:
+            hit = self._by_id.get((gen, uid))
+            if hit and hit[0] > now and hit[1] is not None:
+                return self._to_card(hit[1])
+        cand = self._resolve_one(uid)
+        if cand is None:
+            return {"found": False}
+        return self._to_card(cand)
+
+    def _account_gen(self):
+        return getattr(self._connector, "_account_gen", 0)
+
+    def _resolve_one(self, token):
+        gen = self._account_gen()
+        key = token.lower()
+        now = self._clock()
+        with self._lock:
+            hit = self._cache.get((gen, key))
+            if hit and hit[0] > now:
+                return hit[1]
+
+        cand = self._lookup_exact_unique(token)
+        ttl = POSITIVE_TTL if cand is not None else NEGATIVE_TTL
+        expires = self._clock() + ttl
+        with self._lock:
+            if len(self._cache) >= CACHE_MAX:
+                self._cache.clear()
+            self._cache[(gen, key)] = (expires, cand)
+            if cand is not None:
+                if len(self._by_id) >= CACHE_MAX:
+                    self._by_id.clear()
+                self._by_id[(gen, cand["id"])] = (expires, cand)
+        return cand
+
+    def _lookup_exact_unique(self, token):
+        key = token.lower()
+        candidates = {}
+
+        def add_candidate(raw_item):
+            c = _normalize_candidate(raw_item)
+            if c is None:
+                return
+            if key in _candidate_keys(c):
+                prev = candidates.get(c["id"])
+                if prev is None:
+                    candidates[c["id"]] = c
+                else:
+                    # Merge richer metadata when both local store and backend return the same user.
+                    merged = dict(prev)
+                    for field, val in c.items():
+                        if val and not merged.get(field):
+                            merged[field] = val
+                    candidates[c["id"]] = merged
+
+        # 1. Local SQLite store: names table (exact id or exact name).
+        store = getattr(self._connector, "store", None)
+        if store is not None and hasattr(store, "find_names"):
+            for uid, name in store.find_names(token):
+                add_candidate({"type": "user", "id": uid, "name": name})
+
+        # 2. Backend live search when signed in (only if local store didn't already yield a rich match,
+        # or to enrich handle/email/department/avatar).
+        signed_in = bool(getattr(self._connector, "_signed_in", False))
+        backend = getattr(self._connector, "backend", None)
+        if signed_in and backend is not None and hasattr(backend, "search"):
+            try:
+                found = backend.search(token) or []
+            except Exception:
+                found = []
+            for item in found:
+                add_candidate(item)
+
+        if len(candidates) != 1:
+            return None
+        return next(iter(candidates.values()))
+
+    @staticmethod
+    def _to_match(query, cand):
+        match = {
+            "query": query,
+            "id": cand["id"],
+            "name": cand["name"],
+            "source_label": "Lark",
+            "has_card": True,
+        }
+        if cand["handle"]:
+            match["handle"] = cand["handle"]
+        elif cand["email"]:
+            match["handle"] = cand["email"]
+        subtitle = cand["department"] or cand["description"]
+        if subtitle:
+            match["subtitle"] = subtitle
+        if cand["avatar_ref"]:
+            match["avatar_ref"] = cand["avatar_ref"]
+        if cand["url"]:
+            match["url"] = cand["url"]
+        fields = _build_fields(cand, 4)
+        if fields:
+            match["card_fields"] = fields
+        actions = _build_actions(cand)
+        if actions:
+            match["actions"] = actions
+        return match
+
+    @staticmethod
+    def _to_card(cand):
+        card = {
+            "found": True,
+            "id": cand["id"],
+            "name": cand["name"],
+            "source_label": "Lark",
+        }
+        if cand["handle"]:
+            card["handle"] = cand["handle"]
+        elif cand["email"]:
+            card["handle"] = cand["email"]
+        subtitle = cand["department"] or cand["description"]
+        if subtitle:
+            card["subtitle"] = subtitle
+        if cand["avatar_ref"]:
+            card["avatar_ref"] = cand["avatar_ref"]
+        if cand["url"]:
+            card["url"] = cand["url"]
+        fields = _build_fields(cand, 8)
+        if fields:
+            card["card_fields"] = fields
+        actions = _build_actions(cand)
+        if actions:
+            card["actions"] = actions
+        return card
+
+
+def _build_fields(cand, limit):
+    fields = []
+    for label, value in (
+        ("Department", cand["department"]),
+        ("Email", cand["email"]),
+        ("Bio", cand["description"]),
+        ("English name", cand["en_name"] if cand["en_name"] != cand["name"] else ""),
+    ):
+        if value and len(fields) < limit:
+            fields.append({"label": label, "value": value})
+    return fields
+
+
+def _build_actions(cand):
+    actions = [
+        {
+            "kind": "open_chat",
+            "label": "Message",
+            "messaging_source": "larkx",
+            "user_id": cand["id"],
+        },
+        {
+            "kind": "copy_id",
+            "label": "Copy ID",
+            "value": cand["handle"] or cand["id"],
+        },
+    ]
+    if cand["url"]:
+        actions.insert(0, {"kind": "open_url", "label": "Profile", "url": cand["url"]})
+    return actions
