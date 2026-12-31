@@ -510,6 +510,15 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			s.restoreDigest(reval, time.Time{}, prev)
 		}
 	}
+	if in, later := s.splitRound(ctx, to, kept, entries, false); len(later) > 0 &&
+		(slices.ContainsFunc(kept, supervisequeue.Signal.HasTodoDelivery) || !s.digestDirectBlocked(ctx, toMachine, to, kept, now)) {
+		// The queue bounds what waits there as it leaves (recheckQueuedDigest), except a message with a delivery of its own.
+		// That one, and what an idle supervisor gets, is bounded here: the rest is still to be said.
+		rest := supervisequeue.Pick(kept, later)
+		s.releaseFailedStartBatches(ctx, rest)
+		s.restoreDigest(rest, time.Time{}, prev)
+		entries, kept = supervisequeue.Pick(entries, in), supervisequeue.Pick(kept, in)
+	}
 	entries, kept = s.screenModelSupervision(ctx, to, entries, kept, now, prev)
 	if len(entries) == 0 {
 		s.ackSupervisePending(moot)
@@ -623,7 +632,13 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	s.attachDriftChecks(ctx, here, to, entries, kept)
 	render := func(list []prompts.SuperviseEntry) string { return s.renderQueuedDigest(ctx, to, list) }
-	queued := s.queuedDigestSignals(to)
+	if s.supervisionEventClipped(ctx, toMachine, to, kept, render(entries)) {
+		for i := range kept { // the round fitted without the advisories, and a cut would lose tasks
+			entries[i].DriftCheck = ""
+			clearSignalDriftCheck(&kept[i])
+		}
+	}
+	queued, carried := s.queuedDigest(to)
 	msg := digestRelayMsg(kept, now)
 	managed := slices.ContainsFunc(kept, supervisequeue.Signal.HasTodoDelivery)
 	result := len(kept) == 1 && kept[0].TaskResultID != ""
@@ -662,7 +677,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		}
 		msg.Text, msg.Urgent = render(allEntries), relay.AnyDecision(all)
 		msg.Signals = supervisequeue.EncodeSignals(all)
-		if replace && s.replaceQueuedSupervise(to, msg) {
+		if replace && s.replaceQueuedSupervise(to, msg, carried) {
 			delivered = all
 			accepted, enqueued = true, true
 			b.mu.Lock()
@@ -855,9 +870,10 @@ func (s *Service) queueDigest(to string, msg relay.Message, kept []supervisequeu
 	return false
 }
 
-// replaceQueuedSupervise: a supervision message still waits in the queue: msg takes its place (true).
-func (s *Service) replaceQueuedSupervise(to string, msg relay.Message) bool {
-	return s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg)
+// replaceQueuedSupervise: the supervision message that carries those signals still waits in the queue: msg, which tells them
+// too, takes its place (true).
+func (s *Service) replaceQueuedSupervise(to string, msg relay.Message, carried string) bool {
+	return s.autoSupervisionOn(context.Background()) && s.relays.ReplaceDigest(context.Background(), to, msg, carried)
 }
 
 // digestEntryChecked revalidates a signal before delivery. A paused follow-up can leave the digest because

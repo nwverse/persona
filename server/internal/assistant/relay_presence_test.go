@@ -351,7 +351,7 @@ func TestReplacedQueuedMessageKeepsItsWait(t *testing.T) {
 		}
 	})
 	before := time.Now()
-	if !s.replaceQueuedSupervise("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Urgent: true, Text: "both", At: before.UTC()}) {
+	if !s.replaceQueuedSupervise("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Urgent: true, Text: "both", At: before.UTC()}, "") {
 		t.Fatal("not replaced")
 	}
 	if !s.relays.ReplaceNotice("conv1", relay.Message{From: "t1", Tool: relay.NoticeTool, State: "failed", Text: "failed", At: before.UTC()}) {
@@ -396,7 +396,7 @@ func TestUnresolvedSupervisionHeadBlocksLaterReplacement(t *testing.T) {
 			s.queueRelay("conv1", head)
 			s.queueRelay("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "later"})
 			before := queuedRelays(s, "conv1")
-			if s.replaceQueuedSupervise("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "merged replacement"}) {
+			if s.replaceQueuedSupervise("conv1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, Text: "merged replacement"}, "") {
 				t.Fatal("a later message was replaced while the original send's outcome stayed unresolved")
 			}
 			got := queuedRelays(s, "conv1")

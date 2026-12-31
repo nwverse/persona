@@ -707,6 +707,17 @@ than acquiring a second delivery identity. Reassignment to an Agent supervisor i
 sent through an assistant conversation. Older text-only queued records keep the legacy behavior: task facts are not
 inferred from their prose. A later structured replacement can be rechecked after restart.
 
+**One round at a time, and a bounded one** (#52112). While a supervisor is in a turn, what is raised for it joins the one
+supervision message that waits: one entry per task, rebuilt from the task ledger when it goes out. A round tells of at
+most 20 tasks (`supervisequeue.RoundTasks`): those that wait on a decision first, then those raised first. A task keeps all
+its signals in one round. A receiver that has no tool to open the rest of a long message also gets no more than fits its
+8 KB, because what is cut would count as told. What is left over stays as the waiting message, saved together with the round that goes out, and takes in
+what is raised meanwhile. An idle supervisor gets the same bound; there the rest goes back to the durable outbox. A
+send that may already have arrived keeps its text and delivery id, so it is never split. Neither is a waiting
+message that accounts for a delivery of its own (a task result, a tracked to-do delivery, a decision with images). One
+that brings a tracked delivery together with other signals is bounded before it queues, and what is raised behind it
+waits as one round.
+
 The planning direction lead or live side conversation **supervises its own dispatched tasks** (`task_plan`, `agent_start`, and `agent_send` carrying a new `task` on an Agent it started or supervises), falling back to main only when the side conversation is gone, archived, or not an assistant conversation (#13362, #13657). The dispatch chat remains the task's `origin`; signals, cards, startup remedies and `task_review` follow the current supervisor. Explicit `agent_transfer` assignments survive restarts (#13344). Main chat keeps a read-only overview of side-supervised tasks with each task's origin conversation (id, title and link) and receives explicit owner-decision escalations, without taking over `task_review`: exactly one conversation can review a task at a time, including during a hand-over. When a side conversation is archived or gone, its open tasks move once to the main chat's follow-up with a notice explaining why (`server/internal/assistant/side_handover.go`), preserving the original conversation attribution on `SuperviseEntry`. The supervisor owns completion and quality.
 
 - **Supervised by default**: all three dispatch paths create or reuse one to-do and its ledger. An ordinary follow-up without a new `task` creates no second card; a session opened manually on the Agents page is not adopted. Two existing topologies remain: a manually opened Agent explicitly assigned to a leader keeps that leader, and a task leader supervises its own workers. Unmarked legacy side-chat work is migrated to main without overriding current plan/transfer assignments, with queued notices preserved; a direction lead's own unmarked work from before assignments recorded their source (a task of a plan that assigned the lead, or an Agent on a task the lead opened) is marked as that lead's plan assignment instead, so an upgrade does not hand it to main (#13619); no new background-supervisor stream is created. `start_paths_test.go` lists every function that starts an Agent or opens a conversation and requires each to make a ledger or be on its opt-out list with a reason, so a new entry point cannot skip supervision silently.

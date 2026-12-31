@@ -70,6 +70,21 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.Prompt.ContextDedup(), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), supervisequeue.SigEscalated, supervisequeue.SigLeaderStuck, supervisequeue.SigOverdue, supervisequeue.SigParkedDue, supervisequeue.SigParkDecided, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigOwnerCannot, supervisequeue.SigCardlessWait, supervisequeue.SigInbox)
 }
 
+// splitRound is which of signals, with their entries, one round of conversation to tells, and which wait for the next
+// (#52112): no more than its receiver gets whole. final says that the round goes as it is measured. Before that, a signal that
+// spares a long message the cut can still leave it, so it does not count.
+func (s *Service) splitRound(ctx context.Context, to string, signals []supervisequeue.Signal, entries []prompts.SuperviseEntry, final bool, fresh ...bool) (in, later []int) {
+	machine := s.directionMachine(ctx, s.settings(ctx), to)
+	return supervisequeue.SplitRound(signals, relay.WaitsOnDecision, func(round []int) bool {
+		text := s.renderQueuedDigest(ctx, to, supervisequeue.Pick(entries, round), fresh...)
+		var told []supervisequeue.Signal
+		if final {
+			told = supervisequeue.Pick(signals, round)
+		}
+		return !s.supervisionEventClipped(ctx, machine, to, told, text)
+	})
+}
+
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervisequeue.Signal) string {
 	t, ok := s.todoNow(g.Todo)
@@ -386,12 +401,31 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	next.OnceID = relay.MessageID(to, msg)
 	next.Signals = supervisequeue.EncodeSignals(groups[to])
 	next.DecisionImageRefs = taskapp.EncodeSignalImageRefs(groups[to], func(g supervisequeue.Signal) (string, string) { return g.Todo, g.DecisionImageAskKey })
+	fresh := prompts.IsSuperviseRound(msg.Text)
+	var behind *relay.Message
 	if len(groups[to]) > 0 {
-		next.Text = s.renderQueuedDigest(ctx, to, entries[to], prompts.IsSuperviseRound(msg.Text))
-		next.Urgent = relay.AnyDecision(groups[to])
+		round, told := groups[to], entries[to]
+		if !tried && !anywhere && msg.TodoDeliveryID == "" && msg.DecisionImageRefs == "" && !msg.Withdrawn && !msg.DeliveryQueued {
+			in, later := s.splitRound(ctx, to, round, told, true, fresh)
+			if len(later) > 0 {
+				m, rest := next, supervisequeue.Pick(round, later)
+				m.OnceID = "" // a round of its own has its own delivery id
+				m.ClearAttemptState()
+				m.Signals, m.Urgent = supervisequeue.EncodeSignals(rest), relay.AnyDecision(rest)
+				m.Text = s.renderQueuedDigest(ctx, to, supervisequeue.Pick(told, later), fresh)
+				behind = &m
+				round, told = supervisequeue.Pick(round, in), supervisequeue.Pick(told, in)
+				next.Signals = supervisequeue.EncodeSignals(round)
+			}
+		}
+		next.Text = s.renderQueuedDigest(ctx, to, told, fresh)
+		next.Urgent = relay.AnyDecision(round)
 	}
 	if len(absorbed) > 0 {
 		supervisequeue.ApplyBacklog((*relay.Stored)(&next), backlogMeta, msg.Urgent, now)
+		if behind != nil {
+			supervisequeue.ApplyBacklog((*relay.Stored)(behind), backlogMeta, msg.Urgent, now)
+		}
 	}
 	// Render before taking the queue lock: rendering may read other service state.
 	moved := map[string]relay.Message{}
@@ -441,7 +475,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	revision := relay.DigestChange{Original: msg, Absorbed: absorbed, Anywhere: anywhere, Untouched: len(unresolved) > 0 || len(withdrawn) > 0,
 		Moved: moved, Signals: movedSignals, Deferred: deferred, Released: withdrawn}
 	if len(groups[to]) > 0 {
-		revision.Next, revision.Rewords = &next, tried && (next.Text != msg.Text || len(groups) > 1)
+		revision.Next, revision.Rest, revision.Rewords = &next, behind, tried && (next.Text != msg.Text || len(groups) > 1)
 	}
 	// Moves, the rewritten source and the deferred signals are saved together, before anything can send the new payload.
 	rev, saved := s.relays.ReviseDigest(ctx, to, !anywhere, revision)
@@ -521,22 +555,34 @@ func (s *Service) restoreDrainedWakeSignals(ctx context.Context, deferred []supe
 
 // Read the payload that is actually queued, rather than the last in-memory digest (which may have drained).
 func (s *Service) queuedDigestSignals(to string) []supervisequeue.Signal {
+	signals, _ := s.queuedDigest(to)
+	return signals
+}
+
+// queuedDigest is the signals of the supervision message that waits for to and takes in what is raised next, and those
+// signals as it carries them (ReplaceDigest). One that has a delivery of its own to account for is passed over while
+// another waits behind it, so that a second one does not start a third (#52112).
+func (s *Service) queuedDigest(to string) (signals []supervisequeue.Signal, carried string) {
 	// A pre-signals relay has no structured payload, so retain the legacy book's fallback without nesting the locks in
 	s.supervise.mu.Lock()
 	legacy := slices.Clone(s.supervise.queued[to])
 	s.supervise.mu.Unlock()
 	v, _ := s.relays.ReadSignals(context.Background())
+	first := ""
 	for i, msg := range v.Queues[to] {
 		if msg.Tool != relay.SuperviseTool || i == 0 && v.Sending(to) { // on its way: ReplaceDigest leaves it too
 			continue
 		}
-		if msg.Signals == "" {
-			return legacy
+		if msg.Signals == "" && first == "" {
+			return legacy, ""
 		}
-		waiting, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](msg.Signals)
-		return waiting
+		if waiting, ok := msg.Backlog(false); ok {
+			return waiting, msg.Signals
+		}
+		first = cmp.Or(first, msg.Signals)
 	}
-	return nil
+	signals, _ = supervisequeue.DecodeSignals[supervisequeue.Signal](first)
+	return signals, first
 }
 
 // noteToldSignals keeps what supervision message msg told, for raiseRewound: without the words, which may be what the model refused.

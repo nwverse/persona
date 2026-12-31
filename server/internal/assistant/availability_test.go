@@ -340,7 +340,7 @@ func TestAvailabilityQueueWait(t *testing.T) {
 	if queued.Depth != 2 || queued.QueuedAt.IsZero() {
 		t.Fatalf("queued %+v", queued)
 	}
-	if !s.replaceQueuedSupervise("receiver", relay.Message{Tool: relay.SuperviseTool, Text: "A later one."}) {
+	if !s.replaceQueuedSupervise("receiver", relay.Message{Tool: relay.SuperviseTool, Text: "A later one."}, "") {
 		t.Fatal("not replaced")
 	}
 	if got := queuedRelays(s, "receiver")[1]; got.Text != "A later one." || !got.QueuedAt.Equal(queued.QueuedAt) || got.Depth != 2 {

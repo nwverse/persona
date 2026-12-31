@@ -51,7 +51,7 @@ func TestLedgerConditionalAttempt(t *testing.T) {
 		}
 		_, doubted := b.Doubted("side", digest)
 		failIf(t, !doubted || !b.Unresolved("side"), "the doubt is not remembered")
-		failIf(t, b.ReplaceDigest(t.Context(), "side", Message{Tool: SuperviseTool, Text: "other", At: time.Now()}), "a digest in doubt was replaced")
+		failIf(t, b.ReplaceDigest(t.Context(), "side", Message{Tool: SuperviseTool, Text: "other", At: time.Now()}, ""), "a digest in doubt was replaced")
 	})
 	t.Run("a tried notice is not replaced", func(t *testing.T) {
 		tried := Message{From: "t1", Tool: NoticeTool, State: "done", Text: "tried", At: time.Now(), TriedAt: time.Now()}

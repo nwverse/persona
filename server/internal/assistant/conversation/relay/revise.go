@@ -56,6 +56,8 @@ type Revision[M, R any] interface {
 	Find(queue []M) (rest []M, at int, ok bool)
 	// Left is the message as it stays; false: nothing of it does.
 	Left() (M, bool)
+	// Behind is what of a message that stays waits right behind it, as one of its own; false: nothing.
+	Behind() (M, bool)
 	// Moved is what other receivers get of it, by receiver; false: not now. It sees what they have.
 	Moved(queues map[string][]M, entries map[string]R) (map[string]M, bool)
 	// Enter changes the entries: what goes to nobody now is kept there.
@@ -88,6 +90,9 @@ func (o Outbox[M, R]) Revise(ctx context.Context, to string, sender bool, r Revi
 		left, stays := r.Left()
 		if stays {
 			queue[at] = left
+			if behind, ok := r.Behind(); ok {
+				queue = slices.Insert(queue, at+1, behind)
+			}
 		} else {
 			queue = slices.Delete(queue, at, at+1)
 		}

@@ -272,11 +272,12 @@ func TestReplace(t *testing.T) {
 
 // revised is the message id with what is true of it now.
 type revised struct {
-	id    string
-	left  *note
-	moved map[string]note
-	keep  string // goes back among the entries
-	no    bool
+	id     string
+	left   *note
+	behind *note
+	moved  map[string]note
+	keep   string // goes back among the entries
+	no     bool
 }
 
 func (r revised) Find(queue []note) ([]note, int, bool) {
@@ -288,6 +289,12 @@ func (r revised) Left() (note, bool) {
 		return note{}, false
 	}
 	return *r.left, true
+}
+func (r revised) Behind() (note, bool) {
+	if r.behind == nil {
+		return note{}, false
+	}
+	return *r.behind, true
 }
 func (r revised) Moved(map[string][]note, map[string]string) (map[string]note, bool) {
 	return r.moved, !r.no

@@ -84,10 +84,7 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 	if header == "" {
 		return text, false, nil
 	}
-	budget := eventSupervisionBytes
-	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisequeue.SupervisionInfo {
-		budget = eventFYIBytes
-	}
+	budget := supervisionEventBudget(header)
 	if len(text) <= budget {
 		return text, false, nil
 	}
@@ -121,6 +118,20 @@ func (s *Service) budgetSupervisionEvent(ctx context.Context, machine, to, onceI
 		return text, false, err
 	}
 	return header + "\n\n" + body, true, nil
+}
+
+func supervisionEventBudget(header string) int {
+	if in := prompts.ParseInjected(header); in != nil && in.Level == supervisequeue.SupervisionInfo {
+		return eventFYIBytes
+	}
+	return eventSupervisionBytes
+}
+
+// supervisionEventClipped reports whether budgetSupervisionEvent would cut text, the message of signals, for a receiver
+// that has no way to read the rest: the tasks after the cut would count as told.
+func (s *Service) supervisionEventClipped(ctx context.Context, machine, to string, signals []supervisequeue.Signal, text string) bool {
+	header := prompts.SupervisionEventHeader(text)
+	return header != "" && len(text) > supervisionEventBudget(header) && !slices.ContainsFunc(signals, supervisionEventActionable) && !s.relayCanExpandEvent(ctx, machine, to)
 }
 
 func supervisionEventActionable(g supervisequeue.Signal) bool {

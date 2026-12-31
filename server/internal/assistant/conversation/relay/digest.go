@@ -27,17 +27,18 @@ func (w digestMail) Strike(m Message, replay []supervisequeue.Signal) Message {
 	return w.Carrying(m, replay)
 }
 
-// ReplaceDigest puts supervision message msg in the place of the one that waits for to, and reports whether one did and that
-// is saved.
-func (b *Ledger) ReplaceDigest(ctx context.Context, to string, msg Message) bool {
-	return b.signals().Replace(ctx, to, superseding{b, to, msg})
+// ReplaceDigest puts supervision message msg in the place of the one that waits for to and carries those signals, which msg
+// tells too, and reports whether one did and that is saved. Another one keeps its place: msg does not tell what it does.
+func (b *Ledger) ReplaceDigest(ctx context.Context, to string, msg Message, carried string) bool {
+	return b.signals().Replace(ctx, to, superseding{b, to, msg, carried})
 }
 
 // superseding is msg on its way to that place (Replacement).
 type superseding struct {
-	b   *Ledger
-	to  string
-	msg Message
+	b       *Ledger
+	to      string
+	msg     Message
+	carried string
 }
 
 // Blocked: a withdrawn, tried or doubtful supervision message still owns the outcome of its original send. A drain settles
@@ -45,7 +46,7 @@ type superseding struct {
 func (r superseding) Blocked(m Message) bool { return r.b.unresolved(r.to, m) }
 
 func (r superseding) Over(m Message) (Message, bool) {
-	return r.msg.Replacing(m, time.Now()), m.Tool == SuperviseTool // it waited since then
+	return r.msg.Replacing(m, time.Now()), m.Tool == SuperviseTool && m.Signals == r.carried // it waited since then
 }
 
 func (r superseding) Enter(pending map[string]supervisequeue.Signal) bool {
@@ -75,6 +76,7 @@ type DigestChange = digestChangeRecord
 type digestChangeRecord struct {
 	Original            Message
 	Next                *Message // nil: nothing of it stays
+	Rest                *Message // what of it waits behind Next for a round of its own; nil: nothing
 	Absorbed            []Message
 	Anywhere, Untouched bool // it need not be the first; it may only be split while nobody tried it
 	Rewords             bool // it was tried, and Next is not what was sent
@@ -129,6 +131,9 @@ func (r movedRevision) Find(queue []Message) (rest []Message, at int, ok bool) {
 	if ok && len(r.Deferred) > 0 && doubted {
 		return rest, at, false
 	}
+	if ok && r.Rest != nil && (doubted || r.Original.pinned()) {
+		return rest, at, false // its receiver may have the whole of it
+	}
 	if ok && r.Untouched {
 		_, ok = r.Original.Backlog(doubted)
 	}
@@ -141,6 +146,13 @@ func (r movedRevision) Left() (Message, bool) {
 		return Message{}, false
 	}
 	return *r.Next, true
+}
+
+func (r movedRevision) Behind() (Message, bool) {
+	if r.Rest == nil {
+		return Message{}, false
+	}
+	return *r.Rest, true
 }
 
 func (r movedRevision) Moved(queues map[string][]Message, pending map[string]supervisequeue.Signal) (_ map[string]Message, ok bool) {
