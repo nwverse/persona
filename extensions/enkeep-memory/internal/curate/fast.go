@@ -587,7 +587,10 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 				c.logf("fast_wrong_lineage_blocked")
 				continue
 			}
-			newID, _ := lineage.Apply(e)
+			newID, fresh := lineage.Apply(e)
+			if newID != "" && !fresh {
+				entry.CopyOwnerRelease(e, fullState.Entries[newID])
+			}
 			isPending := fastEntryIsVerifiedRequirement(stageSt.S, u.Ref, day, e)
 			if isPending {
 				entry.SetFastHot(e, day)

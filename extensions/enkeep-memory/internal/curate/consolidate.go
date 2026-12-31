@@ -964,6 +964,9 @@ func (c *Curator) afterWrong(a, t *entry.Entry, run *store.Run) {
 		Scopes: scopes, ScopeDefaulted: scopeDefaulted,
 		Impact: a.Impact, OriginVersion: ConsolidatePrompt, Flags: []string{mark}}
 	if c.wrongLineageBlocks(class, EntryID(class.Facet, class.Grain, class.Text, class.Person), true) {
+		if entry.HasOwnerRelease(a) {
+			c.standalone(a, "restated action kept standalone after blocked parent", run)
+		}
 		return
 	}
 	k := c.create(class, run.ID)
@@ -1009,6 +1012,9 @@ func (c *Curator) newClass(a *entry.Entry, n *consNew, byKey map[string]string, 
 		OriginSpace: a.OriginSpace, Object: firstNonEmpty(strings.TrimSpace(n.Object), a.Object), Scopes: a.Scopes, ScopeDefaulted: a.ScopeDefaulted}
 	if c.wrongLineageBlocks(probe, EntryID(probe.Facet, probe.Grain, probe.Text, probe.Person), true) {
 		run.Counts["consolidate_tombstoned"]++
+		if entry.HasOwnerRelease(a) {
+			c.standalone(a, "restated action kept standalone after blocked class", run)
+		}
 		return
 	}
 	if same := c.sameClass(a, text, n); same != nil {

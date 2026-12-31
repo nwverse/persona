@@ -22,6 +22,12 @@ func OwnerReleaseValue(e *Entry) (string, bool) {
 	return "", false
 }
 
+func CopyOwnerRelease(dst, src *Entry) {
+	if value, ok := OwnerReleaseValue(src); ok {
+		dst.Flags = append(dst.Flags, ownerReleasePrefix+value)
+	}
+}
+
 func HasOwnerRelease(e *Entry) bool {
 	_, ok := OwnerReleaseValue(e)
 	return ok

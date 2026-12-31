@@ -128,11 +128,29 @@ func (c *Curator) EffectiveState(base *store.State) (*store.State, []entry.Linea
 }
 
 func (c *Curator) wrongLineageState(includePending bool) *store.State {
-	if !includePending {
-		return c.St.S
+	st := c.St.S
+	snap := c.St.LiveDelta().Snapshot()
+	if !includePending || snap == nil || len(snap.Events) == 0 {
+		return st
 	}
-	st, _, _ := c.EffectiveState(c.St.S)
-	return st
+	cp := *st
+	cp.WrongLineages = slices.Clone(st.WrongLineages)
+	for _, ev := range snap.Events {
+		if st.AppliedLiveDelta[ev.EventID] != "" {
+			continue
+		}
+		switch ev.Kind {
+		case store.LiveDeltaMarkWrong:
+			for _, spec := range cp.EventWrongLineages(ev) {
+				cp.RememberWrongLineage(spec)
+			}
+		case store.LiveDeltaRestore:
+			for _, spec := range cp.EventWrongLineages(ev) {
+				cp.ClearWrongLineages(spec)
+			}
+		}
+	}
+	return &cp
 }
 
 func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTombstone {
@@ -883,13 +901,17 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 	}
 	// Temporarily call observePrimaryWithClaimsLocked bypassing live-delta tombstone re-check ONLY for events
 	// already ordered ahead of a later mark_wrong in this drain; any active tombstone from earlier events was checked above.
-	obsID := c.observePrimaryWithClaimsLocked(cand, ev.RunID, false, claimObserveOpts{
+	observeOpts := claimObserveOpts{
 		explicitObs:     authFilteredObs,
 		hasExplicitObs:  origObsLen > 0,
 		deltaOnly:       true,
 		authEpochs:      authEpochs,
 		baseForgetEpoch: ev.BaseForgetEpoch,
-	})
+	}
+	if entry.HasOwnerRelease(cand) {
+		observeOpts.pinnedTargetID = id
+	}
+	obsID := c.observePrimaryWithClaimsLocked(cand, ev.RunID, false, observeOpts)
 	if obsID == "" {
 		return false
 	}

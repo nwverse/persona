@@ -68,14 +68,17 @@ func releasedThrough(ts entry.LineageTombstone, release string) bool {
 }
 
 func lineageBlocked(e *entry.Entry, id string, evidenceIDs, texts []string, tombstones []entry.LineageTombstone) bool {
-	if e == nil {
-		return true
-	}
 	release, released := entry.OwnerReleaseValue(e)
-	identity := append([]string{id, e.ID, e.MergedInto}, e.Members...)
+	identity := []string{id}
+	ledgerRef := ""
+	if e != nil {
+		identity = append(identity, e.ID, e.MergedInto)
+		identity = append(identity, e.Members...)
+		ledgerRef = e.LedgerRef
+	}
 	candidates := MatchingTombstones(e, id, tombstones)
 	for _, ts := range tombstones {
-		if ts.MatchesLineage(e.LedgerRef, evidenceIDs) {
+		if ts.MatchesLineage(ledgerRef, evidenceIDs) {
 			candidates = append(candidates, ts)
 			continue
 		}

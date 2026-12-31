@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2276,7 +2275,7 @@ func entryTombstoned(st *store.State, e *entry.Entry, excluded excludedContactSe
 	if len(tombstones) == 0 || e == nil {
 		return false
 	}
-	return store.ExternalTombstoneBlocks(e, evidenceIDs(st, e, excluded), entryTexts(e), slices.Concat(st.WrongLineages, tombstones))
+	return store.ExternalTombstoneBlocks(e, evidenceIDs(st, e, excluded), entryTexts(e), tombstones)
 }
 
 func appendSidecarTombstoneIDs(base []string, extra ...string) []string {

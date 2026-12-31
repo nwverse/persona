@@ -404,13 +404,22 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
-	lineageDecision := c.wrongLineageDecision(e, id, checkLiveDelta)
-	if lineageDecision.Blocked {
-		return ""
-	}
-	newID, fresh := lineageDecision.Apply(e)
-	if newID != "" {
-		id = newID
+	bypass := entry.HasOwnerRelease(e)
+	fresh := false
+	if bypass {
+		if store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(checkLiveDelta)) {
+			return ""
+		}
+	} else {
+		lineageDecision := c.wrongLineageDecision(e, id, checkLiveDelta)
+		if lineageDecision.Blocked {
+			return ""
+		}
+		newID, decisionFresh := lineageDecision.Apply(e)
+		fresh = decisionFresh
+		if newID != "" {
+			id = newID
+		}
 	}
 	now := opts.stampOverride
 	if now == "" {
@@ -491,6 +500,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.commitPatchAt(entry.EvObserve, old, "", "again (overlapping part)", run, now, patch)
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
+	}
+	if bypass {
+		fresh = s.Entries[id] == nil
 	}
 	if fresh {
 		e.First, e.Last, e.Count = "", "", 0
