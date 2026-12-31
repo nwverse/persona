@@ -85,7 +85,7 @@ emulator results never fill the physical-device column.
 | Domain | cargo test | Host JNI | C ABI | SwiftPM | ArkTS host | Real NAPI | Production iOS / Android / HarmonyOS | Device |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Scoped storage | [Seven window fixtures](../../spec/fixtures/cache-window/README.md), checksums, timing, recovery, LRU and concurrent writes | Full window and restart | Independent C11 restart | Linux C binding restart | Full window, restart and wire samples | Declaration and compile checks only | No native cache switch | Not measured |
-| `sync` | [11 iOS-derived cases / 124 steps](../../spec/fixtures/sync-driver/README.md): pure driver, worker and Rust C caller (#9783, #40949, #51758) | All 124 steps through generated Kotlin and JNI | All 124 through an independent Linux C11 client | Swift codec and wrapper only; no Swift replay | All 124 through generated ArkTS and the NAPI registry | `coreSync` declared and cross-checked; module not loaded | Native on every client | **blocked: no physical device** |
+| `sync` | [11 iOS-derived cases / 124 steps](../../spec/fixtures/sync-driver/README.md): pure driver, worker and Rust C caller (#9783, #40949, #51758) | All 124 steps through generated Kotlin and JNI; DEBUG connection comparisons | All 124 through an independent Linux C11 client | Swift codec and wrapper only; no Swift replay | All 124 through generated ArkTS and the NAPI registry; real driver and controller tests | `coreSync` declared and cross-checked; module not loaded | Swift / Kotlin + opt-in DEBUG shadow / Rust event socket with TypeScript fallback (#51872) | **blocked: no physical device** |
 | `continuity` | 38 cases / 94 steps, including #8227 duplicate-key snapshot restoration | Full runtime corpus | Generic runtime C ABI is linked and exported; fixture replay is through SwiftPM | Full corpus through the real C XCFramework on macOS (#7160, #8972); native Store replay also exists | Full generated-codec / registry replay | Not measured; OHOS feature compiles, no loaded NAPI module | Native / native + DEBUG shadow (#7448) / native; iOS production shadow is unmerged #8970 | Android x86_64 packaged emulator replay passed; contributor-reported arm64 / 4 KiB benchmark exists, not independently rerun; physical 16 KiB acceptance blocked |
 | `transport` / `wire_envelope` | 17 wire cases plus the 64 source-derived Envelope cases and nested-scalar regressions (#8955, #8995, #9082, #9187) | Full wire runtime plus diagnostic Envelope replay | Partial: `persona_core_transport_frame` covers the shared-scalar gate and Other routing, not the complete wire corpus | No raw-transport Swift binding/replay implemented; generic action codecs are not a full wire replay | Full wire decoder plus selected production Envelope refusals | Generic runtime NAPI unexecuted; separate wire/Envelope NAPI projection not implemented | Native everywhere; no production client sends `WirePayload` | No domain-specific physical run; acceptance blocked |
 | `sort` / `state` / `recents` | 60 sort, 13 state and 21 recents cases; 23 `agent-view` cases through the old-hub AgentView fallback (`state::legacy_views`) and the sort's five-phase mode (`settings.agent_view`, #15397 P5d) | Sort 60 + state 13 (#9110); recents not implemented | Sort smoke; recents 11 conversation + 10 setup (#9654); state not implemented | Sort 60 on macOS (#9110); state/recents not implemented | Sort 60 + state 13 + agent-view 23; recents 11 conversation + 10 setup (#9584) | Sort/recents/`coreProjectAgentViews` exports committed, actual NAPI not measured | Native / native + DEBUG sort shadow (#8954) / **core Agents-list sort in production** (#8957, #8966, #9066), five-phase mode and AgentView fallback (P5d); no recents migration | No domain-specific physical run; acceptance blocked |
@@ -155,7 +155,46 @@ callbacks**. A reply belongs to its command, not to a chat wake, `drain` or `flu
 `sync_through_runtime`, `sync_boundary`, `tests/c_abi_smoke.c`, `SyncDriverBindingTest` and `sync-driver.test.mjs`
 compare the same initial states and each full `(state, actions)` pair, with malformed-input and wrong-expectation
 controls. JSON `kind` tags remain fixture notation; bincode uses variant indices from the same Rust declarations.
-Neither device integration nor production transport is exercised by these tests.
+Neither device integration nor production transport is exercised by these binding tests.
+
+### Sync client adapters and known differences
+
+**HarmonyOS (#51872).** `EntryAbility.onCreate` registers a factory, not a running core. `ClientConnectionController`
+opens one `CoreSyncDriver` for the event subscription after credentials are available. A new pairing, credential,
+Hub or manager retires the old runtime. The configuration numbers are local handles, not identifiers. `PersonaCore`
+passes only the handle and encoded bytes to an ArkTS task-pool job for the blocking NAPI call. Commands run in order;
+adjacent broadcast updates can share their maximum sequence number, never across a hello, restart or lifecycle event.
+
+- The controller admits frames through the existing identity, compatibility and writer-epoch checks. The next upgrade
+  carries the driver's ordered, escaped stream and sequence pair only after baseline hydration. A matching resumed
+  hello replays from the last broadcast, not the hello's watermark. A private `extension_ui_stream` never advances it.
+  A parallel route challenger starts fresh and cannot retire the incumbent before confirmation.
+- The driver owns retry deadlines, drop/restart grace and the delayed phase. The host returns the whole timer ticket.
+  It stops sending as soon as the socket fails, even during grace. OS path recovery supplies the existing stalled
+  signal and honors pending writes. The host closes transport on background and resumes on foreground; a voice lease
+  keeps its connection until released. Push invalidations still use the native refresh path, not a new silent-push dial.
+- Pairing, trust and compatibility failures still stop retrying. A missing factory, failed open or failed command
+  keeps or restores the original TypeScript retry (1 s doubling to 30 s, no resume query). Closing cancels timers,
+  invalidates queued replies and releases the handle. The host tests use `host_replay`, not a loaded device library.
+
+**Android (#51872).** Pass `--es debug.syncShadow on` to `DebugEntryActivity`, then recreate the connection (or
+restart the app); use `off` to disable it for new connections. The default and Release always use Kotlin alone.
+`OkHttpHubConnection` supplies only optional decision snapshots, not request or frame bodies. `ShadowSyncDriverAdapter`
+loads JNI lazily on a per-connection FIFO worker. After 128 waiting observations, it drains the accepted prefix,
+reports overflow and stops rather than claiming parity after a gap. A native failure retires only that observer.
+`PersonaCoreShadow` records fixed rule and operation names and aggregate counts, never stream names, URLs, credentials,
+identifiers, payloads or exception text. The worker advances complete Rust timer tickets in observed host time; it
+never schedules a real dial or changes a Kotlin result.
+
+| Observation | Differences the shadow reports, not exemptions |
+| --- | --- |
+| Retry and grace | Kotlin normally waits 80–100% of a doubling 1–20 s base and honors Retry-After. Rust starts a cold dial at 1 s without jitter; after a live drop it tries 300–600 ms, then ±20%. Both use fast restart jitter and 8/30 s grace, but Kotlin starts its restart window at the notice and can surface a timeout or fresh start sooner. Route failover can retry immediately. A revoked pairing stops Kotlin; Rust backs off for at least 60 s after a 401. |
+| Phase and lifecycle | Kotlin starts Connecting and has Updating, trust, compatibility and permission states. Rust initially shows Online for 1.5 s and treats the first frame as connected. Kotlin gates `client_hello` on a feature and may resend it. It retains background sockets and probes on wake; Rust suspends on background and schedules a 25 s wake deadline. Path changes can restart Kotlin even when Rust would ping. |
+| Cursor and health | Compare the accepted hello and broadcast cursor, `resumed`, actual dial resume point and post-sync cursor separately. Kotlin withholds a fresh stream until `Synced` and can roll back a delivery-overflow cursor. Rust has no delivery barrier. Kotlin supplies heartbeat timeliness and weak-network state; Rust decides stalled state but does not schedule probes. |
+
+`ShadowSyncDriverAdapterTest` exercises the real JNI worker and an OkHttp connection with a local fixture. Release JVM
+checks reject comparison classes even with the debug preference set. `release-android` omits the sync JNI and C exports
+from both packaged ABIs; the host and other platforms retain their binding. The native guard checks both libraries.
 
 ## Build and test
 

@@ -1,4 +1,7 @@
 import { ReconnectEpochFence } from '../core/ReconnectEpochFence';
+import { CoreSyncDriver, socketOpening, syncFrameMeta } from '../core/CoreSyncDriver';
+import type { SyncOpen } from '../core/CoreSyncDriver';
+import type { SyncEffect, SyncPhase } from '../core/rustcore/WireTypes';
 import type { LinkSwitchReason } from '../core/NetworkTelemetry';
 import { PendingContinuationDraft, PhoneListRead, defaultClientTodosV2Prefs, executeColdStartStages, finalizeColdStartMetrics, parseAssistantLabsSeen } from './ClientBootstrap';
 import type { ClientViewLease } from './ClientBootstrap';
@@ -234,6 +237,15 @@ export class ClientConnectionController {
   private isShutDown: boolean = false;
   private cancelDeferredColdStart: (() => void) | undefined = undefined;
   private liveSocket?: HubTransport;
+  private sync: CoreSyncDriver | null = null;
+  private syncOpen?: SyncOpen;
+  private syncPairing: number = -1;
+  private syncCredential: string = '';
+  private syncSuspended: boolean = false;
+  private syncBaseline: boolean = false;
+  private retryCurrent?: () => boolean;
+  private failedCode: number | null = null;
+  private failedStatus: number | null = null;
   private readonly model: ClientModel;
   private readonly host: ClientConnectionHost;
   private readonly sessions: ClientSessionStore;
@@ -488,15 +500,19 @@ export class ClientConnectionController {
       if (current()) this.scheduleCenterRecheck();
     }
   }
-  private handoffRoute(route: MeshRouteCandidate, token: string, access: HubAccess | undefined,
+  private async handoffRoute(route: MeshRouteCandidate, token: string, access: HubAccess | undefined,
     transport: HubRouteTransport, current: () => boolean): Promise<boolean> {
     const repository = this.repository;
-    if (!repository) return Promise.resolve(false);
+    if (!repository) return false;
     const profile = this.model.profile, scope = this.model.scope(), key = canonicalUrlKey(route.url);
     const generation = this.model.connectionGeneration();
     let installed = false;
     const config = new EndpointConfig(route.url, profile.hubId, token, route.pin, profile.manager, [], undefined, access, [], '', false, '', 0, undefined, route.pinNext || '');
     const replacement = new HubTransport(config);
+    // A challenger has no authority over the current socket or its cursor until its hello wins admission.
+    const candidate = this.sync ? this.createSync() : null;
+    const opening = candidate ? socketOpening(await candidate.step({ kind: 'connect', config: { hub: 1, credential: 1 } })) : undefined;
+    if (!current()) { candidate?.close(); replacement.close(); return false; }
     // Publish the verified WebSocket itself, while the old route can still serve requests.
     return this.host.connectHubSocket(replacement, profile.hubId, (): boolean =>
       this.model.owns(generation, scope) && this.repository === repository && (!installed || repository.transport === replacement),
@@ -507,6 +523,10 @@ export class ClientConnectionController {
           return false;
         }
         installed = true;
+        this.sync?.close();
+        this.sync = opening && candidate?.active ? candidate : null;
+        this.syncOpen = this.sync ? opening : undefined;
+        this.syncBaseline = false;
         this.replaceLiveSocket('route');
         // Side views can start reads as soon as the confirmed route is installed.
         replacement.reconnectFence = this.fence;
@@ -526,7 +546,7 @@ export class ClientConnectionController {
         return true;
       }, (_error: Error): void => {
         if (current()) this.routePreferences.defer(transport, key);
-      });
+      }).finally((): void => { if (candidate !== this.sync) candidate?.close(); });
   }
   private routeSamples(attempts: RouteMeasurement<PairingTarget>[]): Map<string, number> {
     const samples = new Map<string, number>();
@@ -535,14 +555,74 @@ export class ClientConnectionController {
     }
     return samples;
   }
-  stopReconnect(): void { if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer); this.reconnectTimer = -1; this.stopCenterRecheck(); }
+  retireSync(): void {
+    this.stopReconnect();
+    this.closeSync();
+  }
+
+  private closeSync(): void {
+    this.retryCurrent = undefined;
+    this.syncOpen = undefined;
+    this.syncSuspended = false;
+    this.syncCredential = '';
+    this.syncBaseline = false;
+    this.sync?.close();
+    this.sync = null;
+  }
+
+  private createSync(): CoreSyncDriver | null {
+    if (this.model.demo || this.model.profile.debugMock || !this.model.profile.hubId) return null;
+    const driver = CoreSyncDriver.open({
+      retry: (open: SyncOpen): void => {
+        if (driver === this.sync && this.retryCurrent?.()) this.reconnectNow('stalled', open);
+      },
+      phase: (phase: SyncPhase): void => {
+        // Grace delays the offline indication, never permission to send on a dead socket.
+        if (driver === this.sync && phase.kind !== 'online' && !this.model.connected && !this.model.error && this.canRetry()) {
+          this.model.error = 'offline';
+          this.publishConnectionState();
+        }
+      },
+      fallback: (): void => {
+        if (driver !== this.sync) return;
+        const retry = this.retryCurrent?.();
+        this.closeSync();
+        if (retry) { this.model.error = 'offline'; this.scheduleReconnect(); }
+      }
+    });
+    return driver;
+  }
+
+  stopReconnect(): void {
+    this.retryCurrent = undefined;
+    if (this.reconnectTimer !== -1) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = -1;
+    this.stopCenterRecheck();
+  }
+
+  private canRetry(): boolean {
+    return !this.isShutDown && !this.host.retired() && this.foreground && !this.model.demo &&
+      !this.reconnectPaused && !this.pairingRequired && !!this.model.profile.id && this.model.hubCompat !== 'appTooOld' &&
+      this.model.error !== 'cloudflare_access_required' && this.model.error !== 'cloudflare_access_rejected' &&
+      this.model.error !== 'credentials_require_https' && !this.host.cleanupProfiles().has(this.model.profile.id) &&
+      this.pairingProfiles.size === 0;
+  }
+
   scheduleReconnect(): void {
-    if (this.model.error === 'cloudflare_access_required' || this.model.error === 'cloudflare_access_rejected' ||
-      this.model.error === 'credentials_require_https') return;
-    if (this.model.hubCompat === 'appTooOld') return;
-    if (!this.foreground || this.model.demo || this.reconnectPaused || this.pairingRequired || !this.model.profile.id || this.host.cleanupProfiles().has(this.model.profile.id) || this.reconnectTimer !== -1 || this.pairingProfiles.size > 0) return;
-    const generation = this.model.connectionGeneration(), scope = this.model.scope(), delay = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt++)));
+    if (!this.canRetry() || this.reconnectTimer !== -1 || this.retryCurrent) return;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
     const ticket = this.fence.capture();
+    if (this.sync && this.syncOpen) {
+      const opening = this.syncOpen;
+      this.retryCurrent = (): boolean => this.syncOpen === opening && this.canRetry() && !this.model.connected &&
+        this.model.owns(generation, scope) && this.fence.current(ticket) && this.syncPairing === this.model.pairingRevision();
+      if (this.sync.shown.kind === 'online' && this.model.error === 'offline') this.model.error = '';
+      void this.sync.step({ kind: 'socket_failed', generation: opening.generation, close_code: this.failedCode,
+        http_status: this.failedStatus, closed_quiet: false, jitter: Math.random() });
+      return;
+    }
+    // No native factory, or runtime creation/dispatch failed: keep the original TypeScript policy.
+    const delay = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt++)));
     const timer = setTimeout((): void => {
       if (this.reconnectTimer !== timer) return;
       this.reconnectTimer = -1;
@@ -551,9 +631,9 @@ export class ClientConnectionController {
     }, delay);
     this.reconnectTimer = timer;
   }
-  private reconnectNow(reason: LinkSwitchReason = 'stalled'): void {
+  private reconnectNow(reason: LinkSwitchReason = 'stalled', open?: SyncOpen): void {
     if (this.model.connected) this.replaceLiveSocket(reason);
-    const pending = this.model.selectProfile(this.model.profile, true);
+    const pending = open ? this.selectProfile(this.model.profile, true, false, open) : this.model.selectProfile(this.model.profile, true);
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), ticket = this.fence.capture();
     pending.catch((error: Error): void => {
       if (this.model.owns(generation, scope) && this.fence.current(ticket)) this.failure(error);
@@ -578,7 +658,10 @@ export class ClientConnectionController {
     for (const view of this.host.views().values()) {
       view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
     }
-    if (!online) return;
+    if (!online) {
+      if (this.sync && this.foreground) void this.sync.step({ kind: 'network_path', up: false });
+      return;
+    }
     if (this.host.retired() || !this.foreground || this.model.demo || !this.model.profile.id) return;
     if (shouldProbeDirect) {
       if (typeof this.model.ssh?.probeDirectNow === 'function') {
@@ -593,20 +676,46 @@ export class ClientConnectionController {
       this.reconnectAttempt = 0;
       // A socket that outlived a lost path may never get an OS close callback.
       const stalled = !wasOnline && shouldReconnect && !!this.liveSocket && !this.hasInFlightRouteWrites();
-      if (!this.model.connected || stalled) {
+      if (this.sync && this.syncOpen) {
+        this.pathRestored(this.sync, this.syncOpen, stalled, !wasOnline);
+      } else if (!this.model.connected || stalled) {
         this.host.stopReconnect();
         this.reconnectNow();
-      } else if (kind === 'handover_complete') {
-        this.host.queueRefresh();
       }
+      if (this.model.connected && !stalled && kind === 'handover_complete') this.host.queueRefresh();
     }
     if (networkChanged && this.canRecheckRoutes()) {
       this.scheduleCenterRecheck();
       this.model.recheckPreferredRoute().catch((): boolean => false);
     }
   }
+  private pathRestored(driver: CoreSyncDriver, opening: SyncOpen, stalled: boolean, wasDown: boolean): void {
+    const epoch = this.fence.capture(), socket = this.liveSocket;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    if (stalled) void driver.step({ kind: 'socket_health', generation: opening.generation, stalled: true });
+    const path = wasDown || this.model.connected ? driver.step({ kind: 'network_path', up: true }) :
+      driver.step({ kind: 'reconnect_now' });
+    void path.then((effects: SyncEffect[]): void => {
+      if (!this.fence.current(epoch) || !this.model.owns(generation, scope) || !this.canRetry() ||
+        !this.model.networkOnline || socket !== this.liveSocket) return;
+      if (driver.fellBack && !this.sync) {
+        if (!this.model.connected || stalled) { this.stopReconnect(); this.reconnectNow(); }
+        return;
+      }
+      if (this.sync !== driver || this.syncOpen !== opening) return;
+      const open = socketOpening(effects);
+      if (open) {
+        if (this.hasInFlightRouteWrites()) { this.closeSync(); return; }
+        this.reconnectNow('stalled', open);
+      } else if (effects.some((effect: SyncEffect): boolean => effect.kind === 'ping' && effect.generation === opening.generation)) {
+        socket?.ping();
+      }
+    });
+  }
+
   private applyHubCompatRejection(compat: HubCompatState, detail: string = ''): void {
     if (compat === 'ok') return;
+    this.closeSync();
     this.model.hubCompat = compat;
     if (compat === 'appTooOld') this.model.hubCompatNoticeDismissed = false;
     if (detail) this.model.hubCompatDetail = detail;
@@ -652,6 +761,7 @@ export class ClientConnectionController {
       this.host.scheduleReconnect();
       return;
     }
+    this.closeSync();
     this.reconnectPaused = true;
     this.host.stopReconnect();
   }
@@ -1130,7 +1240,8 @@ export class ClientConnectionController {
       if (!this.model.connected) this.host.scheduleReconnect();
     }
   }
-  async selectProfile(profile: HubProfile, preserve: boolean = false, notification: boolean = false): Promise<void> {
+  async selectProfile(profile: HubProfile, preserve: boolean = false, notification: boolean = false,
+    retry?: SyncOpen): Promise<void> {
     if (this.host.retired() || this.host.forgettingProfiles().has(profile.id) || this.host.cleanupProfiles().has(profile.id)) throw new Error('pending_action');
     if (!this.model.isDetached() && this.model.profile.id && (this.model.profile.id !== profile.id || this.model.profile.manager !== profile.manager)) this.host.retireViews();
     if (!notification && this.pendingNotification && (Wire.text(this.pendingNotification, 'profile') !== profile.id || Wire.text(this.pendingNotification, 'manager') !== profile.manager)) {
@@ -1147,11 +1258,18 @@ export class ClientConnectionController {
     this.host.offlineOutbox().allowScope(scopeKey({ groupId: profile.id, managerId: profile.manager }));
     this.model.ssh.stop(); this.host.stopReconnect(); this.host.cancelDraftTimer(); this.host.clearPendingSeen(); const keep = preserve && profile.id === this.model.profile.id && profile.manager === this.model.profile.manager;
     const sameHub = !this.model.demo && profile.id === this.model.profile.id && profile.hubId === this.model.profile.hubId;
+    const retryOwner = this.sync;
+    const routeProfileKey = JSON.stringify([profile.id, profile.hubId, profile.manager]);
+    if (!keep || !sameHub || routeProfileKey !== this.routeProfileKey || this.syncPairing !== this.model.pairingRevision(profile.id)) {
+      this.closeSync();
+    }
+    this.syncOpen = undefined;
+    this.failedCode = null;
+    this.failedStatus = null;
     if (!sameHub || profile.manager !== this.model.profile.manager) {
       this.disconnect();
       if (!sameHub) this.fence.advance('');
     } else if (this.liveSocket) this.replaceLiveSocket('config');
-    const routeProfileKey = JSON.stringify([profile.id, profile.hubId, profile.manager]);
     if (profile.pin !== this.model.profile.pin) this.routePreferences = new HubRoutePreferences();
     if (this.routeProfileKey !== routeProfileKey) {
       this.connectionKey = ++ClientConnectionController.nextConnectionKey;
@@ -1335,7 +1453,26 @@ export class ClientConnectionController {
       token = await this.vault?.get(profile.id, (value: HubAccess | undefined): void => { access = value; });
       if (!selected()) return;
     }
-    if (!token) { this.model.error = 'workspace_pair_again'; this.pairingRequired = true; this.reconnectPaused = true; return; }
+    if (!token) { this.closeSync(); this.model.error = 'workspace_pair_again'; this.pairingRequired = true; this.reconnectPaused = true; return; }
+    // The runtime owns exactly this subscription. Never pass a real Hub ID or credential into its config.
+    const credential = this.vault?.pendingSession?.generation || '';
+    if (credential !== this.syncCredential) this.closeSync();
+    this.syncCredential = credential;
+    this.syncPairing = this.model.pairingRevision();
+    if (!this.sync) this.sync = this.createSync();
+    const sync = this.sync;
+    if (sync) {
+      let opening = retry && sync === retryOwner ? retry : undefined;
+      if (!opening) {
+        const effects = await sync.step(this.syncSuspended ? { kind: 'foreground' } :
+          { kind: 'connect', config: { hub: 1, credential: 1 } });
+        if (!selected() || !this.foreground || this.isShutDown) return;
+        opening = socketOpening(effects);
+      }
+      this.syncSuspended = false;
+      if (sync === this.sync && opening) this.syncOpen = opening;
+      else this.closeSync();
+    }
     const restore = !keep || !this.model.sessionsReady;
     const shouldRestoreBeforeRoute = !!profile.manager && restore;
     let proxy: SshProxyLease | undefined;
@@ -1532,6 +1669,8 @@ export class ClientConnectionController {
     confirm: (() => boolean) | undefined, dialFailure: (cause: Error) => void): Promise<boolean> {
     return new Promise<boolean>((resolve: (value: boolean | PromiseLike<boolean>) => void): void => {
       const scope = this.model.scope();
+      // A parallel route challenger starts fresh. Only a retry of the admitted subscription may resume.
+      const query = !this.liveSocket && this.syncBaseline ? this.syncOpen?.query : undefined;
       // A probe may validate its hello against the live floor, but its own
       // HTTP requests must not publish watermarks before route confirmation.
       const fence = this.fence;
@@ -1564,7 +1703,11 @@ export class ClientConnectionController {
           fence.advance();
         }
         const traceKey = this.host.transcriptKey() || this.model.target();
-        chatTrace.noteLink(traceKey, 'failed', false, false, cause.message);
+        chatTrace.noteLink(traceKey, 'failed');
+        if (!this.liveSocket) {
+          this.failedCode = transport.getCloseCode?.() || null;
+          this.failedStatus = cause instanceof HttpFailure ? cause.status : null;
+        }
         const causeCode = cause instanceof HttpFailure ? cause.code : cause.message;
         const closeCompat = hubCompatFromErrorCode(causeCode) ||
           (typeof transport.getCloseCode === 'function' ? hubCompatFromWsClose(transport.getCloseCode(), transport.getCloseReason()) : undefined);
@@ -1660,12 +1803,16 @@ export class ClientConnectionController {
           ready();
         }
         if (!fence.admit(ticket, writer)) return;
+        const driver = this.sync, opening = this.syncOpen;
+        if (driver && opening && frameType !== 'hello' && !frameErrorCompat) {
+          driver.note(opening.generation, syncFrameMeta(parsedFrame));
+        }
         this.host.event(payload);
       }, (state: string, cause?: Error): void => {
         if (state === 'offline' || state === 'closed') failed(cause || new Error('offline'));
         else if (state === 'connecting' && current() && !closed) chatTrace.noteLink(this.host.transcriptKey() || this.model.target(), 'connecting');
         else if (confirmed && (state === 'ready' || state === 'online')) ready();
-      }, undefined, this.model.demo ? undefined : this.connectionKey).catch((error: Error): void => failed(error));
+      }, undefined, this.model.demo ? undefined : this.connectionKey, query).catch((error: Error): void => failed(error));
     });
   }
   private hubSocketReady(): void {
@@ -1848,6 +1995,7 @@ export class ClientConnectionController {
   }
 
   resetDisconnectedState(forDemo: boolean = false): void {
+    this.closeSync();
     this.host.clearPendingSeen();
     if (forDemo) { AssistantViewModel.forgetProfile('demo'); conversationTopicsStore.forgetHub('demo'); }
     this.model.profile = new HubProfile(); this.model.connected = false; this.model.selected = new ResourceRow();
@@ -2381,7 +2529,8 @@ export class ClientConnectionController {
         if (!this.applyPinRotationAnnouncement(data)) return;
         this.applyMeshRelayPinRotation(data);
         conversationTopicsStore.reconnect(this.model);
-        this.repository?.transport.hello(this.model.helloFeaturesList());
+        const driver = this.sync, opening = this.syncOpen;
+        if (!driver || !opening) this.repository?.transport.hello(this.model.helloFeaturesList());
         void this.sessions.refreshReadSettings();
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
         // Path changes cancel reads, but do not abandon the surviving socket's
@@ -2391,9 +2540,36 @@ export class ClientConnectionController {
           repo?.transport === admitted && this.model.connected;
         this.connectPlacements(data, true);
         this.sessions.resetRefreshThrottles(generation, scope, admitted);
-        this.model.reconcileWrites().then(async (): Promise<void> => {
-          if (helloCurrent()) await this.host.hydrateSessionListAfterHello(generation, scope);
-        }).then(async (): Promise<void> => { if (helloCurrent()) await this.host.flushNotification(); }).then((): void => { if (helloCurrent()) void this.model.drainAutoSendOfflineQueue(); }).catch((error: Error): void => { if (helloCurrent()) this.failure(error); });
+        const completeHello = (refetch: boolean): void => {
+          if (!helloCurrent()) return;
+          this.model.reconcileWrites().then(async (): Promise<void> => {
+            if (!helloCurrent()) return;
+            const hydrate = refetch || !this.model.sessionsReady;
+            if (hydrate) await this.host.hydrateSessionListAfterHello(generation, scope);
+            if (helloCurrent() && driver && this.sync === driver && this.syncOpen === opening) {
+              this.syncBaseline = !hydrate || this.sessions.hasLiveRoster();
+            }
+          }).then(async (): Promise<void> => { if (helloCurrent()) await this.host.flushNotification(); })
+            .then((): void => { if (helloCurrent()) void this.model.drainAutoSendOfflineQueue(); })
+            .catch((error: Error): void => { if (helloCurrent()) this.failure(error); });
+        };
+        if (driver && opening) {
+          const baseline = this.syncBaseline;
+          this.syncBaseline = false;
+          void driver.step({ kind: 'frame', generation: opening.generation, meta: syncFrameMeta(data) })
+            .then((effects: SyncEffect[]): void => {
+              if (!helloCurrent() || (driver.active && this.syncOpen !== opening)) return;
+              if (!driver.active && (!driver.fellBack || this.sync)) return;
+              // A new socket sends once. A repeated hello still refreshes capabilities and pending writes.
+              if (!driver.active || effects.some((effect: SyncEffect): boolean =>
+                effect.kind === 'send_ws' && effect.generation === opening.generation)) {
+                admitted?.hello(this.model.helloFeaturesList());
+              }
+              const replay = effects.some((effect: SyncEffect): boolean =>
+                effect.kind === 'did_connect' && effect.generation === opening.generation && !effect.refetch);
+              completeHello(!baseline || !replay);
+            });
+        } else completeHello(true);
       } else if (type === 'endpoints') {
         this.applyPinRotationAnnouncement(data);
       } else if (type === FEATURES_CHANGED) {
@@ -2595,9 +2771,20 @@ export class ClientConnectionController {
     return !!parent && (this.host.peerConnection(parent).host.sideViews().has(this.model) ||
       !!this.repository && this.repository === this.host.repository(parent));
   }
+  private suspendSync(): void {
+    if (this.isShutDown || this.host.retired()) { this.closeSync(); return; }
+    if (!this.sync || this.syncSuspended) return;
+    this.syncSuspended = true;
+    this.syncOpen = undefined;
+    this.retryCurrent = undefined;
+    // Disconnect the physical transport synchronously below. The driver retires its generation and
+    // cancels timers in FIFO order, even if the ability comes back before this command has returned.
+    void this.sync.step({ kind: 'background' });
+  }
+
   async background(keepTransportAlive: boolean = false): Promise<void> {
     this.foreground = false;
-    if (!keepTransportAlive && !this.model.demo) this.disconnect();
+    if (!keepTransportAlive && !this.model.demo) { this.suspendSync(); this.disconnect(); }
     this.stopCenterRecheck();
     this.closePendingRoute();
     if (!this.model.isDetached()) { nativeLiveView.setForeground(false, this.model.hasPushRoute(), this.model.demo); replyTranslationStore.pauseAll(); }
@@ -2617,7 +2804,7 @@ export class ClientConnectionController {
   /** Tears down background SSH/WS transport once a background VOIP continuous task ends or is cancelled. */
   suspendBackgroundTransport(): void {
     if (this.foreground) return;
-    if (!this.model.demo) this.disconnect();
+    if (!this.model.demo) { this.suspendSync(); this.disconnect(); }
     this.model.ssh.stop();
     this.host.stopReconnect();
     for (const side of this.activeSideConnections()) side.suspendBackgroundTransport();

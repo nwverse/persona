@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that Android Release variants exclude debug/test JNI projections without a device."""
+"""Check the packaged Android variants' DEBUG-only native boundaries, without a device."""
 from __future__ import annotations
 
 import argparse
@@ -11,6 +11,8 @@ SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_projectNeedsYou": "Needs You replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
+    "Java_persona_core_rustcore_NativeBridge_sync": "sync shadow",
+    "persona_core_sync": "sync C entry point",
 }
 
 
@@ -21,16 +23,17 @@ def main() -> None:
     args = parser.parse_args()
     found = False
     libraries = sorted(args.root.glob("*/libpersona_core.so"))
-    if not libraries:
-        raise SystemExit(f"Release native guard found no libraries under {args.root}")
+    for abi in ("arm64-v8a", "x86_64"):
+        if not (args.root / abi / "libpersona_core.so").is_file():
+            raise SystemExit(f"Release native guard missing library for {abi}")
     for library in libraries:
         output = subprocess.check_output([str(args.readelf), "--dyn-syms", str(library)], text=True)
         exported = sorted(symbol for symbol in SHADOW_SYMBOLS if symbol in output)
         print(f"{library}: DEBUG-only exports={exported or 'none'}")
         found |= bool(exported)
     if found:
-        raise SystemExit("Release Android native libraries must not export debug/test JNI projections")
-    print("PASS: Release Android native libraries have no sort, answer or Needs You shadow JNI exports")
+        raise SystemExit("Release Android native libraries must not export DEBUG-only comparison symbols")
+    print("PASS: Release Android native libraries have no sort, answer, Needs You or sync comparison exports")
 
 
 if __name__ == "__main__":
