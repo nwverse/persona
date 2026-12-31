@@ -16,7 +16,7 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
                                                        connects to local 127.0.0.1:5173 (or the address it was bound to when scanned)
 ```
 
-## Discovering ports (node, `server/internal/node/ports.go`)
+## Discovering ports (node, `server/internal/node/machineops/ports_scan.go`, `server/internal/node/machineops/ports_rpc.go`)
 
 - **Who owns it**: for each live Agent's pane, walk the processes the host reports, their descendants and other processes
   on the same terminal (including servers adopted by init after the shell exits). Skip the Agent's own listeners, such as

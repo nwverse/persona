@@ -324,7 +324,7 @@ class StrictCheckTests(unittest.TestCase):
                            strict={"small:web/src/a.tsx": 2, "rem:web/src/gone.css": 1}, baseline={"web/src/a.tsx": 1})
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(ratchet.update(root), [])
-        self.assertEqual(json.loads((root / ratchet.STRICT_BASELINE_REL).read_text()), {"small:web/src/a.tsx": 1})
+        self.assertEqual(json.loads((root / ratchet.STRICT_BASELINE_REL).read_text(encoding="utf-8")), {"small:web/src/a.tsx": 1})
         (root / "web/src/a.tsx").write_text('className="text-[10px] text-[9px]"', encoding="utf-8")
         refused = ratchet.update(root)
         self.assertTrue(any("refusing to raise small:web/src/a.tsx from 1 to 2" in line for line in refused), refused)

@@ -43,6 +43,8 @@ WEB_CONFIGS = ("web/vite.config.ts", "web/vite.public.config.ts", "web/vite.revi
 _CONFIG_IMPORT = re.compile(r"""from\s+["'](\./src/[^"']+)["']""")
 # A config's test.setupFiles and test.globalSetup: one path or a list, relative to web/.
 _SETUP_OPTION = re.compile(r"""\b(?:setupFiles|globalSetup)\s*:\s*(\[[^\]]*\]|["'][^"']*["'])""")
+# TypeScript type-only imports/exports are erased before runtime: _setup_reach must not walk them into lazy module graphs.
+_TYPE_ONLY_IMPORT = re.compile(r"""^\s*(?:import|export)\s+type\b[^;]*?from\s+["'][^"']+["']\s*;?""", re.M)
 # How an import without its file's extension resolves (TypeScript's bundler resolution): the path as written, with
 # an extension, or the index of a directory; an import that names a .js file may mean the .ts or .tsx beside it.
 _MODULE_SUFFIXES = ("", ".ts", ".tsx", ".mts", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js")
@@ -81,6 +83,22 @@ class WebFile:
                 continue  # the repository root, or outside the repository
             named.add(target + "/" if ref.endswith("/") else target)
         self.named = sorted(named)
+        # Value-only references (excluding erased TypeScript `import type` / `export type` statements), used by _setup_reach.
+        if _TYPE_ONLY_IMPORT.search(text):
+            value_text = _TYPE_ONLY_IMPORT.sub("", text)
+            value_refs = [match.group(0) for match in _RELATIVE.finditer(value_text)
+                          if match.start() and value_text[match.start() - 1] in "\"'`"]
+            value_refs += ["/".join(_ELEMENT.findall(match.group(0))) for match in _JOINED.finditer(value_text)]
+            value_named = set()
+            for ref in value_refs:
+                ref = ref.split("?")[0]
+                target = posixpath.normpath(posixpath.join(base, ref))
+                if target in (".", "..") or target.startswith("../"):
+                    continue
+                value_named.add(target + "/" if ref.endswith("/") else target)
+            self.value_named = sorted(value_named)
+        else:
+            self.value_named = self.named
 
 
 def _web_files(root):
@@ -243,7 +261,7 @@ def _setup_reach(root):
         seen.add(path)
         reach.add(path)
         file = scanned.get(path) or WebFile(path, (root / path).read_text(errors="replace"))
-        for target in file.named:
+        for target in file.value_named:
             module = _module(root, target)
             if module and _WEB_CODE.search(module):
                 todo.append(module)

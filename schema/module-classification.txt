@@ -887,10 +887,12 @@ go server/internal/extmgr/settingspatch core
 go server/internal/extmgr/sourcechat core
 go server/internal/extmgr/sourceguard core
 go server/internal/extmgr/sourcesubs core
+go server/internal/extmgr/spacetools core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
 go server/internal/extmgr/twinmigrate core
 go server/internal/extmgr/workspacetarget core
+go server/internal/extmgr/workspacetarget/workspacetargettest core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -1077,6 +1079,7 @@ go server/internal/node/agentexec/codex/codexrewrite core
 go server/internal/node/agentexec/codex/codexspare core
 go server/internal/node/agentexec/codex/codexstart core
 go server/internal/node/agentexec/codex/codextakeover core
+go server/internal/node/agentexec/codex/codexwrapper core
 go server/internal/node/agentexec/codex/focusbox core
 go server/internal/node/agentexec/codex/focusbox/outboxwire core
 go server/internal/node/agentexec/codex/traex core
@@ -1113,10 +1116,12 @@ go server/internal/node/agyswarm core
 go server/internal/node/agyswarmtest core
 go server/internal/node/agytranscripttest core
 go server/internal/node/assistant core
+go server/internal/node/assistant/memory core
 go server/internal/node/assistant/tui core
 go server/internal/node/assistant/tuisubmit core
 go server/internal/node/assistant/tuisubmit/tuisubmittest core
 go server/internal/node/assistant/turnend core
+go server/internal/node/assistant/warmtest core
 go server/internal/node/assistantrecovery core
 go server/internal/node/botmuxcursortest core
 go server/internal/node/checkpointrewind core
@@ -1141,7 +1146,9 @@ go server/internal/node/hooks/readonlyguard core
 go server/internal/node/hooks/reportindex core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
+go server/internal/node/integration/fileops core
 go server/internal/node/integration/localext core
+go server/internal/node/integration/localops core
 go server/internal/node/integration/policyrefresh core
 go server/internal/node/integration/runtime core
 go server/internal/node/integration/sessionops core
@@ -1156,6 +1163,7 @@ go server/internal/node/localext/program core
 go server/internal/node/machineops core
 go server/internal/node/machineops/displays core
 go server/internal/node/machineops/doctor core
+go server/internal/node/machineops/inputhelper core
 go server/internal/node/machineops/local core
 go server/internal/node/machineops/local/archive core
 go server/internal/node/machineops/local/archive/archivetest core
@@ -1188,12 +1196,14 @@ go server/internal/node/secgate core
 go server/internal/node/secgate/cmdrules core
 go server/internal/node/secgate/inboxpolicy core
 go server/internal/node/secgate/readonlyreport core
+go server/internal/node/secgate/runtimebind core
 go server/internal/node/secgate/secrets core
 go server/internal/node/secgate/taskboundary core
 go server/internal/node/sessionexec core
 go server/internal/node/sessionexec/assistant core
 go server/internal/node/sessionexec/goalpause core
 go server/internal/node/sessionexec/panes core
+go server/internal/node/sessionexec/record/recordtest core
 go server/internal/node/sessionexec/switchflow core
 go server/internal/node/sessionexec/transcripttail core
 go server/internal/node/sessionsearch core
@@ -1309,9 +1319,12 @@ go server/internal/telemetry/webindex core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
 go server/internal/testkit core
+go server/internal/testkit/agyfakeacp core
+go server/internal/testkit/claimtest core
 go server/internal/testkit/decisioncard core
 go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core
+go server/internal/testkit/managerweb core
 go server/internal/testkit/runnerexit core
 go server/internal/textfmt core
 go server/internal/textlang core
@@ -1516,6 +1529,7 @@ web web/src/modules core
 web web/src/pages core
 web web/src/pages/annual-review core
 web web/src/pages/background-ai core
+web web/src/pages/bots core
 web web/src/pages/direction-outline core
 web web/src/pages/direction-summary core
 web web/src/pages/related-tasks core
