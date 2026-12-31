@@ -61,6 +61,8 @@ test('sync: admit only stream metadata and safe sequence numbers, preserving opa
   const input = { type: 'hello', event_stream: '  ', event_seq: 21, resumed: true, body: 'not metadata' };
   assert.deepEqual(syncFrameMeta(input), { kind: { kind: 'hello' }, stream: '  ', seq: 21, resumed: true });
   assert.equal(syncFrameMeta({ ...input, event_seq: 2 ** 53 }).seq, null);
+  assert.equal(syncFrameMeta({ ...input, event_seq: 2 ** 53 }).stream, null);
+  assert.equal(syncFrameMeta({ ...input, event_stream: 'a'.repeat(513) }).stream, null);
   assert.equal(syncFrameMeta({ ...input, type: 'hub_restarting' }).kind.kind, 'restarting');
   assert.equal(syncFrameMeta({ ...input, type: 'extension_ui_stream' }).kind.kind, 'private_extension');
   assert.deepEqual(syncFrameMeta({ type: 'todos', event_seq: 3 }),

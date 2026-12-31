@@ -35,11 +35,15 @@ export function syncFrameMeta(frame: Record<string, Object>): SyncFrameMeta {
   const type = frame['type'];
   const seq = frame['event_seq'];
   const stream = frame['event_stream'];
+  // Bound the command and escaped upgrade path. Refetch rather than resume with a rounded watermark.
+  const validSeq = typeof seq === 'number' && Number.isSafeInteger(seq);
+  const validStream = type === 'hello' && typeof stream === 'string' && stream.length <= 512 &&
+    (seq === undefined || seq === null || validSeq);
   return {
     kind: { kind: type === 'hello' ? 'hello' : type === 'hub_restarting' ? 'restarting' :
       type === 'extension_ui_stream' ? 'private_extension' : 'broadcast' },
-    seq: typeof seq === 'number' && Number.isSafeInteger(seq) ? seq : null,
-    stream: type === 'hello' && typeof stream === 'string' ? stream : null,
+    seq: validSeq ? seq as number : null,
+    stream: validStream ? stream as string : null,
     resumed: type === 'hello' && frame['resumed'] === true
   };
 }

@@ -129,6 +129,14 @@ class ShadowSyncDriverAdapterTest {
             reports.map { it.rule })
     }
 
+    @Test fun invalidCodesCannotWrapToARestartOrRejection() {
+        open()
+        adapter.observe(3, online, ConnectionDecision.Closing(1, 65536 + 1001))
+        adapter.observe(4, online, ConnectionDecision.Failure(65536 + 401, 450, 0.5, 8000, false))
+        end(5)
+        assertEquals(List(2) { SyncMismatch(Rule.InvalidCode, Input.Failure) }, reports)
+    }
+
     @Test fun nativeOrSinkFailureStopsOnlyThisObserverAndNeverLogsTheException() {
         val starts = AtomicInteger()
         val broken = ShadowSyncDriverAdapter(sink = { reports += it; error("private failure") },

@@ -28,7 +28,7 @@ data class SyncMismatch(val rule: Rule, val input: Input) {
     enum class Rule {
         Phase, Cursor, Resume, Refetch, ClientHello, Stalled, RetryDelay, RetryAfter, RetryStopped, Grace,
         EarlyDial, OpenSocket, CloseSocket, RetainedSocket, WakePolicy, BeforeDial, StaleSocket, ClockOrder,
-        Overflow, NativeFailure, CloseFailure,
+        InvalidCode, Overflow, NativeFailure, CloseFailure,
     }
 
     override fun toString(): String = "domain=sync rule=$rule input=$input"
@@ -181,9 +181,16 @@ private class SyncReplay(private val sync: (SyncCommand) -> SyncReply, private v
         opening = null
     }
 
+    private fun code(value: Int?): UShort? {
+        if (value == null) return null
+        if (value in 0..65535) return value.toUShort()
+        report(SyncMismatch(SyncMismatch.Rule.InvalidCode, input))
+        return null
+    }
+
     private fun failure(event: ConnectionDecision.Failure) {
         if (socket == null) { report(SyncMismatch(SyncMismatch.Rule.BeforeDial, input)); return }
-        val actions = step(SyncInput.SocketFailed(generation, closeCode?.toUShort(), event.status?.toUShort(),
+        val actions = step(SyncInput.SocketFailed(generation, code(closeCode), code(event.status),
             closed_quiet = false, jitter = event.sample ?: 0.0))
         val retry = actions.filterIsInstance<SyncEffect.Schedule>().firstOrNull { it.timer.kind == SyncTimerKind.Reconnect }
         val delay = retry?.let { (it.timer.at - now).toLong() }

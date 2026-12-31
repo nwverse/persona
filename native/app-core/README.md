@@ -168,14 +168,17 @@ adjacent broadcast updates can share their maximum sequence number, never across
 - The controller admits frames through the existing identity, compatibility and writer-epoch checks. The next upgrade
   carries the driver's ordered, escaped stream and sequence pair only after baseline hydration. A matching resumed
   hello replays from the last broadcast, not the hello's watermark. A private `extension_ui_stream` never advances it.
-  A parallel route challenger starts fresh and cannot retire the incumbent before confirmation.
+  A parallel route challenger starts fresh and cannot retire the incumbent before confirmation. A stream name longer
+  than 512 UTF-16 code units or a hello sequence outside ArkTS's safe integer range forces a fresh baseline.
 - The driver owns retry deadlines, drop/restart grace and the delayed phase. The host returns the whole timer ticket.
   It stops sending as soon as the socket fails, even during grace. OS path recovery supplies the existing stalled
   signal and honors pending writes. The host closes transport on background and resumes on foreground; a voice lease
   keeps its connection until released. Push invalidations still use the native refresh path, not a new silent-push dial.
 - Pairing, trust and compatibility failures still stop retrying. A missing factory, failed open or failed command
   keeps or restores the original TypeScript retry (1 s doubling to 30 s, no resume query). Closing cancels timers,
-  invalidates queued replies and releases the handle. The host tests use `host_replay`, not a loaded device library.
+  invalidates queued replies and releases the handle. `native-sync.test.mjs` runs the production factory and codecs
+  with a structured-clone task-pool stand-in and the real `host_replay` registry. Device NAPI loading is unverified
+  here. The [device suite](../../harmony/README.md) includes a task-pool smoke test that rejects fallback.
 
 **Android (#51872).** Pass `--es debug.syncShadow on` to `DebugEntryActivity`, then recreate the connection (or
 restart the app); use `off` to disable it for new connections. The default and Release always use Kotlin alone.

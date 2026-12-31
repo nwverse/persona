@@ -1,11 +1,10 @@
 // The real Rust host projection and ArkTS registration path; no device NAPI runtime is loaded.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { test } from 'node:test';
 import { hostAgentViews, hostNeedsYou } from '../agent-view-core.mjs';
-import { resolveArkTSImport } from '../support/arkts-import.mjs';
 import { startCore } from './host.mjs';
+import { native, registry } from './native-core-loader.mjs';
 
 const { version, cases } = JSON.parse(readFileSync(new URL('../../../spec/fixtures/needs-you/cases.json', import.meta.url), 'utf8'));
 const names = [
@@ -58,28 +57,8 @@ test('ArkTS host: 18 complete Agents Needs You projections and negative controls
   await host.end();
 });
 
-// Import the production registry and consumer. Only the native module is substituted, using the
-// synchronous host helper so the exact payload emitted by the consumer reaches Rust.
-registerHooks({
-  resolve(specifier, context, next) {
-    if (specifier === 'libpersona_core_ohos.so') return { url: 'needs-you-native:', shortCircuit: true };
-    if (context.parentURL?.endsWith('/PersonaCore.ts') && specifier === '../generated/Wire') {
-      return resolveArkTSImport('./rustcore/Wire', context.parentURL);
-    }
-    if (specifier.startsWith('.') && context.parentURL?.includes('/entry/src/main/ets/')) {
-      return resolveArkTSImport(specifier, context.parentURL);
-    }
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url === 'needs-you-native:') return { format: 'module', shortCircuit: true, source: 'export default {};' };
-    if (!url.endsWith('.ets') && !url.endsWith('.ts')) return next(url, context);
-    const source = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*/g, '').replace(/@Trace\s+/g, '').replace(/^@Concurrent\s*$/gm, '');
-    return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(source, { mode: 'transform' }) };
-  },
-});
-const { default: native } = await import('libpersona_core_ohos.so');
-const { registerNativeCoreProjections, resetNativeCoreProjections } = await import('../../entry/src/main/ets/platform/NativeCore.ets');
+// The synchronous host helper sends the exact payload emitted by the consumer to Rust.
+const { registerNativeCoreProjections, resetNativeCoreProjections } = registry;
 const { registerCoreProjections, hasCoreProjection } = await import('../../entry/src/main/ets/core/CoreProjections.ts');
 const { ResourceRow } = await import('../../entry/src/main/ets/models/Wire.ets');
 const { agentAttentionCards, waitingAgentBadgeTally } = await import('../../entry/src/main/ets/models/AgentAttention.ets');

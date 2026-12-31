@@ -242,6 +242,7 @@ export class ClientConnectionController {
   private syncPairing: number = -1;
   private syncCredential: string = '';
   private syncSuspended: boolean = false;
+  private retainedPathLost: boolean = false;
   private syncBaseline: boolean = false;
   private retryCurrent?: () => boolean;
   private failedCode: number | null = null;
@@ -564,6 +565,7 @@ export class ClientConnectionController {
     this.retryCurrent = undefined;
     this.syncOpen = undefined;
     this.syncSuspended = false;
+    this.retainedPathLost = false;
     this.syncCredential = '';
     this.syncBaseline = false;
     this.sync?.close();
@@ -613,12 +615,22 @@ export class ClientConnectionController {
     const generation = this.model.connectionGeneration(), scope = this.model.scope();
     const ticket = this.fence.capture();
     if (this.sync && this.syncOpen) {
-      const opening = this.syncOpen;
-      this.retryCurrent = (): boolean => this.syncOpen === opening && this.canRetry() && !this.model.connected &&
+      const driver = this.sync, opening = this.syncOpen;
+      const current = (): boolean => this.syncOpen === opening && this.canRetry() && !this.model.connected &&
         this.model.owns(generation, scope) && this.fence.current(ticket) && this.syncPairing === this.model.pairingRevision();
-      if (this.sync.shown.kind === 'online' && this.model.error === 'offline') this.model.error = '';
-      void this.sync.step({ kind: 'socket_failed', generation: opening.generation, close_code: this.failedCode,
-        http_status: this.failedStatus, closed_quiet: false, jitter: Math.random() });
+      this.retryCurrent = current;
+      if (driver.shown.kind === 'online' && this.model.error === 'offline') this.model.error = '';
+      void driver.step({ kind: 'socket_failed', generation: opening.generation, close_code: this.failedCode,
+        http_status: this.failedStatus, closed_quiet: false, jitter: Math.random() }).then((effects: SyncEffect[]): void => {
+        // A path change may have advanced Rust while the previous socket failed. If that open was
+        // fenced out, this failure has no retry ticket. Never leave a dead connection without an owner.
+        if (this.retryCurrent !== current || !current()) return;
+        if (!effects.some((effect: SyncEffect): boolean => effect.kind === 'schedule' && effect.timer.kind.kind === 'reconnect')) {
+          this.closeSync();
+          this.model.error = 'offline';
+          this.scheduleReconnect();
+        }
+      });
       return;
     }
     // No native factory, or runtime creation/dispatch failed: keep the original TypeScript policy.
@@ -652,6 +664,8 @@ export class ClientConnectionController {
     if (networkChanged) {
       this.networkRouteRevision++;
       this.fence.advance();
+      // A path change retires the current retry lease, not just its predicate's epoch.
+      this.retryCurrent = undefined;
       this.stopCenterRecheck();
       this.closePendingRoute();
     }
@@ -659,7 +673,10 @@ export class ClientConnectionController {
       view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
     }
     if (!online) {
-      if (this.sync && this.foreground) void this.sync.step({ kind: 'network_path', up: false });
+      if (this.sync && !this.syncSuspended) {
+        if (!this.foreground && this.liveSocket) this.retainedPathLost = true;
+        void this.sync.step({ kind: 'network_path', up: false });
+      }
       return;
     }
     if (this.host.retired() || !this.foreground || this.model.demo || !this.model.profile.id) return;
@@ -677,7 +694,7 @@ export class ClientConnectionController {
       // A socket that outlived a lost path may never get an OS close callback.
       const stalled = !wasOnline && shouldReconnect && !!this.liveSocket && !this.hasInFlightRouteWrites();
       if (this.sync && this.syncOpen) {
-        this.pathRestored(this.sync, this.syncOpen, stalled, !wasOnline);
+        this.pathRestored(this.sync, this.syncOpen, stalled);
       } else if (!this.model.connected || stalled) {
         this.host.stopReconnect();
         this.reconnectNow();
@@ -689,13 +706,12 @@ export class ClientConnectionController {
       this.model.recheckPreferredRoute().catch((): boolean => false);
     }
   }
-  private pathRestored(driver: CoreSyncDriver, opening: SyncOpen, stalled: boolean, wasDown: boolean): void {
+  private pathRestored(driver: CoreSyncDriver, opening: SyncOpen, stalled: boolean): void {
     const epoch = this.fence.capture(), socket = this.liveSocket;
     const generation = this.model.connectionGeneration(), scope = this.model.scope();
+    this.retainedPathLost = false;
     if (stalled) void driver.step({ kind: 'socket_health', generation: opening.generation, stalled: true });
-    const path = wasDown || this.model.connected ? driver.step({ kind: 'network_path', up: true }) :
-      driver.step({ kind: 'reconnect_now' });
-    void path.then((effects: SyncEffect[]): void => {
+    void driver.step({ kind: 'network_path', up: true }).then((effects: SyncEffect[]): void => {
       if (!this.fence.current(epoch) || !this.model.owns(generation, scope) || !this.canRetry() ||
         !this.model.networkOnline || socket !== this.liveSocket) return;
       if (driver.fellBack && !this.sync) {
@@ -704,8 +720,14 @@ export class ClientConnectionController {
       }
       if (this.sync !== driver || this.syncOpen !== opening) return;
       const open = socketOpening(effects);
-      if (open) {
-        if (this.hasInFlightRouteWrites()) { this.closeSync(); return; }
+      if (open || !this.model.connected || stalled) {
+        // Only protect writes when replacing a live route. A lost retry lease cannot revive a dead one.
+        if (this.model.connected && this.hasInFlightRouteWrites()) {
+          if (open) this.closeSync();
+          return;
+        }
+        // An up-to-up handoff can retire a pending dial without changing Rust's network bit. In that
+        // case selectProfile issues a fresh Connect instead of waiting for the canceled retry.
         this.reconnectNow('stalled', open);
       } else if (effects.some((effect: SyncEffect): boolean => effect.kind === 'ping' && effect.generation === opening.generation)) {
         socket?.ping();
@@ -1464,6 +1486,10 @@ export class ClientConnectionController {
     if (sync) {
       let opening = retry && sync === retryOwner ? retry : undefined;
       if (!opening) {
+        // A cold start can follow the last OS path callback. Restore the known path before dialing.
+        if (sync !== retryOwner || this.syncSuspended) {
+          void sync.step({ kind: 'network_path', up: this.model.networkOnline });
+        }
         const effects = await sync.step(this.syncSuspended ? { kind: 'foreground' } :
           { kind: 'connect', config: { hub: 1, credential: 1 } });
         if (!selected() || !this.foreground || this.isShutDown) return;
@@ -1682,6 +1708,7 @@ export class ClientConnectionController {
       const current = (): boolean => owns() && scope === this.model.scope() &&
         (readyPublished ? this.liveSocket === transport : fence.current(ticket));
       let socketRejectedCompat: HubCompatState | undefined = undefined;
+      let admittedHello = false;
       const cancel = (): void => {
         closed = true;
         finish(false);
@@ -1804,7 +1831,8 @@ export class ClientConnectionController {
         }
         if (!fence.admit(ticket, writer)) return;
         const driver = this.sync, opening = this.syncOpen;
-        if (driver && opening && frameType !== 'hello' && !frameErrorCompat) {
+        if (frameType === 'hello') admittedHello = !frameHelloCompat && Wire.text(parsedFrame, 'hub_id') === hubId;
+        if (admittedHello && driver && opening && frameType !== 'hello' && !frameErrorCompat) {
           driver.note(opening.generation, syncFrameMeta(parsedFrame));
         }
         this.host.event(payload);
@@ -2833,6 +2861,9 @@ export class ClientConnectionController {
     // A retained voice connection receives no new hello. The buffer callback can
     // replace an existing reader, but background() usually detached it already.
     this.fence.advance();
+    if (this.retainedPathLost && this.model.networkOnline && this.liveSocket && this.sync && this.syncOpen && this.canRetry()) {
+      this.pathRestored(this.sync, this.syncOpen, !this.hasInFlightRouteWrites());
+    }
     if (this.liveSocket && !this.model.demo) this.resumeForegroundReaders(this.liveSocket);
   }
 

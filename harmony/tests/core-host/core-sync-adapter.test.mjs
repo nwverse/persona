@@ -135,6 +135,7 @@ test('controller uses real driver generations on retry and foreground; voice kee
   await model.selectProfile(model.profile);
   const driver = model.connection.sync;
   const greeting = { type: 'hello', hub_id: 'fixture', features: [], event_stream: 's &+', event_seq: 2 };
+  sockets[0].frame({ type: 'broadcast', event_seq: 101 }); // Cannot consume the first hello's send action.
   sockets[0].frame(greeting);
   sockets[0].frame({ type: 'broadcast', event_seq: 6 });
   sockets[0].frame({ type: 'extension_ui_stream', event_seq: 100 });
@@ -158,6 +159,65 @@ test('controller uses real driver generations on retry and foreground; voice kee
   assert.deepEqual(sockets[2].query.at(-1), ['event_seq', '7']);
   model.connection.retireSync();
   assert.equal(driver.active, false);
+  await finish();
+});
+
+for (const pendingWrite of [false, true]) test(`offline cold start recovers exactly once (pending write: ${pendingWrite})`, async t => {
+  const { tick, finish } = await setup(t);
+  const { model, sockets } = connection(t);
+  model.handleNetworkResilienceEvent('lost', false, false, false);
+  await model.selectProfile(model.profile);
+  const driver = model.connection.sync;
+  sockets[0].state('offline');
+  await drained(driver);
+  model.navigationSaving = pendingWrite;
+  model.handleNetworkResilienceEvent('available', true, true, false);
+  await drained(driver);
+  assert.equal(sockets.length, 2);
+  assert.equal(model.connected, true);
+  tick(1000); await drained(driver);
+  assert.equal(sockets.length, 2, 'a retired timer cannot dial twice');
+  model.connection.retireSync();
+  await finish();
+});
+
+test('socket failure racing a path replacement cannot consume the only retry', async t => {
+  const { tick, finish } = await setup(t);
+  const { model, sockets } = connection(t);
+  await model.selectProfile(model.profile);
+  const driver = model.connection.sync;
+  sockets[0].frame({ type: 'hello', hub_id: 'fixture', features: [], event_stream: 's', event_seq: 3 });
+  await drained(driver);
+  model.handleNetworkResilienceEvent('lost', false, false, false);
+  model.handleNetworkResilienceEvent('available', true, true, false);
+  sockets[0].state('offline');
+  await drained(driver);
+  assert.equal(driver.active, false);
+  registerSyncCoreFactory(null);
+  tick(1000); await turn();
+  assert.equal(sockets.length, 2);
+  assert.equal(model.connected, true);
+  await finish();
+});
+
+for (const beforeForeground of [false, true]) test(`recover a silent retained voice socket (path up in background: ${beforeForeground})`, async t => {
+  const { finish } = await setup(t);
+  const { model, sockets } = connection(t);
+  await model.selectProfile(model.profile);
+  const driver = model.connection.sync;
+  sockets[0].frame({ type: 'hello', hub_id: 'fixture', features: [], event_stream: 's', event_seq: 3 });
+  await drained(driver);
+  await model.background(true);
+  model.handleNetworkResilienceEvent('lost', false, false, false);
+  if (beforeForeground) model.handleNetworkResilienceEvent('available', true, true, false);
+  await drained(driver);
+  assert.equal(sockets.length, 1);
+  model.activateForeground();
+  if (!beforeForeground) model.handleNetworkResilienceEvent('available', true, true, false);
+  await drained(driver);
+  assert.equal(sockets.length, 2);
+  assert.deepEqual(sockets[1].query.at(-1), ['event_seq', '3']);
+  model.connection.retireSync();
   await finish();
 });
 
