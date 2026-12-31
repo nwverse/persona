@@ -1082,6 +1082,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   });
   const { transcript: tr, key: windowKey, open: openWindow, close: closeWindow, hasLater, loadingLater, loadLater } = useTranscriptWindow(mid, sid, live, navTargetFailed);
   const detached = windowKey !== undefined;
+  // The part before a clear is open: in the live transcript, or in a window a jump opened onto it (#42548). A window
+  // onto the part after the clear keeps that part out, also when the live transcript has it open.
+  const beforeClearOpen = Boolean(detached ? tr.beforeClear : live.beforeClear);
   const transcriptOwner = useRef<object>({});
   useEffect(() => {
     if (!embedded) publishTranscript(transcriptOwner.current, mid, sid, live);
@@ -3576,15 +3579,16 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     return send({ text, images: [] });
   }, [send, sid]);
   // The assistant's tasks (docs/assistant/unified-entry.md): the conversation's feed, and the main one's "Today" card.
-  const earlierFeed = useFeed((s) => live.beforeClear ? s.beforeClearFeeds[sid] ?? NO_FEED : NO_FEED);
+  // The cards from before a clear come with that part, in the live transcript or in a window onto it.
+  const earlierFeed = useFeed((s) => beforeClearOpen ? s.beforeClearFeeds[sid] ?? NO_FEED : NO_FEED);
   useEffect(() => {
-    if (!assistant || !live.beforeClear) return;
+    if (!assistant || !beforeClearOpen) return;
     const ctl = new AbortController();
     void loadBeforeClearFeed(sid, ctl.signal).catch((e: unknown) => {
       if (!ctl.signal.aborted) toast(errorText(e), "error");
     });
     return () => ctl.abort();
-  }, [assistant, sid, live.beforeClear, live.history]);
+  }, [assistant, sid, beforeClearOpen, live.history]);
   useEffect(() => onFeedClearFloor((conversation, floorAt) => {
     if (conversation === sid) pruneOutboxBefore(mid, sid, floorAt);
   }), [mid, sid]);
@@ -3912,14 +3916,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     const feedBoundaryMoved = Boolean(sameScope && previous && feedFloorSeq !== previous.feedFloor);
     const feedFloorAtMoved = Boolean(sameScope && previous && (feedFloorAtNs ?? null) !== (previous.feedFloorAt ?? null));
     const boundaryChanged = transcriptBoundaryMoved || feedBoundaryMoved || feedFloorAtMoved;
-    const beforeClearChanged = Boolean(sameScope && previous && Boolean(live.beforeClear) !== Boolean(previous.beforeClear));
+    const beforeClearChanged = Boolean(sameScope && previous && beforeClearOpen !== Boolean(previous.beforeClear));
     const stableBoundaries = Boolean(sameScope && previous
       && (live.replaceEpoch ?? 0) === previous.epoch
       && (live.history ?? "") === previous.history
       && live.clearFloorSeq === previous.transcriptFloor
       && feedFloorSeq === previous.feedFloor
       && (feedFloorAtNs ?? null) === (previous.feedFloorAt ?? null)
-      && Boolean(live.beforeClear) === Boolean(previous.beforeClear));
+      && beforeClearOpen === Boolean(previous.beforeClear));
     let anchors = new Map<string, number>();
     let order: string[] = [];
     let turnIds = new Map<string, string>();
@@ -4003,14 +4007,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       transcriptFloor: live.clearFloorSeq,
       feedFloor: feedFloorSeq,
       feedFloorAt: feedFloorAtNs ?? null,
-      beforeClear: Boolean(live.beforeClear),
+      beforeClear: beforeClearOpen,
     };
     feedRewindTrack.current = nextTrack;
     // One idempotent reconciliation path for deferred branch-rewind cards. It is a no-op while the pre-clear history
     // view is active, when no rewind context exists, or when the stored context already matches this snapshot, so it
     // can run on every transcript scope and trim transition without copying or causing a render loop.
     const reconcileDeferredRewind = () => {
-      if (live.beforeClear) return;
+      if (beforeClearOpen) return;
       const extended = reconcileFeedBranchRewind(sid, authoritativeItems, earlierHistoryPending);
       if (!extended) return;
       setFeedRewindState((current) => (
@@ -4045,8 +4049,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       return;
     }
     if (beforeClearChanged) {
-      // Switching the before-clear history view is not a clear boundary: reset only the display rewind state and keep
-      // the store rewind filter for late stale pages. Leaving before-clear reconciles deferred cards against the
+      // Switching the before-clear history view, in place or by a window a jump opens onto it (#42548), is not a clear
+      // boundary or a branch rewrite: reset only the display rewind state and keep the store rewind filter for late stale
+      // pages. Leaving before-clear reconciles deferred cards against the
       // already-loaded live transcript snapshot.
       resetFeedRewindState();
       reconcileDeferredRewind();
@@ -4123,7 +4128,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     setFeedRewindState({ scope: feedRewindScope, rewind: appliedRewind });
     reconcileDeferredRewind();
     void loadFeed(sid, { main: isMain });
-  }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, live.beforeClear, live.clearFloorSeq,
+  }, [assistant, authoritativeItems, earlier.liveHasMore, feedFloorAtNs, feedFloorSeq, feedRewindScope, isMain, beforeClearOpen, live.clearFloorSeq,
     live.history, live.replaceEpoch, resetFeedRewindState, sid, tr.hasMore]);
   const activeFeedRewind = feedRewindState?.scope === feedRewindScope ? feedRewindState.rewind : undefined;
   const compactingTail = compactingOnly && !detached && !viewingHistory;
@@ -4155,7 +4160,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const historyFrom = tr.hasMore ? oldestLoadedTime : undefined;
   // Background coverage waits during startup. A reader scrolling back or navigating needs the cards immediately.
   const openingFeed = isMain && !away && feedNavigation !== sessionKey;
-  useEarlierFeed(assistant && live.firstRead && !live.beforeClear ? sid : undefined, oldestLoadedTime, openingFeed);
+  // The part before a clear reads its own cards (earlierFeed above), so the live feed does not page back into it.
+  useEarlierFeed(assistant && live.firstRead && !beforeClearOpen ? sid : undefined, oldestLoadedTime, openingFeed);
   // While a transcript is still loading its first page, tr.items is empty and historyFrom is undefined: hold
   // unanchored timelineFeed cards for Assistant chats, and keep the same unanchored state for outbox placement in both
   // chat modes (a send's feedback must not make restored failures look anchored).
@@ -4536,9 +4542,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
-    // include_before_clear=1 reads the historical segment above the clear boundary: project its items and anchored
-    // cards without clipping them against the active default clear_floor_seq or after-clear feed fence.
-    const beforeClearHistory = Boolean(live.beforeClear);
+    // include_before_clear=1 reads the historical segment above the clear boundary, and a jump to an older message can
+    // open a window onto it (#42548): project its items and anchored cards without clipping them against the active
+    // default clear_floor_seq or after-clear feed fence. A window onto the part after the clear stays clipped.
+    const beforeClearHistory = beforeClearOpen;
     const u7ClearFloor = beforeClearHistory ? 0 : u7ClearFloorInclusive(live.clearFloorSeq ?? feedFloorSeq);
     const rows = displayLines(lines, plain ? plainFeed(quiet.timelineFeed) : quiet.timelineFeed, feedFrom, {
       items: displayItems,
@@ -4555,7 +4562,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
       ? section.insertDivider(rows, oldestSectionSeq, section, collapsed, earlierExpanded ? collapse : undefined)
       : rows;
   }, [assistant, holdUnanchoredFeed, lines, plain, quiet.timelineFeed, feedFrom, section, oldestSectionSeq, collapsed, earlierExpanded, collapse,
-    sid, live.clearFloorSeq, live.beforeClear, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
+    sid, live.clearFloorSeq, beforeClearOpen, feedFloorSeq, feedFence, feedFloorAtNs, displayItems, settledTranscript, viewingHistory,
     turnFailureActive, tr.hasMore, activeFeedRewind, reCtl?.items]);
   // Place failures against the rendered timeline lines so a collapsed manual fresh-session section cannot hide a
   // selected anchor and orphan its failed bubble (docs/SUPER_RULES.md Rule 5).
