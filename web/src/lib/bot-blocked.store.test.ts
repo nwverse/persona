@@ -469,6 +469,13 @@ describe("the end of a block, with the row of the chat from before", () => {
     exact = (sid) => new Promise((r) => { asked.push([sid, (row) => r(rowsOf(...(row ? [row] : [])))]); });
     return asked;
   };
+  /** Answers every read, and those that come of that, until none is out. */
+  const answerAll = async (read: ReturnType<typeof byHand>, row: (sid: string) => Session | undefined, from = 0) => {
+    for (let i = from; i < read.length; i++) {
+      read[i][1](row(read[i][0]));
+      if (i === read.length - 1) await wait();
+    }
+  };
   const far = { ...card, id: "ix 3", session_id: "far" } as Interaction, farBlocked = { ...blocked, id: "ix 3", session_id: "far" } as Interaction;
 
   // blocked again, and open again while the row for the first end is still out: a rule hides the folder by then
@@ -535,19 +542,20 @@ describe("the end of a block, with the row of the chat from before", () => {
     const step = () => new Promise((r) => setTimeout(r, 0));
     for (let seed = 1; seed <= 120; seed++) {
       let state = seed * 7919, marked = true, blockedNow = true, hides = false, early = false, copies = 0;
-      const next = (n: number) => (state = (state * 48271) % 2147483647) % n, open: (() => void)[] = [], trace: string[] = [];
+      const next = (n: number) => (state = (state * 48271) % 2147483647) % n, open: (() => void)[] = [], lists: (() => void)[] = [], trace: string[] = [];
       const row = () => (early ? undefined : chat("side", hides || blockedNow ? { hidden_by_directory: true } : {}));
       exact = () => { const now = row(); return new Promise((r) => { open.push(() => r(rowsOf(...(now ? [now] : [])))); }); };
+      answers = (path) => (path !== "/interactions" ? undefined : new Promise<Response>((r) => { const has = pending; lists.push(() => r(json(200, { interactions: has }))); }));
       const say = (interaction: Interaction) => { pending = [interaction]; copies++; push({ type: "interaction", interaction }); };
       const holds = async () => {
         const wordsListed = says() && (await listed()).length > 0;
         if (wordsListed && (blockedNow || hides)) expect.fail(`seed ${seed}: ${trace.join(", ")}`);
       };
       say(blocked);
-      while (open.length) { open.shift()!(); await step(); }
+      while (open.length + lists.length) { open.shift()?.(); lists.shift()?.(); await step(); }
       reads = copies = 0;
       for (let i = 0; i < 16; i++) {
-        const does = next(5);
+        const does = next(7);
         if (does === 0) {
           const ways = Object.entries(says_).filter(([by]) => by !== "the row of its chat"), [by, tell] = ways[next(ways.length)] ?? ways[0];
           blockedNow = true;
@@ -558,12 +566,15 @@ describe("the end of a block, with the row of the chat from before", () => {
         }
         else if (does === 1 && blockedNow) { blockedNow = false; hides = next(2) === 0; early = next(3) === 0; trace.push(`end${hides ? ", hides" : ""}${early ? ", no row yet" : ""}`); say(card); }
         else if (does === 2 && !blockedNow) { early = false; trace.push("copy"); say(card); }
+        else if (does === 3 && lists.length) { trace.push("cards read"); lists.shift()!(); await step(); }
+        else if (does === 4) { trace.push(`bot ${blockedNow ? "blocked" : "open"}`); botNews({ rows: [botRow("m1", blockedNow)] }); }
         else if (open.length) { const at = next(open.length); trace.push(`answer ${at}`); open.splice(at, 1)[0](); await step(); }
         await holds();
       }
       early = false;
       say(blockedNow ? blocked : card);
-      for (let i = 0; i < 8 && open.length; i++) { open.pop()!(); await step(); await holds(); }
+      botNews({ rows: [botRow("m1", blockedNow)] });
+      for (let i = 0; i < 20 && open.length + lists.length; i++) { open.pop()?.(); await step(); lists.shift()?.(); await step(); await holds(); }
       await step();
       expect([says(), (await listed()).length], `seed ${seed}: ${trace.join(", ")}`).toEqual([!blockedNow, hides && !blockedNow ? 0 : 1]);
       botNews({ chats: [] });
@@ -601,8 +612,7 @@ describe("the end of a block, with the row of the chat from before", () => {
       await wait();
       expect([now().questions, (await listed()).includes(card.id)]).toEqual([undefined, true]);
       push({ type: "interaction", interaction: card });
-      read.at(-1)![1](old());
-      await wait();
+      await answerAll(read, (sid) => (sid === "side" ? old() : chat(sid)), read.length - 1);
       expect((await listed()).includes(card.id)).toBe(false);
     });
 
@@ -614,8 +624,8 @@ describe("the end of a block, with the row of the chat from before", () => {
     botNews({ rows: [botRow("m1", false)] });
     // the refusal of what was asked in the block, as good as last
     botNews({ refused: "/sessions/m1/side/info" });
-    for (const [, answer] of read) answer(old());
     await wait();
+    await answerAll(read, old);
     expect(await listed()).toEqual([]);
   });
 
@@ -641,19 +651,128 @@ describe("the end of a block, with the row of the chat from before", () => {
     pending = cards;
     await start();
     botNews({ refused: "/sessions/m1/side/items" });
+    await wait();
     expect(asks_.slice(4).map(([at]) => at)).toEqual(["m1/side"]); // once for both of its cards
     await start();
     botNews({ rows: [botRow("m1", true)] });
+    await wait();
     expect(asks_.slice(4).map(([at]) => at).sort()).toEqual(["m1/far", "m1/side"]); // all of the bot there, and nothing else
     await start();
     botNews({ rows: [botRow("m2", true)] });
+    await wait();
     expect(asks_.slice(4).map(([at]) => at)).toEqual(["m2/side"]);
     botNews({ rows: [botRow("m1", false), botRow("m2", false)] });
-    for (let i = 0; i < asks_.length; i++) asks_[i][1]();
-    await wait();
-    for (let i = 0; i < asks_.length; i++) asks_[i][1]();
-    await wait();
+    for (let i = 0; i < asks_.length; i++) {
+      asks_[i][1]();
+      if (i === asks_.length - 1) await wait();
+    }
     expect(getState().interactions.filter((ix) => ix.bot?.blocked)).toEqual([]);
+  });
+
+  /** The lists of the waiting cards, answered by hand, each as the hub had them when it was asked. */
+  const cardsByHand = () => {
+    const lists: (() => void)[] = [], before = answers;
+    answers = (path, init) => (path === "/interactions" ? new Promise<Response>((r) => { const has = pending; lists.push(() => r(json(200, { interactions: has }))); }) : before(path, init));
+    return lists;
+  };
+  for (const by of ["a refusal of its chat", "a refused subscription", "the row of its bot"] as const) for (const late of ["before the end", "after the end", "not at all"] as const)
+    it(`reads no row inside a block that ${by} tells, and asks anew at its end, with the cards read ${late}`, async () => {
+      const read = byHand(), lists = cardsByHand();
+      push({ type: "interaction", interaction: card });
+      pending = [blocked];
+      says_[by]();
+      await wait();
+      expect([read.length, lists.length]).toEqual([1, 1]); // the hub's cards are asked for, once
+      says_["a refusal of its chat"]();
+      botNews({ chats: [], change: true });
+      expect([read.length, lists.length]).toEqual([1, 1]);
+      if (late === "before the end") { lists.shift()!(); await wait(); }
+      expect([await listed(), now().questions]).toEqual([[card.id], undefined]);
+      pending = [card];
+      push({ type: "interaction", interaction: card }); // the end of it: nothing hides the folder
+      expect(read).toHaveLength(2);
+      if (late === "after the end") { lists.shift()!(); await wait(); } // it says blocked, and is from before the end
+      expect([await listed(), now().questions]).toEqual([[card.id], undefined]);
+      const old_ = lists.length;
+      await answerAll(read, chat);
+      for (const answer of lists.slice(old_)) answer();
+      await wait();
+      expect([await listed(), says(), sent]).toEqual([[card.id], true, []]);
+    });
+
+  it("takes no list of the cards for the end of a block that was told after it was asked for", async () => {
+    const lists = cardsByHand();
+    exact = async () => rowsOf(chat("side"));
+    push({ type: "interaction", interaction: card });
+    await wait();
+    expect(lists).toHaveLength(1); // its row is there, and the open card is on its way
+    pending = [blocked];
+    botNews({ rows: [botRow("m1", true)] });
+    lists[0]();
+    await wait();
+    expect([await listed(), says()]).toEqual([[card.id], false]);
+  });
+
+  it("nor while the card still waits, when the list was asked for before the block", async () => {
+    const read = byHand(), lists = cardsByHand();
+    push({ type: "interaction", interaction: card });
+    void refresh();
+    await wait();
+    pending = [blocked];
+    says_["the row of its bot"]();
+    await wait();
+    expect([read.length, lists.length]).toEqual([1, 2]);
+    lists[0](); // open, as it was then
+    await wait();
+    expect([read.length, now().questions]).toEqual([1, undefined]);
+    lists[1]();
+    await wait();
+    expect([read.length, await listed(), says()]).toEqual([1, [card.id], false]);
+  });
+
+  it("asks no more than once for cards of one chat that say different things", async () => {
+    const other = { ...card, id: "ix 2nd" } as Interaction;
+    exact = async () => rowsOf(chat("side"));
+    for (const both of [[blocked, other], [other, blocked]]) {
+      push({ type: "interaction", interaction: { ...blocked, id: other.id } });
+      asks = reads = 0;
+      pending = both;
+      push({ type: "interaction", interaction: other });
+      for (let i = 0; i < 4; i++) await wait();
+      expect(asks + reads).toBeLessThan(5);
+    }
+  });
+
+  // the chat is in no list, and nothing but its card says whose it is
+  for (const between of [true, false]) it(`voids by the row of the bot also what is read of a chat that only its card tells of${between ? ", when that said between that it is open" : ""}`, async () => {
+    reset();
+    resetBotBlockedForTests();
+    localStorage.clear();
+    connect();
+    Socket.last.onopen?.();
+    push({ type: "hello", features: ["sessions_list", "sessions_lookup"] });
+    const twin = { ...card, id: "ix twin", machine_id: "m2" } as Interaction, else_ = { ...card, id: "ix else", session_id: "else", bot: { id: "b2", name: "Other" } } as Interaction;
+    pending = [card, twin, else_];
+    for (const interaction of pending) push({ type: "interaction", interaction });
+    await wait();
+    botNews({ rows: [botRow("m1", true)] });
+    expect([now().questions, now().bot?.blocked]).toEqual([undefined, true]);
+    const words = () => getState().interactions.filter((ix) => ix.questions).map((ix) => ix.id).sort();
+    expect(words()).toEqual(["ix else", "ix twin"]); // the bot of the same id on the other computer, and another bot, are not touched
+    const read = byHand();
+    push({ type: "interaction", interaction: card });
+    expect(read).toHaveLength(1);
+    if (between) botNews({ rows: [botRow("m1", false)] });
+    botNews({ rows: [botRow("m1", true)] });
+    push({ type: "interaction", interaction: card }); // the end of the second block, and a rule hides the folder by now
+    expect(read.length).toBeGreaterThan(1);
+    read[0][1](chat("side"));
+    await wait();
+    expect([(await listed()).includes(card.id), now().questions]).toEqual([true, undefined]);
+    for (const [, answer] of read.slice(1)) answer(old());
+    await wait();
+    expect((await listed()).sort()).toEqual(["ix else", "ix twin"]);
+    expect(words()).toEqual(expect.arrayContaining(["ix else", "ix twin"]));
   });
 
   it("reads nothing in a block, also when a second read was due", async () => {

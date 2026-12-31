@@ -2752,7 +2752,7 @@ function syncQueuedFields(dst: Session, src: Session) {
 // asked for before a change must not undo it when it lands. refresh() waits for /sessions too (seconds on a busy hub),
 // so without this a card answered meanwhile came back, clickable, and answering it again said "no longer pending".
 let ixRev = 0;
-const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
+export const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
 const IX_CHANGES_KEPT = 500;
 
 function refreshCountsForCard(prev: Interaction | undefined, next: Interaction | undefined) {
@@ -3477,7 +3477,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled" && Array.isArray(interactions.value?.interactions)) {
-    botNews({ cards: interactions.value.interactions });
+    botNews({ cards: interactions.value.interactions, since: before });
     patch.interactions = mergeInteractions(interactions.value.interactions, before);
     reconcileMeta[0]++;
   }
