@@ -380,6 +380,18 @@ runtime or the 900-second deadlines. The iPad observer starts with deterministic
 then replaces them atomically as bounded collection completes. Its separate process group gets a short bounded stop drain;
 if collection still cannot finish, the group is reaped without leaking its detached collectors. Probe and result-inspection
 deadline regressions require status and evidence to exist and every recorded watcher PID to be gone.
+Each host sample (`host-first.json`, `host-detected.json`, `host-after-30s.json`, `host-final.json`) also records a
+`simulator` object from `launchctl print system` on the owned simulator. It keeps only the CI app's PID and last exit token.
+`service_state` is `absent` only after a completed query. A failed, timed-out or unrecognized query is `unknown` with
+its exit code and a fixed failure reason. While no host process is visible, `host-polls.json` keeps poll counts and the
+last 16 host and service observations; the service is queried every 30 seconds.
+`apple_simulator_logs.py` runs `log show` inside the owned simulator for Persona and bundle-associated SpringBoard events
+in the probe's readiness interval. Records are clipped on read for any offset style, and Apple's leading
+`Filtering the log data using` notice is skipped. `simulator-log-live.json` is written 30 seconds before polling ends.
+`simulator-log-postmortem.json` is written by the failure collector. Each keeps per-process counts, levels, categories
+and 12 bounded recent and notable messages. Otherwise it records the query status (`not-run`, `exit-error`, `timeout`
+and so on) and `complete: false`. `readiness-context/` in the failure artifact keeps each started probe's validated
+context, or a fixed unavailable reason, independently of every log query.
 The ordinary build remains 1800 seconds and each readiness probe remains 900 seconds.
 A maintainer-approved `gh run rerun --failed` runs the original commit; it cannot acquire diagnostic code added by a later commit.
 
