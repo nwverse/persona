@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"io"
 	"log"
 	"os"
@@ -695,16 +696,16 @@ func TestPaneOfPIDTellsSessionsApart(t *testing.T) {
 
 // A Codex process's pane carries its herdr session too, for the registry to write it as the host does.
 func TestCodexProcessKnowsItsHerdrSession(t *testing.T) {
-	p, ok := codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "build" {
+	p, ok := codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SESSION=build\x00CODEX_HOME=/c\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "build" {
 		t.Errorf("process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "review" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "codex HERDR_PANE_ID=w4:p1 HERDR_SOCKET_PATH=/h/.config/herdr/sessions/review/herdr.sock")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "review" {
 		t.Errorf("ps process %+v", p)
 	}
-	p, ok = codexProcessArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
-	if !ok || p.pane != "w4:p1" || p.herdrSession != "" {
+	p, ok = codexdiscovery.ParseArgs(1, []string{"codex"}, "HERDR_PANE_ID=w4:p1\x00HERDR_SOCKET_PATH=/h/.config/herdr/herdr.sock\x00")
+	if !ok || p.Pane != "w4:p1" || p.HerdrSession != "" {
 		t.Errorf("default server's process %+v", p)
 	}
 }

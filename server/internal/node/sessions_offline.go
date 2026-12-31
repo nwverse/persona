@@ -283,7 +283,7 @@ func (n *Node) scanOffline() []proto.Session {
 }
 
 func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []proto.Session {
-	if n.state == nil || n.codices == nil {
+	if n.state == nil || n.codexPool == nil {
 		return nil
 	}
 	cwds := n.state.CodexAssistantCwds()
@@ -305,7 +305,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 		if !ok {
 			continue
 		}
-		path := rolloutPathIn(src.home, src.thread, pass.rolloutFacts())
+		path := rolloutPathIn(src.Home(), src.Thread(), pass.rolloutFacts())
 		if path == "" {
 			continue
 		}

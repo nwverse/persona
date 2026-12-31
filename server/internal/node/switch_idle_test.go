@@ -3,6 +3,7 @@ package node
 import (
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"net"
 	"os"
 	"path/filepath"
@@ -136,10 +137,10 @@ func TestSwitchIdleWithoutAHerdrServer(t *testing.T) {
 func idleRestartNode(t *testing.T) (*Node, *fakeHerdr, string) {
 	t.Helper()
 	n, f, home := restartedNode(t)
-	n.codices = newCodexRegistry()
-	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	fixtureCodexIndex(n.codices)
-	n.configureCodex(proto.CodexConfig{})
+	resetCodexPool(n)
+	setCheckedProcesses(n, func() ([]codexdiscovery.Process, bool) { return nil, true })
+	fixtureCodexIndex(n)
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.stateReady, n.runtimes = make(chan struct{}), newRuntimeRegistry()
 	close(n.stateReady)
 	n.eng.botmuxSaid.Store(true)

@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/transcript"
+
 	"github.com/klauspost/compress/zstd"
 	"pgregory.net/rapid"
 
@@ -222,7 +224,7 @@ func TestWindowCapDecompressionLimitAndPoolRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, closeR, err := usagezst.OpenFile(f)
+	r, closeR, err := transcript.OpenRollout(f)
 	if err != nil {
 		f.Close()
 		t.Fatalf("OpenFile: %v", err)
@@ -762,7 +764,7 @@ func TestStartOffsetFromReReadsLongTruncatedProbeLine(t *testing.T) {
 }
 
 func TestNilFileAndCallbackGuards(t *testing.T) {
-	if _, _, err := usagezst.OpenFile(nil); err == nil {
+	if _, _, err := transcript.OpenRollout(nil); err == nil {
 		t.Fatal("OpenFile(nil) returned nil error, want error")
 	}
 	if n, ok := usagezst.StreamLive("x.zst", 10, nil, nil, nil); n != 0 || ok {

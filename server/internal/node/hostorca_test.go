@@ -25,6 +25,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/t3code"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
@@ -217,6 +219,11 @@ func nodeTestMain(m *testing.M) int {
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
 	// windows gives its own, assistant_fallback_window.go).
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return nil, errors.New("no codex in tests") }
+	// A list refresh can outlive the fake bus. Never start an installed app-server
+	// against a fixture home in the background. Model tests supply their own catalog.
+	desktopCatalog = codexdesktop.NewCatalog(func(ctx context.Context, home string) (map[string]agentexec.CodexModelEfforts, error) {
+		return codexdesktop.ReadAppModels(ctx, home, func() (string, error) { return "", errors.New("no desktop CLI in tests") })
+	})
 	// Codex app-server usage probes are opt-in per Node (WithCodexUsageCLI); zero and New fixtures stay disconnected.
 	claudeUsageCommand = func(context.Context, string, []string, []string, bool) (*exec.Cmd, error) {
 		return nil, errors.New("no claude in tests")

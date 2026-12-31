@@ -633,7 +633,7 @@ items:
       issues: [21867, 40262]
       paths:
         - server/internal/proto/codex.go
-        - server/internal/node/codexqueue/renewal_test.go
+        - server/internal/node/agentexec/codex/codexcache/renewal_test.go
         - web/src/views/chat/ChatView.queue-restore.test.tsx
         - web/src/views/chat/QueuePanel.send-now-background.test.tsx
   - id: quiet-relay-deliver-now

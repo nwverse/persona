@@ -11,10 +11,10 @@ import (
 var codexTranscriptGlob = filepath.Glob
 
 func (n *Node) oldCodexTranscriptIn(id string, pass *rolloutRound) string {
-	if n.codices == nil || len(id) != len("c0de-")+32 || !validID(id) {
+	if n.codexPool == nil || len(id) != len("c0de-")+32 || !validID(id) {
 		return ""
 	}
-	cfg := n.codexInventory()
+	cfg := n.codexPool.Inventory()
 	var homes []string
 	skippedUnavailable := false
 	for _, configured := range cfg.Homes {
@@ -32,9 +32,9 @@ func (n *Node) oldCodexTranscriptIn(id string, pass *rolloutRound) string {
 		homes = append(homes, home)
 	}
 	lookup := n.opaqueTranscriptLookup()
-	deadline := time.Now().Add(n.codexHomeListBudget())
+	deadline := time.Now().Add(n.CodexHomeListBudget())
 	scan := func(home string) ([]string, bool) {
-		paths, failure := n.codices.index.ProbeWithFailure(home, deadline, func() []string {
+		paths, failure := n.codexPool.Index().ProbeWithFailure(home, deadline, func() []string {
 			return lookup.ScanPatterns(home)
 		})
 		if failure.Reason() != "" {

@@ -59,7 +59,7 @@ func (n *Node) forkableIn(s proto.Session, pass *listRound) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
+		if _, codex := n.codexPool.Source(s.SessionID); codex || !copies || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
 		ok = copied.forkSource(s.SessionID) != ""

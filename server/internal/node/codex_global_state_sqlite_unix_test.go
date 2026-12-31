@@ -43,14 +43,10 @@ func TestCodexDesktopQueueOnlyUnarchivedStateDBThreadWithoutThreadSource(t *test
 
 	n := remoteTestNode(t)
 	n.home = filepath.Dir(home)
-	n.configureCodex(proto.CodexConfig{})
-	id := n.registerCodex(home, threadID, rollout)
-	n.codices.mu.Lock()
-	if n.codices.liveRollouts == nil {
-		n.codices.liveRollouts = map[string]string{}
-	}
-	n.codices.liveRollouts[id] = "app-server"
-	n.codices.mu.Unlock()
+	n.codexPool.Configure(proto.CodexConfig{})
+	id := n.codexPool.Register(home, threadID, rollout)
+
+	fixtureHolder(n, id, "app-server")
 
 	rows := rowsByThread(n.codexSessions(map[string]bool{}))
 	row, ok := rows[threadID]

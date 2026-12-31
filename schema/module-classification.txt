@@ -1041,6 +1041,7 @@ go server/internal/node/agentexec/codex core
 go server/internal/node/agentexec/codex/appdb core
 go server/internal/node/agentexec/codex/codexask core
 go server/internal/node/agentexec/codex/codexclaims core
+go server/internal/node/agentexec/codex/codexcache core
 go server/internal/node/agentexec/codex/codexdaemon core
 go server/internal/node/agentexec/codex/codexdesktop core
 go server/internal/node/agentexec/codex/codexdiscovery core
@@ -1307,6 +1308,7 @@ go server/internal/testhome core
 go server/internal/testkit core
 go server/internal/testkit/agyfakeacp core
 go server/internal/testkit/claimtest core
+go server/internal/testkit/codexdriver core
 go server/internal/testkit/decisioncard core
 go server/internal/testkit/decisionrelay core
 go server/internal/testkit/fakeexe core

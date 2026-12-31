@@ -2,13 +2,14 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexlivetools"
@@ -45,22 +46,22 @@ func (n *Node) pumpTools(w *watch) {
 		if !rollout && n.sessionScope == nil {
 			// History may come from the database while the active segment is still
 			// writing live call/output records. Prefer that segment when it exists.
-			if src, ok := n.codexSource(w.id); ok && src.path != "" && fileExists(src.path) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
-				path, rollout = src.path, true
+			if src, ok := n.codexPool.Source(w.id); ok && src.Path() != "" && fileExists(src.Path()) && !n.codexBlocked(w.id) && !n.ownedAssistantSource(w.id) {
+				path, rollout = src.Path(), true
 			}
 		}
 		if rollout && n.scopedTranscriptAllows(path) {
 			w.tools.dbKey = ""
 			state, err = w.tools.reader.Read(path)
 			if n.sessionScope == nil {
-				if src, ok := n.codexSource(w.id); ok {
-					home = src.home
-					position = codexdaemon.ActivityPosition{Thread: src.thread, Turn: w.tools.reader.Turn(), After: w.tools.reader.LastModelActivity()}
+				if src, ok := n.codexPool.Source(w.id); ok {
+					home = src.Home()
+					position = codexdaemon.ActivityPosition{Thread: src.Thread(), Turn: w.tools.reader.Turn(), After: w.tools.reader.LastModelActivity()}
 				}
 			}
 		} else if n.sessionScope == nil {
 			if src, t, ok := n.codexAppHistoryChat(w.id); ok {
-				db := codexhistory.HistoryDBPath(src.home, codexNumberedDBGlob)
+				db := codexhistory.HistoryDBPath(src.Home(), codexNumberedDBGlob)
 				if db != "" {
 					key := db + "|" + t.ID + "|" + t.RolloutPath + "|" + fileStamp(db) + fileStamp(db+"-wal")
 					if key != w.tools.dbKey {
@@ -71,7 +72,7 @@ func (n *Node) pumpTools(w *watch) {
 					}
 					state = w.tools.dbState.LiveToolState
 					position = w.tools.dbState.position
-					home = src.home
+					home = src.Home()
 				}
 			}
 		}

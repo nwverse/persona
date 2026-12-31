@@ -21,6 +21,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -221,14 +223,14 @@ type Node struct {
 	usageSvc machineops.UsageServiceHolder
 
 	home                string
-	allowTempCodexHomes bool   // tests with short-lived fixture homes only; production leaves this false
-	pruneBeforeRelock   func() // test seam: mutate liveness/configuration after disk checks and before relocking
-	codexHomeAlias      codexhome.AliasCache
-	sessionScope        *nodeSessionScope
-	dir                 string // ~/.persona
-	exe                 string // this program's file, links followed: what an update replaces ("" in tests: bin)
-	bin                 string // the spelling of this program handed to the processes it starts (selfprogram.go)
-	uid                 string // the computer's own id (machineuid.go); empty when it could not be read or made
+	allowTempCodexHomes bool // tests with short-lived fixture homes only; production leaves this false
+
+	codexHomeAlias codexhome.AliasCache
+	sessionScope   *nodeSessionScope
+	dir            string // ~/.persona
+	exe            string // this program's file, links followed: what an update replaces ("" in tests: bin)
+	bin            string // the spelling of this program handed to the processes it starts (selfprogram.go)
+	uid            string // the computer's own id (machineuid.go); empty when it could not be read or made
 
 	// signing owns the cached code-signing probe (machineops).
 	signing machineops.SigningInfo
@@ -368,9 +370,10 @@ type Node struct {
 	hooks            *hooks.Turns       // per-session turn counters from Persona's hooks (hookturn.go)
 	liveBook         livereply.Book     // the replies Claude is showing, from its MessageDisplay hook (transcriptindex/livereply)
 	backgroundWatch  subagentlife.Watch // background command waiting and gone-shell judgement (subagentlife)
-	codices          *codexRegistry
-	cdxOnce          sync.Once
-	cdx              *codexdesktop.Driver      // made on first use: cdxDriver (codex_desktop.go)
+	codexPool        *codexdaemon.Registry
+	codexTable       codexdaemon.ProcessTable
+	codexApp         *codexdesktop.Driver
+	codexPaneReads   codexPaneReads
 	codexWithdrawals codexqueue.Withdrawals    // Codex queued messages removed before entering the transcript (#32509)
 	codexHooks       map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes   map[string]string         // pane -> observed Codex session, under mu
@@ -378,7 +381,6 @@ type Node struct {
 	foregroundStall panes.ForegroundStallWatch
 
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
-	codexDaemonRestart func(context.Context, string) error
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
@@ -389,7 +391,6 @@ type Node struct {
 	machineID       string
 	channelStarts   channelStartBook        // receipts for plugin-channel first turns
 	echoes          transcriptindex.EchoLog // sends tied to their transcript lines (echo.go)
-	goalSync        codexGoalSyncBook       // one pause/resume attempt per task wait generation (codex_goal_sync.go)
 	withdraws       withdrawState           // messages Claude Code took back before answering them (withdrawn.go)
 	cx              codexCards              // Codex questions and approvals listed to the hub (codexask.go)
 	forked          map[string]bool         // sessions "Branch to new chat" made (fork.go): listed however short they are
@@ -707,7 +708,7 @@ func New(version string, args ...any) (*Node, error) {
 		claudeTiming:        claude.DefaultPaneTiming(),
 		codexPaste:          codexstart.DefaultPasteTiming(),
 		hooks:               newHookTurns(),
-		codices:             newCodexRegistry(),
+		codexPool:           codexdaemon.NewRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
 	n.claudeDirs = machineops.NewClaudeDirs(claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, machineops.HostProcessSource{})
@@ -772,11 +773,12 @@ func New(version string, args ...any) (*Node, error) {
 	if newLinks := screenport.New(); newLinks != nil {
 		n.links.Set(newLinks(n.logger.Printf))
 	}
-	n.configureCodex(proto.CodexConfig{})
+	n.state = newRecords()
+	n.bindCodex()
+	n.codexPool.Configure(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
-	n.state = newRecords()
 	n.assistantState.recoveries = nodeassistant.NewRecoveries()
 	go filelocal.SweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
@@ -939,8 +941,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
 	n.engRep.extraKick = make(chan struct{}, 1)
 	go n.watchEngineReports(ctx) // orcaengine.go
-	n.codices.report = func(cfg proto.CodexConfig) { _ = n.peer.Notify("codex.inventory", cfg) }
-	go n.runCodex(ctx)
+	n.codexPool.Connect(n.peer, n.state, n.execution())
+	go n.codexPool.Run(ctx, n.readyCh(), configWait, n.notifySessions)
 	var adopted []*nodeassistant.Process
 	if n.handsOn != nil { // before the state loads: a conversation taken over has lost no background task
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
@@ -1254,7 +1256,7 @@ func (n *Node) handle(ctx context.Context, method string, params json.RawMessage
 		return n.handleSessionImage(ctx, params)
 	}
 	result, resultErr = n.handleMethod(ctx, method, params)
-	if result = orca.Told(result, orca.NewChats(orcaBookPath, n.codexInventory, codexSourceID), n.claudeDirsOwner()); resultErr == nil {
+	if result = orca.Told(result, orca.NewChats(orcaBookPath, n.codexPool.Inventory, codexhome.SourceID), n.claudeDirsOwner()); resultErr == nil {
 		n.markHubServing(method)
 	} else if method == "session.screen" || method == "session.screen.before" || method == "session.keys" {
 		// Classify at the RPC boundary so internal screen readers still see the original host error.
@@ -1708,8 +1710,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if route.Kind == proto.SessionRouteAppServer {
 			if terminal := n.codexTerminalControlRoute(method, p.SessionID); terminal.Valid() {
 				route = terminal
-			} else {
-				p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
 			}
 		}
 		if route.Kind == proto.SessionRouteTerminal {
@@ -1717,7 +1717,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				companionEcho, p.SessionID = p.SessionID, resolved // alias keys the echo on the terminal-route send path
 			}
 		}
-		ctx = withSessionRoute(ctx, route)
+		ctx, p.SessionID = sessionexec.ApplyRoute(ctx, p.SessionID, route, n.codexPool)
 	}
 	if method == nodeproto.MethodSessionClear {
 		var clear devicewire.SessionClearParams
@@ -1787,8 +1787,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, refusal("orchestrator_override_unsupported", "Orchestrator Planner/Executor settings are only supported on Antigravity runtime sessions", nil)
 			}
 			// The owning app-server confirms settings on this thread only.
-			if c, t, driven := n.codexEffortThreadCtx(ctx, p.SessionID); driven {
-				wait, err := n.setCodexSettings(ctx, p.SessionID, c, t, p.Model, p.PermissionMode, p.Effort)
+			if c, t, driven := n.codexPool.EffortThreadCtx(ctx, p.SessionID); driven {
+				wait, err := n.codexPool.SetSettings(ctx, p.SessionID, c, t, p.Model, p.PermissionMode, p.Effort)
 				if err != nil {
 					return nil, err
 				}
@@ -1805,8 +1805,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if forceAppServer {
 				return nil, routeUnavailable(route)
 			}
-			if src, found := n.codexSource(p.SessionID); found && codexDesktopChat(src) {
-				return ok(n.codexDesktopModes(ctx, p.SessionID, src, p.Model, p.PermissionMode, p.Effort))
+			if src, found := n.codexPool.Source(p.SessionID); found && (*codexRound)(nil).Chat(src) {
+				return ok(n.codexPool.DesktopModes(ctx, p.SessionID, src, p.Model, p.PermissionMode, p.Effort))
 			}
 			return nil, refusal("codex_read_only", codexNoTerminal, nil)
 		}
@@ -2038,7 +2038,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	switch method {
 	case "session.attach":
-		return ok(n.attachCodex(ctx, p.SessionID))
+		return ok(n.codexPool.Attach(ctx, p.SessionID))
 	case "ping": // the hub checking a tailcat connection is alive (its userspace TCP has no keepalive)
 		return map[string]any{}, nil
 	case "engine.use": // the engine the user chose for this machine (engine.go)
@@ -3321,18 +3321,18 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 	}
 	f, err := n.file(id)
 	if err != nil {
-		if src, ok := n.codexSource(id); ok {
+		if src, ok := n.codexPool.Source(id); ok {
 			model, effort := "", ""
-			if c, t, driven := n.codexEffortThread(id); driven {
-				model = n.codexModelNow(id, c, t, "")
-				effort = n.codexEffortNow(id, c, t, "")
-			} else if codexDesktopChat(src) {
+			if c, t, driven := n.codexPool.EffortThread(id); driven {
+				model = n.codexPool.ModelNow(id, c, t, "")
+				effort = n.codexPool.EffortNow(id, c, t, "")
+			} else if (*codexRound)(nil).Chat(src) {
 				var row proto.Session
 				row.SessionID = id
-				n.codexDesktopEffortRowIn(&row, src, quickMeta{}, nil)
+				n.codexApp.Decorate(&row, src.Home(), quickMeta{}.desktopObservation(src, nil))
 				model, effort = row.Model, row.Effort
 			}
-			return nodekit.CodexUnavailableSessionInfo(id, src.thread, model, effort, n.effectiveStopCause(id)), nil
+			return nodekit.CodexUnavailableSessionInfo(id, src.Thread(), model, effort, n.effectiveStopCause(id)), nil
 		}
 		var nt noTranscript
 		if errors.As(err, &nt) {
@@ -3359,13 +3359,13 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 	}
 	model := n.shownModel(id, m.Model)
 	mode, effort := n.modesOf(id)
-	if c, t, driven := n.codexEffortThread(id); driven {
-		model = n.codexModelNow(id, c, t, m.Model)
-		effort = n.codexEffortNow(id, c, t, m.Effort) // what the app-server runs it with (codex_effort.go)
-	} else if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
+	if c, t, driven := n.codexPool.EffortThread(id); driven {
+		model = n.codexPool.ModelNow(id, c, t, m.Model)
+		effort = n.codexPool.EffortNow(id, c, t, m.Effort) // what the app-server runs it with (codex_effort.go)
+	} else if src, ok := n.codexPool.Source(id); ok && (*codexRound)(nil).Chat(src) {
 		var row proto.Session
 		row.SessionID, row.Model = id, m.Model
-		n.codexDesktopEffortRowIn(&row, src, n.metaOf(id), nil)
+		n.codexApp.Decorate(&row, src.Home(), n.metaOf(id).desktopObservation(src, nil))
 		model, effort = row.Model, row.Effort
 	}
 	assistant := n.isAssistantSession(id)
@@ -3862,11 +3862,11 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		n.claudeDirsOwner().SetKnown(c.ClaudeDirs, c.ClaudeConfigDirs)
 	}
 	if c.CodexDirsBlocked != nil {
-		n.setBlockedCodexDirs(*c.CodexDirsBlocked)
+		n.codexPool.SetBlockedDirs(*c.CodexDirsBlocked)
 	}
 	if c.Codex != nil {
-		n.configureCodex(*c.Codex)
-		n.codexHanded()
+		n.codexPool.Configure(*c.Codex)
+		n.codexPool.Handed()
 	}
 	if c.MachineID != "" {
 		n.mu.Lock()
@@ -3986,4 +3986,21 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 
 func init() {
 	nodeRequest("node.configure", (*Node).nodeConfigure)
+}
+
+func (n *Node) bindCodex() {
+	r := n.codexPool
+	n.codexApp = codexdesktop.NewDriver(n, r, n.logf)
+	n.codexApp.Settings(desktopCatalog, n.settings.CodexLedger(&n.mu), n)
+	root := ""
+	if n.sessionScope != nil {
+		root = n.sessionScope.codex
+	}
+	r.Local(n.home, n.dir, n.bin, n.Version, root, n.allowTempCodexHomes, n.logger)
+	r.Discovery(n.codexTable, n, n, n, n, n, r.Index())
+	r.Sessions(n, &n.panes, n.settings.CodexLedger(&n.mu), &codexNativeQueueCache)
+	r.Messages(n, n, n, &n.cx, n)
+	r.Transcripts(n, n, n, n)
+	r.Execution(appServerWire{}, n.codexApp, (*codexRound)(nil), n)
+	r.Connect(n.peer, n.state, n.execution())
 }
