@@ -95,7 +95,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
 	}
-	facts, err := s.todoFactsWithSuperseded(ctx, list, cfg.Zone.Location(), superseded, now)
+	facts, err := s.todoFactsOf(ctx, list, cfg.Zone.Location(), now, superseded)
 	if err != nil {
 		return todoProjection{err: err}
 	}
@@ -216,15 +216,12 @@ func (s *Service) projectionQueuedTask(ctx context.Context, todo Todo, bounded b
 }
 
 func (s *Service) populateTodoStartWaits(ctx context.Context, rows []listedTodo, states map[string]assistantwire.TodoDisplayState, now time.Time, bounded bool, queueIDs []string) error {
-	var queueKey string
+	queueKey := queuedplans.ReadKey(bounded, queueIDs)
 	for i := range rows {
 		row := &rows[i]
 		state := states[row.ID].ExecutionState
 		if !todoWaitsForStart(row.Todo, now) || state != "" && state != "queued" && state != "idle" {
 			continue
-		}
-		if queueKey == "" {
-			queueKey = queuedplans.ReadKey(bounded, queueIDs)
 		}
 		task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs, queueKey)
 		if err != nil {
@@ -351,7 +348,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		}
 	}
 	var candidates []candidateRead
-	var queueKey string
+	queueKey := queuedplans.ReadKey(bounded, queueIDs)
 	for i := range list {
 		row := &list[i]
 		row.ActiveBlockers, row.readinessWaits, row.Prerequisites = nil, nil, nil
@@ -361,9 +358,6 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		}
 		candidate := candidateRead{index: i}
 		if !todobook.TodoHasActiveAgent(row.Todo) {
-			if queueKey == "" {
-				queueKey = queuedplans.ReadKey(bounded, queueIDs)
-			}
 			task, err := s.projectionQueuedTask(ctx, row.Todo, bounded, queueIDs, queueKey)
 			candidate.err = err
 			if task != nil {
@@ -692,18 +686,18 @@ func hasParkInteractionLink(v *Supervision) bool {
 
 // todoFactsOf are the rows of list as the projection reads them, with their active runs' sessions and those runs'
 // pending cards (todoRunCards), which say what a run that asks is asking.
-func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo, loc *time.Location, now time.Time) ([]projection.Facts, error) {
-	return s.todoFactsWithSuperseded(ctx, list, loc, nil, now)
-}
-
-func (s *Service) todoFactsWithSuperseded(ctx context.Context, list []listedTodo, loc *time.Location, superseded map[string][2]string, now time.Time) ([]projection.Facts, error) {
+func (s *Service) todoFactsOf(ctx context.Context, list []listedTodo, loc *time.Location, now time.Time, superseded ...map[string][2]string) ([]projection.Facts, error) {
 	runs := s.todoRunsForRows(ctx, list)
 	if err := ctx.Err(); err != nil {
 		rejectTodoListCache(ctx)
 		return nil, err
 	}
 	facts := s.todoFactsWithRuns(ctx, list, loc, runs)
-	if err := s.projectRolePipelines(ctx, list, facts, runs, superseded, now); err != nil {
+	var sup map[string][2]string
+	if len(superseded) > 0 {
+		sup = superseded[0]
+	}
+	if err := s.projectRolePipelines(ctx, list, facts, runs, sup, now); err != nil {
 		rejectTodoListCache(ctx)
 		return nil, err
 	}

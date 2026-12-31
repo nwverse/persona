@@ -102,7 +102,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 				return routes.ListSnapshot{}, err
 			}
 		} else {
-			if s.todoViewsSeenAt(gen, writes, moves, p, nil) {
+			if s.todoViewsSeen(gen, writes, p, nil, moves) {
 				s.viewBook.Differ(s)
 			}
 			var cacheable bool

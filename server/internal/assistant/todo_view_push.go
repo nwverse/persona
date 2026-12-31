@@ -73,15 +73,7 @@ func (s *Service) ViewRecheckBatch(machines map[string]bool, gen, writes uint64)
 // worked out for, whose next_change_at replace those kept (one p no longer has is dropped); nil: p is every to-do, and
 // its replace them all. A write can precede its settled push, so the commit checks both versions under the owner's
 // view and publication locks.
-func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[string]bool) bool {
-	return s.todoViewsSeenWithMoves(gen, writes, 0, false, p, ids)
-}
-
-func (s *Service) todoViewsSeenAt(gen, writes, moves uint64, p todoProjection, ids map[string]bool) bool {
-	return s.todoViewsSeenWithMoves(gen, writes, moves, true, p, ids)
-}
-
-func (s *Service) todoViewsSeenWithMoves(gen, writes, moves uint64, hasMoves bool, p todoProjection, ids map[string]bool) bool {
+func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[string]bool, moves ...uint64) bool {
 	// Compute expensive task fingerprints before taking the publication locks.
 	listed, next := taskview.ClassifyViews(p.facts, p.views, ids == nil, func(i int) (assistantwire.TaskSummary, bool, time.Time, *[32]byte) {
 		if i >= len(p.tasks) {
@@ -93,13 +85,10 @@ func (s *Service) todoViewsSeenWithMoves(gen, writes, moves uint64, hasMoves boo
 	}, p.historical, func(c projection.Class, fp [32]byte, at time.Time) revision.ListedClass {
 		return revision.NewListedClass(c, fp, at)
 	})
-
-	if hasMoves {
-		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves, listed, next, ids,
-			p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
+	if len(moves) > 0 {
+		return s.viewBook.CommitSeenAt(s, &s.revision, gen, writes, moves[0], listed, next, ids, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
 	}
-	return s.viewBook.CommitSeen(s, &s.revision, gen, writes, listed, next, ids,
-		p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
+	return s.viewBook.CommitSeen(s, &s.revision, gen, writes, listed, next, ids, p.err != nil, p.taskListErr != nil, s.todos.window.Enabled())
 }
 
 // ---- the runs ----

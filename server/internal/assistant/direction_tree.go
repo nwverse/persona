@@ -700,7 +700,7 @@ func (s *Service) directionTreeParts(ctx context.Context, now time.Time) (*treeB
 	leads, names := s.currentLeadersNamed(ctx, cfg, projectNames, namesOK)
 	all := s.directionTreeTodos()
 	// Resolve attribution before a hot window drops history needed for umbrella inference.
-	effectiveDirs := s.directionLeaderOwners(all).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
+	effectiveDirs := s.directionOwners(all, true).resolveEffectiveDirections(all, s.todoDirectionLabels(ctx, cfg))
 	if cutoff := todolist.FromContext(ctx); !cutoff.IsZero() {
 		all, _, _ = todolist.Select(all, cutoff, func(row listedTodo) todolist.Meta { return hotTodoMeta(&row.Todo) })
 	}
@@ -876,38 +876,14 @@ func hotTodoMeta(t *Todo) todolist.Meta {
 	return m
 }
 
-// directionOwners indexes the to-dos and their task-leader Agents for attribution. It asks no computer.
-func (s *Service) directionOwners(all []listedTodo) *treeBuild {
+// directionOwners indexes to-dos and their task-leader Agents for attribution. When leadersOnly is true,
+// only rows carrying a sourceLeader agent are stored in todos (avoiding copying thousands of non-leader rows).
+func (s *Service) directionOwners(all []listedTodo, leadersOnly ...bool) *treeBuild {
+	sparse := len(leadersOnly) > 0 && leadersOnly[0]
 	tb := &treeBuild{s: s, todos: map[string]listedTodo{}, leaderAgent: map[[2]string][]string{}}
-	for _, t := range all {
-		tb.index(t)
-	}
-	return tb
-}
-
-// directionLeaderOwners indexes only to-dos with a task-leader Agent, which is all taskOwner and
-// resolveEffectiveDirections inspect. Avoiding a full-list copy of ~1.5 KB listedTodo values eliminates
-// several megabytes of allocation per list build on histories with thousands of closed tasks.
-func (s *Service) directionLeaderOwners(all []listedTodo) *treeBuild {
-	tb := &treeBuild{s: s}
 	for i := range all {
-		t := &all[i]
-		hasLeader := false
-		for _, a := range t.Agents {
-			if a.Source == sourceLeader {
-				if tb.leaderAgent == nil {
-					tb.leaderAgent = map[[2]string][]string{}
-				}
-				k := [2]string{a.MachineID, a.SessionID}
-				tb.leaderAgent[k] = append(tb.leaderAgent[k], t.ID)
-				hasLeader = true
-			}
-		}
-		if hasLeader {
-			if tb.todos == nil {
-				tb.todos = map[string]listedTodo{}
-			}
-			tb.todos[t.ID] = *t
+		if !sparse || slices.ContainsFunc(all[i].Agents, func(a TodoAgent) bool { return a.Source == sourceLeader }) {
+			tb.index(all[i])
 		}
 	}
 	return tb

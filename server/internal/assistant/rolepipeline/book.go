@@ -204,6 +204,31 @@ func (b *Book) SetColdCached(gen uint64, todoID string, p *assistantwire.RolePip
 	b.coldByTodo[todoID] = Clone(p)
 }
 
+// MergeFetched records missing IDs absent from fresh, caches resident or cold entries in Book, and merges
+// resolved documents into loaded.
+func (b *Book) MergeFetched(gen uint64, missing []string, fresh, loaded map[string]*assistantwire.RolePipeline,
+	storeResident func(id string, p *assistantwire.RolePipeline) bool, after func(id string, p *assistantwire.RolePipeline) *assistantwire.RolePipeline) {
+	var absent []string
+	for _, id := range missing {
+		if fresh[id] == nil {
+			absent = append(absent, id)
+		}
+	}
+	if len(absent) > 0 {
+		b.MarkAbsent(gen, absent)
+	}
+	for id, p := range fresh {
+		if !storeResident(id, p) {
+			b.SetColdCached(gen, id, p)
+		}
+		if cur := after(id, p); cur != nil {
+			loaded[id] = cur
+		} else {
+			loaded[id] = p
+		}
+	}
+}
+
 // StartingFor reports whether a parallel-dispatch start for todoID is currently in flight.
 func (b *Book) StartingFor(todoID string) bool {
 	b.mu.Lock()

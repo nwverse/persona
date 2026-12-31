@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -143,22 +142,14 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// The request-gated pieces' plans are read in one batch before the row pass, so a list never makes one plan query
 	// per piece. Storeless, each id still reads the in-memory plan; a missing plan maps to nil, as loadPlan's
 	// errPlanNotFound did, and another read error keeps failing the whole list.
-	hasPiecePrereqs := false
-	for i := range list {
-		if list[i].needsPiecePrerequisites() {
-			hasPiecePrereqs = true
-			break
-		}
-	}
 	var plans map[string]*TaskPlan
 	var saved taskapp.SavedPrerequisites
-	if hasPiecePrereqs {
+	if slices.ContainsFunc(list, func(r listedTodo) bool { return r.needsPiecePrerequisites() }) {
 		if history == nil {
 			history = historicalRows(list)
 		}
 		var err error
-		plans, err = s.planMapForPieces(ctx, list, history)
-		if err != nil {
+		if plans, err = s.planMapForPieces(ctx, list, history); err != nil {
 			return nil, err
 		}
 		saved = taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
@@ -218,55 +209,8 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		})
 	}
 	// Newest first; equal times by id, so unchanged state is the same bytes whatever order the map gave (the ETag).
-	sortListedTodos(list)
+	todolist.SortByCreatedDesc(list, func(t *listedTodo) (time.Time, string) { return t.CreatedAt, t.ID })
 	return list, nil
-}
-
-// sortListedTodos orders list newest-first with ties broken by ID, using an index sort and in-place cycle
-// permutation so ~1.5 KB listedTodo values are moved at most O(N) times instead of O(N log N).
-func sortListedTodos(list []listedTodo) {
-	if len(list) <= 1 {
-		return
-	}
-	sorted := true
-	for i := 1; i < len(list); i++ {
-		if cmp.Or(list[i].CreatedAt.Compare(list[i-1].CreatedAt), strings.Compare(list[i-1].ID, list[i].ID)) > 0 {
-			sorted = false
-			break
-		}
-	}
-	if sorted {
-		return
-	}
-	type sortKey struct {
-		createdAt time.Time
-		id        string
-		idx       int
-	}
-	keys := make([]sortKey, len(list))
-	for i := range list {
-		keys[i] = sortKey{createdAt: list[i].CreatedAt, id: list[i].ID, idx: i}
-	}
-	slices.SortFunc(keys, func(a, b sortKey) int {
-		return cmp.Or(b.createdAt.Compare(a.createdAt), strings.Compare(a.id, b.id))
-	})
-	for i := range keys {
-		if keys[i].idx == i || keys[i].idx < 0 {
-			continue
-		}
-		tmp := list[i]
-		cur := i
-		for {
-			next := keys[cur].idx
-			keys[cur].idx = -1
-			if next == i {
-				list[cur] = tmp
-				break
-			}
-			list[cur] = list[next]
-			cur = next
-		}
-	}
 }
 
 func (s *Service) listParent(id string, history map[string]Todo) (Todo, bool) {
@@ -367,7 +311,7 @@ func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapsh
 	if p.err != nil {
 		return todoListSnapshot{}, p.err
 	}
-	if s.todoViewsSeenAt(gen, writes, moves, p, nil) {
+	if s.todoViewsSeen(gen, writes, p, nil, moves) {
 		s.viewBook.Differ(s)
 	}
 	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {

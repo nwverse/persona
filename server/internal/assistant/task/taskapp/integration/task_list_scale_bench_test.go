@@ -1,6 +1,4 @@
-//go:build !assistant_shard || assistant_task
-
-package assistant
+package integration_test
 
 import (
 	"context"
@@ -15,20 +13,24 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // scale2400Store simulates a production-scale manager database (~104 open + 2,308 closed todos)
-// implementing WindowStore, TodoListSourceVersion, ListTodoStateChanges, ListTodoRepositories,
-// and TodoRolePipelines while counting every store query for before/after comparison.
+// implementing assistant.Store, records.WindowStore, ColdHeaderVersion, TodoListSourceVersion,
+// ListTodoStateChanges, ListTodoRepositories, and TodoRolePipelines while counting every store
+// query for before/after comparison.
 type scale2400Store struct {
-	memStore
-	todoStore
 	mu           sync.RWMutex
+	settings     map[string]json.RawMessage
 	seq          atomic.Int64
 	todos        map[string]db.TodoRow
 	allIDs       []string
@@ -57,6 +59,7 @@ type scale2400Store struct {
 
 func newScale2400Store(openCount, closedCount int, now time.Time) *scale2400Store {
 	st := &scale2400Store{
+		settings:  make(map[string]json.RawMessage),
 		todos:     make(map[string]db.TodoRow, openCount+closedCount),
 		repos:     make(map[string][]repository.TaskRepository, openCount/2),
 		pipelines: make(map[string]*db.TodoRolePipelineRow, 4),
@@ -81,6 +84,7 @@ func newScale2400Store(openCount, closedCount int, now time.Time) *scale2400Stor
 		execState := "idle"
 		if i == 0 {
 			execState = "running"
+			st.stages[id] = json.RawMessage(`{"stage":"execute","stage_kind":"code"}`)
 			st.agents = append(st.agents, db.TodoAgentRow{
 				TodoID:    id,
 				MachineID: "mac",
@@ -143,6 +147,54 @@ func newScale2400Store(openCount, closedCount int, now time.Time) *scale2400Stor
 	slices.Sort(st.coldIDs)
 	slices.Sort(st.residentIDs)
 	return st
+}
+
+func (s *scale2400Store) Setting(_ context.Context, key string, out any) (bool, error) {
+	s.mu.RLock()
+	raw, ok := s.settings[key]
+	s.mu.RUnlock()
+	if !ok {
+		return false, nil
+	}
+	return true, json.Unmarshal(raw, out)
+}
+
+func (s *scale2400Store) PutSetting(_ context.Context, key string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.settings[key] = raw
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *scale2400Store) PutPlacement(context.Context, db.PlacementRow) error       { return nil }
+func (s *scale2400Store) PutModelRouting(context.Context, db.ModelRoutingRow) error { return nil }
+func (s *scale2400Store) CreateTaskPlan(context.Context, db.TaskPlanRow) error      { return nil }
+func (s *scale2400Store) TaskPlan(context.Context, string) (*db.TaskPlanRow, error) {
+	return nil, db.ErrTaskPlanNotFound
+}
+func (s *scale2400Store) TaskPlansByID(context.Context, []string) ([]db.TaskPlanRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) TaskPlans(context.Context, string) ([]db.TaskPlanRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) UpdateTaskPlan(context.Context, string, string, string, json.RawMessage, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) AppendFeed(context.Context, db.FeedRow) error { return nil }
+func (s *scale2400Store) Feed(context.Context, string, time.Time, int) ([]db.FeedRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) FeedItem(context.Context, string) (*db.FeedRow, error) { return nil, nil }
+func (s *scale2400Store) MarkFeedSent(context.Context, string, string, time.Time, json.RawMessage) ([]db.FeedRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) FeedByRef(context.Context, string, []string, int) ([]db.FeedRow, error) {
+	return nil, nil
 }
 
 func (s *scale2400Store) resetCounts() {
@@ -229,15 +281,12 @@ func (s *scale2400Store) ListTodoSources(context.Context) (map[string]db.TodoSou
 func (s *scale2400Store) ListTodoSupervision(context.Context) ([]db.TodoSupervisionRow, error) {
 	return nil, nil
 }
-
 func (s *scale2400Store) ResidentTodoIDs(context.Context, time.Time) ([]string, error) {
 	return slices.Clone(s.residentIDs), nil
 }
-
 func (s *scale2400Store) TodoGroup(_ context.Context, id string) ([]string, error) {
 	return []string{id}, nil
 }
-
 func (s *scale2400Store) TodoHistoryPage(_ context.Context, after string, resident []string, limit int) ([]string, error) {
 	s.queries.historyPage.Add(1)
 	excluded := make(map[string]struct{}, len(resident))
@@ -257,7 +306,6 @@ func (s *scale2400Store) TodoHistoryPage(_ context.Context, after string, reside
 	}
 	return out, nil
 }
-
 func (s *scale2400Store) ColdTodoCount(_ context.Context, resident []string) (int, error) {
 	excluded := make(map[string]struct{}, len(resident))
 	for _, id := range resident {
@@ -271,11 +319,9 @@ func (s *scale2400Store) ColdTodoCount(_ context.Context, resident []string) (in
 	}
 	return n, nil
 }
-
 func (s *scale2400Store) VisitColdTodos(context.Context, time.Time, []string, func(string, int64, time.Time, time.Time, bool)) error {
 	return nil
 }
-
 func (s *scale2400Store) TodoSessionHolders(context.Context, string, string) ([]string, error) {
 	return nil, nil
 }
@@ -324,7 +370,6 @@ func (s *scale2400Store) TodoStagesByID(_ context.Context, ids []string, out any
 	return json.Unmarshal(encoded, out)
 }
 func (s *scale2400Store) PutTodoStage(context.Context, string, any, map[string]any) error { return nil }
-
 func (s *scale2400Store) ListTodoStates(_ context.Context, ids []string) (map[string]db.TodoStateRow, error) {
 	s.queries.stateChanges.Add(1)
 	out := make(map[string]db.TodoStateRow, len(ids))
@@ -335,7 +380,6 @@ func (s *scale2400Store) ListTodoStates(_ context.Context, ids []string) (map[st
 	}
 	return out, nil
 }
-
 func (s *scale2400Store) ListTodoStateChanges(_ context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
 	s.queries.stateChanges.Add(1)
 	changed := make(map[string]db.TodoStateRow)
@@ -352,7 +396,6 @@ func (s *scale2400Store) ListTodoStateChanges(_ context.Context, ids []string, k
 	}
 	return changed, versions, nil
 }
-
 func (s *scale2400Store) ListTodoRepositories(_ context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
 	s.queries.repos.Add(1)
 	out := make(map[string][]repository.TaskRepository)
@@ -363,7 +406,6 @@ func (s *scale2400Store) ListTodoRepositories(_ context.Context, ids []string) (
 	}
 	return out, nil
 }
-
 func (s *scale2400Store) TodoRolePipeline(_ context.Context, id string) (*db.TodoRolePipelineRow, error) {
 	if row, ok := s.pipelines[id]; ok {
 		return row, nil
@@ -385,16 +427,208 @@ func (s *scale2400Store) PutTodoRolePipeline(context.Context, string, json.RawMe
 }
 func (s *scale2400Store) DeleteTodoRolePipeline(context.Context, string) error { return nil }
 
-var _ records.WindowStore = (*scale2400Store)(nil)
+// Write-side stubs satisfying assistant's internal todoStore interface for read/projection benchmarks.
+func (s *scale2400Store) CreateTodo(context.Context, db.TodoRow) error { return nil }
+func (s *scale2400Store) UpdateTodo(context.Context, string, *string, *string, *bool, time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) EditTodo(context.Context, string, db.TodoEdit, time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) SeeTodo(context.Context, string, *time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) AutoSeeTodo(context.Context, string, time.Time, *time.Time, time.Time) (*db.TodoRow, bool, error) {
+	return nil, false, nil
+}
+func (s *scale2400Store) RestoreTodo(context.Context, string, time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) SetTodoSomeday(context.Context, string, *time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) ClaimTodoReminder(context.Context, string, time.Time, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) RetitleTodo(context.Context, string, string, string, time.Time) (*db.TodoRow, bool, error) {
+	return nil, false, nil
+}
+func (s *scale2400Store) FailTodo(context.Context, string, string, time.Time, ...*db.TodoRun) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) AutoDoneTodo(context.Context, string, string, time.Time, time.Time, func() error, ...*db.TodoRun) (*db.TodoRow, bool, error) {
+	return nil, false, nil
+}
+func (s *scale2400Store) RetryTodo(context.Context, string, time.Time, ...time.Time) (*db.TodoRow, *db.TodoRun, error) {
+	return nil, nil, nil
+}
+func (s *scale2400Store) DeleteTodo(context.Context, string) error { return nil }
+func (s *scale2400Store) LinkTodoSpace(context.Context, string, string, string, time.Time, db.KeptLinks) (string, error) {
+	return "", nil
+}
+func (s *scale2400Store) UnlinkTodoSpace(context.Context, string, string, string, db.KeptLinks) error {
+	return nil
+}
+func (s *scale2400Store) RenameTodoSpace(context.Context, string, string, string, db.KeptLinks) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
+	return nil, nil
+}
+func (s *scale2400Store) LinkTodoAgentOfDoneTask(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
+	return nil, nil
+}
+func (s *scale2400Store) AutoLinkUnlinkedTodoAgent(context.Context, string, string, string, string, string, string, string, string, string, time.Time, *db.TodoRun) (bool, []string, error) {
+	return false, nil, nil
+}
+func (s *scale2400Store) UnlinkTodoAgent(context.Context, string, string, string) error { return nil }
+func (s *scale2400Store) UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error {
+	return nil
+}
+func (s *scale2400Store) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) InsertTodoDecision(context.Context, db.TodoDecisionRow) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error) {
+	return nil, nil, nil
+}
+func (s *scale2400Store) SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error) {
+	return nil, time.Time{}, nil
+}
+func (s *scale2400Store) ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error) {
+	return nil, false, nil
+}
+func (s *scale2400Store) SetTodoThread(context.Context, string, db.TodoThread, time.Time) error {
+	return nil
+}
+func (s *scale2400Store) ClearTodoThread(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) SetTodoExternalRun(context.Context, string, w.TodoExternalRun, time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) CompareAndSetTodoExternalRun(context.Context, string, db.TodoExternalRunReview, time.Time, *db.TodoExternalRunFollowUp) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	row, ok := s.todos[id]
+	if !ok {
+		return nil, db.ErrTodoNotFound
+	}
+	return &row, nil
+}
+func (s *scale2400Store) ClearTodoExternalRun(context.Context, string, time.Time) (*db.TodoRow, error) {
+	return nil, nil
+}
+func (s *scale2400Store) SetTodoSource(context.Context, string, db.TodoSource) error { return nil }
+func (s *scale2400Store) StopTodoSourceReport(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) PlanTodoSourceReport(context.Context, string, string, time.Time, bool, *time.Time) (bool, error) {
+	return false, nil
+}
+func (s *scale2400Store) ClaimTodoSourceReport(context.Context, string, time.Time, int) (int, string, bool, bool, error) {
+	return 0, "", false, false, nil
+}
+func (s *scale2400Store) ReleaseTodoSourceReport(context.Context, string) error { return nil }
+func (s *scale2400Store) ClearTodoSourcePlan(context.Context, string) (bool, error) {
+	return false, nil
+}
 
-func newScale2400Service(tb testing.TB) (*Service, *scale2400Store, *fleetDevs) {
+var (
+	_ assistant.Store     = (*scale2400Store)(nil)
+	_ records.WindowStore = (*scale2400Store)(nil)
+)
+
+type scale2400Devices struct {
+	*devices.Devices
+	mu          sync.RWMutex
+	sessions    map[string][]proto.Session
+	connectedAt time.Time
+}
+
+func newScale2400Devices(now time.Time) *scale2400Devices {
+	return &scale2400Devices{
+		Devices:     devices.New(devices.Options{}),
+		sessions:    map[string][]proto.Session{},
+		connectedAt: now.Add(-time.Hour),
+	}
+}
+
+func (d *scale2400Devices) setSessions(machine string, rows []proto.Session) {
+	d.mu.Lock()
+	d.sessions[machine] = append([]proto.Session(nil), rows...)
+	d.mu.Unlock()
+}
+
+func (d *scale2400Devices) Has(id string) bool           { return id == "mac" }
+func (d *scale2400Devices) Canonical(id string) string   { return id }
+func (d *scale2400Devices) ConnectedNodeIDs() []string   { return []string{"mac"} }
+func (d *scale2400Devices) ConnectedAt(string) time.Time { return d.connectedAt }
+func (d *scale2400Devices) Summary(id string) (devices.Summary, bool) {
+	if id != "mac" {
+		return devices.Summary{}, false
+	}
+	return devices.Summary{ID: "mac", Name: "Mac", Online: true, Reachable: true}, true
+}
+func (d *scale2400Devices) List() []devices.Summary {
+	return []devices.Summary{{ID: "mac", Name: "Mac", Online: true, Reachable: true}}
+}
+func (d *scale2400Devices) Shown(id string) (devices.Shown, bool) {
+	return devices.Shown{Listed: id == "mac"}, id == "mac"
+}
+func (d *scale2400Devices) Sessions(id string) ([]proto.Session, bool) {
+	if id != "mac" {
+		return nil, false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return append([]proto.Session(nil), d.sessions[id]...), true
+}
+func (d *scale2400Devices) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	if !ok {
+		return dst, false
+	}
+	return append(dst, rows...), true
+}
+func (d *scale2400Devices) SessionsWhere(id string, keep func(*proto.Session) bool) ([]proto.Session, bool) {
+	if id != "mac" {
+		return nil, false
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	var out []proto.Session
+	for i := range d.sessions[id] {
+		if keep(&d.sessions[id][i]) {
+			out = append(out, d.sessions[id][i])
+		}
+	}
+	return out, true
+}
+func (d *scale2400Devices) Session(id, sid string) (proto.Session, bool) {
+	rows, ok := d.Sessions(id)
+	return sessionIn(rows, ok, sid)
+}
+
+func newScale2400Service(tb testing.TB) (*assistant.Service, *scale2400Store, *scale2400Devices) {
 	tb.Helper()
+	ctx := context.Background()
 	now := time.Now().UTC()
 	st := newScale2400Store(104, 2308, now)
-	hub := newFakeHub()
-	devs := newFleetDevs()
-	devs.add("mac", "Mac")
-	devs.setSessions("mac", []proto.Session{{
+	// Enable collaboration_roles feature so projectionPipelines exercises TodoRolePipelines as in production.
+	on := true
+	var cfg assistant.Settings
+	cfg.Features.Try("collaboration_roles", &on)
+	_ = st.PutSetting(ctx, "assistant", cfg)
+	_ = st.PutSetting(ctx, db.ModulesSettingKey, assistant.ModuleSwitch{Enabled: []string{w.TaskWorkspaceModule}})
+
+	devs := newScale2400Devices(now)
+	initial := []proto.Session{{
 		SessionID:  "run_linked",
 		Title:      "Linked worker",
 		State:      proto.StateWorking,
@@ -402,38 +636,22 @@ func newScale2400Service(tb testing.TB) (*Service, *scale2400Store, *fleetDevs) 
 		StateSince: now.Add(-time.Minute),
 		UpdatedAt:  now,
 		Activity:   "running tests",
-	}})
-	s := New(Options{Hub: hub, Store: func() Store { return st }, Devices: devs, Logf: func(string, ...any) {}})
-	// Enable collaboration_roles feature so projectionPipelines exercises TodoRolePipelines as in production.
-	on := true
-	var cfg Settings
-	cfg.Features.Try("collaboration_roles", &on)
-	_ = st.PutSetting(context.Background(), settingsKey, cfg)
-	if err := s.ensureTodosLoaded(context.Background()); err != nil {
-		tb.Fatal(err)
-	}
-	if !s.todos.window.Enabled() {
-		tb.Fatal("expected todo window to be enabled")
-	}
-	return s, st, devs
-}
+	}}
+	devs.setSessions("mac", initial)
 
-func doBenchReq(s *Service, target, inm string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodGet, target, nil)
-	req.Header.Set(RoleHeader, "full")
-	if inm != "" {
-		req.Header.Set("If-None-Match", inm)
-	}
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, req)
-	return w
-}
+	svc := newService(assistant.Options{
+		Hub:        cardsNode{},
+		Store:      func() assistant.Store { return st },
+		Devices:    devs,
+		ModulesOff: assistant.ReadModuleSwitch(ctx, st, func(string, ...any) {}),
+		Logf:       func(string, ...any) {},
+	})
+	tb.Cleanup(svc.Close)
 
-func BenchmarkScale2400_Tasks304_Steady(b *testing.B) {
-	s, st, _ := newScale2400Service(b)
-	cold := doBenchReq(s, "/api/v1/tasks", "")
+	// Load todos and seed RunTracker with the initial working session before benchmarks/tests start.
+	cold := doScaleReq(svc, "/api/v1/tasks", "")
 	if cold.Code != http.StatusOK {
-		b.Fatalf("cold = %d %s", cold.Code, cold.Body)
+		tb.Fatalf("initial /api/v1/tasks = %d %s", cold.Code, cold.Body)
 	}
 	var list struct {
 		Counts struct {
@@ -442,17 +660,39 @@ func BenchmarkScale2400_Tasks304_Steady(b *testing.B) {
 		} `json:"counts"`
 	}
 	if err := json.Unmarshal(cold.Body.Bytes(), &list); err != nil {
-		b.Fatal(err)
+		tb.Fatal(err)
 	}
 	if list.Counts.Open != 104 || list.Counts.Closed != 2308 {
-		b.Fatalf("counts = %+v, want open=104 closed=2308", list.Counts)
+		tb.Fatalf("counts = %+v, want open=104 closed=2308", list.Counts)
+	}
+	svc.SessionsChanged(ctx, w.DeviceSessions{MachineID: "mac", Sessions: initial})
+	svc.ViewSettle()
+	return svc, st, devs
+}
+
+func doScaleReq(svc http.Handler, target, inm string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.Header.Set(w.RoleHeader, "full")
+	if inm != "" {
+		req.Header.Set("If-None-Match", inm)
+	}
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func BenchmarkScale2400_Tasks304_Steady(b *testing.B) {
+	svc, st, _ := newScale2400Service(b)
+	cold := doScaleReq(svc, "/api/v1/tasks", "")
+	if cold.Code != http.StatusOK {
+		b.Fatalf("cold = %d %s", cold.Code, cold.Body)
 	}
 	etag := cold.Header().Get("ETag")
 	st.resetCounts()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		res := doBenchReq(s, "/api/v1/tasks", etag)
+		res := doScaleReq(svc, "/api/v1/tasks", etag)
 		if res.Code != http.StatusNotModified {
 			b.Fatalf("status = %d, want 304", res.Code)
 		}
@@ -462,14 +702,14 @@ func BenchmarkScale2400_Tasks304_Steady(b *testing.B) {
 }
 
 // BenchmarkScale2400_Tasks304_DuringSettleWindow reproduces the production settle-window bug:
-// a linked run transitions (arming the 1s Settle window), one fresh GET /api/v1/tasks builds and
-// returns 200 with the new ETag, and subsequent conditional GETs arrive before Settle finishes.
+// a linked run transitions (arming the 1s Settle window via SessionsChanged), one fresh
+// GET /api/v1/tasks builds and returns 200 with the new ETag, and subsequent conditional GETs
+// arrive before Settle finishes.
 func BenchmarkScale2400_Tasks304_DuringSettleWindow(b *testing.B) {
-	s, st, devs := newScale2400Service(b)
-	if cold := doBenchReq(s, "/api/v1/tasks", ""); cold.Code != http.StatusOK {
+	svc, st, devs := newScale2400Service(b)
+	if cold := doScaleReq(svc, "/api/v1/tasks", ""); cold.Code != http.StatusOK {
 		b.Fatalf("cold = %d", cold.Code)
 	}
-	// Trigger a linked-run state change (working -> needs_you) without running ViewSettle yet.
 	now := time.Now().UTC()
 	asking := []proto.Session{{
 		SessionID:           "run_linked",
@@ -482,22 +722,18 @@ func BenchmarkScale2400_Tasks304_DuringSettleWindow(b *testing.B) {
 		UpdatedAt:           now,
 	}}
 	devs.setSessions("mac", asking)
-	s.viewBook.MarkMachine(s, "mac")
+	svc.SessionsChanged(context.Background(), w.DeviceSessions{MachineID: "mac", Sessions: asking})
 
-	// First GET builds fresh 200 with the updated needs_you state while Settle is still pending.
-	// Stop the settle timer after the build (whose Differ call re-arms it) so the benchmark measures
-	// conditional GETs strictly inside the settle window without the 1s timer firing mid-run.
-	fresh := doBenchReq(s, "/api/v1/tasks", "")
+	fresh := doScaleReq(svc, "/api/v1/tasks", "")
 	if fresh.Code != http.StatusOK {
 		b.Fatalf("fresh = %d", fresh.Code)
 	}
-	s.viewBook.Stop()
 	etag := fresh.Header().Get("ETag")
 	st.resetCounts()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		res := doBenchReq(s, "/api/v1/tasks", etag)
+		res := doScaleReq(svc, "/api/v1/tasks", etag)
 		if res.Code != http.StatusNotModified {
 			b.Fatalf("status = %d, want 304", res.Code)
 		}
@@ -510,8 +746,8 @@ func BenchmarkScale2400_Tasks304_DuringSettleWindow(b *testing.B) {
 // alongside continuous 200 list builds on /api/v1/todos (varying closed_limit so each 200 exercises a full
 // list.build without mutating task state), verifying 304 stays fast and non-blocking under concurrent load.
 func BenchmarkScale2400_Tasks304_ConcurrentWith200Build(b *testing.B) {
-	s, _, _ := newScale2400Service(b)
-	cold := doBenchReq(s, "/api/v1/tasks", "")
+	svc, _, _ := newScale2400Service(b)
+	cold := doScaleReq(svc, "/api/v1/tasks", "")
 	if cold.Code != http.StatusOK {
 		b.Fatalf("cold = %d", cold.Code)
 	}
@@ -525,9 +761,7 @@ func BenchmarkScale2400_Tasks304_ConcurrentWith200Build(b *testing.B) {
 			case <-stop:
 				return
 			default:
-				// Vary closed_limit across 50..99 to trigger continuous uncached /api/v1/todos 200 list builds
-				// concurrently with steady 304 conditional GETs on /api/v1/tasks.
-				res := doBenchReq(s, fmt.Sprintf("/api/v1/todos?closed_limit=%d", 50+(i%50)), "")
+				res := doScaleReq(svc, fmt.Sprintf("/api/v1/todos?closed_limit=%d", 50+(i%50)), "")
 				if res.Code != http.StatusOK {
 					return
 				}
@@ -538,7 +772,7 @@ func BenchmarkScale2400_Tasks304_ConcurrentWith200Build(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			res := doBenchReq(s, "/api/v1/tasks", etag)
+			res := doScaleReq(svc, "/api/v1/tasks", etag)
 			if res.Code != http.StatusNotModified {
 				b.Errorf("status = %d, want 304", res.Code)
 				return
@@ -551,19 +785,16 @@ func BenchmarkScale2400_Tasks304_ConcurrentWith200Build(b *testing.B) {
 }
 
 func BenchmarkScale2400_Tasks200_Build(b *testing.B) {
-	s, st, _ := newScale2400Service(b)
-	// Warm once so steady-state caches (if any) are populated, then bump open-todo write seq each op.
-	if cold := doBenchReq(s, "/api/v1/tasks", ""); cold.Code != http.StatusOK {
+	svc, st, _ := newScale2400Service(b)
+	if cold := doScaleReq(svc, "/api/v1/tasks", ""); cold.Code != http.StatusOK {
 		b.Fatalf("warm = %d", cold.Code)
 	}
 	st.resetCounts()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		// Simulate an open todo edit invalidating the Projection cache and bumping todo_list_seq.
 		st.seq.Add(1)
-		s.revision.Changed()
-		res := doBenchReq(s, "/api/v1/tasks", "")
+		res := doScaleReq(svc, "/api/v1/tasks", "")
 		if res.Code != http.StatusOK {
 			b.Fatalf("status = %d", res.Code)
 		}
@@ -573,8 +804,8 @@ func BenchmarkScale2400_Tasks200_Build(b *testing.B) {
 }
 
 func BenchmarkScale2400_Todos200_BoundedListBuild(b *testing.B) {
-	s, st, _ := newScale2400Service(b)
-	if cold := doBenchReq(s, "/api/v1/todos?closed_limit=50", ""); cold.Code != http.StatusOK {
+	svc, st, _ := newScale2400Service(b)
+	if cold := doScaleReq(svc, "/api/v1/todos?closed_limit=50", ""); cold.Code != http.StatusOK {
 		b.Fatalf("warm = %d", cold.Code)
 	}
 	st.resetCounts()
@@ -582,8 +813,7 @@ func BenchmarkScale2400_Todos200_BoundedListBuild(b *testing.B) {
 	b.ResetTimer()
 	for range b.N {
 		st.seq.Add(1)
-		s.revision.Changed()
-		res := doBenchReq(s, "/api/v1/todos?closed_limit=50", "")
+		res := doScaleReq(svc, "/api/v1/todos?closed_limit=50", "")
 		if res.Code != http.StatusOK {
 			b.Fatalf("status = %d", res.Code)
 		}
@@ -593,19 +823,22 @@ func BenchmarkScale2400_Todos200_BoundedListBuild(b *testing.B) {
 }
 
 func BenchmarkScale2400_WorkspaceBoard200_Build(b *testing.B) {
-	s, st, _ := newScale2400Service(b)
-	port := briefTodoPort{s: s}
-	if _, err := port.WorkspaceBoard(context.Background(), modapi.WorkspaceBoardQuery{}); err != nil {
-		b.Fatal(err)
+	if !slices.ContainsFunc(kernel.Builtin(), func(m modapi.Module) bool { return m.Info().ID == w.TaskWorkspaceModule }) {
+		b.Skip("task-workspace module is not compiled into this build")
+	}
+	svc, st, _ := newScale2400Service(b)
+	target := modapi.TaskWorkspacePath + "/board"
+	if cold := doScaleReq(svc, target, ""); cold.Code != http.StatusOK {
+		b.Fatalf("warm board = %d %s", cold.Code, cold.Body)
 	}
 	st.resetCounts()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		st.seq.Add(1)
-		s.revision.Changed()
-		if _, err := port.WorkspaceBoard(context.Background(), modapi.WorkspaceBoardQuery{}); err != nil {
-			b.Fatal(err)
+		res := doScaleReq(svc, target, "")
+		if res.Code != http.StatusOK {
+			b.Fatalf("board status = %d %s", res.Code, res.Body)
 		}
 	}
 	b.StopTimer()

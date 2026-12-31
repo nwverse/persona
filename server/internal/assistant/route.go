@@ -268,7 +268,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 		s.ensureTodosLoaded, s.isLeader,
 		func() []tododir.ClaimCandidate {
 			all := s.treeTodos()
-			owners := s.directionLeaderOwners(all)
+			owners := s.directionOwners(all, true)
 			out := make([]tododir.ClaimCandidate, 0, len(all))
 			for _, item := range all {
 				t := item.Todo

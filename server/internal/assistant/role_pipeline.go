@@ -95,33 +95,23 @@ func (s *Service) projectionPipelines(ctx context.Context, list []listedTodo) (m
 	if err != nil {
 		return nil, err
 	}
-	var absent []string
-	for _, id := range missing {
-		if fresh[id] == nil {
-			absent = append(absent, id)
-		}
-	}
-	if len(absent) > 0 {
-		s.rolePipelines.MarkAbsent(pipeGen, absent)
-	}
-	for id, p := range fresh {
-		// A late read may describe the previous owner of a deleted and reused ID.
-		s.todos.mu.RLock()
-		resident := gen == s.todos.gen.Load() && s.todos.todos[id] != nil
-		if resident {
-			host.SetCached(id, p)
-		}
-		s.todos.mu.RUnlock()
-		if !resident {
-			s.rolePipelines.SetColdCached(pipeGen, id, p)
-		}
-		loaded[id] = p
-		if current := host.Cached(id); current != nil {
-			host.ScheduleTimeout(ctx, id, current)
-			// Expired seats can settle synchronously.
-			loaded[id] = host.Cached(id)
-		}
-	}
+	s.rolePipelines.MergeFetched(pipeGen, missing, fresh, loaded,
+		func(id string, p *assistantwire.RolePipeline) bool {
+			s.todos.mu.RLock()
+			resident := gen == s.todos.gen.Load() && s.todos.todos[id] != nil
+			if resident {
+				host.SetCached(id, p)
+			}
+			s.todos.mu.RUnlock()
+			return resident
+		},
+		func(id string, _ *assistantwire.RolePipeline) *assistantwire.RolePipeline {
+			if current := host.Cached(id); current != nil {
+				host.ScheduleTimeout(ctx, id, current)
+				return host.Cached(id)
+			}
+			return nil
+		})
 	return loaded, ctx.Err()
 }
 
