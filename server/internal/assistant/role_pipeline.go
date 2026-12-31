@@ -438,7 +438,7 @@ func (s *Service) startRoleWorker(ctx context.Context, t Todo, stage assistantwi
 			carried, noteMem = cd, nm
 			return bg
 		},
-		func(p string) string { return s.withTodoAgentNotes(ctx, m, resolved.Workdir, t.ID, planTask, p) },
+		func(p string) string { return s.withTodoAgentNotes(ctx, m, resolved.Workdir, t.ID, planTask, nil, p) },
 	)
 	params := rolepipeline.WorkerParams(resolved, tp.Tier.Readonly, func() dispatchcap.TaskLauncher { return s.models().StartAgentForResolved(ctx, resolved) }, key)
 	rolepipeline.ApplyWorkerExtras(params, &resolved, prompt, localTabName(title), proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)), tp.Tier.Orchestrator)

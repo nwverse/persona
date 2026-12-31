@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -81,8 +82,8 @@ func TestCallReconcileModeChangeUpdatesController(t *testing.T) {
 	if st := call.Snapshot(); st.Mode != skydive.ModeEmergencyStop {
 		t.Fatalf("state after stop = %+v", st)
 	}
-	call.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhaseRunning})
-	if st := call.Snapshot(); st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning {
+	call.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhaseRunning, Generation: 1})
+	if st := call.Snapshot(); st.Mode != skydive.ModeCopilot || st.Phase != skydive.PhaseRunning || st.Generation != 1 {
 		t.Fatalf("state after reset = %+v", st)
 	}
 }
@@ -135,5 +136,136 @@ func TestCallSetModeEmergencyStopAndStoppedReconcileClearVideo(t *testing.T) {
 	}
 	if _, ok := call.PopVideo(); ok {
 		t.Fatal("latched call drained a queued frame")
+	}
+}
+
+func TestCallReconcileKeepsLatchesAgainstStaleSnapshots(t *testing.T) {
+	var kinds []skydive.InterruptKind
+	limits := skydive.VideoLimits{MaxWidth: 100, MaxHeight: 100, MaxBytes: 64, MaxFPS: 1000, MinFPS: 1, Queue: 4}
+	call := NewCall(callTestCaps(), true, skydive.ModeAutopilot, 5, 2, limits, func(kind skydive.InterruptKind) {
+		kinds = append(kinds, kind)
+	})
+	call.EmergencyStop("local stop")
+	kinds = nil
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 5, ApprovalRevision: 2})
+	if st := call.Snapshot(); st.Mode != skydive.ModeEmergencyStop || st.Phase != skydive.PhaseStopped || !st.Revoked {
+		t.Fatalf("stale running snapshot cleared local stop latch: %+v", st)
+	}
+	if len(kinds) != 0 {
+		t.Fatalf("stale running snapshot fired hooks: %v", kinds)
+	}
+
+	preempt := NewCall(callTestCaps(), true, skydive.ModeAutopilot, 5, 2, limits, func(kind skydive.InterruptKind) {
+		kinds = append(kinds, kind)
+	})
+	preempt.HumanPreempted(9)
+	kinds = nil
+	// Stale running snapshots at the same generation or a lower human epoch never clear the preemption latch.
+	for _, st := range []skydive.State{
+		{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 5, ApprovalRevision: 2, Generation: 0, HumanEpoch: 9},
+		{Mode: skydive.ModeCopilot, Phase: skydive.PhaseRunning, Generation: 1, HumanEpoch: 8},
+	} {
+		preempt.Reconcile(st)
+		if got := preempt.Snapshot(); got.Mode != skydive.ModeCopilot || got.Phase != skydive.PhasePaused || !got.HumanPreempted || got.HumanEpoch != 9 {
+			t.Fatalf("stale snapshot %+v cleared latch: %+v", st, got)
+		}
+		if len(kinds) != 0 {
+			t.Fatalf("stale snapshot %+v fired hooks: %v", st, kinds)
+		}
+	}
+	// An authoritative owner reset at a strictly newer generation clears the latch and raises the local floors.
+	preempt.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhaseRunning, Generation: 2, HumanEpoch: 9})
+	if got := preempt.Snapshot(); got.Mode != skydive.ModeCopilot || got.Phase != skydive.PhaseRunning || got.HumanPreempted || got.Revoked ||
+		got.Generation != 2 || got.HumanEpoch != 9 {
+		t.Fatalf("owner reset state = %+v", got)
+	}
+	// A delayed snapshot at or below the reset generation cannot re-trigger a reset or upgrade the mode.
+	preempt.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 6, ApprovalRevision: 3, Generation: 1, HumanEpoch: 9})
+	if got := preempt.Snapshot(); got.Mode != skydive.ModeCopilot || got.Phase != skydive.PhaseRunning || got.Generation != 2 || got.LeaseEpoch != 0 {
+		t.Fatalf("delayed pre-reset snapshot changed state: %+v", got)
+	}
+	// A stale preemption with a lower human epoch than the local floor is ignored.
+	preempt.Reconcile(skydive.State{Mode: skydive.ModeCopilot, Phase: skydive.PhasePaused, HumanPreempted: true, HumanEpoch: 8})
+	if got := preempt.Snapshot(); got.Mode != skydive.ModeCopilot || got.Phase != skydive.PhaseRunning || got.HumanPreempted {
+		t.Fatalf("stale preemption snapshot changed state: %+v", got)
+	}
+}
+
+func TestCallReconcileResetAppliesNewerAutopilotLease(t *testing.T) {
+	var kinds []skydive.InterruptKind
+	call := NewCall(callTestCaps(), false, skydive.ModeAutopilot, 5, 2, skydive.VideoLimits{}, func(kind skydive.InterruptKind) {
+		kinds = append(kinds, kind)
+	})
+	call.EmergencyStop("local stop")
+	kinds = nil
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 6, ApprovalRevision: 3, Generation: 1, HumanEpoch: 0})
+	st := call.Snapshot()
+	if st.Mode != skydive.ModeAutopilot || st.Phase != skydive.PhaseRunning || st.LeaseEpoch != 6 || st.ApprovalRevision != 3 || st.Generation != 1 {
+		t.Fatalf("reset into autopilot state = %+v", st)
+	}
+	var se *skydive.Error
+	if err := call.AuthorizeBatch(5, 2); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("pre-reset lease authorized after reset: %v", err)
+	}
+	if err := call.AuthorizeBatch(6, 3); err != nil {
+		t.Fatalf("new lease after reset refused: %v", err)
+	}
+	if len(kinds) != 0 {
+		t.Fatalf("owner reset fired hooks: %v", kinds)
+	}
+}
+
+func TestCallReconcileUnchangedAutopilotRenewsLeaseAndApproval(t *testing.T) {
+	call := NewCall(callTestCaps(), false, skydive.ModeAutopilot, 5, 2, skydive.VideoLimits{}, nil)
+	if err := call.AuthorizeBatch(5, 2); err != nil {
+		t.Fatalf("initial lease refused: %v", err)
+	}
+	// Same lease epoch with a newer approval revision applies in-place.
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 5, ApprovalRevision: 3})
+	if st := call.Snapshot(); st.Mode != skydive.ModeAutopilot || st.LeaseEpoch != 5 || st.ApprovalRevision != 3 {
+		t.Fatalf("approval renewal state = %+v", st)
+	}
+	if err := call.AuthorizeBatch(5, 3); err != nil {
+		t.Fatalf("renewed approval refused: %v", err)
+	}
+	var se *skydive.Error
+	if err := call.AuthorizeBatch(5, 2); !errors.As(err, &se) || se.Code != skydive.CodeStaleApproval {
+		t.Fatalf("old approval still authorized: %v", err)
+	}
+	// A newer lease epoch applies and retires the old one.
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 6, ApprovalRevision: 2})
+	if st := call.Snapshot(); st.LeaseEpoch != 6 || st.ApprovalRevision != 2 {
+		t.Fatalf("lease renewal state = %+v", st)
+	}
+	if err := call.AuthorizeBatch(6, 2); err != nil {
+		t.Fatalf("renewed lease refused: %v", err)
+	}
+	if err := call.AuthorizeBatch(5, 3); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("old lease authorized after renewal: %v", err)
+	}
+	// Stale lower lease or approval snapshots never regress the active binding.
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 4, ApprovalRevision: 9})
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 6, ApprovalRevision: 1})
+	if st := call.Snapshot(); st.LeaseEpoch != 6 || st.ApprovalRevision != 2 {
+		t.Fatalf("stale bindings regressed state = %+v", st)
+	}
+	if err := call.AuthorizeBatch(6, 2); err != nil {
+		t.Fatalf("active binding after stale snapshots refused: %v", err)
+	}
+}
+
+func TestCallReconcileAdoptsNewerGenerationWithCurrentLease(t *testing.T) {
+	call := NewCall(callTestCaps(), false, skydive.ModeAutopilot, 5, 2, skydive.VideoLimits{}, nil)
+	call.Reconcile(skydive.State{Mode: skydive.ModeAutopilot, Phase: skydive.PhaseRunning, LeaseEpoch: 5, ApprovalRevision: 2, Generation: 3, HumanEpoch: 0})
+	st := call.Snapshot()
+	if st.Mode != skydive.ModeAutopilot || st.Phase != skydive.PhaseRunning || st.Generation != 3 || st.LeaseEpoch != 5 || st.ApprovalRevision != 2 {
+		t.Fatalf("fresh call adopting hub generation = %+v", st)
+	}
+	if err := call.AuthorizeBatch(5, 2); err != nil {
+		t.Fatalf("adopted active lease refused: %v", err)
+	}
+	var se *skydive.Error
+	if err := call.AuthorizeBatch(4, 2); !errors.As(err, &se) || se.Code != skydive.CodeStaleLease {
+		t.Fatalf("older lease authorized after adoption: %v", err)
 	}
 }

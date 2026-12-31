@@ -134,7 +134,7 @@ func (h *Manager) keepComputer(m *Machine, c proto.Computer, asked time.Time) bo
 	old := m.computer
 	m.computer, m.computerAt = &c, when
 	m.mu.Unlock()
-	h.observeSkydiveStatus(m.cfg.ID, old, &c)
+	h.skydive().ObserveComputerStatus(m.cfg.ID, old, &c)
 	return old == nil || !sameComputer(*old, c)
 }
 
@@ -838,19 +838,4 @@ func (h *Manager) skydiveCapableMachine(m *Machine) bool {
 		m.computerCapable(nodeproto.PersonaControlV1) &&
 		m.computerCapable(nodeproto.PersonaHIDArbiterV1) &&
 		m.computerCapable(nodeproto.PersonaBatchV1)
-}
-
-// observeSkydiveStatus propagates a native HID arbiter human-epoch advance from a fresh computer.status to the
-// Skydive state machine, so Autopilot downgrades even when no batch is in flight.
-func (h *Manager) observeSkydiveStatus(machine string, old, cur *proto.Computer) {
-	if cur == nil || cur.PersonaControl == nil {
-		return
-	}
-	var oldEpoch int64
-	if old != nil && old.PersonaControl != nil {
-		oldEpoch = old.PersonaControl.HumanEpoch
-	}
-	if cur.PersonaControl.HumanEpoch > oldEpoch {
-		_, _ = h.skydive().HumanPreempted(machine, cur.PersonaControl.HumanEpoch)
-	}
 }

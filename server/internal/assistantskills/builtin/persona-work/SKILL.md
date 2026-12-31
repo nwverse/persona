@@ -38,6 +38,7 @@ Call exposed tools directly. Use tool search by name to find deferred tools. If 
 `name` and `arguments` to `persona_tool_call` or `persona_call`, whichever is available. Signatures mark optional fields with `?`.
 
 - [Advanced task plans](references/task-plan.md) for splitting, continuing, linking or placing work.
+{{if .TaskWorkspace}}- [Direction OKR and metrics](references/okr.md) for lightweight objectives, progress notes and independent observations.{{end}}
 - [Delegating within a space](references/delegate.md) for Agents that report only to that space.
 - [To-dos and reminders](references/record.md) for recording or editing items and tracking concerns.
 - [Progress and follow-up](references/progress.md) for scope changes, retries and task records.

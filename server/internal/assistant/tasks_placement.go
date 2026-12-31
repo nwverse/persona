@@ -738,7 +738,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt += "\n\n" + framework // old nodes must receive every required rule
 		}
 	}
-	prompt = s.withTodoAgentNotes(ctx, m, t.Cwd, t.TodoID, t, prompt)
+	prompt = s.withTodoAgentNotes(ctx, m, t.Cwd, t.TodoID, t, nil, prompt)
 	basePrompt := prompt
 	var handed handedAttachments
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
