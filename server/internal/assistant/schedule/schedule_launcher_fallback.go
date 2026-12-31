@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -116,7 +117,7 @@ func isLauncherFallbackTurnFailure(sess proto.Session, sessionCode, textCode, te
 		}
 	}
 	effectiveCode := cmp.Or(sessionCode, textCode, rawCode)
-	if safetyrefusal.BlocksAutoRetry(sess, effectiveCode) || safetyrefusal.Text(text) || scheduledrun.IsLauncherFallbackDeniedText(text) {
+	if modelretry.AccountRestricted(text) || safetyrefusal.BlocksAutoRetry(sess, effectiveCode) || safetyrefusal.Text(text) || scheduledrun.IsLauncherFallbackDeniedText(text) {
 		return false
 	}
 	switch effectiveCode {

@@ -588,8 +588,15 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
     ['API Error: 429 {"type":"error","error":{"type":"account_suspended","message":"Suspended"}}', 429],
     ['API Error: 503 {"error":{"code":503,"status":"UNAVAILABLE","details":[{"reason":"CONSUMER_SUSPENDED"}]}}', 503],
     ['API Error: 429 {"error":{"code":"ACCOUNT-DISABLED"}} · Request id: req_12345678', 429],
+    ['API Error: ⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['API Error: ⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
+    ['RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}', 429],
+    ['UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}', 503],
   ] as const)("marks %s as non-transient account_restricted", (raw, expectedStatus) => {
-    for (const info of [parseAPIError(raw), parseRetryAPIError(raw.slice("API Error: ".length))]) {
+    const retryInput = raw.startsWith("API Error: ") ? raw.slice("API Error: ".length) : raw;
+    for (const info of [parseAPIError(raw), parseRetryAPIError(retryInput)]) {
       expect(info).not.toBeNull();
       expect(info!.status).toBe(expectedStatus);
       expect(info!.code).toBe(ACCOUNT_RESTRICTED_CODE);
@@ -631,6 +638,12 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
     expect(retryable(temp503)).toBe(true);
     expect(temp503.code).toBeUndefined();
 
+    const cliTemp503 = parseAPIError("API Error: ⚠ UNAVAILABLE (code 503): temporarily unavailable")!;
+    expect(cliTemp503.status).toBe(503);
+    expect(cliTemp503.transient).toBe(true);
+    expect(retryable(cliTemp503)).toBe(true);
+    expect(cliTemp503.code).toBeUndefined();
+
     const authExpired = parseAPIError("API Error: 401 OAuth token has expired")!;
     expect(authExpired.code).toBe("auth_failed");
     expect(authExpired.transient).toBe(false);
@@ -643,6 +656,11 @@ describe("explicit account restrictions wrapped in 429 or 503 (#51866)", () => {
       "The fixture checked account_suspended and account_disabled.",
       'I read API Error: 429 {"error":{"type":"account_suspended"}} from the test log.',
       'grep: test.json:1: {"error":{"code":"account_disabled"}}',
+      'Status report: {"status":"ok","code":"account_disabled"}',
+      'Error handling: {"code":"account_disabled"}',
+      'Error: I ran grep {"error":{"code":"account_disabled"}}',
+      'INFO: {"status":"ok","code":"account_disabled"}',
+      '⚠ Careful: {"error":{"code":"account_disabled"}}',
       '{"status":"ok","code":"account_disabled"}',
       '{"note":"account_suspended"}',
     ]) {

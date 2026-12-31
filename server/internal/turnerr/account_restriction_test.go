@@ -33,6 +33,22 @@ func TestExplicitAccountRestrictionsWrappedIn429Or503(t *testing.T) {
 			name: "429_hyphenated_account_disabled_with_request_id",
 			text: `API Error: 429 {"error":{"code":"ACCOUNT-DISABLED"}} · Request id: req_12345678`,
 		},
+		{
+			name: "cli_resource_exhausted_429_account_suspended",
+			text: `⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}`,
+		},
+		{
+			name: "cli_unavailable_503_account_disabled",
+			text: `⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}`,
+		},
+		{
+			name: "api_error_cli_resource_exhausted_429_account_suspended",
+			text: `API Error: ⚠ RESOURCE_EXHAUSTED (code 429): {"error":{"type":"account_suspended"}}`,
+		},
+		{
+			name: "api_error_cli_unavailable_503_account_disabled",
+			text: `API Error: ⚠ UNAVAILABLE (code 503): {"error":{"code":"account_disabled"}}`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -177,6 +193,11 @@ func TestAccountRestrictionBoundariesAndNonRegressions(t *testing.T) {
 			"The test verified account_suspended and account_disabled handling.",
 			`I inspected the log line: API Error: 429 {"error":{"type":"account_suspended"}}`,
 			`grep: fixtures/err.json:1: {"error":{"code":"account_disabled"}}`,
+			`Status report: {"status":"ok","code":"account_disabled"}`,
+			`Error handling: {"code":"account_disabled"}`,
+			`Error: I ran grep {"error":{"code":"account_disabled"}}`,
+			`INFO: {"status":"ok","code":"account_disabled"}`,
+			`⚠ Careful: {"error":{"code":"account_disabled"}}`,
 			`{"status":"ok","code":"account_disabled"}`,
 			`{"note":"account_suspended"}`,
 		} {

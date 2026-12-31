@@ -1784,3 +1784,66 @@ func TestPreDeliveryTransientRetryHonorsRetryAfterAndClamps(t *testing.T) {
 		synctest.Wait()
 	})
 }
+
+func TestWatchScheduledBriefingSkipsRetryOnAccountRestricted503(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runCtx, cancel := context.WithCancel(context.Background())
+		defer func() { cancel(); synctest.Wait() }()
+		now := time.Now().UTC()
+		sess := proto.Session{
+			MachineID: "mac", SessionID: "chat-1", Assistant: true,
+			Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: now,
+		}
+		c, h, base := newTransientHarness(t, "briefing-job", runCtx, sess)
+		c.SetTurnPoll(time.Second)
+
+		task := Task{
+			ID: "briefing-job", Title: "Morning briefing", Prompt: "Summarize updates",
+			Repeat: RepeatDaily, Time: "08:00", Enabled: true, PreparedBriefing: true,
+			MachineID: "mac", SessionID: "chat-1", LastRun: now,
+		}
+		c.sched.Tasks = []Task{task}
+		run := ScheduleRun{
+			ID: "run_0", Kind: "routine", RefID: task.ID, Title: task.Title,
+			Due: now, At: now, Of: now, Status: RunOK, MachineID: "mac", SessionID: "chat-1",
+		}
+		c.sched.Runs = []ScheduleRun{run}
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.WatchScheduledRun(run, task, assistantwire.Device{ID: "mac", Name: "mac", Online: true})
+		}()
+		synctest.Wait()
+		<-time.After(2 * time.Second)
+		synctest.Wait()
+
+		const rawErr = `API Error: 503 {"error":{"code":"account_disabled"}}`
+		h.setItems(proto.Item{ID: "err-1", Role: "assistant", Kind: proto.KindText, Text: rawErr})
+		base.SetSessions("mac", proto.Session{
+			MachineID: "mac", SessionID: "chat-1", Assistant: true,
+			Status: proto.StatusDone, State: proto.StateIdle,
+			TurnError: rawErr, TurnErrorKind: proto.TurnErrorTransient,
+			UpdatedAt: time.Now().UTC(),
+		})
+		// Advance past RunRetryDelay (3m) so any fixed briefing replay would have fired.
+		<-time.After(RunRetryDelay + time.Minute)
+		synctest.Wait()
+
+		select {
+		case <-done:
+		default:
+			t.Fatal("WatchScheduledRun did not finish after account_disabled briefing failure")
+		}
+		if times, _ := h.sendRecords(); len(times) != 0 {
+			t.Fatalf("account_disabled briefing triggered %d automatic retries, want 0", len(times))
+		}
+		if len(c.sched.Runs) != 1 || c.sched.Runs[0].Status != RunFailed {
+			t.Fatalf("runs = %+v, want single failed run without replay", c.sched.Runs)
+		}
+		if c.sched.Tasks[0].DeterministicFails != 1 || c.sched.Tasks[0].FailureBackoffUntil.IsZero() {
+			t.Fatalf("task deterministic backoff not armed: fails=%d until=%v",
+				c.sched.Tasks[0].DeterministicFails, c.sched.Tasks[0].FailureBackoffUntil)
+		}
+	})
+}

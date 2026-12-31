@@ -67,22 +67,21 @@ const ACCOUNT_RESTRICTION_TOKENS = new Set([
   "consumer_suspended",
 ]);
 
-const API_ERROR_ENVELOPE_PREFIXES = [
-  "api error",
-  // i18n-ignore: hub notice prefix
-  "api 错误",
-  "http ",
-  "http/",
-  "status",
-  "error",
-  "upstream",
-  "gateway",
-  "request ",
-  "unexpected status",
-  "post ",
-  "get ",
-  "data:",
-];
+const NAMED_CLI_STATUS_PREFIX_RE = /^(?:⚠\uFE0F?\s+)?([A-Z][A-Z_]+)(?: \(code ([45]\d{2})\))?:\s*/;
+
+function isNamedCLIStatusPrefix(prefix: string): boolean {
+  const m = /^(?:(⚠\uFE0F?)\s+)?([A-Z][A-Z_]+)(?: \(code ([45]\d{2})\))?:$/.exec(prefix.trim());
+  if (!m) return false;
+  if (m[2].length < 2) return false;
+  return Boolean(m[1] || m[3]);
+}
+
+function isNamedCLIStatusError(text: string): boolean {
+  const t = text.trim();
+  const m = NAMED_CLI_STATUS_PREFIX_RE.exec(t);
+  if (!m || m[1].length < 2) return false;
+  return Boolean(t.startsWith("⚠") || m[2]);
+}
 
 function normalizeAccountRestrictionToken(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -97,12 +96,64 @@ function isAccountRestrictionToken(raw: unknown): boolean {
   return token !== null && ACCOUNT_RESTRICTION_TOKENS.has(token);
 }
 
+function startsWithHTTPStatusCode(s: string): boolean {
+  return /^[45]\d{2}(?:[^a-z0-9_]|$)/i.test(s);
+}
+
 function hasAPIErrorEnvelopePrefix(prefix: string): boolean {
   if (prefix.length > 200 || /[\r\n]/.test(prefix)) return false;
-  const p = prefix.replace(/^⚠\uFE0F?\s*/, "").trim().toLowerCase();
+  const trimmed = prefix.trim();
+  if (!trimmed) return true;
+  if (isNamedCLIStatusPrefix(trimmed)) return true;
+  const p = trimmed.replace(/^⚠\uFE0F?\s*/, "").trim();
   if (!p) return true;
-  if (API_ERROR_ENVELOPE_PREFIXES.some((m) => p.startsWith(m))) return true;
-  return /^[45]\d{2}(?:[^a-z0-9_]|$)/.test(p);
+  const low = p.toLowerCase();
+  if (low === "api error" || low.startsWith("api error:") || low.startsWith("api error ") || low.startsWith("api error\t")) return true;
+  // i18n-ignore: hub notice prefix
+  if (low === "api 错误" || low.startsWith("api 错误：") || low.startsWith("api 错误:") || low.startsWith("api 错误 ") || low.startsWith("api 错误\t")) return true;
+  if (low.startsWith("http ") || low.startsWith("http/") || low.startsWith("data:") || low.startsWith("post ") || low.startsWith("get ")) return true;
+  if (low.startsWith("unexpected status ") && startsWithHTTPStatusCode(p.slice("unexpected status ".length).trim())) return true;
+  if (low.startsWith("request rejected") || low.startsWith("request failed")) return true;
+  if (low.startsWith("status")) {
+    const rest = p.slice("status".length);
+    if (rest.startsWith(":") || rest.startsWith("=")) return true;
+    if (rest.startsWith(" ")) {
+      const after = rest.trim();
+      if (after.toLowerCase().startsWith("code") || startsWithHTTPStatusCode(after)) return true;
+    }
+    return false;
+  }
+  if (low.startsWith("error")) {
+    const rest = p.slice("error".length);
+    if (rest.startsWith(":")) {
+      const after = rest.slice(1).trim();
+      return after === "" || hasAPIErrorEnvelopePrefix(after);
+    }
+    if (rest.startsWith(" ")) return startsWithHTTPStatusCode(rest.trim());
+    return false;
+  }
+  for (const head of ["upstream", "gateway"] as const) {
+    if (low.startsWith(head)) {
+      const rest = p.slice(head.length);
+      if (rest.startsWith(":")) return true;
+      if (rest.startsWith(" ")) {
+        const after = rest.trim();
+        const afterLow = after.toLowerCase();
+        if (
+          startsWithHTTPStatusCode(after) ||
+          afterLow.startsWith("status") ||
+          afterLow.startsWith("error") ||
+          afterLow.startsWith("returned") ||
+          afterLow.startsWith("failed") ||
+          after.startsWith("(")
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+  }
+  return startsWithHTTPStatusCode(p);
 }
 
 function extractLeadingJSONObject(s: string, start: number): Record<string, unknown> | null {
@@ -353,8 +404,8 @@ export function safeguardsError(text?: string): boolean {
   return REFUSAL_MARKERS.some((m) => s.includes(m)) || (s.includes("can't help with this") && s.includes("start a new session to continue"));
 }
 
-function fixCode(s: string, status?: number): string | undefined {
-  if (accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
+function fixCode(s: string, status?: number, restricted?: boolean): string | undefined {
+  if (restricted ?? accountRestrictedError(s)) return ACCOUNT_RESTRICTED_CODE;
   if (safeguardsError(s)) return "safeguards";
   if ((status === 400 || s.includes("not representable")) && TOOL_SEARCH.some((m) => s.includes(m))) return "tool_search_unsupported";
   if (inlineMediaBudgetError(s)) return MEDIA_BUDGET_CODE;
@@ -425,17 +476,20 @@ export function parseAPIError(text?: string): APIErrorInfo | null {
   else if (isBareContextTooLongLine(t)) body = t;
   else if (inlineMediaBudgetError(t) && BARE_INLINE_MEDIA_BUDGET_PREFIX_RE.test(t)) body = t;
   else if (unrecoverableError(t) && t.toLowerCase().startsWith("this conversation was compacted natively by ")) body = t;
+  else if (isNamedCLIStatusError(t) && accountRestrictedError(t)) body = t;
   else return null;
   const status = extractStatus(body);
+  // Preserve outer API Error / named-CLI-status signal and original casing before lowercasing body.
+  const restricted = accountRestrictedError(t) || accountRestrictedError(body);
   const lower = body.toLowerCase();
-  const [reason, transient] = explain(lower, status);
+  const [reason, transient] = explain(lower, status, restricted);
   return {
     status,
     reason,
     transient,
     requestId: REQUEST_RE.exec(body)?.[1],
     session: SESSION_RE.exec(body)?.[1],
-    code: fixCode(lower, status),
+    code: fixCode(lower, status, restricted),
     raw: t,
   };
 }
@@ -457,9 +511,9 @@ export function parseRetryAPIError(text?: string): APIErrorInfo | null {
   return dropped ? { ...info, reason: t("lib-api-errors.connection_dropped"), transient: true, raw } : { ...info, raw };
 }
 
-function explain(s: string, status?: number): [string, boolean | undefined] {
+function explain(s: string, status?: number, restricted?: boolean): [string, boolean | undefined] {
   if (unrecoverableError(s)) return [t("lib-api-errors.conversation_invalid"), false];
-  if (accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
+  if (restricted ?? accountRestrictedError(s)) return [t("lib-api-errors.account_restricted"), false];
   if (agyQuotaLimit(s)) return [t("lib-usage-limit.short"), false];
   if (fixCode(s, status) === "safeguards") return [t("lib-api-errors.safeguards"), false];
   if (inlineMediaBudgetError(s)) return [t("lib-api-errors.media_budget_exceeded"), false];
