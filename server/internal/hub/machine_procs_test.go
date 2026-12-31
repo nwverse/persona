@@ -153,10 +153,10 @@ func newFailingProcHub(t *testing.T, rpcErr *rpc.Error) *Hub {
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = hubSide
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	return h
 }
 

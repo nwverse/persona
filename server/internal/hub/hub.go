@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/codexinventory"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/push"
@@ -95,8 +96,6 @@ type Hub struct {
 	assistantProfileSave assistantProfileSaveState
 	logger               *log.Logger
 	traffic              trafficLog // privacy-safe minute counters, flushed to the journal
-	machines             []*Machine
-	byID                 map[string]*Machine
 	// fs.watch: generation fences stale node writes, and forced replays survive machine-ID recreation.
 	fsWatchGenMu         sync.Mutex
 	fsWatchGen           map[string]uint64
@@ -109,14 +108,14 @@ type Hub struct {
 	store                Store        // nil in unit tests: nothing is persisted
 	lockTests            lockTestWake // wakes the lock test dispatcher when a test is scheduled (locktest.go)
 
-	terms terminals  // the terminal tab's live streams (terminal.go)
-	fulls fullRelays // the web's full herdr views (herdrclient.go)
-
-	devices      devicesState     // the manager's machines as it reports them (devices_link.go)
-	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
-	trust        machineTrust     // the computers waiting to be confirmed (machine_trust.go)
-	// machineAdd: one computer is added for a pairing code at a time (machines_add.go), so two get different ids.
-	machineAdd sync.Mutex
+	terms           terminals        // the terminal tab's live streams (terminal.go)
+	fulls           fullRelays       // the web's full herdr views (herdrclient.go)
+	backfillGate    readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
+	trust           machineTrust     // the computers waiting to be confirmed (machine_trust.go)
+	registryOnce    sync.Once
+	nodeRequests    nodeRequestState
+	machineRegistry *registry.Service[*Machine, *busConn]
+	sourceMoves     federation.SourceMoves
 	// linkSwitch: the switches of ssh computers to Persona Link under way (link_switch.go).
 	linkSwitch linkSwitches
 
@@ -136,8 +135,6 @@ type Hub struct {
 	// handoffRecorded: the refused approvals of hand-off cards recorded lately (secret_handoff.go).
 	handoffRecorded handoffRecorded
 
-	// machineEventsMu keeps machine-list snapshots in the order they are queued.
-	machineEventsMu sync.Mutex
 	// sessionsSent: each machine's last session list sent to the apps, as encoded (broadcastSessions).
 	sessionsMu   sync.Mutex
 	sessionsSent map[string][]sentSession
@@ -204,7 +201,6 @@ type Hub struct {
 	assistant assistantState
 	owners    ownerCache    // the default manager, kept a moment (ownership.go)
 	others    managerStates // the other managers' (manager_state.go)
-	moving    moves         // who carries what changing (ownership_moves.go)
 	// userLocale: the user's language, an i18n.Lang; langs: each device's language that decides it (locale.go)
 	userLocale atomic.Value
 	langs      userLangs
@@ -232,7 +228,6 @@ type Hub struct {
 	tunnel      federation.TunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
 	peerFed     *federation.Peer       // converged peer dial/link/pair/tunnel/auth core (hub/federation)
 	peerFedOnce sync.Once              // guards one-time federation component construction
-	fleet       fleet                  // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads sessioncache.HistoryReads
@@ -349,8 +344,8 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h := &Hub{
 		deployCtx: ctx,
 		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		slot: slot,
+		clients: map[*client]struct{}{},
+		slot:    slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
 	h.bus.stats = newBusStats(h.logf)
@@ -530,9 +525,7 @@ func (h *Hub) broadcastMachines() {
 	if h.pruneSessionListMachines() {
 		h.broadcastSessionListNotice()
 	}
-	h.machineEventsMu.Lock()
-	h.broadcast(proto.NewMachinesEvent(h.machineList()))
-	h.machineEventsMu.Unlock()
+	h.reg().PublishMachines(h)
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
 	h.devicesChanged()
@@ -544,7 +537,7 @@ func (h *Hub) sessionsChanged(m *Machine) {
 }
 
 func (h *Hub) machineName(id string) string {
-	if m := h.localMachine(id); m != nil {
+	if m := h.reg().MachineByID(id); m != nil {
 		return m.name()
 	}
 	return id

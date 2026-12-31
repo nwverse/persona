@@ -915,6 +915,7 @@ go server/internal/hub/machinecards core
 go server/internal/hub/machinecards/assignment core
 go server/internal/hub/machinecards/codexinventory core
 go server/internal/hub/machinecards/keptentry core
+go server/internal/hub/machinecards/registry core
 go server/internal/hub/machineremove core
 go server/internal/hub/peercount core
 go server/internal/hub/personas core

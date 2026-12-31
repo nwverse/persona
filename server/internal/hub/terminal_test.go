@@ -141,10 +141,10 @@ func newTermNode(t *testing.T) *termNode {
 	go func() { _ = hubSide.Serve(ctx, n2hR) }()
 	go func() { _ = nodeSide.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { cancel(); _ = h2nW.Close(); _ = n2hW.Close() })
-	h := &Hub{byID: map[string]*Machine{}, logger: log.New(io.Discard, "", 0)}
+	h := withHubRoster(&Hub{logger: log.New(io.Discard, "", 0)}, map[string]*Machine{}, nil)
 	m := newMachine(h, MachineConfig{ID: "m1", Name: "m1"})
 	m.peer = hubSide
-	h.byID["m1"] = m
+	h.reg().PutMachine("m1", m)
 	tn.hub, tn.where = h, m
 	return tn
 }
@@ -491,7 +491,7 @@ func TestTerminalSyncSameClientDifferentMachineIDTakeover(t *testing.T) {
 				c.setup(tn)
 			}
 			h, ctx := tn.hub, context.Background()
-			h.devices.absorbed = map[string]string{"alias": "m1"}
+			h.reg().SetAbsorbed(map[string]string{"alias": "m1"})
 
 			entered := make(chan struct{})
 			release := make(chan struct{})

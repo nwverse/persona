@@ -77,8 +77,7 @@ func TestAdminSharingOwnersSessionsAndSecurityBoundaries(t *testing.T) {
 		},
 	}
 	h.cfg.Machines = []MachineConfig{m.cfg}
-	h.machines = []*Machine{m}
-	h.byID[mid] = m
+	h.reg().SetRosterMachine(mid, m)
 
 	// Wire up a synthetic sharing-capable manager on the bus and count RPC calls to verify zero N+1.
 	hubIn, managerOut := io.Pipe()

@@ -44,8 +44,8 @@ func (h *Hub) archiveManagerHas(id, capability string) int {
 
 func (h *Hub) archiveManagers(ctx context.Context) []string {
 	ids := h.lists().Managers(ctx)
-	for _, m := range h.machinesNow() {
-		owner := h.machineOwner(m.cfg.ID)
+	for _, m := range h.reg().MachinesNow() {
+		owner := h.reg().MachineOwner(m.cfg.ID)
 		if !slices.Contains(ids, owner) {
 			ids = append(ids, owner)
 		}
@@ -130,15 +130,15 @@ func (h *Hub) forwardAgentArchives(w http.ResponseWriter, r *http.Request) {
 	}
 	mid := r.URL.Query().Get("machine_id")
 	if mid != "" {
-		if em := extensionManager(r); em != "" && h.machineOwner(mid) != em {
+		if em := extensionManager(r); em != "" && h.reg().MachineOwner(mid) != em {
 			writeErrCode(w, http.StatusForbidden, codeOtherManager, errOtherManager)
 			return
 		}
-		if h.localMachine(mid) == nil {
+		if h.reg().MachineByID(mid) == nil {
 			writeErr(w, http.StatusNotFound, i18n.Err("devices-api.unknown_machine"))
 			return
 		}
-		owner := h.machineOwner(mid)
+		owner := h.reg().MachineOwner(mid)
 		if !h.archiveManagerReady(w, owner) {
 			return
 		}
@@ -207,7 +207,7 @@ func (h *Hub) forwardArchiveList(w http.ResponseWriter, r *http.Request, owner s
 		if h.spacesHidden(r) && spaceSession(&row) {
 			continue
 		}
-		if h.machineOwner(row.MachineID) != owner {
+		if h.reg().MachineOwner(row.MachineID) != owner {
 			continue
 		}
 		row.Manager = owner

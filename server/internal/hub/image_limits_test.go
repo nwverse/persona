@@ -45,7 +45,7 @@ func TestMessagePicturesAreCountedNotWeighed(t *testing.T) {
 		}
 		return map[string]any{}, nil
 	})
-	m := h.localMachine("test-node")
+	m := h.reg().MachineByID("test-node")
 	m.mu.Lock()
 	m.sessions = []proto.Session{{SessionID: "s1", Status: proto.StatusIdle}}
 	m.mu.Unlock()

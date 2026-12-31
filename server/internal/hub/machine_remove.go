@@ -146,7 +146,7 @@ func (p revokePort) MemberTargets(id wireids.MachineID) []machineremove.MemberRe
 	byHub := map[wireids.HubID]machineremove.MemberRevokeTarget{}
 	self := p.hubID()
 	v := p.topologyView()
-	if m := p.localMachine(string(id)); m != nil {
+	if m := p.reg().MachineByID(string(id)); m != nil {
 		for _, pi := range p.pathInfos(m) {
 			if pi.Via == "hub" && pi.HubID != "" && pi.HubID != self {
 				hid := wireids.HubID(pi.HubID)
@@ -183,11 +183,11 @@ func (p removePort) Revoke(ctx context.Context, id string) (int, error) {
 	return p.revokeComputer(ctx, id)
 }
 func (p removePort) RemoveKept(ctx context.Context, id string) (bool, error) {
-	return p.removeKeptMachine(ctx, id)
+	return p.reg().RemoveKeptMachine(ctx, id)
 }
 func (p removePort) KeeperRefusal(err error) (int, string)    { return keeperErr(err) }
 func (p removePort) RemoveEntry(id string) (bool, error)      { return removeMachineEntry(p.cfg.dir, id) }
-func (p removePort) ClearKept(ctx context.Context, id string) { p.clearKept(ctx, id) }
+func (p removePort) ClearKept(ctx context.Context, id string) { p.reg().ClearKept(ctx, id) }
 func (p removePort) Gone(id string)                           { p.machineGone(id) }
 func (p removePort) Audit(ctx context.Context, id, actor string, detail json.RawMessage) {
 	p.machineAudit(ctx, id, "remove", actor, detail)
@@ -198,7 +198,7 @@ func (p removePort) Refuse(status int, code string, err error) error {
 	return refuseAdd(status, code, err)
 }
 func (p removePort) MemberPaths(id string) (string, []pathInfo) {
-	if m := p.localMachine(id); p.peerComponent().IsCenter() && m != nil && m.cfg.ID == id {
+	if m := p.reg().MachineByID(id); p.peerComponent().IsCenter() && m != nil && m.cfg.ID == id {
 		return p.hubID(), p.pathInfos(m)
 	}
 	return "", nil

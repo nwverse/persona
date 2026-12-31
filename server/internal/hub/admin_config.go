@@ -106,7 +106,7 @@ func (h *Hub) pendingRestart(l i18n.Lang) httpauth.RestartView {
 		return httpauth.MachinePresence{
 			KeptByManager: h.keptBy(id) != "",
 			Known: func() bool {
-				return h.knownEntry(id) != nil || h.machineByID(id) != nil
+				return h.knownEntry(id) != nil || h.reg().MachineByID(id) != nil
 			},
 		}
 	})

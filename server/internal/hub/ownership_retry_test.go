@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards/registry"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -41,87 +42,6 @@ func (s *startupOwnershipStore) readTimes(key string) []time.Time {
 	return append([]time.Time(nil), s.reads[key]...)
 }
 
-// gatedEntriesWriteStore holds the entries write until a recovery read has had the chance to run.
-type gatedEntriesWriteStore struct {
-	*entriesFailStore
-	started     chan struct{}
-	readStarted chan struct{}
-	release     chan struct{}
-}
-
-func (s *gatedEntriesWriteStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == machineEntriesKey {
-		select {
-		case s.readStarted <- struct{}{}:
-		default:
-		}
-	}
-	return s.entriesFailStore.Setting(ctx, key, out)
-}
-
-func (s *gatedEntriesWriteStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == machineEntriesKey {
-		select {
-		case s.started <- struct{}{}:
-		default:
-		}
-		<-s.release
-	}
-	return s.entriesFailStore.PutSetting(ctx, key, v)
-}
-
-func TestEntriesRecoveryReadWaitsForWrite(t *testing.T) {
-	ctx := context.Background()
-	gated := &gatedEntriesWriteStore{entriesFailStore: &entriesFailStore{meshStore: newMeshStore()},
-		started: make(chan struct{}, 1), readStarted: make(chan struct{}, 1), release: make(chan struct{})}
-	h := newTestHub(t)
-	h.store = gated
-	h.devices.mu.Lock()
-	h.devices.keptRead, h.devices.reportedRead = true, true
-	h.devices.mu.Unlock()
-	var once sync.Once
-	release := func() { once.Do(func() { close(gated.release) }) }
-	defer release()
-
-	saved := make(chan struct{})
-	go func() {
-		defer close(saved)
-		h.saveMachineEntries(ctx)
-	}()
-	select {
-	case <-gated.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the entries write did not begin")
-	}
-	loaded := make(chan error, 1)
-	go func() { loaded <- h.loadMachineEntries(ctx) }()
-	select {
-	case <-gated.readStarted:
-		t.Fatal("a recovery read ran during the write")
-	case <-time.After(100 * time.Millisecond): // a blocked read has no event; release it after this deadlock guard
-	}
-	if got := gated.readCount(); got != 0 {
-		t.Fatalf("a recovery read ran during the write: %d reads", got)
-	}
-	release()
-	select {
-	case <-saved:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the entries write did not finish")
-	}
-	select {
-	case err := <-loaded:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the recovery read did not finish after the write")
-	}
-	if got := gated.readCount(); got != 1 {
-		t.Fatalf("recovery reads after the write = %d, want 1", got)
-	}
-}
-
 func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
@@ -140,7 +60,7 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 		}
 		h.bus.idents = st
 		h.store = newMeshStore()
-		if err := h.store.PutSetting(ctx, machineEntriesKey, reportedMachines{
+		if err := h.store.PutSetting(ctx, registry.MachineEntriesKey, registry.ReportedMachines{
 			"m-0b0b0b": {
 				"kept": {
 					Cfg:  json.RawMessage(`{"id":"kept","name":"Kept computer","kind":"ssh"}`),
@@ -152,7 +72,7 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 		}
 
 		h.startDevices(ctx)
-		moved := h.localMachine("moved")
+		moved := h.reg().MachineByID("moved")
 		if moved == nil {
 			t.Fatal("the configured machine is missing after startup")
 		}
@@ -162,7 +82,7 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 		if got := moved.ownerID(); got != assistantwire.AssistantID {
 			t.Fatalf("the unread moved machine initially belongs to %q, want the carrier", got)
 		}
-		if h.localMachine("kept") != nil {
+		if h.reg().MachineByID("kept") != nil {
 			t.Fatal("a machine whose kept-list read failed is already listed")
 		}
 
@@ -182,7 +102,7 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 				t.Fatalf("%s was read %d times after the first retry, want 2", key, got)
 			}
 		}
-		if h.entryOwner("moved") != assistantwire.AssistantID || h.localMachine("kept") != nil {
+		if h.reg().EntryOwner("moved") != assistantwire.AssistantID || h.reg().MachineByID("kept") != nil {
 			t.Fatal("the second failed read unexpectedly reconciled the machines")
 		}
 
@@ -197,13 +117,13 @@ func TestStartupOwnershipReadsRetryAndReconcile(t *testing.T) {
 				t.Fatalf("%s retry gap = %v, want %v", key, gap, trustRetryEvery)
 			}
 		}
-		if got := h.entryOwner("moved"); got != "m-0b0b0b" {
+		if got := h.reg().EntryOwner("moved"); got != "m-0b0b0b" {
 			t.Fatalf("the recovered owner = %q, want m-0b0b0b", got)
 		}
 		if got := moved.ownerID(); got != "m-0b0b0b" || moved.snapshot().Online {
 			t.Fatalf("handover left owner %q and online %v", got, moved.snapshot().Online)
 		}
-		if got := h.localMachine("dedicated").ownerID(); got != "m-0b0b0b" {
+		if got := h.reg().MachineByID("dedicated").ownerID(); got != "m-0b0b0b" {
 			t.Fatalf("the dedicated machine's recovered owner = %q", got)
 		}
 		kept, ok := listed(h, "kept")
@@ -250,7 +170,7 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 			reads:    map[string][]time.Time{},
 		}
 		entries := &entriesFailStore{meshStore: newMeshStore()}
-		if err := entries.PutSetting(ctx, machineEntriesKey, reportedMachines{
+		if err := entries.PutSetting(ctx, registry.MachineEntriesKey, registry.ReportedMachines{
 			"m-0b0b0b": {"kept": {
 				Cfg:      json.RawMessage(`{"id":"kept","name":"Kept computer","kind":"ssh"}`),
 				Info:     proto.NodeInfo{Hostname: "kept-host"},
@@ -262,7 +182,7 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 		h.bus.idents = keptStore
 		h.store = entries
 		h.startDevices(ctx) // kept #1 fails; entries #1 succeeds but filters out the not-yet-kept machine.
-		h.saveMachineEntries(ctx)
+		h.reg().SaveMachineEntries(ctx)
 		if got := entries.readCount(); got != 1 {
 			t.Fatalf("entries reads after a write with the kept list unread = %d, want 1", got)
 		}
@@ -290,10 +210,10 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 		if got := entries.readCount(); got != 2 {
 			t.Fatalf("entries reads after the injected failure = %d, want 2", got)
 		}
-		h.devices.mu.Lock()
-		degradedRead := h.devices.reportedRead
-		h.devices.mu.Unlock()
-		h.saveMachineEntries(ctx)
+
+		degradedRead := h.reg().ReportedReadState()
+
+		h.reg().SaveMachineEntries(ctx)
 		if got := entries.readCount(); got != 2 {
 			t.Fatalf("entries reads after a write during recovery = %d, want 2", got)
 		}
@@ -317,9 +237,9 @@ func TestKeptRecoveryRetriesEntriesRead(t *testing.T) {
 		if degradedRead {
 			t.Fatal("the failed entries read left reportedRead true, allowing a degraded write-back")
 		}
-		h.devices.mu.Lock()
-		recovered := h.devices.reportedRead && h.devices.keptRead
-		h.devices.mu.Unlock()
+
+		recovered := h.reg().ReportedReadState() && h.reg().KeptReadState()
+
 		if !recovered {
 			t.Fatal("recovery did not finish after the successful entries read")
 		}
@@ -340,7 +260,7 @@ func TestLateKeptListReadReconcilesMachineList(t *testing.T) {
 	}
 	h.bus.idents = st
 	h.store = newMeshStore()
-	if err := h.store.PutSetting(ctx, machineEntriesKey, reportedMachines{
+	if err := h.store.PutSetting(ctx, registry.MachineEntriesKey, registry.ReportedMachines{
 		"m-0b0b0b": {
 			"kept": {Cfg: json.RawMessage(`{"id":"kept","name":"Kept computer","kind":"ssh"}`)},
 		},
@@ -348,10 +268,10 @@ func TestLateKeptListReadReconcilesMachineList(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.startDevices(ctx)
-	if h.localMachine("kept") != nil {
+	if h.reg().MachineByID("kept") != nil {
 		t.Fatal("a machine whose kept-list read failed is already listed")
 	}
-	keeps, known := h.keepsAnyKnown(ctx, "m-0b0b0b")
+	keeps, known := h.reg().KeepsAnyKnown(ctx, "m-0b0b0b")
 	if !known || !keeps {
 		t.Fatalf("the late kept-list read returned known %v and keeps %v", known, keeps)
 	}

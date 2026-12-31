@@ -90,7 +90,7 @@ func (h *Hub) uploadFile(w http.ResponseWriter, r *http.Request, m *Machine) {
 	// built-in's is named as ever (nothing), another's needs a node that knows it.
 	space := ""
 	if dest == proto.UploadDestHealth {
-		if space = identity.HealthDirName(h.machineOwner(m.cfg.ID)); space == identity.SpaceHealth {
+		if space = identity.HealthDirName(h.reg().MachineOwner(m.cfg.ID)); space == identity.SpaceHealth {
 			space = ""
 		} else if !m.hasCapability(nodeproto.HealthSpaces) {
 			writeCode(w, http.StatusConflict, proto.CodeNodeOutdated, i18n.T(h.requestLang(r), "hub-upload.outdated", i18n.Args{"name": m.name()}), nil)

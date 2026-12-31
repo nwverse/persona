@@ -217,7 +217,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			next := relay
 			relay = h.extensionControllable(func(w http.ResponseWriter, r *http.Request) {
 				if restrictedAgentData(r) {
-					if m := h.localMachine(r.PathValue("mid")); m != nil {
+					if m := h.reg().MachineByID(r.PathValue("mid")); m != nil {
 						if s, ok := m.session(r.PathValue("sid")); !ok || s.Archived {
 							writeErr(w, http.StatusNotFound, sessioncache.ErrDeleteUnknown)
 							return
@@ -417,8 +417,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		case assistantwire.DeviceDevicesList:
 			list := []assistantwire.Device{}
 			others := []string{} // ids the hub knows that are not listed: untrusted for now, or absorbed by another entry
-			for _, m := range h.machinesNow() {
-				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.machineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
+			for _, m := range h.reg().MachinesNow() {
+				if h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) || h.reg().MachineOwner(m.cfg.ID) != from { // none of these (machine_trust.go, ownership.go)
 					others = append(others, m.cfg.ID)
 					continue
 				}
@@ -436,12 +436,9 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
 					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})
 			}
-			d := &h.devices
-			d.mu.Lock()
-			for from := range d.absorbed {
+			for from := range h.reg().AbsorbedSnapshot() {
 				others = append(others, from)
 			}
-			d.mu.Unlock()
 			// complete: the list is every machine there is (from reported its own and the pending computers were
 			// read), so an id in neither it nor others was removed.
 			return json.Marshal(map[string]any{"devices": list, "phone_online": h.phoneClient() != nil,
@@ -458,7 +455,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return json.Marshal(map[string]any{"interactions": list})
 		}
 	}
-	m := h.localMachine(p.Device)
+	m := h.reg().MachineByID(p.Device)
 	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
 		return nil, rpc.NotSent(noDevice(p.Device))
 	}
@@ -470,7 +467,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 	}
 	switch p.Method {
 	case assistantwire.DeviceInteractionsList:
-		if h.machineOwner(m.cfg.ID) != from {
+		if h.reg().MachineOwner(m.cfg.ID) != from {
 			return nil, noDevice(p.Device)
 		}
 		list := []proto.Interaction{}
@@ -484,7 +481,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 		return json.Marshal(map[string]any{"interactions": list})
 	case assistantwire.DeviceSessionsList:
 		list := h.decorated(m)
-		if h.machineOwner(m.cfg.ID) != from { // moved while it was read
+		if h.reg().MachineOwner(m.cfg.ID) != from { // moved while it was read
 			return nil, noDevice(p.Device)
 		}
 		return json.Marshal(map[string]any{"sessions": list, "muted": h.mutedSessions(m.cfg.ID, list)})
@@ -496,7 +493,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			return nil, err
 		}
 		s, ok := m.session(a.SessionID)
-		if h.machineOwner(m.cfg.ID) != from { // moved while it was read
+		if h.reg().MachineOwner(m.cfg.ID) != from { // moved while it was read
 			return nil, noDevice(p.Device)
 		}
 		if ok {
@@ -567,7 +564,7 @@ func (l assistantLink) appCallFrom(ctx context.Context, from string, p assistant
 		MachineID string `json:"machine_id"`
 	}
 	_ = json.Unmarshal(p.Params, &named)
-	if named.MachineID != "" && h.machineOwner(named.MachineID) != from {
+	if named.MachineID != "" && h.reg().MachineOwner(named.MachineID) != from {
 		return nil, h.otherManagersMachine(named.MachineID, fmt.Sprintf("%s on machine %q: another manager's",
 			clip(p.Method, 64), clip(named.MachineID, 64)))
 	}
@@ -608,7 +605,7 @@ func (h *Hub) appTool(ctx context.Context, from, app string, params json.RawMess
 	var err error
 	switch app + " " + compat.Tool(a.Name) {
 	case assistantwire.AppSettings + " persona_settings":
-		m := h.localMachine(a.MachineID)
+		m := h.reg().MachineByID(a.MachineID)
 		if m == nil {
 			return nil, fmt.Errorf("%w %q", assistantwire.ErrNoDevice, a.MachineID)
 		}
@@ -836,7 +833,7 @@ func (h *Hub) assistantHelloFor(ctx context.Context, id string) assistantwire.He
 func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hello {
 	own := []string{}
 	for _, mid := range hello.Assistant.Machines {
-		if h.machineOwner(mid) == id {
+		if h.reg().MachineOwner(mid) == id {
 			own = append(own, mid)
 		}
 	}
@@ -844,7 +841,7 @@ func (h *Hub) placedFor(hello assistantwire.Hello, id string) assistantwire.Hell
 	hello.Assistant.WorkMachines = nil
 	if !slices.Contains(own, hello.Assistant.MachineID) {
 		hello.Assistant.MachineID = ""
-		for _, m := range h.machinesNow() {
+		for _, m := range h.reg().MachinesNow() {
 			if slices.Contains(own, m.cfg.ID) && (hello.Assistant.MachineID == "" || m.cfg.Kind == "local") {
 				hello.Assistant.MachineID = m.cfg.ID
 				if m.cfg.Kind == "local" {

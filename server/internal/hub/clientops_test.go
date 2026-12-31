@@ -134,7 +134,7 @@ func TestClientOps(t *testing.T) {
 	hAsst.store = &clientOpsStore{sharedStore: newMemStore(), ops: map[string]db.ClientOp{}, failClaim: errors.New("db timeout")}
 	var asstSends atomic.Int32
 	pipeNode(t, hAsst, "box", func(context.Context) error { asstSends.Add(1); return nil })
-	editSessions(hAsst.byID["box"], func([]proto.Session) []proto.Session { return []proto.Session{{SessionID: "s1", Assistant: true}} })
+	editSessions(hAsst.reg().MachineByID("box"), func([]proto.Session) []proto.Session { return []proto.Session{{SessionID: "s1", Assistant: true}} })
 	hAsst.bus.idents = &memIdents{}
 	helloAssistant(t, hAsst, serveTestBusHub(t, hAsst), func(_ context.Context, method string, raw json.RawMessage) (any, error) {
 		if method != assistantwire.MethodSendParams {
