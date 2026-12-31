@@ -231,3 +231,22 @@ func TestNativePageNavigationCapability19(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationPanelKeepsFileButNotFullPageLinks(t *testing.T) {
+	panel, _ := Slot("side_panel")
+	panel.Beside = true
+	for _, version := range []int{18, 19} {
+		view := decodeVersionedView(t, `{"sections":[{"items":[
+			{"type":"row","title":"File","action":{"id":"file","open":"persona://file/m1/%2Fwork%2Fnotes"}},
+			{"type":"row","title":"Entry","action":{"id":"entry","open":"persona://kb/docs/note"}},
+			{"type":"button","title":"Chat","action":{"id":"chat","open":"persona://open/persona/chat"}}
+		]}]}`)
+		if _, err := Fit(&view, panel, version); err != nil {
+			t.Fatal(err)
+		}
+		items := view.Sections[0].Items
+		if len(items) != 2 || items[0].Action == nil || items[0].Action.ID != "file" || items[1].Action != nil {
+			t.Fatalf("v%d: unexpected panel actions: %+v", version, items)
+		}
+	}
+}
