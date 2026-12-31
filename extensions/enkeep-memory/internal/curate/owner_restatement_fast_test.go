@@ -78,6 +78,9 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	}
 
 	appendOwnerLine("A later direct statement after the mark should be kept.")
+	st.Lock()
+	st.BeginTxn()
+	st.Unlock()
 	if n, err := c.RunFast(ctx); err != nil || n != 1 {
 		t.Fatalf("restatement RunFast n=%d err=%v", n, err)
 	}
@@ -90,6 +93,12 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	if got := eff.Entries[newID]; got == nil || !got.Live() || countOwnerReleaseFlags(got) != 1 {
 		t.Fatalf("overlay restatement=%+v", got)
 	}
+	st.Lock()
+	if err := st.CommitTxn(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
 	if _, err := c.TryDrainLiveDelta(); err != nil {
 		t.Fatalf("restatement drain: %v", err)
 	}
@@ -98,6 +107,9 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	}
 
 	appendOwnerLine("Another direct statement lands on the same requirement.")
+	st.Lock()
+	st.BeginTxn()
+	st.Unlock()
 	if n, err := c.RunFast(ctx); err != nil || n != 1 {
 		t.Fatalf("second RunFast n=%d err=%v", n, err)
 	}
@@ -109,6 +121,12 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	if got := eff.Entries[newID]; got == nil || !got.Live() {
 		t.Fatalf("second overlay missing R: %+v", got)
 	}
+	st.Lock()
+	if err := st.CommitTxn(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
 	if _, err := c.TryDrainLiveDelta(); err != nil {
 		t.Fatalf("second drain: %v", err)
 	}
