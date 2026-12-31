@@ -122,7 +122,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 				if pushed {
 					// Revalidate every named candidate immediately before the canonical merge and neighbor
 					// convergence; a conflict here still precedes every write.
-					fresh, _, conflict := e.admitItemWrite(&aligned, old, &it, source, false)
+					fresh, _, conflict := e.admitItemWrite(&aligned, old, &it, source, true)
 					if conflict != nil {
 						rejectItemWrite(&res, index, conflict)
 						continue
