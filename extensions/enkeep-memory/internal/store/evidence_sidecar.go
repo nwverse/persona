@@ -1599,6 +1599,34 @@ func (s *State) EntryEvidence(e *entry.Entry) []entry.Evidence {
 	return ev[:len(ev):len(ev)]
 }
 
+// EntryEvidenceStrict is EntryEvidence for fail-closed write paths: if e's full
+// evidence is lazily externalized and the sidecar read fails or the record is
+// missing, it returns an error instead of falling back to the single
+// representative row.
+func (s *State) EntryEvidenceStrict(e *entry.Entry) ([]entry.Evidence, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if s == nil || s.evLazy == nil {
+		return e.Evidence, nil
+	}
+	meta, lazy := entryIsLazy(e, s.evLazy)
+	if !lazy || meta.count <= len(e.Evidence) {
+		return e.Evidence, nil
+	}
+	if s.evSidecar == nil {
+		return nil, fmt.Errorf("evidence sidecar missing for lazy entry %s", e.ID)
+	}
+	ev, ok, err := s.evSidecar.lookup(e.ID)
+	if err != nil {
+		return nil, fmt.Errorf("evidence sidecar read %s: %w", e.ID, err)
+	}
+	if !ok || len(ev) == 0 {
+		return nil, fmt.Errorf("evidence sidecar missing record %s", e.ID)
+	}
+	return ev[:len(ev):len(ev)], nil
+}
+
 // ForEachEntryEvidence visits every entry matching filter (nil means all non-nil entries) with its
 // complete evidence slice. Under lazy evidence mode, externalized entries are streamed in a single
 // sequential pass without building a large in-memory map, keeping peak heap minimal. If sidecar
@@ -1782,6 +1810,23 @@ func (s *State) EntryBand0ExclusionReason(e *entry.Entry) string {
 // EntryPassesBand0SecondaryGate reports entry.PassesBand0SecondaryGate(e) in O(1) without touching disk.
 func (s *State) EntryPassesBand0SecondaryGate(e *entry.Entry) bool {
 	return s.EntryBand0ExclusionReason(e) == ""
+}
+
+// EntryIsCorrectionForCount preserves the pre-relaxation correction meaning
+// for violation counts, hard promotion and weekly reports. A fast_hot marker
+// only means "requirement pending disposition"; durable calm statements also
+// need direct self-correction evidence before they count as corrections.
+func (s *State) EntryIsCorrectionForCount(e *entry.Entry) bool {
+	if e == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(e.Type), "correction") {
+		return true
+	}
+	if entry.FastHotDay(e) == "" || s == nil {
+		return false
+	}
+	return s.EntryPassesBand0SecondaryGate(e) && s.EntryHasDirectSelfCorrection(e)
 }
 
 // EntryAllHistoryEvidence reports whether e has at least one evidence row and every row has Era == EraHistory,

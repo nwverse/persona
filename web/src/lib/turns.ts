@@ -8,13 +8,15 @@ import { splitInlineTrailer } from "./inline-mentions";
 import { t } from "../i18n";
 import { errorSignature, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, IMAGE_LIMIT_CODE, MEDIA_BUDGET_CODE, isRetryText, parseAPIError, parseRetryAPIError, type APIErrorInfo } from "./api-errors";
 import { compactionNotice, foldCompactions, isCompaction, isCompactionCommand, isStandaloneCompaction } from "./compaction";
-import { roundLocked, type RoundLocks } from "./background-fold";
+import { roundClass, roundLocked, type RoundClasses, type RoundLocks } from "./background-fold";
 import { engineSwitchOf, type EngineSwitch } from "./engine-switch";
 import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
 import {
   backgroundFoldCategory,
+  backgroundRoundTimelineClass,
+  CLASS_BACKGROUND_FOLD,
   backgroundNewsNotice,
   canHideBackgroundReplay,
   continuesOwnerTurn,
@@ -182,18 +184,36 @@ export interface Segment {
 
 type FoldEnd = { seq: number; id?: string };
 
-function blockPart(id?: string) {
+// Antigravity names the blocks of one planner step and emits them after its `#0` and before its prompt notice `#1`.
+const namedBand = 1_000_000;
+const namedBlocks: readonly (readonly [string, number])[] = [["viz", 1], ["tool", 2], ["media", 3]];
+
+/** A block's place within its line as [numbered block, named block]: numbered blocks keep their numeric order and the
+ *  named ones (`#thinking`, `#text`, `#viz<k>`, `#tool<k>`, `#media<k>`) follow block 0 in the server's emission order. */
+function blockPart(id?: string): readonly [number, number] {
   // A missing through_id covers the whole line.
-  if (!id) return Number.MAX_SAFE_INTEGER;
-  const part = id.split("#")[1];
+  if (!id) return [Number.MAX_SAFE_INTEGER, 0];
+  const hash = id.lastIndexOf("#");
+  if (hash < 0) return [0, 0];
+  const part = id.slice(hash + 1);
   // A duration closes the line after its numbered content blocks.
-  if (part === "turn_duration") return Number.MAX_SAFE_INTEGER;
+  if (part === "turn_duration") return [Number.MAX_SAFE_INTEGER, 0];
   const block = Number(part);
-  return Number.isFinite(block) ? block : 0;
+  if (part !== "" && Number.isFinite(block)) return [block, 0];
+  if (part === "thinking") return [0, 1];
+  if (part === "text") return [0, 2];
+  for (const [name, band] of namedBlocks) {
+    const index = part.startsWith(name) ? Number(part.slice(name.length)) : NaN;
+    if (part.length > name.length && Number.isInteger(index) && index >= 0) return [0, band * namedBand + Math.min(index, namedBand - 1)];
+  }
+  return [0, 0];
 }
 
 function blockOrder(a: FoldEnd, b: FoldEnd) {
-  return a.seq - b.seq || blockPart(a.id) - blockPart(b.id);
+  if (a.seq !== b.seq) return a.seq - b.seq;
+  const [aBlock, aNamed] = blockPart(a.id);
+  const [bBlock, bNamed] = blockPart(b.id);
+  return aBlock - bBlock || aNamed - bNamed;
 }
 
 /** Server-side cross-turn background fold placeholder (`proto.KindFold` with `scope: "background"`). */
@@ -1239,8 +1259,8 @@ function supervisionDisposition(
       if (strictDetach ? !strictInternalEscalate(result) : (!result || receiptOf(result)?.background !== true)) return "user";
       continue;
     }
-    if (!result || name !== "task_review" && name !== "supervision_finish") continue;
-    let receipt: { background?: boolean; visibility?: string } | undefined;
+    if (!result || name !== "task_review" && name !== "supervision_finish" && name !== "interaction_answer") continue;
+    let receipt: { background?: boolean; visibility?: string; noop?: boolean; downgraded?: boolean } | undefined;
     try { receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")); } catch { /* Legacy receipts carry no flags. */ }
     if (name === "task_review") {
       // A server clip marks large arguments with zz_persona_clipped while leaving stored.complete/full_size empty
@@ -1253,7 +1273,7 @@ function supervisionDisposition(
       if ((verdict === "parked" || verdict === "rework" || strictDetach) && taskReviewEscalatedToOwner(result)) return "user";
     } else {
       if (receipt?.visibility === "user") return "user";
-      silent ||= receipt?.visibility === "silent";
+      if (receipt?.noop !== true && receipt?.downgraded !== true) silent ||= receipt?.visibility === "silent";
     }
   }
   return silent ? "silent" : undefined;
@@ -1308,7 +1328,7 @@ function lastSilentFinishSeq(ordered: readonly Item[], results: ReadonlyMap<stri
     const use = useByResultId.get(it.id);
     if (use) {
       const { bareName } = readPersonaToolCall(use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(it.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.noop === true || receipt?.downgraded === true) return -1;
@@ -1367,7 +1387,7 @@ function hasCompletedSilentFinishLine(line: ChatLine): boolean {
       if (step.kind !== "tool") continue;
       if (!step.result || step.result.is_error) return false;
       const { bareName } = readPersonaToolCall(step.use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.visibility === "user" || receipt?.noop === true || receipt?.downgraded === true) return false;
@@ -1664,6 +1684,13 @@ export interface ChatLinesOptions {
   /** Rounds the hub locked outside every background group (`timeline_entries`). An older hub and several reads have none,
    *  so a failure never depends on them (roundFailed). */
   roundLocks?: RoundLocks;
+  /** Authoritative movable timeline classes from the hub (`timeline_entries`). Used before local class heuristics
+   *  when `foldClasses` is supplied. */
+  roundClasses?: RoundClasses;
+  /** Adopted unified-timeline classes set to position="inside". When supplied, client-side round folding is limited
+   *  strictly to these classes (an empty set keeps every round on the timeline) and never falls back to legacy
+   *  supervision hiding for unselected classes. Undefined keeps the legacy background-fold rules. */
+  foldClasses?: ReadonlySet<string>;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -1720,7 +1747,8 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
         const { bareName, input } = readPersonaToolCall(step.use);
         // An in-flight silent supervision finish still owns the turn (no empty-response fallback yet). This is the
         // origin/main behavior for every turn.
-        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent";
+        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent" ||
+          bareName === "interaction_answer" && input?.finish_silent === true;
         // The successful silent review-tool completion exemption is limited to routed internal card-review turns so a
         // normal user question that only calls a review tool keeps its original No-response/Retry outcome. An explicit
         // no-op supervision_finish receipt records no disposition, so it must not take the exemption either.
@@ -1774,11 +1802,14 @@ function absorbedOwnerSegment(out: ChatLine[], strictDetach = false, unansweredO
 }
 
 function projectTurnDisplay(opts: ChatLinesOptions) {
-  const background = opts.background === true;
+  const hasTimelinePolicy = opts.foldClasses !== undefined;
+  const background = hasTimelinePolicy ? opts.foldClasses!.size > 0 : opts.background === true;
   const fullLog = opts.fullLog === true;
   // Full-caliber background folding (lib/main-chat-fold.ts, #7711): the main chat with the hub push-grading
-  // switch on folds every category that module names.
-  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  // switch on folds every category that module names. An adopted timeline policy replaces the legacy switches.
+  const mainFullFold = hasTimelinePolicy
+    ? opts.main === true && background
+    : foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
   // Direction (leader) conversations fold routine automated rounds by default with the leader-focused
   // classification; there is no longer a legacy/focused/full mode switch.
   const directionFold = background && opts.main !== true;
@@ -1906,7 +1937,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const roundCut = round.lines.some((line) => line.kind === "apiError" || line.kind === "segment" && line.seg.cut);
     // An absorbed round's final reply is the owner's answer, and in non-detach full-fold a running live tail stays fail-visible until settled.
     // A formal reply is for the owner whoever started the round, so its end never takes the reply away (#38608).
-    const answersOwner = locked || (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
+    let answersOwner = locked || (!detachMain && round.live && fullFold) || (round.absorbed && !round.live && roundAnswered) ||
       !detachMain && !round.live && hasVisibleFormalReply(round.ordered, roundResults, roundAmbiguous);
     const needsAttention = (attentionReply !== undefined && round.ordered.some((i) => i.id === attentionReply)) ||
       (detachMain && opts.latestReplyNeedsAttention === true && (round.latest === true || Boolean(tailItem && round.ordered.some((i) => i.id === tailItem.id))));
@@ -1940,15 +1971,26 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
       if (fold) {
-        out.push({
-          kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
-          foldCategory: fold, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
-        });
-        round = undefined;
-        return;
+        const effectiveClass = opts.foldClasses
+          ? (roundClass(round.ordered, opts.roundClasses) ?? backgroundRoundTimelineClass(
+            { items: round.ordered, source: round.source, results: roundResults },
+            fold,
+            leaderFold ? { leaderFocused: true } : undefined,
+          ))
+          : undefined;
+        if (!opts.foldClasses || (effectiveClass !== undefined && opts.foldClasses.has(effectiveClass))) {
+          const foldCategory = effectiveClass ? (CLASS_BACKGROUND_FOLD[effectiveClass] ?? fold) : fold;
+          out.push({
+            kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
+            foldCategory, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
+          });
+          round = undefined;
+          return;
+        }
       }
     }
     if (detachMain) disposition = "user";
+    if (opts.foldClasses !== undefined) answersOwner = true;
     // The `foldRoutineRelayReplies` token is the stable identity of this visibility gate in the
     // Core UI host guard. The user-facing switch was retired into the default background fold in
     // #35466; ChatView no longer passes it, and the projector defaults it to the converged behavior.

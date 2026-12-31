@@ -142,6 +142,9 @@ func (b *Book) RouteReview(ix proto.Interaction, r Review, now time.Time) (proto
 		until = now.Add(min(r.hold, left/2))
 	}
 	route := cardroute.Internal(r.todo, r.home, r.reviewer, until, now)
+	if r.bounded {
+		route.MarkBounded()
+	}
 	if r.unattended {
 		route.MarkUnattended()
 	}
@@ -209,9 +212,15 @@ type routeMove struct {
 type RouteMove = routeMove
 
 type ownerCheck struct {
-	Ix     proto.Interaction
-	Todo   string
-	parked bool
+	Ix        proto.Interaction
+	Todo      string
+	parked    bool
+	card      *Card
+	route     *cardroute.Route
+	at        string
+	step      int
+	held      time.Time
+	reminders int
 }
 
 // OwnerCheck is a card past its last rung that may be the owner's alone: KeepParked keeps it when it is not.
@@ -219,7 +228,7 @@ type OwnerCheck = ownerCheck
 
 type overdue struct {
 	Up, Remind, Chain   []RouteMove
-	Check               []OwnerCheck
+	Check, Exhausted    []OwnerCheck
 	ToUser, Unreachable map[string][]string // by task, the cards no conversation can take
 	Rehand, Shown       []proto.Interaction // to find another reviewer for; back in the app without a push
 }
@@ -275,7 +284,14 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 		r.BecomeStandalone(now) // nobody can review it: its hold ends here, below, without a push
 	}
 	if until := r.StandaloneUntil(); !until.IsZero() {
-		if !now.Before(until) && now.Before(c.ix.ExpiresAt) {
+		at, machine := r.At(), r.MachineAt()
+		published, hasPublished := states[[2]string{machine, at}]
+		busy := hasPublished && published == stateWorking
+		if busy && !dead(at) && now.Sub(r.Held()) < h.busy && now.Before(c.ix.ExpiresAt) &&
+			r.PauseStandalone(now, h.busy, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety) {
+			return
+		}
+		if r.StandaloneDue(now, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety, busy) && now.Before(c.ix.ExpiresAt) {
 			out.Shown = append(out.Shown, c.unrouteLocked())
 		}
 		return
@@ -322,6 +338,11 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 	case r.Parked():
 		if r.NoteParkedReminder(now, h.reminders) {
 			out.Remind = append(out.Remind, RouteMove{Ix: c.ix, Todo: r.Todo(), To: r.At(), Step: r.Reminders()})
+		} else if cardpolicy.MayBeRuleUserWorkCard(c.ix) {
+			out.Exhausted = append(out.Exhausted, OwnerCheck{
+				Ix: c.ix, Todo: r.Todo(), parked: true,
+				card: c, route: r, at: r.At(), step: r.Step(), held: r.Held(), reminders: r.Reminders(),
+			})
 		}
 	default: // past its last rung: back to the task's supervisor, not the user, and kept there
 		r.ParkAtSupervisor(now)

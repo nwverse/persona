@@ -112,9 +112,17 @@ type indexedContent struct {
 }
 
 const (
-	indexedContentMax    = 4096
-	indexedContentKeyMax = 256
+	indexedContentMax      = 4096
+	indexedContentKeyMax   = 4096
+	indexedContentMaxBytes = 8 << 20
 )
+
+type pendingContent struct {
+	name      string
+	digest    [sha256.Size]byte
+	digestSet bool
+	keys      []uint64
+}
 
 func (ix *searchIndex) cachedContent(name string) (indexedContent, bool) {
 	c, ok := ix.content[name]
@@ -125,18 +133,43 @@ func (ix *searchIndex) rememberContent(name string, digest [sha256.Size]byte, di
 	if ix.content == nil {
 		ix.content = map[string]indexedContent{}
 	}
-	if _, exists := ix.content[name]; !exists && len(ix.content) >= indexedContentMax {
-		for old := range ix.content { // random map-order eviction (this cache is not an LRU); keep entries recent enough
-			delete(ix.content, old)
-			break
-		}
-	}
 	var retained []uint64
 	if len(keys) <= indexedContentKeyMax {
 		retained = make([]uint64, len(keys))
 		copy(retained, keys)
 	}
+	entryBytes := int64(len(retained)) * 8
+	if prev, exists := ix.content[name]; exists {
+		ix.contentBytes += entryBytes - int64(len(prev.keys))*8
+		ix.content[name] = indexedContent{digest: digest, digestSet: digestSet, keys: retained}
+		for len(ix.content) > 1 && ix.contentBytes > indexedContentMaxBytes && len(ix.contentOrder) > 0 {
+			old := ix.contentOrder[0]
+			ix.contentOrder = ix.contentOrder[1:]
+			if old == name {
+				ix.contentOrder = append(ix.contentOrder, old)
+				continue
+			}
+			if p, ok := ix.content[old]; ok {
+				ix.contentBytes -= int64(len(p.keys)) * 8
+				delete(ix.content, old)
+			}
+		}
+		return
+	}
+	for len(ix.contentOrder) > 0 && (len(ix.content) >= indexedContentMax || ix.contentBytes+entryBytes > indexedContentMaxBytes) {
+		old := ix.contentOrder[0]
+		ix.contentOrder = ix.contentOrder[1:]
+		if p, ok := ix.content[old]; ok {
+			ix.contentBytes -= int64(len(p.keys)) * 8
+			delete(ix.content, old)
+		}
+	}
+	if len(ix.contentOrder) == 0 {
+		ix.contentOrder = nil
+	}
 	ix.content[name] = indexedContent{digest: digest, digestSet: digestSet, keys: retained}
+	ix.contentOrder = append(ix.contentOrder, name)
+	ix.contentBytes += entryBytes
 }
 
 // openTime is statFile of an open file: of that file, whatever its path names by now.
@@ -188,11 +221,6 @@ func (e *Engine) UpdateSearchIndex(ctx context.Context) (SearchIndexStats, error
 	defer ix.update.Unlock()
 	u := &indexUpdate{epoch: ix.purgeEpoch.Load(), e: e, ix: ix, dir: e.Store.searchDir(), start: time.Now(), workers: max(1, min(4, runtime.GOMAXPROCS(0)/2))}
 	err := u.run(ctx)
-	if err != nil {
-		// Some batches may not have been published; their remembered digests/keys must not make a later run skip
-		// reading and replacing the old entry.
-		ix.content = nil
-	}
 	u.stats.Took = time.Since(u.start)
 	if err != nil && damaged(err) && u.snap != nil {
 		// A part of the index did not check out while it was merged: the next update starts it again, if it is
@@ -497,7 +525,7 @@ func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, sta
 			continue // gone since the walk
 		}
 		u.stats.Files++
-		r, inSeg := snap.where[d.rel]
+		r, inSeg := snap.where.lookup(d.rel)
 		if inSeg {
 			u.seen[r.seg].set(r.id)
 		}
@@ -530,6 +558,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	}
 	bulk := len(todo)+len(u.snap.log) > indexSizes.logFiles
 	var batch []builtDoc
+	var pending []pendingContent
 	keys := 0
 	if bulk {
 		// The log's files go into the first segment: an entry left in the log would come before the newer one a
@@ -541,13 +570,26 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			}
 		}
 	}
+	commitPending := func() {
+		for i := range pending {
+			p := &pending[i]
+			u.ix.rememberContent(p.name, p.digest, p.digestSet, p.keys)
+		}
+		pending = nil
+	}
 	flush := func() error {
 		if len(batch) == 0 {
+			pending = nil
 			return nil
 		}
 		err := u.addSegment(batch, bulk)
 		batch, keys = nil, 0
-		return err
+		if err != nil {
+			pending = nil
+			return err
+		}
+		commitPending()
+		return nil
 	}
 	chunk := indexSizes.readChunk
 	docs := make([]*builtDoc, chunk)
@@ -582,7 +624,7 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			previous, known := u.ix.cachedContent(d.rel)
 			var digest [sha256.Size]byte
 			digestSet := false
-			_, inSeg := u.snap.where[d.rel]
+			_, inSeg := u.snap.where.lookup(d.rel)
 			_, inLog := u.snap.log[d.rel]
 			if known && previous.keys != nil {
 				digest = sha256.Sum256(textBytes)
@@ -614,7 +656,12 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 			} else {
 				u.stats.Read++
 			}
-			u.ix.rememberContent(d.name, digests[i], digestSets[i], d.keys)
+			pending = append(pending, pendingContent{
+				name:      d.name,
+				digest:    digests[i],
+				digestSet: digestSets[i],
+				keys:      d.keys,
+			})
 			if bulk && (keys >= indexSizes.batchKeys || len(batch) >= indexSizes.batchFiles) {
 				if err := flush(); err != nil {
 					return err
@@ -625,7 +672,11 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	if bulk {
 		return flush()
 	}
-	return u.appendLog(batch)
+	if err := u.appendLog(batch); err != nil {
+		return err
+	}
+	commitPending()
+	return nil
 }
 
 // Check under recFilesMu in both phases. A metadata-only replacement
@@ -827,7 +878,7 @@ func (u *indexUpdate) maintain(ctx context.Context, purge bool) error {
 			alive += u.alive[i].count()
 		}
 	}
-	for name, r := range snap.where {
+	for name, r := range snap.where.entries {
 		if u.seen[r.seg] != nil && !u.seen[r.seg].has(r.id) && snap.log[name] == nil {
 			gone++
 		}

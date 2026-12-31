@@ -36,6 +36,26 @@ type RawEntry struct {
 	// and session class. Optional and omitempty: archive rows written before E2
 	// have no block and decode with a nil pointer; replay only needs Key/Chat/Day/Text.
 	Provenance *schema.Provenance `json:"provenance,omitempty"`
+	// LineWho stores the privacy-filtered per-line speaker attribution map
+	// (line N -> "self" | "person:<id>") verified at extraction time so zero-model
+	// replay verifies fact evidence speakers identically without blindly trusting
+	// model-returned speaker strings. Optional and omitempty so legacy archive
+	// lines decode with nil and round-trip byte-for-byte unchanged.
+	LineWho map[int]string `json:"line_who,omitempty"`
+	// LineSpeaker stores the privacy-filtered actual input speaker label per line
+	// number so zero-model replay restores the verified speaker label rather than
+	// falling back to a model-claimed speaker string.
+	LineSpeaker map[int]string `json:"line_speaker,omitempty"`
+	// InputMeta snapshots the deduplicated chat/owner/known/who metadata tokens
+	// actually sent to the model in this extraction so policy-change replays can
+	// evaluate newly added privacy keywords or blocked senders against the exact
+	// extraction-time metadata even after a chat/person/project is renamed or
+	// removed. Optional and omitempty so legacy archive lines stay byte-identical.
+	InputMeta []string `json:"input_meta,omitempty"`
+	// VerifiedQuotes stores non-sensitive SHA-256 hex digests of (line, normalized
+	// quote) pairs verified against LineBody during live extraction so zero-model
+	// replay can confirm quote-to-line verification without storing raw line bodies.
+	VerifiedQuotes []string `json:"verified_quotes,omitempty"`
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.
@@ -55,6 +75,12 @@ func NewMonthlyRawArchive(historyRoot string) (*MonthlyRawArchive, error) {
 		return nil, err
 	}
 	return &MonthlyRawArchive{dir: dir}, nil
+}
+
+// NewMonthlyRawArchiveReadOnly roots a read-only archive handle under
+// <historyRoot>/raw without creating directories on disk.
+func NewMonthlyRawArchiveReadOnly(historyRoot string) *MonthlyRawArchive {
+	return &MonthlyRawArchive{dir: filepath.Join(historyRoot, "raw")}
 }
 
 // Dir returns the archive directory.

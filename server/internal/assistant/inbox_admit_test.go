@@ -571,7 +571,7 @@ func TestInboxAdmissionReadsMemoryOncePerRound(t *testing.T) {
 		s.inbox.ReadSource("lark", "Synthetic Lark")
 		s.inbox.EndRound()
 		before, calls := r.Reads, len(model.asked())
-		s.admit(t.Context(), batch, items)
+		s.admit(t.Context(), batch, s.inbox.inboxRefs(items))
 		if got := r.Reads - before; got != want {
 			t.Errorf("round %d: got %d pool reads, want %d", round, got, want)
 		}

@@ -34,8 +34,7 @@ func TestBackgroundTasksChangedNotifiesSessionsSoon(t *testing.T) {
 // background Claude process; otherwise the manager sees the turn end and no running child work (#29846).
 func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 	n, home := testNode(t)
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const id = "aaaaaaaa-0000-0000-0000-000000000020"
 	cwd := filepath.Join(home, ".persona", "tracks", "example-space")
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
@@ -49,7 +48,7 @@ func TestAssistantSessionsIncludeNativeSubagents(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeSubagent(t, dir, "a1", `{"agentType":"general-purpose","description":"scan documents","requestShape":"background","finished":false}`, time.Minute)
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude", Cwd: cwd, LastActive: time.Now()})
 	if _, _, err := n.recordBackgroundTasksChanged(p, json.RawMessage(`[{"task_id":"agent-1","task_type":"local_agent","description":"scan documents"}]`)); err != nil {
 		t.Fatal(err)

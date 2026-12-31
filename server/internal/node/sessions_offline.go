@@ -25,17 +25,8 @@ var offlineCache struct {
 	scanDur time.Duration // wall cost of the last full refresh, drives offlineRefreshTTL
 	home    string        // whose scan it is: another node's (tests run many in one process) scans its own
 	list    []proto.Session
-	// parents: the desktop app's side sessions and the sessions that started them, read with the scan
-	// (claudeDesktopIndex.Parents, linkSideSessions); replaced whole, never changed in place.
-	parents map[string]string
-	// origins: the folders the desktop app's sessions were started in (claudeDesktopIndex.Origins, placeClaudeDesktop),
-	// read and replaced the same way.
-	origins map[string]string
-	// folds: the transcripts the desktop app's sessions went on from (foldDesktopEarlier, #14394), read and replaced
-	// the same way.
-	folds desktopFolds
-	// archived: transcripts whose Claude Desktop entries are all archived, read and replaced the same way.
-	archived map[string]bool
+	// desktop: what the desktop app's index said of the list, read with the scan and replaced whole.
+	desktop claudedesktop.Listing
 }
 
 // appendOffline appends to dst the recent transcripts without a live agent, straight into the caller's list (sessionList's);
@@ -46,21 +37,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	if time.Since(offlineCache.at) > sessionexec.OfflineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
 		started := time.Now()
 		offlineCache.list = n.scanOffline()
-		desktop := claudedesktop.ReadIndex(n.home) // its files were just read: unchanged ones are not parsed again
-		offlineCache.parents, offlineCache.origins = desktop.Parents, desktop.Origins
-		offlineCache.folds = desktopFolds{earlier: desktop.Earlier, before: desktop.Before}
-		archived := map[string]bool{}
-		for id, visible := range desktop.Visible {
-			if !visible {
-				archived[id] = true
-			}
-		}
-		for id := range desktop.Earlier {
-			if _, has := desktop.Visible[id]; !has && claudedesktop.WentOn(desktop.Earlier[id], nil) {
-				archived[id] = true
-			}
-		}
-		offlineCache.archived = archived
+		offlineCache.desktop = claudedesktop.ReadIndex(n.home).Listing() // its files were just read: unchanged ones are not parsed again
 		offlineCache.scanDur = time.Since(started)
 		offlineCache.at, offlineCache.home = time.Now(), n.offlineCacheKey()
 	}
@@ -85,78 +62,35 @@ func (n *Node) setKept(ids []string) bool {
 			m[id] = true
 		}
 	}
-	n.mu.Lock()
-	changed := n.kept == nil || !maps.Equal(n.kept, m)
-	n.kept = m
+	changed := n.listPolicy.ReplaceKeep(m)
 	rh := n.runtimeHost
-	n.mu.Unlock()
 	forgetOfflineScan()
 	if changed && rh != nil {
-		rh.setKeepSessions(n.keptSessionList())
+		rh.setKeepSessions(n.listPolicy.KeepSessionIDs())
 	}
 	return changed
 }
 
 // keptSessionList returns a deterministic, bounded slice of the node's kept session IDs.
-func (n *Node) keptSessionList() []string {
-	n.mu.Lock()
-	if len(n.kept) == 0 {
-		n.mu.Unlock()
-		return nil
-	}
-	out := make([]string, 0, len(n.kept))
-	for id := range n.kept {
-		out = append(out, id)
-	}
-	n.mu.Unlock()
-	slices.Sort(out)
-	if len(out) > maxRuntimeKeepSessions {
-		out = out[:maxRuntimeKeepSessions]
-	}
-	return out
-}
-
-// offlineDesktop is what the last offline scan of this node's home read of the desktop app's index: the side sessions'
-// parents and the sessions' start folders (offlineCache.parents, .Origins); nil when another home's scan is cached.
-func (n *Node) offlineDesktop() (parents, origins map[string]string) {
+// offlineDesktop is what the last offline scan of this node's home read of the desktop app's index; nothing when another
+// home's scan is cached.
+func (n *Node) offlineDesktop() claudedesktop.Listing {
 	offlineCache.Lock()
 	defer offlineCache.Unlock()
 	if offlineCache.home != n.offlineCacheKey() {
-		return nil, nil
+		return claudedesktop.Listing{}
 	}
-	return offlineCache.parents, offlineCache.origins
+	return offlineCache.desktop
 }
 
-// offlineFolds is what the last offline scan of this node's home read of the transcripts the desktop app's sessions
-// went on from (offlineCache.folds); none when another home's scan is cached.
-func (n *Node) offlineFolds() desktopFolds {
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
-	if offlineCache.home != n.offlineCacheKey() {
-		return desktopFolds{}
-	}
-	return offlineCache.folds
-}
-
-// offlineDesktopArchived reports whether the last offline scan of this node's home found transcript id archived
-// in Claude Desktop.
-func (n *Node) offlineDesktopArchived(id string) bool {
-	if id == "" {
-		return false
-	}
-	offlineCache.Lock()
-	defer offlineCache.Unlock()
-	if offlineCache.home != n.offlineCacheKey() {
-		return false
-	}
-	return offlineCache.archived[id]
-}
+// offlineDesktopArchived reports whether that scan found transcript id archived in Claude Desktop.
+func (n *Node) offlineDesktopArchived(id string) bool { return n.offlineDesktop().Archived(id) }
 
 // alwaysListed are the sessions the offline scan lists whatever the desktop app's index says of them: the kept ones
 // (the main conversation) and "Branch to New Chat"'s copies (fork.go).
 func (n *Node) alwaysListed() map[string]bool {
 	out := map[string]bool{}
-	for id := range n.keptSessions() {
+	for id := range n.listPolicy.KeepSnapshot() {
 		out[id] = true
 	}
 	n.mu.Lock()
@@ -172,12 +106,6 @@ func forgetOfflineScan() {
 	offlineCache.Lock()
 	offlineCache.at = time.Time{}
 	offlineCache.Unlock()
-}
-
-func (n *Node) keptSessions() map[string]bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.kept
 }
 
 func (n *Node) scanOffline() []proto.Session {
@@ -204,7 +132,7 @@ func (n *Node) scanOffline() []proto.Session {
 		count int
 	}
 	var cands []cand
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	n.mu.Lock()
 	forked := maps.Clone(n.forked) // "Branch to New Chat"'s copies (fork.go)
 	n.mu.Unlock()
@@ -231,7 +159,7 @@ func (n *Node) scanOffline() []proto.Session {
 		inDesktop := desktop.Listed(id)
 		age := time.Since(st.ModTime())
 		if !inDesktop && (age > sessionexec.SpaceOfflineWindow ||
-			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.ownsLaunch(id)))) {
+			(st.Size() < 2048 && !forked[id] && (!ownedOnly || !n.state.OwnsLaunch(id)))) {
 			continue
 		}
 		// Whether p is this node's own assistant conversation, another platform's run (agentfilters.go) or a
@@ -266,8 +194,8 @@ func (n *Node) scanOffline() []proto.Session {
 		}
 		var stateCwd string
 		if n.state != nil {
-			if state, ok := n.state.get(id); ok {
-				stateCwd = state.Cwd
+			if state, ok := n.state.Get(id); ok {
+				stateCwd = state.Cwd()
 			}
 		}
 		switch sessionexec.OfflineBucket(age, stateCwd, assistantSpace, base) {
@@ -311,7 +239,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if !keep[id] && !forked[id] && desktop.Hidden(id, shown) {
 			continue // an archived session of the desktop app, or a transcript its session went on from
 		}
-		owned := ownedOnly && n.state.ownsLaunch(id)
+		owned := ownedOnly && n.state.OwnsLaunch(id)
 		if counted[c.count] >= limit[c.count] && (!owned || ownedCounted[c.count] >= limit[c.count]) {
 			continue
 		}
@@ -323,7 +251,7 @@ func (n *Node) scanOffline() []proto.Session {
 		if !ok {
 			continue
 		}
-		n.setPath(id, c.path)
+		n.localTranscripts.Paths().SetNow(id, c.path)
 		s := proto.Session{
 			SessionID: id, Title: title, Cwd: cwd, Status: proto.StatusOffline, Model: n.shownModel(id, m.model),
 			Agent: "claude", AgentSurface: m.surface,
@@ -357,8 +285,8 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 	if n.state == nil || n.codices == nil {
 		return nil
 	}
-	cwds := n.state.codexAssistantCwds()
-	keep := n.keptSessions()
+	cwds := n.state.CodexAssistantCwds()
+	keep := n.listPolicy.KeepSnapshot()
 	type cand struct {
 		id, path, cwd string
 		st            os.FileInfo
@@ -368,7 +296,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *listRound) []
 		if seen[id] {
 			continue
 		}
-		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: stored}, pass.codexFacts())
+		cwd := n.resolvedCodexAssistantDir(id, stored, pass.codexFacts())
 		if cwd == "" {
 			continue
 		}
@@ -441,8 +369,8 @@ func (n *Node) assistantHome(id, cwd string) string {
 	if n.state == nil {
 		return cwd
 	}
-	if st, ok := n.state.get(id); ok && (identity.IsAssistantDir(st.Cwd) || identity.InSpace(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
-		return st.Cwd
+	if st, ok := n.state.Get(id); ok && (identity.IsAssistantDir(st.Cwd()) || identity.InSpace(st.Cwd())) && !n.unlistedAssistantDir(st.Cwd()) {
+		return st.Cwd()
 	}
 	return cwd
 }

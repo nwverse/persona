@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,10 +27,10 @@ func TestOrdinaryClaudeSkillsCatalogAndSend(t *testing.T) {
 	a, _ := n.agent(sidA)
 	a.Cwd = cwd
 	seedLiveAgent(n, sidA, a)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
 	transcript := filepath.Join(profile, "projects", "-example", sidA+".jsonl")
 	writeFile(t, transcript, `{"type":"user","message":{"content":"Example"}}`+"\n")
-	n.paths[sidA] = transcript
+	n.localTranscripts.Paths().SetNow(sidA, transcript)
 	file := filepath.Join(profile, "skills", "review", "SKILL.md")
 	writeFile(t, file, "---\nname: review\ndescription: Inspect boundaries\n---\n!`never-run`\n")
 	owner := "agents:helper"
@@ -39,7 +40,7 @@ func TestOrdinaryClaudeSkillsCatalogAndSend(t *testing.T) {
 	}
 	text := `<persona-context kind="skill" ref="` + catalog.Skills[0].ID + `">review</persona-context>` + "\nCheck this"
 	seedLiveAgent(n, sidB, host.Agent{Agent: "claude", Cwd: cwd, PaneID: a.PaneID})
-	n.state.put(sidB, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
+	recordtest.Put(n.state, sidB, recordtest.Row{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
 	for _, change := range []string{"manager", "machine", "session", "cwd", "profile", "launcher", "switch", "offline"} {
 		otherOwner, otherID := owner, sidA
 		machine := n.machineID
@@ -51,9 +52,9 @@ func TestOrdinaryClaudeSkillsCatalogAndSend(t *testing.T) {
 		case "machine":
 			n.machineID = "other-computer"
 		case "launcher":
-			n.state.put(sidA, sessionState{Launcher: "unknown-launcher", Cwd: cwd, ConfigDir: profile})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "unknown-launcher", Cwd: cwd, ConfigDir: profile})
 		case "switch":
-			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: profile, PendingSwitch: &proto.PendingSwitch{Launcher: "other"}})
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, ConfigDir: profile, PendingSwitch: &proto.PendingSwitch{Launcher: "other"}})
 		case "offline":
 			deleteLiveAgent(n, sidA)
 		case "cwd":
@@ -64,8 +65,8 @@ func TestOrdinaryClaudeSkillsCatalogAndSend(t *testing.T) {
 			otherProfile := t.TempDir()
 			otherTranscript := filepath.Join(otherProfile, "projects", "-example", sidA+".jsonl")
 			writeFile(t, otherTranscript, `{"type":"user","message":{"content":"Another profile"}}`+"\n")
-			n.paths[sidA] = otherTranscript
-			n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: otherProfile})
+			n.localTranscripts.Paths().SetNow(sidA, otherTranscript)
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, ConfigDir: otherProfile})
 		}
 		other, err := n.sessionSkillCatalog(context.Background(), otherOwner, otherID)
 		if err == nil {
@@ -75,8 +76,8 @@ func TestOrdinaryClaudeSkillsCatalogAndSend(t *testing.T) {
 		}
 		seedLiveAgent(n, sidA, a)
 		n.machineID = machine
-		n.paths[sidA] = transcript
-		n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
+		n.localTranscripts.Paths().SetNow(sidA, transcript)
+		recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
 	}
 	o.SetScreen("term_1", "❯ \n")
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "skill_owner": owner, "text": text}); err != nil {

@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 
+	"github.com/nwverse/persona-extensions/extensions/health/internal/activity"
 	"github.com/nwverse/persona-extensions/extensions/health/internal/archive"
 	"github.com/nwverse/persona-extensions/extensions/health/internal/devices"
 	"github.com/nwverse/persona-extensions/extensions/health/internal/healthapi"
@@ -53,11 +54,22 @@ func (svc *service) initialize(ctx context.Context, init *ext.Init, hub *ext.Hub
 	}
 
 	eligible := healthRuntimeEligible(init, hub)
+	grant := healthRecordsGrant(init, hub)
+	var offlineCache *offlineCacheStore
+	if hasRecordCollections(grant, offlineCacheCollection) {
+		offlineCache = &offlineCacheStore{hub: hub}
+	}
+	var conversationPrefs *conversationPreferencesStore
+	if hasRecordCollections(grant, conversationPreferencesCollection) {
+		conversationPrefs = &conversationPreferencesStore{hub: hub, state: svc.stateGate()}
+	}
 	drainSupported := init != nil && slices.Contains(init.Hub.Capabilities, wire.HubCapabilityExtensionDrain)
 	svc.drainMu.Lock()
 	svc.runtimeMu.Lock()
 	svc.runContext = ctx
 	svc.hub = hub
+	svc.offlineCache = offlineCache
+	svc.conversationPrefs = conversationPrefs
 	svc.httpClient = nil
 	svc.assembly++
 	svc.drainEpoch++
@@ -68,6 +80,8 @@ func (svc *service) initialize(ctx context.Context, init *ext.Init, hub *ext.Hub
 	svc.runtimeMu.Unlock()
 	svc.business.Enable(drainSupported)
 	svc.drainMu.Unlock()
+
+	svc.registry.Replace(activity.New(svc.currentDevices(), offlineCache.activitySummary, svc.clock, svc.currentLocation()).Feature())
 
 	if eligible && svc.background {
 		go svc.qualifyAndStart(ctx, assembly, hub)
@@ -118,11 +132,15 @@ func (svc *service) removeUnauthorizedAreas(init *ext.Init, hub *ext.Hub) {
 }
 
 func healthRuntimeEligible(init *ext.Init, hub *ext.Hub) bool {
+	return hasRecordCollections(healthRecordsGrant(init, hub), healthRequiredRecords...)
+}
+
+func healthRecordsGrant(init *ext.Init, hub *ext.Hub) *wire.StoragePermission {
 	if init == nil || hub == nil || init.Hub.OwnerRef == "" || init.Hub.InstallationRef == "" ||
-		init.Granted.Storage == nil || !slices.Contains(init.Hub.Capabilities, wire.HubCapabilityStorageRecords) {
-		return false
+		!slices.Contains(init.Hub.Capabilities, wire.HubCapabilityStorageRecords) {
+		return nil
 	}
-	return hasRecordCollections(init.Granted.Storage, healthRequiredRecords...)
+	return init.Granted.Storage
 }
 
 // offers reports whether the owner left this one contribution on. The hub refuses its own entry when it is off; the
@@ -216,6 +234,9 @@ func (svc *service) currentDevices() *devices.Devices {
 }
 
 func (svc *service) setDevices(current *devices.Devices) {
+	if current != nil {
+		current.SetHomeInvalidator(svc.invalidateHome)
+	}
 	svc.runtimeMu.Lock()
 	svc.devices = current
 	svc.runtimeMu.Unlock()

@@ -153,7 +153,7 @@ func TestPaneAddressReachesOnlyTheTerminal(t *testing.T) {
 // A shell pane streams like an agent's: terminal.watch on its address starts the observe on that pane.
 func TestTerminalWatchStreamsAShellByPaneAddress(t *testing.T) {
 	streamingHerdr()
-	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newState(),
+	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		hosts: herdrHosts(&herdr.Client{Bin: fakeObserveHerdr(t)})}
 	n.panes.AcceptLayout(n.panes.View().Epoch(), host.Herdr, 0, panes.NewLayout(nil, nil, []host.Agent{{PaneID: "w1:p1"}}, nil, time.Now()))
 	ctx := context.Background()
@@ -164,11 +164,11 @@ func TestTerminalWatchStreamsAShellByPaneAddress(t *testing.T) {
 	if res["cols"] != 80 || res["rows"] != 24 || res["control"] != false {
 		t.Fatalf("watch = %v", res)
 	}
-	if n.termStreamOf("pane:w1:p1") == nil {
+	if n.terms.Of("pane:w1:p1") == nil {
 		t.Error("no stream kept under the address")
 	}
-	n.terminalUnwatch("pane:w1:p1")
-	if n.termStreamOf("pane:w1:p1") != nil {
+	n.terms.Unwatch("pane:w1:p1")
+	if n.terms.Of("pane:w1:p1") != nil {
 		t.Error("unwatch left the stream")
 	}
 	if _, err := n.terminalWatch(ctx, "pane:w1:p7", nil); err == nil {

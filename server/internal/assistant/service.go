@@ -718,15 +718,15 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 		PhysicalSameMachine: s.physicalSameMachine,
 		RecoverySpace:       s.conversationTopicsRecoverySpace,
 		RequestMachine:      s.conversationTopicRequestMachine,
-		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) string {
+		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
 			if agent := sessionEngineAgent(row); listed && models.AssistantKind(agent) != "" {
 				if id := proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher); id != "" {
-					return id
+					return id, row.Launcher
 				}
 			}
 			launcher := s.settings(ctx).Launcher
 			agent := s.models().LauncherAgent(ctx, machine, launcher)
-			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher)
+			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher), ""
 		},
 		SpaceConversationOnMachine: s.spaceConversationOnMachine,
 		TodoJourney:                s.conversationTopicTodoJourney,
@@ -768,7 +768,7 @@ func newMachineHandoffPorts(s *Service) assembly.MachineHandoffPorts {
 			return nil
 		},
 		HandoffTodo: func(machine, session string) (id, title string, ok bool) {
-			t, ok := s.openTodoOfAgent(machine, session)
+			t, ok := s.todos.activeTodo([2]string{machine, session})
 			if !ok || !machineHandoffOwnsAgent(t, machine, session) {
 				return "", "", false
 			}
@@ -937,7 +937,7 @@ func New(o Options) *Service {
 			s.mainLauncherNow, s.models, s.convswitch, s.conversationSwitchResolver, s.schedule,
 			func() any { return s.ext }, func() any { return s.logicalHistory().PhysicalDevices() }),
 		s.spaceCwd)
-	assembly.RegisterReporting(reg, s.availability(), s.northStar(), nil, s.skillImport())
+	assembly.RegisterReporting(reg, s.availability(), s.northStar(), s.skillImport())
 	assembly.RegisterConvSwitch(reg, s.convswitch())
 	assembly.RegisterAutoFresh(reg, s.autoFresh())
 	assembly.RegisterUndelivered(reg, s.keptMessages())
@@ -1177,12 +1177,13 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p := larkxComponent(s).StartRequest(params, agentnaming.StartsSession(method) || method == DeviceAssistantSend); agentnaming.StartsSession(method) || method == DeviceAssistantSend && p["session_id"] == nil || method == "assistant.aside" {
 		todo, _ := s.todoNow(cmp.Or(p["todo_creation_id"], p["creation_id"], ctx.Value(placementTaskKey{}), any("")).(string)) // the to-do it is for
 		from, _ := ctx.Value(startFromKey{}).(string)                                                                          // else what started it
-		root, known, err := larkxComponent(s).KeepStart(ctx, cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", cmp.Or(todo.Origin, from))), cmp.Or(todo.Origin, from), device, method, p, s.startRuns, func(ctx context.Context, machine string) (func(string) (bool, error), error) {
+		visitorRoot := cmp.Or(requestrole.Visitor(ctx), s.visitor(ctx, "", cmp.Or(todo.Origin, from)))
+		root, known, err := larkxComponent(s).KeepStart(ctx, visitorRoot, cmp.Or(todo.Origin, from), device, method, p, s.startRuns, func(ctx context.Context, machine string) (func(string) (bool, error), error) {
 			given, _ := p["new_session_id"].(string)
-			if p["launcher"] != "codex" {
+			if method != DeviceAssistantSend && p["launcher"] != "codex" {
 				given = ""
 			}
-			return s.knownBefore(ctx, machine, given)
+			return s.knownBefore(ctx, machine, given, visitorRoot)
 		})
 		if kept, before = root, known; err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err)) // (guest.go)
@@ -1914,7 +1915,7 @@ func (s *Service) snapshotWith(ctx context.Context, pre settings.ProfileSnapshot
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
 	}
 	s.relays.mu.Lock()
-	waiting := safetyrefusal.Waiting(s.relays.st.SetupNotified, func(id string) int { return len(s.relays.st.Queue[id]) })
+	waiting := safetyrefusal.Waiting(s.relays.st.SetupNotified, func(id string) int { return s.relays.st.Queue.Waiting(id) })
 	s.relays.mu.Unlock()
 	for id, n := range waiting {
 		hosted(id).UpdatesPausedCount = n
@@ -2158,7 +2159,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 	s.todosSessionsChanged(ctx, d)
 	s.rulebooks().ViewsListed(ctx, d) // views waiting for this computer to connect again (rulebooks/rulebook_materialize.go)
 	s.taskSpacesSessionsChanged(ctx, d)
-	s.todoRunsChanged(d.MachineID, !s.fleetOn()) // the local fleet already invalidates on publication; recheck below after processing
+	todoRunsChangedForSessions(s, "raw", d.MachineID, d.Sessions, !s.fleetOn()) // the local fleet already invalidates on publication; recheck below after processing
 	s.taskStageSessions(ctx, d)
 	s.nativeArchivesListed(d.MachineID)                                 // agent_archive_native.go
 	agentswitch.New(agentSwitchHost{s}, &s.switchQ).Listed(d.MachineID) // a queued launcher switch whose turn ended (internal/assistant/agentswitch)

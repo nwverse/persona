@@ -22,7 +22,7 @@ func (g permissionGate) IsInbox(in hookInput) bool {
 	return g.n.assistantOrigin(string(in.SessionID)) == originInbox
 }
 func (g permissionGate) IsVisitor(in hookInput) bool {
-	return g.n.isVisitorSession(string(in.SessionID))
+	return g.n.isVisitorSession(string(in.SessionID)) || g.n.isRouterSession(string(in.SessionID))
 }
 func (g permissionGate) IsReadOnly(in hookInput) bool {
 	return g.n.isDispatchReadonly(string(in.SessionID))
@@ -82,7 +82,7 @@ func (g permissionGate) FollowApproval(in hookInput) {
 	g.n.watchAllow(string(in.SessionID), g.n.allowPane(g.req, string(in.SessionID)))
 }
 func (g permissionGate) LeavePlanMode(in hookInput) {
-	g.n.state.clearPlanSelfEntered(string(in.SessionID))
+	g.n.state.ClearPlanSelfEntered(string(in.SessionID))
 }
 func (g permissionGate) SaveReceipt(in hookInput, card proto.Interaction, res proto.Resolution) {
 	g.n.receipts.Save(card, res, hooks.PermissionScope(in), hooks.PermissionKey(in))

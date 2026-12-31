@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -65,7 +66,7 @@ func (h localWorkspaceHost) GuardAgentDirectory(ctx context.Context, path string
 func (h localWorkspaceHost) HomeSpelling(path string) string { return homeSpelling(path, h.n.home) }
 func (h localWorkspaceHost) ResolvePath(path string) string  { return h.n.resolvePath(path, "") }
 func (h localWorkspaceHost) FolderKey(path string) string {
-	return folderKey(sessionScopePathIn(path, nil))
+	return codexdesktop.FolderKey(sessionScopePathIn(path, nil))
 }
 func (h localWorkspaceHost) GuardRepoPath(root, path string) error {
 	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
@@ -154,24 +155,18 @@ func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host
 func (localWorkspaceHost) Unsupported(h host.Host) error { return unsupported(h) }
 func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
 
-func within(path, dir string) bool { return localws.Within(path, dir) }
-
 // Restore directory reporting from the node's existing index, independently
 // of the hub version. The index is only needed here, away from inventory polling.
-func (n *Node) restoreBackendOrcaStarts(sessions map[string]sessionState) {
-	for id, state := range sessions {
-		if host.ParsePane(state.Pane).Kind != host.Orca {
-			continue
-		}
-		index, err := n.localWorkspace().BackendSessionIndex(id)
-		if err != nil {
-			continue
-		}
-		if info, err := os.Lstat(index); err == nil && info.Mode().IsRegular() {
-			state.OrcaBackendWorkspace = true
-			sessions[id] = state
-		}
+func (n *Node) backendOrcaStart(id, pane string) bool {
+	if host.ParsePane(pane).Kind != host.Orca {
+		return false
 	}
+	index, err := n.localWorkspace().BackendSessionIndex(id)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(index)
+	return err == nil && info.Mode().IsRegular()
 }
 
 type launchInventory struct {
@@ -253,8 +248,8 @@ func (n *Node) launchStateStamp(id string) localws.LaunchStateStamp {
 	if n.state == nil {
 		return localws.LaunchStateStamp{}
 	}
-	st, ok := n.state.get(id)
-	return localws.NewLaunchStateStamp(ok, st.Cwd, st.StartedAt, st.StopCause, st.StopCauseAt)
+	st, ok := n.state.Get(id)
+	return localws.NewLaunchStateStamp(ok, st.Cwd(), st.StartedAt(), st.StopCause(), st.StopCauseAt())
 }
 
 func (n *Node) codexRolloutFresh(path string) bool {

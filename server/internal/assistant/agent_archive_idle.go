@@ -369,23 +369,10 @@ func (svc *Service) isOutsideDirectionLead(ctx context.Context, mid string, cand
 
 func (svc *Service) sessionHasOpenResponsibleTodo(mid string, candidates []string) bool {
 	targetMachine := svc.canonical(mid)
-	svc.todos.mu.RLock()
-	defer svc.todos.mu.RUnlock()
-	for _, t := range svc.todos.todos {
-		if t == nil || t.DoneAt != nil || t.Responsible == nil {
-			continue
-		}
-		if t.Responsible.Kind != db.ResponsibleSession || t.Responsible.SessionID == "" {
-			continue
-		}
-		if t.Responsible.MachineID != "" && svc.canonical(t.Responsible.MachineID) != targetMachine {
-			continue
-		}
-		if slices.Contains(candidates, t.Responsible.SessionID) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(svc.todos.responsibleSessions(), func(r SessionRef) bool {
+		return r.SessionID != "" && slices.Contains(candidates, r.SessionID) &&
+			(r.MachineID == "" || svc.canonical(r.MachineID) == targetMachine)
+	})
 }
 
 // machineLiveVerified returns true only when mid is currently reachable with a fresh
@@ -973,7 +960,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		b.unlock()
 		return idleArchiveStage{}, err
 	}
-	snapshot := archiveread.Snapshot(row)
+	snapshot := archiveread.KeepSession(archiveread.Snapshot(row))
 	snapshot.SessionID = archiveread.SessionIDOf(row)
 	key := runtimeListID(row.MachineID, snapshot.SessionID)
 	prev, hadPrev := b.records[key]
@@ -999,7 +986,7 @@ func (svc *Service) stageIdleArchiveRecord(ctx context.Context, row proto.Sessio
 		hadPrev:   hadPrev,
 		prev:      prev,
 		changedAt: changedAt,
-		snapshot:  snapshot,
+		snapshot:  snapshot.Expand(),
 	}, nil
 }
 

@@ -1,25 +1,28 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // scannedClaude makes the scan of running claudes (claudedirs.go) see exactly one, pid, running session id with e, and
 // that pid alive; a later call replaces it (the old process gone).
-func scannedClaude(t *testing.T, n *Node, home string, pid int, id string, e procEnv) {
+func scannedClaude(t *testing.T, n *Node, home string, pid int, id string, e claude.ProcEnv) {
 	t.Helper()
 	dir := mkdir(t, filepath.Join(home, ".claude", "sessions"))
 	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), []byte(`{"pid":`+strconv.Itoa(pid)+`,"sessionId":"`+id+`"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.cdirs = newClaudeDirs()
-	n.cdirs.scan = func() map[int]procEnv { return map[int]procEnv{pid: e} }
+	testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{pid: e} })
+	n.claudeDirs.RefreshForce()
 	t.Cleanup(swapProcessAlive(func(p int, _ string) bool { return p == pid }))
 }
 
@@ -29,11 +32,11 @@ func scannedClaude(t *testing.T, n *Node, home string, pid int, id string, e pro
 // Started again by Persona's command, it is on its launcher.
 func TestPersonaAgentResumedBareRunsOffItsLauncher(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	st.Launcher, st.Model = "work", "model-w" // started on the gateway launcher, with one of its models
-	n.state.put(sidA, st)
+	recordtest.Put(n.state, sidA, st)
 	pid, exit := idleTerminalTestProcess(t)
-	scannedClaude(t, n, home, pid, sidA, procEnv{Cmd: true}) // herdr's bare `claude --resume <id>`
+	scannedClaude(t, n, home, pid, sidA, claude.ProcEnv{Cmd: true}) // herdr's bare `claude --resume <id>`
 	if row := rowOf(t, n, sidA); row.Launcher != "work" || !row.OffLauncher {
 		t.Fatalf("row: launcher %q, off_launcher %v", row.Launcher, row.OffLauncher)
 	}
@@ -54,13 +57,13 @@ func TestPersonaAgentResumedBareRunsOffItsLauncher(t *testing.T) {
 		!strings.Contains(starts[0], "--model model-w") {
 		t.Fatalf("typed %q", starts)
 	}
-	if st, _ := n.state.get(sidA); st.Launcher != "work" || st.PendingSwitch != nil {
+	if st, _ := recordtest.Get(n.state, sidA); st.Launcher != "work" || st.PendingSwitch != nil {
 		t.Errorf("record after the switch = %+v", st)
 	}
 
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, "")}, nil))
 	newPID, _ := idleTerminalTestProcess(t)
-	scannedClaude(t, n, home, newPID, sidA, procEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")})
+	scannedClaude(t, n, home, newPID, sidA, claude.ProcEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")})
 	if row := rowOf(t, n, sidA); row.Launcher != "work" || row.OffLauncher {
 		t.Fatalf("started by Persona's command: launcher %q, off_launcher %v", row.Launcher, row.OffLauncher)
 	}
@@ -71,10 +74,10 @@ func TestPersonaAgentResumedBareRunsOffItsLauncher(t *testing.T) {
 // no other switch waiting, the same pick is the switch back.
 func TestOwnLauncherPickCancelsAnotherSwitchOffTheLauncher(t *testing.T) {
 	n, _, home, _, _ := switchNode(t, proto.StatusIdle, nil)
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	st.Launcher = "work"
-	n.state.put(sidA, st)
-	scannedClaude(t, n, home, 4242, sidA, procEnv{Cmd: true})
+	recordtest.Put(n.state, sidA, st)
+	scannedClaude(t, n, home, 4242, sidA, claude.ProcEnv{Cmd: true})
 	if err := pick(t, n, map[string]any{"launcher": "claude", "from": "work"}); err != nil {
 		t.Fatalf("a switch to another launcher: %v", err)
 	}
@@ -100,21 +103,21 @@ func TestOwnLauncherPickCancelsAnotherSwitchOffTheLauncher(t *testing.T) {
 // scan does not keep (Windows), not an assistant conversation (its own MCP config).
 func TestOffLauncherNeedsALiveClaudeWithoutPersonasCommand(t *testing.T) {
 	n, _, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
-	n.state.put(sidA, sessionState{Launcher: "work", Cwd: cwd})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "work", Cwd: cwd})
 	for _, tc := range []struct {
 		name string
 		id   string
-		e    procEnv
+		e    claude.ProcEnv
 		dead bool
 		want bool
 	}{
-		{"bare resume", sidA, procEnv{Cmd: true}, false, true},
-		{"another --mcp-config", sidA, procEnv{Cmd: true, MCPConfig: "/elsewhere/mcp.json"}, false, true},
-		{"Persona's command", sidA, procEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")}, false, false},
-		{"Persona's among others", sidA, procEnv{Cmd: true, MCPConfig: "/elsewhere/mcp.json\x00" + filepath.Join(n.dir, "mcp.json")}, false, false},
-		{"command line not read", sidA, procEnv{}, false, false},
-		{"gone", sidA, procEnv{Cmd: true}, true, false},
-		{"not Persona's", sidB, procEnv{Cmd: true}, false, false},
+		{"bare resume", sidA, claude.ProcEnv{Cmd: true}, false, true},
+		{"another --mcp-config", sidA, claude.ProcEnv{Cmd: true, MCPConfig: "/elsewhere/mcp.json"}, false, true},
+		{"Persona's command", sidA, claude.ProcEnv{Cmd: true, MCPConfig: filepath.Join(n.dir, "mcp.json")}, false, false},
+		{"Persona's among others", sidA, claude.ProcEnv{Cmd: true, MCPConfig: "/elsewhere/mcp.json\x00" + filepath.Join(n.dir, "mcp.json")}, false, false},
+		{"command line not read", sidA, claude.ProcEnv{}, false, false},
+		{"gone", sidA, claude.ProcEnv{Cmd: true}, true, false},
+		{"not Persona's", sidB, claude.ProcEnv{Cmd: true}, false, false},
 	} {
 		scannedClaude(t, n, home, 4242, tc.id, tc.e)
 		if tc.dead {
@@ -123,32 +126,5 @@ func TestOffLauncherNeedsALiveClaudeWithoutPersonasCommand(t *testing.T) {
 		if got := n.offLauncher(tc.id); got != tc.want {
 			t.Errorf("%s: off %v, want %v", tc.name, got, tc.want)
 		}
-	}
-}
-
-// What the scan keeps of a claude's command line: every --mcp-config value (Claude Code takes several), up to the
-// prompt after "--".
-func TestClaudeMCPConfigs(t *testing.T) {
-	for _, tc := range []struct {
-		argv []string
-		want string
-	}{
-		{[]string{"claude", "--resume", sidA}, ""},
-		{[]string{"claude", "--settings", "/s.json", "--mcp-config", "/h/.persona/mcp.json", "--allowedTools", "x"}, "/h/.persona/mcp.json"},
-		{[]string{"claude", "--mcp-config=/a.json", "--mcp-config", "/b.json", "/c.json", "--model", "m"}, "/a.json\x00/b.json\x00/c.json"},
-		{[]string{"claude", "--", "--mcp-config", "/p.json"}, ""},
-	} {
-		if got := claudeMCPConfigs(tc.argv); got != tc.want {
-			t.Errorf("%q: %q, want %q", tc.argv, got, tc.want)
-		}
-	}
-	// ps -E prints the arguments joined by spaces, then the environment: a value with a space in it stays whole up to
-	// the next flag.
-	line := " 4242 claude --mcp-config /Users/a b/.persona/mcp.json --allowedTools x HOME=/Users/a b"
-	if got := psMCPConfigs(line); got != "/Users/a b/.persona/mcp.json" {
-		t.Errorf("ps line: %q", got)
-	}
-	if got := psMCPConfigs(" 4242 claude --resume " + sidA + " HOME=/h"); got != "" {
-		t.Errorf("bare ps line: %q", got)
 	}
 }

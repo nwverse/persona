@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -145,7 +144,7 @@ func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title st
 	// Serialize a move with digest delivery and queued supervision reconciliation.
 	s.supervise.routingMu.Lock()
 	defer s.supervise.routingMu.Unlock()
-	if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
+	if t, ok := s.todos.activeTodo([2]string{am.ID, c.SessionID}); ok {
 		if t.Origin == "" && supervisorOf(t) == "" {
 			return Todo{}, false, fmt.Errorf("%s is on the owner's own to-do %q: it stays theirs", agentLabel(c), t.Title)
 		}
@@ -188,11 +187,6 @@ func (s *Service) transferTarget(ctx context.Context, cfg Settings, lead string)
 	return nil
 }
 
-// A new assignment has one identity across the ledger and every queue checkpoint.
-func (v *Supervision) assignSupervisor(lead string) {
-	v.Supervisor, v.SupervisorSource, v.transferID = lead, "explicit", rand.Text()
-}
-
 // transferTaskLocked is the move itself, the same for Move to, agent_transfer and an ended direction's hand-back
 // (handBackDirectionTasks): open task t becomes an explicit assignment of lead (supervisor_source "explicit", kept
 // across restarts), its card follows it (the old conversation keeps its history), and its supervisor-held cards,
@@ -206,16 +200,16 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 	}
 	v, changed, err := s.updateSupervisionGuarded(ctx, t.ID, func(live Todo) bool {
 		t = live
-		return !live.closedForGood()
+		return !live.ClosedForGood()
 	}, func(v *Supervision) bool {
 		if cur := cmp.Or(v.Supervisor, t.Origin); requireSupervisor != "" && cur != requireSupervisor {
 			blockedBy = cur
 			return false
 		}
 		if v.Supervisor == lead && v.SupervisorSource == "explicit" {
-			return !t.directionStored || t.DirectionID != direction
+			return !t.DirectionStored || t.DirectionID != direction
 		}
-		v.assignSupervisor(lead)
+		v.AssignSupervisor(lead)
 		return true
 	}, db.TodoSupervisionGuard{DirectionID: &direction})
 	if err != nil {
@@ -225,11 +219,11 @@ func (s *Service) transferTaskLocked(ctx context.Context, t Todo, lead, requireS
 		return t, blockedBy, nil
 	}
 	if changed {
-		t.DirectionID, t.directionStored = direction, true
+		t.DirectionID, t.DirectionStored = direction, true
 		s.fleet.cards.ChangeOwnership() // an off-lock migration must re-resolve after this move
 		s.taskCard(ctx, lead, t.ID, wakeActive)
 	}
-	if t.Origin == "" && !t.closedForGood() && lead != "" {
+	if t.Origin == "" && !t.ClosedForGood() && lead != "" {
 		updated, err := s.editTodo(ctx, t.ID, db.TodoEdit{Origin: &lead})
 		if err != nil {
 			return Todo{}, "", err

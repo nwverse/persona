@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -38,7 +39,7 @@ func TestQueuedLeaderDecisionFreshness(t *testing.T) {
 func TestQueuedRoutineSignalsStayQuietWhenTaskWaitsForUser(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Waiting for owner", "Still active")
 	if _, _, err := s.updateSupervision(t.Context(), tasks[0].ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
+		v.State = todobook.ReviewNeedsUser
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -61,12 +62,12 @@ func TestReportWakeAfterReview(t *testing.T) {
 		fresh, mergeLateOld   bool
 		wantReport            bool
 	}{
-		{name: "accepted old report", verdict: reviewAccepted, report: upReportDone},
-		{name: "parked old report", verdict: reviewParked, report: upReportDone},
-		{name: "parked old blocked status", verdict: reviewParked, report: upReportBlocked},
-		{name: "parked blocking question", verdict: reviewParked, report: upReportQuestion, wantReport: true},
-		{name: "parked new report", verdict: reviewParked, report: upReportDone, fresh: true, wantReport: true},
-		{name: "parked new report followed by an older one", verdict: reviewParked, report: upReportDone, fresh: true, mergeLateOld: true, wantReport: true},
+		{name: "accepted old report", verdict: todobook.ReviewAccepted, report: upReportDone},
+		{name: "parked old report", verdict: todobook.ReviewParked, report: upReportDone},
+		{name: "parked old blocked status", verdict: todobook.ReviewParked, report: upReportBlocked},
+		{name: "parked blocking question", verdict: todobook.ReviewParked, report: upReportQuestion, wantReport: true},
+		{name: "parked new report", verdict: todobook.ReviewParked, report: upReportDone, fresh: true, wantReport: true},
+		{name: "parked new report followed by an older one", verdict: todobook.ReviewParked, report: upReportDone, fresh: true, mergeLateOld: true, wantReport: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f := newQuietService(t)
@@ -82,7 +83,7 @@ func TestReportWakeAfterReview(t *testing.T) {
 			notices := f.noticesTo("conv1")
 			failSupervisionIf(t, len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigAgentSendReplies), "expected the reply in the first batch: %q", notices)
 			review := map[string]any{"todo_id": todo.ID, "verdict": tc.verdict}
-			if tc.verdict == reviewParked {
+			if tc.verdict == todobook.ReviewParked {
 				review = waitingPark()
 				review["todo_id"] = todo.ID
 			}
@@ -266,7 +267,7 @@ func TestQueuedDigestPersistsAcrossServiceRestart(t *testing.T) {
 	var saved relayState
 	_, writeErr := database.Setting(ctx, relayKey, &saved)
 	requireSupervisionOK(t, writeErr)
-	failSupervisionIf(t, len(saved.Queue["conv1"]) != 0, "obsolete queue still on disk")
+	failSupervisionIf(t, len(queueIn(saved.Queue, "conv1")) != 0, "obsolete queue still on disk")
 }
 
 func TestQueuedDigestUncertainDeliveryKeepsIdentity(t *testing.T) {
@@ -274,10 +275,10 @@ func TestQueuedDigestUncertainDeliveryKeepsIdentity(t *testing.T) {
 		t.Run(fmt.Sprint(landed), func(t *testing.T) {
 			s, f, tasks := queuedDigestFixture(t, "Accepted example", "Actionable example")
 			s.relays.mu.Lock()
-			msg := s.relays.st.Queue["conv1"][0]
+			msg := queueIn(s.relays.st.Queue, "conv1")[0]
 			msg.TriedAt = time.Now().Add(-time.Second)
 			msg.Looks = relayLookLimit - 1
-			s.relays.st.Queue["conv1"][0] = msg
+			queueIn(s.relays.st.Queue, "conv1")[0] = msg
 			s.relays.mu.Unlock()
 			if landed {
 				f.setItems(append(f.items, proto.Item{Role: "user", Kind: proto.KindText, Text: msg.Text, TS: time.Now()})...)
@@ -290,7 +291,7 @@ func TestQueuedDigestUncertainDeliveryKeepsIdentity(t *testing.T) {
 			} else {
 				s.relays.mu.Lock()
 				defer s.relays.mu.Unlock()
-				q := s.relays.st.Queue["conv1"]
+				q := queueIn(s.relays.st.Queue, "conv1")
 				failSupervisionIf(t, len(q) != 1 || q[0].Looks != relayLookLimit || q[0].LookAfter.IsZero(), "want an uncertain payload after the final check, got %+v", q)
 				got := q[0]
 				got.Looks, got.LookAfter = msg.Looks, msg.LookAfter
@@ -320,7 +321,7 @@ func TestLegacyQueuedDigestDoesNotHoldRelayWhileWaitingForSupervise(t *testing.T
 	s.supervise.queued = map[string][]superviseSignal{"conv1": {legacy}}
 	s.supervise.mu.Unlock()
 	s.relays.mu.Lock()
-	s.relays.st.Queue = map[string][]relayMsg{"conv1": {{Tool: superviseTool, Text: "legacy digest"}}}
+	s.relays.st.Queue = queuesIn(map[string][]relayMsg{"conv1": {{Tool: superviseTool, Text: "legacy digest"}}})
 	s.relays.loaded = true
 	s.relays.mu.Unlock()
 
@@ -355,7 +356,7 @@ func TestLegacyQueuedDigestDoesNotHoldRelayWhileWaitingForSupervise(t *testing.T
 func TestQueuedDigestRefreshKeepsPersistedDeliveryID(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Accepted example", "Actionable example")
 	s.relays.mu.Lock()
-	original := s.relays.st.Queue["conv1"][0]
+	original := queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.mu.Unlock()
 	closeTodo(t, s, tasks[0].ID)
 	tries := relayTries(f, "conv1")
@@ -367,7 +368,7 @@ func TestQueuedDigestRefreshKeepsPersistedDeliveryID(t *testing.T) {
 	raw, err := json.Marshal(s.relays.st)
 	requireSupervisionOK(t, err)
 	requireSupervisionOK(t, json.Unmarshal(raw, &s.relays.st))
-	refreshed := s.relays.st.Queue["conv1"][0]
+	refreshed := queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.mu.Unlock()
 	failSupervisionIf(t, refreshed.Text == original.Text || relayMsgID("conv1", refreshed) != relayMsgID("conv1", original), "refresh changed the persisted once-only delivery identity")
 	deliveryIDs := triesOf(f, tries)

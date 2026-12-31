@@ -408,7 +408,42 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertEqual(paths.resolve_base(event={"pull_request": {"base": {"sha": self.opened}}}, parents=parents), self.opened)
         self.assertEqual(paths.resolve_base("override", self.event, parents), "override")
         self.assertEqual(paths.resolve_base(event={"merge_group": {"base_sha": "queue-base"}}, parents=parents), "queue-base")
+        self.assertEqual(paths.resolve_base(event={"before": self.opened, "commits": [{"id": self.tip}]}), self.opened)
+        self.assertEqual(paths.resolve_base(event={"before": "0" * 40, "commits": []}), "HEAD~1")
+        self.assertEqual(paths.resolve_base(event={"before": "", "commits": []}), "HEAD~1")
         self.assertEqual(paths.resolve_base(parents=parents), "origin/main")
+
+    def test_push_event_resolves_before_sha_and_falls_back_to_head_parent(self):
+        self.git("checkout", "-q", "main")
+        # Push to main with a real before SHA diffs only the pushed commit (web/src/App.tsx), not empty origin/main..HEAD.
+        push_event = {"before": self.opened, "commits": [{"id": self.tip}]}
+        printed, output = self.run_paths("--print-base", event=push_event)
+        self.assertEqual(printed, self.opened)
+        self.assertEqual(output, f"base={self.opened}\n")
+        selected_raw, _ = self.run_paths("--lanes", "auto", "--base", printed, "--exclude", "apple", event=push_event)
+        selected = json.loads(selected_raw)
+        self.assertTrue(selected["web"])
+        self.assertTrue(selected["desktop"])
+        self.assertFalse(selected["apple"])
+        self.assertFalse(selected["server"])
+        # All-zero before SHA (initial push / new branch) falls back to HEAD~1.
+        zero_push = {"before": "0" * 40, "commits": [{"id": self.tip}]}
+        self.assertEqual(self.run_paths("--print-base", event=zero_push)[0], self.opened)
+        # Explicit --base overrides the push event payload.
+        self.assertEqual(self.run_paths("--print-base", "--base", self.tip, event=push_event)[0], self.tip)
+
+    def test_exclude_flag_forces_lane_false_and_rejects_unknown_lanes(self):
+        selected_raw, output = self.run_paths("--lanes", "all", "--exclude", "apple")
+        selected = json.loads(selected_raw)
+        self.assertFalse(selected["apple"])
+        self.assertTrue(selected["server"])
+        self.assertTrue(selected["desktop"])
+        self.assertIn("apple=false\n", output)
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GITHUB_")}
+        bad = subprocess.run([sys.executable, str(Path(__file__).with_name("paths.py")), "--lanes", "all", "--exclude", "bogus"],
+                             cwd=self.repo, env=environment, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Unknown excluded lanes", bad.stderr)
 
     def test_head_checkout_and_newer_push_fall_back_to_the_event_base(self):
         # The event's head is not HEAD's second parent (the checkout is of another push): keep the event's base.
@@ -419,6 +454,84 @@ class PullRequestBaseTests(unittest.TestCase):
         self.assertEqual(self.run_paths("--print-base")[0], self.opened)
         # An explicit base wins over both.
         self.assertEqual(self.run_paths("--print-base", "--base", self.tip)[0], self.tip)
+
+    def test_fetch_base_handles_shallow_pr_push_and_dispatch_checkouts(self):
+        # Build a bare origin with a multi-commit PR merged onto main, a multi-commit push, and a feature branch.
+        with tempfile.TemporaryDirectory(prefix="ci-fetch-base-") as tmp:
+            base_dir = Path(tmp)
+            origin = base_dir / "origin.git"
+            seed = base_dir / "seed"
+            subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowFilter", "true"], check=True)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(seed)], check=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(seed), "config", "user.name", "t"], check=True)
+
+            def commit_in(repo, rel, text, msg):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(text)
+                subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], check=True)
+                return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+            m0 = commit_in(seed, "README.md", "0\n", "m0")
+            m1 = commit_in(seed, "docs/a.md", "1\n", "m1")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "feat", m0], check=True)
+            f0 = commit_in(seed, "docs/f0.md", "f0\n", "f0")
+            f1 = commit_in(seed, "docs/f1.md", "f1\n", "f1")
+            f2 = commit_in(seed, "docs/f2.md", "f2\n", "f2")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", m1], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge feat", f2], check=True)
+            merge_sha = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main", "feat",
+                            f"{merge_sha}:refs/pull/1/merge"], check=True)
+
+            # 1) Shallow depth=2 PR merge checkout + --fetch-base --fetch-full-range brings in all 3 PR commits + origin/main.
+            pr_clone = base_dir / "pr_clone"
+            subprocess.run(["git", "init", "-q", str(pr_clone)], check=True)
+            subprocess.run(["git", "-C", str(pr_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(pr_clone), "fetch", "-q", "--no-tags", "--depth=2",
+                            "origin", f"+{merge_sha}:refs/remotes/pull/1/merge"], check=True)
+            subprocess.run(["git", "-C", str(pr_clone), "checkout", "-q", "refs/remotes/pull/1/merge"], check=True)
+            pr_event = base_dir / "pr_event.json"
+            pr_event.write_text(json.dumps({"pull_request": {"base": {"sha": m0}, "head": {"sha": f2}}}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            env.update(GITHUB_EVENT_PATH=str(pr_event))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range"],
+                cwd=pr_clone, env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m1)
+            commits = subprocess.check_output(["git", "-C", str(pr_clone), "rev-list", f"{m1}..HEAD"], text=True).split()
+            self.assertEqual(set(commits), {merge_sha, f2, f1, f0})
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(pr_clone), "rev-parse", "origin/main"], text=True).strip(),
+                m1,
+            )
+
+            # 2) Shallow depth=2 workflow_dispatch on feature branch fetches origin/main and computes exact merge-base.
+            wd_clone = base_dir / "wd_clone"
+            subprocess.run(["git", "init", "-q", str(wd_clone)], check=True)
+            subprocess.run(["git", "-C", str(wd_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(wd_clone), "fetch", "-q", "--no-tags", "--filter=blob:none", "--depth=2",
+                            "origin", "+refs/heads/feat:refs/remotes/origin/feat"], check=True)
+            subprocess.run(["git", "-C", str(wd_clone), "checkout", "-q", "origin/feat"], check=True)
+            wd_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")), "--print-base", "--fetch-base"],
+                cwd=wd_clone, env=wd_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), m1)
+            diff = subprocess.check_output(
+                ["git", "-C", str(wd_clone), "diff", "--name-only", f"{m1}...HEAD"], text=True
+            ).splitlines()
+            self.assertEqual(diff, ["docs/f0.md", "docs/f1.md", "docs/f2.md"])
 
 
 class ManualWorkflowTests(unittest.TestCase):
@@ -467,6 +580,11 @@ class ManualWorkflowTests(unittest.TestCase):
                 '.github/workflows/extensions-ci.yml',
                 '.github/workflows/extensions-publish.yml',
             ]}},
+            # #50653: automatic self-hosted Linux CI runs on PRs and main pushes (excluding apple and desktop non-Linux).
+            'ci.yml': {
+                'pull_request': {'types': ['opened', 'synchronize', 'reopened', 'ready_for_review']},
+                'push': {'branches': ['main']},
+            },
             # #40557: extensions are published from this repository when their sources change on main.
             'extensions-publish.yml': {'push': {'branches': ['main'], 'paths': [
                 'extensions/**',
@@ -506,23 +624,28 @@ class ManualWorkflowTests(unittest.TestCase):
                                  if event not in ('workflow_dispatch', 'workflow_call')}
                     self.assertEqual(automatic, release_triggers.get(workflow.name, {}))
         ci = (root / '.github/workflows/ci.yml').read_text()
-        self.assertNotIn('pull_request:', ci)
         full = ci.split('      full:\n', 1)[1].split('      lanes:\n', 1)[0]
         self.assertIn('type: boolean', full)
         self.assertIn('default: true', full)
         selection = ci.split('      - id: paths\n', 1)[1].split('\n  guards:\n', 1)[0]
+        self.assertIn('CI_EVENT_NAME: ${{ github.event_name }}', selection)
         self.assertIn('CI_FULL: ${{ inputs.full }}', selection)
-        self.assertIn('if [ "$CI_FULL" = true ]; then', selection)
+        self.assertIn('if [ "$CI_EVENT_NAME" != "workflow_dispatch" ]; then', selection)
+        self.assertIn('python3 scripts/ci/paths.py --lanes auto --base "$CI_BASE_SHA" --exclude apple', selection)
+        self.assertIn('elif [ "$CI_FULL" = true ]; then', selection)
         self.assertIn('python3 scripts/ci/paths.py --all', selection)
         for name in ('server', 'web', 'android', 'apple', 'core', 'runtimes', 'desktop', 'scripts'):
             block = re.split(r'\n  [a-z_]+:\n', ci.split('\n  ' + name + ':\n', 1)[1], maxsplit=1)[0]
             self.assertIn('needs: changes', block)
             self.assertIn('needs.changes.outputs.', block)
+        desktop_block = ci.split('\n  desktop:\n', 1)[1].split('\n  scripts:\n', 1)[0]
+        self.assertIn("linux_only: ${{ github.event_name != 'workflow_dispatch' }}", desktop_block)
+        server_block = ci.split('\n  server:\n', 1)[1].split('\n  web:\n', 1)[0]
+        self.assertIn("tests: ${{ github.event_name == 'workflow_dispatch' && inputs.server_tests || false }}", server_block)
         gate = ci.split('\n  required:\n', 1)[1]
         self.assertIn('if: always()', gate)
         self.assertIn('run: python3 scripts/ci/required.py', gate)
         self.assertNotIn('continue-on-error:', ci)
-        self.assertNotIn('pull_request', ci)
 
     def test_a_guard_failure_never_skips_a_platform_lane(self):
         root = Path(__file__).resolve().parents[2]
@@ -563,17 +686,34 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow checkout has no history for git or subprocesses')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection, the guards (commit privacy range, migration freeze, ratchets) and the scripts shards read
-        # history and the base, but only a few files at the base: a blobless clone of every branch and tag, with each
-        # blob a check reads at the base fetched on demand, skips the screenshot branches' contents (#12753).
+        # Path selection uses a shallow depth-2 checkout + targeted base fetch; guards uses a shallow depth-20
+        # checkout + targeted base/range fetch (never pulling all 1,400+ remote branches or tags);
+        # scripts keeps its blobless full-history checkout (#12753).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
-        for name, job in (('changes', ci['changes']), ('guards', ci['guards']), ('scripts', scripts['scripts'])):
-            with self.subTest(job=name):
-                checkout = next(step for step in job['steps'] if step.get('uses') == 'actions/checkout@v4')
-                self.assertEqual(checkout['with'],
-                                 {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
+
+        changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
+        self.assertEqual(changes_checkout['with']['filter'], 'tree:0')
+        self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(
+            changes_checkout['with']['sparse-checkout'].splitlines(),
+            ['/scripts/ci/', '/scripts/mock/mock_domains.py'],
+        )
+        base_step = next(step for step in ci['changes']['steps'] if step.get('id') == 'base')
+        self.assertIn('--fetch-base', base_step['run'])
+
+        guards_checkout = next(step for step in ci['guards']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(guards_checkout['with'], {'fetch-depth': '20', 'persist-credentials': 'false'})
+        fetch_step = next(step for step in ci['guards']['steps'] if step.get('name') == 'Fetch comparison base history')
+        self.assertEqual(fetch_step['env'], {'CI_BASE_SHA': '${{ needs.changes.outputs.base }}'})
+        self.assertIn('--fetch-base --fetch-full-range', fetch_step['run'])
+
+        scripts_checkout = next(step for step in scripts['scripts']['steps'] if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(scripts_checkout['with'],
+                         {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
 
     def test_ui_governance_always_checks_the_merge_with_read_only_access(self):
         path = Path(__file__).resolve().parents[2] / '.github/workflows/ui-governance.yml'
@@ -827,6 +967,8 @@ class ManualWorkflowTests(unittest.TestCase):
         self.assertEqual(release['name'], 'release')
         self.assertEqual(set(release['on']), {'push', 'workflow_dispatch'})
         self.assertEqual(release['permissions'], {'contents': 'read'})
+        self.assertEqual(release['jobs']['smoke']['runs-on'], 'ubuntu-latest')
+        self.assertEqual(release['jobs']['publish']['runs-on'], 'ubuntu-latest')
         self.assertNotIn('permissions', release['jobs']['smoke'])
         self.assertEqual(release['jobs']['publish']['needs'], ['authorize', 'smoke'])
         self.assertEqual(release['jobs']['publish']['permissions'], {'contents': 'write', 'packages': 'write'})
@@ -1025,8 +1167,14 @@ class DesktopWorkflowTests(unittest.TestCase):
         self.assertIn('needs: [changes, guards, server, web, android, apple, core, runtimes, desktop, scripts]', ci)
         workflow = yaml.load((root / '.github/workflows/desktop-test.yml').read_text(), Loader=yaml.BaseLoader)
         self.assertEqual(set(workflow['jobs']), {'linux', 'macos', 'windows', 'update'})
-        self.assertEqual(workflow['on']['workflow_call'], '')
-        self.assertEqual(workflow['on']['workflow_dispatch'], '')
+        for trigger in ('workflow_call', 'workflow_dispatch'):
+            linux_only = workflow['on'][trigger]['inputs']['linux_only']
+            self.assertEqual(linux_only['type'], 'boolean')
+            self.assertEqual(linux_only['default'], 'false')
+        self.assertNotIn('if', workflow['jobs']['linux'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['macos']['if'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['windows']['if'])
+        self.assertIn('!inputs.linux_only', workflow['jobs']['update']['if'])
         text = (root / '.github/workflows/desktop-test.yml').read_text()
         self.assertNotIn('inputs.signed', text)
         self.assertNotIn('CSC_LINK', text)
@@ -1372,6 +1520,74 @@ ci_run_step() {
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("Usage: scripts/ci/server.sh [all|compile|build|", result.stderr)
                 self.assertIn("core-other]", result.stderr)
+
+
+class HubImageFixtureRootTests(unittest.TestCase):
+    """hub-image.sh keeps its bind-mounted Compose fixture on RUNNER_TEMP when set (#50646)."""
+
+    def run_smoke(self, *, runner_temp=None, tmpdir=None):
+        with tempfile.TemporaryDirectory(prefix="hub-image-fixture-") as directory:
+            root = Path(directory)
+            ci_dir = root / "scripts/ci"
+            docker_dir = root / "deploy/docker"
+            ci_dir.mkdir(parents=True)
+            docker_dir.mkdir(parents=True)
+            shutil.copyfile(Path(__file__).with_name("hub-image.sh"), ci_dir / "hub-image.sh")
+            (ci_dir / "common.sh").write_text(
+                'CI_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"\n'
+                'cd "$CI_ROOT"\n'
+                'ci_run() {\n'
+                '  local label="$1"\n'
+                '  if [ "$label" = "Compose hub smoke" ]; then\n'
+                '    printf "%s\\n" "$CI_IMAGE_FIXTURE" > "$FIXTURE_CAPTURE"\n'
+                '    test -f "$CI_IMAGE_FIXTURE/.env"\n'
+                '  fi\n'
+                '}\n'
+            )
+            for name in ("compose.yaml", "extension-seccomp.json", "switch.sh"):
+                (docker_dir / name).write_text("# fixture\n")
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_exe.write(fake_bin / "docker", fake_exe.PYTHON + "raise SystemExit(0)\n")
+            capture = root / "captured-fixture"
+            env = {k: v for k, v in os.environ.items() if k not in ("RUNNER_TEMP", "TMPDIR")}
+            env.update(
+                CI_IMAGE_PREBUILT="1",
+                FIXTURE_CAPTURE=str(capture),
+                PATH=f"{fake_bin}{os.pathsep}{env.get('PATH', '')}",
+            )
+            if runner_temp is not None:
+                env["RUNNER_TEMP"] = str(runner_temp)
+            if tmpdir is not None:
+                env["TMPDIR"] = str(tmpdir)
+            result = subprocess.run(
+                [host_bash.bash(), str(ci_dir / "hub-image.sh"), "smoke"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            fixture = Path(capture.read_text().strip())
+            return fixture, fixture.exists()
+
+    def test_prefers_runner_temp_over_tmpdir_and_cleans_up(self):
+        with tempfile.TemporaryDirectory(prefix="hub-image-runner-") as runner_dir, \
+                tempfile.TemporaryDirectory(prefix="hub-image-tmp-") as tmp_dir:
+            fixture, still_exists = self.run_smoke(runner_temp=runner_dir + "/", tmpdir=tmp_dir)
+            self.assertEqual(fixture.parent.resolve(), Path(runner_dir).resolve())
+            self.assertRegex(fixture.name, r"^persona-ci-image\.")
+            self.assertFalse(still_exists)
+
+    def test_falls_back_to_tmpdir_when_runner_temp_is_unset_or_empty(self):
+        with tempfile.TemporaryDirectory(prefix="hub-image-tmp-") as tmp_dir:
+            for runner_temp in (None, ""):
+                with self.subTest(runner_temp=runner_temp):
+                    fixture, still_exists = self.run_smoke(runner_temp=runner_temp, tmpdir=tmp_dir)
+                    self.assertEqual(fixture.parent.resolve(), Path(tmp_dir).resolve())
+                    self.assertRegex(fixture.name, r"^persona-ci-image\.")
+                    self.assertFalse(still_exists)
 
 
 class RunnerTests(unittest.TestCase):

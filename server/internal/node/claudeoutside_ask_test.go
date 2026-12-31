@@ -294,12 +294,12 @@ func TestOutsideAskWithinMetaMinIntervalKeepsApprove(t *testing.T) {
 	inbox := newFakeInbox(t, p)
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "busy", inbox, nil)
 
-	// Warm n.metas within metaMinInterval with m.tool == "".
+	// Warm n.transcriptMetaCache.Metas().Snapshot() within metaMinInterval with m.tool == "".
 	if s := byID(listSessions(t, n))[sidA]; s.Capabilities == nil || s.Capabilities.Approve {
 		t.Fatalf("busy warm-up: caps=%+v, want Approve=false", s.Capabilities)
 	}
 
-	// Immediately append AskUserQuestion and flip to waiting without clearing n.metas.
+	// Immediately append AskUserQuestion and flip to waiting without clearing n.transcriptMetaCache.Metas().Snapshot().
 	appendLines(t, p, askCall(sidA, "toolu_cached", `{"questions":[{"question":"Proceed?","header":"Confirm","options":[{"label":"Yes"},{"label":"No"}],"multiSelect":false}]}`))
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 
@@ -413,9 +413,7 @@ func wireOutsideHub(t *testing.T, n *Node, onRequest func(ctx context.Context, m
 	go func() { _ = n.peer.Serve(ctx, h2nR) }()
 	t.Cleanup(func() {
 		waitFor(t, "listPush idle", func() bool {
-			n.listPush.mu.Lock()
-			defer n.listPush.mu.Unlock()
-			return !n.listPush.building
+			return !n.listPush.Building()
 		})
 		cancel()
 		_ = n2hW.Close()
@@ -768,7 +766,7 @@ func TestOutsideAskDoesNotBlockOnSubscriberPushLock(t *testing.T) {
 
 	// Simulate an active watch holding pushLock(sidA) during a slow-link catch-up.
 	n.mu.Lock()
-	n.watches[sidA] = &watch{}
+	n.watchBook.SetActive(sidA, &watch{})
 	n.mu.Unlock()
 	pushMu := n.pushLock(sidA)
 	pushMu.Lock()
@@ -837,9 +835,7 @@ func TestOutsideAskFlushesApproveEvenWhenLastListPreUpdated(t *testing.T) {
 	appendLines(t, p, askCall(sidA, "toolu_wireorder", `{"questions":[{"question":"Go?","header":"Run","options":[{"label":"Yes"},{"label":"No"}],"multiSelect":false}]}`))
 	writeOutsideClaude(t, home, sidA, "claude-desktop-3p", "waiting", inbox, nil)
 	preList := n.sessionList(context.Background(), false)
-	n.mu.Lock()
-	n.lastList = listKey(preList)
-	n.mu.Unlock()
+	n.inventory.SetKey(listKey(preList))
 
 	n.syncCodexCards(context.Background())
 

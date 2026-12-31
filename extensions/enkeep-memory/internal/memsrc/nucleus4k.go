@@ -48,6 +48,20 @@ type Nucleus4KStandingSummary struct {
 	OtherWarnBytes int  `json:"other_warn_bytes"`
 	OverMain       bool `json:"over_main"`
 	OverOther      bool `json:"over_other"`
+	CatalogCount   int  `json:"catalog_count,omitempty"`
+	CatalogBytes   int  `json:"catalog_bytes,omitempty"`
+	OverCatalog    bool `json:"over_catalog,omitempty"`
+}
+
+const (
+	PendingCorrectionWarnCount = 10
+	SceneCatalogWarnRows       = 60
+	SceneCatalogWarnBytes      = 12 << 10
+)
+
+type PendingCorrectionSummary struct {
+	Total, Sent, Blocked int
+	Reasons              map[string]int `json:"reasons,omitempty"`
 }
 
 func newNucleus4KStandingSummary() Nucleus4KStandingSummary {
@@ -61,6 +75,10 @@ func (s *Nucleus4KStandingSummary) add(id, text string, who *settle.WireWho) {
 	}
 	s.Count++
 	s.Bytes += size
+	if strings.HasPrefix(text, sceneCatalogTag) {
+		s.CatalogCount++
+		s.CatalogBytes += size
+	}
 	if !nucleus4KMainLeaderOnly(who) {
 		s.OtherCount++
 		s.OtherBytes += size
@@ -70,6 +88,39 @@ func (s *Nucleus4KStandingSummary) add(id, text string, who *settle.WireWho) {
 func (s *Nucleus4KStandingSummary) finish() {
 	s.OverMain = s.Bytes > s.MainWarnBytes
 	s.OverOther = s.OtherBytes > s.OtherWarnBytes
+	s.OverCatalog = s.CatalogCount > SceneCatalogWarnRows || s.CatalogBytes > SceneCatalogWarnBytes
+}
+
+func SummarizePendingCorrections(st *store.State, traces []entry.ExitTraceItem) (s PendingCorrectionSummary) {
+	s.Reasons = map[string]int{}
+	if st == nil {
+		return s
+	}
+	idx := make(map[string]entry.ExitTraceItem, len(traces))
+	for _, tr := range traces {
+		idx[tr.ID] = tr
+	}
+	for id, e := range st.Entries {
+		if !entry.IsPendingDisposition(e) {
+			continue
+		}
+		s.Total++
+		tr := idx[id]
+		if tr.Disposition == entry.ExitDispStanding {
+			s.Sent++
+			continue
+		}
+		reason := tr.ExcludeReason
+		if reason == "" {
+			reason = tr.Disposition
+		}
+		if reason == "" {
+			reason = "untraced"
+		}
+		s.Blocked++
+		s.Reasons[reason]++
+	}
+	return s
 }
 
 // SummarizeNucleus4KEntries computes both watermark estimates from wire entries.
@@ -119,8 +170,8 @@ func nucleus4KMainLeaderOnly(w *settle.WireWho) bool {
 
 // VerifyZeroLossPool evaluates the four zero-loss invariants comparing
 // baselineActiveIDs against the complete nucleus4k memory.entries pool:
-//   - Standing hygiene: zero life/health domain, zero where.mode=="limited",
-//     and zero tools-facet entries in the standing nucleus;
+//   - Standing hygiene: zero life/health domain, and zero limited-where or
+//     tools-facet entries outside the pending-correction segment;
 //   - Zero loss & recall rank floor: baselineStandingCount > 0, every baseline
 //     standing ID is present in standing or active recall, and every migrated
 //     active recall entry carries rank >= Nucleus4KDemotedRankMin (760);
@@ -138,6 +189,7 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 	for _, e := range pool {
 		if e.Standing {
 			standingByID[e.ID] = e
+			pendingSegment := strings.HasPrefix(e.Text, pendingCorrectionTag)
 			dom := strings.ToLower(strings.TrimSpace(e.Domain))
 			if dom == "" {
 				dom = deriveWireDomain(nil, e)
@@ -145,10 +197,10 @@ func VerifyZeroLossPool(baselineActiveIDs []string, pool []Entry, activeSources 
 			if dom == WireDomainLife || dom == WireDomainHealth {
 				rep.StandingLifeOrHealthCount++
 			}
-			if e.Where != nil && strings.EqualFold(strings.TrimSpace(e.Where.Mode), settle.WireModeLimited) {
+			if !pendingSegment && e.Where != nil && strings.EqualFold(strings.TrimSpace(e.Where.Mode), settle.WireModeLimited) {
 				rep.StandingLimitedWhereCount++
 			}
-			if strings.EqualFold(strings.TrimSpace(e.Facet), string(entry.Tools)) {
+			if !pendingSegment && strings.EqualFold(strings.TrimSpace(e.Facet), string(entry.Tools)) {
 				rep.StandingToolsFacetCount++
 			}
 			standingCands = append(standingCands, Candidate{
@@ -271,6 +323,18 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		if wantTrace {
 			allInput = append(allInput, c)
 		}
+		if nucleus4KIsCatalogCandidate(c) {
+			probe := Entry{ruleExecutors: []string{"main", "leader"}}
+			if len(c.ruleExecutors) > 0 {
+				probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: c.ruleExecutors}
+			}
+			narrowed, keep := applyRuleExecutorAllowlist(probe)
+			if !keep {
+				recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonApplicabilityNoSend, "")
+				continue
+			}
+			c.ruleExecutors = narrowed.Who.Executors
+		}
 		alreadyBlocked := c.ID != "" && wireNoSend[c.ID]
 		if noSend, _ := wireGate.evaluate(c, false, settle.WireApplicability{}, opts, alreadyBlocked); noSend {
 			if c.ID != "" {
@@ -286,11 +350,20 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		eligible = append(eligible, c)
 	}
 
-	// Qualification is decided once, before conflict arbitration. Only eligible
-	// hard rules may take part in the hard conflict set; profile candidates are
-	// limited to general overview profiles, not portrait claims or L0 identity.
-	var profilePool, hardPool []Candidate
+	// Qualification is decided once. Pending corrections and explicit non-hard
+	// confirmations form additive segments; only hard rules enter arbitration.
+	var profilePool, hardPool, extraPool []Candidate
 	for _, c := range eligible {
+		if c.Pending {
+			c.Text = pendingCorrectionTag + c.Text
+			extraPool = append(extraPool, c)
+			continue
+		}
+		if nucleus4KIsCatalogCandidate(c) {
+			c.Text = sceneCatalogTag + c.Text
+			extraPool = append(extraPool, c)
+			continue
+		}
 		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
 			if c.IsConfirmedHard() {
 				hardPool = append(hardPool, c)
@@ -361,6 +434,12 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	dedup := newApplicabilityGlobalDedup(32)
 	chosen := make([]Candidate, 0, len(hardPool)+1)
 	chosenIDs := make(map[string]bool, len(hardPool)+1)
+	addChosen := func(c Candidate) {
+		chosen = append(chosen, c)
+		if c.ID != "" {
+			chosenIDs[c.ID] = true
+		}
+	}
 	admit := func(c Candidate) {
 		if c.ID != "" && chosenIDs[c.ID] {
 			recordExcl(c, entry.ExitDispCoveredByStanding, "", c.ID)
@@ -371,10 +450,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			recordExcl(c, entry.ExitDispCoveredByStanding, "", priorID)
 			return
 		}
-		chosen = append(chosen, c)
-		if c.ID != "" {
-			chosenIDs[c.ID] = true
-		}
+		addChosen(c)
 		dedup.add(c, &ck)
 	}
 	if len(profilePool) > 0 {
@@ -382,6 +458,9 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	}
 	for _, c := range hardPool {
 		admit(c)
+	}
+	for _, c := range extraPool {
+		addChosen(c)
 	}
 
 	if !wantTrace {
@@ -444,19 +523,19 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 	if c.PersonalDetail {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KPersonalDetailRecallOnly, "", false
 	}
-	// Rule 1: tools / env_procedure -> dynamic recall only.
-	if strings.EqualFold(strings.TrimSpace(c.Facet), string(entry.Tools)) ||
-		c.MemoryClassV06 == string(entry.ClassEnvProcedure) {
+	// Rule 1: tools / env_procedure -> dynamic recall only (except pending corrections).
+	if !c.Pending && (strings.EqualFold(strings.TrimSpace(c.Facet), string(entry.Tools)) ||
+		c.MemoryClassV06 == string(entry.ClassEnvProcedure)) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KToolsRecallOnly, "", false
 	}
 	// Rule 2: non-universal where (limited/scoped) -> dynamic recall only.
-	if !nucleus4KWhereUniversal(c, asOfDay, opts) {
+	whereUniversal, pendingAllowed := nucleus4KWhereUniversal(c, asOfDay, opts)
+	if (!c.Pending && !whereUniversal) || (c.Pending && !pendingAllowed) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
-	// Rule 3: non-general domain (work / life / health) or sensitive life/health/portrait
-	// subject tags -> dynamic recall only (aligned with Hub standing privacy policy).
+	// Rule 3: domain and sensitive-subject admission (the latter still applies to pending).
 	dom := deriveCandidateDomain(c)
-	if (dom != "" && dom != WireDomainGeneral) || hasNucleus4KSensitiveSubject(c.Subjects) {
+	if hasNucleus4KSensitiveSubject(c.Subjects) || (dom != "" && dom != WireDomainGeneral && (!c.Pending || dom != WireDomainWork)) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KDomainRecallOnly, "", false
 	}
 	return "", "", "", true
@@ -486,6 +565,11 @@ func deriveCandidateDomain(c Candidate) string {
 	})
 }
 
+func nucleus4KIsCatalogCandidate(c Candidate) bool {
+	return c.FromLedger && c.LedgerStatus == entry.LedgerStatusActive &&
+		(c.UserEdited || entry.HasExplicitConfirmation(c.Origin, c.ConfirmedBy, c.HardReason))
+}
+
 // nucleus4KIsGeneralOverviewProfile admits only the overview-generated
 // general profile family. Portrait claims, L0 identity entries, and
 // ledger cognitive patterns are deliberately not profile candidates.
@@ -495,20 +579,42 @@ func nucleus4KIsGeneralOverviewProfile(c Candidate) bool {
 		strings.HasPrefix(c.ID, "ov:profile:")
 }
 
-// nucleus4KWhereUniversal checks the pure generic location admission rule on the
-// single production path (Scope + applicability fold): scoped or limited entries
-// stay in dynamic recall.
-func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) bool {
+// nucleus4KWhereUniversal returns the legacy non-pending admission result and
+// whether a pending correction's scope is actually delivered by the wire fold.
+func nucleus4KWhereUniversal(c Candidate, asOfDay string, opts ResidentOptions) (bool, bool) {
+	universal := true
+	scopeField := false
 	if sc := strings.ToLower(strings.TrimSpace(c.Scope)); sc != "" && sc != "global" && sc != "any" {
-		return false
+		universal, scopeField = false, true
 	}
-	if c.ApplicabilityReading != nil {
-		w := memsrcFoldForWire(opts.ClaimsSource, c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, asOfDay, false)
-		if w.Where.Mode == settle.WireModeLimited {
-			return false
+	if c.ApplicabilityReading == nil {
+		return universal, universal
+	}
+	if scopeField && !c.Pending {
+		return false, false
+	}
+	readingScoped := false
+	for _, g := range c.ApplicabilityReading.Groups {
+		if g.App.Place.Value == settle.TriLimited && len(g.App.Place.LimitedTo) > 0 {
+			readingScoped = true
 		}
 	}
-	return true
+	raw := memsrcFoldForWire(opts.ClaimsSource, c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, asOfDay, false)
+	if raw.Where.Mode == settle.WireModeLimited {
+		universal = false
+	}
+	if !c.Pending || (universal && !readingScoped) {
+		return universal, true
+	}
+	foldOpts := WireFoldOptions{Source: opts.ClaimsSource, Now: asOfDay}
+	if opts.WireFoldOptions != nil {
+		foldOpts = *opts.WireFoldOptions
+	}
+	w := foldReadingForWire(c.ID, *c.ApplicabilityReading, c.ApplicabilityCorrections, nil, foldOpts, nil, false)
+	if !scopeField && w.Where != nil && w.Where.Mode == settle.WireModeAny {
+		return universal, true
+	}
+	return universal, !w.NoSend && opts.WireApplicabilityActive && w.Where != nil && w.Where.Mode == settle.WireModeLimited
 }
 
 // arbitrateConflictingStanding detects mutually exclusive standing rules on the

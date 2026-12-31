@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -303,6 +302,8 @@ func (s *Service) tellCard(ix proto.Interaction) {
 	if !screencard.CurrentOccurrence(ix, s.pendingIx) {
 		return // do not publish a late announcement for a withdrawn screen
 	}
+	ix, name := s.followRow(ix) // as it is now: of two that tell a card, the one that looked first may come last
+	s.fleet.cards.NoteNamed(ix, name)
 	if err := s.hub.Tell(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix, Titles: ix.Titles}); err != nil {
 		return // the hub did not get it: nothing of it to take back (its handshake gets the pending cards again)
 	}
@@ -579,6 +580,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			if registered != nil {
 				registered(joined.Card())
 			}
+			approvaldurable.NotifyOnRegistered(ctx)
 			// Resumable node cards reconnect through reporter-less interaction.create requests; MCP elicitation cards
 			// are not resumable, so this branch never has a wait reporter to restore.
 			return s.await(ctx, joined.Card())
@@ -1319,14 +1321,15 @@ func (s *Service) visiblePendingInteractions() []proto.Interaction {
 	return out
 }
 
-// refreshPendingCards replays actionable state after session visibility changes.
-// It neither marks a card as told nor sends pushes or delegates it again. The cards
-// are copies, told through tellCard without their lock: a write
-// that stalls on the hub's connection must not hold up pendingIx or resolve, and
-// tellCard tells a card that ended meanwhile ended again, so none is resurrected.
-func (s *Service) refreshPendingCards() {
+// refreshPendingCards replays actionable state after session visibility changes; with renamed, only the cards on those
+// computers that the hub still has under an old name (Book.Renamed). It neither marks a card as told nor sends pushes or
+// delegates it again. The cards are copies, told through tellCard without their lock: a write that stalls on the hub's connection
+// must not hold up pendingIx or resolve, and tellCard tells a card that ended meanwhile ended again, so none is resurrected.
+func (s *Service) refreshPendingCards(renamed ...string) {
 	for _, ix := range fleetstate.UnclaimedDisplayCards(s.fleet.cards.Views(), true) {
-		s.tellCard(s.withTask(ix))
+		if len(renamed) == 0 || slices.Contains(renamed, ix.MachineID) && slices.Contains(s.fleet.cards.Renamed(ix.MachineID, s.followRow), ix.ID) {
+			s.tellCard(s.withTask(ix))
+		}
 	}
 }
 
@@ -1350,26 +1353,7 @@ func (s *Service) heldOnlySessions() map[[2]string]bool {
 // cardStateChanged refreshes todo views and the direction tree when a card is routed, escalated, or resolved, even if
 // the machine's serialized session list did not change (for example, flipping Delegating on a pending card or updating
 // a cross-machine folded sub-agent's card).
-func (s *Service) cardStateChanged(ix proto.Interaction) {
-	mid := s.canonical(ix.MachineID)
-	underMid, under, _, _ := s.foldedUnderWithMachine(mid, ix.SessionID)
-	if under == "" && ix.FoldedUnder != "" {
-		under, underMid = ix.FoldedUnder, ix.FoldedUnderMachineID
-	}
-	notify := func(machine string) {
-		if machine == "" {
-			return
-		}
-		s.todoRunsChanged(machine, true)
-	}
-	notify(mid)
-	if under != "" {
-		parentMid := s.canonical(cmp.Or(underMid, mid))
-		if parentMid != mid {
-			notify(parentMid)
-		}
-	}
-}
+func (s *Service) cardStateChanged(ix proto.Interaction) { s.todoRunEvents().CardStateChanged(ix) }
 
 // pendingIx is one pending interaction; false when it is not pending.
 func (s *Service) pendingIx(id string) (proto.Interaction, bool) {

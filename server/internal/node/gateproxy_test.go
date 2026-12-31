@@ -268,7 +268,7 @@ func TestGateLetsThroughWhatThePhoneConfirmed(t *testing.T) {
 // whole, as before.
 func TestGateWriteItCannotFollow(t *testing.T) {
 	// state: the gate asks whether the conversation is a guest's (larkCheckOutcome), as every node has it.
-	n := &Node{dir: t.TempDir(), state: newState(), logger: log.New(io.Discard, "", 0)}
+	n := &Node{dir: t.TempDir(), state: newRecords(), logger: log.New(io.Discard, "", 0)}
 	n.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate("http://api.example.test")}}, time.Now())
 	loop := `for i in 1 2; do ex POST /conversations/F$i/messages '{"text":"hi"}'; done`
 	ix := proto.Interaction{ExpiresAt: time.Now().Add(time.Minute)}
@@ -286,9 +286,9 @@ func TestGateWriteItCannotFollow(t *testing.T) {
 // credentials it has now: the proxy is the process's, not the connection's.
 func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 	api := newFakeAPI(t)
-	keeper := newAssistantKeeper()
+	keeper := newResidentShare()
 	discard := log.New(io.Discard, "", 0)
-	first := &Node{dir: t.TempDir(), keeperState: keeper, logger: discard}
+	first := &Node{dir: t.TempDir(), handsOn: keeper.kept, sharedGates: &keeper.gates, logger: discard}
 	first.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	t.Cleanup(func() { first.gates().Close() })
 	base, release, err := openGate(first, "ex", "")
@@ -296,7 +296,7 @@ func TestKeptConversationSendsThroughTheNextConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	next := &Node{dir: t.TempDir(), keeperState: keeper, logger: discard}
+	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, sharedGates: &keeper.gates, logger: discard}
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(api.URL)}}, time.Now())
 	next.editPolicy(func(c *proto.AssistantLark) { c.Gates[0].Env["EXAMPLE_TOKEN"] = "rotated" })
 	next.gates().Issue(next.policy.Snapshot(), "", []larkgate.LarkCall{{Gate: 0, Method: "POST", Path: "/conversations/F1/messages", Body: `{"text":"hi"}`}}, proto.LarkLetThrough{Kind: proto.LarkThroughCard}, time.Now())

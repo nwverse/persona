@@ -72,9 +72,8 @@ var movedClusters = []struct {
 	// callers. Those five file names are the old stems and stay, so only the 82 moved exports are locked.
 	{"node", "node/assistantrecovery", nil, nil},
 	// The Codex queue extraction (#32591): the queue cache/edit/send-now and native queue rules. The root keeps the
-	// same-stem adapters codex_queue_cache.go, codex_queue_edit.go, codex_queue_sendnow.go, codex_native_queue.go and
-	// codex_desktop_native_queue.go (plus codex_registry.go and codex_remote.go as callers); the package's exports are
-	// the moved cluster and are absent from the root.
+	// same-stem adapters codex_queue_cache.go and codex_native_queue.go (plus codex_registry.go and codex_remote.go as
+	// callers); the package's exports are the moved cluster and are absent from the root.
 	{"node", "node/codexqueue", nil, nil},
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
@@ -617,10 +616,9 @@ var movedClusters = []struct {
 	// files call, and the root's own part of the writes and links) matches no prefix; the root's integration tests keep
 	// their files' names.
 	{"assistant", "assistant/task/routes", []string{"task_writes", "task_links"}, nil},
-	// Tell Health (#7891, #14714): the receipt route, the training chat's pointer and the single worker that delivers
-	// the sentences in order. kernel/assembly supplies the Host, failure push and conditional route registration;
-	// health.go keeps the accessor and training-chat read, and health_layer.go the Health module's adapter. Neither
-	// matches the moved prefix; the root's integration tests keep their files' names.
+	// Tell Health (#7891, #14714): the host side of the claimed extension's delivery and the chat pointers.
+	// kernel/assembly supplies the Host; health.go keeps the accessor and training-chat read, and health_layer.go the
+	// Health module's adapter. Neither matches the moved prefix; the root's integration tests keep their files' names.
 	{"assistant", "assistant/healthtell", []string{"health_tell"}, nil},
 	// The development update (#7891): the loop with which a manager that runs on its own follows its node's
 	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.

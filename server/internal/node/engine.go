@@ -306,7 +306,7 @@ func (n *Node) syncExtraEngineHostsLocked(on bool) (changed bool, terms map[stri
 	for _, h := range added {
 		n.startHostWatchLocked(h)
 	}
-	n.outsideListGen.Add(1)
+	n.inventory.BumpGeneration(&n.outsideListGen)
 	return true, terms
 }
 
@@ -317,19 +317,15 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 	resolved := n.resolveCodexRows(nil)
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
-	terms := map[string]*termStream{}
+	n.inventory.ResetProbe()
 	v := n.panes.View()
-	for id, s := range n.terms {
+	terms := n.terms.Take(func(id string) bool {
 		pane, isPane := strings.CutPrefix(id, panePrefix)
 		if a, ok := v.AgentOK(id); !isPane && ok {
 			pane = a.PaneID
 		}
-		if pane != "" && gone(pane) {
-			terms[id] = s
-			delete(n.terms, id)
-		}
-	}
+		return pane != "" && gone(pane)
+	})
 	n.panes.RemoveHosts(n.sweepingGrants(resolved), kinds)
 	return terms
 }
@@ -387,13 +383,11 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.eng.name, n.eng.set = engine, &c
 	n.mu.Lock()
 	n.panes.SwitchHosts(n.sweepingGrants(readonlyreport.CodexSessions{})) // no row is left to resolve
-	gen := n.outsideListGen.Add(1)                                        // a list begun before the switch is not published after it
+	gen := n.inventory.SwitchGeneration(&n.outsideListGen)                // a list begun before the switch is not published after it
 	n.panePIDs = map[string]panePID{}
-	n.codexPanePIDs, n.lastList = nil, ""
+	n.codexPanePIDs = nil
 	n.processSessions = nil
-	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
-	terms := n.terms
-	n.terms = nil
+	terms := n.terms.Take(func(string) bool { return true })
 	n.mu.Unlock()
 	n.sent.Forget() // the new engine's list goes once even when the old one's was the same (sessions_sent.go)
 	traexCache.Lock()
@@ -402,7 +396,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.startWatchLocked()
 	n.eng.mu.Unlock()
 	n.eng.use.Unlock()
-	n.finishTermStreams(terms, "the machine's terminal engine changed")
+	n.terms.End(n.peer, terms, "the machine's terminal engine changed")
 	n.logf("engine: now %v (default %q)", c.Hosts, c.Default)
 
 	// The new engine's list goes to the hub when it is ready, not before the reply: building it asks the engine, scans
@@ -418,17 +412,6 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 		n.publishGen(list, gen, incomplete)
 	}()
 	return nil
-}
-
-// finishTermStreams stops detached streams and tells the hub why. It runs outside the engine and node locks.
-func (n *Node) finishTermStreams(terms map[string]*termStream, why string) {
-	for id, s := range terms {
-		control := s.Driver() != nil || s.IsFit() // a fit gives its size back as its drive ends (terminal_fit.go)
-		n.stopTermStream(s)
-		if n.peer != nil {
-			_ = n.peer.Notify("terminal.end", map[string]any{"session_id": id, "error": why, "control": control})
-		}
-	}
 }
 
 var engineDrivers = engineRegistry{

@@ -2,6 +2,7 @@
 // Wide screens (lg+) get a resizable column that pushes the page; narrower ones an overlay over the page.
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../../../lib/panel";
+import { registerDesktopCloseHandler } from "../../../lib/desktop-close";
 import { panelReturns } from "../../../lib/panel-memory-session";
 import { focusPageFallback, isTextField, pageOpener } from "../../../lib/page-focus";
 import { SidesPanel } from "./side-panel-chunks";
@@ -22,7 +23,11 @@ import { PageBoundary } from "../../PageBoundary";
 import { ConversationTasksPanel } from "../../chat/ConversationTasksPanel";
 import { panelLabel, useWorkspaceRow, type WorkspaceView } from "../../WorkspaceTabs";
 import { useWorkspaceLab } from "../../../lib/workspace";
+import { useBotChatShut } from "../../../lib/bot-shut";
+import { lazyPage } from "../../../lib/lazy-page";
 import "./SidePanel.css";
+
+const DeletedConversation = lazyPage(() => import("../../DeletedConversation").then((m) => m.DeletedConversation));
 
 // Files, Git, the file viewer and a link load when one is first opened (#2673): with their viewers (sheets, Office,
 // compare, documents) they are a large part of the main bundle no first screen needs. So do a task's and an Agent's
@@ -395,7 +400,7 @@ export function SidePanelView({
   const content = blank ? null : (
     <PageBoundary key={contentKey} page={pageKey ?? JSON.stringify(panel)}>
       <Suspense fallback={loading}>
-        {keptShown ? null : panel.kind === "new-tab" ? workspace?.newTab : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : body(panel, onClose)}
+        {keptShown ? null : panel.kind === "new-tab" ? workspace?.newTab : renderPanel ? renderPanel(panel, { onClose, onBack: back }) : <PanelBody p={panel} onClose={onClose} />}
       </Suspense>
     </PageBoundary>
   );
@@ -448,7 +453,7 @@ export function SidePanelView({
                     {own(p, (
                       <PageBoundary page={keptKey(p)}>
                         <Suspense fallback={loading}>
-                          {renderPanel ? renderPanel(p, { onClose, onBack: back }) : body(p, onClose)}
+                          {renderPanel ? renderPanel(p, { onClose, onBack: back }) : <PanelBody p={p} onClose={onClose} />}
                         </Suspense>
                       </PageBoundary>
                     ))}
@@ -913,6 +918,25 @@ function SidePanelBody({
   useEffect(() => {
     if (orphan) handleClose();
   });
+
+  // macOS Cmd+W closes the active right-hand pane (or temporary workspace tab) before the app window.
+  const desktopCloseState = useRef({ open, leaving, maximized, narrow, workspace, handleClose });
+  desktopCloseState.current = { open, leaving, maximized, narrow, workspace, handleClose };
+  const isShellPanel = deps?.panel === undefined;
+  useEffect(() => {
+    if (!isShellPanel) return;
+    return registerDesktopCloseHandler(() => {
+      const cur = desktopCloseState.current;
+      if (!cur.open || cur.leaving || (cur.maximized && !cur.narrow)) return false;
+      const unsaved = aside.current?.querySelector("[data-unsaved-edit]");
+      if (unsaved && !unsaved.dispatchEvent(new CustomEvent("persona:escape-unsaved", { cancelable: true }))) {
+        return true;
+      }
+      if (cur.workspace?.closeTemp?.()) return true;
+      cur.handleClose();
+      return true;
+    }, 20);
+  }, [isShellPanel]);
   const target = drawn?.kind === "extension-conversation" ? drawn.conversation.key : drawn;
   const pageKey = target ? (hasScope ? JSON.stringify([scopeEpoch, target]) : JSON.stringify(target)) : undefined;
   const viewProps: SidePanelViewProps = {
@@ -1017,6 +1041,12 @@ function OverviewSlot({ mid, sid }: { mid: string; sid: string }) {
     return told;
   }, []);
   return <div data-overview-slot={`${mid}/${sid}`} className="flex min-h-0 flex-1 flex-col" />;
+}
+
+/** A panel of a chat shows what is in it (its changes, its commands, its terminal): with a bot kept to Orca, none does. */
+function PanelBody({ p, onClose }: { p: Panel; onClose: () => void }) {
+  const mid = "mid" in p ? p.mid : "", sid = ("sid" in p && p.sid) || "";
+  return useBotChatShut(mid, sid) ? <DeletedConversation mid={mid} sid={sid} onClose={onClose} /> : body(p, onClose);
 }
 
 function body(p: Panel, onClose: () => void) {

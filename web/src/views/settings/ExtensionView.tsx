@@ -9,7 +9,7 @@
 import { pickFiles, uploadFiles, uploadProblem, type UploadProgress } from "../../lib/extension-upload";
 import { knownPlace } from "../../lib/extension-slots";
 import { Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ApiError, credentialOwner, errorText, getToken, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
+import { ApiError, credentialOwner, errorText, getToken, isTransient, jitteredDelay, onCredentialChange, subscribeCredentialOwner } from "../../lib/api";
 import { browserStorage } from "../../lib/compatibility";
 import { BASE, stripBase } from "../../lib/base";
 import { currentRoster, onRoster } from "../../lib/managers";
@@ -64,6 +64,10 @@ import { ExtensionOwnerScope } from "../../lib/extension-owner";
 const fieldBaseClass =
   "h-8 rounded-control bg-field px-2.5 text-meta text-ink shadow-inset-field outline-none placeholder:text-ink-3 focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60";
 const inputClass = `w-full ${fieldBaseClass}`;
+
+/** Failed draws in a row nothing is said of: about 15 s of trying again. */
+const QUIET_TRIES = 5;
+const outOfReach = (e: unknown) => isTransient(e) || (e instanceof ApiError && e.code === "assistant_offline");
 
 /**
  * Draws again while the view is on screen (docs/extensions/extensions.md "Refresh"): `delay` ms after it was last drawn, never while the
@@ -217,6 +221,8 @@ type WorkspaceAccess = {
   navPage: boolean;
   discussion: boolean;
   installation?: number;
+  rediscovering: boolean;
+  redraw: number;
 };
 
 export function ExtensionUI({ workspace, ...props }: ExtensionUIProps & { workspace?: WorkspaceAccess }) {
@@ -229,30 +235,39 @@ function ExtensionWorkspace({ access, ...props }: ExtensionUIProps & { access: W
   const ready = useSyncExternalStore(onAppSocket, appSocketReady, () => false);
   const roster = useSyncExternalStore(onRoster, currentRoster, currentRoster);
   const manager = roster?.managers.find((m) => m.id === props.setupOwner);
-  const installation = access.navPage ? access.installation : undefined;
+  const { installation } = access;
+  const navigation = access.navPage && !httpOnlyUI(props.extension);
+  const [requiresNavigation, setRequiresNavigation] = useState(navigation);
+  if (navigation && !requiresNavigation) setRequiresNavigation(true);
   const page = JSON.stringify([owner, props.setupOwner, props.extension, props.ui, props.state]);
-  const identity = JSON.stringify([page, hub, manager?.since, installation]);
   const [denied, deny] = useState<string>();
-  const [protectedPage, setProtectedPage] = useState<{ page: string; identity: string }>();
+  const [protectedPage, setProtectedPage] = useState<string>();
   const reportView = props.onView;
   // A normal page can become private in an action response. Keep that result
   // mounted for this visit until its access changes.
   const onView = useCallback<NonNullable<ExtensionUIProps["onView"]>>(function trackView(view, ...args) {
-    if (view.no_cache && access.navPage) setProtectedPage({ page, identity });
+    if (view.no_cache && navigation) setProtectedPage(page);
     reportView?.(view, ...args);
-  }, [page, identity, access.navPage, reportView]);
-  const protectedResult = protectedPage?.page === page;
-  const workspace = access.discussion || protectedResult;
-  const visit = useMemo(() => workspace && installation ? {
-    installation, revoke: () => deny(identity),
-  } : undefined, [workspace, identity, installation]);
-  if (workspace && (!ready || (roster && !manager?.online) || !visit || identity === denied ||
-      (!access.discussion && protectedResult && protectedPage.identity !== identity))) {
+  }, [page, navigation, reportView]);
+  const sensitive = access.discussion || protectedPage === page;
+  const managed = navigation || requiresNavigation || sensitive;
+  // The first manager hello can name a previously implicit default. An
+  // unregistered page keeps its existing renderer during that negotiation.
+  const identity = managed
+    ? JSON.stringify([page, hub, manager?.since, installation, access.redraw])
+    : JSON.stringify([owner, hub, props.extension, props.ui, props.state, access.redraw]);
+  const visit = useMemo(() => navigation && installation ? {
+    installation, sensitive, revoke: () => deny(identity),
+  } : undefined, [navigation, identity, installation, sensitive]);
+  // Keep the admission requirement while discovery is empty. A new, eligible
+  // generation mounts a blank surface and never reuses the previous renderer.
+  if (access.rediscovering || (managed &&
+      (!navigation || (sensitive && (!ready || !visit)) || (roster && !manager?.online) || identity === denied))) {
     return props.missingView ?? null;
   }
   return (
-    <ExtensionVisit.Provider key={access.discussion ? identity : undefined} value={visit}>
-      <ExtensionSurface {...props} remember={props.remember && !workspace} onView={onView} />
+    <ExtensionVisit.Provider key={identity} value={visit}>
+      <ExtensionSurface {...props} remember={props.remember && !sensitive} onView={onView} />
     </ExtensionVisit.Provider>
   );
 }
@@ -299,7 +314,7 @@ function ExtensionSurface({ client, manager, webBundlePlace, onFullViewport, ...
 function ExtensionView({ remember, target, partition, onView: onViewProp, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
   const workspace = useContext(ExtensionVisit);
   useLayoutEffect(() => {
-    if (workspace) forgetExtensionView({ extension: props.extension, ui: props.ui });
+    if (workspace?.sensitive) forgetExtensionView({ extension: props.extension, ui: props.ui });
   }, [workspace, props.extension, props.ui]);
   const supported = useStore((s) => canTryUIStream(s.features));
   const known = useStore((s) => s.features.length > 0);
@@ -310,10 +325,11 @@ function ExtensionView({ remember, target, partition, onView: onViewProp, ...pro
   if (ready) negotiated.current = true;
   // System/embedded slots remain full fitted snapshots. Old hubs keep the exact existing component.
   // Another manager's extension draws over HTTP, which names its manager on each request (docs/assistant/managers.md "Clients").
+  // So does a panel beside a conversation: the stream's open does not carry which one.
   // The manager's own pages (an id starting with "-": the subscription pages #2041, Dashboards #15017) are drawn over HTTP
   // only, so they have nothing to wait for the hello for either.
   const managerPage = httpOnlyUI(props.extension);
-  const httpOnly = !!(props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
+  const httpOnly = !!(props.context?.conversation || props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
   const language = currentLanguage();
   const rememberState = Boolean(remember && !props.compact && !props.embedded && !props.state);
   const scope = useMemo(feedCacheScope, []);
@@ -605,6 +621,7 @@ export function LegacyExtensionUI({
   const [query, setQuery] = useState(""); // the search box as typed
   const stateRef = useRef<string | undefined>(top.state);
   const drawnRef = useRef(false); // a view has been drawn
+  const gap = useRef<{ tries: number; timer?: ReturnType<typeof setTimeout> }>({ tries: 0 }); // failed draws in a row, and the next try
   const asked = useRef(0);
   const visitRef = useRef(0);
   const inFlightRef = useRef(false);
@@ -634,6 +651,7 @@ export function LegacyExtensionUI({
       inFlightRef.current = false;
       live.forEach((f) => clearTimeout(f.timer));
       live.clear();
+      clearTimeout(gap.current.timer);
       clearTimeout(copiedTimer.current);
       if (confirmingRef.current) {
         const pending = confirmingRef.current;
@@ -700,6 +718,7 @@ export function LegacyExtensionUI({
       setStack(nextStack);
     }
     drawnRef.current = true;
+    gap.current.tries = 0;
     if (current.length === 1) usedRememberedRef.current = false;
     // a control's choice stays only while its request is on its way: once answered, what the extension draws is shown
     setControls((c) => keepFlying(c, flight.current));
@@ -713,6 +732,7 @@ export function LegacyExtensionUI({
   // and is not drawn, nor its error shown (#4931).
   const load = useCallback((keep?: boolean) => {
     refreshPending.current = false;
+    clearTimeout(gap.current.timer);
     const mine = ++asked.current;
     const loadMine = ++loadReqRef.current;
     const expectedKey = pageKey;
@@ -754,6 +774,13 @@ export function LegacyExtensionUI({
         else if (onMissing && e instanceof ApiError && e.status === 404 && depth === 1) onMissing();
         else if (onFailed && !drawnRef.current) onFailed(e);
         else {
+          // Beside a conversation, out of reach for a moment (the server or its assistant restarts): what is drawn stays
+          // and it asks again by itself, saying so only when that goes on.
+          if (context?.conversation && outOfReach(e)) {
+            const tries = gap.current.tries++;
+            gap.current.timer = setTimeout(() => load(keep === true || drawnRef.current), jitteredDelay(Math.min(500 * 2 ** tries, 15_000)));
+            if (tries < QUIET_TRIES) return;
+          }
           const notFound = !drawnRef.current && depth === 1 && e instanceof ApiError && e.status === 404;
           setFailure({ message: errorText(e), attempt: mine, notFound, checkSetup: notFound && setupOwner !== undefined && !httpOnlyUI(extension) });
           setDrawnAt(Date.now()); // a failed refresh waits a whole interval too
@@ -770,6 +797,7 @@ export function LegacyExtensionUI({
   // a new page (pushed, popped, another one): its own state, a fresh view
   useEffect(() => {
     visitRef.current += 1;
+    gap.current.tries = 0;
     stateRef.current = top.state;
     drawnRef.current = false;
     flight.current.forEach((f) => clearTimeout(f.timer));

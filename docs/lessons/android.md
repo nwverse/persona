@@ -1,5 +1,13 @@
 # Lessons: Android
 
+## An open chat can be folded under another one (#50240)
+
+A bot's old main chat and its closed chats become side sessions of the new main chat. `rememberChildSessionHome` reads the
+fold on every session update, so a page that was already open changed its key to the parent's: another transcript and
+another draft under the user's fingers. A test that opens a folded session from the start does not catch it. Begin with the
+chat unfolded, fold it while the page is up, and check the page, the draft and the key of the next send. Saved answers have a
+similar trap: the draft journal fingerprints the whole card, so leave out every field that only says whose card it is.
+
 ## Test Overview before opening a conversation (#49807)
 
 A cached Today card depends on visiting the main conversation and on the card surviving feed eviction. Exercise a
@@ -466,6 +474,24 @@ delta protocol where the hub has one (`since` for sessions and the Inbox). Count
 reads, many hints, a few watched rows): that is what regressed, not any single response. `largeHeap` would only have moved the limit.
 When adding a defaulted method to a transport interface, look for `object : X by delegate` fakes that override the old method: the
 new default runs on the delegate and bypasses the override.
+
+A bound on what is kept does not bound the read that fills it. The feed of a closed conversation was capped, but its first read
+added up every page before the cap applied, once for each part of the app that asked during a start, and an open conversation had
+no cap: 58 pages of about 700 KB, read three or four times over, ended a 256 MiB heap during a start. Share one read per key,
+drop what the budget does not keep while the pages go by, and ask for the newest range where the hub has one. Measure a
+value without building it: `body.toString().length` wrote each card's JSON out only to count it.
+
+Bounding such a read makes it a small protocol of its own, and each shortcut in it lost something. Exempting the cards already held
+let a reread keep ten times the budget; dropping their newer copies brought old states back, so a dropped copy has to take the
+held one with it. A second lane for older cards put a dismissed plan back to open. The time of the last card held, which an
+event may have brought, hid the cards missed before it. Keep one lane, one place that checks and takes a whole answer in, and the
+hub's own time to go on from. Test it with random sequences against a model of the hub, and give that model what the hub has:
+one without plans, to-dos or a time of change apart from a card's own time passed 200,000 sequences with all of this in place.
+
+The next model had all that, but one manager and nothing shared between conversations, and passed as many. What it left out was
+where the next defects were: plans that two conversations both bring need an order across their reads, a hub's time holds for
+one connection to one manager, and a list of what is open also says what is not. A note that something might be missing may only
+be crossed out by an answer asked for after it was made, and "there is no room" has to be asked again when something shrinks.
 
 A projection change also changes what the cursor names (#25102). A failed transition must keep the former list and its cursor.
 An item absent from a smaller projection can still exist, so preserve its draft until a read can establish whether it changed.
@@ -1403,3 +1429,63 @@ on each new value, so `features_changed` must not replace it: every assistant re
 `serverFeatures` and `offeredHello`, the hello as the hub would say it now. Read `offeredHello` for a capability that comes
 and goes with a manager, and `currentHello` for which socket this is. `UIPlacementsReader` compares only the placement
 features, so another feature neither reads the layout again nor ends an edit.
+
+## Answer the card the hub lists, not the copy the page draws (#50240)
+
+A side chat's own page draws its card without `folded_under`, so it reads as the page's own. `ChatTaps.canTap` sends an answer only
+for a card equal to the listed one, so every tap on such a page was dropped without a word, with the options still enabled. Map a
+card changed for display back to the listed one first (`Interaction.listedIn`). A test that calls the answer callback of the drawn
+card directly does not see this; `SideSessionHomeTest.aSidesCardIsAnsweredInItsOwnChatAsTheHubListsIt` does. The
+Agents page had the same trap: it writes the bot's and the chat's name on a card for display, so its answers compare with
+`Interaction.isStill`.
+
+## A title in the list is not a title for the card (#50606)
+
+The hub decides what a waiting card may call its chat, apart from what the session lists show. A screen that finds a card's title
+missing must not look the session up and use its name: the hub may have kept it off on purpose. Name a bot's card with
+`Interaction.named` or `botCardName`, and test with a listed session that has a name and a card that has none. A copy
+outlives the change as well: the page's opened card, a kept list, and a notification on the shade, which nobody redraws unless told to.
+
+## The notification settings at hand are the selected hub's (#50708)
+
+`NotificationPreferencesSource.preferences` follows the hub group selected in the app, while requests, events and notifications come from
+every paired group. Reading it to draw a notification again gave a request of one hub the lock screen setting of another. Ask for
+`knownPreferences(GroupKeys.namespaceOf(machineId))`, take null as "show nothing on the lock screen", and test with two groups whose
+settings differ: with one hub, or two that agree, the mistake does not show.
+
+## What a later answer says can be older (#51008)
+
+A block of a bot reaches the app by a row it reads, a list and cards that are pushed, and requests that are refused. The row read
+before the block can come after all of them and open the chat again, and the list still has the chat while the row already says that it
+is blocked. Give each question a number, let an answer count only against words from before it was asked, and take a chat's return to
+the list as news only once it was gone. A fixed order of events in a test hides all of this: the state came to rest wrongly only
+in a simulation that delivers pushes in order and answers whenever they like. A kept list restored at a start is no news either.
+
+## A refusal speaks for one try (#51008)
+
+"Not delivered" on a refusal is about the request it answers. When an earlier try of the same message ended without a receipt, that one
+may have arrived. The queue loses this on the way: a message the user sends again goes back to Queued, and offline to Waiting, both of
+which look like never sent. Keep the doubt with the entry until a try is decided, and test the refusal after a lost answer, after a
+retry by hand and after a try that never left the phone.
+
+## A hub that is back at once leaves no gap to see (#51008)
+
+`connection.state` is a `StateFlow`: a hub that restarts and answers within a moment goes from Online to Online for a collector that was
+busy, so the cards were not read again and a card the hub had dropped stayed on the phone. Go by the hello as well
+(`currentHello.generation`), which is another one for every socket. The first read after a reconnect in `GroupRuntime` only holds the
+sending gate and throws its answer away.
+
+## A page can be open on a chat that no list has (#51008)
+
+A chat opened from a notification is outside the first page of the sessions, its bot may have been taken off the list by the user, and a
+bot entered by hand has a row without any `bot` while nothing is wrong with it. Tests with one listed bot and one listed chat passed for
+all three, and against a real hub the page stayed open, or never opened again. When a page depends on a row, read the rows an event
+names by themselves if the list lacks them, remember which row said something so that the same row can take it back, and find out whose a
+chat is from the chat's own row. Test with more rows than one page holds and with the row off the list.
+
+## A copy with fields set to null forgets the next field (#51080)
+
+`Session.inOrcaOnly()` took the previews off a blocked bot's row by naming them, and left the failure, the start and turn errors, the work
+line with its closeout and the held messages, which the row's line and the search read. A session has over a hundred fields and gets new
+ones. Where a value must lose all text, build it from the few fields that stay (`Interaction.inOrcaOnly`), or walk the serial descriptor in
+a test, fill every text and compare what is left with a list of names. Copies held elsewhere, such as a search's answer, need it as well.

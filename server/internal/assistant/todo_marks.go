@@ -70,7 +70,7 @@ func (s *Service) restoreTodoIn(ctx context.Context, personal db.PersonalTodoSto
 			}
 			return st.RestoreTodo(ctx, id, now)
 		},
-		func(r *db.TodoRow) error { r.RestoredAt = &now; return nil })
+		func(r *db.TodoRow) error { r.RestoredAt = &now; r.StateRevision++; return nil })
 }
 
 // setTodoSomeday puts todo id off to Someday until until, or with nil takes it out; db.ErrTodoCompleted when until is
@@ -105,7 +105,7 @@ func (s *Service) takeUpResumed(ctx context.Context, on resumeTodoUndo, unchange
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 	defer cancel()
 	still := func() bool { // asked under todoBook.writing, as every mark is written under it
-		t, ok := s.openTodoOfAgent(on.machineID, on.sessionID)
+		t, ok := s.todos.activeTodo([2]string{on.machineID, on.sessionID})
 		return ok && t.ID == on.todoID && t.SomedayUntil != nil && unchanged()
 	}
 	if _, err := s.markTodo(ctx, on.todoID, func(st todoStore) (*db.TodoRow, error) {

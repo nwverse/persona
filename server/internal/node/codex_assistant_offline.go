@@ -7,9 +7,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 )
 
 const codexAssistantRetry = 5 * time.Second
@@ -22,22 +23,22 @@ type codexAssistantMiss struct {
 	until   time.Time
 }
 
-func (n *Node) resolvedCodexAssistantDir(id string, st sessionState, pass *codexRound) string {
-	if st.Cwd != "" {
-		if n.ownedCodexAssistantDir(st.Cwd, n.assistantManagerID.Load(), pass.rolloutFacts().files()) != "" {
-			return st.Cwd
+func (n *Node) resolvedCodexAssistantDir(id, storedCwd string, pass *codexRound) string {
+	if storedCwd != "" {
+		if n.ownedCodexAssistantDir(storedCwd, n.assistantManagerID.Load(), pass.rolloutFacts().files()) != "" {
+			return storedCwd
 		}
 		return ""
 	}
 	if n.state == nil || n.codices == nil || !validID(id) || n.sessionListingPending.Load() {
 		return ""
 	}
-	current, ok := n.state.get(id)
-	if !ok || !canRestoreCodexAssistant(current) {
+	current, ok := n.state.Get(id)
+	if !ok || !current.CanRestoreCodexAssistant() {
 		return ""
 	}
-	if current.Cwd != "" {
-		return n.resolvedCodexAssistantDir(id, current, pass)
+	if current.Cwd() != "" {
+		return n.resolvedCodexAssistantDir(id, current.Cwd(), pass)
 	}
 	manager := n.assistantManagerID.Load()
 	if manager != nil && *manager == "" || manager == nil && n.sessionScope == nil {
@@ -65,22 +66,7 @@ func (n *Node) resolvedCodexAssistantDir(id string, st sessionState, pass *codex
 	if source.home == "" && n.registerCanonicalCodex(rollout.home, rollout.thread, rollout.path) != id {
 		return ""
 	}
-	resolved := ""
-	n.state.update(id, func(v *sessionState) bool {
-		if n.assistantManagerID.Load() != manager || !canRestoreCodexAssistant(*v) ||
-			v.CreationID != current.CreationID || v.Incarnation != current.Incarnation || v.TodoCreationID != current.TodoCreationID {
-			return false
-		}
-		if v.Cwd != "" {
-			if v.Cwd == cwd {
-				resolved = cwd
-			}
-			return false
-		}
-		v.Cwd, resolved = cwd, cwd
-		return true
-	})
-	return resolved
+	return n.state.ReuseCodexDirectory(id, cwd, current.CreationID(), current.Incarnation(), current.TodoCreationID(), manager, n.assistantManagerID.Load)
 }
 
 func (n *Node) checkAssistantDir(cwd string, manager *string) error {
@@ -111,18 +97,12 @@ func (n *Node) checkLiveAssistantDir(ref nodeassistant.Ref) error {
 	return nil
 }
 
-func (n *Node) codexAssistantResumeDir(id string, st sessionState) (string, error) {
-	cwd := st.Cwd
+func (n *Node) codexAssistantResumeDir(id string, st record.View) (string, error) {
+	cwd := st.Cwd()
 	if cwd == "" {
-		cwd = n.resolvedCodexAssistantDir(id, st, nil)
+		cwd = n.resolvedCodexAssistantDir(id, st.Cwd(), nil)
 	}
 	return cwd, n.checkAssistantDir(cwd, n.assistantManagerID.Load())
-}
-
-func canRestoreCodexAssistant(st sessionState) bool {
-	return st.Pane == "" && !st.PersonaTab && st.OrcaTerminal == nil && !st.OrcaBackendWorkspace &&
-		!st.RuntimeAssistant && st.EngineRuntime == "" && st.LaunchTranscript == "" && !st.RemoteAgent && !st.ExternalResume &&
-		!st.IsSubagent && !st.SegmentRetired && st.SideOf == "" && st.RoundForkOf == "" && !proto.IsExternalLauncher(st.Launcher)
 }
 
 func (n *Node) offlineCodexAssistantSource(id string, src codexSource, pass *rolloutRound) codexSource {
@@ -193,9 +173,9 @@ func (n *Node) verifiedCodexAssistantDir(id string, src codexSource, manager *st
 	if cwd == "" {
 		return ""
 	}
-	origin := readCodexOriginHeader(src.path, pass, false)
-	if origin.originator != codexAssistantClient || origin.cli || origin.source == "cli" || origin.source == "tui" ||
-		origin.exec || origin.guardian || origin.sub || origin.agentCreated || origin.desktopThread(src, pass) {
+	origin := codexdesktop.ReadOriginNow(src.path)
+	if origin.Originator() != codexAssistantClient || origin.CLI() || origin.Source() == "cli" || origin.Source() == "tui" ||
+		origin.Exec() || origin.Guardian() || origin.Sub() || origin.AgentCreated() || desktopOriginThread(origin, src, pass) {
 		return ""
 	}
 	if n.codexAssistantOwnedElsewhere(id, src) {
@@ -248,7 +228,7 @@ func (n *Node) codexAssistantOwnedElsewhere(id string, src codexSource) bool {
 	n.mu.Lock()
 	_, agent := n.panes.View().AgentOK(id)
 	proc := n.processes.Has(id)
-	cachedPath := n.paths[id]
+	cachedPath := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	if agent || proc || n.paneOf(id) != "" || n.externalStarts.has(id) ||
 		isClaudeTranscript(cachedPath, id) || n.isRoundFork(id) {

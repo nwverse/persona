@@ -18,11 +18,6 @@ import (
 // Codex launcher the assistant reads and writes the same directory (codexMemoryPrompt), and a Claude conversation in
 // any profile is told to (autoMemoryDirectory, memory_merge.go), so it is one memory either way.
 
-// memoryOp is the root wire-decoded memory operation. The dream/card engine
-// moved to node/localext (W8-1b #33387); this alias keeps node.go's decode and
-// the root white-box tests on the old type name and JSON shape.
-type memoryOp = localext.MemoryOp
-
 // MemoryFile is the node root's JSON wire record for one memory file. The card
 // projection engine lives in node/localext and uses an unexported-field alias
 // of the same shape; this exported root record stays the manager-facing type
@@ -42,10 +37,6 @@ var (
 	memoryNameRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,100}\.md$`)
 )
 
-// dreamNoteName keeps the root white-box merge tests on the old constant; the
-// dream engine's copy lives in node/localext (W8-1b #33387).
-const dreamNoteName = localext.DreamNoteName
-
 // memoryDir is the memory for cwd. The assistant's own directory has one, whichever Claude profile a conversation
 // runs in: the project's memory in the node's default config directory, a fixed place that does not depend on which
 // directories exist (#9440). Any other directory (the Health space) keeps where Claude Code puts it: the first config
@@ -53,7 +44,7 @@ const dreamNoteName = localext.DreamNoteName
 func (n *Node) memoryDir(cwd string) string {
 	key := memoryKey(cwd)
 	if oneMemory(cwd) {
-		return filepath.Join(n.defaultClaudeDir(), "projects", key, "memory")
+		return filepath.Join(n.claudeDirsOwner().DefaultDir(), "projects", key, "memory")
 	}
 	dirs := n.projectDirs()
 	for _, p := range dirs { // the config directory the assistant's claude actually writes to
@@ -62,12 +53,12 @@ func (n *Node) memoryDir(cwd string) string {
 		}
 	}
 	if len(dirs) == 0 {
-		return filepath.Join(n.defaultClaudeDir(), "projects", key, "memory")
+		return filepath.Join(n.claudeDirsOwner().DefaultDir(), "projects", key, "memory")
 	}
 	return filepath.Join(dirs[0], key, "memory")
 }
 
-func (n *Node) assistantMemory(a memoryOp) (any, error) {
+func (n *Node) assistantMemory(a localext.MemoryOp) (any, error) {
 	if a.Cwd == "" || !identity.IsAssistantDir(filepath.Clean(a.Cwd)) {
 		return nil, errors.New("memory is only available for the assistant directory")
 	}
@@ -161,11 +152,11 @@ func editMemoryCard(dir, name string, edit assistantwire.MemoryEdit) (any, error
 
 func checkDreamMemoryDir(cwd string) error { return localext.CheckDreamMemoryDir(cwd) }
 
-func dreamMemory(dir string, a memoryOp) (any, error) {
+func dreamMemory(dir string, a localext.MemoryOp) (any, error) {
 	return localext.DreamMemory(dir, a)
 }
 
-func runMemoryDreamChange(dir, receiptDir string, a memoryOp, now time.Time) (any, error) {
+func runMemoryDreamChange(dir, receiptDir string, a localext.MemoryOp, now time.Time) (any, error) {
 	return localext.RunMemoryDreamChange(dir, receiptDir, a, now)
 }
 

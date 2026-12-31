@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -107,7 +108,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 	publishMode(proto.ModeBypass)
 	t.Run("node restart reloads the saved mode", func(t *testing.T) {
 		n.mu.Lock()
-		delete(n.modes, sid)
+		n.settings.Delete(sid)
 		n.mu.Unlock()
 		ask(t, proto.ModeBypass, screenshot, 0)
 	})
@@ -124,7 +125,7 @@ func TestAgyAssistantCommandGateUsesModeAtPermissionRequest(t *testing.T) {
 		ask(t, proto.ModeBypass, screenshot, 1)
 	})
 	setMode(proto.ModeBypass)
-	n.state.update(sid, func(st *sessionState) bool {
+	recordtest.Edit(n.state, sid, func(st *recordtest.Row) bool {
 		st.Guest = []string{"ask_user"}
 		return true
 	})
@@ -508,11 +509,11 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 
 		// Clear both live and persisted mode so node mode is genuinely unset.
 		n.mu.Lock()
-		delete(n.modes, sid)
+		n.settings.Delete(sid)
 		n.mu.Unlock()
-		if st, ok := n.state.get(sid); ok {
+		if st, ok := recordtest.Get(n.state, sid); ok {
 			st.AppMode = ""
-			n.state.put(sid, st)
+			recordtest.Put(n.state, sid, st)
 		}
 		resetAsked()
 		res, err = askBash(sid, "Bash", "call-row-bypass-ls", "ls -la", "")
@@ -804,7 +805,7 @@ func TestRuntimeAssistantBashRoutesThroughLarkGateAndGrantsProxy(t *testing.T) {
 	t.Run("blocked agent directory cannot be bypassed by per-call cwd and nil node state does not panic", func(t *testing.T) {
 		n2, hub2 := runtimeNode(t)
 		blockedDir := t.TempDir()
-		n2.setBlockedAgentDirs([]string{blockedDir})
+		testSetBlockedAgent(n2, []string{blockedDir})
 		host2 := dialRuntime(t, n2, dshHello())
 		_ = host2.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{
 			{SessionID: "session-blocked", Title: "Secret Bot", Cwd: blockedDir, Status: proto.StatusIdle},

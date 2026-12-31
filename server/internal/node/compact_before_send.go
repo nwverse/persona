@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/compactliveness"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -207,7 +208,7 @@ func (n *Node) compactThenSendWithHold(ctx context.Context, id, text string, ima
 					extra := map[string]any{}
 					if cls == compactliveness.ClassQuit {
 						// A definite exit on a step of Persona's, not the user's: the assistant may resume it again (#11441).
-						n.state.stopped(id, proto.StopCompactFailed)
+						n.state.Stopped(id, proto.StopCompactFailed)
 						extra["agent_quit"] = true
 					}
 					return refusal(proto.CodeCompactFailed, fmt.Sprintf("its context is nearly full (%d of %d tokens) and compacting it failed: %v. The message was not sent", tokens, window, err), extra)
@@ -482,7 +483,7 @@ func (n *Node) codexComposerReady(ctx context.Context, id string) error {
 			return n.agentExited(c, a.PaneID, "after it was resumed, before it showed its input box")
 		},
 		func() { n.logf("session %s: skipped Codex's update offer before /compact", short(id)) },
-		func(draft string) error { return refusal(screen.InputDraft, codexDraftMessage(draft), nil) },
+		func(draft string) error { return refusal(screen.InputDraft, codexask.DraftMessage(draft), nil) },
 	)
 }
 

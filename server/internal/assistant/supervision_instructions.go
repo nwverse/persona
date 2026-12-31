@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -77,23 +78,24 @@ func (h *supervisionPolicyHost) SupervisionRoleOf(ctx context.Context, id string
 	return h.s.supervisionRoleOf(ctx, id)
 }
 
-func (h *supervisionPolicyHost) SideEligible(ctx context.Context, _ string, id string) (bool, error) {
+func (h *supervisionPolicyHost) SideFacts(ctx context.Context, _ string, id string) (bool, bool, error) {
 	s := h.s
 	if err := s.ensureTodosLoaded(ctx); err != nil {
-		return false, err
+		return false, false, err
 	}
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo.DoneAt == nil && todo.Supervision != nil && todo.Supervision.Supervisor == id {
-			s.todos.mu.RUnlock()
-			return true, nil
-		}
+	if s.todos.hasOpenSupervised(id) {
+		return true, false, nil
 	}
-	s.todos.mu.RUnlock()
-	return s.hasActiveConversationNotes(ctx, id), nil
+	return false, s.hasActiveConversationNotes(ctx, id), nil
 }
 
 func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
+
+func (b *todoBook) hasOpenSupervised(id string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.HasOpenSupervised(b.todos, id)
+}
 
 func (h *supervisionPolicyHost) DirectionMachine(ctx context.Context, cfg supervisionpolicy.Settings, id string) string {
 	return h.s.directionMachine(ctx, cfg.(Settings), id)
@@ -119,7 +121,7 @@ func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, 
 	if err != nil {
 		return supervisionpolicy.AgentCallTarget{}, false, nil
 	}
-	t, open := h.s.openTodoOfAgent(am.ID, c.SessionID)
+	t, open := h.s.todos.activeTodo([2]string{am.ID, c.SessionID})
 	if !open {
 		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
 	}

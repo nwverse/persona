@@ -8,12 +8,19 @@ import (
 	"sort"
 
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type TaskCard = assistantwire.TaskCard
+
+func (b *todoBook) cardTodos(todoRefs, planRefs map[string]bool) map[string]Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.CardTodos(b.todos, todoRefs, planRefs)
+}
 
 // taskCards projects only task-related feed events. A since page may not contain
 // the original plan, so resolve its durable todo binding in one batch rather than
@@ -45,14 +52,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 		return nil, err
 	}
 	eventPlans := maps.Clone(planRefs)
-	todos := map[string]Todo{}
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		if todoRefs[id] || planRefs[t.PlanID] {
-			todos[id] = copyTodoLocked(t)
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.cardTodos(todoRefs, planRefs)
 	for _, t := range todos {
 		if t.PlanID != "" {
 			planRefs[t.PlanID] = true
@@ -172,7 +172,7 @@ func (s *Service) taskCards(ctx context.Context, items []assistantwire.FeedItem,
 
 func taskCardState(card *TaskCard, t Todo, agents []proto.Session) {
 	card.State, card.Audience, card.OwnerRequested = taskState(t, agents), assistantwire.ParseTaskAudience(t.Audience), t.OwnerRequested
-	if t.DoneAt != nil && t.Supervision != nil && t.Supervision.state(t) == reviewAccepted && !t.Cancelled() {
+	if t.DoneAt != nil && t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted && !t.Cancelled() {
 		card.State = "accepted"
 	}
 	if t.UpdatedAt.After(card.UpdatedAt) {

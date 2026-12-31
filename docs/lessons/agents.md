@@ -1,5 +1,10 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Classic terminal delivery states and refusal markers (#50115)
+
+- herdr's `done` is a live agent waiting after a completed turn, alongside `idle` and `working` for prompt delivery. Cover both sides of the paste boundary, including registration while `done`, when validating terminal state.
+- `host.ErrNoAgent` lets the node use its fallback paste path (`server/internal/node/send.go`). An identified agent with a pending launch or unknown status must instead return `host.ErrNotDelivered` before input; assert no text or Enter was sent and no no-agent marker escaped. After paste, do not claim that nothing was delivered.
+
 ## A new CLI in a chat bridge needs its senders read back, not only its name listed
 
 In a botmux topic other people and bots write too, and each of their lines is a `user` line of the transcript.
@@ -229,7 +234,7 @@ title and answered `ok`, the Agent read the empty title as "not synced yet", and
 session waited for the owner. A link whose id the computer never lists is a link no state reaches. Answer
 `agent_not_listed` with `Retry-After` when the computer is on and the live node confirms the id missing, so a session
 that has just started gets linked on a retry and a wrong id fails where the caller can see it. Confirm absence with
-`probeUnlistedSession` (or `sessionState`), never with the hub's cached read alone: that read also misses a session the
+`probeUnlistedSession` (or the session's record), never with the hub's cached read alone: that read also misses a session the
 node has during a reconnect or a slow list push, and refusing on it rejected valid links (#27139). Callers read ids
 from the session list; they never build them from another tool's ids.
 
@@ -1162,11 +1167,11 @@ Measured in `-p --input-format stream-json` against a local mock of the model AP
 - **It reaches only ancestors of the latest leaf**: any other uuid ends the process at once ("No message found with message.uuid of …"). A compaction starts a new chain (`compact_boundary` with a null parent), so the first turn is no ancestor any more: a conversation whose rounds start at the first turn must never be compacted, and one compacted before has to be replaced.
 - **Anchor at the end of the first turn, not its first message**: anchored at the user line, the request has the start message and the round's next to each other with no answer between them, one prompt to the model, which then also reads the start message (a role notice that needs only an acknowledgement and no tools) as part of the round. The round also becomes the latest chain, so the first turn's end is no ancestor any more.
 - **`--tools` without `ToolSearch` adds a `DeferredToolPlaceholder`** tool to the request, whatever the conversation started with (measured after a start on the default tools and after one on `--tools Bash,Read,Write,Skill`); with `ToolSearch` listed and nothing deferred the request carries only the built-ins named. Changing the tools on a resume also adds a user message listing the tools no longer available.
-- **A refused anchor looks like output**: the process prints one `result` line on stdout (`error_during_execution`, `is_error`, `num_turns: 0`, the reason in `errors`) with no `system/init` before it, says it on stderr too and exits 1. A reader that takes any stdout line for a started process misses the refusal and reports the message delivered while no process read it, so the node counts a round's process started only at its `init` and takes a result before that for no start and no turn (`readAssistant`, `TestAssistantSendSuperviseRoundStartFailureRetriesPlain` with that line).
+- **A refused anchor looks like output**: the process prints one `result` line on stdout (`error_during_execution`, `is_error`, `num_turns: 0`, the reason in `errors`) with no `system/init` before it, says it on stderr too and exits 1. A reader that takes any stdout line for a started process misses the refusal and reports the message delivered while no process read it, so the node counts a round's process started only at its `init` and takes a result before that for no start and no turn (`AssistantLine`, `TestAssistantSendSuperviseRoundStartFailureRetriesPlain` with that line).
 - **A process started with fewer tools keeps them until something restarts it**: the tools are fixed when the process starts (`--tools`, `--mcp-config`, `PERSONA_TOOL_SET`), so a switch that stops asking for the narrow set changes nothing in a process already running, and every later turn there goes on without the rest. The node therefore compares, on every send, the tool set the message needs with the one the process was started with, and replaces an idle process that differs (a plain `--resume`, no round state). A busy one must neither be cut nor take the message: a model switch lets the busy process take the message and switches at the next idle one (#1554), but here that message, and every turn after it until a later message, would still run without the rest of the tools. Holding the message at the node until the process is idle looked like the fix, but a second queue in front of Claude Code's own lost messages (a send answered as delivered whose later delivery failed, or whose connection ended), reordered them, and needed a trigger of its own for every way work can end. The node instead reports a round's process as working until it settled, so the manager's persisted relay queue keeps supervision messages back. A message that needs every tool and comes anyway (the owner's, a relay racing the row) while the process runs a turn waits for that turn inside its send, up to 30 s (the node's RPC carries no deadline; the hub and the manager give a message 90 s), then goes into a plain resume with every tool, and a Stop meanwhile ends the round at once. After that Stop the message still waits until the process exited: one that holds on past the wait's bound, or prints its turn's result on its way out, otherwise looked like a working process to join, and the message written into its closed input was lost. That bounded wait is not the queue above: the send holds the conversation's locks and answers only once the message went in, so nothing is reported delivered early and later messages wait behind it in order. Past 30 s, or with only background tasks running (they may run for hours), the message joins the process once on the round's tools and has it let go once it settled (`TestRoundProcessWorkingKeepsSupervisionQueued`, `TestAMessageWaitsForTheRoundsTurnAndGetsEveryTool`, `TestStopWhileAMessageWaitsForTheRound`, `TestAMessageWaitsForAStoppedRoundToExit`, `TestAMessageThatJoinsARoundProcessRetiresIt`). The first version only acted when a round was asked for, so turning `assistant.background_supervisor_keeps_context` on left the narrowed, never-compacted process in place.
 - **Not busy is not idle**: before replacing a headless claude for a reason of the node's own, check everything a new process would lose, not just the turn flag and background tasks. The user's `/compact` runs with no busy flag (`assistantCompact`), and a turn's `result` clears busy while a message Claude Code queued behind that turn (`command_lifecycle` `queued`) has not started yet: a restart in that gap ends the compaction unfinished or drops a message Claude Code already accepted, which only the old process's input list knew about. Silence is not idle either: Claude Code says `queued` within a millisecond of a write, so remember a message before writing it (a lifecycle line for an id the node does not know yet is dropped), and count it until a lifecycle line says what became of it; and while the line reader handles a slow line (a `result`'s transcript refresh), the lines behind it, a turn's `init` among them, wait unread, so measure the quiet from when the reader is back at the pipe. Whatever cancels and rewrites a process's input (the queue edit) holds the same lock as whatever lets the process go (`assistantLife`), or the process is let go between the cancel and the rewrite. The round's checks share one definition (`workingLocked`).
 - **A turn starts before anything streams**: in `-p` stream-json, Claude Code says `command_lifecycle` `started` 3 ms after the previous turn's `result`, prints a `system/init` as every turn begins, and its first `message_start` comes only once the model answers, seconds later. A turn it starts by itself for a finished background task's notification has no lifecycle line at all: its `init` comes 7 ms after a `result`, or 26 ms after `background_tasks_changed` emptied the list. A node that counts a turn only from `message_start` sees an idle process for seconds while a turn runs, and a restart then cuts it. So `started` and every `init` after the first mark the process busy. Since nothing announces Claude Code's own turn before its `init`, the three stops a supervision round brings about wait until the process is not working and printed nothing for a second (`assistantSettle`), then take the last look and stop it in one step under the lock the line reader marks turns with (`stopSettled`): a fresh round stopping the conversation's process, a message that needs every tool replacing a round's process, and a retired round's process being let go (`roundSettled`); a round's process also reports itself working until then. No other node action waits for the settle: the idle reaper and idle compaction keep their own checks after minutes without activity, and a restart for a model, mode or instructions change still goes by the busy flag and background tasks (measured on 2.1.322 against a local mock of the model API; `TestAStartedTurnIsNotCut`, `TestLaterInitIsATurn`).
-- **One field of another type fails the whole stream line** (2026-11-25, #14351): `json.Unmarshal` returns an `UnmarshalTypeError` for a field it cannot convert (a gateway's token count sent as a string) but still decodes the rest; `readAssistant` used to drop such a line, and a dropped `result` left the turn working, so a `result` with a mismatched field is now applied (`TestAssistantResultWithAnUnreadableFieldStillEndsTheTurn`).
+- **One field of another type fails the whole stream line** (2026-11-25, #14351): `json.Unmarshal` returns an `UnmarshalTypeError` for a field it cannot convert (a gateway's token count sent as a string) but still decodes the rest; `AssistantLine` used to drop such a line, and a dropped `result` left the turn working, so a `result` with a mismatched field is now applied (`TestAssistantResultWithAnUnreadableFieldStillEndsTheTurn`).
 - **Resume cost grows with the file**: the first request came 0.24 s after the process started with a 0.4 MB transcript, 0.47 s at 32 MiB and about 0.8 s at 128 MiB (synthetic lines of about 4 KiB; real transcripts that large were not measured and may parse slower; the node's anchor scan 0.09 s and 0.35 s). The file only grows (a compaction appends to it too) and every round now restarts the process, which reads all of it, so the background supervisor is replaced past 32 MiB (`background.TranscriptLimit`).
 
 ## `ANTHROPIC_BASE_URL` is the gateway root: Claude Code adds `/v1/messages` (2026-11-12, #4886)
@@ -1333,7 +1338,7 @@ the prompt's command from elapsed time; capture the hook event or use a known by
 Under `NO_COLOR` Claude Code draws its suggested next message exactly like typed text, so the color check called it a
 draft and refused every message. Clear and Send could not help: `ctrl+k` `ctrl+u` empty a draft but do nothing to a
 suggestion, and the refusal offered the same clear again. Don't answer a new look of the suggestion with only another
-color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/boxprobe.go`): a typed character
+color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/agentexec/claude/inputbox`): a typed character
 replaces a suggestion and joins a draft. Ask only for a message someone sends: a restart that retries in the background would
 keep typing into a box its owner may be using. Forget a remembered draft after clearing it, since a suggestion taken with Tab
 and then cleared comes back with the same words.
@@ -1535,7 +1540,7 @@ Quota can recover before the reported reset. Skipping every on-demand probe unti
 - On many computers, `claude` itself isn't logged in; launchers (functions in `~/.zshrc`, or Persona-added launchers) supply the gateway and key.
   For exited sessions created outside Persona, if the launcher can't be inferred (different gateway URL spelling, `inferLauncher` doesn't match), a bare `claude --resume`
   yields only "Not logged in · Please run /login". If the user selected a working launcher in "New Agent", use it (hub passes it to node, which uses it only when neither of the first two choices exists).
-- Keep the session's original model on resume (`sessionState.Model`); switch to the "New Agent" model only when using the hub-selected launcher.
+- Keep the session's original model on resume (`record.View.Model`); switch to the "New Agent" model only when using the hub-selected launcher.
 
 ## `--resume` without `--model` brings back the session's last model (2026-11-09, #2487, 2.1.296)
 
@@ -1907,7 +1912,7 @@ Claiming a resolution and persisting it are separate operations. A timeout or di
 ## A node state record means "Persona started it": never write one for an observation (2026-11-06, #5510)
 
 `takesReport`, `close`, `decorate`'s `StartedByPersona` and `markInterrupted` all read "the session has a node state record" as "Persona started it and reports through its plugin". The first ultracode server (#3782) stored its process observations by `state.get` + `state.put` on any session: the first report-only `SessionStart` (`source` `startup` / `resume`) of a Claude the user started by hand created a record, and every later `UserPromptSubmit` / `Stop` / `Notification` of that session was dropped as a duplicate of the plugin's. Existing tests sent hook input without `source`, so they never got that far.
-Keep observations of sessions Persona did not start in node memory (or in a store of their own), and write a single field into a record that already exists (`stateFile.setUltracode`), never a whole `sessionState` read earlier: a copy read before `state.load` finished is nearly empty and would overwrite the launcher, directory and model in Postgres, and `merge` keeps a record the node already has. `loadState` runs in a goroutine next to lists and hooks, so anything that reads the stored state once and caches it has to wait for the load (`stateFile.loading`), not cache an empty result. An explicit request that changes the stored observation (dismissing the resume notice, a switch's verdict) waits for the load as well (`stateFile.loaded`): taken before it, it is overwritten when the stored record is read in, after the client was told it worked. Records #3782 already wrote for the user's sessions (no launcher, no directory, zero start time) are dropped when loaded (`observationOnly`): nothing writes them again, so keeping their observation would bring back a dismissed notice, or an old process's value, with every node restart.
+Keep observations of sessions Persona did not start in node memory (or in a store of their own), and write a single field into a record that already exists (`record.Store.SetUltracode`), never a whole record read earlier: a copy read before `state.load` finished is nearly empty and would overwrite the launcher, directory and model in Postgres, and `merge` keeps a record the node already has. `loadState` runs in a goroutine next to lists and hooks, so anything that reads the stored state once and caches it has to wait for the load (`record.Store.IsLoading`), not cache an empty result. An explicit request that changes the stored observation (dismissing the resume notice, a switch's verdict) waits for the load as well (`record.Store.loaded`): taken before it, it is overwritten when the stored record is read in, after the client was told it worked. Records #3782 already wrote for the user's sessions (no launcher, no directory, zero start time) are dropped when loaded (`observationOnly`): nothing writes them again, so keeping their observation would bring back a dismissed notice, or an old process's value, with every node restart.
 Test report-only hooks with real input: `SessionStart` always carries `source`.
 
 ## One SIGKILL to a process group can miss a child forked meanwhile (macOS, 2026-11-06, #5942)
@@ -3057,7 +3062,7 @@ directory it starts on, although the quota needs none of them: at 1,800 conversa
 
 The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
 `IS_SANDBOX`, a gateway, its own `CLAUDE_CONFIG_DIR`) is inferred from the running claude's environment
-(`inferLauncher`); `sessionState.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
+(`inferLauncher`); `record.View.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
 a resume) must ask `resumeLauncher`, not copy the record, and must ask while the original still runs: a branch made
 from the record alone resumed on plain `claude` in the default profile, and its first message failed ("No
 conversation found", a root account's bypass refused, another account). Carry the transcript's profile as well, but
@@ -3066,7 +3071,7 @@ Mac). When such a start fails, return a coded refusal with the reason: an uncode
 "the computer could not do it", and the reason is lost.
 - A mark the node keeps only in memory is gone after every node deploy. The branch's "nothing has started it yet"
   (`freshForks`) was one: a branch made before a deploy turned into a read-only stopped Agent (#23004). Anything a
-  later message depends on goes into `sessionState` and the hub's `node_sessions` (a new key in `PutNodeSession`'s
+  later message depends on goes into the session's record (`sessionexec/record`) and the hub's `node_sessions` (a new key in `PutNodeSession`'s
   JSON and in `nodeModel`), and is cleared where the node sees the session run (`recordRunning`), not only on the
   path that usually starts it.
 - Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
@@ -3239,3 +3244,34 @@ Two Antigravity queues each held one message as unconfirmed, though both had bee
 that Antigravity left out of its record, so the texts differed. The other had been recorded under the very step number
 that was saved as "the last step before the write". Supervision for both conversations waited behind them. So recognize a
 message by what it says and when, not by its place or number, and let one in doubt hold nothing else back.
+
+## Orca takes a request id it does not use, and a card is one session's (2026-12-30, #50238)
+
+- `bots.session.start` accepts `newChatId`. An earlier check called it idempotent, because asking twice gave one chat. It
+  was one chat because Orca reuses a chat nobody has written in. After the first message the same id made another, and
+  four calls at once made four. When an upstream takes an idempotency key, test it after the state it might lean on has
+  changed, and with calls that overlap. Read what the code does with the key where you can.
+- When it is not known whether a write happened, look at the result before writing again. Compare with what was there
+  before the first try, which has to be stored before that try. A result somebody else may have made is not yours.
+- The hub knows a card by its id, computer and session together. The same id on another session is refused, and the node
+  reads that refusal as handed back, so the question is never asked again. A card that moves needs a new id. A card
+  that was up when the node stopped must be asked for with the id and session it had, or an answer given meanwhile is
+  lost. `TestRapidOrcaItemAnswerLifecycle` found both within seconds of the change that broke them.
+- Two states of a row a moment apart are not one update for an app: the hub sends the first at once and the next about a
+  second later. A new row has to be right in the first list that has it.
+- Three reads that each have their own pace (the workspaces every 1.5 s, the tabs every 5 s, the bots' list every 20 s) meet
+  in one row, so a new Home Chat was listed folded under the one it replaced, by the oldest of the three. State what must
+  hold for any mix of them (the open Home Chat never folds) and test that with a property, not one order of events. Then
+  let a change seen by the fast read make the slow ones due.
+- What is copied from a row onto a card when the card is told grows old there. A waiting question kept the name of its
+  chat from when it was asked, and was only told again when its fold changed, which came before the last of the names
+  (#50482). Whatever a message takes from another record needs its own answer to "what tells it again", and a test that
+  changes the record after the message went out, in a quiet system: right after a start everything is told anyway.
+- A second writer of a field takes over every rule the first one kept. The title of a card had a policy; copying it from the
+  row a step later went around that (#50569). Ask the policy for the new value in place of setting it after the policy, and
+  test the cases it withholds at the boundary where the message leaves, on each way out: first told, told again, read again.
+  Then look for the other places that say the same thing from another source: a bot's row names the chats that wait from
+  Orca's own list, so it needed the same policy (#50636). One policy function, asked by both, and a test that compares them.
+- A counter that says "somebody learned more since I looked" must move for everybody who learns, not for all but one.
+- A field added to a type inside `Session` needs its line in `proto/session_wire.go` too. Without it every row silently
+  takes the slow encoder. `go test ./internal/proto` says so, the tests of the package that sets the field do not.

@@ -63,6 +63,7 @@ var managerMessageTypes = map[string]bool{
 	"file_transfer":          true,
 	"held_start":             true,
 	"persona_session_filter": true, // the Persona-only session filter changed (devices persona_session_filter.go)
+	"link_routing.changed":   true, // cross-machine link routing rules changed (devices link_routing.go)
 }
 
 // hubMessageTypes reserves hub-owned events even when an extension declares the same name.
@@ -126,6 +127,7 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&
 			strings.HasPrefix(feed.Item.ID, "assistant-reply-") {
 			// Recovery's notice does not change the node transcript. Republish the settled projection to an open chat.
+			h.assistant.replyNotices.Changed()
 			go h.refreshSettledReplyProjection(feed.Conversation)
 		}
 	}
