@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/channelcall"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -227,14 +228,21 @@ func (h *Manager) feishuCall(ctx context.Context, method string, params json.Raw
 			if err != nil {
 				return nil, err
 			}
-			if !h.useAISourceReply(a.ReplyTo, false) {
-				return nil, errBotSourceReply
-			}
 			if assistantwire.FeishuMentionWakeSynthetic(a.ReplyTo) {
+				if !h.useAISourceReply(a.ReplyTo, false) {
+					return nil, errBotSourceReply
+				}
 				// The fallback grant is a single card send with a deterministic key. It cannot reply under a
 				// synthetic id or fall back again through a second group send.
 				id, err := api.Send(ctx, "chat_id", chatID, botcard.TypeInteractive, a.Card, strings.TrimPrefix(a.ReplyTo, "bw_"))
 				return map[string]any{"message_id": id}, feishuCoded(err)
+			}
+			if key := botguard.ExactReadReplyKey(a.UUID); key != "" {
+				if err := h.useReadSourceReply(a.ChatID, a.ReplyTo, key, a.InThread); err != nil {
+					return nil, err
+				}
+			} else if !h.useAISourceReply(a.ReplyTo, false) {
+				return nil, errBotSourceReply
 			}
 			id, err := h.botPostJSONKeyedOpt(ctx, api, chatID, a.ReplyTo, a.Card, a.Fallback, callerKey(a.UUID, feishuMaxUUID-4), a.InThread, true)
 			return map[string]any{"message_id": id}, err

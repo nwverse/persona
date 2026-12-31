@@ -7,8 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A /read's answer held for the owner (read_held.go, #14437), on the fake core: where the turn's answer goes, and
@@ -209,4 +212,90 @@ func TestReadAnswerHeldPress(t *testing.T) {
 			}
 		})
 	}
+}
+
+// CodeFeishuReplyBudgetUnavailable is classified as retryable (unreachable), so both direct /read runs
+// and held /read button presses retain the run/card and retry under the original delivery key.
+func TestReadReplyBudgetUnavailableRetainsRunAndKey(t *testing.T) {
+	budgetErr := &rpc.Error{Code: assistantwire.CodeFeishuReplyBudgetUnavailable, Message: "reply budget store unavailable"}
+
+	t.Run("direct /read retains run and original key", func(t *testing.T) {
+		s, _, _ := cotHub(t, false)
+		r, _ := cotRun(s)
+		s.setRunExt(r, readChatKey, testChat)
+		s.setRunExt(r, readDirectKey, "1")
+		var keys []string
+		s.hub.(*fakeHub).answerApp(AppFeishu, FeishuPost, func(raw json.RawMessage) (any, error) {
+			var p map[string]any
+			_ = json.Unmarshal(raw, &p)
+			key, _ := p["uuid"].(string)
+			keys = append(keys, key)
+			if len(keys) == 1 {
+				return nil, budgetErr
+			}
+			return map[string]any{"message_id": "om_group_direct"}, nil
+		})
+		s.finishChannelRun(r, &channel.Result{Answer: "结论"})
+		if got, _ := s.channelRunByID(r.ID); got == nil {
+			t.Fatal("direct /read run finalized on feishu_reply_budget_unavailable instead of retrying")
+		}
+		if reacts := s.hub.(*fakeHub).appParams(AppFeishu, FeishuReact); len(reacts) != 0 {
+			t.Fatalf("marked done before retry succeeded: %v", reacts)
+		}
+		s.finishChannelRun(r, &channel.Result{Answer: "结论"})
+		if got, _ := s.channelRunByID(r.ID); got != nil {
+			t.Fatal("direct /read run did not finish after retry succeeded")
+		}
+		wantKey := readAnswerKey(r.ID, r.WaitFrom(), 0)
+		if len(keys) != 2 || keys[0] != wantKey || keys[1] != wantKey {
+			t.Fatalf("keys = %q, want %q twice", keys, wantKey)
+		}
+	})
+
+	t.Run("held /read press stays retryable with original key", func(t *testing.T) {
+		s, _, _ := cotHub(t, false)
+		s.hub.(*fakeHub).answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+			return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
+				Features: FeishuFeatures{Main: true, Cards: true, ReadGroup: true}}, nil
+		})
+		var groupKeys []string
+		s.hub.(*fakeHub).answerApp(AppFeishu, FeishuPost, func(raw json.RawMessage) (any, error) {
+			var p map[string]any
+			_ = json.Unmarshal(raw, &p)
+			if p["chat_id"] == testChat {
+				key, _ := p["uuid"].(string)
+				groupKeys = append(groupKeys, key)
+				if len(groupKeys) == 1 {
+					return nil, budgetErr
+				}
+				return map[string]any{"message_id": "om_group_held"}, nil
+			}
+			return map[string]any{"message_id": "om_dm"}, nil
+		})
+		r, _ := cotRun(s)
+		s.setRunExt(r, readChatKey, testChat)
+		wantKey := readAnswerKey(r.ID, r.WaitFrom(), 0)
+		s.finishChannelRun(r, &channel.Result{Answer: "结论"})
+
+		press := func() *botcard.CardResponse {
+			var a botcard.CardAction
+			a.Action.Value = map[string]any{"a": "rd", "id": wantKey, "do": "post"}
+			a.Context.MessageID = "om_dm"
+			return s.chat().botCardAction(context.Background(), &a, "")
+		}
+		first := press()
+		wantRetry := i18n.T(i18n.Default, "assistant-feishu.read_held_try_again", i18n.Args{
+			"why": i18n.T(i18n.Default, "assistant-feishu.read_held_unreachable"),
+		})
+		if first == nil || first.Card != nil || first.Toast == nil || first.Toast.Content != wantRetry {
+			t.Fatalf("first press = %+v, want retryable toast %q with buttons kept", first, wantRetry)
+		}
+		second := press()
+		if second == nil || second.Card == nil || second.Toast == nil || second.Toast.Content != i18n.T(i18n.Default, "assistant-feishu.read_held_posted") {
+			t.Fatalf("second press = %+v, want posted", second)
+		}
+		if len(groupKeys) != 2 || groupKeys[0] != wantKey || groupKeys[1] != wantKey {
+			t.Fatalf("groupKeys = %q, want %q twice", groupKeys, wantKey)
+		}
+	})
 }
