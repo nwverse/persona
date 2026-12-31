@@ -136,7 +136,7 @@ class ConcurrencyTests(unittest.TestCase):
             if entry['shard'].startswith('antigravity-'):
                 self.assertLessEqual(int(entry['test_concurrency']), 3)
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 29)
+        self.assertEqual(int(server_build['max-parallel']), 45)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
