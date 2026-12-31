@@ -62,11 +62,11 @@ if total < 1 or index < 1 or index > total:
 # load instead of line count (for example, desktop.test.js is ~9k lines / ~12s while queue-handoff.test.js
 # is ~8k lines / ~220s and node-program.test.js is ~100 lines / ~31s).
 #
-# queue-handoff.test.js alone exceeds 200s serially inside a single node:test worker, so when sharded across
-# N >= 3 shards its top-level tests are split evenly across all N shards via node-test-shard-hook.mjs, and the
-# remaining test files are LPT-partitioned across the N shards. Every file and every top-level test runs in
-# exactly one shard (100% coverage, zero overlap).
-SPLIT_FILE = "test/queue-handoff.test.js"
+# queue-handoff.test.js (~220s) and stream.test.js (~86s) each exceed a single shard's target budget serially inside
+# one node:test worker, so when sharded across N > 1 shards their top-level tests are split evenly across all N shards
+# via node-test-shard-hook.mjs, and the remaining test files are LPT-partitioned across the N shards. Every file and
+# every top-level test runs in exactly one shard (100% coverage, zero overlap).
+SPLIT_FILES = ("test/queue-handoff.test.js", "test/stream.test.js")
 KNOWN_WEIGHTS = {
     "test/stream.test.js": 85,
     "test/rewind.test.js": 47,
@@ -107,12 +107,12 @@ KNOWN_WEIGHTS = {
 }
 
 files = sorted(glob.glob("integrations/antigravity/test/*.test.js"))
-has_split_file = False
+present_split_files = []
 weighted = []
 for path in files:
     rel = os.path.relpath(path, "integrations/antigravity")
-    if rel == SPLIT_FILE and total > 1:
-        has_split_file = True
+    if rel in SPLIT_FILES and total > 1:
+        present_split_files.append(rel)
         continue
     with open(path, "rb") as fh:
         lines = sum(1 for _ in fh)
@@ -128,9 +128,10 @@ for weight, _lines, rel in weighted:
     buckets[target].append(rel)
 
 selected = []
-if has_split_file:
-    # Put the split file first so its worker starts immediately alongside other files.
-    selected.append(SPLIT_FILE)
+for split_rel in SPLIT_FILES:
+    if split_rel in present_split_files:
+        # Put split files first so their workers start immediately alongside other files.
+        selected.append(split_rel)
 selected.extend(sorted(buckets[index - 1]))
 for rel in selected:
     print(rel)
@@ -163,8 +164,15 @@ case "$shard" in
       exit 1
     fi
     hook_path="$(cd "$(dirname "$0")" && pwd)/node-test-shard-hook.mjs"
-    if [ -f "integrations/antigravity/test/queue-handoff.test.js" ]; then
-      PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js" \
+    split_basenames=()
+    for candidate in queue-handoff.test.js stream.test.js; do
+      if [ -f "integrations/antigravity/test/$candidate" ]; then
+        split_basenames+=("$candidate")
+      fi
+    done
+    if [ "${#split_basenames[@]}" -gt 0 ]; then
+      split_csv="$(IFS=,; printf '%s' "${split_basenames[*]}")"
+      PERSONA_NODE_TEST_SPLIT_FILE="$split_csv" \
       PERSONA_NODE_TEST_SPLIT_SHARD="${shard_num}/${shard_total}" \
       ci_run "integrations/antigravity tests (shard ${shard_num}/${shard_total})" 300 \
         bash -c 'cd integrations/antigravity && hook="$1" conc="$2"; shift 2; node --import "$hook" --test "--test-concurrency=$conc" "$@"' \

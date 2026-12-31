@@ -244,11 +244,19 @@ exec {real_node!r} "$@"
             tmp = Path(tmp_str)
             hook = ROOT / "scripts/ci/node-test-shard-hook.mjs"
             target = tmp / "queue-handoff.test.js"
+            second = tmp / "stream.test.js"
             other = tmp / "other.test.js"
             target.write_text(
                 "import { test } from 'node:test'\n"
                 "for (const i of [1, 2, 3, 4, 5, 6, 7]) {\n"
                 "  test(`qh-${i}`, () => { console.log(`RAN_QH_${i}`) })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            second.write_text(
+                "import { test } from 'node:test'\n"
+                "for (const i of [1, 2, 3, 4, 5]) {\n"
+                "  test(`st-${i}`, () => { console.log(`RAN_ST_${i}`) })\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -258,14 +266,15 @@ exec {real_node!r} "$@"
                 encoding="utf-8",
             )
             seen = []
+            seen_second = []
             for idx in (1, 2, 3):
                 env = dict(
                     os.environ,
-                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js",
+                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js,stream.test.js",
                     PERSONA_NODE_TEST_SPLIT_SHARD=f"{idx}/3",
                 )
                 proc = subprocess.run(
-                    ["node", "--import", str(hook), "--test", str(target), str(other)],
+                    ["node", "--import", str(hook), "--test", str(target), str(second), str(other)],
                     cwd=tmp,
                     env=env,
                     capture_output=True,
@@ -280,10 +289,19 @@ exec {real_node!r} "$@"
                     for line in proc.stdout.splitlines()
                     if line.lstrip("# ").strip().startswith("RAN_QH_")
                 ]
+                second_ran = [
+                    line.lstrip("# ").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.lstrip("# ").strip().startswith("RAN_ST_")
+                ]
                 self.assertTrue(shard_ran, proc.stdout)
+                self.assertTrue(second_ran, proc.stdout)
                 seen.extend(shard_ran)
+                seen_second.extend(second_ran)
             self.assertEqual(sorted(seen), [f"RAN_QH_{i}" for i in range(1, 8)])
             self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(sorted(seen_second), [f"RAN_ST_{i}" for i in range(1, 6)])
+            self.assertEqual(len(seen_second), len(set(seen_second)))
 
     def test_opencode_contract_rejects_unknown_version_and_invalid_shard(self):
         script = ROOT / "scripts/ci/opencode-contract.mjs"
