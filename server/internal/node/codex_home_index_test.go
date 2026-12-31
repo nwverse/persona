@@ -924,8 +924,8 @@ func TestCodexBlockedHomeDoesNotStallOldTranscriptAndHistory(t *testing.T) {
 		var query historywire.Query
 		query.Since = time.Now().Add(-time.Hour)
 		query.Until = time.Now().Add(time.Hour)
-		if rows := n.codexHistory(query, false); len(rows) == 0 {
-			t.Fatal("codexHistory returned no healthy rows while another home was blocked")
+		if rows, err := n.codexHistory(t.Context(), query, false); err != nil || len(rows) == 0 {
+			t.Fatalf("codexHistory returned rows=%d err=%v while another home was blocked", len(rows), err)
 		}
 
 		// Once unblocked, slowID resolves immediately without waiting for a negative cache TTL.

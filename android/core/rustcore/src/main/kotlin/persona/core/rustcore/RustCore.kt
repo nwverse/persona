@@ -109,6 +109,9 @@ internal object NativeBridge {
     /** Replays a caller-timed Assistant entries snapshot. No JNI export in Release Android libraries. */
     @JvmStatic external fun projectEntries(input: String): String
 
+    /** Ranked local session search replay. No JNI export in Release Android libraries. */
+    @JvmStatic external fun projectSessionSearch(input: String): String
+
     /** Projects a session_state or hub_state fixture through the pure host adapter. No runtime handle needed. */
     @JvmStatic external fun projectState(input: String): String
 

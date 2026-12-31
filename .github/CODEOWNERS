@@ -65,7 +65,6 @@
 /sdk/go/ @chyroc @szupzj18
 /server/ @chyroc @szupzj18
 /server/extensions/lark/
-/server/extensions/recording/
 /server/internal/lark/
 /server/internal/protectedapps/
 /server/internal/recordinghost/

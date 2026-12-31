@@ -296,6 +296,13 @@ undeclared output is only safe where the task cannot be restored, so `--tests` r
 skip the build cache (`android/build-logic/convention/src/main/kotlin/persona/buildlogic/TestRuns.kt`), and a
 whole-suite capture adds `--rerun`.
 
+## A missing export does not guarantee an unchanged Release dependency graph (#51974)
+
+A host-only projection can add a parser to Android even when its JNI and C symbols are absent. Check the
+normal and build dependencies with `cargo tree` for the actual target and feature set. Give each variant's
+notice task the same features as the library and track the Cargo manifests as inputs: enabling an optional
+dependency already in the lockfile need not change `Cargo.lock`. Test the export guard against debug too.
+
 ## Native libraries on a Windows host (#32355)
 
 Building `:core:rustcore-android` and `:core:terminal-vt-android` on Windows (`docs/android/android.md`, "Windows host")
