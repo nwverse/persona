@@ -91,7 +91,7 @@ func buildReplayApplyFixture(t *testing.T) (dir string, ids map[string]string) {
 	}
 	ak := history.ArchiveKeyFor(item.Chat, item.Day, item.Fingerprint)
 	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
-		Key: history.QueueKey(item.Chat, item.Day, item.Fingerprint),
+		Key:  history.QueueKey(item.Chat, item.Day, item.Fingerprint),
 		Chat: item.Chat, Day: item.Day, Fingerprint: item.Fingerprint,
 		Mode: "shadow", At: "2026-12-01T00:00:00Z", Month: "2025-06",
 		ArchiveKey: ak, AnswerBytes: len(rawAnswer), Observations: 5, Facts: 1,
@@ -866,7 +866,7 @@ func TestHistoryReplayApplyVerifiedIdentityAndCitations(t *testing.T) {
 	// 2. Archive entry WITH valid cross-checked done marker but NO VerifiedQuotes -> skipped_unverified_citation in BOTH dry-run and -apply (P1-19, P1-26).
 	akCit := history.ArchiveKeyFor("chat-c", "2025-06-02", "fp-c")
 	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
-		Key: history.QueueKey("chat-c", "2025-06-02", "fp-c"),
+		Key:  history.QueueKey("chat-c", "2025-06-02", "fp-c"),
 		Chat: "chat-c", Day: "2025-06-02", Fingerprint: "fp-c",
 		Month: "2025-06", ArchiveKey: akCit,
 	}); err != nil {

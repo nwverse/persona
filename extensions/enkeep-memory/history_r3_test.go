@@ -414,7 +414,7 @@ func TestR3_P1_29_LegacyArchiveCLIKBVerification(t *testing.T) {
 	item := history.QueueItem{Chat: "synth-legacy", Day: "2025-04-10", Fingerprint: realFP, Era: history.EraHistory}
 	ak := history.ArchiveKeyFor(item.Chat, item.Day, item.Fingerprint)
 	if err := hs.ExtractDone().Append(history.ExtractDoneRecord{
-		Key: history.QueueKey(item.Chat, item.Day, item.Fingerprint),
+		Key:  history.QueueKey(item.Chat, item.Day, item.Fingerprint),
 		Chat: item.Chat, Day: item.Day, Fingerprint: item.Fingerprint,
 		Mode: "shadow", At: "2026-12-01T00:00:00Z", Month: "2025-04",
 		ArchiveKey: ak, AnswerBytes: len(rawAnswer), Observations: 1,

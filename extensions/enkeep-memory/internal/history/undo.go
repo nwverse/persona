@@ -60,10 +60,10 @@ var (
 )
 
 var (
-	undoTagSanitizeRe  = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
-	undoJournalNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.json$`)
-	undoSealedNameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.sealed$`)
-	undoSHA256HexRe    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	undoTagSanitizeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	undoJournalNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.json$`)
+	undoSealedNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.sealed$`)
+	undoSHA256HexRe   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // EntryDigest records the exact post-apply state fingerprint of one entry ID

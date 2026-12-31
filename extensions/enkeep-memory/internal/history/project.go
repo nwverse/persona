@@ -148,11 +148,11 @@ type UnitProjection struct {
 	KBMeta           *KBMeta            `json:"-"`
 	KBDay            *KBDay             `json:"-"`
 	AnswerBytes      int                `json:"answer_bytes"`
-	Observations    int                `json:"observations"`
-	Facts           int                `json:"facts,omitempty"`
-	NonRealFiltered int                `json:"non_real_filtered"`
-	Entries         []*entry.Entry     `json:"entries"`
-	SlotResults     []SlotSettlement   `json:"slot_results,omitempty"`
+	Observations     int                `json:"observations"`
+	Facts            int                `json:"facts,omitempty"`
+	NonRealFiltered  int                `json:"non_real_filtered"`
+	Entries          []*entry.Entry     `json:"entries"`
+	SlotResults      []SlotSettlement   `json:"slot_results,omitempty"`
 }
 
 // unitRef returns the curate-style evidence unit reference for a queue chat id.

@@ -58,7 +58,7 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 		// Offline history purge CLI opens stores with LazyEvidence=false.
 		"history_cli.go": {
 			"filterReplayProjectionForPrivacyAndForget": "filters freshly projected replay entries before store lookup or insertion",
-			"runHistoryPurge":                           "offline history purge CLI operates on eagerly loaded entries",
+			"runHistoryPurge": "offline history purge CLI operates on eagerly loaded entries",
 		},
 		"internal/history/replay.go": {
 			"ReplayArchiveMonth":          "verifies citations on freshly projected replay entries before store insertion",
