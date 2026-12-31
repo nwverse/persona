@@ -2,10 +2,12 @@ package local
 
 // The Persona-managed remote URL browser (docs/web/preview.md "Remote URL browser", cross-machine link routing
 // PR2). It is a browser instance and profile of its own, separate from the dev-server preview browser: its profile
-// lives under localpath.PrivateCacheDir("remote-browser"), in one policy subfolder per private-network policy
-// (strict and private-allowed, each 0700, symlinks and other users' folders refused, never the user's own browser
-// profile), downloads are denied, it has its own idle timeout and tab ceiling, and every request goes through the
-// authenticated loopback policy proxy (remote_proxy.go).
+// lives under localpath.PrivateStateDir("remote-browser"), durable per-user state kept out of cache cleanup, in one
+// policy subfolder per private-network policy (strict and private-allowed, each 0700, symlinks and other users'
+// folders refused, never the user's own browser profile). A profile left in the legacy
+// localpath.PrivateCacheDir("remote-browser") location is migrated once, atomically, on first open
+// (remote_browser_migrate.go). Downloads are denied, it has its own idle timeout and tab ceiling, and every request
+// goes through the authenticated loopback policy proxy (remote_proxy.go).
 
 import (
 	"context"
@@ -32,34 +34,57 @@ const (
 	remoteProfilePrivateAllowed = "private-allowed"
 )
 
-// remoteProfileDir is the remote browser's own profile folder for one private-network policy under the user's
-// private cache folder. Both the parent (remote-browser) and the policy folder must be real directories owned by
-// this user, private (0700), and not symlinks.
-var remoteProfileDir = func(allowPrivate bool) (string, error) {
-	base, err := localpath.PrivateCacheDir("remote-browser")
+// remoteProfile is the remote browser's resolved profile folder for one private-network policy and whether that
+// folder is ephemeral: a per-process temp folder created when no durable user state folder exists. API callers
+// surface Ephemeral as `ephemeral_profile`.
+type remoteProfile struct {
+	Dir       string
+	Ephemeral bool
+}
+
+// remoteProfileFor resolves the remote browser's profile folder for one private-network policy under the user's
+// durable state folder. Both the parent (remote-browser) and the policy folder must be real directories owned by
+// this user, private (0700), and not symlinks. It returns whether the folder is ephemeral (`ephemeral_profile`) so
+// callers can surface that fallback instead of hiding it.
+func remoteProfileFor(allowPrivate bool) (remoteProfile, error) {
+	base, ephemeral, err := localpath.PrivateStateDirInfo("remote-browser")
 	if err != nil {
-		return "", err
+		return remoteProfile{}, err
 	}
-	// PrivateCacheDir already checked base; re-check the parent chain and the policy folder by Lstat so a symlink
-	// planted at either level cannot redirect the profile.
-	if st, err := os.Lstat(filepath.Dir(base)); err != nil || !st.IsDir() {
-		return "", fmt.Errorf("%s is not a directory", filepath.Dir(base))
+	// PrivateStateDirInfo already checked base; re-check the parent chain and the policy folder by Lstat so a symlink
+	// planted at either level cannot redirect the profile. The ephemeral fallback lives under the system temp folder,
+	// whose parent may itself be a symlink (macOS /tmp -> /private/tmp), so only its own folders are checked there.
+	if !ephemeral {
+		if st, err := os.Lstat(filepath.Dir(base)); err != nil || !st.IsDir() {
+			return remoteProfile{}, fmt.Errorf("%s is not a directory", filepath.Dir(base))
+		}
 	}
 	if err := checkRemotePrivateDir(base); err != nil {
-		return "", err
+		return remoteProfile{}, err
 	}
 	sub := remoteProfileStrict
 	if allowPrivate {
 		sub = remoteProfilePrivateAllowed
 	}
 	dir := filepath.Join(base, sub)
+	if !ephemeral {
+		if err := migrateLegacyRemoteProfile(sub, base, dir); err != nil {
+			return remoteProfile{}, err
+		}
+	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
-		return "", err
+		return remoteProfile{}, err
 	}
 	if err := checkRemotePrivateDir(dir); err != nil {
-		return "", err
+		return remoteProfile{}, err
 	}
-	return dir, nil
+	return remoteProfile{Dir: dir, Ephemeral: ephemeral}, nil
+}
+
+// remoteProfileDir is the remote browser's own profile folder for one private-network policy.
+var remoteProfileDir = func(allowPrivate bool) (string, error) {
+	p, err := remoteProfileFor(allowPrivate)
+	return p.Dir, err
 }
 
 // checkRemotePrivateDir refuses a path that is not a real directory owned by this user and readable only by them.

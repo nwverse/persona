@@ -90,8 +90,8 @@ func TestOpenPreviewURLValidation(t *testing.T) {
 }
 
 func TestRemoteBrowserProfileAndArgs(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	base := filepath.Join(cache, "persona", "remote-browser")
+	_, stateRoot := remoteStateEnv(t)
+	base := filepath.Join(stateRoot, "remote-browser")
 	wantStrict := filepath.Join(base, "strict")
 	wantPrivate := filepath.Join(base, "private-allowed")
 	if dir, err := remoteProfileDir(false); err != nil || dir != wantStrict {
@@ -207,8 +207,8 @@ func TestRemoteBrowserProfileAndArgs(t *testing.T) {
 // profile lock cannot make one policy's running browser block the other; both start concurrently without a lock
 // conflict.
 func TestRemoteProfilePoliciesAreSeparateAndConcurrent(t *testing.T) {
-	cache, _ := cacheEnv(t, true)
-	base := filepath.Join(cache, "persona", "remote-browser")
+	_, stateRoot := remoteStateEnv(t)
+	base := filepath.Join(stateRoot, "remote-browser")
 	strictDir, err := remoteProfileDir(false)
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +300,7 @@ func TestRemoteProfilePoliciesAreSeparateAndConcurrent(t *testing.T) {
 // The per-instance proxy credential stays out of the browser's arguments: --proxy-server names only the loopback
 // address and the tab answers the proxy's Basic challenge over CDP.
 func TestRemoteProxyCredentialsStayOutOfBrowserArgs(t *testing.T) {
-	cacheEnv(t, true)
+	remoteStateEnv(t)
 	for _, allowPrivate := range []bool{false, true} {
 		profile, proxy, args, err := prepareRemoteBrowser(allowPrivate)
 		if err != nil {
