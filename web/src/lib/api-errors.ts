@@ -401,6 +401,7 @@ const REFUSAL_MARKERS = ["safeguards flagged", "[frontier_llm]", "safety classif
   "safeguards sometimes flag", "prohibited content guidelines", '"stop_reason":"refusal"', '"stop_reason": "refusal"'];
 
 const STOP_REASON_REFUSAL_RE = /"stop_reason"\s*:\s*"refusal"/;
+const STOP_REFUSAL_REASONS = new Set(["refusal", "content_filter"]);
 const DIRECT_ERROR_TEXT_KEYS = new Set(["message", "detail", "reason", "code", "type", "status"]);
 
 type SafeguardsEvidence = "none" | "confirmed" | "ambiguous";
@@ -469,7 +470,7 @@ function extractEmbeddedJson(text: string): { outside: string; values: Array<Jso
 function hasObjectStopRefusal(obj: JsonObject): boolean {
   for (const [rawKey, val] of Object.entries(obj)) {
     const key = rawKey.toLowerCase();
-    if (key === "stop_reason" && typeof val === "string" && val.trim().toLowerCase() === "refusal") {
+    if (key === "stop_reason" && typeof val === "string" && STOP_REFUSAL_REASONS.has(val.trim().toLowerCase())) {
       return true;
     }
     if (key === "stop_details" && isPlainObject(val)) {
@@ -510,6 +511,12 @@ function objectHasDirectSafeguards(obj: JsonObject, depth: number, directTexts: 
     const key = rawKey.toLowerCase();
     if (key === "error") {
       if (errorEntryHasDirectSafeguards(val, depth + 1, directTexts)) return true;
+    } else if (key === "response" && isPlainObject(val)) {
+      for (const [rk, rv] of Object.entries(val)) {
+        if (rk.toLowerCase() === "error" && errorEntryHasDirectSafeguards(rv, depth + 1, directTexts)) {
+          return true;
+        }
+      }
     } else if (DIRECT_ERROR_TEXT_KEYS.has(key) && typeof val === "string") {
       if (stringHasDirectSafeguards(val, depth + 1, directTexts)) return true;
     }

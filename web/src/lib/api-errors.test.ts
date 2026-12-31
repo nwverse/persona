@@ -512,12 +512,14 @@ describe("a safeguards refusal", () => {
 
   it.each([
     '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
     '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
     '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
     '{"error":{"message":"unavailable","trace":{"stop_reason":"refusal"}}}',
     '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
     '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
     '{"error":{"message":"unavailable"},"trace":"{\\"stop_details\\":{\\"type\\":\\"refusal\\"}}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
   ])("treats quoted refusal markers in 503 diagnostic/echo fields as unconfirmed with retry off (#51937): %s", async (body) => {
     const raw = `API Error: 503 ${body}`;
     expect(safeguardsError(raw)).toBe(false);
@@ -543,11 +545,13 @@ describe("a safeguards refusal", () => {
     '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
     '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
     '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
     '{"error":{"message":"The model\'s safeguards flagged this message. Details: [frontier_llm]"},"trace":{"id":"t1"}}',
     '{"error":{"code":"content_filter","message":"blocked"},"trace":{"note":"unrelated"}}',
     '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated"}}',
     '{"error":{"message":"unavailable","stop_reason":"refusal"},"trace":{"note":"unrelated"}}',
     '{"stop_reason":"refusal","trace":{"note":"unrelated"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
     '{"stop_details":{"type":"refusal"}}',
   ])("keeps direct safeguards error messages and stop_reason confirmed alongside trace fields (#51937): %s", (body) => {
     const raw = `API Error: 503 ${body}`;

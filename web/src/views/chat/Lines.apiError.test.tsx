@@ -119,10 +119,12 @@ describe("a model error's fix", () => {
 describe("quoted safety classifications in 503 diagnostics (#51937)", () => {
   const AMBIGUOUS_BODIES = [
     '{"error":{"message":"unavailable"},"trace":{"stop_reason":"refusal"}}',
+    '{"error":{"message":"unavailable"},"trace":{"stop_reason":"content_filter"}}',
     '{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"}',
     '{"error":{"message":"unavailable"},"request":{"note":"safety classifier refused"}}',
     '{"error":{"message":"unavailable"},"input":"[frontier_llm] request too large"}',
     '{"error":{"message":"unavailable"},"trace":"{\\"stop_reason\\":\\"refusal\\"}"}',
+    '{"type":"response.failed","response":{"error":{"message":"unavailable"},"input":"Example [frontier_llm]"},"trace":{"id":"t1"}}',
   ];
 
   it.each(AMBIGUOUS_BODIES)(
@@ -170,8 +172,10 @@ describe("quoted safety classifications in 503 diagnostics (#51937)", () => {
     '{"error":{"message":"safety classifier refused"},"trace":{"note":"unrelated diagnostic"}}',
     '{"error":"blocked","message":"safety classifier refused","trace":{"id":"t1"}}',
     '{"error":[{"message":"safety classifier refused"}],"trace":{"id":"t1"}}',
+    '{"type":"response.failed","response":{"error":{"message":"safety classifier refused"}},"trace":{"id":"t1"}}',
     '{"error":{"message":"unavailable"},"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
     '{"stop_reason":"refusal","trace":{"note":"unrelated diagnostic"}}',
+    '{"stop_reason":"content_filter","trace":{"id":"t1"}}',
     '{"stop_details":{"type":"refusal"}}',
   ])("keeps direct safeguards attribution and stop semantics even alongside trace metadata: %s", (body) => {
     const text = `API Error: 503 ${body}`;
