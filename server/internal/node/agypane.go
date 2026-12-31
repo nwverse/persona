@@ -393,8 +393,9 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 			info["title"] = a.Title
 		}
 	}
+	sink := agyInfoSink(info)
 	if st, ok := n.state.Get(id); ok {
-		agy.ApplyPaneState(info, st, true)
+		agy.ApplyPaneState(sink, st, true)
 	}
 	if conversation := n.agyConversation(id, pane); conversation != "" {
 		if workers, summary := n.agySwarmInfoFor(n.agyRootFor(conversation), conversation); len(workers) > 0 || summary != nil {
@@ -407,18 +408,18 @@ func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
 		}
 		if runtimeRow, _, ok := n.runtimes.rowOf(agyAgent + "-" + conversation); ok {
 			n.resolveAgyContextIn(&runtimeRow, conversation, nil)
-			agy.ApplyPaneRuntimeRow(info, runtimeRow, runtimeRow.ContextBreakdown())
+			agy.ApplyPaneRuntimeRow(sink, runtimeRow, runtimeRow.ContextBreakdown())
 		} else if u, ok := n.agyTranscriptMeta(conversation); ok {
 			row := proto.Session{SessionID: id, Model: u.Model()}
 			n.setAgyTranscriptContext(&row, u.agyTranscriptUsage)
-			agy.ApplyPaneTranscriptMeta(info, u.Model(), u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown())
+			agy.ApplyPaneTranscriptMeta(sink, u.Model(), u.Compactions(), u.Turns(), u.ContextTokens(), u.OutputTokens(), u.HasUsage(), row.ContextBreakdown())
 		}
 	}
 	n.mu.Lock()
 	m, ok := n.settings.View(id)
 	n.mu.Unlock()
 	agy.FinalizePaneSessionInfo(
-		info,
+		sink,
 		func(fromTranscript string) string { return n.shownModel(id, fromTranscript) },
 		agySameModel, ok, m.Mode(),
 		func(shown, fromTranscript string) string {

@@ -28,6 +28,17 @@ func writeRegularAgyTranscript(t *testing.T, rootDir, conv, rel string, modTime 
 	return path
 }
 
+type mapInfoSink map[string]any
+
+func (s mapInfoSink) Has(k string) bool                                { _, ok := s[k]; return ok }
+func (s mapInfoSink) String(k string) string                           { v, _ := s[k].(string); return v }
+func (s mapInfoSink) SetString(k, v string)                            { s[k] = v }
+func (s mapInfoSink) SetInt(k string, v int)                           { s[k] = v }
+func (s mapInfoSink) SetBool(k string, v bool)                         { s[k] = v }
+func (s mapInfoSink) SetTime(k string, v time.Time)                    { s[k] = v }
+func (s mapInfoSink) SetBreakdown(k string, v *proto.ContextBreakdown) { s[k] = v }
+func (s mapInfoSink) Delete(k string)                                  { delete(s, k) }
+
 func testSessionInfoUUID(s string) bool {
 	return len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-'
 }
@@ -74,7 +85,7 @@ func TestApplyUnlistedSessionInfoEnrichesVerifiedHistory(t *testing.T) {
 		func(string) string { return "auto" },
 	)
 
-	info := map[string]any{
+	info := mapInfoSink{
 		"session_id": sid, "agent": "agy", "context_tokens": 0, "output_tokens": 0,
 		"compactions": 0, "turns": 0, "usage_unknown": true,
 	}
@@ -129,7 +140,7 @@ func TestApplyUnlistedSessionInfoVetoesLiveUnverifiedAndSymlink(t *testing.T) {
 	assertVetoed := func(t *testing.T, name string, deps UnlistedInfoDeps, summary *proto.SwarmSummary, dir string) {
 		t.Helper()
 		t.Run(name, func(t *testing.T) {
-			info := map[string]any{"session_id": sid, "agent": "agy", "usage_unknown": true}
+			info := mapInfoSink{"session_id": sid, "agent": "agy", "usage_unknown": true}
 			ApplyUnlistedSessionInfo(deps, sid, conv, dir, summary, info)
 			if _, ok := info["transcript_path"]; ok {
 				t.Fatalf("unexpected transcript_path: %v", info)
@@ -213,7 +224,7 @@ func TestApplyUnlistedSubagentSessionInfo(t *testing.T) {
 		nil, nil,
 	)
 
-	info := map[string]any{"session_id": subSID, "agent": "agy", "is_subagent": true, "parent_session_id": parentSID}
+	info := mapInfoSink{"session_id": subSID, "agent": "agy", "is_subagent": true, "parent_session_id": parentSID}
 	ApplyUnlistedSubagentSessionInfo(deps, deps, false, subSID, parentSID, parentConv, rootDir, subConv, rootDir, info)
 	if info["transcript_path"] != wantSubPath || info["history_unavailable"] != false || info["title"] != "Check logs" {
 		t.Fatalf("expected offline subagent enrichment, got %v", info)
@@ -222,7 +233,7 @@ func TestApplyUnlistedSubagentSessionInfo(t *testing.T) {
 		t.Fatalf("unexpected subagent usage: %v", info)
 	}
 
-	infoLive := map[string]any{"session_id": subSID, "agent": "agy", "is_subagent": true, "parent_session_id": parentSID}
+	infoLive := mapInfoSink{"session_id": subSID, "agent": "agy", "is_subagent": true, "parent_session_id": parentSID}
 	ApplyUnlistedSubagentSessionInfo(deps, deps, true, subSID, parentSID, parentConv, rootDir, subConv, rootDir, infoLive)
 	if _, ok := infoLive["transcript_path"]; ok {
 		t.Fatalf("live parent must not emit transcript_path: %v", infoLive)

@@ -12,94 +12,109 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// SessionInfoSink receives typed Antigravity session.info field updates without passing untyped maps into the execution domain.
+type SessionInfoSink interface {
+	Has(key string) bool
+	String(key string) string
+	SetString(key, value string)
+	SetInt(key string, value int)
+	SetBool(key string, value bool)
+	SetTime(key string, value time.Time)
+	SetBreakdown(key string, value *proto.ContextBreakdown)
+	Delete(key string)
+}
+
 // ApplyListedSessionInfo populates Antigravity-specific listed-row metadata on session.info.
-func ApplyListedSessionInfo(row *proto.Session, isAssistant bool, shownMode string, info map[string]any) {
+func ApplyListedSessionInfo(row *proto.Session, isAssistant bool, shownMode string, info SessionInfoSink) {
 	if row == nil || info == nil {
 		return
 	}
 	if !isAssistant {
-		info["permission_mode"] = shownMode
+		info.SetString("permission_mode", shownMode)
 	}
-	info["last_activity"] = row.UpdatedAt // a row without one just got its conversation's
+	info.SetTime("last_activity", row.UpdatedAt) // a row without one just got its conversation's
 	if row.ContextTokens > 0 || row.OutputTokensValue() > 0 {
-		info["context_tokens"], info["output_tokens"] = int(row.ContextTokens), int(row.OutputTokensValue())
-		delete(info, "usage_unknown")
+		info.SetInt("context_tokens", int(row.ContextTokens))
+		info.SetInt("output_tokens", int(row.OutputTokensValue()))
+		info.Delete("usage_unknown")
 	}
 	if bd := row.ContextBreakdown(); bd != nil {
-		info["context_breakdown"] = bd
+		info.SetBreakdown("context_breakdown", bd)
 	}
 }
 
 // ApplyPaneState applies persisted session state defaults to an Antigravity pane session.info payload.
-func ApplyPaneState(info map[string]any, st record.View, hasState bool) {
+func ApplyPaneState(info SessionInfoSink, st record.View, hasState bool) {
 	if info == nil || !hasState {
 		return
 	}
 	if st.Launcher() != "" {
-		info["launcher"] = st.Launcher()
+		info.SetString("launcher", st.Launcher())
 	}
 	if st.Model() != "" {
-		info["model"] = st.Model()
+		info.SetString("model", st.Model())
 	}
 	if st.AppMode() != "" {
-		info["permission_mode"] = st.AppMode()
+		info.SetString("permission_mode", st.AppMode())
 	}
 }
 
 // ApplyPaneRuntimeRow copies live Antigravity runtime row fields onto a pane session.info payload.
-func ApplyPaneRuntimeRow(info map[string]any, row proto.Session, breakdown *proto.ContextBreakdown) {
+func ApplyPaneRuntimeRow(info SessionInfoSink, row proto.Session, breakdown *proto.ContextBreakdown) {
 	if info == nil {
 		return
 	}
 	if row.Model != "" {
-		info["model"] = row.Model
+		info.SetString("model", row.Model)
 	}
-	if _, hasTitle := info["title"]; !hasTitle && row.Title != "" {
-		info["title"] = row.Title
+	if !info.Has("title") && row.Title != "" {
+		info.SetString("title", row.Title)
 	}
 	if row.Status != "" {
-		info["status"] = row.Status
+		info.SetString("status", row.Status)
 	}
 	if row.State != "" {
-		info["state"] = row.State
+		info.SetString("state", row.State)
 	}
-	if _, hasMode := info["permission_mode"]; !hasMode && row.PermissionMode != "" {
-		info["permission_mode"] = row.PermissionMode
+	if !info.Has("permission_mode") && row.PermissionMode != "" {
+		info.SetString("permission_mode", row.PermissionMode)
 	}
 	if row.Effort != "" {
-		info["effort"] = row.Effort
+		info.SetString("effort", row.Effort)
 	}
 	if row.ContextTokens > 0 || row.OutputTokensValue() > 0 {
-		info["context_tokens"] = int(row.ContextTokens)
-		info["output_tokens"] = int(row.OutputTokensValue())
-		delete(info, "usage_unknown")
+		info.SetInt("context_tokens", int(row.ContextTokens))
+		info.SetInt("output_tokens", int(row.OutputTokensValue()))
+		info.Delete("usage_unknown")
 	}
 	if breakdown != nil {
-		info["context_breakdown"] = breakdown
+		info.SetBreakdown("context_breakdown", breakdown)
 	}
 }
 
 // ApplyPaneTranscriptMeta copies parsed transcript usage and breakdown onto an Antigravity pane session.info payload.
-func ApplyPaneTranscriptMeta(info map[string]any, model string, compactions, turns, ctxTokens, outTokens int, hasUsage bool, breakdown *proto.ContextBreakdown) {
+func ApplyPaneTranscriptMeta(info SessionInfoSink, model string, compactions, turns, ctxTokens, outTokens int, hasUsage bool, breakdown *proto.ContextBreakdown) {
 	if info == nil {
 		return
 	}
 	if model != "" {
-		info["model"] = model
+		info.SetString("model", model)
 	}
-	info["compactions"], info["turns"] = compactions, turns
+	info.SetInt("compactions", compactions)
+	info.SetInt("turns", turns)
 	if hasUsage {
-		info["context_tokens"], info["output_tokens"] = ctxTokens, outTokens
-		delete(info, "usage_unknown")
+		info.SetInt("context_tokens", ctxTokens)
+		info.SetInt("output_tokens", outTokens)
+		info.Delete("usage_unknown")
 	}
 	if breakdown != nil {
-		info["context_breakdown"] = breakdown
+		info.SetBreakdown("context_breakdown", breakdown)
 	}
 }
 
 // FinalizePaneSessionInfo resolves the displayed model, permission mode, and effort on an Antigravity pane session.info payload.
 func FinalizePaneSessionInfo(
-	info map[string]any,
+	info SessionInfoSink,
 	shownModel func(fromTranscript string) string,
 	sameModel func(a, b string) bool,
 	hasSettings bool,
@@ -110,25 +125,25 @@ func FinalizePaneSessionInfo(
 	if info == nil {
 		return
 	}
-	fromTranscript, _ := info["model"].(string)
+	fromTranscript := info.String("model")
 	if shown := shownModel(fromTranscript); shown != "" {
-		info["model"] = shown
+		info.SetString("model", shown)
 	}
-	shown, _ := info["model"].(string)
+	shown := info.String("model")
 	if shown != "" && !sameModel(shown, fromTranscript) {
-		delete(info, "effort")
+		info.Delete("effort")
 	}
 	if hasSettings {
 		if settingsMode != "" {
-			info["permission_mode"] = settingsMode
+			info.SetString("permission_mode", settingsMode)
 		}
 		if e := switchEffort(shown, fromTranscript); e != "" {
-			info["effort"] = e
+			info.SetString("effort", e)
 		}
 	}
-	if info["effort"] == nil && shown != "" {
+	if !info.Has("effort") && shown != "" {
 		if e := modelEffort(shown); e != "" {
-			info["effort"] = e
+			info.SetString("effort", e)
 		}
 	}
 }
@@ -286,7 +301,7 @@ func unlistedConversationLive(deps UnlistedInfoDeps, id, conv, rootDir string, s
 
 // ApplyUnlistedSessionInfo populates verified local transcript metadata for an aged-out, non-live Antigravity
 // runtime session so the hub can synthesize a read-only offline row without granting send/write capabilities.
-func ApplyUnlistedSessionInfo(deps UnlistedInfoDeps, id, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
+func ApplyUnlistedSessionInfo(deps UnlistedInfoDeps, id, conv, rootDir string, summary *proto.SwarmSummary, info SessionInfoSink) {
 	if info == nil || deps.isUUID == nil || !deps.isUUID(conv) || deps.readMeta == nil {
 		return
 	}
@@ -320,62 +335,63 @@ func ApplyUnlistedSessionInfo(deps UnlistedInfoDeps, id, conv, rootDir string, s
 	if !ok {
 		return
 	}
-	info["transcript_path"] = path
-	info["history_unavailable"] = false
+	info.SetString("transcript_path", path)
+	info.SetBool("history_unavailable", false)
 	if !u.modTime.IsZero() {
-		info["last_activity"] = u.modTime.UTC()
+		info.SetTime("last_activity", u.modTime.UTC())
 	}
 	if cwd := cmp.Or(stCwd, u.cwd); cwd != "" {
-		info["cwd"] = cwd
+		info.SetString("cwd", cwd)
 	}
 	if stLauncher != "" {
-		info["launcher"] = stLauncher
+		info.SetString("launcher", stLauncher)
 	}
 	promptFallback := ""
 	if deps.promptTitle != nil {
 		promptFallback = deps.promptTitle(u.first)
 	}
 	if title := cmp.Or(nativeTitleInRoot(rootDir, conv), promptFallback, stStartTitle); title != "" {
-		info["title"] = title
+		info.SetString("title", title)
 	}
 	model := cmp.Or(u.model, stModel)
 	if model != "" {
-		info["model"] = model
+		info.SetString("model", model)
 	}
 	if deps.isAssistant != nil && deps.isAssistant(id) {
-		info["assistant"] = true
+		info.SetBool("assistant", true)
 	} else {
 		shown := ""
 		if deps.shownMode != nil {
 			shown = deps.shownMode(id)
 		}
 		if mode := cmp.Or(shown, stAppMode); mode != "" {
-			info["permission_mode"] = mode
+			info.SetString("permission_mode", mode)
 		}
 	}
 	if stTaskID != "" {
-		info["task_id"] = stTaskID
+		info.SetString("task_id", stTaskID)
 	}
 	if stWorkspaceID != "" {
-		info["task_workspace_id"] = stWorkspaceID
+		info.SetString("task_workspace_id", stWorkspaceID)
 	}
 	if stWorkspaceLabel != "" {
-		info["workspace_label"] = stWorkspaceLabel
+		info.SetString("workspace_label", stWorkspaceLabel)
 	}
-	info["compactions"] = u.compactions
-	info["turns"] = u.turns
+	info.SetInt("compactions", u.compactions)
+	info.SetInt("turns", u.turns)
 	if u.hasUsage {
-		info["context_tokens"], info["output_tokens"] = u.contextTokens, u.outputTokens
-		delete(info, "usage_unknown")
+		info.SetInt("context_tokens", u.contextTokens)
+		info.SetInt("output_tokens", u.outputTokens)
+		info.Delete("usage_unknown")
 	}
 	if u.contextBreakdown != nil {
-		info["context_breakdown"] = u.contextBreakdown
+		info.SetBreakdown("context_breakdown", u.contextBreakdown)
 	}
 }
 
 // ApplyUnlistedSubagentSessionInfo populates verified local transcript metadata for an unlisted Antigravity
 // subagent whose parent is also not live or listed.
-func ApplyUnlistedSubagentSessionInfo(parentDeps, subDeps UnlistedInfoDeps, parentLive bool, id, parent, parentConv, parentRoot, sub, subRoot string, info map[string]any) {
+func ApplyUnlistedSubagentSessionInfo(parentDeps, subDeps UnlistedInfoDeps, parentLive bool, id, parent, parentConv, parentRoot, sub, subRoot string, info SessionInfoSink) {
 	if info == nil || subDeps.isUUID == nil || !subDeps.isUUID(sub) || subDeps.readMeta == nil {
 		return
 	}
@@ -384,10 +400,12 @@ func ApplyUnlistedSubagentSessionInfo(parentDeps, subDeps UnlistedInfoDeps, pare
 		return
 	}
 	if u.model != "" {
-		info["model"] = u.model
+		info.SetString("model", u.model)
 	}
-	info["compactions"] = u.compactions
-	info["turns"], info["context_tokens"], info["output_tokens"] = u.turns, u.contextTokens, u.outputTokens
+	info.SetInt("compactions", u.compactions)
+	info.SetInt("turns", u.turns)
+	info.SetInt("context_tokens", u.contextTokens)
+	info.SetInt("output_tokens", u.outputTokens)
 	if subDeps.sessionScoped {
 		return
 	}
@@ -398,16 +416,16 @@ func ApplyUnlistedSubagentSessionInfo(parentDeps, subDeps UnlistedInfoDeps, pare
 	if !verified {
 		return
 	}
-	info["transcript_path"] = path
-	info["history_unavailable"] = false
+	info.SetString("transcript_path", path)
+	info.SetBool("history_unavailable", false)
 	if !u.modTime.IsZero() {
-		info["last_activity"] = u.modTime.UTC()
+		info.SetTime("last_activity", u.modTime.UTC())
 	}
 	promptFallback := ""
 	if subDeps.promptTitle != nil {
 		promptFallback = subDeps.promptTitle(u.first)
 	}
 	if title := cmp.Or(nativeTitleInRoot(subRoot, sub), promptFallback); title != "" {
-		info["title"] = title
+		info.SetString("title", title)
 	}
 }

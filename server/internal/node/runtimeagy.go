@@ -226,14 +226,25 @@ func (agyRuntime) compose(n *Node, h *runtimeConn, session, model string, req *a
 	}
 }
 
+type agyInfoSink map[string]any
+
+func (s agyInfoSink) Has(k string) bool                                { _, ok := s[k]; return ok }
+func (s agyInfoSink) String(k string) string                           { v, _ := s[k].(string); return v }
+func (s agyInfoSink) SetString(k, v string)                            { s[k] = v }
+func (s agyInfoSink) SetInt(k string, v int)                           { s[k] = v }
+func (s agyInfoSink) SetBool(k string, v bool)                         { s[k] = v }
+func (s agyInfoSink) SetTime(k string, v time.Time)                    { s[k] = v }
+func (s agyInfoSink) SetBreakdown(k string, v *proto.ContextBreakdown) { s[k] = v }
+func (s agyInfoSink) Delete(k string)                                  { delete(s, k) }
+
 func (agyRuntime) describe(n *Node, h *runtimeConn, id string, row *proto.Session, conv, rootDir string, summary *proto.SwarmSummary, info map[string]any) {
 	if row != nil {
 		n.resolveAgyContextWindowIn(row, nil)
-		agy.ApplyListedSessionInfo(row, n.runtimeAssistant(row.SessionID), runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID)), info)
+		agy.ApplyListedSessionInfo(row, n.runtimeAssistant(row.SessionID), runtimeextras.AgyShownMode(row.PermissionMode, n.agyRuntimeMode(row.SessionID)), agyInfoSink(info))
 		return
 	}
 	if conv != "" {
-		agy.ApplyUnlistedSessionInfo(n.agyUnlistedInfoDeps(h), id, conv, rootDir, summary, info)
+		agy.ApplyUnlistedSessionInfo(n.agyUnlistedInfoDeps(h), id, conv, rootDir, summary, agyInfoSink(info))
 	}
 }
 
@@ -415,6 +426,6 @@ func (n *Node) describeUnlistedAgySubagent(id, parent, parentConv, sub string, i
 	}
 	agy.ApplyUnlistedSubagentSessionInfo(
 		n.agyUnlistedInfoDeps(parentOwner), n.agyUnlistedInfoDeps(nil),
-		parentLive, id, parent, parentConv, n.agyRootFor(parentConv), sub, n.agyRootFor(sub), info,
+		parentLive, id, parent, parentConv, n.agyRootFor(parentConv), sub, n.agyRootFor(sub), agyInfoSink(info),
 	)
 }
