@@ -955,7 +955,7 @@ func (e *larkGrantEnv) confirmInApp(askedAt string) *w.TodoExecutionPermission {
 
 // assertNeedsExplicitMode checks a Feishu press of the writable option: the card cannot carry an execution mode, and
 // a new writable grant needs one for the offered target (#35900), so the press is refused with plain in-app guidance
-// (not execution_permission_changed) without recording anything and the decision stays open for the app.
+// (not execution_permission_changed) without recording anything and the exact same Ask round stays open for the app.
 func (e *larkGrantEnv) assertNeedsExplicitMode(what string, resp *botcard.CardResponse, err error) {
 	e.t.Helper()
 	var toast *botcard.Toast
@@ -971,7 +971,20 @@ func (e *larkGrantEnv) assertNeedsExplicitMode(what string, resp *botcard.CardRe
 	if rows := e.decisions(); len(rows) != 0 {
 		e.t.Fatalf("%s recorded decisions without an execution mode: %+v", what, rows)
 	}
+	e.assertAskStillOpen()
 	e.assertExecuteBlocked("")
+}
+
+func (e *larkGrantEnv) assertAskStillOpen() {
+	e.t.Helper()
+	var asks map[string]struct {
+		AskedAt    time.Time `json:"asked_at"`
+		AcceptedAt time.Time `json:"accepted_at"`
+	}
+	ok, err := e.store.Setting(e.t.Context(), "assistant.acceptance", &asks)
+	if err != nil || !ok || asks[e.todoID].AskedAt.IsZero() || !asks[e.todoID].AcceptedAt.IsZero() {
+		e.t.Fatalf("expected ask %s to remain open and unanswered, ok=%v err=%v ask=%+v", e.todoID, ok, err, asks[e.todoID])
+	}
 }
 
 // assertRefusedWithoutMode is assertNeedsExplicitMode for an owner HTTP answer that names no execution mode.
@@ -1184,7 +1197,101 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		}
 	})
 
+	t.Run("explicit option with stale asked_at returns already_handled and never falls through", func(t *testing.T) {
+		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantResearchChoice})
+		staleAt := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339Nano)
+		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID, "opt": grantWritableChoice, "asked_at": staleAt}, "", cardID, true)
+		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "info" || !strings.Contains(strings.ToLower(resp.Toast.Content), "already") {
+			t.Fatalf("stale asked_at opt = (%+v, %v), want info already_handled", resp, err)
+		}
+		if rows := e.decisions(); len(rows) != 0 {
+			t.Fatalf("stale asked_at opt recorded decisions: %+v", rows)
+		}
+		e.assertAskStillOpen()
+	})
+
+	t.Run("recheck round still returns already_handled", func(t *testing.T) {
+		e, cardID, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
+		e.editStoredAsk(func(ask map[string]any) {
+			ask["recheck_at"] = time.Now().UTC()
+		})
+		resp, err := e.pressFeishuCard(map[string]any{"a": "accept", "id": e.todoID}, "", cardID, true)
+		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "info" || !strings.Contains(strings.ToLower(resp.Toast.Content), "already") {
+			t.Fatalf("recheck round = (%+v, %v), want info already_handled", resp, err)
+		}
+		if rows := e.decisions(); len(rows) != 0 {
+			t.Fatalf("recheck round recorded decisions: %+v", rows)
+		}
+	})
+
 	t.Run("real posted Feishu card JSON omits writable callbacks and OK hint", func(t *testing.T) {
+		extractCardJSON := func(t *testing.T, postRaw string) string {
+			t.Helper()
+			var payload struct {
+				Card string `json:"card"`
+			}
+			if err := json.Unmarshal([]byte(postRaw), &payload); err != nil {
+				t.Fatalf("decode FeishuPost params: %v", err)
+			}
+			if !strings.HasPrefix(strings.TrimSpace(payload.Card), "{") {
+				t.Fatalf("expected CardKit JSON object string, got: %q", payload.Card)
+			}
+			return payload.Card
+		}
+		walkCard := func(t *testing.T, cardJSON string, fn func(map[string]any)) {
+			t.Helper()
+			var root any
+			if err := json.Unmarshal([]byte(cardJSON), &root); err != nil {
+				t.Fatalf("unmarshal CardKit JSON: %v\n%s", err, cardJSON)
+			}
+			var visit func(any)
+			visit = func(node any) {
+				switch v := node.(type) {
+				case map[string]any:
+					fn(v)
+					for _, child := range v {
+						visit(child)
+					}
+				case []any:
+					for _, child := range v {
+						visit(child)
+					}
+				}
+			}
+			visit(root)
+		}
+		assertNoWritableCallbacks := func(t *testing.T, cardJSON string) {
+			t.Helper()
+			if err := botcard.ValidateOverflowActions(cardJSON); err != nil {
+				t.Fatalf("ValidateOverflowActions failed on posted card: %v\n%s", err, cardJSON)
+			}
+			walkCard(t, cardJSON, func(m map[string]any) {
+				if m["tag"] == "overflow" {
+					opts, _ := m["options"].([]any)
+					for _, rawOpt := range opts {
+						optMap, _ := rawOpt.(map[string]any)
+						qStr, _ := optMap["value"].(string)
+						vals, _ := url.ParseQuery(qStr)
+						if vals.Get("opt") == grantWritableChoice {
+							t.Fatalf("writable option leaked into overflow menu: %s", cardJSON)
+						}
+					}
+				}
+				if m["tag"] == "button" {
+					behaviors, _ := m["behaviors"].([]any)
+					for _, b := range behaviors {
+						bm, _ := b.(map[string]any)
+						if bm["type"] == "callback" {
+							val, _ := bm["value"].(map[string]any)
+							if val["a"] == "accept" && (val["opt"] == nil || val["opt"] == grantWritableChoice) {
+								t.Fatalf("doomed callback button found in posted card: %v", m)
+							}
+						}
+					}
+				}
+			})
+		}
+
 		e, _, _ := newLarkGrantEnv(t, decisionSeed{recommend: grantWritableChoice})
 		e.hub.mu.Lock()
 		posts := slices.Clone(e.hub.postedCards)
@@ -1192,21 +1299,19 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		if len(posts) == 0 {
 			t.Fatal("expected at least one FeishuPost card")
 		}
-		var payload struct {
-			Card json.RawMessage `json:"card"`
-		}
-		if err := json.Unmarshal([]byte(posts[len(posts)-1]), &payload); err != nil {
-			t.Fatal(err)
-		}
-		cardJSON := string(payload.Card)
-		if err := botcard.ValidateOverflowActions(cardJSON); err != nil {
-			t.Fatalf("ValidateOverflowActions failed on posted card: %v\n%s", err, cardJSON)
-		}
+		cardJSON := extractCardJSON(t, posts[len(posts)-1])
+		assertNoWritableCallbacks(t, cardJSON)
 		if strings.Contains(cardJSON, "Reply to this: “OK”") || strings.Contains(cardJSON, "Take the recommendation") {
 			t.Fatalf("posted writable card still offers OK/take recommendation: %s", cardJSON)
 		}
 		if !strings.Contains(cardJSON, "Persona app") {
 			t.Fatalf("posted writable card without public URL missing plain Persona app guidance: %s", cardJSON)
+		}
+
+		// Negative control: prove ValidateOverflowActions catches an invalid overflow option.
+		badOverflow := `{"schema":"2.0","body":{"elements":[{"tag":"overflow","options":[{"text":{"tag":"plain_text","content":"Bad"},"url":"https://hub.example/bad"}],"behaviors":[{"type":"callback","value":{"a":"accept"}}]}]}}`
+		if err := botcard.ValidateOverflowActions(badOverflow); err == nil {
+			t.Fatal("ValidateOverflowActions failed to reject invalid overflow card")
 		}
 	})
 
@@ -1339,6 +1444,16 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 					if len(rows) != 0 {
 						t.Fatalf("a refused batch confirm recorded decisions: %+v", rows)
 					}
+					if !strings.Contains(resp.Toast.Content, confirmInAppText) {
+						t.Fatalf("batch_decide toast = %q, want %q", resp.Toast.Content, confirmInAppText)
+					}
+					if resp.Card != nil {
+						cardRaw, _ := json.Marshal(resp.Card.Data)
+						if !strings.Contains(string(cardRaw), confirmInAppText) {
+							t.Fatalf("batch_decide result card missing %q: %s", confirmInAppText, cardRaw)
+						}
+					}
+					e.assertAskStillOpen()
 					e.assertExecuteBlocked("")
 					return
 				}

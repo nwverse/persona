@@ -335,19 +335,21 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	l, id, card := s.botLang(ctx), a.Str("id"), a.Context.MessageID
 	var result acceptResult
 	var err error
-	ask, hasAsk := s.accept.Ask(id)
-	// Carry the card's round through the action lock so a later replacement cannot inherit this press.
-	cardRound := ""
+	ask, readable, hasAsk := s.accept.Read(id)
+	if !readable {
+		return "error", i18n.T(l, "http-status.unavailable")
+	}
+	cardRound, at := "", a.Str("asked_at")
 	if hasAsk {
 		cardRound = ask.AskedAt.UTC().Format(timeKeyLayout)
 	}
-	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
-	answerCtx := withOwnerDecisionAnswer(ctx)
-	if ownerFindingDropRequested(ctx) && card != "" && a.Str("asked_at") == "" {
-		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
+	if at != "" && (!hasAsk || !decisionformat.RoundMatchesAskedAt(at, ask.AskedAt)) {
+		return "info", i18n.T(l, "assistant-feishu_cards.already_handled")
 	}
-	if msg, blocked := decisionformat.FeishuAcceptRefusal(l, hasAsk, !ask.AcceptedAt.IsZero(), ask.IsDecision(), currentCard, a.Str("asked_at"), cardRound, a.Str("resp"), a.Str("opt"), ask.Recommend, ask.Options); blocked {
-		return "error", msg
+	currentCard := hasAsk && (card == "" || card == ask.MessageID || slices.Contains(ask.Messages, card))
+	answerCtx := decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(ctx))
+	if ownerFindingDropRequested(ctx) && card != "" && at == "" {
+		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
 	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
 		if currentCard {
@@ -363,9 +365,8 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 		if opt == ask.Recommend {
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
-	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		passCtx := ownerPassContext(s, withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx)), id, "", at)
-		result, err = s.acceptReviewRound(passCtx, id, at)
+	} else if at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
+		result, err = s.acceptReviewRound(ownerPassContext(s, decisionformat.WithConfirmInAppOnly(withOwnerDecisionAnswer(approvaldurable.WithoutCompositeOneShot(ctx))), id, "", at), id, at)
 	} else {
 		result, err = s.acceptTry(ownerPassContext(s, answerCtx, id, card, ""), id, card)
 	}
@@ -378,7 +379,7 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
 	}
-	if errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+	if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 		return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
 	}
 	if err != nil { // another delivery failure: not taken, nothing recorded, the button works again

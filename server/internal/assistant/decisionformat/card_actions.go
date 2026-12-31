@@ -1,14 +1,42 @@
 package decisionformat
 
 import (
+	"context"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+type confirmInAppOnlyKey struct{}
+
+// ErrConfirmInApp is returned inside an operation lock when a Feishu decision
+// callback or OK-reply targets a GrantsExecute option that must be confirmed
+// in the Persona app.
+var ErrConfirmInApp = i18n.ErrEnglish("assistant-reports.execution_confirm_in_app")
+
+// WithConfirmInAppOnly marks ctx as coming from a channel (such as Feishu) that
+// must never record or close a writable-execution decision.
+func WithConfirmInAppOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, confirmInAppOnlyKey{}, true)
+}
+
+// ConfirmInAppOnly reports whether ctx carries WithConfirmInAppOnly.
+func ConfirmInAppOnly(ctx context.Context) bool {
+	v, _ := ctx.Value(confirmInAppOnlyKey{}).(bool)
+	return v
+}
+
+// RoundMatchesAskedAt compares a callback's RFC3339Nano asked_at value against
+// the ask's authoritative timestamp using parsed time equality.
+func RoundMatchesAskedAt(askedAt string, round time.Time) bool {
+	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(askedAt))
+	return err == nil && !round.IsZero() && round.Equal(at)
+}
 
 // OptionNeedsInAppConfirm reports whether a decision option grants writable
 // execution and therefore must be confirmed in the Persona app (#35900, #35967),
@@ -44,31 +72,11 @@ func ChoiceNeedsInAppConfirm(opt, recommend string, options []assistantwire.Todo
 	})
 }
 
-// FeishuAcceptRefusal returns the localized in-app confirmation message when a
-// Feishu decision callback targets an open round's writable-execution choice.
-// Closed or mismatched rounds return ok=false so callers keep already_handled.
-func FeishuAcceptRefusal(l i18n.Lang, hasAsk, accepted, isDecision, currentCard bool, askedAt, askRound, resp, opt, recommend string, options []assistantwire.TodoDecisionOption) (string, bool) {
-	if !hasAsk || accepted || !isDecision || strings.TrimSpace(resp) != "" {
-		return "", false
-	}
-	if askedAt != "" {
-		if askedAt != askRound {
-			return "", false
-		}
-	} else if !currentCard {
-		return "", false
-	}
-	if !ChoiceNeedsInAppConfirm(opt, recommend, options) {
-		return "", false
-	}
-	return i18n.T(l, "assistant-reports.execution_confirm_in_app"), true
-}
-
 // DecisionHintKey returns the footer reply-hint key for an open decision card.
 // When the recommended option requires in-app confirmation, no "reply OK" hint
 // is returned.
 func DecisionHintKey(recommend string, options []assistantwire.TodoDecisionOption) string {
-	if recommend == "" {
+	if strings.TrimSpace(recommend) == "" {
 		return "assistant-reports.verdict_decide_hint_none"
 	}
 	if RecommendNeedsInAppConfirm(recommend, options) {
@@ -100,11 +108,12 @@ func CardActions(l i18n.Lang, todoID, recommend string, options []assistantwire.
 // configured, a plain localized note lists the affected option numbers.
 func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []assistantwire.TodoDecisionOption, responses []string, appURL string) (buttons []botcard.Button, note string, usedAppURL bool) {
 	validURL, hasURL := botcard.NormalizeVisualURL(strings.TrimSpace(appURL))
+	recTrim := strings.TrimSpace(recommend)
 	recIndex := -1
 	recNeedsApp := false
-	if recommend != "" {
+	if recTrim != "" {
 		for i, option := range options {
-			if option.Label == recommend {
+			if strings.TrimSpace(option.Label) == recTrim {
 				recIndex = i
 				recNeedsApp = OptionNeedsInAppConfirm(option)
 				break
@@ -118,7 +127,7 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 	// so non-writable options keep predictable button-vs-overflow positions.
 	slots := 0
 
-	if recommend != "" {
+	if recTrim != "" {
 		slots = 1
 		if recNeedsApp {
 			if recIndex >= 0 {
@@ -136,7 +145,7 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 	}
 
 	for i, option := range options {
-		if i == 0 && recommend != "" && option.Label == recommend {
+		if i == 0 && recTrim != "" && strings.TrimSpace(option.Label) == recTrim {
 			continue
 		}
 		if i == recIndex && recNeedsApp {
@@ -172,4 +181,23 @@ func CardActionsWithAppLink(l i18n.Lang, todoID, recommend string, options []ass
 		note = i18n.T(l, "assistant-reports.decision_option_in_app_note", i18n.Args{"options": strings.Join(inAppNums, optionListSeparator(l))})
 	}
 	return buttons, note, usedAppURL
+}
+
+// BatchResultReason formats a failed batch decision item's reason, preserving
+// the localized in-app confirmation message over generic status buckets.
+func BatchResultReason(l i18n.Lang, status int, errText string, clipFn func(string, int) string) string {
+	if msg := i18n.T(l, "assistant-reports.execution_confirm_in_app"); errText == msg {
+		return msg
+	}
+	switch status {
+	case 409, 404:
+		return i18n.T(l, "assistant-reports.batch_item_stale")
+	case 403:
+		return i18n.T(l, "assistant-reports.batch_item_ineligible")
+	default:
+		if s := clipFn(errText, 120); s != "" {
+			return s
+		}
+		return i18n.T(l, "http-status.unavailable")
+	}
 }

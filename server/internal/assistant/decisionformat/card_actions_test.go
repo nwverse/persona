@@ -2,13 +2,16 @@ package decisionformat
 
 import (
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"pgregory.net/rapid"
 )
 
 func TestCardActionsNumberedChoicesPreserveOriginalLabels(t *testing.T) {
@@ -260,25 +263,122 @@ func TestCardActionsWritableChoicesOpenInApp(t *testing.T) {
 		buildCardJSON(t, actions, note)
 	})
 
-	t.Run("FeishuAcceptRefusal preserves already_handled for closed or mismatched rounds", func(t *testing.T) {
+	t.Run("RoundMatchesAskedAt compares parsed time equality and rejects invalid input", func(t *testing.T) {
+		round := time.Date(2026, 12, 31, 3, 0, 0, 123456789, time.UTC)
+		if !RoundMatchesAskedAt(round.Format(time.RFC3339Nano), round) {
+			t.Fatal("exact RFC3339Nano round did not match")
+		}
+		plusTwo := round.In(time.FixedZone("UTC+2", 2*3600)).Format(time.RFC3339Nano)
+		if !RoundMatchesAskedAt(plusTwo, round) {
+			t.Fatalf("equivalent timezone offset %q did not match %v", plusTwo, round)
+		}
+		if RoundMatchesAskedAt(round.Add(time.Nanosecond).Format(time.RFC3339Nano), round) {
+			t.Fatal("different timestamp unexpectedly matched")
+		}
+		if RoundMatchesAskedAt("not-a-time", round) || RoundMatchesAskedAt("", round) {
+			t.Fatal("invalid or empty timestamp unexpectedly matched")
+		}
+	})
+
+	t.Run("japanese single non-recommended option uses no space before number and whitespace recommend matches", func(t *testing.T) {
 		options := []assistantwire.TodoDecisionOption{
-			{Label: "Apply fix", GrantsExecute: true, ExecutionPermission: nil},
-			{Label: "Hold"},
+			{Label: "Keep reading only"},
+			{Label: "Apply fix", GrantsExecute: true},
 		}
-		if _, blocked := FeishuAcceptRefusal(i18n.En, true, true, true, true, "", "r1", "", "", "Apply fix", options); blocked {
-			t.Fatal("closed round must not be intercepted as execution_confirm_in_app")
+		actions, note, used := CardActionsWithAppLink(i18n.Ja, todoID, "  Keep reading only  ", options, nil, appURL)
+		if !used || note != "" {
+			t.Fatalf("used=%v note=%q, want used=true and empty note", used, note)
 		}
-		if _, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "", "r1", "", "", "Apply fix", options); blocked {
-			t.Fatal("non-current card must not be intercepted")
+		js := buildCardJSON(t, actions, note)
+		if !strings.Contains(js, "選択肢2（アプリ）") || strings.Contains(js, "選択肢 2（アプリ）") {
+			t.Fatalf("ja button label spacing wrong: %s", js)
 		}
-		if _, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "old-round", "new-round", "", "", "Apply fix", options); blocked {
-			t.Fatal("mismatched briefing round must not be intercepted")
+		if !RecommendNeedsInAppConfirm("  Apply fix  ", options) {
+			t.Fatal("RecommendNeedsInAppConfirm failed to trim whitespace")
 		}
-		if msg, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, true, "", "r1", "", "", "Apply fix", options); !blocked || !strings.Contains(msg, "Persona app") {
-			t.Fatalf("open round writable choice = (%q, %v), want blocked with Persona app guidance", msg, blocked)
+		if got := DecisionHintKey("  Apply fix  ", options); got != "" {
+			t.Fatalf("DecisionHintKey with padded writable recommend = %q, want empty", got)
 		}
-		if msg, blocked := FeishuAcceptRefusal(i18n.En, true, false, true, false, "r1", "r1", "", "", "Apply fix", options); !blocked || !strings.Contains(msg, "Persona app") {
-			t.Fatalf("matching briefing round writable choice = (%q, %v), want blocked", msg, blocked)
+	})
+
+	t.Run("ValidateOverflowActions negative control rejects url inside overflow option", func(t *testing.T) {
+		bad := `{"schema":"2.0","body":{"elements":[{"tag":"overflow","options":[{"text":{"tag":"plain_text","content":"Bad"},"url":"https://hub.example/bad"}],"behaviors":[{"type":"callback","value":{"a":"accept"}}]}]}}`
+		if err := botcard.ValidateOverflowActions(bad); err == nil {
+			t.Fatal("ValidateOverflowActions accepted invalid overflow option with url")
 		}
+	})
+
+	t.Run("rapid property invariants across arbitrary options, GrantsExecute, recommend, and URLs", func(t *testing.T) {
+		rapid.Check(t, func(rt *rapid.T) {
+			n := rapid.IntRange(1, 6).Draw(rt, "n")
+			options := make([]assistantwire.TodoDecisionOption, n)
+			writable := make(map[string]bool)
+			for i := range n {
+				label := "opt_" + strconv.Itoa(i)
+				grants := rapid.Bool().Draw(rt, "grants_"+strconv.Itoa(i))
+				options[i] = assistantwire.TodoDecisionOption{Label: label, GrantsExecute: grants}
+				if grants {
+					writable[label] = true
+				}
+			}
+			recIdx := rapid.IntRange(-1, n-1).Draw(rt, "recIdx")
+			recommend := ""
+			if recIdx >= 0 {
+				recommend = options[recIdx].Label
+				if rapid.Bool().Draw(rt, "padRec") {
+					recommend = "  " + recommend + " "
+				}
+			}
+			rawURL := rapid.SampledFrom([]string{"", "not-a-url", "javascript:alert(1)", appURL}).Draw(rt, "appURL")
+			lang := rapid.SampledFrom([]i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja}).Draw(rt, "lang")
+			actions, note, used := CardActionsWithAppLink(lang, todoID, recommend, options, []string{"decide_yourself"}, rawURL)
+
+			c := botcard.NewCard("Decision", botcard.Orange, "")
+			c.Buttons(actions...)
+			if note != "" {
+				c.Note(note)
+			}
+			js := c.JSON()
+			if err := botcard.ValidateOverflowActions(js); err != nil {
+				rt.Fatalf("ValidateOverflowActions failed: %v", err)
+			}
+
+			openCount := 0
+			for _, a := range actions {
+				if len(a) == 0 {
+					continue
+				}
+				if buttonBehaviorType(a) == "open_url" && buttonOpenURL(a) == appURL {
+					openCount++
+				}
+				if a["tag"] == "overflow" {
+					opts, _ := a["options"].([]any)
+					for _, rawOpt := range opts {
+						m, _ := rawOpt.(map[string]any)
+						qStr, _ := m["value"].(string)
+						vals, _ := url.ParseQuery(qStr)
+						if opt := vals.Get("opt"); writable[opt] {
+							rt.Fatalf("writable option %q leaked into overflow menu: %s", opt, js)
+						}
+					}
+				} else if v := buttonCallbackValue(a); v != nil {
+					if opt, ok := v["opt"].(string); ok && writable[opt] {
+						rt.Fatalf("writable option %q leaked into callback button: %s", opt, js)
+					}
+					if v["a"] == "accept" && v["opt"] == nil && RecommendNeedsInAppConfirm(recommend, options) {
+						rt.Fatalf("doomed recommendation accept button emitted for %q: %s", recommend, js)
+					}
+				}
+			}
+			if openCount > 1 {
+				rt.Fatalf("emitted %d duplicate open_url buttons for %s", openCount, appURL)
+			}
+			if used != (openCount == 1) {
+				rt.Fatalf("usedAppURL=%v mismatched openCount=%d", used, openCount)
+			}
+			if RecommendNeedsInAppConfirm(recommend, options) && DecisionHintKey(recommend, options) == "assistant-reports.verdict_decide_hint" {
+				rt.Fatalf("DecisionHintKey emitted Reply OK hint for writable recommend %q", recommend)
+			}
+		})
 	})
 }

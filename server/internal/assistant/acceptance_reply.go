@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -143,13 +144,9 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 				return true
 			}
 		}
-		if ask.IsDecision() && grantsByPress(ask.Options, ask.Recommend) {
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.execution_confirm_in_app"))
-			return true
-		}
-		if result, err := s.acceptTry(ownerPassContext(s, approvaldurable.WithoutCompositeOneShot(ctx), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
+		if result, err := s.acceptTry(ownerPassContext(s, decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
-		} else if errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
+		} else if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
 		} else if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before saying it again
 			s.chat().Note(ctx, larkhost.Target{}, messageID, note)
@@ -510,6 +507,9 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	a, ok, err := s.accept.Passable(ctx, id, askedAt, card, byDefault, taskFacts(t))
 	if err != nil || !ok {
 		return acceptResult{}, err
+	}
+	if decisionformat.ConfirmInAppOnly(ctx) && a.IsDecision() && grantsByPress(a.Options, a.Recommend) {
+		return acceptResult{}, decisionformat.ErrConfirmInApp
 	}
 	verifying := func() bool {
 		return t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck || a.PassPending(taskFacts(t)))

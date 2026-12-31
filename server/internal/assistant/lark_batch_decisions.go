@@ -99,12 +99,12 @@ func batchIneligibleReasonKey(t Todo, a *acceptance.Ask) string {
 	}
 	why := strings.TrimSpace(a.WhyOwner)
 	switch {
+	case grantsByPress(a.Options, a.Recommend):
+		return "assistant-reports.execution_confirm_in_app"
 	case why == whyIrreversible:
 		return "assistant-reports.batch_reason_irreversible"
 	case why == whyVisible:
 		return "assistant-reports.batch_reason_visible"
-	case grantsByPress(a.Options, a.Recommend):
-		return "assistant-reports.execution_confirm_in_app"
 	case why == whyOnlyOwnerKnow:
 		return "assistant-reports.batch_reason_owner_knows"
 	case why == whyAcceptance:
@@ -714,6 +714,9 @@ func (s *Service) batchDecisionAction(ctx context.Context, a *botcard.CardAction
 		} else if dismissed {
 			return acceptance.ErrRoundOver
 		}
+		if decisionformat.ChoiceNeedsInAppConfirm(item.Option, ask.Recommend, ask.Options) {
+			return decisionformat.ErrConfirmInApp
+		}
 		if !batchRecommendEligible(t, ask) {
 			return errBatchDecisionIneligible
 		}
@@ -749,22 +752,15 @@ func batchDecisionOutcomeToast(l i18n.Lang, resp batchDecisionResponse) (kind, t
 		if allStale {
 			return "info", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
 		}
+		if len(resp.Results) == 1 && resp.Results[0].Error == i18n.T(l, "assistant-reports.execution_confirm_in_app") {
+			return "warning", resp.Results[0].Error
+		}
 		return "warning", i18n.T(l, "assistant-reports.batch_result_none_ok", i18n.Args{"failed": resp.Failed})
 	}
 }
 
 func batchDecisionResultReason(l i18n.Lang, r batchDecisionResult) string {
-	switch r.Status {
-	case http.StatusConflict, http.StatusNotFound:
-		return i18n.T(l, "assistant-reports.batch_item_stale")
-	case http.StatusForbidden:
-		return i18n.T(l, "assistant-reports.batch_item_ineligible")
-	default:
-		if s := clipWordSafe(oneLine(r.Error), 120); s != "" {
-			return s
-		}
-		return i18n.T(l, "http-status.unavailable")
-	}
+	return decisionformat.BatchResultReason(l, r.Status, oneLine(r.Error), clipWordSafe)
 }
 
 func (s *Service) renderBatchDecisionResultCard(ctx context.Context, l i18n.Lang, groupLabel string, items []batchDecisionItem, titles map[string]string, resp batchDecisionResponse) *botcard.Card {
