@@ -1,4 +1,4 @@
-"""End-to-end outbound_sender extension point: claim, report, echo and fallback over the HTTP socket."""
+"""End-to-end outbound_sender extension point: direct invoke POST, read-back and fallback."""
 import contextlib
 import copy
 import http.client
@@ -22,13 +22,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_agent
 import test_connector as tc
 import test_real
+from invoke_hub import InvokeHub
 from test_external_echo import AT, BOLD, LI, NATIVE, OL, P, T, UL, post_echo, text_echo
 from larkx_persona import connector as connector_mod
+from larkx_persona import hooks as hooks_mod
 from larkx_persona.fixture import FixtureBackend
 from larkx_persona.hooks import Hooks
 from larkx_persona.main import Plugin
 from larkx_persona.mention_marks import mark, mark_name
-from larkx_persona.messaging import SENDER_PREFIX, start
+from larkx_persona.messaging import start
 from larkx_persona.real import RealBackend, SendRejectedError
 from larkx_persona.routes import load_route_config
 from larkx_persona.store import MAIN_STREAM, Store
@@ -36,7 +38,12 @@ from larkx_persona.wire import Peer, RpcError
 
 ME = tc.ME
 SENDER = "example-sender"
+INVOKE_PATH = "/outbound/send"
 DEVICE = "extension:" + SENDER
+
+
+def sender_item(extension=SENDER, invoke_path=INVOKE_PATH, item_id="default"):
+    return {"extension": extension, "item": {"id": item_id, "invoke_path": invoke_path}}
 
 
 class OutboundSenderTest(unittest.TestCase):
@@ -46,11 +53,21 @@ class OutboundSenderTest(unittest.TestCase):
         self.sock_path = os.path.join(self.directory.name, "api")
         test_agent.CommandThreadTest.initialize(self, data_dir=self.directory.name)
         self.c = self.c_connector = self.plugin.connector
+        # Direct calls go to a fake Hub that forwards to the one registered sender.
+        self.invoke = InvokeHub(SENDER, INVOKE_PATH)
+        self.addCleanup(self.invoke.close)
+        self.c.hub_url = self.invoke.url
+        self.c.hub_token = self.invoke.token
+        # The host proxy env must not route loopback calls away from the fake Hub.
+        saved_env = {k: os.environ.pop(k) for k in list(os.environ)
+                     if k.lower() in ("http_proxy", "https_proxy", "all_proxy")}
+        os.environ.pop("PERSONA_EXTENSION_SANDBOXED", None)
+        self.addCleanup(os.environ.update, saved_env)
         # Feishu knows the kind of every chat, and every message an answer goes under, also one larkx does not keep.
         self.backend.chat_info = lambda chat: {"kind": "dm"} if chat.startswith("direct") else self.group_info()
         self.backend.message_by_id = lambda ident: dict(self.group_message(ident, "原消息"), sender="u_other")
         self.c.set_outbound_contributions(
-            {"outbound_sender": [{"extension": SENDER, "item": {"id": "default"}}]})
+            {"outbound_sender": [sender_item()]})
         self.server = start(SimpleNamespace(connector=self.c), self.sock_path)
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -72,41 +89,68 @@ class OutboundSenderTest(unittest.TestCase):
         return tc.message(ident, "direct", -3, sender=ME, text=text, root="request", parent="request", in_topic=True,
                           **{"at": time.time(), **extra})
 
-    def request(self, method, path, body=None, headers=None, timeout=30):
+    def socket_request(self, method, path, body=None, headers=None, timeout=30):
+        """A raw call to larkx's own HTTP socket (its messaging API); the removed sender routes now 404."""
         conn = http.client.HTTPConnection("local", timeout=timeout)
         conn.sock = socket.socket(socket.AF_UNIX)
         conn.sock.settimeout(timeout)
         conn.sock.connect(self.sock_path)
         with conn.sock:
-            data = json.dumps(body).encode() if body is not None else None
+            data = body if isinstance(body, (bytes, bytearray)) else (
+                json.dumps(body).encode() if body is not None else None)
             base = {"X-Persona-Role": "extension", "X-Persona-Device": DEVICE}
             if headers:
                 base.update(headers)
-            conn.request(method, SENDER_PREFIX + path, data, base)
+            conn.request(method, path, data, base)
             res = conn.getresponse()
             raw = res.read()
             return res.status, json.loads(raw) if raw else {}
 
-    def wait_for_waiter(self, timeout=5):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            with self.c._outbound_lock:
-                if self.c._outbound_waiters:
-                    return
-            time.sleep(0.01)
-        self.fail("no claim waiter")
+    def wait_for_request(self, ref=None, timeout=5):
+        offer = self.invoke.wait_offer(ref, timeout)
+        if offer is None:
+            self.fail("no invoke POST for %s" % ref)
+        return offer
 
     def claim_async(self, wait=25):
-        future = self.executor.submit(self.request, "GET", "claim?wait=%d" % wait)
-        self.wait_for_waiter()
-        return future
+        """Claim-shaped wait for the next direct POST, so tests can start an answer and then await its offer."""
+        after = len(self.invoke._records)
+        return self.executor.submit(self._claim_next, after, wait)
+
+    def _claim_next(self, after, wait):
+        record = self.invoke.wait_next(after=after, timeout=wait)
+        if record is None:
+            return 200, {"offer": None}
+        return 200, {"offer": record["offer"]}
 
     def send(self, ref, text="body"):
+        return self.send_reply(ref, "request", text)
+
+    def send_reply(self, ref, reply_to, text="body"):
         return self.executor.submit(
-            self.c.channel_send, {"ref": ref, "reply_to": "request", "text": text, "kind": "answer"})
+            self.c.channel_send,
+            {"ref": ref, "reply_to": reply_to, "text": text, "kind": "answer"})
 
     def report(self, ref, ok=True, **extra):
-        return self.request("POST", "report", {"ref": "channel:" + ref, "ok": ok, **extra})[0]
+        """Feed the sender's response through the connector's response handler synchronously, preserving the old
+        report route's status codes for the race tests (200 settled, 404 unknown/closed, 409 past deadline)."""
+        full = "channel:" + ref if not ref.startswith("channel:") else ref
+        before = self.c.store.outbound_delivery(full)
+        if before is None:
+            return 404
+        # Every response enters the product handler; its no-op/settlement decides the old route status code.
+        if ok is False:
+            self.c._handle_invoke_response(full, 200, b'{"ok": false}')
+        else:
+            body = json.dumps({"ok": True, **extra}).encode("utf-8")
+            self.c._handle_invoke_response(full, 200, body)
+        if before["state"] != "offered":
+            return 404
+        after = self.c.store.outbound_delivery(full)
+        if after is not None and after["state"] in ("succeeded", "failed"):
+            return 200
+        # The deadline could pass while the settlement waited on another writer.
+        return 409
 
     def done_reactions(self):
         return len([r for r in self.backend.reactions if r == ("+", "request", "DONE")])
@@ -142,20 +186,24 @@ class OutboundSenderTest(unittest.TestCase):
             "extension": SENDER, "created_at": asked["at"], "deadline": now + ttl})
 
     def concurrent_same_ref(self, finish, self_sent, result):
-        """Two calls hold one ref: the first owns the only wait, the second never waits, claims or sends."""
-        with mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", 25 if finish else 1):
-            claim = self.claim_async()
+        """Two calls hold one ref: the first makes the only POST and wait, the second never posts or sends."""
+        with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 25 if finish else 1):
             first = self.send("c1")
-            self.assertEqual(claim.result(5)[1]["offer"]["ref"], "channel:c1")
+            self.assertEqual(self.wait_for_request("channel:c1")["ref"], "channel:c1")
             self.assert_unknown(self.send("c1").result)
             if finish:
                 finish()
             got = first.result(10)
+            if not finish:
+                # Release the POST thread whose client gave up at the deadline; its late answer is ignored.
+                self.invoke.respond("c1", 200, {"ok": True})
         self.assertEqual(got, result or {"message_id": self.c.store.send_result("channel:c1")})
+        self.assertEqual(self.invoke.count("c1"), 1)
         self.assertEqual(len(self.backend.sent), self_sent)
         self.assertEqual(self.done_reactions(), 1)
         # A later retry replays the one result.
         self.assertEqual(self.send("c1").result(5), got)
+        self.assertEqual(self.invoke.count("c1"), 1)
         self.assertEqual(len(self.backend.sent), self_sent)
         self.assertEqual(self.done_reactions(), 1)
 
@@ -169,97 +217,46 @@ class OutboundSenderTest(unittest.TestCase):
     def test_concurrent_same_ref_deadline_self_sends_exactly_once(self):
         self.concurrent_same_ref(None, 1, None)
 
-    def test_one_claim_receives_only_the_first_of_two_replies(self):
-        released = threading.Event()
-
-        class HeldEvent(threading.Event):
-            """Keeps the claimer from running again until both replies were offered."""
-            def wait(self, timeout=None):
-                got = super().wait(timeout)
-                released.wait(10)
-                return got
-
-        with self.connector_events(HeldEvent):
-            claim = self.claim_async()
+    def test_two_answers_are_posted_independently(self):
         first = self.send("d1", "first")
-        self.wait_until(lambda: self.c.store.outbound_delivery("channel:d1"), "the first offer")
-        self.assertTrue(self.send("d2", "second").result(10)["message_id"])
-        self.assertIsNone(self.c.store.outbound_delivery("channel:d2"))
-        released.set()
-        self.assertEqual(claim.result(5)[1]["offer"]["body"], "first")
+        self.wait_for_request("channel:d1")
+        second = self.send("d2", "second")
+        self.wait_for_request("channel:d2")
+        self.assertEqual(self.invoke.requests_for("channel:d1")[0]["offer"]["body"], "first")
+        self.assertEqual(self.invoke.requests_for("channel:d2")[0]["offer"]["body"], "second")
         self.assertEqual(self.report("d1", message_id="om_1"), 200)
+        self.assertEqual(self.report("d2", message_id="om_2"), 200)
         self.assertEqual(first.result(5), {"message_id": "om_1"})
-        self.assertEqual([m[1].splitlines()[0] for m in self.backend.sent], ["second"])
-
-    def test_offer_placed_as_the_claim_times_out_is_not_lost(self):
-        timed_out, offered = threading.Event(), threading.Event()
-
-        class LateEvent(threading.Event):
-            """Reports a timeout, but only returns once an offer was placed after it."""
-            def wait(self, timeout=None):
-                timed_out.set()
-                offered.wait(10)
-                return False
-
-        with self.connector_events(LateEvent):
-            claim = self.claim_async()
-            self.assertTrue(timed_out.wait(5))
-        send = self.send("t1")
-        self.wait_until(lambda: self.c.store.outbound_delivery("channel:t1"), "the offer")
-        offered.set()
-        self.assertEqual(claim.result(5)[1]["offer"]["ref"], "channel:t1")
-        self.assertEqual(self.report("t1", message_id="om_1"), 200)
-        self.assertEqual(send.result(5), {"message_id": "om_1"})
+        self.assertEqual(second.result(5), {"message_id": "om_2"})
         self.assertEqual(self.backend.sent, [])
 
-    def test_report_arriving_as_the_wait_times_out_still_counts(self):
-        waiting, reported = threading.Event(), threading.Event()
-
-        class LateEvent(threading.Event):
-            def wait(self, timeout=None):
-                waiting.set()
-                reported.wait(10)
-                return False
-
-        claim = self.claim_async()
-        with self.connector_events(LateEvent):
-            send = self.send("t2")
-            self.assertTrue(waiting.wait(5))
-        claim.result(5)
-        self.assertEqual(self.report("t2", message_id="om_2"), 200)
-        reported.set()
-        self.assertEqual(send.result(5), {"message_id": "om_2"})
-        self.assertEqual(self.backend.sent, [])
-
-    def test_restart_after_the_deadline_self_sends_without_a_second_offer(self):
+    def test_restart_after_the_deadline_self_sends_without_a_second_post(self):
         self.deliver_row("e1", ttl=-10)
-        self.claim_async(wait=25)
         self.assertTrue(self.send("e1").result(10)["message_id"])
         self.assertEqual(len(self.backend.sent), 1)
         self.assertIn("AI 代答", self.backend.sent[0][1])
-        # The live claim was left alone: it is still there for another reply.
-        self.assertEqual(len(self.c._outbound_waiters), 1)
+        # The restarted process never POSTs the old ref again.
+        self.assertEqual(self.invoke.count("e1"), 0)
         self.assertEqual(self.c.store.outbound_delivery("channel:e1")["state"], "closed")
         other = self.send("e2", "other")
-        self.wait_until(lambda: self.c.store.outbound_delivery("channel:e2"), "the other offer")
+        self.wait_for_request("channel:e2")
         self.assertEqual(self.report("e2", message_id="om_2"), 200)
         other.result(5)
 
-    def test_restart_before_the_deadline_waits_for_the_original_report(self):
+    def test_restart_before_the_deadline_waits_for_readback_without_a_post(self):
         self.deliver_row("e3", ttl=25)
-        claim = self.claim_async()
         first = self.send("e3")
         self.wait_until(lambda: "channel:e3" in self.c._outbound_waits, "the resumed wait")
+        self.assertEqual(self.invoke.count("e3"), 0)
         # Resuming is exclusive as well: a second call neither waits nor takes the claim.
         self.assert_unknown(self.send("e3").result)
-        self.assertEqual(self.report("e3", message_id="om_3"), 200)
-        self.assertEqual(first.result(5), {"message_id": "om_3"})
-        self.assertEqual(self.c.store.send_result("channel:e3"), "om_3")
+        self.c._on_live(self.echo("echo-e3", "body"))
+        self.assertEqual(first.result(5), {"message_id": "echo-e3"})
+        self.assertEqual(self.c.store.send_result("channel:e3"), "echo-e3")
         self.assertEqual(self.backend.sent, [])
         self.assertEqual(self.done_reactions(), 1)
-        self.assertFalse(claim.done())
         other = self.send("e4", "other")
-        self.assertEqual(claim.result(5)[1]["offer"]["body"], "other")
+        self.wait_for_request("channel:e4")
         self.assertEqual(self.report("e4", message_id="om_4"), 200)
         other.result(5)
 
@@ -276,14 +273,14 @@ class OutboundSenderTest(unittest.TestCase):
         # delivery at once, so it does not say whether that send had started.
         self.deliver_row("e6", ttl=25)
         self.c.store._do("UPDATE outbound_deliveries SET state = 'closed' WHERE ref = 'channel:e6'")
-        self.assertEqual(self.report("e6", ok=False), 404)
         self.assert_unknown(self.send("e6").result)
+        self.assertEqual(self.invoke.count("e6"), 0)
         self.assertEqual(self.backend.sent, [])
 
-    def test_restart_with_a_failure_reported_before_the_retry_sends_exactly_once(self):
-        """The sender repeats its unreported results as soon as it is back, before the hub asks for the answer again."""
+    def test_restart_with_a_failure_recorded_before_the_retry_sends_exactly_once(self):
+        """The earlier process's definite failure is stored before the hub asks for the answer again."""
         self.deliver_row("e7", ttl=25)
-        self.assertEqual(self.report("e7", ok=False), 200)
+        self.c.store.settle_outbound_delivery("channel:e7", "failed")
         self.pass_deadline("e7")  # The retry may come any time later.
         real, sending, others_done = self.backend.send, threading.Event(), threading.Event()
 
@@ -306,29 +303,28 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(self.send("e7").result(5), winner.result())
         self.assertEqual((len(self.backend.sent), self.done_reactions()), (1, 1))
 
-    def test_a_send_that_started_after_a_reported_failure_is_not_repeated(self):
+    def test_a_send_that_started_after_a_recorded_failure_is_not_repeated(self):
         self.deliver_row("e8", ttl=25)
-        self.assertEqual(self.report("e8", ok=False), 200)
+        self.c.store.settle_outbound_delivery("channel:e8", "failed")
         with mock.patch.object(self.backend, "send", side_effect=OSError("cut off")) as send:
             for _ in range(2):
                 self.assert_unknown(self.send("e8").result)
         self.assertEqual(send.call_count, 1)
         self.assertEqual(self.backend.sent, [])
 
-    def test_a_retry_between_a_reported_failure_and_the_send_it_causes_sends_nothing(self):
+    def test_a_retry_between_a_failure_response_and_the_send_it_causes_sends_nothing(self):
         released = threading.Event()
 
         class HeldEvent(threading.Event):
-            """Keeps the call that waits for the report from going on at once."""
+            """Keeps the call that waits for the response from going on at once."""
             def wait(self, timeout=None):
                 got = super().wait(timeout)
                 released.wait(10)
                 return got
 
-        claim = self.claim_async()
         with self.connector_events(HeldEvent):
             first = self.send("c2")
-            claim.result(5)
+            self.wait_for_request("channel:c2")
         self.assertEqual(self.report("c2", ok=False), 200)
         self.assert_unknown(self.send("c2").result)
         self.assertEqual(self.backend.sent, [])
@@ -337,16 +333,16 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(len(self.backend.sent), 1)
 
     def test_an_answer_another_process_took_over_is_not_sent_here(self):
-        claim = self.claim_async()
         waiting = self.send("e9")
-        claim.result(5)
+        self.wait_for_request("channel:e9")
         self.c.store.settle_outbound_delivery("channel:e9", "failed")
         self.assertTrue(self.c.store.take_over_failed_send("channel:e9", ME, "other-process"))
         self.expire("e9")
+        self.invoke.respond("e9", 200, {"ok": True})  # release the POST thread; its result is ignored
         self.assert_unknown(waiting.result)
         # The same when the other process is only a moment faster than this one's retry.
         self.deliver_row("e10", ttl=25)
-        self.assertEqual(self.report("e10", ok=False), 200)
+        self.c.store.settle_outbound_delivery("channel:e10", "failed")
         take = self.c.store.take_over_failed_send
 
         def second(key, account, owner):
@@ -356,33 +352,32 @@ class OutboundSenderTest(unittest.TestCase):
 
         with mock.patch.object(self.c.store, "take_over_failed_send", side_effect=second):
             self.assert_unknown(self.send("e10").result)
+        self.assertEqual(self.invoke.count("e10"), 0)
         self.assertEqual(self.backend.sent, [])
 
-    def test_retry_after_a_failed_self_send_is_not_offered_again(self):
-        claim = self.claim_async()
+    def test_retry_after_a_failed_self_send_is_not_posted_again(self):
         send = self.send("f1")
-        claim.result(5)
+        self.wait_for_request("channel:f1")
         with mock.patch.object(self.c, "_context_mentions", side_effect=RuntimeError("x")):
             self.assertEqual(self.report("f1", ok=False), 200)
             with self.assertRaises(RpcError) as caught:
                 send.result(10)
         self.assertEqual(caught.exception.code, connector_mod.CANNOT_SEND)
         self.assertEqual(self.backend.sent, [])
-        self.claim_async()
+        # The closed delivery stops a second POST; the retry sends larkx's own message.
         self.assertTrue(self.send("f1").result(10)["message_id"])
-        self.assertEqual(len(self.c._outbound_waiters), 1)
+        self.assertEqual(self.invoke.count("f1"), 1)
         self.assertEqual(len(self.backend.sent), 1)
         self.assertIn("AI 代答", self.backend.sent[0][1])
         other = self.send("f2", "other")
-        self.wait_until(lambda: self.c.store.outbound_delivery("channel:f2"), "the other offer")
+        self.wait_for_request("channel:f2")
         self.assertEqual(self.report("f2"), 200)
         other.result(5)
 
     def test_echo_after_the_deadline_of_a_confirmed_delivery_is_recognized(self):
-        with mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", 1):
-            claim = self.claim_async()
+        with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 1):
             send = self.send("g1")
-            claim.result(5)
+            self.wait_for_request("channel:g1")
             self.assertEqual(self.report("g1", message_id="om_g"), 200)
             send.result(5)
         deadline = self.c.store.outbound_delivery("channel:g1")["deadline"]
@@ -394,14 +389,14 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertFalse(self.c._is_outgoing(self.echo("own", "body"), pushed=False))
 
     def test_success_without_an_id_is_replayed_after_the_delivery_is_pruned(self):
-        claim = self.claim_async()
         send = self.send("h1")
-        claim.result(5)
+        self.wait_for_request("channel:h1")
         self.assertEqual(self.report("h1"), 200)
         self.assertEqual(send.result(5), {"external": True})
         self.deliver_row("h2", ttl=25)
         resumed = self.send("h2")
         self.wait_until(lambda: "channel:h2" in self.c._outbound_waits, "the resumed wait")
+        # The response handler settles the resumed wait (the read-back path is covered by e3/m4).
         self.assertEqual(self.report("h2"), 200)
         self.assertEqual(resumed.result(5), {"external": True})
         with mock.patch("larkx_persona.store.time.time", return_value=time.time() + 3 * 86400):
@@ -412,14 +407,154 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(self.backend.sent, [])
 
     def test_success_is_kept_when_the_account_signs_out_during_the_wait(self):
-        claim = self.claim_async()
         send = self.send("i1")
-        claim.result(5)
+        self.wait_for_request("channel:i1")
         self.c.logout({})
         self.assertEqual(self.report("i1", message_id="om_i"), 200)
         self.assertEqual(send.result(5), {"message_id": "om_i"})
         self.assertEqual(self.c.store.send_result("channel:i1"), "om_i")
         self.assertEqual(self.backend.sent, [])
+
+    def test_prune_keeps_an_unfinished_delivery_and_cross_day_reentry_posts_once(self):
+        # An earlier process handed the answer over and never got a result; the send claim is still open.
+        self.deliver_row("z1", ttl=-3 * 86400)
+        self.c.store.prune(0)
+        row = self.c.store.outbound_delivery("channel:z1")
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "offered")
+        # The hub asks again on a later day: the resume waits out the old deadline, larkx sends itself, and no
+        # second POST is made.
+        result = self.send("z1").result(10)
+        self.assertTrue(result.get("message_id"))
+        self.assertEqual(self.invoke.count("z1"), 0)
+        self.assertEqual(self.c.store.outbound_delivery("channel:z1")["state"], "closed")
+        # Once the send has a result, the next prune may remove the old delivery row.
+        self.c.store.prune(0)
+        self.assertIsNone(self.c.store.outbound_delivery("channel:z1"))
+
+    def test_catch_up_triggered_answer_is_posted_once_and_retried_from_the_ledger(self):
+        # A missed own /agent command arrives through gap/feed catch-up after the sign-in.
+        caught = tc.message("catchup", "direct", 5, sender=ME, text="/agent hello", at=time.time())
+        self.assertTrue(self.c._ingest_catch_up_message(caught, generation=self.c._account_gen))
+        self.assertEqual(len(self.hub.received), 1)
+        first = self.send_reply("catch1", "catchup", "catch-up answer")
+        offer = self.wait_for_request("channel:catch1")
+        self.assertEqual(offer["message_id"], "catchup")  # Answers the catch-up message, not the init request.
+        self.assertEqual(self.invoke.count("catch1"), 1)
+        self.assertEqual(self.report("catch1", message_id="om_catch"), 200)
+        self.assertEqual(first.result(5), {"message_id": "om_catch"})
+        # The hub's retry of the same ref replays the stored result without another POST.
+        retry = self.send_reply("catch1", "catchup", "catch-up answer")
+        self.assertEqual(retry.result(5), {"message_id": "om_catch"})
+        self.assertEqual(self.invoke.count("catch1"), 1)
+        self.assertEqual(self.backend.sent, [])
+
+    def test_drain_while_an_invoke_waits_then_restart_posts_no_second_time(self):
+        send = self.send("d1")
+        self.wait_for_request("channel:d1")
+        # Drain/shutdown starts while the direct call is still awaiting the sender response.
+        drained = self.c.drain({"action": "drain", "timeout_ms": 1000})
+        self.assertTrue(drained["drained"])
+        self.assertTrue(self.offered("d1"))
+        # Process restart: a new connector opens the same database and resumes without a new POST.
+        reopened = connector_mod.Connector(
+            self.backend, Store(os.path.join(self.directory.name, "larkx.db")), self.hub)
+        self.addCleanup(reopened.close)
+        reopened.hub_url, reopened.hub_token = self.invoke.url, self.invoke.token
+        reopened.set_outbound_contributions({"outbound_sender": [sender_item()]})
+        reopened._ready.set()
+        reopened._signed_in = True
+        reopened._account_id = ME
+        reopened._account_gen = self.c._account_gen
+        reopened._signed_in_at = self.c._signed_in_at
+        again = self.executor.submit(reopened.channel_send, {
+            "ref": "d1", "reply_to": "request", "text": "body", "kind": "answer"})
+        self.wait_until(lambda: "channel:d1" in reopened._outbound_waits, "the resumed wait")
+        self.assertEqual(self.invoke.count("d1"), 1)
+        reopened._on_live(self.echo("echo-d1", "body"))
+        self.assertEqual(again.result(5), {"message_id": "echo-d1"})
+        self.assertEqual(self.invoke.count("d1"), 1)
+        self.assertEqual(self.backend.sent, [])
+
+    def test_pending_handover_replay_answer_is_posted_once(self):
+        pending_msg = tc.message("pend1", "direct", 2, sender=ME, text="/agent hello", at=time.time())
+        self.c.store.add_message(pending_msg, "我", True)
+        payload = {
+            "m": pending_msg,
+            "request": "", "trigger": None, "custom_thread": "", "ack": "", "fields": {},
+            "include_context": True, "trusted_scope": "", "command_reply_in_thread": None,
+            "generation": self.c._account_gen, "account": ME,
+        }
+        self.c.store.save_pending_agent_handover("pend1", ME, "direct", payload, time.time())
+        self.c._recover_pending_agent_handovers(ME, self.c._account_gen)
+        self.wait_until(lambda: not self.c.store.pending_agent_handovers(ME, 0), "pending replay")
+        # The replay must actually hand this message over; a failed replay fails this test.
+        self.assertTrue(any(r["message"]["id"] == "pend1" for r in self.hub.received))
+        # The hub asks for the replayed turn's answer: one POST, and a same-ref retry replays it.
+        first = self.send_reply("p1", "pend1")
+        offer = self.wait_for_request("channel:p1")
+        self.assertEqual(offer["message_id"], "pend1")
+        self.assertEqual(self.invoke.count("p1"), 1)
+        self.assertEqual(self.report("p1", message_id="om_p"), 200)
+        self.assertEqual(first.result(5), {"message_id": "om_p"})
+        retry = self.send_reply("p1", "pend1")
+        self.assertEqual(retry.result(5), {"message_id": "om_p"})
+        self.assertEqual(self.invoke.count("p1"), 1)
+        self.assertEqual(self.backend.sent, [])
+
+    def test_logout_cannot_interleave_between_persist_and_invoke_start(self):
+        entered, release = threading.Event(), threading.Event()
+        started_under_locks = {}
+        create = self.c.store.create_outbound_delivery
+
+        def blocked(compose):
+            row = create(compose)
+            if row is not None:
+                entered.set()
+                release.wait(5)
+            return row
+
+        def start_spy(*args, **kwargs):
+            # The POST must start while both hand-over locks are still held.
+            started_under_locks["outbound"] = self.c._outbound_lock._is_owned()
+            started_under_locks["session"] = self.c._session_lock._is_owned()
+
+        logout_done = threading.Event()
+        with mock.patch.object(self.c.store, "create_outbound_delivery", side_effect=blocked), \
+                mock.patch.object(self.c, "_start_invoke", side_effect=start_spy):
+            send = self.send_reply("lg1", "request")
+            self.assertTrue(entered.wait(5))
+            logout_thread = threading.Thread(
+                target=lambda: (self.c.logout({}), logout_done.set()), daemon=True)
+            logout_thread.start()
+            time.sleep(0.3)
+            self.assertFalse(logout_done.is_set())  # blocked until persistence+start finish
+            release.set()
+            self.wait_until(lambda: started_under_locks, "invoke start")
+            logout_thread.join(5)
+            self.assertTrue(logout_done.is_set())
+        self.assertTrue(started_under_locks.get("outbound"))
+        self.assertTrue(started_under_locks.get("session"))
+        self.assertTrue(self.offered("lg1"))
+        # The mocked start launched no POST; close the wait as a definite failure and expect the logged-out refusal.
+        self.c._settle_invoke_failure("channel:lg1")
+        with self.assertRaises(RpcError):
+            send.result(10)
+
+    def test_invoke_thread_start_failure_self_sends_immediately_once(self):
+        with mock.patch.object(self.c, "_start_invoke", side_effect=RuntimeError("no thread")):
+            send = self.send("sf1")
+            result = send.result(10)
+        self.assertTrue(result.get("message_id"))
+        self.assertEqual(len(self.backend.sent), 1)
+        self.assertIn("AI 代答", self.backend.sent[0][1])
+        self.assertEqual(self.invoke.count("sf1"), 0)
+
+    def test_invoke_started_after_the_deadline_posts_nothing(self):
+        # The worker is called with an already-expired deadline: no POST, no error settlement either.
+        self.c._invoke_sender(
+            "channel:late", {"ref": "channel:late"}, SENDER, INVOKE_PATH, time.time() - 1)
+        self.assertEqual(self.invoke.count("late"), 0)
 
     def test_external_success_still_resets_a_ttl_route(self):
         routes = os.path.join(self.directory.name, "routes.json")
@@ -448,27 +583,29 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertNotEqual(ask("q3"), thread)
         self.assertEqual(self.backend.sent, [])
 
-    def test_claim_report_and_done_reaction(self):
-        claim = self.claim_async()
+    def test_direct_post_and_done_reaction(self):
         send = self.executor.submit(
             self.c.channel_send, {"ref": "r1", "reply_to": "request", "text": "answer body",
                                   "kind": "answer"})
-        status, offer = claim.result(5)
-        self.assertEqual(status, 200)
-        self.assertEqual(offer["offer"]["ref"], "channel:r1")
-        self.assertEqual(offer["offer"]["body"], "answer body")
-        self.assertEqual(offer["offer"]["chat_id"], "direct")
-        self.assertEqual(offer["offer"]["message_id"], "request")
-        self.assertTrue(offer["offer"]["in_thread"])
-        self.assertEqual(offer["offer"]["reply_to_id"], "request")
-        self.assertIn("deadline", offer["offer"])
-        self.assertEqual(offer["offer"]["summary"], "/agent hello")
+        offer = self.wait_for_request("channel:r1")
+        self.assertEqual(offer["ref"], "channel:r1")
+        self.assertEqual(offer["body"], "answer body")
+        self.assertEqual(offer["chat_id"], "direct")
+        self.assertEqual(offer["message_id"], "request")
+        self.assertTrue(offer["in_thread"])
+        self.assertEqual(offer["reply_to_id"], "request")
+        self.assertIn("deadline", offer)
+        self.assertEqual(offer["summary"], "/agent hello")
         # Feishu did not name the chat, so the field is omitted.
-        self.assertNotIn("open_chat_id", offer["offer"])
+        self.assertNotIn("open_chat_id", offer)
+        # The Hub route and the empty-scope token are used exactly once.
+        record = self.invoke.requests_for("channel:r1")[0]
+        self.assertEqual(record["path"], "/api/v1/extensions/%s/outbound/send" % SENDER)
+        self.assertEqual(record["authorization"], "Bearer " + self.c.hub_token)
 
-        status, data = self.request("POST", "report", {
-            "ref": "channel:r1", "ok": True, "message_id": "om_ext", "text": "answer body"})
-        self.assertEqual(status, 200, data)
+        status = self.invoke.respond("r1", 200, {
+            "ok": True, "message_id": "om_ext", "text": "answer body"})
+        self.assertEqual(status, 200)
         self.assertEqual(send.result(5), {"message_id": "om_ext"})
         self.assertEqual(self.backend.sent, [])
         self.assertIn(("+", "request", "DONE"), self.backend.reactions)
@@ -476,49 +613,46 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertTrue(self.c._is_outgoing(self.echo("num1", "answer body")))
         self.assertTrue(self.c.store.sent_message("num1", ME))
 
-    def test_claim_missing_open_chat_id_can_be_reported_failed(self):
-        claim = self.claim_async()
+    def test_missing_open_chat_id_can_be_answered_failed(self):
         send = self.executor.submit(
             self.c.channel_send, {"ref": "r2", "reply_to": "request", "text": "body", "kind": "answer"})
-        offer = claim.result(5)[1]["offer"]
+        offer = self.wait_for_request("channel:r2")
         self.assertNotIn("open_chat_id", offer)
-        status, _ = self.request("POST", "report", {"ref": "channel:r2", "ok": False})
-        self.assertEqual(status, 200)
+        self.assertEqual(self.report("r2", ok=False), 200)
         # Failure falls back to the regular suffix send.
         result = send.result(5)
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
         self.assertIn("AI 代答", self.backend.sent[0][1])
 
-    def test_no_live_claim_self_sends_with_suffix(self):
+    def test_no_registration_self_sends_with_suffix(self):
+        self.c.set_outbound_contributions({"outbound_sender": []})
         result = self.c.channel_send(
             {"ref": "r3", "reply_to": "request", "text": "body", "kind": "answer"})
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
         self.assertIn("AI 代答", self.backend.sent[0][1])
+        self.assertEqual(self.invoke.count("r3"), 0)
         self.assertIsNone(self.c.store.outbound_delivery("channel:r3"))
 
-    def test_timeout_without_report_falls_back(self):
-        with mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", 0.3):
-            claim = self.claim_async(wait=2)
+    def test_timeout_without_a_response_falls_back(self):
+        with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 0.3):
             send = self.executor.submit(
                 self.c.channel_send, {"ref": "r4", "reply_to": "request", "text": "body", "kind": "answer"})
-            claim.result(5)
+            self.wait_for_request("channel:r4")
             result = send.result(10)
+            # The late response after the fallback is ignored (closed/unknown -> 404, past deadline -> 409).
+            self.assertIn(self.report("r4", ok=True, message_id="om_late"), (404, 409))
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
-        # Late report is rejected after fallback.
-        status, _ = self.request("POST", "report", {"ref": "channel:r4", "ok": True})
-        self.assertIn(status, (404, 409))
 
-    def test_waiting_for_report_does_not_hold_session_lock(self):
-        with mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", 2):
-            claim = self.claim_async()
+    def test_waiting_for_response_does_not_hold_session_lock(self):
+        with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 2):
             send = self.executor.submit(
                 self.c.channel_send, {"ref": "r10", "reply_to": "request", "text": "body",
                                       "kind": "answer"})
-            claim.result(5)
-            # The send thread is blocked on the report; the session lock must still be free.
+            self.wait_for_request("channel:r10")
+            # The send thread is blocked on the response; the session lock must still be free.
             self.assertTrue(self.c._session_lock.acquire(timeout=2))
             try:
                 incoming = tc.message("incoming", "direct", 2, sender="u_other", text="hello")
@@ -526,27 +660,20 @@ class OutboundSenderTest(unittest.TestCase):
                 self.assertTrue(self.c.store.message("incoming"))
             finally:
                 self.c._session_lock.release()
-            self.request("POST", "report",
-                         {"ref": "channel:r10", "ok": True, "message_id": "om_10"})
+            self.invoke.respond("r10", 200, {"ok": True, "message_id": "om_10"})
             send.result(5)
 
     def test_trigger_body_is_not_offered(self):
-        claim = self.claim_async(wait=1)
-        send = self.executor.submit(
-            self.c.channel_send,
+        result = self.c.channel_send(
             {"ref": "r5", "reply_to": "request", "text": "/agent loop", "kind": "answer"})
-        result = send.result(5)
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
         self.assertIn("/agent loop", self.backend.sent[0][1])
-        status, offer = claim.result(5)
-        self.assertEqual(status, 200)
-        self.assertIsNone(offer["offer"])
+        self.assertEqual(self.invoke.count("r5"), 0)
 
     def test_top_level_group_answer_is_not_offered(self):
         # An offer cannot say "no quote, no topic", so the owner's explicit placement stays with larkx.
         self.backend.is_thread_chat = lambda chat: False
-        self.claim_async()
         for ident, text in (("top", "/agent --direct hello"), ("usual", "/agent hello")):
             test_agent.CommandThreadTest.receive(
                 self, tc.message(ident, "team", 1, sender=ME, kind="group", text=text))
@@ -554,9 +681,9 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertTrue(self.c.channel_send({"ref": "top", "reply_to": "top", **answer})["message_id"])
         self.assertEqual([m[:3] for m in self.backend.sent], [("team", "body\n\n" + self.c.suffix, None)])
         self.assertIsNone(self.c.store.outbound_delivery("channel:top"))
-        # The same claim takes the next ordinary answer in that group.
+        # The next ordinary answer in that group is POSTed.
         usual = self.executor.submit(self.c.channel_send, {"ref": "usual", "reply_to": "usual", **answer})
-        self.wait_until(lambda: self.c.store.outbound_delivery("channel:usual"), "the offer")
+        self.wait_for_request("channel:usual")
         self.assertEqual(self.report("usual", message_id="om_u"), 200)
         self.assertEqual(usual.result(5), {"message_id": "om_u"})
         self.assertEqual(len(self.backend.sent), 1)
@@ -604,9 +731,12 @@ class OutboundSenderTest(unittest.TestCase):
             return future.result(10)
 
     def expire(self, ref):
-        """Ends the wait for ref without an outcome, the way its deadline does."""
+        """Ends the wait for ref without an outcome, the way its deadline does. A wait already ended by a read-back
+        or failure has already removed its event."""
         with self.c._outbound_lock:
-            self.c._outbound_waits["channel:" + ref].set()
+            event = self.c._outbound_waits.get("channel:" + ref)
+            if event is not None:
+                event.set()
 
     def offered(self, ref):
         return self.c.store.outbound_delivery("channel:" + ref)["state"] == "offered"
@@ -989,7 +1119,7 @@ class OutboundSenderTest(unittest.TestCase):
                 self.assertEqual([x[:2] for x in asked], [("team", True)] * lookups)
                 # The time the lookup takes is not the sender's.
                 deadline = self.c.store.outbound_delivery("channel:" + ref)["deadline"]
-                self.assertTrue(all(deadline - connector_mod.OUTBOUND_REPORT_WAIT_SECONDS >= at for *_, at in asked))
+                self.assertTrue(all(deadline - connector_mod.OUTBOUND_DEADLINE_SECONDS >= at for *_, at in asked))
                 self.assertEqual(self.report(ref, message_id="om_" + ref), 200)
                 self.assertEqual(send.result(5), {"message_id": "om_" + ref})
 
@@ -1016,19 +1146,15 @@ class OutboundSenderTest(unittest.TestCase):
             {"ref": "alone", "reply_to": "ask", "text": self.ANSWER, "kind": "answer"})["message_id"])
         self.assertEqual(asked, [])
 
-    def test_a_registered_sender_that_does_not_wait_costs_no_lookup(self):
+    def test_one_registered_sender_is_called_without_a_waiter(self):
+        """Direct invocation needs no long-poll waiter: one registration prepares and POSTs the offer."""
         request = self.group_message("ask", "/agent hello")
         test_agent.CommandThreadTest.receive(self, request)
-        self.forget_chat_infos()
-        asked = []
-        for name in ("chat_info", "chat_members", "messages_by_ids", "message_by_id"):
-            setattr(self.backend, name, lambda *args, _name=name, **more: (
-                None if self.in_background() else asked.append(_name)))
-        with mock.patch.object(self.c, "_offer_answer", wraps=self.c._offer_answer) as offered:
-            self.assertTrue(self.c.channel_send(
-                {"ref": "alone", "reply_to": "ask", "text": "@路人 你好", "kind": "answer"})["message_id"])
-        offered.assert_called_once()
-        self.assertEqual(asked, ["chat_members"])  # Once, for the mentions of the answer larkx sends itself.
+        offer, send = self.offer_for("alone", request)
+        self.assertEqual(offer["ref"], "channel:alone")
+        self.assertEqual(self.invoke.count("alone"), 1)
+        self.assertEqual(self.report("alone", message_id="om_1"), 200)
+        self.assertEqual(send.result(5), {"message_id": "om_1"})
 
     def while_larkx_asks(self, ref, request, change):
         """What becomes of an answer when change happens during its lookups, and the offer its sender gets."""
@@ -1173,50 +1299,33 @@ class OutboundSenderTest(unittest.TestCase):
         offer, send = self.while_the_hand_over_waits("expired", request, self.session_ends()["Feishu ends it"])
         self.refused_and_asked_again("expired", request, offer, send)
 
-    def test_a_claim_that_ends_during_the_lookups_is_offered_nothing(self):
+    def test_registration_removed_during_the_lookups_is_not_posted(self):
         request = self.group_message("ask", "/agent hello")
         test_agent.CommandThreadTest.receive(self, request)
 
-        def claim_ends():
-            end = time.time() + 10
-            while self.c._outbound_waiters and time.time() < end:
-                time.sleep(0.02)
-
-        offer, send = self.while_larkx_asks("late", request, claim_ends)
+        offer, send = self.while_larkx_asks(
+            "late", request, lambda: self.c.set_outbound_contributions({"outbound_sender": []}))
         self.assertIsNone(offer)
+        self.assertEqual(self.invoke.count("late"), 0)
         self.assertTrue(send.result(5)["message_id"])
         self.assertIsNone(self.c.store.outbound_delivery("channel:late"))
         self.assertEqual([m[1] for m in self.backend.sent], [self.ANSWER + "\n\n" + self.c.suffix])
 
-    def test_signing_out_and_offering_wait_for_each_other(self):
-        """The session cannot end between the last look at it and the hand-over."""
+    def test_signing_out_during_the_post_wait_keeps_a_confirmed_result(self):
+        """The direct call waits outside the session lock; a response that settles after sign-out is still stored."""
         request = self.group_message("ask", "/agent hello")
         test_agent.CommandThreadTest.receive(self, request)
-        create, held = self.c.store.create_outbound_delivery, []
-
-        def is_held(lock):
-            free = lock.acquire(timeout=0.2)
-            if free:
-                lock.release()
-            return not free
-
-        def look(when):
-            with ThreadPoolExecutor(max_workers=1) as other:
-                # Signing out needs both, an expiry only the second.
-                held.append((when, *(other.submit(is_held, x).result(5) for x in (self.c._session_lock, self.c._lock))))
-
-        def created(compose):
-            look("offered")
-            woken = self.c._outbound_waiters[0]["event"]
-            wake = woken.set
-            woken.set = lambda: (look("woken"), wake())
-            return create(compose)
-
-        with mock.patch.object(self.c.store, "create_outbound_delivery", side_effect=created):
-            offer, send = self.offer_for("held", request)
-        self.assertEqual(held, [("offered", True, True), ("woken", True, True)])
+        send = self.executor.submit(self.c.channel_send, {
+            "ref": "held", "reply_to": request["id"], "text": self.ANSWER, "kind": "answer"})
+        self.wait_for_request("channel:held")
+        self.assertTrue(self.c._session_lock.acquire(timeout=2))
+        try:
+            self.c.logout({})
+        finally:
+            self.c._session_lock.release()
         self.assertEqual(self.report("held", message_id="om_1"), 200)
         send.result(5)
+        self.assertEqual(self.c.store.send_result("channel:held"), "om_1")
 
     def test_an_open_chat_id_of_an_earlier_session_is_not_given(self):
         def facts(chat):
@@ -1269,10 +1378,10 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(self.backend.sent, [])
 
     def stays_with_larkx(self, ref, request, text=ANSWER):
-        """larkx answers request itself although a sender is waiting, which is offered nothing."""
-        claim, sent = self.claim_async(wait=1), len(self.backend.sent)
+        """larkx answers request itself although one sender is registered; no POST is made."""
+        sent = len(self.backend.sent)
         result = self.c.channel_send({"ref": ref, "reply_to": request["id"], "text": text, "kind": "answer"})
-        self.assertEqual(claim.result(5)[1], {"offer": None})
+        self.assertEqual(self.invoke.count(ref), 0)
         self.assertIsNone(self.c.store.outbound_delivery("channel:" + ref))
         self.assertTrue(result["message_id"])
         self.assertEqual([m[:2] for m in self.backend.sent[sent:]], [(request["chat"], text + "\n\n" + self.c.suffix)])
@@ -2195,26 +2304,25 @@ class OutboundSenderTest(unittest.TestCase):
 
         with mock.patch.object(connector_mod, "sent_fingerprint", side_effect=reading):
             self.assertEqual(self.report("long", message_id="om_1", text="另一段正文"), 200)
+            send.result(5)
         self.assertEqual(free, [True])
         self.assertEqual(self.c.store.outbound_delivery("channel:long")["fingerprint"], "另一段正文")
-        send.result(5)
 
-    def test_a_report_counts_only_while_its_sender_is_registered(self):
+    def test_a_response_after_the_registration_changes_still_settles_the_in_flight_call(self):
         request = self.group_message("ask", "/agent hello")
         test_agent.CommandThreadTest.receive(self, request)
         offer, send = self.offer_for("gone", request)
         read = connector_mod.sent_fingerprint
 
         def reading(text, row):
+            # The Hub already forwarded the POST; a later registration change cannot withdraw it.
             self.c.set_outbound_contributions({})
             return read(text, row)
 
         with mock.patch.object(connector_mod, "sent_fingerprint", side_effect=reading):
-            self.assertEqual(self.report("gone", message_id="om_1", text="另一段正文"), 403)
-        self.assertTrue(self.offered("gone"))
-        self.c._on_live(text_echo("echo", "team", self.ANSWER, chat_type=2, **(
-            {"root_id": "ask", "parent_id": "ask", "position": -2} if offer["in_thread"] else {"position": 9})))
-        send.result(30)
+            self.assertEqual(self.report("gone", message_id="om_1", text="另一段正文"), 200)
+        self.assertEqual(send.result(5), {"message_id": "om_1"})
+        self.assertEqual(self.c.store.outbound_delivery("channel:gone")["fingerprint"], "另一段正文")
 
     def test_feishu_is_asked_only_for_a_target_larkx_does_not_have(self):
         asked, free = [], []
@@ -2439,7 +2547,7 @@ class OutboundSenderTest(unittest.TestCase):
         """The sender posts to the chat without a quote and, unsure of the result, reports nothing."""
         self.main_stream()
         for ref, arrives, wait in (("seen", True, 25), ("unseen", False, 1)):
-            with self.subTest(ref), mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", wait):
+            with self.subTest(ref), mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", wait):
                 sent = len(self.backend.sent)
                 send = self.answer_in_group(ref, self.group_message("ask-" + ref, "/agent hello"))
                 self.assertEqual(self.c.store.outbound_delivery("channel:" + ref)["anchor"], MAIN_STREAM)
@@ -2622,24 +2730,25 @@ class OutboundSenderTest(unittest.TestCase):
         send.result(5)
 
     def test_multiple_registrants_self_send_and_claim_forbidden(self):
+        # Every registration carries a valid invoke_path, so this really is the multiple-sender case.
         self.c.set_outbound_contributions({"outbound_sender": [
-            {"extension": "a", "item": {"id": "1"}},
-            {"extension": "b", "item": {"id": "2"}},
+            sender_item("a", "/a/send", "1"),
+            sender_item("b", "/b/send", "2"),
         ]})
         result = self.c.channel_send(
             {"ref": "r6", "reply_to": "request", "text": "body", "kind": "answer"})
         self.assertTrue(result.get("message_id"))
         self.assertEqual(len(self.backend.sent), 1)
+        self.assertEqual(self.invoke.count("r6"), 0)
 
-    def test_unregistered_and_non_extension_callers_are_rejected(self):
-        self.assertEqual(self.request("GET", "claim?wait=1",
-                                       headers={"X-Persona-Device": "extension:other"})[0], 403)
-        self.assertEqual(self.request("GET", "claim?wait=1",
-                                       headers={"X-Persona-Role": "full"})[0], 403)
-        self.assertEqual(self.request("GET", "claim?wait=1",
-                                       headers={"X-Persona-Role": "answer"})[0], 403)
-        self.assertEqual(self.request("GET", "claim?wait=1",
-                                       headers={"X-Persona-Device": "device-1"})[0], 403)
+    def test_the_removed_claim_and_report_routes_are_gone(self):
+        # The long-poll protocol is gone: the old paths answer 404 even with a valid extension role.
+        for method, path in (("GET", "/outbound-sender/v1/claim?wait=1"),
+                             ("POST", "/outbound-sender/v1/report")):
+            status, _ = self.socket_request(
+                method, path, b"{}" if method == "POST" else None,
+                headers={"X-Persona-Role": "extension", "X-Persona-Device": DEVICE})
+            self.assertEqual(status, 404)
 
     def scan_old_message(self, ident="old", text="body"):
         """An own message with the answer's words from a day before the request, read live and from history."""
@@ -2650,7 +2759,7 @@ class OutboundSenderTest(unittest.TestCase):
 
     def test_an_older_message_with_the_same_words_is_no_delivery(self):
         self.scan_old_message()
-        with mock.patch.object(connector_mod, "OUTBOUND_REPORT_WAIT_SECONDS", 1):
+        with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 1):
             claim = self.claim_async()
             send = self.send("m1")
             claim.result(5)
@@ -2685,8 +2794,10 @@ class OutboundSenderTest(unittest.TestCase):
         send = self.send("m4")
         self.wait_until(lambda: "channel:m4" in self.c._outbound_waits, "the resumed wait")
         self.scan_old_message()
-        self.assertEqual(self.report("m4", message_id="om_4"), 200)
-        self.assertEqual(send.result(5), {"message_id": "om_4"})
+        # After a restart there is no report route: the read-back confirms the resumed wait.
+        self.c._on_live(self.echo("echo-m4", "body"))
+        self.assertEqual(send.result(5), {"message_id": "echo-m4"})
+        self.assertEqual(self.invoke.count("m4"), 0)
         self.assertEqual(self.backend.sent, [])
 
     def test_the_echo_of_an_earlier_reply_does_not_confirm_the_next_one(self):
@@ -2713,48 +2824,86 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(self.report("m7", message_id="om_7"), 200)
         self.assertEqual(send.result(5), {"message_id": "om_7"})
 
-    def test_a_malformed_report_gets_a_400_answer(self):
-        self.deliver_row("n1", ttl=25)
-        for raw in (b"not json", b'{"ref": ', b"\xff\xfe", b"[]", b""):
-            with self.subTest(raw):
-                conn = http.client.HTTPConnection("local", timeout=10)
-                conn.sock = socket.socket(socket.AF_UNIX)
-                self.addCleanup(conn.sock.close)
-                conn.sock.connect(self.sock_path)
-                conn.request("POST", SENDER_PREFIX + "report", raw,
-                             {"X-Persona-Role": "extension", "X-Persona-Device": DEVICE})
-                res = conn.getresponse()
-                self.assertEqual((res.status, json.loads(res.read())), (400, {"code": "invalid_params"}))
-        self.assertEqual(self.c.store.outbound_delivery("channel:n1")["state"], "offered")
+    def test_definite_failure_answers_send_the_answer_immediately(self):
+        for ref, status, body in (
+                ("f1", 200, {"ok": False}),
+                ("f2", 409, {"code": "extension_not_called", "error": "nothing was called"})):
+            with self.subTest(ref):
+                send = self.send(ref)
+                self.wait_for_request("channel:" + ref)
+                self.invoke.respond(ref, status, body)
+                result = send.result(5)
+                self.assertTrue(result.get("message_id"))
+                self.assertEqual(self.invoke.count(ref), 1)
+        self.assertEqual(len(self.backend.sent), 2)
 
-    def test_only_an_open_offer_accepts_a_report(self):
-        for ref, ok in (("k1", True), ("k2", False)):
-            claim = self.claim_async()
-            send = self.send(ref)
-            claim.result(5)
-            self.assertEqual(self.report(ref, ok=ok, message_id="om_first"), 200)
+    def test_invalid_or_unknown_responses_wait_for_the_deadline(self):
+        cases = (
+            ("bad-json", 200, b"not json"),
+            ("not-bool", 200, json.dumps({"ok": "yes"}).encode()),
+            ("server-error", 500, json.dumps({"error": "boom"}).encode()),
+            ("bad-code", 409, json.dumps({"code": "permission_denied"}).encode()),
+        )
+        for ref, status, raw in cases:
+            with self.subTest(ref):
+                before = len(self.backend.sent)
+                with mock.patch.object(connector_mod, "OUTBOUND_DEADLINE_SECONDS", 2):
+                    send = self.send(ref)
+                    self.wait_for_request("channel:" + ref)
+                    self.invoke.respond_raw(ref, status, raw)
+                    # An unknown response must not trigger an immediate self-send or settle the offer.
+                    time.sleep(0.2)
+                    self.assertFalse(send.done())
+                    self.assertTrue(self.offered(ref))
+                    self.assertEqual(len(self.backend.sent), before)
+                    self.pass_deadline(ref)
+                    self.expire(ref)
+                    result = send.result(10)
+                self.assertTrue(result.get("message_id"))
+                self.assertEqual(len(self.backend.sent), before + 1)
+                self.assertEqual(self.invoke.count(ref), 1)
+                self.assertEqual(self.c.store.outbound_delivery("channel:" + ref)["state"], "closed")
+
+    def test_oversized_response_is_unknown_until_the_deadline(self):
+        padded = json.dumps({"ok": True}).encode() + b" " * (hooks_mod.ANSWER_MOST + 1)
+        send = self.send("big")
+        self.wait_for_request("channel:big")
+        self.invoke.respond_raw("big", 200, padded)
+        time.sleep(0.2)
+        self.assertFalse(send.done())
+        self.assertTrue(self.offered("big"))
+        self.pass_deadline("big")
+        self.expire("big")
+        self.assertTrue(send.result(10).get("message_id"))
+        self.assertEqual(self.invoke.count("big"), 1)
+
+    def test_a_second_response_enters_the_handler_and_is_ignored(self):
+        send = self.send("k1")
+        self.wait_for_request("channel:k1")
+        with mock.patch.object(
+                self.c, "_handle_invoke_response", wraps=self.c._handle_invoke_response) as handled:
+            self.assertEqual(self.report("k1", ok=True, message_id="om_first"), 200)
             send.result(5)
-            self.assertEqual(self.report(ref, message_id="om_second"), 404)
+            # The late second response still reaches the product handler; it settles nothing.
+            self.assertIn(self.report("k1", message_id="om_second"), (404, 409))
+            self.assertEqual(handled.call_count, 2)
         self.assertEqual(self.c.store.send_result("channel:k1"), "om_first")
-        # Past its deadline an offer is over even before the hub's retry closes it.
-        self.deliver_row("k3", ttl=-10)
-        self.assertEqual(self.report("k3", message_id="om_late"), 409)
-        self.assertEqual(self.c.store.outbound_delivery("channel:k3")["state"], "offered")
-
-    def test_report_unknown_ref_is_404(self):
-        status, _ = self.request("POST", "report", {"ref": "channel:nope", "ok": True})
-        self.assertEqual(status, 404)
 
     def test_change_event_replaces_registrations(self):
         self.plugin.handle_event("extension.contributions_changed", {
+            "contributions_to_me": {"outbound_sender": [
+                sender_item("later", "/later/send", "x"),
+                # An old-style item without invoke_path is not callable.
+                {"extension": "old", "item": {"id": "y"}}]}})
+        self.assertEqual(self.c._outbound_targets(), [("later", "/later/send")])
+        # Removing the path leaves no sender, so an answer is sent by larkx.
+        self.plugin.handle_event("extension.contributions_changed", {
             "contributions_to_me": {"outbound_sender": [{"extension": "later", "item": {"id": "x"}}]}})
-        self.assertEqual(self.c.outbound_sender_ids(), ["later"])
-        status, _ = self.request("GET", "claim?wait=1",
-                                headers={"X-Persona-Device": DEVICE})
-        self.assertEqual(status, 403)
-        status, _ = self.request("GET", "claim?wait=1",
-                                headers={"X-Persona-Device": "extension:later"})
-        self.assertEqual(status, 200)
+        self.assertEqual(self.c._outbound_targets(), [])
+        result = self.c.channel_send(
+            {"ref": "chg", "reply_to": "request", "text": "body", "kind": "answer"})
+        self.assertTrue(result.get("message_id"))
+        self.assertEqual(self.invoke.count("chg"), 0)
 
     def test_rich_text_echo_before_a_report_counts_as_success(self):
         claim = self.claim_async()
@@ -2767,7 +2916,7 @@ class OutboundSenderTest(unittest.TestCase):
         self.c._on_live(echo)
         # The sender never reports: the read-back alone completes the wait.
         self.assertEqual(send.result(5), {"message_id": "echo1"})
-        self.assertEqual(self.report("r12", message_id="om_late"), 404)
+        self.assertIn(self.report("r12", message_id="om_late"), (404, 409))
         self.assertEqual(self.backend.sent, [])
         self.assertEqual(self.done_reactions(), 1)
         # The same message read again, as catch-up does, still starts nothing.
@@ -2780,8 +2929,7 @@ class OutboundSenderTest(unittest.TestCase):
         send = self.executor.submit(
             self.c.channel_send, {"ref": "r9", "reply_to": "request", "text": "body", "kind": "answer"})
         claim.result(5)
-        self.request("POST", "report",
-                     {"ref": "channel:r9", "ok": True, "message_id": "om_9"})
+        self.report("r9", ok=True, message_id="om_9")
         self.assertEqual(send.result(5), {"message_id": "om_9"})
         self.assertEqual(len([r for r in self.backend.reactions
                                if r[1] == "request" and r[2] == "DONE"]), 1)
@@ -2799,8 +2947,7 @@ class OutboundSenderTest(unittest.TestCase):
             self.c.channel_send, {"ref": "r11", "reply_to": "request", "text": "body",
                                   "kind": "answer"})
         claim.result(5)
-        self.request("POST", "report",
-                     {"ref": "channel:r11", "ok": True})
+        self.report("r11", ok=True)
         self.assertEqual(send.result(5), {"external": True})
         self.assertEqual(self.c.channel_send(
             {"ref": "r11", "reply_to": "request", "text": "body", "kind": "answer"}),
@@ -2878,9 +3025,11 @@ class PeerFlowTest(unittest.TestCase):
         self.peer_thread = threading.Thread(target=self.peer.serve, daemon=True)
         self.peer_thread.start()
         self.server = None
+        self.invoke = InvokeHub(SENDER, INVOKE_PATH)
 
     def tearDown(self):
         try:
+            self.invoke.close()
             if self.server:
                 self.server.shutdown()
                 self.server.server_close()
@@ -2908,57 +3057,32 @@ class PeerFlowTest(unittest.TestCase):
         self.assertIn("result", response)
         return self.plugin.connector
 
-    def test_event_and_full_claim_report_echo_flow(self):
-        c = self.initialize({"outbound_sender": [{"extension": "first-sender", "item": {"id": "1"}}]})
-        self.assertEqual(c.outbound_sender_ids(), ["first-sender"])
+    def test_event_and_direct_post_echo_flow(self):
+        c = self.initialize({"outbound_sender": [sender_item("first-sender", "/first/send")]})
+        self.assertEqual(c._outbound_targets(), [("first-sender", "/first/send")])
+        c.hub_url, c.hub_token = self.invoke.url, self.invoke.token
         # The hub Notify frame has event/params and no method or id: the Peer must dispatch it.
         self.write({"event": "extension.contributions_changed", "params": {
-            "contributions_to_me": {"outbound_sender": [
-                {"extension": SENDER, "item": {"id": "default"}}]}}})
+            "contributions_to_me": {"outbound_sender": [sender_item()]}}})
         deadline = time.time() + 5
-        while time.time() < deadline and c.outbound_sender_ids() != [SENDER]:
+        while time.time() < deadline and c._outbound_targets() != [(SENDER, INVOKE_PATH)]:
             time.sleep(0.01)
-        self.assertEqual(c.outbound_sender_ids(), [SENDER])
+        self.assertEqual(c._outbound_targets(), [(SENDER, INVOKE_PATH)])
 
         c._begin({"id": ME, "name": "Test"})
         request = tc.message("request", "direct", 1, sender=ME, text="/agent hello")
         c.store.add_message(request, "我", True)
 
-        self.server = start(SimpleNamespace(connector=c), self.sock_path)
-        claim_holder = {}
-
-        def claim():
-            conn = http.client.HTTPConnection("local", timeout=30)
-            conn.sock = socket.socket(socket.AF_UNIX)
-            conn.sock.connect(self.sock_path)
-            conn.request("GET", SENDER_PREFIX + "claim?wait=25",
-                         headers={"X-Persona-Role": "extension", "X-Persona-Device": DEVICE})
-            res = conn.getresponse()
-            claim_holder["offer"] = json.loads(res.read())["offer"]
-
-        claim_thread = threading.Thread(target=claim, daemon=True)
-        claim_thread.start()
-        deadline = time.time() + 5
-        while time.time() < deadline and not c._outbound_waiters:
-            time.sleep(0.01)
-
         self.write({"id": 2, "method": "channel.send", "params": {
             "ref": "r1", "reply_to": "request", "text": "answer body", "kind": "answer"}})
-        deadline = time.time() + 5
-        while time.time() < deadline and "offer" not in claim_holder:
-            time.sleep(0.01)
-        self.assertIsNotNone(claim_holder.get("offer"))
-        self.assertEqual(claim_holder["offer"]["body"], "answer body")
+        offer = self.invoke.wait_offer("channel:r1", timeout=10)
+        self.assertIsNotNone(offer)
+        self.assertEqual(offer["body"], "answer body")
+        record = self.invoke.requests_for("channel:r1")[0]
+        self.assertEqual(record["path"], "/api/v1/extensions/%s%s" % (SENDER, INVOKE_PATH))
+        self.assertEqual(record["authorization"], "Bearer " + c.hub_token)
 
-        conn = http.client.HTTPConnection("local", timeout=10)
-        conn.sock = socket.socket(socket.AF_UNIX)
-        conn.sock.connect(self.sock_path)
-        conn.request("POST", SENDER_PREFIX + "report",
-                     json.dumps({"ref": "channel:r1", "ok": True, "message_id": "om_1"}).encode(),
-                     {"X-Persona-Role": "extension", "X-Persona-Device": DEVICE,
-                      "Content-Type": "application/json"})
-        res = conn.getresponse()
-        self.assertEqual(res.status, 200, res.read())
+        self.invoke.respond("r1", 200, {"ok": True, "message_id": "om_1"})
         response = self.read()
         self.assertEqual(response["id"], 2)
         self.assertEqual(response["result"], {"message_id": "om_1"})
@@ -2985,12 +3109,13 @@ class PeerFlowTest(unittest.TestCase):
         with mock.patch.object(c, "set_outbound_contributions", side_effect=slow_first) as changes:
             for name in ("first", "second"):
                 self.write({"event": "extension.contributions_changed", "params": {
-                    "contributions_to_me": {"outbound_sender": [{"extension": name, "item": {"id": "1"}}]}}})
+                    "contributions_to_me": {"outbound_sender": [
+                        {"extension": name, "item": {"id": "1", "invoke_path": "/" + name + "/send"}}]}}})
             # Events run on the reader, so the answer to a later request follows both.
             self.write({"id": 3, "method": "ping", "params": {}})
             self.assertEqual(self.read(), {"id": 3, "result": {}})
             self.assertEqual(changes.call_count, 2)
-        self.assertEqual(c.outbound_sender_ids(), ["second"])
+        self.assertEqual(c._outbound_targets(), [("second", "/second/send")])
 
     def test_a_failing_event_is_logged_by_type_and_the_reader_goes_on(self):
         self.initialize({})

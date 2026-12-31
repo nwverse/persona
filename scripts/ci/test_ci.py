@@ -1616,8 +1616,10 @@ class ServerTestGoFlagsTests(unittest.TestCase):
         # The module and standard-extension directories the optional steps look for.
         for module in ("voice", "lark"):
             (self.root / "server/internal/modules" / module).mkdir(parents=True)
-        for extension in ("recording", "github", "imessage"):
+        for extension in ("github", "imessage"):
             (self.root / "server/extensions" / extension).mkdir(parents=True)
+        (self.root / "server/internal/modules/all").mkdir(parents=True, exist_ok=True)
+        (self.root / "server/internal/modules/all/recording.go").write_text("package all\n")
         self.environment = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ["PATH"],
                                 TMPDIR=str(fixtures), FIXTURE_STEPS=str(self.steps), GOFLAGS="-mod=readonly")
         self.environment.pop("PERSONA_GO_TEST_DWARF", None)

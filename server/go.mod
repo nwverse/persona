@@ -24,7 +24,6 @@ require (
 	github.com/nwaples/rardecode/v2 v2.4.6
 	github.com/nwverse/persona/sdk/go v0.0.0
 	github.com/nwverse/persona/server/extensions/lark v0.0.0
-	github.com/nwverse/persona/server/extensions/recording v0.0.0
 	github.com/pelletier/go-toml/v2 v2.2.4
 	github.com/pion/rtcp v1.2.20
 	github.com/pion/rtp v1.10.6
@@ -212,5 +211,3 @@ require (
 replace github.com/nwverse/persona/sdk/go => ../sdk/go
 
 replace github.com/nwverse/persona/server/extensions/lark => ./extensions/lark
-
-replace github.com/nwverse/persona/server/extensions/recording => ./extensions/recording

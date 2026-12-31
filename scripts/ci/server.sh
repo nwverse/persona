@@ -236,7 +236,7 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's
   # tests of where it meets the extension pass (routes, capabilities and room tools absent; Core KB history reads stay).
-  if [ -d server/extensions/recording ]; then
+  if [ -f server/internal/modules/all/recording.go ]; then
     ci_run 'Server build without the recording module' 600 bash -c 'cd server && go build -tags persona_without_recording ./...'
     GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/assistant/meetingbook/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
   fi

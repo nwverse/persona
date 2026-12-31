@@ -34,6 +34,15 @@ import ratchet_base  # noqa: E402
 ROOTS = ("server", "sdk/go")
 BASELINE_REL = "scripts/ci/sleep_baseline.json"
 ESCAPE = re.compile(r"^//\s*sleep-ok:\s*\S")
+_FAST_TOKEN = re.compile(
+    r"(?P<nl>\n)"
+    r"|(?P<line_comment>//[^\n]*)"
+    r"|(?P<block_comment>/\*[\s\S]*?(?:\*/|\Z))"
+    r"|(?P<raw>`[^`]*(?:`|\Z))"
+    r"|(?P<dq>\"(?:\\[^\n]|[^\"\\\n])*(?:\"|\Z))"
+    r"|(?P<sq>'(?:\\[^\n]|[^'\\\n])*(?:'|\Z))"
+    r"|(?P<time>(?<![\w])time(?![\w]))"
+)
 
 
 class SleepError(Exception):
@@ -56,35 +65,40 @@ class _Scanner:
         self.escaped = set()
 
     def count(self):
-        while self.i < self.n:
-            ch = self.text[self.i]
-            if ch == "\n":
-                self.line += 1
-                self.i += 1
+        # Fast prefilter: a file without both literal substrings can contain no `time.Sleep(` call.
+        if "time" not in self.text or "Sleep" not in self.text:
+            return 0
+        pos = 0
+        line = 1
+        calls = self.calls
+        escaped = self.escaped
+        text = self.text
+        for match in _FAST_TOKEN.finditer(text):
+            start = match.start()
+            if start < pos:
                 continue
-            if ch == "\r":
-                self.i += 1
-                continue
-            if self.text.startswith("//", self.i):
-                self._line_comment()
-                continue
-            if self.text.startswith("/*", self.i):
-                self._block_comment()
-                continue
-            if ch == "`":
-                self._raw_string()
-                continue
-            if ch in ("'", '"'):
-                self._quoted(ch)
-                continue
-            if ch == "t" and self._boundary(self.i) and self.text.startswith("time", self.i):
-                end, end_line, call_line = self._match_call(self.i, self.line)
+            kind = match.lastgroup
+            if kind == "nl":
+                line += 1
+                pos = match.end()
+            elif kind == "line_comment":
+                if ESCAPE.match(match.group().replace("\r", "")):
+                    escaped.add(line)
+                pos = match.end()
+            elif kind in ("block_comment", "raw"):
+                line += match.group().count("\n")
+                pos = match.end()
+            elif kind in ("dq", "sq"):
+                pos = match.end()
+            else:
+                end, end_line, call_line = self._match_call(start, line)
                 if call_line is not None:
-                    self.calls.append(call_line)
-                self.i, self.line = end, end_line
-                continue
-            self.i += 1
-        return sum(1 for call_line in self.calls if call_line not in self.escaped)
+                    calls.append(call_line)
+                pos = end
+                line = end_line
+        self.i = self.n
+        self.line = line
+        return sum(1 for call_line in calls if call_line not in escaped)
 
     def _boundary(self, index):
         return index == 0 or not _ident_char(self.text[index - 1])
