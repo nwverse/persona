@@ -922,6 +922,85 @@ describe("the end of a block, with the row of the chat from before", () => {
     expect([await listed(), says(), shut("side")]).toEqual([[card.id], true, false]);
   });
 
+  for (const [how, row] of [["a row opened its chat", () => rowsOf(chat("side"))], ["the hub had no row three times", () => rowsOf()]] as const) it(`asks for the cards again with the next change of the list when their answer is lost after ${how}`, async () => {
+    let away = true;
+    answers = (path) => { if (path !== "/interactions") return undefined; asks++; return away ? json(502, { error: "away" }) : json(200, { interactions: pending }); };
+    exact = async () => row();
+    push({ type: "interaction", interaction: card });
+    await wait();
+    for (let i = 0; i < 4; i++) { botNews({ chats: [], change: true }); await wait(); }
+    expect([await listed(), says(), asks > 0]).toEqual([[card.id], false, true]);
+    away = false;
+    const before = asks;
+    await wait();
+    expect(asks).toBe(before); // not by itself
+    botNews({ chats: [], change: true });
+    await wait();
+    expect([says(), asks]).toEqual([true, before + 1]);
+    for (let i = 0; i < 3; i++) { botNews({ chats: [], change: true }); await wait(); }
+    expect(asks).toBe(before + 1);
+  });
+
+  // what a read of one row can come to. Only the hub's own word that it has none counts for the wait of a card
+  const none: [string, boolean, () => Promise<Response>][] = [
+    ["the hub has no row", true, async () => rowsOf()],
+    ["the read fails with a 502", false, async () => json(502, { error: "away" })],
+    ["the network fails", false, () => Promise.reject(new TypeError("Failed to fetch"))],
+    ["the read is given up", false, () => Promise.reject(new DOMException("The operation timed out.", "TimeoutError"))],
+    ["the read itself is refused", false, async () => json(403, REFUSED)],
+    ["the answer has no list of rows", false, async () => json(200, {})],
+    ["the answer has the row of another chat", false, async () => rowsOf(chat("home"))],
+  ];
+  for (const [what, counts, answer] of none) it(`${counts ? "goes by the card" : "says nothing of a card"} after three changes of the list and more when ${what}`, async () => {
+    const twin = { ...card, id: "ix twin", machine_id: "m2" } as Interaction, question = (id: string) => getState().interactions.find((ix) => ix.id === id)?.questions;
+    exact = answer;
+    pending = [card, twin];
+    for (const interaction of pending) push({ type: "interaction", interaction });
+    await wait();
+    for (let i = 0; i < 6; i++) {
+      const before = reads;
+      botNews({ chats: [], change: true });
+      await wait();
+      expect(reads - before).toBeLessThan(3); // one for each chat that waits: here, and the one of the same id on the other computer
+    }
+    const quiet = reads + asks;
+    await wait();
+    expect(reads + asks).toBe(quiet);
+    for (const tell of [() => push({ type: "interaction", interaction: { ...card } }), () => refresh()]) {
+      await tell();
+      await wait();
+      expect([question(card.id), shut("side")]).toEqual([counts ? card.questions : undefined, true]);
+    }
+    if (counts) return;
+    expect((await listed()).includes(card.id)).toBe(true);
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/Which one|"A"/);
+    // the hub answers again: the next change of the list has it read, and opens both
+    exact = async (sid) => rowsOf(chat(sid));
+    botNews({ chats: [], change: true });
+    await wait();
+    expect([question(card.id), shut("side"), sent]).toEqual([card.questions, false, []]);
+  });
+
+  it("waits for three answers anew once its chat was refused, for each card of that chat", async () => {
+    const second = { ...card, id: "ix 2nd" } as Interaction, lists = cardsByHand(), says_ = () => [card.id, second.id].map((id) => Boolean(getState().interactions.find((ix) => ix.id === id)?.questions));
+    push({ type: "interaction", interaction: { ...blocked, id: second.id } });
+    exact = async () => rowsOf();
+    pending = [card, second];
+    const change = async () => { botNews({ chats: [], change: true }); await wait(); for (const answer of lists.splice(0)) answer(); await wait(); };
+    for (const interaction of pending) push({ type: "interaction", interaction });
+    await wait();
+    await change(); // one answer, and two to go
+    botNews({ refused: "/sessions/m1/side/items" });
+    botNews({ chats: [], change: true }); // nothing is known of the row meanwhile
+    await wait();
+    for (const answer of lists.splice(0)) answer();
+    await wait();
+    for (let i = 0; i < 2; i++) { expect(says_()).toEqual([false, false]); await change(); }
+    expect(says_()).toEqual([false, false]);
+    await change();
+    expect(says_()).toEqual([true, true]);
+  });
+
   it("asks for the cards again after three changes of the list when their answer was lost", async () => {
     const read = byHand();
     let away = true, asked = 0;
