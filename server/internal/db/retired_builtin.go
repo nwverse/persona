@@ -108,14 +108,16 @@ func (d *DB) BackfillRetiredBuiltin(ctx context.Context, id string, manifestByte
 	return err == nil, err
 }
 
-// retiredAccountEvidenceTables is the fixed allowlist of account tables whose
-// non-empty rows prove the retired built-in held accounts. Table names cannot
+// retiredAccountEvidenceTables is the fixed allowlist of account/usage tables whose
+// non-empty rows prove the retired built-in held data. Table names cannot
 // be bound as query parameters, so each is a static SQL literal below; no
 // identifier is concatenated from data. The composition root names the table.
 func retiredAccountEvidenceTable(table string) (string, bool) {
 	switch table {
 	case "mail_accounts":
 		return `SELECT EXISTS(SELECT 1 FROM mail_accounts)`, true
+	case "assistant_space_recordings":
+		return `SELECT EXISTS(SELECT 1 FROM assistant_space_recordings WHERE deleted_at IS NULL)`, true
 	default:
 		return "", false
 	}

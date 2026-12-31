@@ -21,8 +21,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
-	recordingext "github.com/nwverse/persona/server/extensions/recording"
-	"github.com/nwverse/persona/server/extensions/recording/kbport"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -53,7 +51,7 @@ func loadRecordingManifestContract(t *testing.T) recordingManifestContract {
 	if err != nil {
 		t.Fatal("locate recording manifest test source")
 	}
-	path := filepath.Join(dir, "../../../extensions/recording/manifest.json")
+	path := filepath.Join(dir, "../../../../extensions/recording/persona-extension.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read recording manifest: %v", err)
@@ -114,21 +112,6 @@ func TestRecordingManifestExactMigratableRoutes(t *testing.T) {
 	}
 }
 
-const recordingC5cChildEnv = "RECORDING_C5C_PROCESS_CHILD"
-
-// TestRecordingC5cProcessChild is the re-executed extension process. It exits
-// directly so testing output cannot corrupt the stdio protocol.
-func TestRecordingC5cProcessChild(t *testing.T) {
-	if os.Getenv(recordingC5cChildEnv) == "" {
-		return
-	}
-	if err := recordingext.Run(context.Background(), ""); err != nil {
-		fmt.Fprintln(os.Stderr, "recording c5c child:", err)
-		os.Exit(1)
-	}
-	os.Exit(0)
-}
-
 type recordingEmptyListStore struct {
 	recordingwire.KBDocStore
 	listed chan struct{}
@@ -142,12 +125,12 @@ func (s *recordingEmptyListStore) List(context.Context, kbdoc.ListQuery) (kbdoc.
 	return kbdoc.ListPage{}, nil
 }
 
-// TestRecordingC5cProcessKBBridge starts the actual linked extension process,
-// completes stdio initialization and drives its declared title route through
-// a real meetingbook KB-over-UDS handler. It deliberately does not claim extmgr
-// grant/revocation coverage: this test owns the Unix listener and bearer token.
+// TestRecordingC5cProcessKBBridge starts the standalone extensions/recording
+// binary, completes stdio initialization and drives its declared title route
+// through a real meetingbook KB-over-UDS handler. It deliberately does not claim
+// extmgr grant/revocation coverage: this test owns the Unix listener and bearer
+// token.
 func TestRecordingC5cProcessKBBridge(t *testing.T) {
-	ctx := context.Background()
 	engineStore, err := kb.NewStore(t.TempDir())
 	if err != nil {
 		t.Fatalf("kb.NewStore: %v", err)
@@ -192,51 +175,51 @@ func TestRecordingC5cProcessKBBridge(t *testing.T) {
 		t.Fatalf("extension did not reach KB List over UDS; stderr=%s", process.stderr.String())
 	}
 
-	client, err := kbport.NewClient(kbSocket, "kb-grant")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close()
-	wrongToken, err := kbport.NewClient(kbSocket, "wrong-grant")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer wrongToken.Close()
-	_, err = wrongToken.List(ctx, kbdoc.ListQuery{Limit: 1})
-	if bridgeErr := kbport.AsError(err); bridgeErr == nil || bridgeErr.Status() != http.StatusUnauthorized {
-		t.Fatalf("wrong KB token error = %v, want bridge 401", err)
+	// Wrong KB bearer token must be rejected with 401.
+	status, _ := recordingKBBridgeHTTP(t, kbSocket, "wrong-grant", "/recording/kbdoc/list", `{"limit":1}`)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("wrong KB token status = %d, want 401", status)
 	}
 
 	const id = kbdoc.DomainID("11111111-1111-4111-8111-111111111111")
 	meta := []byte(`{"id":"11111111-1111-4111-8111-111111111111","name":"Before","revision":1,"started_at":"2026-12-22T00:00:00Z","device":"test","complete":false}`)
 	segments := []byte(`[{"start":0,"end":1,"text":"hello"}]`)
-	first, err := client.Commit(ctx, kbdoc.Commit{
+	commitJSON := func(c kbdoc.Commit) string {
+		raw, err := json.Marshal(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	status, body := recordingKBBridgeHTTP(t, kbSocket, "kb-grant", "/recording/kbdoc/commit", commitJSON(kbdoc.Commit{
 		DomainID: id, BaseRevision: 0, IdempotencyKey: "c5c-create",
 		Docs: []kbdoc.DocPart{
 			{Kind: kbdoc.DocMeta, Content: meta},
 			{Kind: kbdoc.DocSegments, Content: segments},
 		},
-	})
-	if err != nil || first.Revision != 1 {
-		t.Fatalf("create Commit = %+v, %v", first, err)
+	}))
+	var first kbdoc.CommitReceipt
+	if status != http.StatusOK || json.Unmarshal(body, &first) != nil || first.Revision != 1 {
+		t.Fatalf("create Commit = %d %s", status, body)
 	}
-	second, err := client.Commit(ctx, kbdoc.Commit{
+	status, body = recordingKBBridgeHTTP(t, kbSocket, "kb-grant", "/recording/kbdoc/commit", commitJSON(kbdoc.Commit{
 		DomainID: id, BaseRevision: 1, IdempotencyKey: "c5c-advance",
 		Docs: []kbdoc.DocPart{{Kind: kbdoc.DocSegments, Content: []byte(`[{"start":1,"end":2,"text":"world"}]`)}},
-	})
-	if err != nil || second.Revision != 2 {
-		t.Fatalf("advance Commit = %+v, %v", second, err)
+	}))
+	var second kbdoc.CommitReceipt
+	if status != http.StatusOK || json.Unmarshal(body, &second) != nil || second.Revision != 2 {
+		t.Fatalf("advance Commit = %d %s", status, body)
 	}
-	_, err = client.Commit(ctx, kbdoc.Commit{
+	status, body = recordingKBBridgeHTTP(t, kbSocket, "kb-grant", "/recording/kbdoc/commit", commitJSON(kbdoc.Commit{
 		DomainID: id, BaseRevision: 1, IdempotencyKey: "c5c-stale",
 		Docs: []kbdoc.DocPart{{Kind: kbdoc.DocSegments, Content: segments}},
-	})
-	if kbdoc.ErrorCodeOf(err) != kbdoc.CodeConflict {
-		t.Fatalf("stale Commit error = %v, want conflict", err)
+	}))
+	if status != http.StatusConflict || !strings.Contains(string(body), string(kbdoc.CodeConflict)) {
+		t.Fatalf("stale Commit = %d %s, want 409 conflict", status, body)
 	}
 
 	titleBody := `{"title":"Renamed by C5c"}`
-	status, _ := recordingC5cHTTP(t, extSocket, "wrong-capture", "", http.MethodPut,
+	status, _ = recordingC5cHTTP(t, extSocket, "wrong-capture", "", http.MethodPut,
 		"/api/v1/recordings/"+string(id)+"/title", titleBody)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("title with wrong capture token = %d, want 401", status)
@@ -246,7 +229,7 @@ func TestRecordingC5cProcessKBBridge(t *testing.T) {
 	if status != http.StatusForbidden {
 		t.Fatalf("title with forged role = %d, want 403", status)
 	}
-	status, body := recordingC5cHTTP(t, extSocket, "capture-grant", "full", http.MethodPut,
+	status, body = recordingC5cHTTP(t, extSocket, "capture-grant", "full", http.MethodPut,
 		"/api/v1/recordings/"+string(id)+"/title", titleBody)
 	if status != http.StatusOK {
 		t.Fatalf("valid extension title route = %d, body=%s", status, body)
@@ -260,9 +243,11 @@ func TestRecordingC5cProcessKBBridge(t *testing.T) {
 	if renamed.Revision != 2 {
 		t.Fatalf("rename revision = %d, want 2: a name leaves the content's revision as it is", renamed.Revision)
 	}
-	part, err := client.ReadPart(ctx, id, kbdoc.DocMeta)
-	if err != nil || part.Revision != 3 {
-		t.Fatalf("read renamed meta: %v, saves at %d, want 3; rejected requests must not write", err, part.Revision)
+	status, body = recordingKBBridgeHTTP(t, kbSocket, "kb-grant", "/recording/kbdoc/read-part",
+		fmt.Sprintf(`{"domain_id":%q,"kind":%q}`, id, kbdoc.DocMeta))
+	var part kbdoc.DocPart
+	if status != http.StatusOK || json.Unmarshal(body, &part) != nil || part.Revision != 3 {
+		t.Fatalf("read renamed meta = %d %s, want revision 3; rejected requests must not write", status, body)
 	}
 	var persisted struct {
 		Renamed string `json:"renamed"`
@@ -285,6 +270,33 @@ func TestRecordingC5cProcessKBBridge(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatalf("extension did not exit after stdin EOF; stderr=%s", process.stderr.String())
 	}
+}
+
+func recordingKBBridgeHTTP(t *testing.T, socket, token, path, body string) (int, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://persona-recording-kb"+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var dialer net.Dialer
+		return dialer.DialContext(ctx, "unix", socket)
+	}}
+	defer transport.CloseIdleConnections()
+	resp, err := (&http.Client{Transport: transport}).Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp.StatusCode, raw
 }
 
 type recordingC5cProcess struct {
@@ -310,7 +322,6 @@ func startRecordingC5cChild(t *testing.T, extSocket, kbSocket, dir string) *reco
 		env = append(env, entry)
 	}
 	env = append(env,
-		recordingC5cChildEnv+"=1",
 		"PERSONA_EXTENSION_SOCKET="+extSocket,
 		"PERSONA_SESSION_BRIDGE_SOCKET="+kbSocket,
 		"PERSONA_SESSION_BRIDGE_TOKEN=kb-grant",
@@ -320,7 +331,7 @@ func startRecordingC5cChild(t *testing.T, extSocket, kbSocket, dir string) *reco
 		"PERSONA_TRANSCRIPTION_BRIDGE_TOKEN=transcribe-grant",
 		"PERSONA_RECORDING_CAPTURE_TOKEN=capture-grant",
 	)
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRecordingC5cProcessChild$")
+	cmd := exec.Command(standaloneRecordingBinary(t))
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

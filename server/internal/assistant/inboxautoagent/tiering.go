@@ -97,6 +97,7 @@ func ShallowLookupAgentHint(
 	kind, text, session, cwd string,
 	handback, fromHandoff, ownerInstructed bool,
 ) string {
+	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind != "agent" || handback || fromHandoff || strings.TrimSpace(session) != "" || ownerInstructed {
 		return ""
 	}

@@ -56,10 +56,7 @@ module outbound-style
 module proposal-brief
 module captures
 # Module roots, standard extensions and portable driver clients.
-go server/extensions/engines-extra/... engines-extra
-go server/extensions/imessage/... imessage
 go server/extensions/lark/... lark
-go server/extensions/recording/... recording
 go server/internal/modules/*/... *
 go server/internal/node/agentexec/bridgehub core
 go server/internal/modules/all core
@@ -734,6 +731,8 @@ go server/internal/botcard/diagramimage core
 go server/internal/botcard/overviewcard core
 go server/internal/botport core
 go server/internal/breakerreg core
+go server/internal/browsercookies core
+go server/internal/browsercookieswire core
 go server/internal/browsersite core
 go server/internal/buildtags core
 go server/internal/buildtags/printtags core

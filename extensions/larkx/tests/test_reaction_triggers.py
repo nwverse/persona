@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from test_agent import ChannelHub  # noqa: E402
 from test_connector import ME, Backend, HTTPReactionError, message  # noqa: E402
+from invoke_hub import InvokeHub  # noqa: E402
 
 from larkx_persona import connector as connector_mod  # noqa: E402
 from larkx_persona import reaction_triggers as rt  # noqa: E402
@@ -313,6 +314,15 @@ class TriggerCase(unittest.TestCase):
         """Nothing at all was done in Feishu."""
         self.assertEqual(self.backend.sent_calls, [])
         self.assertEqual(self.backend.reactions, [])
+
+    def enable_invoke(self, extension="ext-a", path="/outbound/send"):
+        """Register one direct-call sender and point the connector at the fake Hub."""
+        invoke = InvokeHub(extension, path)
+        self.addCleanup(invoke.close)
+        self.c.hub_url, self.c.hub_token = invoke.url, invoke.token
+        self.c.set_outbound_contributions({"outbound_sender": [{
+            "extension": extension, "item": {"id": "default", "invoke_path": path}}]})
+        return invoke
 
 
 class HandOverTest(TriggerCase):
@@ -1038,34 +1048,23 @@ class AnswerTest(TriggerCase):
 
     def test_answer_uses_outbound_sender_extension_point(self):
         request = self.ask("m1", KEY)
-        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
-        claimed = []
-
-        def worker():
-            offer = self.c.outbound_claim("ext-a", wait=2)
-            claimed.append(offer)
-            if offer:
-                self.c.outbound_report("ext-a", {"ref": offer["ref"], "ok": True, "message_id": "ext_msg_1"})
-
-        t = threading.Thread(target=worker)
-        t.start()
-        deadline = time.time() + 2
-        while not self.c._outbound_waiters and time.time() < deadline:
-            time.sleep(0.005)
-        out = self.answer(request, ref="r-ext", text="纯外部回复")
-        t.join(5)
+        invoke = self.enable_invoke()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            answer = pool.submit(self.answer, request, ref="r-ext", text="纯外部回复")
+            offer = invoke.wait_offer("channel:r-ext")
+            self.assertEqual(offer["body"], "纯外部回复")
+            invoke.respond("r-ext", 200, {"ok": True, "message_id": "ext_msg_1"})
+            out = answer.result(5)
         self.assertEqual(out, {"message_id": "ext_msg_1"})
         self.assertEqual(self.backend.sent_calls, [])
-        self.assertEqual(len(claimed), 1)
-        self.assertEqual((claimed[0]["chat_id"], claimed[0]["message_id"], claimed[0]["body"]),
-                         ("g1", "m1", "纯外部回复"))
+        self.assertEqual((offer["chat_id"], offer["message_id"]), ("g1", "m1"))
         self.assertEqual(self.backend.reactions, [("+", "m1", "OnIt"), ("-", "m1", "OnIt"), ("+", "m1", "DONE")])
 
     def test_an_offer_for_a_reaction_names_where_the_answer_goes(self):
         """In a topic group the answer belongs under the first message of the topic, whichever message has the reaction
         and also when that first message does not say that it opens one. Its read-back counts there, or else larkx's own
         message goes there, although nobody can ask for the mode of the chat again."""
-        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
+        invoke = self.enable_invoke()
         self.c.reply_in_thread = False  # Only a topic makes these answers go to one.
         group, topic_group = {"kind": "group", "topic": False}, {"kind": "group", "topic": True}
         places = (
@@ -1089,12 +1088,9 @@ class AnswerTest(TriggerCase):
                 request = self.ask(ident, KEY, chat=chat, kind=kind, **dict(
                     {"position": 5 + index}, **{k: ident if v == "own" else v for k, v in extra.items()}))
                 target = ident if target == "own" else target
-                claim = others.submit(self.c.outbound_claim, "ext-a", wait=5)
-                deadline = time.time() + 2
-                while not self.c._outbound_waiters and time.time() < deadline:
-                    time.sleep(0.005)
                 answer = others.submit(self.answer, request, ref=ref, text="结果 " + ref)
-                offer = claim.result(6)
+                offer = invoke.wait_offer("channel:" + ref, timeout=6)
+                self.assertIsNotNone(offer)
                 self.assertEqual(
                     {k: offer.get(k) for k in ("chat_id", "chat_kind", "message_id", "in_thread", "reply_to_id")},
                     {"chat_id": chat, "chat_kind": kind, "message_id": ident, "in_thread": target is not None,
@@ -1102,7 +1098,7 @@ class AnswerTest(TriggerCase):
                 self.c._open_chat_ids.clear()
                 self.backend.chats[chat] = {}  # Feishu says nothing any more.
                 if outcome == "given back":
-                    self.c.outbound_report("ext-a", {"ref": offer["ref"], "ok": False})
+                    invoke.respond(ref, 200, {"ok": False})
                     self.assertTrue(answer.result(5)["message_id"])
                     self.assertEqual(
                         [(x["chat"], x["root"], x["reply_in_thread"], x["thread_chat"]) for x in self.backend.sent_calls],
@@ -1269,22 +1265,9 @@ class AnswerTest(TriggerCase):
 
         self.assertEqual((offered, self.backend.sent_calls), ([], []))
 
-    def test_outbound_sender_revalidates_after_body_check_and_does_not_offer_recalled_target(self):
+    def test_outbound_sender_revalidates_after_body_check_and_does_not_post_recalled_target(self):
         request = self.ask("m1", KEY)
-        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
-        received_offers = []
-        waiter_ready = threading.Event()
-
-        def waiter():
-            waiter_ready.set()
-            received_offers.append(self.c.outbound_claim("ext-a", wait=1))
-
-        t = threading.Thread(target=waiter)
-        t.start()
-        waiter_ready.wait(2)
-        deadline = time.time() + 2
-        while not self.c._outbound_waiters and time.time() < deadline:
-            time.sleep(0.005)
+        invoke = self.enable_invoke()
         orig_mentions = self.c._context_mentions
 
         def recall_during_body_check(*a, **kw):
@@ -1295,23 +1278,19 @@ class AnswerTest(TriggerCase):
                 self.assertRaises(RpcError) as raised:
             self.answer(request, ref="r-ob-recalled", text="结果 @小明")
         self.assertEqual(raised.exception.code, "cannot_send")
-        # Wake or join waiter; it must receive NO offer and no delivery row or stuck claim may remain.
-        with self.c._outbound_lock:
-            for w in list(self.c._outbound_waiters):
-                w["event"].set()
-        t.join(5)
-        self.assertEqual(received_offers, [None])
+        # No POST, no delivery row and no stuck claim may remain.
+        self.assertEqual(invoke.count("r-ob-recalled"), 0)
         self.assertIsNone(self.c.store.outbound_delivery("channel:r-ob-recalled"))
         self.assertFalse(self.c.store.claimed("channel:r-ob-recalled"))
         self.assertEqual(self.backend.sent_calls, [])
 
-    def test_a_chat_filtered_out_during_the_lookups_is_not_offered(self):
+    def test_a_chat_filtered_out_during_the_lookups_is_not_posted(self):
         """The user may take a chat out while Feishu is asked for the offer. The reaction is checked once more at the
         hand-over, so no sender gets the answer first."""
-        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
+        invoke = self.enable_invoke()
         routes_file, look_up = os.path.join(self.dir.name, "routes.json"), self.c._expected_mentions
         for ref, chats in (("r-filtered", ["g1"]), ("r-other", ["g_other"])):
-            with self.subTest(ref), ThreadPoolExecutor(max_workers=2) as others:
+            with self.subTest(ref), ThreadPoolExecutor(max_workers=1) as others:
                 request = self.ask("m-" + ref, KEY)
 
                 def filtered(*args):
@@ -1320,15 +1299,11 @@ class AnswerTest(TriggerCase):
                     os.chmod(routes_file, 0o600)
                     return look_up(*args)
 
-                claim = others.submit(self.c.outbound_claim, "ext-a", wait=1)
-                deadline = time.time() + 2
-                while not self.c._outbound_waiters and time.time() < deadline:
-                    time.sleep(0.005)
                 with mock.patch.object(self.c, "_expected_mentions", side_effect=filtered) as looked_up:
                     answer = others.submit(self.answer, request, ref=ref, text="结果")
-                    offer = claim.result(5)
+                    offer = invoke.wait_offer("channel:" + ref, timeout=2)
                     if offer:
-                        self.c.outbound_report("ext-a", {"ref": offer["ref"], "ok": True, "message_id": "om_1"})
+                        invoke.respond(ref, 200, {"ok": True, "message_id": "om_1"})
                     error = answer.exception(5)
                 looked_up.assert_called_once()
                 os.remove(routes_file)
@@ -1337,10 +1312,10 @@ class AnswerTest(TriggerCase):
                 self.assertEqual(self.c.store.claimed("channel:" + ref), offer is not None)
                 self.assertEqual(self.backend.sent_calls, [])
 
-    def test_a_target_recalled_after_the_last_check_is_not_offered(self):
+    def test_a_target_recalled_after_the_last_check_is_not_posted(self):
         """Also when the message is pruned right after that, and nothing says any more that it was recalled, and also in
         the main stream, where the answer needs no message to go under."""
-        self.c.set_outbound_contributions({"outbound_sender": [{"extension": "ext-a"}]})
+        invoke = self.enable_invoke()
         create = self.c.store.create_outbound_delivery
         for ident, pruned, in_thread in (("m1", False, True), ("m2", True, True), ("m3", False, False), ("m4", True, False)):
             with self.subTest(pruned=pruned, in_thread=in_thread):
@@ -1354,17 +1329,12 @@ class AnswerTest(TriggerCase):
                         self.assertIsNone(self.c.store.message(ident))
                     return create(compose)
 
-                with ThreadPoolExecutor(max_workers=1) as sender, \
-                        mock.patch.object(self.c.store, "create_outbound_delivery", side_effect=recalled_first) as created:
-                    claim = sender.submit(self.c.outbound_claim, "ext-a", wait=1)
-                    deadline = time.time() + 2
-                    while not self.c._outbound_waiters and time.time() < deadline:
-                        time.sleep(0.005)
+                with mock.patch.object(self.c.store, "create_outbound_delivery", side_effect=recalled_first) as created:
                     with self.assertRaises(RpcError) as raised:
                         self.answer(request, ref=ref, text="结果")
-                    self.assertIsNone(claim.result(5))
                 created.assert_called_once()
                 self.assertEqual(raised.exception.code, "cannot_send")
+                self.assertEqual(invoke.count(ref), 0)
                 self.assertIsNone(self.c.store.outbound_delivery("channel:" + ref))
                 self.assertFalse(self.c.store.claimed("channel:" + ref))
                 self.assertEqual(self.backend.sent_calls, [])

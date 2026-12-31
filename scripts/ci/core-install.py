@@ -235,9 +235,13 @@ def build_packages(work, env, update_url):
     full_env = dict(env, CGO_ENABLED="0", GOOS="linux", GOARCH=ARCH)
     core_env = dict(env, LDFLAGS=ldflags)
     # Give concurrent full + core Go builds generous GC headroom so compiler/linker workers spend less time in GC
-    # without touching output bytes, unless the caller pinned GOGC explicitly.
+    # without touching output bytes, unless the caller pinned GOGC explicitly. Also cap each concurrent `go build`'s
+    # `-p` workers to half the host CPUs (minimum 2) so the two parallel builds do not oversubscribe the runner by 2x
+    # and thrash CPU/memory when PR changes invalidate shared internal packages.
     full_env.setdefault("GOGC", "400")
     core_env.setdefault("GOGC", "400")
+    build_procs = str(max(2, (os.cpu_count() or 4) // 2))
+    core_env.setdefault("PERSONA_CORE_BUILD_PROCS", build_procs)
 
     # Warm only the shared non-module Go packages when GOCACHE is cold (e.g. a brand-new runner with no restored
     # `core-other` cache) so concurrent full + core builds do not compile ~2,000 shared packages twice. When the
@@ -259,7 +263,7 @@ def build_packages(work, env, update_url):
 
     def build_and_pack_full():
         t0 = time.monotonic()
-        must(["go", "build", "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
+        must(["go", "build", "-p", build_procs, "-tags", tags, "-trimpath", "-ldflags", ldflags, "-o", str(stage) + "/",
               *(f"./cmd/{program}" for program in PROGRAMS)],
              900, "build full edition programs", cwd=SERVER, env=full_env)
         build_s = time.monotonic() - t0

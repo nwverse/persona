@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -267,5 +269,109 @@ func WaitForStarts(t testing.TB, pending func() bool) {
 		case <-timeout.C:
 			t.Fatal("timed out waiting for queued starts to settle")
 		}
+	}
+}
+
+// CheckTerminalQueues exercises persisted pre-cleanup queues with a live sibling.
+func CheckTerminalQueues(t *testing.T, open func(testing.TB) *db.DB, pendingPlacementQueueKey, workspaceQueueKey string, sweep func(*testing.T, *db.DB)) {
+	tests := []struct {
+		name  string
+		queue map[string]any
+		end   func(context.Context, *db.DB, string, time.Time) error
+	}{
+		{
+			name: "claimed after completion",
+			queue: map[string]any{
+				"key": "todo_blockers", "claimed": true,
+				"queued_at": "2026-12-29T00:00:00Z", "next_at": "2026-12-29T00:00:00Z",
+			},
+			end: func(ctx context.Context, database *db.DB, id string, at time.Time) error {
+				done := true
+				_, err := database.EditTodo(ctx, id, db.TodoEdit{Done: &done}, at.Add(time.Minute))
+				return err
+			},
+		},
+		{
+			name: "deleted pending placement",
+			queue: map[string]any{
+				"key": pendingPlacementQueueKey, "claimed": false,
+				"queued_at": "2026-12-29T00:00:00Z", "next_at": "2026-12-29T00:00:00Z",
+			},
+			end: func(ctx context.Context, database *db.DB, id string, _ time.Time) error {
+				return database.DeleteTodo(ctx, id)
+			},
+		},
+		{
+			name: "cancelled workspace claim",
+			queue: map[string]any{
+				"key": workspaceQueueKey, "claimed": true,
+				"queued_at": "2026-12-29T00:00:00Z", "next_at": "2026-12-29T00:00:00Z",
+			},
+			end: func(ctx context.Context, database *db.DB, id string, at time.Time) error {
+				_, err := database.CancelTodo(ctx, id, "cancelled", nil, at.Add(time.Minute))
+				return err
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			database := open(t)
+			ctx := t.Context()
+			at := time.Now().UTC().Truncate(time.Microsecond)
+			suffix := fmt.Sprintf("%d", at.UnixNano())
+			todoID, planID := "todo_stale_"+suffix, "plan_stale_"+suffix
+			if err := database.CreateTodo(ctx, db.TodoRow{ID: todoID, Title: "target", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			siblingID := todoID + "_sibling"
+			if err := database.CreateTodo(ctx, db.TodoRow{ID: siblingID, Title: "sibling", Origin: "conv1", PlanID: planID, CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			tasks := []map[string]any{
+				{"title": "target", "todo_id": todoID, "queue": tc.queue},
+				{"title": "sibling", "todo_id": siblingID, "queue": map[string]any{"key": "todo_blockers", "claimed": true}},
+			}
+			raw, err := json.Marshal(tasks)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := database.CreateTaskPlan(ctx, db.TaskPlanRow{ID: planID, Conversation: "conv1", Tasks: raw, State: "started", CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.end(ctx, database, todoID, at); err != nil {
+				t.Fatal(err)
+			}
+			// Recreate the durable shape written by an older manager before the terminal cleanup existed.
+			if err := database.Transaction(ctx, func(tx pgx.Tx) error {
+				_, err := tx.Exec(ctx, `UPDATE task_plans SET tasks = $2::jsonb, has_queue = true, updated_at = clock_timestamp() WHERE id = $1`, planID, raw)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			sweep(t, database)
+
+			plan, err := database.TaskPlan(ctx, planID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var stored []struct {
+				Queue json.RawMessage `json:"queue"`
+			}
+			if err := json.Unmarshal(plan.Tasks, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if len(stored) != 2 || len(stored[0].Queue) != 0 || len(stored[1].Queue) == 0 {
+				t.Fatalf("target queue must clear and sibling queue remain: %s", plan.Tasks)
+			}
+			var hasQueue bool
+			if err := database.QueryRow(ctx, `SELECT has_queue FROM task_plans WHERE id = $1`, planID).Scan(&hasQueue); err != nil {
+				t.Fatal(err)
+			}
+			if !hasQueue {
+				t.Fatalf("sibling queue must keep has_queue true: %s", plan.Tasks)
+			}
+		})
 	}
 }

@@ -109,6 +109,19 @@ func assertQuickMetaModeEquivalent(t *testing.T, label string, got, want QuickMe
 	}
 }
 
+func assertQuickMetaTurnModeEquivalent(t *testing.T, label string, got, want QuickMeta, wantTurn, wantMode bool) {
+	t.Helper()
+	if wantTurn && (got.ClaudeTurn != want.ClaudeTurn || got.TurnClosed != want.TurnClosed) {
+		t.Fatalf("%s: turn=(open:%v closed:%v), want (open:%v closed:%v)", label, got.ClaudeTurn, got.TurnClosed, want.ClaudeTurn, want.TurnClosed)
+	}
+	if wantMode && (got.Mode != want.Mode || !got.ModeAt.Equal(want.ModeAt)) {
+		t.Fatalf("%s: mode=(%q, %v), want (%q, %v)", label, got.Mode, got.ModeAt, want.Mode, want.ModeAt)
+	}
+	if !got.LastPromptAt.Equal(want.LastPromptAt) {
+		t.Fatalf("%s: lastPrompt=%v, want %v", label, got.LastPromptAt, want.LastPromptAt)
+	}
+}
+
 func buildToolPaddingLines(startAt time.Time, count, payloadBytes int) []string {
 	lines := make([]string, 0, count*2)
 	payload := strings.Repeat("x", payloadBytes)
@@ -257,7 +270,11 @@ func TestLookBackMixedHandoffMatchesReference(t *testing.T) {
 			got := lookBack(cr, end, transcript.Meta{}, flags.words, flags.exchange, flags.turn, flags.mode)
 			want := referenceLookBack(refCR, end, transcript.Meta{}, flags.words, flags.exchange, flags.turn, flags.mode)
 
-			assertQuickMetaModeEquivalent(t, flags.name, got, want, !flags.words && !flags.exchange && !flags.turn)
+			if !flags.words && !flags.exchange {
+				assertQuickMetaTurnModeEquivalent(t, flags.name, got, want, flags.turn, flags.mode)
+			} else {
+				assertQuickMetaModeEquivalent(t, flags.name, got, want, false)
+			}
 			if got.Mode != "acceptEdits" || !got.ModeAt.Equal(t0) {
 				t.Fatalf("%s: mode=(%q, %v), want (acceptEdits, %v)", flags.name, got.Mode, got.ModeAt, t0)
 			}

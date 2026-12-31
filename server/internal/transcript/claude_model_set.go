@@ -22,6 +22,9 @@ func (m *Meta) ObserveClaudeModelSet(line []byte) {
 	if !bytes.Contains(line, ClaudeModelSetMarkers[0]) && !bytes.Contains(line, ClaudeModelSetMarkers[1]) {
 		return
 	}
+	if isPureRequestMetaLine(line) {
+		return
+	}
 	var e struct {
 		Type        string          `json:"type"`
 		Subtype     string          `json:"subtype"`
