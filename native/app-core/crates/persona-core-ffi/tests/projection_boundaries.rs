@@ -1,4 +1,4 @@
-//! Replays the answer, stream-chunk, stream-repair, turn, task-index, viewed-image and recents corpora through the
+//! Replays the Needs You, answer, stream-chunk, stream-repair, turn, task-index, viewed-image and recents corpora through the
 //! exported C ABI, including each returned buffer. The independently compiled C11 client (`tests/c_abi_smoke.c`)
 //! exercises the
 //! same boundary from outside Rust; these tests pin the contract for a Rust caller, not for Swift or a device.
@@ -10,9 +10,9 @@ use std::slice;
 
 use persona_core::{
     PersonaCoreBytes, persona_core_bytes_free, persona_core_display_answer, persona_core_project_answer,
-    persona_core_project_plain_open_fence, persona_core_project_recents, persona_core_project_stream_chunks,
-    persona_core_project_stream_repair, persona_core_project_task_index, persona_core_project_turns,
-    persona_core_project_viewed_images,
+    persona_core_project_needs_you, persona_core_project_plain_open_fence, persona_core_project_recents,
+    persona_core_project_stream_chunks, persona_core_project_stream_repair, persona_core_project_task_index,
+    persona_core_project_turns, persona_core_project_viewed_images,
 };
 use serde_json::Value;
 
@@ -35,6 +35,24 @@ fn project(projection: unsafe extern "C" fn(*const u8, usize) -> PersonaCoreByte
     let input = serde_json::to_vec(input).unwrap();
     let output = call(projection, &input).expect("the C ABI returned no projection");
     serde_json::from_slice(&output).expect("the C ABI returned non-JSON bytes")
+}
+
+#[test]
+fn c_abi_needs_you_distinguishes_zero_from_invalid_and_returns_owned_rows() {
+    let doc: Value = serde_json::from_slice(&fs::read(fixtures().join("needs-you/cases.json")).unwrap()).unwrap();
+    let cases = doc["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 18);
+    for case in cases {
+        let mut expected = case["expected"].clone();
+        if case["name"] == "waiting_bot_home_chat_counts_beside_ordinary_agents" {
+            expected["bot_homes"] = Value::from(1);
+        }
+        let actual = project(persona_core_project_needs_you, &case["input"]);
+        assert_eq!(actual, expected, "{}", case["name"]);
+    }
+    for invalid in [b"{}".as_slice(), b"not JSON", b"\xff", b""] {
+        assert!(call(persona_core_project_needs_you, invalid).is_none());
+    }
 }
 
 #[test]

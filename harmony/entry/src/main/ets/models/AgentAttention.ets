@@ -1,5 +1,5 @@
 import type { AgentView } from './AgentViewWire';
-import { AgentViewCard, agentViews } from './AgentViews';
+import { AgentViewCard, agentViews, rowView } from './AgentViews';
 import { ResourceRow, Wire } from './Wire';
 
 /** Routing and visibility feed the badge. Question evidence is available to the matching Needs You row. */
@@ -10,21 +10,25 @@ export class AgentAttentionCard {
   readonly kind: string;
   readonly held: boolean;
   readonly hidden: boolean;
+  readonly createdAt: string;
+  readonly mirrorOf: string;
   readonly contextView?: Record<string, Object>;
   readonly contextQuestion: string;
   readonly contextCreatedAt: number;
 
   constructor(id: string, machine: string, session: string, kind: string, held: boolean, hidden: boolean,
-    contextView?: Record<string, Object>, contextQuestion: string = '', contextCreatedAt: number = 0) {
+    createdAt: string, mirrorOf: string, contextView?: Record<string, Object>, contextQuestion: string = '') {
     this.id = id;
     this.machine = machine;
     this.session = session;
     this.kind = kind;
     this.held = held;
     this.hidden = hidden;
+    this.createdAt = createdAt;
+    this.mirrorOf = mirrorOf;
     this.contextView = contextView;
     this.contextQuestion = contextQuestion;
-    this.contextCreatedAt = contextCreatedAt;
+    this.contextCreatedAt = contextView ? Date.parse(createdAt) || 0 : 0;
   }
 }
 
@@ -50,16 +54,18 @@ export function agentAttentionCards(input: Record<string, Object>[], manager: st
     const held = Wire.bool(card, 'delegating') || Wire.bool(envelope, 'delegating');
     const hidden = Wire.bool(card, 'hidden_by_directory') || Wire.bool(envelope, 'hidden_by_directory') ||
       Wire.bool(card, 'muted') || Wire.bool(envelope, 'muted');
+    const createdAt = Wire.text(card, 'created_at');
+    const mirrorOf = Wire.text(card, 'mirror_of');
     const expires = Date.parse(Wire.text(card, 'expires_at'));
     const context = kind === 'question' && Wire.text(card, 'tool_name') === 'ask_user' && !held && !hidden &&
-      !Wire.bool(card, 'private') && !Wire.text(card, 'mirror_of') &&
+      !Wire.bool(card, 'private') && !mirrorOf &&
       (!Number.isFinite(expires) || expires <= 0 || expires > Date.now()) ? Wire.object(card, 'context_view') : undefined;
     const fallback = context ? Wire.text(context, 'fallback') : '';
     if (context && fallback.length <= 4000 && fallback.trim() && Array.from(fallback).length <= 2000) {
       const question = Wire.rows(card, 'questions')[0];
-      result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden, context,
-        question ? Wire.text(question, 'question') : '', Date.parse(Wire.text(card, 'created_at')) || 0));
-    } else result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden));
+      result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden, createdAt, mirrorOf, context,
+        question ? Wire.text(question, 'question') : ''));
+    } else result.push(new AgentAttentionCard(id, machine, session, kind, held, hidden, createdAt, mirrorOf));
   }
   return result;
 }
@@ -104,6 +110,69 @@ export interface AgentAttentionBadgeTally {
   readonly botHomes: number;
 }
 
+let projectNeedsYou: ((input: string) => string) | undefined;
+
+export function bindAgentNeedsYouCore(hook: ((input: string) => string) | undefined): void {
+  projectNeedsYou = hook;
+}
+
+// Bound synchronous bridge work to small snapshots. Never truncate a roster to fit the budget.
+const MAX_BADGE_PROJECTION_RECORDS: number = 200;
+
+// Keep card bodies, question evidence, session titles and transcripts out of the synchronous projection.
+const NEEDS_YOU_FIELDS: string[] = ['state', 'status', 'state_since', 'updated_at', 'folded_under',
+  'folded_under_machine_id', 'assistant', 'hidden_by_directory', 'session_hidden', 'archived', 'quiet', 'hidden_in_agents'];
+
+function needsYouSession(row: ResourceRow): Record<string, Object> {
+  const data = row.readData();
+  const session: Record<string, Object> = { 'machine_id': row.machine, 'session_id': row.session || row.id };
+  for (const key of NEEDS_YOU_FIELDS) {
+    if (data[key] !== undefined) session[key] = data[key];
+  }
+  if (isBotHomeRow(row)) {
+    const bot: Record<string, Object> = { 'home': true };
+    session['bot'] = bot;
+  }
+  return session;
+}
+
+function needsYouCard(card: AgentAttentionCard): Record<string, Object> {
+  const pending: Record<string, Object> = { 'id': card.id, 'machine_id': card.machine, 'session_id': card.session,
+    'kind': card.kind, 'delegating': card.held };
+  if (card.createdAt) pending['created_at'] = card.createdAt;
+  if (card.mirrorOf) pending['mirror_of'] = card.mirrorOf;
+  return pending;
+}
+
+function coreBadge(sessions: ResourceRow[], cards: AgentAttentionCard[], quiet: Set<string>,
+  muted: (row: ResourceRow, space: string) => boolean): AgentAttentionBadgeTally | undefined {
+  const hook = projectNeedsYou;
+  // Never replace a manager's view, even when only part of the roster carries it.
+  if (!hook || sessions.length + cards.length + quiet.size > MAX_BADGE_PROJECTION_RECORDS ||
+    sessions.some((row: ResourceRow): boolean => rowView(row) !== undefined)) return undefined;
+  try {
+    const mutedKeys = sessions.filter((row: ResourceRow): boolean => muted(row, row.badgeFields().space))
+      .map((row: ResourceRow): string => sessionKey(row.machine, row.session || row.id));
+    const mutes: Record<string, Object> = { 'sessions': mutedKeys, 'spaces': new Array<string>(), 'allowed': new Array<string>() };
+    const input: Record<string, Object> = {
+      'sessions': sessions.map(needsYouSession), 'quiet': Array.from(quiet), 'mutes': mutes,
+      'interactions': cards.filter((card: AgentAttentionCard): boolean => !card.hidden).map(needsYouCard)
+    };
+    const result = Wire.parse(hook(JSON.stringify(input)));
+    const count = Wire.number(result, 'badge', -1);
+    const homes = Wire.has(result, 'bot_homes') ? Wire.number(result, 'bot_homes', -1) : 0;
+    const rows = result['rows'], counted = result['badge_rows'];
+    if (Number.isSafeInteger(count) && count >= 0 && count === Wire.number(result, 'header', -1) &&
+      Number.isSafeInteger(homes) && homes >= 0 && homes <= count &&
+      Array.isArray(rows) && Array.isArray(counted) && counted.length === count && rows.length >= count) {
+      return { count: count, botHomes: homes };
+    }
+  } catch (_) {
+    // An incompatible library or rejected snapshot must not be treated as an authoritative zero.
+  }
+  return undefined;
+}
+
 /**
  * The Agents badge: the Needs you rows of one connected Hub and assistant, independent of active list filters. A
  * session counts when its view says so (`Session.view.counted`, else the core's fallback); a card no session stands
@@ -125,6 +194,10 @@ export function waitingAgentBadgeTally(rows: ResourceRow[], todos: ResourceRow[]
     row.kind === 'session' && (!row.group || row.group === group) && (!row.manager || row.manager === manager));
   for (const row of sessions) {
     if (quietTodos.has(row.badgeFields().quietTodo)) quiet.add(sessionKey(row.machine, row.session || row.id));
+  }
+  if (authoritative) {
+    const projected = coreBadge(sessions, cards, quiet, muted);
+    if (projected) return projected;
   }
   const known = authoritative ? cards.filter((card: AgentAttentionCard): boolean => !card.hidden && !!card.session)
     .map((card: AgentAttentionCard): AgentViewCard => {

@@ -345,6 +345,21 @@ pub unsafe extern "C" fn persona_core_project_sort(input: *const u8, length: usi
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }
 
+/// Projects one complete Agents snapshot. Same buffer ownership as `persona_core_project_sort`;
+/// a malformed snapshot returns an empty buffer, not a zero count.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_needs_you(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let projection =
+            json_input(input, length).and_then(|input| persona_core_domain::needs_you::project(&input).ok());
+        projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
 /// Applies one question-answer operation (`persona_core::answer::Input`). Returns the complete `Transition` JSON, or
 /// an empty buffer when the operation is not allowed to produce one (invalid page, out-of-range option). Pure
 /// function, same buffer ownership as `persona_core_project_sort`.

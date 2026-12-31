@@ -3,7 +3,7 @@
 //! `core_config`, `core_create`, `core_dispatch`, `core_flush`, `core_drain` and `core_close` do, with a `Host` that
 //! records every callback. `harmony/tests/core-host/replay.test.mjs` and `transport.test.mjs` are its clients. The
 //! transport command also decodes raw payloads directly with `persona_core::transport`. The state command projects
-//! existing session/hub fixtures through `persona_core::state`. The projection command covers answer/display,
+//! existing session/hub fixtures through `persona_core::state`. The projection command covers Needs You, answer/display,
 //! stream chunks, task indexes and turns. None loads the NAPI library or proves the NAPI glue itself (argument conversion,
 //! thread-safe functions), which only a device build links.
 //!
@@ -381,6 +381,11 @@ fn projection_json(bytes: &[u8]) -> Result<String, String> {
     let kind = object["kind"].as_str().ok_or("projection: kind is not a string")?;
     let input = &object["input"];
     match kind {
+        "needs_you" => {
+            let input = serde_json::from_value(input.clone()).map_err(|_| "needs_you: invalid snapshot")?;
+            let projection = persona_core::needs_you::project(&input).map_err(|e| format!("needs_you: {e}"))?;
+            serde_json::to_string(&projection).map_err(|e| e.to_string())
+        }
         "answer" => {
             let input: persona_core::answer::Input = serde_json::from_value(input.clone())
                 .map_err(|error| format!("answer: input does not decode: {error}"))?;

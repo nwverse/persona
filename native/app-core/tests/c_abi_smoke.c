@@ -4,7 +4,8 @@
 // sort's three iOS-derived held cases (#9033), answer + display_answer (15 + 9 cases), stream_chunks (21), turns (57 static cases with the checked-in current-iOS
 // overlay applied here, never in the core), task_index (5 complete expected objects plus the background receipt), and
 // viewed_images (ordinary post-overlay plus source-derived folded expected objects), and recents (all 11 conversation
-// plus 10 setup complete expected objects, #9654).
+// plus 10 setup complete expected objects, #9654). Needs You compares all 18 canonical Agents snapshots, not the
+// client-specific known differences, including the bot Home Chat subset from the counts sample.
 // The stream_repair replay (22 fence + 19 marker/boundary + 39 table/boundary complete objects) mirrors the Apple
 // Swift assertions and existing JNI-derived boundaries. The separate plain_open_fence replay (#9563) uses #9515's
 // five explicit Apple assertions and 31 source-derived controls. Expectations are independently transcribed from Apple
@@ -1726,6 +1727,74 @@ static void check_viewed_images(const char *fixtures) {
     puts("c-abi: viewed_images ordinary post-overlay and folded complete expected objects; negatives rejected");
 }
 
+/* ---------- Agents Needs You: exact ordered manifest and complete results ---------- */
+
+static void check_needs_you(const char *fixtures) {
+    static const char *const names[] = {
+        "cards_of_one_session_are_one_row",
+        "a_session_waiting_in_its_terminal_is_a_row",
+        "rows_go_oldest_first",
+        "a_card_with_no_session_is_its_own_row",
+        "a_card_makes_its_session_wait_whatever_its_state",
+        "persona_conversations_are_not_agents",
+        "muted_and_quiet_agents_are_rows_but_not_on_the_badge",
+        "other_states_do_not_need_the_user",
+        "a_childs_card_counts_under_its_parent",
+        "a_side_counts_under_its_parent",
+        "a_quiet_tasks_card_is_a_row_but_not_on_the_badge",
+        "a_directory_hidden_card_counts_nowhere",
+        "a_held_card_is_listed_but_counts_nowhere",
+        "a_handed_card_beside_a_held_one_counts",
+        "a_routed_terminal_question_is_held",
+        "a_supervisor_held_card_beside_an_open_one_leaves_the_row",
+        "an_elicitation_makes_its_session_wait",
+        "waiting_bot_home_chat_counts_beside_ordinary_agents",
+    };
+    const size_t count = sizeof(names) / sizeof(names[0]);
+    char path[4096];
+    snprintf(path, sizeof(path), "%s/needs-you/cases.json", fixtures);
+    JValue *doc = load_json(path);
+    JValue *cases = jget(doc, "cases");
+    long version = -1;
+    if (!jint(jget(doc, "version"), &version) || version != 1 || jcount(cases) != count) {
+        fail("needs_you", "manifest", "version or case count differs");
+    }
+    size_t matched = 0;
+    for (size_t i = 0; i < count; i++) {
+        JValue *c = jat(cases, i);
+        const char *name = jstr(jget(c, "name"));
+        if (!name || strcmp(name, names[i]) != 0) {
+            fail("needs_you", names[i], "case name or order differs");
+            continue;
+        }
+        JValue *actual = project_case(persona_core_project_needs_you, jget(c, "input"));
+        JValue *expected = jclone(jget(c, "expected"));
+        /* The optional bot_homes field is pinned by counts/view_samples.json, not by the Agents reader. */
+        if (strcmp(name, "waiting_bot_home_chat_counts_beside_ordinary_agents") == 0) {
+            jset(expected, "bot_homes", jnumber(1));
+        }
+        if (!expected || !actual || !jequal(actual, expected)) {
+            fail("needs_you", name, "complete expected object differs");
+        } else {
+            matched++;
+            if (!jset(expected, "header", jnumber(-1)) || jequal(actual, expected)) {
+                fail("needs_you", name, "wrong header not detected");
+            }
+        }
+        jfree(expected);
+        jfree(actual);
+    }
+    jfree(doc);
+    if (matched != count) fail("needs_you", "manifest", "not every case matched");
+    expect_empty(persona_core_project_needs_you, "needs_you", "missing_fields", "{}");
+    expect_empty(persona_core_project_needs_you, "needs_you", "invalid_json", "not JSON");
+    expect_empty(persona_core_project_needs_you, "needs_you", "blank_session",
+        "{\"sessions\":[{\"machine_id\":\"m\",\"session_id\":\"\"}],\"interactions\":[],"
+        "\"mutes\":{\"sessions\":[],\"spaces\":[],\"allowed\":[]},\"quiet\":[]}");
+    expect_empty(persona_core_project_needs_you, "needs_you", "invalid_utf8", "\xff");
+    printf("c-abi: needs_you %zu/%zu complete objects; checked malformed inputs and wrong headers\n", matched, count);
+}
+
 /* ---------- recents: the same original JSON documents as the ArkTS host replay ---------- */
 
 static void check_recents(const char *fixtures) {
@@ -1845,7 +1914,7 @@ int main(int argc, char **argv) {
         "lines/ios/differences.json", "lines/folds.json", "lines/frozen.json", "lines/layout.json",
         "lines/queued.json", "lines/rebuild.json", "lines/structure.json", "lines/tasks.json",
         "lines/wakes.json", "lines/work.json", "wire-envelope/frames.json",
-        "recents/recent_conversations.json", "recents/recent_setups.json",
+        "needs-you/cases.json", "recents/recent_conversations.json", "recents/recent_setups.json",
     };
     for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); i++) {
         char path[4096];
@@ -1858,6 +1927,7 @@ int main(int argc, char **argv) {
         jfree(doc);
     }
     check_sort(argv[1]);
+    check_needs_you(argv[1]);
     check_stream(argv[1]);
     check_stream_repair();
     check_plain_open_fence();
@@ -1874,6 +1944,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

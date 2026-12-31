@@ -14,6 +14,7 @@ export interface PersonaCoreNative {
   coreConfig(): Uint8Array;
   coreProjectSort(input: string): string;
   coreProjectAgentViews(input: string): string;
+  coreProjectNeedsYou(input: string): string;
   coreProjectAnswer(input: string): string;
   coreDisplayAnswer(label: string): string;
   coreProjectStreamChunks(input: string): string;

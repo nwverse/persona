@@ -67,6 +67,9 @@ PersonaCoreBytes persona_core_transport_frame(const uint8_t *input, size_t lengt
 // core handle, and an empty buffer on any decode, projection or encode failure. The caller frees every returned
 // buffer with persona_core_bytes_free, including an empty one.
 
+// Projects one complete Agents snapshot (needs_you::Input) into ordered rows, badge_rows, badge and header.
+// bot_homes is the counted Home Chat subset and is omitted when zero.
+PersonaCoreBytes persona_core_project_needs_you(const uint8_t *input, size_t length);
 // Applies one question-answer operation (answer::Input) and returns the complete Transition JSON. An operation that
 // cannot produce a transition (invalid page, out-of-range option) returns an empty buffer.
 PersonaCoreBytes persona_core_project_answer(const uint8_t *input, size_t length);
