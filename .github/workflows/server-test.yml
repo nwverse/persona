@@ -194,14 +194,33 @@ jobs:
       - name: Cache standalone extension dependencies for offline tests
         if: matrix.shard == 'build-archguard'
         run: bash scripts/ci/cache-extension-deps.sh
-      # scripts/ci/n1_compat.py needs the previous stable release's commit, and the checkout above has no tags. Two tags,
-      # because it skips one that points at HEAD.
+      # scripts/ci/n1_compat.py needs the previous stable release's commit, and the checkout above has no tags.
+      # Resolve the newest stable vX.Y.Z tag whose commit is not HEAD from ls-remote and fetch only that single tag
+      # (instead of fetching two full shallow snapshots unconditionally).
       - name: Fetch the latest stable release tags for the N-1 check
         if: matrix.shard == 'build-n1'
         shell: bash
         run: |
-          git ls-remote --tags --refs --sort=-v:refname origin 'v*' |
-            awk -F/ '$3 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && ++n <= 2 { print "refs/tags/" $3 ":refs/tags/" $3 }' |
+          head_sha=$(git rev-parse HEAD)
+          git ls-remote --tags --sort=-v:refname origin 'v*' |
+            awk -v head="$head_sha" '
+              {
+                sha = $1; ref = $2
+                peeled = (sub(/\^\{\}$/, "", ref))
+                sub(/^refs\/tags\//, "", ref)
+                if (ref !~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) next
+                if (!(ref in seen)) { seen[ref] = 1; order[++m] = ref }
+                if (peeled || !(ref in commit)) commit[ref] = sha
+              }
+              END {
+                for (i = 1; i <= m; i++) {
+                  ref = order[i]
+                  if (commit[ref] != head) {
+                    print "refs/tags/" ref ":refs/tags/" ref
+                    exit
+                  }
+                }
+              }' |
             git fetch --no-tags --depth=1 --stdin origin
       - name: Server checks
         id: server-checks

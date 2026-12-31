@@ -51,6 +51,8 @@ class RuntimesParallelTests(unittest.TestCase):
         (agy_test_dir / "big.test.js").write_text("// line\n" * 100, encoding="utf-8")
         (agy_test_dir / "med1.test.js").write_text("// line\n" * 60, encoding="utf-8")
         (agy_test_dir / "med2.test.js").write_text("// line\n" * 45, encoding="utf-8")
+        (agy_test_dir / "med3.test.js").write_text("// line\n" * 30, encoding="utf-8")
+        (agy_test_dir / "med4.test.js").write_text("// line\n" * 20, encoding="utf-8")
         (agy_test_dir / "small.test.js").write_text("// line\n" * 10, encoding="utf-8")
 
         fail_list = " ".join(fail_pkgs)
@@ -192,8 +194,9 @@ exec {real_node!r} "$@"
 """,
             )
             env["CI_RUNTIMES_TEST_CONCURRENCY"] = "3"
+            agy_shards = tuple(f"antigravity-{i}" for i in range(1, 7))
             seen_agy_files = []
-            for shard in ("antigravity-1", "antigravity-2", "antigravity-3", "opencode-1", "opencode-2", "sdk-and-integrations"):
+            for shard in (*agy_shards, "opencode-1", "opencode-2", "sdk-and-integrations"):
                 (tmp / "calls.log").write_text("", encoding="utf-8")
                 proc = subprocess.run(
                     [host_bash.bash(), str(tmp / "scripts/ci/runtimes.sh"), shard],
@@ -205,7 +208,7 @@ exec {real_node!r} "$@"
                 )
                 self.assertEqual(proc.returncode, 0, f"shard={shard}\n{proc.stdout}\n{proc.stderr}")
                 calls = (tmp / "calls.log").read_text().splitlines()
-                if shard in ("antigravity-1", "antigravity-2", "antigravity-3"):
+                if shard in agy_shards:
                     self.assertIn("antigravity:run check:build", calls)
                     self.assertNotIn("ts:ci --no-audit --no-fund", calls)
                     test_calls = [c for c in calls if c.startswith("node-test:antigravity:")]
@@ -229,6 +232,8 @@ exec {real_node!r} "$@"
                 "test/big.test.js",
                 "test/med1.test.js",
                 "test/med2.test.js",
+                "test/med3.test.js",
+                "test/med4.test.js",
                 "test/small.test.js",
             ]
             self.assertEqual(sorted(seen_agy_files), expected_agy)
@@ -239,11 +244,19 @@ exec {real_node!r} "$@"
             tmp = Path(tmp_str)
             hook = ROOT / "scripts/ci/node-test-shard-hook.mjs"
             target = tmp / "queue-handoff.test.js"
+            second = tmp / "stream.test.js"
             other = tmp / "other.test.js"
             target.write_text(
                 "import { test } from 'node:test'\n"
                 "for (const i of [1, 2, 3, 4, 5, 6, 7]) {\n"
                 "  test(`qh-${i}`, () => { console.log(`RAN_QH_${i}`) })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            second.write_text(
+                "import { test } from 'node:test'\n"
+                "for (const i of [1, 2, 3, 4, 5]) {\n"
+                "  test(`st-${i}`, () => { console.log(`RAN_ST_${i}`) })\n"
                 "}\n",
                 encoding="utf-8",
             )
@@ -253,14 +266,15 @@ exec {real_node!r} "$@"
                 encoding="utf-8",
             )
             seen = []
+            seen_second = []
             for idx in (1, 2, 3):
                 env = dict(
                     os.environ,
-                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js",
+                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js,stream.test.js",
                     PERSONA_NODE_TEST_SPLIT_SHARD=f"{idx}/3",
                 )
                 proc = subprocess.run(
-                    ["node", "--import", str(hook), "--test", str(target), str(other)],
+                    ["node", "--import", str(hook), "--test", str(target), str(second), str(other)],
                     cwd=tmp,
                     env=env,
                     capture_output=True,
@@ -275,10 +289,19 @@ exec {real_node!r} "$@"
                     for line in proc.stdout.splitlines()
                     if line.lstrip("# ").strip().startswith("RAN_QH_")
                 ]
+                second_ran = [
+                    line.lstrip("# ").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.lstrip("# ").strip().startswith("RAN_ST_")
+                ]
                 self.assertTrue(shard_ran, proc.stdout)
+                self.assertTrue(second_ran, proc.stdout)
                 seen.extend(shard_ran)
+                seen_second.extend(second_ran)
             self.assertEqual(sorted(seen), [f"RAN_QH_{i}" for i in range(1, 8)])
             self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(sorted(seen_second), [f"RAN_ST_{i}" for i in range(1, 6)])
+            self.assertEqual(len(seen_second), len(set(seen_second)))
 
     def test_opencode_contract_rejects_unknown_version_and_invalid_shard(self):
         script = ROOT / "scripts/ci/opencode-contract.mjs"
@@ -645,7 +668,7 @@ class ServerBuildSubLanesTests(unittest.TestCase):
             self.assertEqual(restore["with"]["path"], "web/node_modules/typescript")
             self.assertIn("web-typescript-only-v1-", restore["with"]["key"])
         ui_job = wf["jobs"]["ui-governance-ts"]
-        self.assertEqual(ui_job["runs-on"], "persona-linux-heavy")
+        self.assertEqual(ui_job["runs-on"], "persona-linux-fast")
         run_step = next(s for s in ui_job["steps"] if s.get("name") == "Run TS-gated UI governance suites with zero skips")
         script = run_step["run"]
         self.assertIn("concurrent.futures.ThreadPoolExecutor", script)

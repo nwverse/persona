@@ -2,9 +2,13 @@ import { withoutInputFields } from './command-input.js'
 // Shared runtime history pagination (docs/integrations/runtimes.md "History").
 import{RpcError}from"./wire.js";
 export const HISTORY_LIMIT=200,HISTORY_MAX=500;
+const GO_ZERO_MS = Date.parse('0001-01-01T00:00:00Z');
 export function historyAt(row) {
   for (const value of [row?.active_at, row?.updated_at, row?.started_at]) {
     const timestamp = Date.parse(value);
+    // Match historywire.Row.At: skip Go's zero time, but keep nonzero nanoseconds
+    // that Date.parse truncates to the same millisecond.
+    if (timestamp === GO_ZERO_MS && !/\.\d{0,8}[1-9]/.test(value)) continue;
     if (Number.isFinite(timestamp)) return timestamp;
   }
   return NaN;

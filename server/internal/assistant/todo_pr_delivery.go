@@ -118,8 +118,9 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		if err != nil && valid && s.todoHasDeliveryAgent(t, e.Transport().Machine(), e.Transport().Session()) {
 			return prRouteAnswer{}, err
 		}
-		if valid && d.NodeQueue {
-			if c, ok := s.session(ctx, e.Transport().Machine(), e.Transport().Session()); ok && c.Status == proto.StatusWorking {
+		if d.NodeQueue && (valid || taskOpen(t) && s.todoHasDeliveryAgent(t, e.Transport().Machine(), e.Transport().Session())) {
+			c, ok := s.session(ctx, e.Transport().Machine(), e.Transport().Session())
+			if ok && (c.Status == proto.StatusWorking || !valid && (c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || c.Status == proto.StatusOffline)) || !valid && !ok {
 				return prRouteAnswer{}, nil // a node-owned input may still be behind its current turn
 			}
 		}

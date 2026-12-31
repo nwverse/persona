@@ -301,21 +301,23 @@ func AgentRowDone(stopped func(proto.Session) bool, forHandoff bool) func(proto.
 // confirms it lists none of their names (nodeUnlisted, asked only then, for each of SessionNames until one is listed or
 // unknown): such rows are the hub archive's alone, appended after the node's own (archivedSessions), so the node's
 // authoritative absence may settle the link (#12475). A node that lists the conversation under another of its names
-// (a primary id whose newer aliases dropped id) keeps it listed. The unlisted row it then returns carries every one of
-// those names as aliases, so the stop holds them all (HeldNames).
+// (a primary id whose newer aliases dropped id) keeps it listed. Whatever a handoff answers for a row the list has, the
+// row carries every one of those names as aliases, including names only another matching row knows, so the stop
+// checks and holds them all (HeldNames, StopHeld).
 func HandoffPresenceRow(list []proto.Session, id string, stopped func(proto.Session) bool, forHandoff bool, nodeUnlisted func(name string) bool) (row proto.Session, done, listed bool) {
 	row, done, listed = StopPresenceRowBy(list, id, AgentRowDone(stopped, forHandoff))
-	if !forHandoff || done || !listed {
-		return row, done, listed
-	}
-	if _, cachedDone, _ := StopPresenceRowBy(list, id, AgentRowDone(stopped, false)); !cachedDone {
+	if !forHandoff || !listed {
 		return row, done, listed
 	}
 	names := SortedSessionNames(list, id)
-	if slices.ContainsFunc(names, func(n string) bool { return !nodeUnlisted(n) }) {
+	row.SetAliases(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == row.SessionID }))
+	if done {
 		return row, done, listed
 	}
-	row.SetAliases(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == row.SessionID }))
+	if _, cachedDone, _ := StopPresenceRowBy(list, id, AgentRowDone(stopped, false)); !cachedDone ||
+		slices.ContainsFunc(names, func(n string) bool { return !nodeUnlisted(n) }) {
+		return row, done, listed
+	}
 	return row, false, false
 }
 

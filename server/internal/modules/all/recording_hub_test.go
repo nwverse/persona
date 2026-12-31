@@ -4,7 +4,13 @@ package all
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math"
@@ -165,9 +171,56 @@ func newRecordingHub(t *testing.T) *recordingHub {
 	if err := store.PutSetting(t.Context(), settings.ProfileKey, assistant.Settings{MachineID: "m1", Main: "main"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutSetting(t.Context(), "extension_sandbox", map[string]any{"on": map[string]bool{"openai-speech": false}}); err != nil {
+	if err := store.PutSetting(t.Context(), "extension_sandbox", map[string]any{"on": map[string]bool{"openai-speech": false, "recording": false}}); err != nil {
 		t.Fatal(err)
 	}
+	rawRec, err := os.ReadFile("../../../../extensions/recording/persona-extension.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recManifest map[string]any
+	if err := json.Unmarshal(rawRec, &recManifest); err != nil {
+		t.Fatal(err)
+	}
+	recManifest["runtime"].(map[string]any)["command"] = "bin/recording"
+	delete(recManifest, "icon")
+	rawRec, err = json.Marshal(recManifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recBin := standaloneRecordingBinary(t)
+	recPkg := tarball(t, map[string]string{
+		extension.ManifestFile: string(rawRec),
+		"bin/recording":        fmt.Sprintf("#!/bin/sh\nexec '%s' \"$@\"\n", recBin),
+	})
+	recFiles := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(recPkg) }))
+	t.Cleanup(recFiles.Close)
+	caFile := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: recFiles.Certificate().Raw}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	official := extension.Official
+	t.Cleanup(func() { extension.Official = official })
+	extension.Official = extension.OfficialMarket{Spec: "github:example/plugins", SigningKey: "ed25519:" + base64.StdEncoding.EncodeToString(pub)}
+	sum := sha256.Sum256(recPkg)
+	index, err := json.Marshal(map[string]any{"market_version": 1, "name": "Official", "extensions": []any{map[string]any{
+		"manifest": json.RawMessage(rawRec), "packages": []any{map[string]any{
+			"url": recFiles.URL + "/recording.tar.gz", "sha256": hex.EncodeToString(sum[:]), "size": len(recPkg)}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := json.Marshal(map[string]any{"payload": string(index), "signatures": []map[string]string{{
+		"alg": "ed25519", "key_id": extension.KeyID(pub), "sig": base64.StdEncoding.EncodeToString(ed25519.Sign(priv, index))}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAt := time.Now()
+	store.markets["official"] = extension.MarketRecord{ID: "official", Spec: extension.Official.Spec, Index: signed, FetchedAt: &readAt, SigningKey: extension.Official.SigningKey}
+
 	computer := &roomComputer{sent: make(chan map[string]any, 64)}
 	svc := assistant.New(assistant.Options{Hub: computer, Store: func() assistant.Store { return store },
 		KB: &knowledge.Options{Dir: h.kb}, Modules: []modapi.Module{}, Logf: logf})
@@ -177,8 +230,10 @@ func newRecordingHub(t *testing.T) *recordingHub {
 			off = append(off, program.Module)
 		}
 	}
+	cfg := &extmgr.Config{Listen: ":18660", Token: "test"}
+	cfg.ExtensionMarket.CAFile = caFile
 	opts := extmgr.Options{
-		Dir: filepath.Join(dir, "m"), Store: store, Config: &extmgr.Config{Listen: ":18660", Token: "test"}, Modules: moduleswitch.Off(off...),
+		Dir: filepath.Join(dir, "m"), Store: store, Config: cfg, Modules: moduleswitch.Off(off...),
 		Lang: func() i18n.Lang { return i18n.En }, Logf: logf,
 		RecordingBridge:  svc.RecordingBridge,
 		RecordingCapture: func() any { return svc.RecordingCapture() },
@@ -211,6 +266,10 @@ func newRecordingHub(t *testing.T) *recordingHub {
 		manager.ServeHTTP(w, r)
 	}))
 	t.Cleanup(h.srv.Close)
+
+	recPV := h.ok("POST", "/api/v1/extensions/-/catalog/preview", `{"market":"official","extension":"recording"}`)
+	h.ok("POST", "/api/v1/extensions/-/install", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, recPV["preview_id"], recPV["permissions_digest"]))
+	h.eventually("the standalone recording extension", h.recordingReady)
 
 	pv := h.ok("POST", "/api/v1/extensions/-/preview", fmt.Sprintf(`{"source":"dir:%s"}`, recordingSpeechPackage(t)))
 	h.ok("POST", "/api/v1/extensions/-/install", fmt.Sprintf(`{"preview_id":%q,"permissions_digest":%q}`, pv["preview_id"], pv["permissions_digest"]))

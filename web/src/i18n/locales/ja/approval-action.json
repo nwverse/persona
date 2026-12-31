@@ -56,5 +56,9 @@
   "message_preview_truncated_meta": "プレビューは切り詰められました（{reason}）。全文は {original} 文字です。",
   "message_preview_truncated_meta_unknown_length": "プレビューは切り詰められました（{reason}）。全文の文字数は不明です。",
   "message_preview_truncated_editable": "編集後の本文が送信されます。",
+  "message_preview_truncated_reason_transport_cap": "メッセージの長さ制限を超過",
+  "message_preview_truncated_reason_preview_cap": "プレビューの長さ制限を超過",
+  "message_preview_truncated_reason_summary_cap": "要約の長さ制限を超過",
+  "message_preview_truncated_reason_card_cap": "カードの長さ制限を超過",
   "message_preview_truncated_reason_unknown": "文字数制限"
 }
