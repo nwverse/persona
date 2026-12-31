@@ -587,23 +587,14 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 				c.logf("fast_wrong_lineage_blocked")
 				continue
 			}
-			if lineage.TargetID != "" || lineage.NewID != "" {
-				e.Evidence = lineage.Evidence
-				e.Claims = nil
-				if lineage.TargetID != "" {
-					e.ID = lineage.TargetID
-				} else {
-					e.ID = lineage.NewID
-					entry.SetOwnerRelease(e, lineage.ReleaseAt, lineage.ReleaseDay)
-				}
-			}
+			newID, _ := lineage.Apply(e)
 			isPending := fastEntryIsVerifiedRequirement(stageSt.S, u.Ref, day, e)
 			if isPending {
 				entry.SetFastHot(e, day)
 				run.Counts["fast_pending_marked"]++
 			}
 			claimObs := stageC.fastObsSink[id]
-			if lineage.TargetID != "" || lineage.NewID != "" {
+			if newID != "" {
 				claimObs = nil
 			}
 			deltaBatch = append(deltaBatch, store.LiveDeltaEvent{

@@ -408,16 +408,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if lineageDecision.Blocked {
 		return ""
 	}
-	fresh := lineageDecision.NewID != ""
-	if lineageDecision.TargetID != "" || fresh {
-		e.Evidence = lineageDecision.Evidence
-		e.Claims = nil
-		if lineageDecision.TargetID != "" {
-			id = lineageDecision.TargetID
-		} else {
-			id = lineageDecision.NewID
-		}
-		e.ID = id
+	newID, fresh := lineageDecision.Apply(e)
+	if newID != "" {
+		id = newID
 	}
 	now := opts.stampOverride
 	if now == "" {
@@ -501,7 +494,6 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	if fresh {
 		e.First, e.Last, e.Count = "", "", 0
-		entry.SetOwnerRelease(e, lineageDecision.ReleaseAt, lineageDecision.ReleaseDay)
 		if day != "" && entry.KindOf(e) == entry.KindRules {
 			entry.SetFastHot(e, day)
 		}

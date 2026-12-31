@@ -127,27 +127,24 @@ func (c *Curator) EffectiveState(base *store.State) (*store.State, []entry.Linea
 	return c.St.LiveDelta().OverlayState(base)
 }
 
-func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTombstone {
-	tombstones := slices.Clone(c.St.S.WrongLineages)
-	if includePending {
-		if snap := c.St.LiveDelta().Snapshot(); snap != nil {
-			tombstones = append(tombstones, snap.ActiveTombstones...)
-		}
+func (c *Curator) wrongLineageState(includePending bool) *store.State {
+	if !includePending {
+		return c.St.S
 	}
-	return tombstones
+	st, _, _ := c.EffectiveState(c.St.S)
+	return st
+}
+
+func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTombstone {
+	return c.wrongLineageState(includePending).WrongLineages
 }
 
 func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
 	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(includePending))
 }
 
-// wrongLineageDecision checks persisted and pending corrections for writes.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {
-	st := c.St.S
-	if includePending {
-		st, _, _ = c.EffectiveState(st)
-	}
-	return store.CheckOwnerRestatement(st, e, id, c.now(), c.loc())
+	return store.CheckOwnerRestatement(c.wrongLineageState(includePending), e, id, c.now(), c.loc())
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {

@@ -973,22 +973,16 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 				removed = append(removed, out.ClearWrongLineages(spec)...)
 			}
 			for id, e := range out.Entries {
-				if e != nil && len(MatchingTombstones(e, id, removed)) > 0 &&
-					!IsCurrentLineageBlocked(e, id, out.WrongLineages) {
-					if r := out.LiveRestatement(e, id); r != nil {
-						mutableEntry(id).MergedInto = r.ID
-					} else {
-						mutableEntry(id).RestoreWrong(verdict)
-					}
+				if e != nil && IsEntrySuppressedByTombstones(e, id, removed) &&
+					!IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
+					mutableEntry(id).RestoreWrong(verdict)
 				}
 			}
 			restoreEntry := func(id string) {
 				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
-					if len(MatchingTombstones(e, id, out.WrongLineages)) == 0 {
-						if out.LiveRestatement(e, id) == nil {
-							e.RestoreWrong(verdict)
-						}
+					if !IsEntrySuppressedByTombstones(e, id, out.WrongLineages) {
+						e.RestoreWrong(verdict)
 					}
 					e.Updated = ev.At
 				}
