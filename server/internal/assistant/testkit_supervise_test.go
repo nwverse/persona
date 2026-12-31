@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -836,7 +837,7 @@ func newBackgroundServiceOn(t *testing.T, st Store) (*Service, *fakeHub, Todo) {
 // tellLegacyBackground delivers a real pre-#5732 signal to an existing background conversation, granting its closeout permission for that task. Tests of legacy model, decision and review behavior use this rather than bypassing the gate.
 func tellLegacyBackground(t *testing.T, s *Service, f *fakeHub, todoID, background string) {
 	t.Helper()
-	s.signal(superviseSignal{Todo: todoID, Kind: sigInterrupted, Key: "legacy-notice", To: background, At: time.Now()})
+	s.signal(supervisequeue.Signal{Todo: todoID, Kind: supervisequeue.SigInterrupted, Key: "legacy-notice", To: background, At: time.Now()})
 	waitFor(t, "the legacy background notification", func() bool { return strings.Contains(strings.Join(f.noticesTo(background), "\n"), todoID) })
 	// Visibility precedes deliverDigest's grant defer. Use the production read barrier before inspecting or restarting.
 	failSupervisionIf(t, !s.legacyBackgroundNotice(context.Background(), background, todoID), "the visible legacy notice did not publish its closeout grant")
@@ -1052,16 +1053,16 @@ func (st *logicalHistoryMemStore) MarkConversationSegmentDispatched(_ context.Co
 // relayWriteWatch records each durable relay state so a test can stop at any write and check that the review survives.
 type relayWriteWatch struct {
 	Store
-	writes []relayState
+	writes []savedRelay
 }
 
 func (s *relayWriteWatch) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey {
+	if key == relayStateKey {
 		raw, err := json.Marshal(v)
 		if err != nil {
 			return err
 		}
-		var state relayState
+		var state savedRelay
 		if err := json.Unmarshal(raw, &state); err != nil {
 			return err
 		}
@@ -1161,6 +1162,18 @@ func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub,
 }
 
 // Mutex waits are not durably blocking in testing/synctest. Observe the exact mutex in the goroutine stack instead of guessing when it has joined the queue; the address distinguishes restore's relay-lock wait from its later book wait.
+// waitForLedgerLock waits until method, called on the service, waits for the lock of the relay ledger.
+func waitForLedgerLock(t *testing.T, method string) {
+	t.Helper()
+	waitFor(t, method+" waiting for the relay ledger", func() bool {
+		return slices.ContainsFunc(goroutineStacks(), func(stack string) bool {
+			lock := strings.LastIndex(stack, "sync.(*Mutex).Lock(")
+			return lock > 0 && strings.Contains(stack, "[sync.Mutex.Lock]") && strings.Contains(stack, "(*Service)."+method+"(") &&
+				strings.Contains(strings.SplitN(stack[lock:], "\n", 4)[2], "conversation/relay.")
+		})
+	})
+}
+
 func waitForSuperviseMutex(t *testing.T, method string, mu *sync.Mutex) {
 	t.Helper()
 	lock := fmt.Sprintf("lockSlow(%p)", mu)
@@ -1265,11 +1278,11 @@ func receive(b *inboxBook, it *record.InboxItem, last, preview string, count int
 }
 
 // pendingInbox is the inbox signal waiting for task todo, if any.
-func pendingInbox(s *Service, todo string) (superviseSignal, bool) {
+func pendingInbox(s *Service, todo string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[todo+"|"+sigInbox]
+	g, ok := b.pending[todo+"|"+supervisequeue.SigInbox]
 	return g, ok
 }
 
@@ -1559,12 +1572,12 @@ func (e *todoEventEnv) seedParkUntil(id string, until time.Time) {
 }
 
 // storedSupervisePending reads the durable outbox without depending on its in-memory representation.
-func storedSupervisePending(t *testing.T, s *Service) map[string]superviseSignal {
+func storedSupervisePending(t *testing.T, s *Service) map[string]supervisequeue.Signal {
 	t.Helper()
 	var state struct {
-		Pending map[string]superviseSignal `json:"supervise_pending"`
+		Pending map[string]supervisequeue.Signal `json:"supervise_pending"`
 	}
-	requireSupervisionOK(t, supervisionEditError(s.store().Setting(context.Background(), relayKey, &state)))
+	requireSupervisionOK(t, supervisionEditError(s.store().Setting(context.Background(), relayStateKey, &state)))
 	return state.Pending
 }
 
@@ -1587,13 +1600,11 @@ func simulateSupervisionRestart(t *testing.T, s *Service) {
 	b.dedupMu.Unlock()
 	b.pendingLoadMu.Unlock()
 	b.digestMu.Unlock()
-	s.relays.mu.Lock()
-	s.relays.loaded = false
-	s.relays.mu.Unlock()
+	rereadRelay(s)
 }
 
 // markLeaderTurnSignalled puts a terminated turn and its untold signal on the real turn ledger.
-func markLeaderTurnSignalled(t *testing.T, s *Service, g superviseSignal) {
+func markLeaderTurnSignalled(t *testing.T, s *Service, g supervisequeue.Signal) {
 	t.Helper()
 	last := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusIdle, UpdatedAt: time.Now().UTC()}
 	if _, again := s.tasks.turns.Take(context.Background(), g.Todo, nil, last, nil, turns.TurnClose{Key: "turn-" + g.Key}, true, time.Now().Add(-time.Hour), turns.Done, "", "", nil); again {
@@ -1610,16 +1621,16 @@ func queuedDigestFixture(t *testing.T, titles ...string) (*Service, *fakeHub, []
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 	var tasks []Todo
-	var signals []superviseSignal
+	var signals []supervisequeue.Signal
 	for _, title := range titles {
 		task, err := s.createTodo(context.Background(), title, "Check the example", "conv1", "")
 		requireSupervisionOK(t, err)
 		s.superviseTodo(context.Background(), task.ID, "conv1", []string{"Verified"}, 0)
 		tasks = append(tasks, task)
-		signals = append(signals, superviseSignal{Todo: task.ID, Kind: sigInterrupted, Key: "interrupted", Detail: "Capacity unavailable"}, superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "unjudged", Detail: "Needs review"})
+		signals = append(signals, supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigInterrupted, Key: "interrupted", Detail: "Capacity unavailable"}, supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "unjudged", Detail: "Needs review"})
 	}
 	failSupervisionIf(t, !s.deliverDigest(context.Background(), s.settings(context.Background()), "conv1", signals, "", time.Now(), time.Time{}), "digest not queued")
-	failSupervisionIf(t, s.queuedFor("conv1") != 1, "expected one digest")
+	failSupervisionIf(t, s.relays.QueueCount("conv1") != 1, "expected one digest")
 	waitFor(t, "the backfill's read of the to-dos", s.spaceBackfillScanIdle)
 	return s, f, tasks
 }
@@ -1829,10 +1840,10 @@ func (m *memRepoStore) SetTodoRepositoryLinks(_ context.Context, id, repoID stri
 }
 
 // backgroundSignals are the signals an existing background conversation can receive for explicitly addressed legacy notices. Without that explicit legacy target, all of them stay with main for new assistant-dispatched work (#5732).
-var backgroundSignals = []string{supervisequeue.SigReview, sigReviewNudge, sigIdle, supervisequeue.SigUnjudged, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigAllStopped, sigInterrupted,
-	sigPRConflict, sigDraftPR, sigPRMerged, sigReport, sigOrphaned, sigRecovered, sigAsk, sigDecide, sigDecisionReply, sigRecheck, sigUndecidable, sigDeliveryHold, sigCardlessWait,
-	sigOwnerCannot, sigParkedDue, sigParkedSummary, sigParkDecided, sigInbox, sigNeedsUserExternalInfo, sigOwnerPresent, sigOverdue, sigCheck,
-	sigStuck, sigStuckEscalated}
+var backgroundSignals = []string{supervisequeue.SigReview, supervisequeue.SigReviewNudge, supervisequeue.SigIdle, supervisequeue.SigUnjudged, supervisequeue.SigNeedsYou, supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigTimedOut, supervisequeue.SigAllStopped, supervisequeue.SigInterrupted,
+	supervisequeue.SigPRConflict, supervisequeue.SigDraftPR, supervisequeue.SigPRMerged, supervisequeue.SigReport, supervisequeue.SigOrphaned, supervisequeue.SigRecovered, supervisequeue.SigAsk, supervisequeue.SigDecide, supervisequeue.SigDecisionReply, supervisequeue.SigRecheck, supervisequeue.SigUndecidable, supervisequeue.SigDeliveryHold, supervisequeue.SigCardlessWait,
+	supervisequeue.SigOwnerCannot, supervisequeue.SigParkedDue, supervisequeue.SigParkedSummary, supervisequeue.SigParkDecided, supervisequeue.SigInbox, supervisequeue.SigNeedsUserExternalInfo, supervisequeue.SigOwnerPresent, supervisequeue.SigOverdue, supervisequeue.SigCheck,
+	supervisequeue.SigStuck, supervisequeue.SigStuckEscalated}
 
 // assistantSendsTo are the assistant.send params that went to conversation id, in order.
 func assistantSendsTo(f *fakeHub, id string) []map[string]any {
@@ -1878,7 +1889,7 @@ func withBackgroundBG1(t *testing.T, s *Service, f *fakeHub) string {
 	return "bg1"
 }
 
-func reviewSignal(s *Service, id string) (superviseSignal, bool) {
+func reviewSignal(s *Service, id string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -2082,7 +2093,7 @@ type blockingRelayStore struct {
 }
 
 func (b *blockingRelayStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == relayKey {
+	if key == relayStateKey {
 		b.mu.Lock()
 		block := b.block
 		b.mu.Unlock()
@@ -2098,12 +2109,16 @@ func (b *blockingRelayStore) Setting(ctx context.Context, key string, out any) (
 	return b.memStore.Setting(ctx, key, out)
 }
 
-// laterFor is what is kept for conversation id (relay_later.go).
-func laterFor(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return slices.Clone(b.st.Later[id])
+// carriedText is what would go in front of the next message to conversation id, and a done that settles it.
+func carriedText(s *Service, id string) (string, func(taken bool)) {
+	carry, done, _ := s.relays.FreezeForSend(context.Background(), id, "", time.UTC, answerLanguage(s.hello(context.Background()).Locale))
+	return carry.Text, done
+}
+
+// laterFor is what is kept for conversation id.
+func laterFor(s *Service, id string) []relay.Message {
+	carry, _, _ := s.relays.FreezeForSend(context.Background(), id, "", time.UTC, "")
+	return carry.Items
 }
 
 // toldResolved reports whether the assistant told the hub that card id is over (EventFleetResolved).
@@ -2163,7 +2178,7 @@ func stopOnOwner(t *testing.T, s *Service, f *fakeHub, todoID string) {
 }
 
 // wakeRound has explicitly addressed legacy signals gs go out now, as the digest's timer would. New task signals still default to main (#5732); these fixtures name the already configured background conversation to exercise old notices.
-func wakeRound(s *Service, gs ...superviseSignal) {
+func wakeRound(s *Service, gs ...supervisequeue.Signal) {
 	b := &s.supervise
 	legacy := s.settings(context.Background()).BackgroundSupervisor
 	b.mu.Lock()
@@ -2175,12 +2190,12 @@ func wakeRound(s *Service, gs ...superviseSignal) {
 		if g.To == "" {
 			g.To = legacy
 		}
-		b.pending[g.id()] = g
+		b.pending[g.ID()] = g
 		// These fixtures bypass signal, so establish the durable outbox entry that sendDigest requires before delivery.
-		s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
+		keepPending(s, g)
 	}
 	for id, g := range b.pending {
-		g.hold = superviseSignal{}.hold // the round is due: past any put-back's hold too
+		g.RetryHold = supervisequeue.Signal{}.RetryHold // the round is due: past any put-back's hold too
 		b.pending[id] = g
 	}
 	b.last = time.Time{}
@@ -2194,7 +2209,7 @@ func ownerAppHeaders(r *http.Request) {
 }
 
 // pendingSuperviseSignal reads one pending supervision signal by its "todoID|kind" key. Shared with the untagged supervisor_follow_up_test.go and the supervise cluster tests; kept in this untagged testkit so every shard build resolves it (TestAssistantShardRefs).
-func pendingSuperviseSignal(s *Service, todoID, kind string) (superviseSignal, bool) {
+func pendingSuperviseSignal(s *Service, todoID, kind string) (supervisequeue.Signal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	return supervisequeue.FindPendingSlot(s.supervise.pending, todoID+"|"+kind)

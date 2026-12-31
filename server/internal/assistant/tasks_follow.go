@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"time"
@@ -458,7 +459,7 @@ func (s *Service) taskSettleDelay(ctx context.Context, machine, sid string) time
 // shorten DoneDelayMS after an explicit report_to_supervisor(done):
 //   - active (unreleased, undismissed) bound agent on an open, non-cancelled, supervised task;
 //   - not a spawned subagent while a primary agent is still active (#20686);
-//   - live, current-round upReportDone from this exact agent (not cleared by a new turn, not
+//   - live, current-round supervisequeue.UpReportDone from this exact agent (not cleared by a new turn, not
 //     predating task creation, supervision updates, reopen, or the current work stretch, not
 //     already receipted for the stretch, and not parked in structured TaskPhaseWaiting);
 //   - stopped, non-starting session with no pending interactions, no queued/undelivered input,
@@ -478,7 +479,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 		return false
 	}
 	if t.Supervision == nil || t.Supervision.Supervisor == "" ||
-		t.Supervision.Progress == nil || t.Supervision.Progress.Kind != upReportDone {
+		t.Supervision.Progress == nil || t.Supervision.Progress.Kind != supervisequeue.UpReportDone {
 		return false
 	}
 	if s.isSpawnedSubagentWithActivePrimary(t, canon, sid) {
@@ -545,7 +546,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 		return false
 	}
 	for _, a := range agents {
-		if a.Starting || proto.HasQueuedInput(a) || a.QueuedRelayed > 0 || s.queuedFor(a.SessionID) > 0 ||
+		if a.Starting || proto.HasQueuedInput(a) || a.QueuedRelayed > 0 || s.relays.QueueCount(a.SessionID) > 0 ||
 			logicalrow.HasPendingInput(&a) ||
 			limitwait.LimitTakenUp(a, now) || models.TransientRateLimited(a) {
 			return false
@@ -556,7 +557,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 
 func (s *Service) sessionReadyForFastDoneSettle(c proto.Session, reportAt, now time.Time) bool {
 	text, _ := fleetstate.TurnError(c)
-	return taskapp.FastDoneSessionReady(c, now, logicalrow.HasPendingInput(&c), s.queuedFor(c.SessionID) > 0,
+	return taskapp.FastDoneSessionReady(c, now, logicalrow.HasPendingInput(&c), s.relays.QueueCount(c.SessionID) > 0,
 		text != "", models.TransientRateLimited(c), limitwait.LimitTakenUp(c, now)) &&
 		todobook.TaskAgentSettledReported(c, true, reportAt, false)
 }
@@ -665,7 +666,7 @@ func (s *Service) settleTurn(ctx context.Context, machine, sid, unheard string) 
 }
 
 func taskReportedDoneProgress(t Todo) bool {
-	return t.Supervision != nil && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == upReportDone
+	return t.Supervision != nil && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == supervisequeue.UpReportDone
 }
 
 // settleTurnReporting additionally reports an unreachable agent read, the one settleLater reason that has no other
@@ -732,7 +733,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			*unreachable = !reached
 		}
 		// An event belongs to one Agent's turn, not the aggregate task's completion.
-		if s.queuedFor(inboxRecipient.SessionID) == 0 && taskAgentSettled(inboxRecipient) && !limitwait.LimitTakenUp(inboxRecipient, time.Now()) {
+		if s.relays.QueueCount(inboxRecipient.SessionID) == 0 && taskAgentSettled(inboxRecipient) && !limitwait.LimitTakenUp(inboxRecipient, time.Now()) {
 			items, read := s.lastTurnItems(ctx, machine, sid)
 			if _, closed := turnEndOf(items); read && closed &&
 				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, turnread.Silent(items)) {
@@ -1135,7 +1136,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	files := s.deliverTaskFiles(cctx, t, machine, s.conversationMachine(cctx, s.taskReceiver(cctx, t), ""), text)
 	body := receiptBody{Title: t.Title, State: "done", Summary: cmp.Or(clipMarkdown(text, 600), i18n.T(s.lang(cctx), "assistant-tasks.done")), Machine: name, Files: files,
 		MachineID: last.MachineID, SessionID: last.SessionID, Reroute: s.rerouteOfTask(cctx, t.ID, t.PlanID)}
-	// Persona follows up on a supervised stop through supervisequeue.SigReview or sigIdle after judgment; the receipt need not wait.
+	// Persona follows up on a supervised stop through supervisequeue.SigReview or supervisequeue.SigIdle after judgment; the receipt need not wait.
 	// needs_user waits on the user instead. Read the latest todo in case it changed while reading the reply.
 	if current, ok := s.todoNow(t.ID); ok {
 		if current.DoneAt == nil && current.Supervision != nil && current.Supervision.StateOf(current) != todobook.ReviewNeedsUser {

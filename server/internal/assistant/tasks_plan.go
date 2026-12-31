@@ -776,7 +776,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		preflight := ctx
 		var admit *taskapp.ReadonlyClosedAdmit
 		var caller autonomy.TrustDecision
-		if scope == nil && orchestrates && !needsOwner && hasWritable && space == "" && !s.handedOver(sessionID) &&
+		if scope == nil && orchestrates && !needsOwner && hasWritable && space == "" && !s.relays.HandedOver(sessionID) &&
 			slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return !t.Readonly && len(t.DistinctFrom) > 0 }) && !s.sessionSpacePolicyBlocked(ctx, machine, sessionID) {
 			caller = s.autonomousCaller(ctx, machine, sessionID)
 			if caller.CanAdmitReadonlyClosedPlan() && s.trustedReadonlyFollowup(ctx, p.Tasks) {
@@ -856,7 +856,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		b.WriteString(startfailure.PlanWaitReceiptFooter(p.ID, hasWritable && !s.hasPlanSupervisionRole(ctx, machine, sessionID)))
 		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
 		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
-		if _, talking := s.ownersPresent(time.Now())[sessionID]; talking {
+		if _, talking := s.relays.Presence(time.Now())[sessionID]; talking {
 			return b.String(), nil
 		}
 		if step == "" {
@@ -957,7 +957,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if todo, ok := s.todoNow(t.TodoID); t.Error == "" && ok && todo.Supervision != nil {
 			supervisor = todo.Supervision.Supervisor
-			independent = independent || s.independentFollowup(cfg, superviseSignal{Todo: t.TodoID, Kind: supervisequeue.SigReview})
+			independent = independent || s.independentFollowup(cfg, supervisequeue.Signal{Todo: t.TodoID, Kind: supervisequeue.SigReview})
 		}
 	}
 	b.WriteString("This is not confirmation that any agent started. Startup can still fail; the task cards and context snapshot show the outcome.")

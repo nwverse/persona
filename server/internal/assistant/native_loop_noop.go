@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -25,13 +26,13 @@ func nativeLoopNoopEvidence(t Todo, fire proto.Item, reply string) string {
 	return turns.NativeLoopNoopEvidence(fire, reply, progress, v.Criteria)
 }
 
-func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (superviseSignal, bool) {
+func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (supervisequeue.Signal, bool) {
 	if t.DoneAt != nil || t.Supervision == nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	switch t.Supervision.StateOf(t) {
 	case reviewClosing, todobook.ReviewNeedsUser, todobook.ReviewUserCheck:
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
 	if !turns.LoopNoopStreakActive(ok, e, t.ReopenedAt, func(machine, session string) bool {
@@ -39,10 +40,10 @@ func (s *Service) nativeLoopNoopSignal(ctx context.Context, t Todo) (superviseSi
 			return a.Active() && a.MachineID == machine && a.SessionID == session
 		})
 	}) {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{
-		Todo: t.ID, Kind: sigLoopNoop, Machine: e.Machine, Session: e.Session,
+	return supervisequeue.Signal{
+		Todo: t.ID, Kind: supervisequeue.SigLoopNoop, Machine: e.Machine, Session: e.Session,
 		Key:    "loop-noop@" + e.LoopNoop.Since.UTC().Format(time.RFC3339Nano),
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.native_loop_noop"),
 	}, true

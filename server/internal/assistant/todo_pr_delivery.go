@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -15,11 +16,11 @@ import (
 
 type prEventDelivery struct {
 	Event     prRoutedEvent
-	ParkAt    time.Time        `json:",omitzero"`
-	Round     string           `json:",omitempty"`
-	Failure   string           `json:",omitempty"`
-	NodeQueue bool             `json:",omitempty"`
-	Signal    *superviseSignal `json:",omitempty"`
+	ParkAt    time.Time              `json:",omitzero"`
+	Round     string                 `json:",omitempty"`
+	Failure   string                 `json:",omitempty"`
+	NodeQueue bool                   `json:",omitempty"`
+	Signal    *supervisequeue.Signal `json:",omitempty"`
 }
 
 func prEventDeliveryKey(ev prRoutedEvent) todoruntime.Key {
@@ -311,7 +312,7 @@ func (s *Service) relayUnsupervisedCI(ctx context.Context, t Todo, ev prRoutedEv
 }
 
 // enqueuePRStatusWake stores the exact existing supervisor wake as the next route of the same PR envelope.
-func (s *Service) enqueuePRStatusWake(ctx context.Context, g superviseSignal, fallback []todoruntime.Key, covers ...todoruntime.Key) error {
+func (s *Service) enqueuePRStatusWake(ctx context.Context, g supervisequeue.Signal, fallback []todoruntime.Key, covers ...todoruntime.Key) error {
 	fallback = slices.DeleteFunc(fallback, func(k todoruntime.Key) bool { return k.TodoID() == "" })
 	if len(fallback) == 0 {
 		return s.enqueueTodoWake(ctx, g, covers...)

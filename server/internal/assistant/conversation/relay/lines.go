@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"iter"
 	"slices"
-
-	"github.com/nwverse/persona/server/internal/assistant/conversation/relay/internal/door"
 )
 
 // Lines is what waits for each receiver. It is saved as the lists of messages by receiver. Its feature keeps it with the rest
@@ -64,10 +62,6 @@ func (l *Lines[M]) set(to string, queue []M) {
 	}
 	(*l)[to] = Line[M]{queue: queue}
 }
-
-// Open and Put are for relaytest.
-func (l Lines[M]) Open(_ door.Key, to string) []M        { return l.of(to) }
-func (l *Lines[M]) Put(_ door.Key, to string, queue []M) { l.set(to, queue) }
 
 // queuesOf are the queues themselves in a map of their own, and store has l hold those of queues.
 func (l Lines[M]) queuesOf() map[string][]M {

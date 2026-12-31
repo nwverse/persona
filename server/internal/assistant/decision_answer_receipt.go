@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -221,7 +222,7 @@ func deliverExecuteGatedDecision(ctx context.Context, s *Service, t Todo, a *acc
 			return permconfirm.ExecutionHandoff(ctx, s.todoDB(), id, decisionReceiptKey(askedAt), receipt.ExecutionMode, receipt.SourceMachine, receipt.SourceSession)
 		},
 		func(sigKey, detail string) {
-			g := superviseSignal{Todo: id, Kind: sigIdle, Key: sigKey, Handoff: true, Detail: detail}
+			g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: sigKey, Handoff: true, Detail: detail}
 			if !readonlyHandoff && supervisor != "" && supervisor != s.settings(ctx).Main {
 				g.To = supervisor
 			}

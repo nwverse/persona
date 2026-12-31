@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -34,17 +35,17 @@ var errA2AReadAssistant = errors.New("cannot read an assistant conversation with
 // Custody descendants and agents covered by the caller's space lead are always readable,
 // while assistant conversations remain private (use conversation_read). Unowned targets
 // keep the existing A2A peer scope check.
-func (s *Service) a2aRead(ctx context.Context, cfg assistantwire.A2AConfig, from, to a2aRef, turns int, opts transcriptReadOptions) (string, error) {
+func (s *Service) a2aRead(ctx context.Context, cfg assistantwire.A2AConfig, from, to a2ahop.Ref, turns int, opts transcriptReadOptions) (string, error) {
 	if _, err := textfmt.NormalizeTranscriptMode(opts.Mode); err != nil {
 		return "", err
 	}
 	if !relaypriority.ValidA2AID(to.Machine) || !relaypriority.ValidA2AID(to.Session) || to == from {
-		return "", errA2AInvalid
+		return "", a2ahop.ErrA2AInvalid
 	}
-	if !s.a2aMachineAllowed(ctx, cfg, to.Machine) {
-		return "", errA2AUnavailable
+	if !s.a2aHop.A2AMachineAllowed(ctx, cfg, to.Machine) {
+		return "", a2ahop.ErrA2AUnavailable
 	}
-	targetRow, hasTargetRow := s.a2aSessionRow(ctx, to)
+	targetRow, hasTargetRow := s.a2aHop.A2ASessionRow(ctx, to)
 	targetSpace := ""
 	if hasTargetRow {
 		targetSpace = runSpace(targetRow)
@@ -62,11 +63,11 @@ func (s *Service) a2aRead(ctx context.Context, cfg assistantwire.A2AConfig, from
 		}
 	}
 	if !custodyAuthorized {
-		if s.a2aTargetHiddenByPrivacy(ctx, from, to) {
+		if s.a2aHop.A2ATargetHiddenByPrivacy(ctx, from, to) {
 			return "", errA2ANoSession
 		}
-		if !s.a2aAllowed(ctx, cfg, to) {
-			return "", errA2AUnavailable
+		if !s.a2aHop.A2AAllowed(ctx, cfg, to) {
+			return "", a2ahop.ErrA2AUnavailable
 		}
 	}
 	sess, err := s.a2aReadable(ctx, to, custodyAuthorized)
@@ -103,8 +104,8 @@ func (s *Service) a2aRead(ctx context.Context, cfg assistantwire.A2AConfig, from
 // conversations (use conversation_read), and never a deleted, hidden, or archived session. When custodyAuthorized is
 // true (caller is a custody ancestor or the space's lead), subagents and space-hosted agents are readable; otherwise
 // non-descendant reads stay within relaypriority.A2ADiscoverable peer scope.
-func (s *Service) a2aReadable(ctx context.Context, ref a2aRef, custodyAuthorized bool) (proto.Session, error) {
-	for _, sess := range s.a2aSessionsOn(ctx, ref.Machine) {
+func (s *Service) a2aReadable(ctx context.Context, ref a2ahop.Ref, custodyAuthorized bool) (proto.Session, error) {
+	for _, sess := range s.a2aHop.A2ASessionsOn(ctx, ref.Machine) {
 		if sess.SessionID == ref.Session {
 			if sess.Archived || sess.IsDeleted() || sess.HiddenByDirectory() {
 				return proto.Session{}, errA2ANoSession

@@ -150,7 +150,7 @@ func (s *Service) routeParkWatchCard(ix proto.Interaction) bool {
 		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_delivery_failed", map[string]any{"id": ix.ID, "to": to, "reason": "queue_not_durable"})
 		return true
 	}
-	s.drainAfter(home, to, 0)
+	s.relays.ArmDrain(home, to, 0)
 	s.publish(ctx)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_routed_nonowner", map[string]any{"to": to, "source": cardParkWatchApproval, "kind": ix.Kind, "id": ix.ID})
 	return true

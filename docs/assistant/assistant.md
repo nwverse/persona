@@ -879,7 +879,7 @@ owner to-do. The owner-card lifecycle below applies to questions explicitly addr
   | Expired, and the owner wrote nothing in the asking conversation while it was up | What a waiting `ask_user` is told: it is now a to-do (`docs/assistant/todos.md`, "Questions nobody answered"), or, past a reversible deadline, the recommended options were taken by default. The owner's later decision on the to-do takes that section's path |
   | Expired after the owner wrote in the asking conversation | That it ran out unanswered and made no to-do and took no default: go by what the owner wrote if it answered the question, otherwise take no option and ask again if the answer is still needed |
 
-- **Delivery** is the late-answer path of `ask_todo.go` (`relayToAskerMsg`): sent at once to an idle conversation, queued behind a running turn in the queue `conversation_send` uses (kept across a restart), to the main conversation when the asking one is gone; the turn it starts is pushed like any report. In that queue it has the first rank, and the owner's answer is not held while they are present in the conversation (`relayMsg.Owner`); a card that closed or ran out waits for them as any system message that waits on a decision does ("Messages from the system wait for the owner").
+- **Delivery** is the late-answer path of `ask_todo.go` (`relayToAskerMsg`): sent at once to an idle conversation, queued behind a running turn in the queue `conversation_send` uses (kept across a restart), to the main conversation when the asking one is gone; the turn it starts is pushed like any report. In that queue it has the first rank, and the owner's answer is not held while they are present in the conversation (`relay.Message.Owner`); a card that closed or ran out waits for them as any system message that waits on a decision does ("Messages from the system wait for the owner").
 - **The owner writes in the chat instead**: nothing is withdrawn (`withdrawAskUser` skips these: no turn is held behind the card). The card stays answerable, and a later tap on it is delivered as its one message. What the owner wrote may itself have been the answer, or a "no", and only the model can tell. So that they wrote is kept on the question's record (`askLaterSpoke`, from `UserSpoke`; kept across a restart), and a card that then runs out unanswered makes no to-do and takes no deadline default: a waiting question is taken back at that point, and a default must not be taken over the owner's typed "no". The conversation is told once (the table's last row), and the Lark card closes as "Replied in the chat" instead of "Moved to to-dos". Until it runs out the card still counts as waiting for the owner (the reminder and the Lark nudge still fire): the assistant has no tool to take a no-wait card back.
 - **Channels**: a channel run (`checkChannelRun`) is not held by such a card: the turn that asked has ended, so its closing words are sent back as the answer (`hasPending` leaves out `Interaction.AskedWithoutWaiting`; any other card of the conversation still holds the run). In a text-ask channel (WeChat) a waiting card takes the owner's next message as its answer whatever it says; a no-wait card may be up for 2 hours while the conversation looks idle, so it takes only a reply that names one of its options (`channel.ReadsAsAnswer`, `channel.Ask.Later`). Other words answer a card asked before it that does hold a turn, else they are an ordinary message to the conversation (which counts as the owner writing there, above). A voice call still asks the card aloud and takes the caller's next words as its answer (`docs/assistant/voice.md`): there the question was just said and the capture lasts one exchange.
 - **Told once**: the question stays among the manager's questions until its message went or is queued. An end that could not be told (no conversation to tell) makes the hand-over fail, so it is tried again (`keepAnswer`, `askOnPhone`); the message is kept on the record when the card ends, so a retry says the same. A message that still cannot go 24 hours after the card's expiry is dropped (`askLaterKeep`).
@@ -2589,7 +2589,7 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
 - **Scheduled runs wait too.** A follow-up or scheduled task that runs in a conversation the owner is present in (the
   one it came from, else its own) is not started: it stays due, nothing is recorded or skipped, and the scheduler looks
   again when the hold ends (`runHold`; nothing is stored, so a restart only looks again). It waits at most 5 minutes past
-  its time (`relayDecisionMax` again: a run has a time the owner set). Not held: "Run now", a run that starts a new
+  its time (`relay.Timing.Decision` again: a run has a time the owner set). Not held: "Run now", a run that starts a new
   conversation, and the first run of a daily or cron task (its time is only looked back for 2 minutes, so waiting would
   lose it).
 - **The owner's own answer is not held.** The answer the owner gives on a card asked with `wait: false`
@@ -2606,17 +2606,17 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
   the next one until the new turn starts. A working or starting row hands back to the usual busy check. A whole
   turn observed during the send releases the next message immediately. If the start update is lost, the existing
   retry gap bounds the wait to 30 seconds. This wait is in memory only. A refusal or stale head does not arm it.
-- **The owner's whole round comes first (#6394).** The owner-turn gate (`relayBook.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
+- **The owner's whole round comes first (#6394).** The owner-turn gate (`relay.Ledger.ownerTurns`, in memory only). When the owner sends a message to a conversation, the gate arms for
   it and every queued message waits for the whole of the round that starts for them, whatever its rank — including a
   late `ask_user` answer that the five-minute decision cap would otherwise let through. The owner's own message never
   enters this queue, and `interject_background` still moves a running background command out of its way
   ("Interjecting while it answers"). A session list showing the conversation working confirms the round; one showing
   it stopped (`idle`, `done` or `interrupted`) releases the gate, and the queue drains by rank again. Two safety
-  limits keep a gate from sticking when the lists say nothing: `ownerTurnStartWait` (one minute) when the round is
-  never seen working (a refused send, a conversation the list dropped), and `ownerTurnMax` (30 minutes) as a hard cap
+  limits keep a gate from sticking when the lists say nothing: `relay.Timing.Start` (one minute) when the round is
+  never seen working (a refused send, a conversation the list dropped), and `relay.Timing.MaxTurn` (30 minutes) as a hard cap
   for a round seen working but never seen stopped; the owner speaking again refreshes both. A restart loses the
   in-memory gates; persisted recent activity alone never holds a relay. The owner's cards stay
-  unblocked: a gate holds the queue, never the owner's own answers (`relayMsg.Owner`).
+  unblocked: a gate holds the queue, never the owner's own answers (`relay.Message.Owner`).
 - **Not covered**: a meeting's feed (`meeting_feed.go`) is the live words of a meeting the owner had the conversation
   attend, so it is not held. Interrupting a round already running is F2 of the proposal.
 - **A waiting verified owner correction is announced at the next tool result (#18709).** While a round is running,
@@ -2747,8 +2747,8 @@ operation then read as accepted and the bubble waited for the transcript and wen
 - **Device signed out** (#10708). The hub gives the manager the sending device's credential ID when it keeps a
   message. Signing out that device fails its kept messages. Their rows say why and offer Delete. Messages kept
   before the hub recorded the sending credential have no device to match.
-- **Messages that need no reply** (#11614, #12867, #22979, `server/internal/assistant/relay_later.go`,
-  `server/internal/assistant/keptwatch/store.go`). `conversation_send` with `wake: false` is for acknowledgements and
+- **Messages that need no reply** (#11614, #12867, #22979, `server/internal/assistant/quiet_messages.go`,
+  `server/internal/assistant/conversation/relay/quiet_store.go`, `server/internal/assistant/keptwatch/store.go`). `conversation_send` with `wake: false` is for acknowledgements and
   information the receiver does not have to act on. The message is kept for the receiver (stored per item in
   `assistant_relay_later`, with per-delivery carry reservations in `assistant_relay_later_sends` — migrated lazily and
   idempotently out of the legacy `assistant.relay` settings JSON blob on first load so single enqueue, reservation,
@@ -2776,7 +2776,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
   full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
   bookkeeping notes on `POST /api/v1/assistant/conversations/{id}/quiet-messages` (supporting `"main"` as an alias for
-  the main conversation) without starting a model turn. Notes are written to the same `relayState.Later` queue with
+  the main conversation) without starting a model turn. Notes are written to the same `relay.state.Later` queue with
   `Tool = "external_quiet_note"`, so they inherit full owner-send and manager-send drain paths and the existing
   composer queue strip, while enforcing strict external provenance (never owner authorship; rendered as untrusted
   external data with `<persona-context>` escaping in `prompts/assistant/relay_later.md`), an external sub-quota
@@ -2790,16 +2790,16 @@ operation then read as accepted and the bubble waited for the transcript and wen
   `server/internal/assistant/keptwatch`). To keep one broadcast from waking every leader at once, a sender may
   immediately wake at most `keptwatch.Wide - 1` (2) distinct conversations within `keptwatch.Window` (10 min); a
   conversation already woken in the window and a `quote` of the owner's request still wake immediately. Wake-intended
-  messages past the cap are kept in `relayState.Later` (`DeferredWake: true`) and get a durable deferred wake in
+  messages past the cap are kept in `relay.state.Later` (`DeferredWake: true`) and get a durable deferred wake in
   `assistant.delayed_waits` (`conversation_fanout_wake`) at the back of the sender's wake queue. The tool answer states
   plainly that the message was kept and will wake the receiver automatically in about N minutes. When its window slot
   opens, the deferred wake counts against the sender's cap, promotes the kept message(s) atomically from `Later` to the
-  back of `relayState.Queue`, and drains it — keeping broadcasts paced over time even across hub restarts (recent wake
-  timestamps are also persisted in `relayState.Fanout`). If the receiver wakes for any other reason first and reads the
+  back of `relay.state.Queue`, and drains it — keeping broadcasts paced over time even across hub restarts (recent wake
+  timestamps are also persisted in `relay.state.Fanout`). If the receiver wakes for any other reason first and reads the
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
 - **Kept messages are watched** (#22428, `server/internal/assistant/keptwatch`; the sweep is `sweepKeptRelays` in
-  `server/internal/assistant/relay_later.go`). A wake-intended kept message is part of custody, not a side buffer. Each
+  `server/internal/assistant/quiet_messages.go`). A wake-intended kept message is part of custody, not a side buffer. Each
   wake-intended message `conversation_send` keeps (held back by the per-sender wake cap, including one whose deferred
   wake was later refused permanently) carries a look-by time, 24 hours after it was kept (`keptwatch.LookBy`). Still
   unread then, the conversation that answers for its receiver (the lead of the receiver's space, else main;
@@ -2810,7 +2810,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   look-by. A watched kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its
   sender instead of dropped silently. Explicit `wake: false` sends are persisted with `no_wake: true` and zero `LookBy`,
   and are skipped by `keptwatch`/`relay_kept` so silent FYIs never trigger 24-hour unread or drop wake-ups. Watch notes
-  are saved in `relayState.KeptNotes` in the same write that marks or drops the message, and the supervision loop's
+  are saved in `relay.state.KeptNotes` in the same write that marks or drops the message, and the supervision loop's
   30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
@@ -2860,7 +2860,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   own queue by then is dropped, and these notices have no sender of their own to tell: two conversations that both take
   nothing do not go on telling each other. The hour and the day count refusals without a pause of more than three hours,
   as nothing is refused while the conversation is at work. What was told, and since when, is kept in
-  `relayState.SetupNotified`: a restart neither repeats it nor, once the refusals have lasted five minutes, starts them
+  `relay.state.SetupNotified`: a restart neither repeats it nor, once the refusals have lasted five minutes, starts them
   again. After a day without a refusal it no longer counts. What can't leave the queue (a protected approval result, an answer in
   the main conversation) goes on at the same pace after its day.
 
@@ -2880,7 +2880,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   | Supervision message | One try, then the owner's push. With `assistant_supervision_runtime` it asks for a Claude Code or Codex supervisor. An Orchestrator model conflict explains how to correct the settings. Other refusals say the follow-up was refused. The task stays open with its assigned reviewer. Routing to the main conversation remains decision 2 of #11393. |
   | The owner's answer to a card | It moves to the main conversation, as it does when the conversation that asked is gone (`askTarget`), and a turn the main conversation holds with its own question lets go for it, as for any message queued there. One the main conversation refuses as well stays queued there. |
   | Approval result | A refusal does not count toward the two sends allowed for uncertain delivery. The result stays with the conversation that asked. The owner is notified and the result leaves the queue on `assistant_supervision_runtime`, or when an ordinary Agent has stopped or its terminal has refused input continuously for 24 hours. If the same-ID retry for an ordinary Agent returns `channel_send_in_doubt`, the result leaves the queue and the owner is notified to check that conversation, even when there is no main conversation. The result, its marker and permission to retry stay with the original conversation. |
-  | Persona's notices: a task's notice or end, a spawned conversation's notice, a chat's reply, the line to a sender | They leave the queue. A quiet task's "needs you" notice sends the push of the card it stood for (`relayMsg.Card`), a "failed" one the failed start's push. Every other one sends the owner one push saying the conversation refused an update (with `assistant_supervision_runtime`, the push that code always had). A chat's reply refused for good counts as gone for the gap between the chat's batches, so later batches wait and merge into one, and its push is sent once per conversation until a chat reply goes into it again or the day-long reply window ends. |
+  | Persona's notices: a task's notice or end, a spawned conversation's notice, a chat's reply, the line to a sender | They leave the queue. A quiet task's "needs you" notice sends the push of the card it stood for (`relay.Message.Card`), a "failed" one the failed start's push. Every other one sends the owner one push saying the conversation refused an update (with `assistant_supervision_runtime`, the push that code always had). A chat's reply refused for good counts as gone for the gap between the chat's batches, so later batches wait and merge into one, and its push is sent once per conversation until a chat reply goes into it again or the day-long reply window ends. |
   | A message from another conversation (`conversation_send`, `conversation_new`) | It leaves the queue. The sending conversation gets one line saying the message was not delivered and will not be retried (`prompts/assistant/relay_refused.md`). The line is saved in the sender's queue before the message leaves this one (#44214); while that save fails the message stays and is tried again. A hand-over of the owner's words it was becomes `not_delivered` with the refusal's code (`docs/assistant/unified-entry.md`, "Across a relay"); the line is still the only thing the sender is told. |
   | A card handed to a conversation, by itself or named in a supervision message | The message ends as above for its kind and the card moves on by itself. The conversation that raised the card gets one line saying which conversation did not get it and why (#44214). It is the same line as a sender's, worded for a card, and goes in with the next message there, so it starts no turn. |
 
@@ -3632,11 +3632,11 @@ omits the offset. Use `offset=0` to page from the start.
   - **Rates queue, loops are round trips, the owner's words are free** (#10400, `relayAdmit`). A fixed 3 per pair in 10 minutes refused
     one-way traffic (the main chat forwarding the owner's requests one after another) while a slow ping-pong never tripped it. Now:
     - Past the per-pair or per-sender cap a `conversation_send` is not refused: it gets the first time the window has room (`Due`),
-      waits in the receiver's relay queue held until then (`holdLocked`; after a restart `drainHeldRelays` finds it) and goes in once,
-      in order. The sender's result says it is queued and at about what time. At most 5 per pair wait this way (`relayQueueMax`);
+      waits in the receiver's relay queue held until then (`holdFor`; after a restart `drainHeldRelays` finds it) and goes in once,
+      in order. The sender's result says it is queued and at about what time. At most 5 per pair wait this way (`queueMax`);
       past that the send is refused. `conversation_new` is not queued: a new chat starting minutes later is not what was asked.
     - The loop guard counts turns: two chats whose messages change direction more than 2 × 6 times in an hour (6 round trips,
-      `relayRoundsMax`, `turnsLocked`) are cut, the main chat included, until the owner speaks in one of them.
+      `relay.RoundsMax`, `turnsLocked`) are cut, the main chat included, until the owner speaks in one of them.
     - A send whose `quote` the hub verified (#3822), written in the last hour, is the owner's request: no rate, no round trip, hop 1.
       Only the first send of a quoted message to a target is free (`quoted`); the same quote to the same chat again counts as usual.
   - **A scheduled run starts a new chain** (`scheduledWake`): a follow-up or routine that goes into an existing chat clears its hop, as a

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 )
 
@@ -143,7 +144,7 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	// Completing the covering task fires the terminal hook.
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)
-	if !ok || g.Kind != sigCoveredByDone {
+	if !ok || g.Kind != supervisequeue.SigCoveredByDone {
 		t.Fatalf("expected covered_by_done wake, ok=%v g=%+v", ok, g)
 	}
 	if todoNow(s, source.ID).DoneAt != nil {
@@ -201,7 +202,7 @@ func TestCoveredByPostgresEndToEnd(t *testing.T) {
 
 	mustComplete(t, s, target.ID)
 	g, ok := pendingCoveredBy(s, source.ID)
-	if !ok || g.Kind != sigCoveredByDone {
+	if !ok || g.Kind != supervisequeue.SigCoveredByDone {
 		t.Fatalf("expected durable covered_by_done wake, ok=%v g=%+v", ok, g)
 	}
 	if n := countPendingCoveredBy(s, source.ID); n != 1 {
@@ -209,11 +210,11 @@ func TestCoveredByPostgresEndToEnd(t *testing.T) {
 	}
 }
 
-func pendingCoveredBy(s *Service, sourceID string) (superviseSignal, bool) {
+func pendingCoveredBy(s *Service, sourceID string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: sourceID, Kind: sigCoveredByDone}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: sourceID, Kind: supervisequeue.SigCoveredByDone}).ID()]
 	return g, ok
 }
 
@@ -223,7 +224,7 @@ func countPendingCoveredBy(s *Service, sourceID string) int {
 	defer b.mu.Unlock()
 	n := 0
 	for k := range b.pending {
-		if strings.HasPrefix(k, sourceID+"|"+sigCoveredByDone) {
+		if strings.HasPrefix(k, sourceID+"|"+supervisequeue.SigCoveredByDone) {
 			n++
 		}
 	}

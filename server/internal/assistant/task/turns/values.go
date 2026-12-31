@@ -62,7 +62,7 @@ type TaskDoneCheck struct {
 	ReasonKey            string                              `json:"-"` // the i18n key of the hub's own reason, when it decided without the model
 	SentinelTurn         bool                                `json:"-"` // the final reply was the runtime's whole-reply "No response requested." stand-in
 	Work                 time.Time                           `json:"-"` // the start of the work it judges (applyTaskDone)
-	Unlinked             []UnlinkedPane                      `json:"-"` // a supervisor can look up candidates for these panes when it receives the notice
+	Unlinked             []supervisequeue.UnlinkedPane       `json:"-"` // a supervisor can look up candidates for these panes when it receives the notice
 }
 
 // AutoCheckItem is one criterion check of a supervised task's done_when.
@@ -145,21 +145,13 @@ type TaskTurnsDoc struct {
 	// Started is, by open task, when its first round was heard to start, for the resumed mark it gets none of.
 	Started map[string]time.Time `json:"started,omitempty"`
 	// Directives tracks the latest whole-task supervisor directive/verdict timestamp per todo so stale
-	// sigIdle/sigReport signals from prior turns or before the directive are retracted/suppressed.
+	// supervisequeue.SigIdle/supervisequeue.SigReport signals from prior turns or before the directive are retracted/suppressed.
 	Directives map[string]time.Time `json:"directives,omitempty"`
 	// AgentDirectives is the latest directive per agent of each task (TurnDirectives is never mutated in place).
 	AgentDirectives map[string]supervisequeue.TurnDirectives `json:"agent_directives,omitempty"`
 	// TurnHandled records the latest handled (delivered or retracted) turn-report/idle timestamps per todo so a late
 	// sibling signal for the same turn does not re-wake the supervisor unless a new turn or failure occurs.
 	TurnHandled map[string]supervisequeue.TurnHandledMark `json:"turn_handled,omitempty"`
-}
-
-// UnlinkedPane identifies the task link that produced the node's unavailable-history notice. Candidate
-// conversations belong to the recipient's current inventory, never to this record.
-type UnlinkedPane struct {
-	MachineID string    `json:"machine_id"`
-	SessionID string    `json:"session_id"`
-	LinkedAt  time.Time `json:"linked_at"`
 }
 
 // StartRow is the row of a session that showed its turn starting: its transcript's size and its time (Rev and
@@ -269,7 +261,7 @@ func cloneCheck(c TaskDoneCheck) TaskDoneCheck {
 		out.AutoCheck = &a
 	}
 	if c.Unlinked != nil {
-		out.Unlinked = append([]UnlinkedPane(nil), c.Unlinked...)
+		out.Unlinked = append([]supervisequeue.UnlinkedPane(nil), c.Unlinked...)
 	}
 	return out
 }
@@ -291,7 +283,7 @@ func cloneJudgment(j *TurnJudged) *TurnJudged {
 		cp.Run = &run
 	}
 	if j.Unlinked != nil {
-		cp.Unlinked = append([]UnlinkedPane(nil), j.Unlinked...)
+		cp.Unlinked = append([]supervisequeue.UnlinkedPane(nil), j.Unlinked...)
 	}
 	if j.Outage != nil {
 		b := *j.Outage

@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -198,6 +200,75 @@ func TestApprovalResultUsedWhileRead(t *testing.T) {
 			t.Fatalf("the owner was told %d and %d time(s) of a result that was used; want 0 and 0", now, over)
 		}
 	})
+}
+
+// While the transcript is asked for that would have the owner told, another manager takes their answer back, or puts another
+// one in its place under the same id. The note belongs to neither, and the owner is not told of the answer that is gone.
+func TestOwnerAnswerChangedWhileRead(t *testing.T) {
+	const corrected = "the owner says to wait"
+	for name, change := range map[string]func(queue []relay.Message) []relay.Message{
+		"left alone": nil, // the read is the one the owner is told after
+		"taken back": func([]relay.Message) []relay.Message { return nil },
+		"another one": func(queue []relay.Message) []relay.Message {
+			queue[0].OnceID, queue[0].Text = relay.MessageID("side", queue[0]), corrected
+			queue[0].ClearAttemptState()
+			return queue
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t)
+			r.begin(questionAnswer)
+			var tried atomic.Pointer[time.Time]
+			r.node.set(func() {
+				r.node.unread = true
+				r.node.onSend = func(string, string) bool {
+					now := r.clock.Now()
+					tried.CompareAndSwap(nil, &now)
+					return false
+				}
+			})
+			questionAnswer.send(r)
+			r.waitFor("the answer is queued", func() bool { return len(r.queued("side")) == 1 })
+			r.node.status("side", "idle")
+			var changed atomic.Bool
+			r.node.set(func() {
+				r.node.onRead = func() {
+					if first := tried.Load(); first == nil || r.clock.Now().Sub(*first) <= relay.QueuedMaxWait || !changed.CompareAndSwap(false, true) { // the read that would have the owner told
+						return
+					}
+					if change != nil {
+						r.rewrite(change)
+						r.p.svc.UserSpoke(t.Context(), assistant.SessionRef{MachineID: "server", SessionID: "conv_main"}) // a save, which finds what the other one wrote
+					}
+				}
+			})
+			for i := 0; i < 60 && !changed.Load(); i++ {
+				r.pass(20 * time.Second)
+			}
+			if !changed.Load() {
+				t.Fatal("the transcript was not asked for after the limit")
+			}
+			ids, _ := r.answerUnreadableIDs()
+			if change == nil {
+				if len(ids) != 1 {
+					t.Fatalf("the owner is told %v of an answer that is still there", ids)
+				}
+				return
+			}
+			if len(ids) != 0 {
+				t.Fatalf("the owner is told of an answer that is gone: %v", ids)
+			}
+			r.node.set(func() { r.node.unread, r.node.onSend = false, nil })
+			r.recover("side", 10*time.Minute)
+			want := map[string]int{"another one": 1}[name]
+			if n, old := r.node.arrived("side", corrected), r.node.arrived("side", mark); n != want || old != 0 || len(r.queued("side")) != 0 {
+				t.Fatalf("the new answer arrived %d time(s) and the old one %d, %d queued; want %d, 0 and 0", n, old, len(r.queued("side")), want)
+			}
+			if ids, _ := r.answerUnreadableIDs(); len(ids) != 0 {
+				t.Fatalf("the owner is told later: %v", ids)
+			}
+		})
+	}
 }
 
 // The time a computer was offline does not make one failed read the last one.

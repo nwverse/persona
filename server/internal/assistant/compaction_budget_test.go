@@ -51,7 +51,7 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 	s.compactionCycles.ObserveSession("mac", "worker-272k", true, now.Add(2*time.Minute))
 
 	longDetail := "HEAD_DETAIL: starting run\n" + strings.Repeat("repeated diagnostic log entry\n", 250) + "TAIL_DETAIL: panicked on exit"
-	e, ok := s.digestEntry(ctx, superviseSignal{
+	e, ok := s.digestEntry(ctx, supervisequeue.Signal{
 		Todo:   todo.ID,
 		Kind:   supervisequeue.SigReview,
 		Detail: longDetail,

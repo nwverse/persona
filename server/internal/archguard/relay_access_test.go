@@ -14,23 +14,149 @@ import (
 	"testing"
 )
 
-// The relay's saved state and its lock are moving to assistant/conversation/relay one operation at a time (#43445). Until
-// they are there, testdata/relay_access.txt lists each function of the assistant root package that touches them, with the
-// fields it touches, the step that takes it away and why it is still there. The list is exact, and the accesses on it only
-// get fewer: a new writer of the relay's state is an operation in that package.
+// The messages that wait for conversations, what is saved with them and their lock belong to conversation/relay.Ledger
+// (#43445). The assistant root package has it behind one pointer and only calls its methods: relayOwner holds it to that.
 //
-// An access is a use of a field of relayState or relayBook as the type checker sees it, never a spelling: the code nearly
-// always goes through a local (b := &s.relays, b, r := &s.supervise, &s.relays), a parameter (rs *relayState) or a
-// closure's variable, and a search for s.relays finds a tenth of it.
+// testdata/relay_access.txt lists the functions of the root package that touch the types which held that state before, with
+// the fields they touch. It is empty, it only gets fewer, and those types do not come back. An access is a use of a field
+// as the type checker sees it, never a spelling: the code nearly always went through a local (b := &s.relays), a parameter
+// (rs *relayState) or a closure's variable, and a search for s.relays found a tenth of it.
 //
 // RELAY_ACCESS_UPDATE=1 takes the accesses that are gone off the list. It adds none.
 const (
 	relayAccessList   = "relay_access.txt"
 	relayAccessUpdate = "RELAY_ACCESS_UPDATE"
-	relayAccessWhy    = "the relay's queue, its lock and what is saved with them get one owner, and a write from anywhere else is one it cannot order or undo"
+	relayAccessWhy    = "the relay's queue, its lock and what is saved with them have one owner, and a write from anywhere else is one it cannot order or undo"
+	relayLedgerPkg    = serverModule + "/" + assistantRootPkg + "/conversation/relay"
 )
 
 var relayStateTypes = []string{"relayBook", "relayState"}
+
+// relayOwner says how pkg, the assistant root package, has more of the relay's state than a pointer to the ledger, whose
+// methods alone reach it. It returns the names of the types of relayStateTypes that pkg declares.
+func relayOwner(pkg *types.Package) (declared, problems []string) {
+	for _, name := range relayStateTypes {
+		if pkg.Scope().Lookup(name) != nil {
+			declared, problems = append(declared, name), append(problems, "declares "+name+" again")
+		}
+	}
+	service, _ := pkg.Scope().Lookup("Service").(*types.TypeName)
+	if service == nil {
+		return declared, append(problems, "has no type Service: when it has moved, point this check at it")
+	}
+	held, _, _ := types.LookupFieldOrMethod(service.Type(), true, pkg, "relays")
+	relays, ok := held.(*types.Var)
+	if !ok || !relays.IsField() {
+		return declared, append(problems, "has no field Service.relays: when it has moved, point this check at it")
+	}
+	is := types.TypeString(relays.Type(), nil)
+	pointer, ok := types.Unalias(relays.Type()).(*types.Pointer)
+	if !ok {
+		return declared, append(problems, "Service.relays is "+is+", want a pointer to the ledger")
+	}
+	ledger, ok := types.Unalias(pointer.Elem()).(*types.Named)
+	if !ok || ledger.Obj().Name() != "Ledger" || ledger.Obj().Pkg() == nil || ledger.Obj().Pkg().Path() != relayLedgerPkg ||
+		ledger.TypeParams().Len() > 0 || ledger.TypeArgs().Len() > 0 {
+		return declared, append(problems, "Service.relays is "+is+", want *"+relayLedgerPkg+".Ledger")
+	}
+	fields, ok := ledger.Underlying().(*types.Struct)
+	if !ok {
+		return declared, append(problems, "the ledger is no struct any more")
+	}
+	for f := range fields.Fields() {
+		if f.Exported() || f.Embedded() {
+			problems = append(problems, "the ledger's field "+f.Name()+" is open to every package")
+		}
+	}
+	home := ledger.Obj().Pkg()
+	for _, fn := range exportedMethods(pointer) {
+		if slices.Contains([]string{"Lock", "TryLock", "Unlock", "RLock", "RUnlock"}, fn.Name()) {
+			problems = append(problems, "the ledger's lock is taken by "+fn.Name()+" from outside")
+		}
+		for result := range fn.Signature().Results().Variables() {
+			if lends(result.Type(), home) {
+				problems = append(problems, "the ledger's method "+fn.Name()+" lends "+types.TypeString(result.Type(), nil))
+			}
+			// What the ledger hands out for others to work with (Receipts) is held to the same.
+			if named, ok := types.Unalias(result.Type()).(*types.Named); ok && named.Obj().Pkg() == home {
+				for _, inner := range exportedMethods(types.NewPointer(named)) {
+					problems = append(problems, lentToCallbacks(named.Obj().Name()+"."+inner.Name(), inner.Signature())...)
+				}
+			}
+		}
+		problems = append(problems, lentToCallbacks(fn.Name(), fn.Signature())...)
+	}
+	return declared, problems
+}
+
+func exportedMethods(t types.Type) (out []*types.Func) {
+	for method := range types.NewMethodSet(t).Methods() {
+		if fn := method.Obj().(*types.Func); fn.Exported() {
+			out = append(out, fn)
+		}
+	}
+	return out
+}
+
+// lentToCallbacks says which functions the parameters of method take, by themselves or as the methods of an interface, that
+// are given more than values: a table, a list, a pointer or another function. Such a one runs under the lock and could
+// change what the ledger has, or keep it. One that is asked about a value, or told of one, is fine.
+func lentToCallbacks(method string, sig *types.Signature) (problems []string) {
+	check := func(name string, callback *types.Signature) {
+		for i := range callback.Params().Len() {
+			t := callback.Params().At(i).Type()
+			if types.TypeString(t, nil) == "context.Context" || callback.Variadic() && i == callback.Params().Len()-1 { // the call makes that list
+				continue
+			}
+			switch types.Unalias(t).Underlying().(type) {
+			case *types.Map, *types.Slice, *types.Pointer, *types.Chan, *types.Signature, *types.Interface:
+				problems = append(problems, "the ledger's method "+method+" gives "+name+" "+types.TypeString(t, nil)+", which it could change or keep")
+			}
+		}
+	}
+	for param := range sig.Params().Variables() {
+		t := types.Unalias(param.Type())
+		if list, ok := t.Underlying().(*types.Slice); ok && sig.Variadic() {
+			t = types.Unalias(list.Elem())
+		}
+		switch u := t.Underlying().(type) {
+		case *types.Signature:
+			check("its callback "+param.Name(), u)
+		case *types.Interface:
+			if relayCollaborators[types.TypeString(t, nil)] {
+				continue
+			}
+			for fn := range u.Methods() {
+				check(param.Name()+"."+fn.Name(), fn.Signature())
+			}
+		}
+	}
+	return problems
+}
+
+// relayCollaborators are the interfaces an operation takes whose methods get more than values for a reason of their own.
+var relayCollaborators = map[string]bool{
+	"context.Context": true,
+	// The store an answer is committed to in one transaction, and the part of it that is the to-dos'. What they get are the
+	// rows of that transaction, never the queues.
+	relayLedgerPkg + ".AnswerStore":  true,
+	relayLedgerPkg + ".AnswerCommit": true,
+	// Told the ids of the hand-overs that went with the messages, in a list made for it.
+	relayLedgerPkg + ".Relocation": true,
+}
+
+// lends reports whether a value of type t is a lock, or points to something of pkg that others can change.
+func lends(t types.Type, pkg *types.Package) bool {
+	if named, ok := types.Unalias(t).(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "sync" {
+		return true
+	}
+	p, ok := types.Unalias(t).(*types.Pointer)
+	if !ok {
+		return false
+	}
+	named, ok := types.Unalias(p.Elem()).(*types.Named)
+	return !ok || named.Obj().Pkg() == pkg || lends(named, pkg)
+}
 
 // structAccesses lists the uses in files of the fields of the package's structs called names, "<function> <field>" once
 // each, sorted.
@@ -134,12 +260,10 @@ func TestRelayStateAccess(t *testing.T) {
 			return true
 		})
 	}
-	now, err := structAccesses(root.pkg, root.info, root.active, relayStateTypes...)
+	declared, owned := relayOwner(root.pkg)
+	now, err := structAccesses(root.pkg, root.info, root.active, declared...)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(now) == 0 {
-		t.Fatal("found no access at all")
 	}
 	text := readTestdata(t, relayAccessList)
 	allowed, problems := parseAccessList(relayAccessList, text)
@@ -155,10 +279,14 @@ func TestRelayStateAccess(t *testing.T) {
 	if text, ok := testdataAtBase(t, domainMergeBase(t), relayAccessList); ok {
 		base, _ = parseAccessList(relayAccessList, text)
 	}
-	for _, failure := range slices.Concat(problems, judgeAccessList(relayAccessList, "the relay's state", now, allowed, base)) {
+	for _, failure := range slices.Concat(owned, problems, judgeAccessList(relayAccessList, "the relay's state", now, allowed, base)) {
 		t.Error(guardDiagnostic(t.Name(), failure+". WHY "+relayAccessWhy, "make it an operation of server/internal/assistant/conversation/relay"))
 	}
-	t.Logf("%d functions touch the relay's state, %d accesses", strings.Count(formatRelayAccess(now), "\n"), len(now))
+	functions := map[string]bool{}
+	for _, access := range now {
+		functions[access[:strings.LastIndex(access, " ")]] = true
+	}
+	t.Logf("%d functions touch the relay's state, %d accesses", len(functions), len(now))
 }
 
 // pruneAccessList takes the accesses that are not in now off the list in text and leaves its comments as they are.
@@ -268,6 +396,85 @@ func f(a again, b shape) { a.Queue, b.DeploymentFailures = nil, nil }`, []string
 		if got, err := structAccesses(pkg, info, []*ast.File{f}, relayStateTypes...); err != nil || !slices.Equal(got, tc.want) {
 			t.Errorf("%s: found %q, %v; want %q", tc.name, got, err, tc.want)
 		}
+	}
+}
+
+// planted type-checks src as the package at path, with deps to import.
+func planted(t *testing.T, path, src string, deps map[string]*types.Package) *types.Package {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "planted.go", src, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := (&types.Config{Importer: plantedPackages(deps)}).Check(path, fset, []*ast.File{f}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pkg
+}
+
+type plantedPackages map[string]*types.Package
+
+func (i plantedPackages) Import(path string) (*types.Package, error) {
+	if pkg := i[path]; pkg != nil {
+		return pkg, nil
+	}
+	return nil, fmt.Errorf("no package %s", path)
+}
+
+func TestRelayOwner(t *testing.T) {
+	sync := planted(t, "sync", `package sync
+type Mutex struct{}
+func (*Mutex) Lock() {}
+type Locker interface{ Lock() }`, nil)
+	const ledger = `type Ledger struct { mu sync.Mutex; queue map[string]int }
+func (b *Ledger) Count(id string) int { return b.queue[id] }
+func (b *Ledger) Pass() *Mark { return nil }
+`
+	const service = `type Service struct{ relays *relay.Ledger }`
+	for _, tc := range []struct {
+		name, ledger, service string
+		want                  int
+	}{
+		{"a pointer to the ledger", ledger, service, 0},
+		{"another name for it", ledger, `type book = relay.Ledger; type Service struct{ relays *book }`, 0},
+		{"the old types", ledger, `type relayState struct{}; type relayBook struct{}; ` + service, 2},
+		{"an old name for the ledger", ledger, `type relayBook = relay.Ledger; type Service struct{ relays *relayBook }`, 1},
+		{"no Service", ledger, `var _ relay.Ledger`, 1},
+		{"no field", ledger, `type Service struct{ queue *relay.Ledger }`, 1},
+		{"a copy", ledger, `type Service struct{ relays relay.Ledger }`, 1},
+		{"a type of its own", ledger, `type Ledger struct{ q relay.Ledger }; type Service struct{ relays *Ledger }`, 1},
+		{"another type of the package", ledger, `type Service struct{ relays *relay.Mark }`, 1},
+		{"a generic one", `type Ledger[T any] struct{ mu sync.Mutex }`, `type Service struct{ relays *relay.Ledger[int] }`, 1},
+		{"an exported map", `type Ledger struct{ Queue map[string]int; mu sync.Mutex }`, service, 1},
+		{"an embedded lock", `type Ledger struct{ sync.Mutex }`, service, 2},
+		{"a lock lent", ledger + `func (b *Ledger) Mu() *sync.Mutex { return &b.mu }`, service, 1},
+		{"a lock lent as an interface", ledger + `func (b *Ledger) Mu() sync.Locker { return &b.mu }`, service, 1},
+		{"asked about a value", ledger + `func (b *Ledger) Retract(id string, valid func(id string, m Mark) bool, now func() int) {}
+type Cards interface{ Live(to string, m Mark) string }
+func (b *Ledger) Route(to string, cards Cards) {}`, service, 0},
+		{"a table lent to a callback", ledger + `func (b *Ledger) Change(change func(queue map[string]int) bool) error { return nil }`, service, 1},
+		{"a table under a name of its own", ledger + `type table map[string]int
+type change func(table)
+func (b *Ledger) Change(do change) {}`, service, 1},
+		{"a list and a pointer lent", ledger + `func (b *Ledger) Each(do ...func(queue []Mark, first *Mark)) {}`, service, 2},
+		{"a table lent to an interface", ledger + `type Taking interface{ Take(m Mark) bool; Enter(entries map[string]int) }
+func (b *Ledger) Take(w Taking) {}`, service, 1},
+		{"a callback that gets another", ledger + `func (b *Ledger) Under(do func(save func() error)) {}`, service, 1},
+		{"a table lent by what is handed out", ledger + `type Receipts struct{}
+func (Receipts) Register(change func(entries map[string]bool) bool) {}
+func (b *Ledger) Receipts() Receipts { return Receipts{} }`, service, 1},
+		{"a map lent by its address", ledger + `func (b *Ledger) Queue() *map[string]int { return &b.queue }`, service, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := planted(t, "other", "package other\ntype Mark struct{}", nil)
+			relay := planted(t, relayLedgerPkg, "package relay\nimport (\"sync\"; \"other\")\ntype Mark = other.Mark\nvar _ sync.Mutex\n"+tc.ledger, map[string]*types.Package{"sync": sync, "other": other})
+			root := planted(t, serverModule+"/"+assistantRootPkg, "package assistant\nimport \""+relayLedgerPkg+"\"\n"+tc.service, map[string]*types.Package{relayLedgerPkg: relay})
+			if _, problems := relayOwner(root); len(problems) != tc.want {
+				t.Errorf("problems = %q, want %d", problems, tc.want)
+			}
+		})
 	}
 }
 

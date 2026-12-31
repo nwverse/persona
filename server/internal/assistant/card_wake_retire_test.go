@@ -5,11 +5,15 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -88,7 +92,12 @@ func (g *sendGate) disable() {
 
 func ownerAnswerQuestion(t *testing.T) (*routeEnv, proto.Interaction, *question) {
 	t.Helper()
-	e := newRouteEnv(t, nil, false)
+	return ownerAnswerQuestionOn(t, nil)
+}
+
+func ownerAnswerQuestionOn(t *testing.T, st Store) (*routeEnv, proto.Interaction, *question) {
+	t.Helper()
+	e := newRouteEnv(t, st, false)
 	ix := askQuestion("ix_owner_retire", "conv1")
 	ix.MachineID, ix.ToolName = "server", "ask_user"
 	ix.ToolInput = []byte(`{"decision_scope":"owner","owner_action":"spending"}`)
@@ -112,23 +121,20 @@ func placeholderItem() proto.Item {
 }
 
 func queuedHeadID(e *routeEnv) string {
-	e.s.relays.mu.Lock()
-	defer e.s.relays.mu.Unlock()
-	q := e.s.relays.st.Queue.Of("conv1")
+	q := queuedRelays(e.s, "conv1")
 	if len(q) == 0 {
 		return ""
 	}
-	return relayMsgID("conv1", q[0])
+	return relay.MessageID("conv1", q[0])
 }
 
 func cardWakesDone(e *routeEnv) (map[string]bool, int) {
-	e.s.relays.mu.Lock()
-	defer e.s.relays.mu.Unlock()
+	rs := relayNow(e.t, e.s)
 	done := map[string]bool{}
-	for id, w := range e.s.relays.st.CardWakes {
+	for id, w := range rs.CardWakes {
 		done[id] = w.Done
 	}
-	return done, len(e.s.relays.st.CardWakes)
+	return done, len(rs.CardWakes)
 }
 
 func followupCount(e *routeEnv) int {
@@ -157,7 +163,7 @@ func TestOwnerAnswerWakeAfterQueueRetires(t *testing.T) {
 		if err := e.s.askLaterEnded(ctx, q, answerResolution(ix.Questions[0].Question)); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the owner answer is queued while the turn runs", func() bool { return e.s.queuedFor("conv1") == 1 })
+		waitFor(t, "the owner answer is queued while the turn runs", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
 		originalID := queuedHeadID(e)
 
 		e.listed("server", ownerSession(proto.StatusIdle))
@@ -204,8 +210,8 @@ func TestOwnerAnswerWakeAfterQueueRetires(t *testing.T) {
 		if err := e.s.askLaterEnded(ctx, q, answerResolution(ix.Questions[0].Question)); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "answer queued", func() bool { return e.s.queuedFor("conv1") == 1 })
-		e.s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Other", Tool: "conversation_send", Text: "blocker", At: time.Now().UTC()})
+		waitFor(t, "answer queued", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
+		e.s.queueRelay("conv1", relay.Message{From: "conv2", FromTitle: "Other", Tool: "conversation_send", Text: "blocker", At: time.Now().UTC()})
 		originalID := queuedHeadID(e)
 
 		e.listed("server", ownerSession(proto.StatusIdle))
@@ -215,7 +221,7 @@ func TestOwnerAnswerWakeAfterQueueRetires(t *testing.T) {
 		gate.release()
 		// The answer retires while the blocker remains: the post-retirement check must stand down (!More).
 		waitFor(t, "answer settled with blocker queued", func() bool {
-			return drainFinished(e.s, "conv1") && e.s.queuedFor("conv1") == 1
+			return drainFinished(e.s, "conv1") && e.s.relays.QueueCount("conv1") == 1
 		})
 		if head := queuedHeadID(e); head == originalID+"-retry" {
 			t.Fatal("the answer was rechecked while another message waited behind it")
@@ -245,7 +251,7 @@ func TestOwnerAnswerWakeAfterQueueRetires(t *testing.T) {
 			proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Okay, I will not add it tomorrow."})
 		gate.release()
 		waitFor(t, "the drain finishes", func() bool { return drainFinished(e.s, "conv1") })
-		if left := e.s.queuedFor("conv1"); left != 0 {
+		if left := e.s.relays.QueueCount("conv1"); left != 0 {
 			t.Fatalf("%d queued after a handled reply, want 0", left)
 		}
 		if n := followupCount(e); n != 0 {
@@ -261,7 +267,7 @@ func TestOwnerAnswerWakeAfterQueueRetires(t *testing.T) {
 // TestOwnerAnswerWakeWaitsForSavedRemoval checks the queue-empty timing gate of the post-retirement recheck: while
 // another message waits behind the answer, the answer's retirement must not start the recheck or finish its wake.
 // The session-working and non-owner selection gates are covered by the production flow and the existing card wake
-// tests; send/save failure retention is covered by the relayfold integration drills.
+// tests, a removal that is refused or finds another message by TestOwnerAnswerWakeNeedsTheRemoval.
 func TestOwnerAnswerWakeWaitsForSavedRemoval(t *testing.T) {
 	e, ix, q := ownerAnswerQuestion(t)
 	ctx := context.Background()
@@ -271,7 +277,7 @@ func TestOwnerAnswerWakeWaitsForSavedRemoval(t *testing.T) {
 	if err := e.s.askLaterEnded(ctx, q, answerResolution(ix.Questions[0].Question)); err != nil {
 		t.Fatal(err)
 	}
-	e.s.queueRelay("conv1", relayMsg{From: "conv2", FromTitle: "Other", Tool: "conversation_send", Text: "blocker", At: time.Now().UTC()})
+	e.s.queueRelay("conv1", relay.Message{From: "conv2", FromTitle: "Other", Tool: "conversation_send", Text: "blocker", At: time.Now().UTC()})
 	originalID := queuedHeadID(e)
 	e.listed("server", ownerSession(proto.StatusIdle))
 	e.s.assistantTurnSettled(ctx, "server", "conv1")
@@ -279,7 +285,7 @@ func TestOwnerAnswerWakeWaitsForSavedRemoval(t *testing.T) {
 	e.f.setItems(cardWakeInput(answerText), placeholderItem())
 	gate.release()
 	waitFor(t, "answer settled with blocker queued", func() bool {
-		return drainFinished(e.s, "conv1") && e.s.queuedFor("conv1") == 1
+		return drainFinished(e.s, "conv1") && e.s.relays.QueueCount("conv1") == 1
 	})
 	if head := queuedHeadID(e); head == originalID+"-retry" {
 		t.Fatal("the answer was rechecked while another message waited behind it")
@@ -292,6 +298,121 @@ func TestOwnerAnswerWakeWaitsForSavedRemoval(t *testing.T) {
 		t.Fatal("the answer wake was retired while another message waited behind it")
 	}
 	gate.disable()
+}
+
+// answerOnItsWay is an owner's answer that is being sent to conv1, whose turn ended before it was, held at gate. What conv1
+// will show of it is that nothing came of it.
+func answerOnItsWay(t *testing.T, st Store) (e *routeEnv, gate *sendGate, id, text string) {
+	t.Helper()
+	e, ix, q := ownerAnswerQuestionOn(t, st)
+	e.listed("server", ownerSession(proto.StatusWorking))
+	gate = newSendGate(e.f)
+	t.Cleanup(gate.disable)
+	if err := e.s.askLaterEnded(t.Context(), q, answerResolution(ix.Questions[0].Question)); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the owner answer is queued while the turn runs", func() bool { return e.s.relays.QueueCount("conv1") == 1 })
+	id = queuedHeadID(e)
+	e.listed("server", ownerSession(proto.StatusIdle))
+	e.s.assistantTurnSettled(t.Context(), "server", "conv1")
+	text = gate.waitText(t)
+	e.f.setItems(cardWakeInput(text), placeholderItem())
+	return e, gate, id, text
+}
+
+// wakeUntouched: nobody rechecked the wake of answer id.
+func wakeUntouched(t *testing.T, e *routeEnv, id, when string) {
+	t.Helper()
+	done, total := cardWakesDone(e)
+	if head := queuedHeadID(e); head == id+"-retry" || done[id] || total != 1 || followupCount(e) != 0 {
+		t.Fatalf("%s: the queue has %q first, the wakes are %v, %d follow-up(s)", when, head, done, followupCount(e))
+	}
+}
+
+// retriedOnce lets the one retry of answer id go in, and wants no other.
+func retriedOnce(t *testing.T, e *routeEnv, gate *sendGate, id, text string) {
+	t.Helper()
+	retry := gate.waitText(t)
+	if head := queuedHeadID(e); head != id+"-retry" || e.s.relays.QueueCount("conv1") != 1 {
+		t.Fatalf("%q is sent, with %d in the queue, want one retry of %q", head, e.s.relays.QueueCount("conv1"), id)
+	}
+	e.f.setItems(cardWakeInput(text), placeholderItem(), cardWakeInput(retry), proto.Item{Role: "assistant", Kind: proto.KindText, Text: "Okay, I will do it now."})
+	gate.release()
+	waitFor(t, "the retry to be settled", func() bool {
+		done, _ := cardWakesDone(e)
+		return drainFinished(e.s, "conv1") && done[id] && done[id+"-retry"]
+	})
+	seen := map[string]int{}
+	for _, a := range assistantSendsTo(e.f, "conv1") {
+		seen[anyString(a["once_id"])]++
+	}
+	if seen[id+"-retry"] != 1 || len(seen) != 2 || followupCount(e) != 0 {
+		t.Fatalf("sent %v, %d follow-up(s), want the answer, one retry and none", seen, followupCount(e))
+	}
+}
+
+// The recheck follows the save that takes the answer off its queue: not one that is refused, nor the end of a try whose
+// message is another one by now.
+func TestOwnerAnswerWakeNeedsTheRemoval(t *testing.T) {
+	t.Run("not saved", func(t *testing.T) {
+		st, refuse, refused := newCASTestStore(), atomic.Bool{}, atomic.Int64{}
+		st.compare = func(_ context.Context, key string, _ int64, _ any) error {
+			if key == relayStateKey && refuse.Load() {
+				refused.Add(1)
+				return errors.New("relay write down")
+			}
+			return nil
+		}
+		e, gate, id, text := answerOnItsWay(t, st)
+		refuse.Store(true)
+		gate.release()
+		waitFor(t, "the refused removal", func() bool { return refused.Load() > 0 && drainFinished(e.s, "conv1") })
+		wakeUntouched(t, e, id, "while the removal is not saved")
+		if n := e.s.relays.QueueCount("conv1"); n != 1 {
+			t.Fatalf("%d queued, want the answer", n)
+		}
+		refuse.Store(false)
+		retriedOnce(t, e, gate, id, text) // the drain comes back by itself
+	})
+	t.Run("replaced", func(t *testing.T) {
+		st := newCASTestStore()
+		e, gate, id, _ := answerOnItsWay(t, st)
+		competingRelay(st, func(rs *savedRelay) { rs.Queue["conv1"][0].Text += " (as the owner corrected it)" })
+		gate.release()
+		waitFor(t, "the try to end", func() bool { return drainFinished(e.s, "conv1") })
+		stopRelayTimer(e.s, "conv1")
+		wakeUntouched(t, e, id, "with another answer first")
+		if q := queuedRelays(e.s, "conv1"); len(q) != 1 || !strings.HasSuffix(q[0].Text, "(as the owner corrected it)") {
+			t.Fatalf("the corrected answer left with the one before it: %+v", q)
+		}
+	})
+}
+
+// The end of the turn is reported just as the recheck after the last removal reads the transcript. Both are about the same
+// wake, and one retry comes of them.
+func TestOwnerAnswerWakeRecheckMeetsTheTurnEnd(t *testing.T) {
+	e, gate, id, text := answerOnItsWay(t, nil)
+	reading, read := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	e.f.beforeNodeCall(DeviceSessionItems, func(context.Context, DeviceCall) error {
+		once.Do(func() { close(reading); <-read })
+		return nil
+	})
+	gate.release()
+	waitSignal(t, reading, "the recheck to read the transcript")
+	if n := e.s.relays.QueueCount("conv1"); n != 0 {
+		t.Fatalf("%d queued, and the recheck runs", n)
+	}
+	reported := make(chan struct{})
+	go func() { e.s.assistantTurnSettled(context.Background(), "server", "conv1"); close(reported) }()
+	waitFor(t, "the turn's end to wait for the recheck", func() bool {
+		return slices.ContainsFunc(goroutineStacks(), func(stack string) bool {
+			return strings.Contains(stack, "(*Service).assistantTurnSettled(") && strings.Contains(stack, ".BeginWakeCheck(")
+		})
+	})
+	close(read)
+	retriedOnce(t, e, gate, id, text)
+	<-reported
 }
 
 func anyString(v any) string {

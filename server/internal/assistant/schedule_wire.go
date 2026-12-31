@@ -4,19 +4,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -112,7 +114,7 @@ func (h scheduleHost) IsDirectionLeader(ctx context.Context, sessionID string) b
 func (h scheduleHost) UnassignedDirectionTodos(ctx context.Context, lead string) string {
 	return h.s.directionUnassignedTodos(ctx, lead)
 }
-func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.ensureFanoutLoaded(ctx) }
+func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.relays.EnsureLoaded(ctx) }
 func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
 	return h.s.exitRedact(ctx, text, sid, space)
 }
@@ -120,7 +122,7 @@ func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[strin
 	return h.s.fanoutSenderWindow(sender, now)
 }
 
-func (h scheduleHost) HandedOver(id string) bool { return h.s.handedOver(id) }
+func (h scheduleHost) HandedOver(id string) bool { return h.s.relays.HandedOver(id) }
 
 func (h scheduleHost) HumanSentFirst(session string, text string, line string) bool {
 	return h.s.humanSentFirst(session, text, line)
@@ -225,9 +227,9 @@ func (h scheduleHost) NoteReportTurn(session string) {
 func (h scheduleHost) ObserveStoreWriteErr(err error) { h.s.observeStoreWriteErr(err) }
 
 func (h scheduleHost) OwnerHold(now time.Time) func(schedule.Task, time.Time) time.Duration {
-	present := h.s.ownersPresent(now)
-	limits := h.s.relays.timings()
-	return func(task schedule.Task, due time.Time) time.Duration { return limits.runHold(present, task, due, now) }
+	present := h.s.relays.Presence(now)
+	limits := h.s.relays.Timings()
+	return func(task schedule.Task, due time.Time) time.Duration { return runHold(limits, present, task, due, now) }
 }
 
 func (h scheduleHost) PrepareSpace(ctx context.Context, machine string, space string) (string, error) {
@@ -272,7 +274,7 @@ func (h scheduleHost) ConversationLink(ctx context.Context, machine, sid string)
 }
 
 func (h scheduleHost) KeepConclusionLater(to, src, title, text, onceID string) (int, bool) {
-	return h.s.keepRelayLater(to, relayMsg{From: src, FromTitle: title, Tool: src, Text: text, OnceID: onceID, At: time.Now().UTC()})
+	return h.s.keepRelayLater(to, relay.Message{From: src, FromTitle: title, Tool: src, Text: text, OnceID: onceID, At: time.Now().UTC()})
 }
 
 func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) bool {
@@ -295,7 +297,7 @@ func (h scheduleHost) ScheduleFailureTarget(ctx context.Context, t schedule.Task
 	return h.s.scheduleFailureTarget(ctx, t)
 }
 
-func (h scheduleHost) ScheduledWake(id string, now time.Time) { h.s.scheduledWake(id, now) }
+func (h scheduleHost) ScheduledWake(id string, now time.Time) { h.s.relays.ScheduledWake(id, now) }
 
 func (h scheduleHost) SelfSpace(ctx context.Context, self string) (string, bool) {
 	return h.s.selfSpace(ctx, self)
@@ -581,8 +583,8 @@ func (h scheduleHost) ScheduledTodoAgent(id string) (string, string) {
 }
 
 func (h scheduleHost) SignalScheduledCheck(todoID, report, key, detail string, at time.Time, minutes int64, machine, session string) {
-	h.s.signal(superviseSignal{
-		Todo: todoID, Kind: sigCheck, Report: report, Key: key, At: at,
+	h.s.signal(supervisequeue.Signal{
+		Todo: todoID, Kind: supervisequeue.SigCheck, Report: report, Key: key, At: at,
 		Detail: detail, Minutes: int(minutes), Machine: machine, Session: session,
 	})
 }
@@ -833,7 +835,7 @@ func (s *Service) humanSentFirst(session, text, line string) bool {
 
 // keepNoticeLater keeps a scheduled run's notice, from the card source src under title, for conversation to.
 func (s *Service) keepNoticeLater(to, src, title, text string) (int, bool) {
-	return s.keepRelayLater(to, relayMsg{
+	return s.keepRelayLater(to, relay.Message{
 		From:      src,
 		FromTitle: title,
 		Tool:      src,

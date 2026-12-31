@@ -1693,7 +1693,7 @@ other scopes now govern only open to-dos' Agents and Agents no party started. St
 Agent a party dispatched without a to-do too: its session's title is the task, and no to-do decision is kept.
 
 **What reaches a conversation in its turn.** An A2A child's report (a question, completion, progress) waits while its
-parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a card on its way up (a chain card's
+parent's owner is on a turn (up to `relay.Timing.MaxTurn`) or the parent is busy, and a card on its way up (a chain card's
 relay, a to-do card's supervision entry) waits for its rung's turn to end. A cross-conversation message from the
 reporting chain sent with `conversation_send` while the receiver is running is queued in the relay queue as usual and
 also kept in the same in-turn book under its stable relay id. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's

@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -325,12 +326,12 @@ func TestPlacementCapacityWaitNotifiesSupervisorOnce(t *testing.T) {
 	e.advance(31 * time.Minute)
 	e.s.sweepPendingPlacement(ctx)
 
-	pending := func() []superviseSignal {
+	pending := func() []supervisequeue.Signal {
 		e.s.supervise.mu.Lock()
 		defer e.s.supervise.mu.Unlock()
-		var out []superviseSignal
+		var out []supervisequeue.Signal
 		for _, g := range e.s.supervise.pending {
-			if g.Todo == todoID && g.Kind == sigAdmissionWait {
+			if g.Todo == todoID && g.Kind == supervisequeue.SigAdmissionWait {
 				out = append(out, g)
 			}
 		}

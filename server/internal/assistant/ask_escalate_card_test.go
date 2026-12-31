@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -52,9 +53,8 @@ func TestAskEscalateUnattendedCard(t *testing.T) {
 			if len(events) != 1 || events[0]["card"] != ix.ID || events[0]["held"] != tc.held {
 				t.Fatalf("wrong escalation ledger: %+v", events)
 			}
-			e.s.relays.mu.Lock()
-			wake := e.s.relays.st.CardWakes[wakeID]
-			e.s.relays.mu.Unlock()
+			rs := relayNow(t, e.s)
+			wake := rs.CardWakes[wakeID]
 			if !wake.Done {
 				t.Fatal("handoff left an active reviewer wake")
 			}
@@ -139,8 +139,8 @@ func testAskEscalateDropsDeferredReviewerRetry(t *testing.T, legacy bool) {
 	wakeCtx := context.WithValue(ctx, routedWakeKey{}, wake)
 	const once = "card-retry"
 	if legacy {
-		msg := relayMsg{Card: ix.ID, At: now}
-		if err := s.keepCardWakes(ctx, map[string]cardWake{once: {To: wake.To, Msg: msg}}); err != nil {
+		msg := relay.Message{Card: ix.ID, At: now}
+		if err := s.keepCardWakes(ctx, map[string]relay.CardWake{once: {To: wake.To, Msg: msg}}); err != nil {
 			t.Fatal(err)
 		}
 		wakeCtx = ctx

@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
@@ -76,7 +77,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	var unsure []proto.Session
 	var inlineUpdates []SessionRef
 	var workingInlineUpdates []views.WorkingInlineUpdate
-	var a2aIdleRefs []a2aRef
+	var a2aIdleRefs []a2ahop.Ref
 	fm, hasMachine := s.fleetMachineByID(machine, false)
 	_, hasInlineStore := s.store().(views.InlineViewStore)
 	turnCtx := models.WithFleetTurnInventory(withRequestDeviceMemo(context.Background()))
@@ -103,16 +104,16 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		prev := wasStatus
 		s.projectReviewSession(s.runCtx(), sess, prev)
 		wasWorking := prev == proto.StatusWorking || wasWorkingBeforeUnknown
-		if sess.Assistant && sess.Status == proto.StatusWorking && (reconnected || !wasWorking) && (s.a2aInTurn.HasMatching(sess.SessionID, nil) || s.queuedFor(sess.SessionID) > 0) {
-			s.signalInTurn(s.runCtx(), machine, sess.SessionID)
+		if sess.Assistant && sess.Status == proto.StatusWorking && (reconnected || !wasWorking) && (s.a2aInTurn.HasMatching(sess.SessionID, nil) || s.relays.QueueCount(sess.SessionID) > 0) {
+			s.a2aHop.SignalInTurn(s.runCtx(), machine, sess.SessionID)
 		}
 		if !wasWorking && fleetstate.LateAnswer(sess, prev, wasRev) {
 			go s.turnResumeComponent().CheckAnswer(s.runCtx(), machine, sess)
 		}
 		reconnectStop := reconnected || wasReconnectedBeforeUnknown
 		lateRecovery := models.TurnErrorTransient(sess) || models.UpstreamInvalidArgument(sess) || sess.TurnErrorKind == proto.TurnErrorUsageLimit
-		if a2aIdle(sess) && (!wasA2AIdle || reconnected) {
-			a2aIdleRefs = append(a2aIdleRefs, a2aRef{machine, sess.SessionID})
+		if a2ahop.Idle(sess) && (!wasA2AIdle || reconnected) {
+			a2aIdleRefs = append(a2aIdleRefs, a2ahop.Ref{machine, sess.SessionID})
 		}
 		// The turn stopped on background work and its report woke it again within one of the node's list ticks: the stop never showed, only the woken flag turning on. It is held work all the same (#4187, #4419). By the background seen during the turn, not only in the last list: the list's background and its woken flag are not always read together.
 		if wasWorking && sess.WokeByTask && !wasWokeByTask {
@@ -222,7 +223,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 		s.conversationAttention().Refresh(sess, mainSession, mainMachine)
 	}
 	if len(list) > 0 && (before.Len() == 0 || reconnected) {
-		go missingReplyOf(s).Recheck(context.Background(), machine, list, s.relays.timings().maxTurn)
+		go missingReplyOf(s).Recheck(context.Background(), machine, list, s.relays.Timings().MaxTurn)
 	}
 	if len(list) > 0 && reconnected {
 		s.tasks.turns.Invalidate(machine)
@@ -249,10 +250,10 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 	for todo, group := range byTask {
 		go s.reconnectedTaskEnd(endCtx, machine, todo, connected, group, now)
 	}
-	s.roundsSeen(list)      // whose round each conversation is on (owner_preempt.go)
-	s.ownerRoundsSeen(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
+	s.roundsSeen(list)           // whose round each conversation is on (owner_preempt.go)
+	s.relays.ObserveOwners(list) // the owner-turn gates end with their rounds (relay_drain.go, #6394)
 	for _, ref := range a2aIdleRefs {
-		after(func() { s.a2aRecipientIdle(context.Background(), ref) })
+		after(func() { s.a2aHop.A2ARecipientIdle(context.Background(), ref) })
 	}
 	s.fleet.dirty.Note(machine, delta)
 	s.sessionsChanged(machine)
@@ -265,7 +266,7 @@ func (s *Service) setSessionsFromNode(machine string, list []proto.Session, p lo
 // turnEndSeen is what a working → stopped edge of sess starts: its finished push, the next message's suggestion and the turn's end for the conversations and tasks (TurnEnded). The caller ends a "just me" mark after it (justMeEnded).
 func (s *Service) turnEndSeen(ctx context.Context, machine string, sess proto.Session, now time.Time, after func(func())) {
 	ctx = s.observeEnd(ctx, machine, now)
-	s.delivery().TurnSettling(sess.SessionID)
+	s.relays.TurnSettling(sess.SessionID)
 	ref := SessionRef{MachineID: machine, SessionID: sess.SessionID}
 	s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(ref.MachineID), ref.SessionID)
 	if s.meetingHooks().TurnEnded(machine, sess.SessionID) { // no finished push, and the other turns' stay as they were
@@ -323,7 +324,7 @@ func (s *Service) reconnectedTurnEnd(ctx context.Context, machine string, sess p
 func (s *Service) reconnectedTaskEnd(ctx context.Context, machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
 	now := time.Now()
 	for _, sess := range group {
-		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.queuedFor(sess.SessionID) > 0 {
+		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.relays.QueueCount(sess.SessionID) > 0 {
 			return
 		}
 	}

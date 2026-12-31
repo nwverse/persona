@@ -1,4 +1,4 @@
-package supervisequeue
+package supervisequeue_test
 
 // Formal trace refinement tests for the bounded SuperviseHoldU1 TLA+ model
 // (spec/formal/supervisequeue/SuperviseHoldU1.tla). Every scenario drives the
@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -202,14 +203,14 @@ func superviseTraceHoldDeferRelease(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	busy := proto.Session{SessionID: "conv1", Status: proto.StatusWorking}
-	to := InTurn(busy, true, "conv1")
+	to := supervisequeue.InTurn(busy, true, "conv1")
 	if to != "conv1" {
 		t.Fatalf("InTurn = %q, want conv1", to)
 	}
 	r := newSuperviseTraceRecorder("hold_defer_release", "hold", map[string]any{
 		"recipient": "working", "listed": true,
 	})
-	h := (Hold{}).Defer(now, time.Time{}, to)
+	h := (supervisequeue.Hold{}).Defer(now, time.Time{}, to)
 	if !h.Pending(now) {
 		t.Fatal("deferred hold is not pending")
 	}
@@ -236,11 +237,11 @@ func superviseTraceHoldExpire(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("hold_expire", "hold", map[string]any{
 		"recipient": "idle", "listed": false,
 	})
-	h := (Hold{}).Defer(now, time.Time{}, "")
+	h := (supervisequeue.Hold{}).Defer(now, time.Time{}, "")
 	r.step([]string{"HoldDefer"}, map[string]any{
 		"holdPhase": "active", "holdCount": 1, "holdUntil": 1, "holdTo": "none",
 	})
-	later := now.Add(HoldMin)
+	later := now.Add(supervisequeue.HoldMin)
 	if h.Pending(later) || !h.Due(time.Time{}).Equal(later) {
 		t.Fatalf("hold pending=%v due=%v at %v", h.Pending(later), h.Due(time.Time{}), later)
 	}
@@ -259,7 +260,7 @@ func superviseTraceHoldSoonerRetry(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("hold_sooner_retry", "hold", map[string]any{
 		"recipient": "working", "listed": true,
 	})
-	h := (Hold{}).Defer(now, time.Time{}, InTurn(busy, true, "conv1"))
+	h := (supervisequeue.Hold{}).Defer(now, time.Time{}, supervisequeue.InTurn(busy, true, "conv1"))
 	r.step([]string{"HoldDefer"}, map[string]any{
 		"holdPhase": "active", "holdCount": 1, "holdUntil": 1, "holdTo": "conv",
 	})
@@ -290,11 +291,11 @@ func superviseTraceHoldExpireRedefer(t *testing.T) *superviseTraceRecorder {
 	r := newSuperviseTraceRecorder("hold_expire_redefer", "hold", map[string]any{
 		"recipient": "idle", "listed": false,
 	})
-	h := (Hold{}).Defer(now, time.Time{}, "")
+	h := (supervisequeue.Hold{}).Defer(now, time.Time{}, "")
 	r.step([]string{"HoldDefer"}, map[string]any{
 		"holdPhase": "active", "holdCount": 1, "holdUntil": 1, "holdTo": "none",
 	})
-	later := now.Add(HoldMin)
+	later := now.Add(supervisequeue.HoldMin)
 	if h.Pending(later) {
 		t.Fatal("hold still pending after HoldMin")
 	}
@@ -304,8 +305,8 @@ func superviseTraceHoldExpireRedefer(t *testing.T) *superviseTraceRecorder {
 		"expiredWhenDue": true,
 	})
 	again := h.Defer(later, time.Time{}, "")
-	if got := again.Due(time.Time{}).Sub(later); got != 2*HoldMin {
-		t.Fatalf("re-defer backoff = %v, want %v", got, 2*HoldMin)
+	if got := again.Due(time.Time{}).Sub(later); got != 2*supervisequeue.HoldMin {
+		t.Fatalf("re-defer backoff = %v, want %v", got, 2*supervisequeue.HoldMin)
 	}
 	r.step([]string{"HoldDefer"}, map[string]any{
 		"holdPhase": "active", "holdCount": 2, "holdUntil": 3, "holdTo": "none",
@@ -326,7 +327,7 @@ func superviseTraceGateStalledContext(t *testing.T) *superviseTraceRecorder {
 		Status:        proto.StatusWorking,
 		TurnErrorCode: proto.TurnErrorContextStalled,
 	}
-	if !HoldForSessionAt(&row, true, false, now) {
+	if !supervisequeue.HoldForSessionAt(&row, true, false, now) {
 		t.Fatal("stalled context did not gate supervision")
 	}
 	r.step([]string{"EvaluateHoldGate"}, map[string]any{
@@ -345,7 +346,7 @@ func superviseTraceGateUsageLimit(t *testing.T) *superviseTraceRecorder {
 		TurnErrorKind: proto.TurnErrorUsageLimit,
 		TurnError:     "usage limit reached",
 	}
-	if !HoldForSessionAt(&row, true, false, now) {
+	if !supervisequeue.HoldForSessionAt(&row, true, false, now) {
 		t.Fatal("active usage limit did not gate supervision")
 	}
 	r.step([]string{"EvaluateHoldGate"}, map[string]any{
@@ -359,7 +360,7 @@ func superviseTraceGateBlockedContinuation(t *testing.T) *superviseTraceRecorder
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	r := newSuperviseTraceRecorder("gate_blocked_continuation", "gate", nil)
 	row := proto.Session{SessionID: "conv", Status: proto.StatusBlocked}
-	if !HoldForSessionAt(&row, false, true, now) {
+	if !supervisequeue.HoldForSessionAt(&row, false, true, now) {
 		t.Fatal("blocked continuation was not gated")
 	}
 	r.step([]string{"EvaluateHoldGate"}, map[string]any{
@@ -373,13 +374,13 @@ func superviseTraceGateUngatedDispatch(t *testing.T) *superviseTraceRecorder {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	r := newSuperviseTraceRecorder("gate_ungated_dispatch", "gate", nil)
 	row := proto.Session{SessionID: "conv", Status: proto.StatusIdle}
-	if HoldForSessionAt(&row, true, false, now) {
+	if supervisequeue.HoldForSessionAt(&row, true, false, now) {
 		t.Fatal("idle session was gated")
 	}
 	r.step([]string{"EvaluateHoldGate"}, map[string]any{
 		"supervision": true, "evaluated": true,
 	})
-	if !QueuedReceiptCompletesSupervision(true, true, true, false) {
+	if !supervisequeue.QueuedReceiptCompletesSupervision(true, true, true, false) {
 		t.Fatal("ungated dispatch did not complete supervision receipt")
 	}
 	r.step([]string{"AttemptDispatch"}, map[string]any{
@@ -397,8 +398,8 @@ func superviseTraceTimerDrain(t *testing.T) *superviseTraceRecorder {
 	var rec *superviseTraceRecorder
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
-		var callbacks HoldCallbacks
-		timers := HoldTimers{}
+		var callbacks supervisequeue.HoldCallbacks
+		timers := supervisequeue.HoldTimers{}
 		rec = newSuperviseTraceRecorder("timer_drain", "timer", nil)
 		ran := false
 		mu.Lock()
@@ -428,8 +429,8 @@ func superviseTraceTimerDrain(t *testing.T) *superviseTraceRecorder {
 func superviseTraceTimerRescheduleStale(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	var mu sync.Mutex
-	var callbacks HoldCallbacks
-	timers := HoldTimers{}
+	var callbacks supervisequeue.HoldCallbacks
+	timers := supervisequeue.HoldTimers{}
 	fired := make(chan string, 2)
 	rec := newSuperviseTraceRecorder("timer_reschedule_stale", "timer", nil)
 	mu.Lock()
@@ -458,8 +459,8 @@ func superviseTraceTimerStopLocked(t *testing.T) *superviseTraceRecorder {
 	var rec *superviseTraceRecorder
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
-		var callbacks HoldCallbacks
-		timers := HoldTimers{}
+		var callbacks supervisequeue.HoldCallbacks
+		timers := supervisequeue.HoldTimers{}
 		ran := false
 		rec = newSuperviseTraceRecorder("timer_stop_locked", "timer", nil)
 		mu.Lock()
@@ -486,8 +487,8 @@ func superviseTraceTimerClose(t *testing.T) *superviseTraceRecorder {
 	var rec *superviseTraceRecorder
 	synctest.Test(t, func(t *testing.T) {
 		var mu sync.Mutex
-		var callbacks HoldCallbacks
-		timers := HoldTimers{}
+		var callbacks supervisequeue.HoldCallbacks
+		timers := supervisequeue.HoldTimers{}
 		ran := false
 		rec = newSuperviseTraceRecorder("timer_close", "timer", nil)
 		mu.Lock()
@@ -702,7 +703,7 @@ func superviseTraceDrainSettlingExpired(t *testing.T) *superviseTraceRecorder {
 func superviseTraceHeldBackTake(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	r := newSuperviseTraceRecorder("heldback_take", "drain", nil)
-	var h HeldBack
+	var h supervisequeue.HeldBack
 	h.Add("todo-1")
 	r.step([]string{"HeldBackAdd"}, map[string]any{
 		"heldBackState": "staged", "heldBackIssued": 1, "heldBackReturned": 0,
@@ -732,7 +733,7 @@ func superviseTraceParkedClassified(t *testing.T) *superviseTraceRecorder {
 		Queued:       []string{"owner msg"},
 		Capabilities: &proto.SessionCapabilities{QueueSendNow: &yes},
 	}
-	if !IdleParkedRuntimeQueue(sess) {
+	if !supervisequeue.IdleParkedRuntimeQueue(sess) {
 		t.Fatal("idle session with queued non-relayed input was not parked")
 	}
 	r := newSuperviseTraceRecorder("parked_classified", "parked", map[string]any{
@@ -753,7 +754,7 @@ func superviseTraceParkedWorkingNotClassified(t *testing.T) *superviseTraceRecor
 		Queued:       []string{"owner msg"},
 		Capabilities: &proto.SessionCapabilities{QueueSendNow: &yes},
 	}
-	if IdleParkedRuntimeQueue(sess) {
+	if supervisequeue.IdleParkedRuntimeQueue(sess) {
 		t.Fatal("working session was classified as idle parked")
 	}
 	r := newSuperviseTraceRecorder("parked_working_not_classified", "parked", map[string]any{
@@ -781,7 +782,7 @@ func superviseTraceParkedHeldWait(t *testing.T) *superviseTraceRecorder {
 	get := func(i int) (bool, bool, time.Time) {
 		return rows[i].withdrawn, rows[i].queued, rows[i].lookAfter
 	}
-	idx, wait := SelectForParkedRuntimeQueue(len(rows), 0, now, get)
+	idx, wait := supervisequeue.SelectForParkedRuntimeQueue(len(rows), 0, now, get)
 	if idx != -1 || wait != 30*time.Second {
 		t.Fatalf("SelectForParkedRuntimeQueue = (%d, %v), want (-1, 30s)", idx, wait)
 	}
@@ -804,7 +805,7 @@ func superviseTraceParkedAltWithdrawn(t *testing.T) *superviseTraceRecorder {
 	get := func(i int) (bool, bool, time.Time) {
 		return rows[i].withdrawn, rows[i].queued, rows[i].lookAfter
 	}
-	idx, wait := SelectForParkedRuntimeQueue(len(rows), 0, now, get)
+	idx, wait := supervisequeue.SelectForParkedRuntimeQueue(len(rows), 0, now, get)
 	if idx != 1 || wait != 0 {
 		t.Fatalf("SelectForParkedRuntimeQueue = (%d, %v), want (1, 0)", idx, wait)
 	}
@@ -819,7 +820,7 @@ func superviseTraceParkedAltWithdrawn(t *testing.T) *superviseTraceRecorder {
 
 func superviseTraceParkedRecheckCap(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
-	wait := ParkedDeliveryQueuedRecheckWait(30*time.Second, 30*time.Second)
+	wait := supervisequeue.ParkedDeliveryQueuedRecheckWait(30*time.Second, 30*time.Second)
 	if wait != 30*time.Second {
 		t.Fatalf("ParkedDeliveryQueuedRecheckWait = %v, want 30s", wait)
 	}
@@ -840,8 +841,8 @@ func superviseTraceSelectAnswerOverReport(t *testing.T) *superviseTraceRecorder 
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	candidates := []relayCandidate{
-		relayCandidate{0, false, false, false, RankReport, time.Time{}},
-		relayCandidate{0, false, false, false, RankAnswer, time.Time{}},
+		relayCandidate{0, false, false, false, supervisequeue.RankReport, time.Time{}},
+		relayCandidate{0, false, false, false, supervisequeue.RankAnswer, time.Time{}},
 	}
 	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 1 || wait != 0 {
@@ -860,8 +861,8 @@ func superviseTraceSelectHeldWait(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	candidates := []relayCandidate{
-		relayCandidate{30 * time.Second, false, false, false, RankOther, time.Time{}},
-		relayCandidate{60 * time.Second, false, false, false, RankOther, time.Time{}},
+		relayCandidate{30 * time.Second, false, false, false, supervisequeue.RankOther, time.Time{}},
+		relayCandidate{60 * time.Second, false, false, false, supervisequeue.RankOther, time.Time{}},
 	}
 	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != -1 || wait != 30*time.Second {
@@ -880,8 +881,8 @@ func superviseTraceSelectAgedOldest(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	candidates := []relayCandidate{
-		relayCandidate{0, false, false, false, RankReport, now},
-		relayCandidate{0, false, false, false, RankOther, now.Add(-10 * time.Minute)},
+		relayCandidate{0, false, false, false, supervisequeue.RankReport, now},
+		relayCandidate{0, false, false, false, supervisequeue.RankOther, now.Add(-10 * time.Minute)},
 	}
 	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 1 || wait != 0 {
@@ -900,8 +901,8 @@ func superviseTraceSelectOwnerOverAnswer(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	candidates := []relayCandidate{
-		relayCandidate{0, false, true, false, RankReport, time.Time{}},
-		relayCandidate{0, false, false, false, RankAnswer, time.Time{}},
+		relayCandidate{0, false, true, false, supervisequeue.RankReport, time.Time{}},
+		relayCandidate{0, false, false, false, supervisequeue.RankAnswer, time.Time{}},
 	}
 	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 0 || wait != 0 {
@@ -920,8 +921,8 @@ func superviseTraceSelectStuckAfterHeld(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	candidates := []relayCandidate{
-		relayCandidate{0, true, false, false, RankOther, time.Time{}},
-		relayCandidate{30 * time.Second, false, false, false, RankOther, time.Time{}},
+		relayCandidate{0, true, false, false, supervisequeue.RankOther, time.Time{}},
+		relayCandidate{30 * time.Second, false, false, false, supervisequeue.RankOther, time.Time{}},
 	}
 	idx, wait := pickRelay(candidates, now, 5*time.Minute, true)
 	if idx != 0 || wait != 0 {
@@ -943,9 +944,9 @@ func superviseTraceSelectStuckAfterHeld(t *testing.T) *superviseTraceRecorder {
 func superviseTraceDeliveredBoth(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	var tracker DeliveredTracker
-	key1 := SignalKey("sig", "k1")
-	key2 := SignalKey("sig", "k2")
+	var tracker supervisequeue.DeliveredTracker
+	key1 := supervisequeue.SignalKey("sig", "k1")
+	key2 := supervisequeue.SignalKey("sig", "k2")
 	r := newSuperviseTraceRecorder("delivered_both", "delivered", nil)
 	tracker.Record("conv-target", []string{key1}, now)
 	r.step([]string{"RecordDeliveredK1"}, map[string]any{
@@ -960,7 +961,7 @@ func superviseTraceDeliveredBoth(t *testing.T) *superviseTraceRecorder {
 	}
 	tracker.Record("conv-target", []string{key1}, now)
 	r.emit(nil)
-	if snap := tracker.Snapshot("conv-target"); len(snap) != 2 {
+	if snap := tracker.Snapshot()["conv-target"]; len(snap) != 2 {
 		t.Fatalf("duplicate Record grew snapshot to %d, want 2", len(snap))
 	}
 	return r
@@ -969,9 +970,9 @@ func superviseTraceDeliveredBoth(t *testing.T) *superviseTraceRecorder {
 func superviseTraceDeliveredPruned(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	var tracker DeliveredTracker
-	key1 := SignalKey("sig", "k1")
-	key2 := SignalKey("sig", "k2")
+	var tracker supervisequeue.DeliveredTracker
+	key1 := supervisequeue.SignalKey("sig", "k1")
+	key2 := supervisequeue.SignalKey("sig", "k2")
 	r := newSuperviseTraceRecorder("delivered_pruned", "delivered", nil)
 	tracker.Record("conv-target", []string{key1}, now)
 	r.step([]string{"RecordDeliveredK1"}, map[string]any{
@@ -996,9 +997,9 @@ func superviseTraceDeliveredPruned(t *testing.T) *superviseTraceRecorder {
 func superviseTraceDeliveredPostPruneSecondKey(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
-	var tracker DeliveredTracker
-	key1 := SignalKey("sig", "k1")
-	key2 := SignalKey("sig", "k2")
+	var tracker supervisequeue.DeliveredTracker
+	key1 := supervisequeue.SignalKey("sig", "k1")
+	key2 := supervisequeue.SignalKey("sig", "k2")
 	r := newSuperviseTraceRecorder("delivered_post_prune_second_key", "delivered", nil)
 	tracker.Record("conv-target", []string{key1}, now)
 	r.step([]string{"RecordDeliveredK1"}, map[string]any{
@@ -1024,7 +1025,7 @@ func superviseTraceDeliveredPostPruneSecondKey(t *testing.T) *superviseTraceReco
 	if !tracker.Has("conv-target", key1) || !tracker.Has("conv-target", key2) {
 		t.Fatal("fresh second key after prune was not unioned with the retained key")
 	}
-	if snap := tracker.Snapshot("conv-target"); len(snap) != 2 {
+	if snap := tracker.Snapshot()["conv-target"]; len(snap) != 2 {
 		t.Fatalf("post-prune snapshot len = %d, want 2", len(snap))
 	}
 	return r
@@ -1057,8 +1058,8 @@ func superviseTraceTimeoutLookReleased(t *testing.T) *superviseTraceRecorder {
 		{now.Add(maxWait), lookGap, true},
 	}
 	for i, c := range calls {
-		elapsed := DeliveryQueuedElapsed(since, c.at, maxWait)
-		wait, releasedElapsed, released := AdvanceRelayLook(
+		elapsed := supervisequeue.DeliveryQueuedElapsed(since, c.at, maxWait)
+		wait, releasedElapsed, released := supervisequeue.AdvanceRelayLook(
 			&deliveryQueued, &looks, &lookAfter,
 			now, time.Time{}, now, now, c.at,
 			lookGap, maxWait, 3,
@@ -1112,7 +1113,7 @@ func superviseTraceTimeoutRestTold(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	after := 30 * time.Minute
-	var tracker SetupTracker
+	var tracker supervisequeue.SetupTracker
 	sess := superviseUnconfirmedSession(proto.StatusIdle)
 	r := newSuperviseTraceRecorder("timeout_rest_told", "timeout", nil)
 
@@ -1145,7 +1146,7 @@ func superviseTraceTimeoutRestResetTold(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	after := 30 * time.Minute
-	var tracker SetupTracker
+	var tracker supervisequeue.SetupTracker
 	idle := superviseUnconfirmedSession(proto.StatusIdle)
 	r := newSuperviseTraceRecorder("timeout_rest_reset_told", "timeout", nil)
 	tracker.UnconfirmedRestDue([]proto.Session{idle}, now, after)
@@ -1174,19 +1175,19 @@ func superviseTraceTimeoutRestResetTold(t *testing.T) *superviseTraceRecorder {
 func superviseTraceTimeoutWakeDelivered(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	r := newSuperviseTraceRecorder("timeout_wake_delivered", "timeout", nil)
-	queued := WakeQueued()
+	queued := supervisequeue.WakeQueued()
 	text, err := queued.MarshalText()
 	if err != nil || string(text) != "queued" {
 		t.Fatalf("WakeQueued marshal = %q, %v", text, err)
 	}
 	r.step([]string{"WakeQueue"}, map[string]any{"wakePhase": "queued"})
-	confirming := WakeConfirming()
+	confirming := supervisequeue.WakeConfirming()
 	text, err = confirming.MarshalText()
 	if err != nil || string(text) != "pending_confirmation" {
 		t.Fatalf("WakeConfirming marshal = %q, %v", text, err)
 	}
 	r.step([]string{"WakeConfirm"}, map[string]any{"wakePhase": "pending_confirmation"})
-	delivered := WakeDelivered()
+	delivered := supervisequeue.WakeDelivered()
 	text, err = delivered.MarshalText()
 	if err != nil || string(text) != "delivered" {
 		t.Fatalf("WakeDelivered marshal = %q, %v", text, err)
@@ -1200,7 +1201,7 @@ func superviseTraceTimeoutWakeDelivered(t *testing.T) *superviseTraceRecorder {
 func superviseTraceTimeoutWakeUnknown(t *testing.T) *superviseTraceRecorder {
 	t.Helper()
 	r := newSuperviseTraceRecorder("timeout_wake_unknown", "timeout", nil)
-	var phase WakePhase
+	var phase supervisequeue.WakePhase
 	if err := phase.UnmarshalText([]byte("unexpected-token")); err != nil {
 		t.Fatalf("UnmarshalText error: %v", err)
 	}
@@ -1222,7 +1223,7 @@ func superviseTraceOfflineBackoffCapped(t *testing.T) *superviseTraceRecorder {
 	base := 30 * time.Second
 	maxCap := 90 * time.Second
 	logInterval := 10 * time.Minute
-	var tracker OfflineTracker
+	var tracker supervisequeue.OfflineTracker
 	r := newSuperviseTraceRecorder("offline_backoff_capped", "offline", nil)
 
 	delay, shouldLog, suppressed := tracker.Record("conv", base, maxCap, logInterval, now)
@@ -1270,7 +1271,7 @@ func superviseTraceOfflineSuppressed(t *testing.T) *superviseTraceRecorder {
 	base := 30 * time.Second
 	maxCap := 90 * time.Second
 	logInterval := 10 * time.Minute
-	var tracker OfflineTracker
+	var tracker supervisequeue.OfflineTracker
 	r := newSuperviseTraceRecorder("offline_suppressed", "offline", nil)
 	delay, shouldLog, suppressed := tracker.Record("conv", base, maxCap, logInterval, now)
 	if delay != 30*time.Second || !shouldLog || suppressed != 0 {
@@ -1320,7 +1321,7 @@ func superviseTraceOfflineCleared(t *testing.T) *superviseTraceRecorder {
 	base := 30 * time.Second
 	maxCap := 90 * time.Second
 	logInterval := 10 * time.Minute
-	var tracker OfflineTracker
+	var tracker supervisequeue.OfflineTracker
 	r := newSuperviseTraceRecorder("offline_cleared", "offline", nil)
 	tracker.Record("conv", base, maxCap, logInterval, now)
 	r.step([]string{"OfflineRecordLogged"}, map[string]any{
