@@ -343,6 +343,74 @@ func TestOwnerRestatementRealRecallSameDayAndNextDay(t *testing.T) {
 	}
 }
 
+func TestReleasedRBlockedByLaterSameTextEntryMark(t *testing.T) {
+	a, _ := newDispositionApp(t, nil)
+	a.c.Loc = time.UTC
+	a.c.Now = func() time.Time { return time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC) }
+	text := "Keep deployment notes concise and factual"
+	oldID := rootObserveOwnerWorkRows(t, a, text, "2026-12-28", map[int]string{2: text + " old", 3: text + " old again"})
+	if _, err := a.c.MarkWrongLiveDelta([]string{oldID}, "user", "wrong"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain ok=%v err=%v", ok, err)
+	}
+	newID := rootObserveOwnerWorkRows(t, a, text, "2026-12-30", map[int]string{4: text + " new", 5: text + " newer"})
+	if ids := recallOwnerIDs(t, a, text, "sess-r-before", newID); !containsID(ids, newID) {
+		t.Fatalf("R missing before later mark: %v", ids)
+	}
+	other := "i-other-same-text"
+	a.c.St.Lock()
+	a.c.St.S.Entries[other] = &entry.Entry{ID: other, Facet: entry.Interaction, Grain: entry.Action, Text: text,
+		Status: entry.Stable, Origin: entry.Behavior, Evidence: []entry.Evidence{rootOwnerEvidence("2026-12-29", 8, text+" other")}}
+	a.c.St.Unlock()
+	if _, err := a.c.MarkWrongLiveDelta([]string{other}, "user", "separate same-text mark"); err != nil {
+		t.Fatal(err)
+	}
+	if ids := recallOwnerIDs(t, a, text, "sess-r-pending-mark", newID); containsID(ids, newID) {
+		t.Fatalf("R returned with pending later same-text mark: %v", ids)
+	}
+	if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain later mark ok=%v err=%v", ok, err)
+	}
+	if ids := recallOwnerIDs(t, a, text, "sess-r-after-mark", newID); containsID(ids, newID) {
+		t.Fatalf("R returned after later same-text mark: %v", ids)
+	}
+}
+
+func TestOwnerRestatementOwnerLocationAcrossMidnightRecall(t *testing.T) {
+	oldLocal := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = oldLocal }()
+	a, _ := newDispositionApp(t, nil)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("location unavailable: %v", err)
+	}
+	a.c.Loc = loc
+	now := time.Date(2026, 12, 30, 18, 0, 0, 0, time.UTC)
+	a.c.Now = func() time.Time { return now }
+	text := "Keep deployment notes concise and factual"
+	oldID := rootObserveOwnerWorkRows(t, a, text, "2026-12-30", map[int]string{2: text + " old", 3: text + " old again"})
+	if _, err := a.c.MarkWrongLiveDelta([]string{oldID}, "user", "midnight mark"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain ok=%v err=%v", ok, err)
+	}
+	newID := rootObserveOwnerWorkRows(t, a, text, "2026-12-31", map[int]string{4: text + " new", 5: text + " newer"})
+	if newID == "" || newID == oldID {
+		t.Fatalf("midnight restatement id=%q old=%q", newID, oldID)
+	}
+	if got := a.dispositionSnapshot().Entries[newID]; got == nil || !entry.HasOwnerRelease(got) {
+		t.Fatalf("R missing release: %+v", got)
+	}
+	a.syncLedgerRejection("lr-earlier-date-only", nil, "", "user", "2026-12-30", "earlier date-only mark", "")
+	if ids := recallOwnerIDs(t, a, text, "sess-midnight-recall", newID); !containsID(ids, newID) {
+		t.Fatalf("cross-midnight R blocked in recall: %v", ids)
+	}
+}
+
 func TestExternalTombstoneMatchingCoversEntryRelationsAndNearScope(t *testing.T) {
 	a, _ := newDispositionApp(t, nil)
 	text := "Keep deployment notes short and factual before every release"

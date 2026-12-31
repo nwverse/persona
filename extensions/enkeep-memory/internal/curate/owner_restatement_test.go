@@ -191,6 +191,9 @@ func TestOwnerRestatementRejectsReplayUnverifiedAndRelay(t *testing.T) {
 func TestOwnerRestatementRequiresEveryMatchingTombstone(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
+	h.st.Lock()
+	h.st.S.Entries[h.oldID].Evidence[0].Day = "2026-12-02"
+	h.st.Unlock()
 	other := &entry.Entry{
 		ID: EntryID(entry.Interaction, entry.Action, h.quote, "other"), Facet: entry.Interaction, Grain: entry.Action,
 		Text: h.quote, Status: entry.Stable, Origin: entry.Behavior, Count: 1, First: "2026-11-30", Last: "2026-11-30",
@@ -214,7 +217,7 @@ func TestOwnerRestatementRequiresEveryMatchingTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = ev
-	blocked := ownerEvidence("chats/persona-other", "2026-12-02", 7, "other wording", entry.WhoSelf)
+	blocked := ownerEvidence("chats/persona-main", "2026-12-02", 1, h.quote, entry.WhoSelf)
 	in := &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Evidence: []entry.Evidence{blocked}}
 	h.st.Lock()
 	id := h.c.Observe(in, "test-run")
@@ -418,7 +421,7 @@ func TestReleasedRUnchangedByOldEvidenceOrRelay(t *testing.T) {
 		return &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate, Evidence: []entry.Evidence{ev}}
 	}
 	oldEv := ownerEvidence("chats/persona-main", h.oldDay, 1, h.quote, entry.WhoSelf)
-	relayEv := ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote, "person:other")
+	relayEv := ownerEvidence("chats/persona-main", "2026-12-03", 3, "[转达原话] "+h.quote, entry.WhoSelf)
 	h.st.Lock()
 	oldID := h.c.Observe(incoming(oldEv), "test-run")
 	relayID := h.c.Observe(incoming(relayEv), "test-run")

@@ -59,7 +59,13 @@ func releasedThrough(ts entry.LineageTombstone, release string) bool {
 	}
 	v := strings.TrimSpace(ts.MarkedAt)
 	if len(v) == 10 {
-		return v <= day
+		if _, err := time.Parse("2006-01-02", v); err != nil {
+			return false
+		}
+		if _, err := time.Parse("2006-01-02", day); err != nil {
+			return false
+		}
+		return v < day
 	}
 	mark, err1 := time.Parse(time.RFC3339Nano, v)
 	limit, err2 := time.Parse(time.RFC3339Nano, at)
@@ -151,6 +157,9 @@ func liveRestatementLanding(s *State, e *entry.Entry) *entry.Entry {
 
 func CheckOwnerRestatement(s *State, e *entry.Entry, id string, now time.Time, loc *time.Location) OwnerRestatementDecision {
 	d := OwnerRestatementDecision{}
+	if loc == nil {
+		loc = time.UTC
+	}
 	matches := MatchingTombstones(e, id, s.WrongLineages)
 	if len(matches) == 0 {
 		return d

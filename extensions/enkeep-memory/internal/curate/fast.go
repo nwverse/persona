@@ -582,14 +582,18 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 		fullState := c.snapshotForFast()
 		for _, id := range touchedIDs {
 			e := stageSt.S.Entries[id].Clone()
-			lineage := store.CheckOwnerRestatement(fullState, e, id, c.now(), c.loc())
+			judgeState := fullState
+			if len(deltaBatch) > 0 {
+				judgeState, _, _ = store.ApplyLiveDeltaOverlay(fullState, &store.LiveDeltaSnapshot{Events: deltaBatch})
+			}
+			lineage := store.CheckOwnerRestatement(judgeState, e, id, c.now(), c.loc())
 			if lineage.Blocked {
 				c.logf("fast_wrong_lineage_blocked")
 				continue
 			}
 			newID, fresh := lineage.Apply(e)
 			if newID != "" && !fresh {
-				entry.CopyOwnerRelease(e, fullState.Entries[newID])
+				entry.CopyOwnerRelease(e, judgeState.Entries[newID])
 			}
 			isPending := fastEntryIsVerifiedRequirement(stageSt.S, u.Ref, day, e)
 			if isPending {
