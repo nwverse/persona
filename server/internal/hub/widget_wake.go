@@ -1,8 +1,6 @@
 package hub
 
 import (
-	"slices"
-
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 )
 
@@ -44,22 +42,4 @@ func (la *liveActivities) wakeWidgets(st FleetState) {
 		return
 	}
 	la.WakeWidgets(st)
-}
-
-// widgetDevices are the phones that have widgets and can be pushed to; not a Mac or a watch (the widgets are the
-// iPhone's).
-func (p *Pusher) widgetDevices() []string {
-	if p == nil {
-		return nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	var out []string
-	for id, d := range p.devices {
-		if d.Kind != kindMac && d.Kind != "watch" && p.reachable(d) && devicePrefs(d.Prefs).Widgets {
-			out = append(out, id)
-		}
-	}
-	slices.Sort(out)
-	return out
 }

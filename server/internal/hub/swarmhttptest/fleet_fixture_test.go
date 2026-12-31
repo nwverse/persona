@@ -42,6 +42,7 @@ type fleetFixture struct {
 	peer    *rpc.Peer
 	lookups atomic.Int32
 	started atomic.Pointer[proto.Session] // what a start is answered with (start)
+	items   atomic.Pointer[[]proto.Item]  // what a read of any session's items on box is answered with (nil: that it is not there)
 	resyncs chan json.RawMessage
 }
 
@@ -150,6 +151,11 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 				}
 			}
 			return assistantwire.FleetSessionLookupResult{}, nil
+		case devicewire.MethodCall, devicewire.MethodReadCall:
+			if items := f.items.Load(); items != nil {
+				return map[string]any{"items": *items, "history": "h1", "from_seq": 0, "to_seq": len(*items)}, nil
+			}
+			return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "not there"}
 		case assistantwire.MethodHTTP:
 			body, err := json.Marshal(map[string]any{"session": f.started.Load()})
 			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}, err
@@ -174,11 +180,17 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 	if err := f.peer.Call(ctx, assistantwire.MethodHello, map[string]string{"id": fleetManager}, nil); err != nil {
 		t.Fatal(err)
 	}
+	f.online(t, true)
+	return f
+}
+
+// online has the manager say whether box is connected.
+func (f *fleetFixture) online(t *testing.T, is bool) {
+	t.Helper()
 	f.send(t, devicewire.EventState, devicewire.States{Machines: []devicewire.State{{
-		Connected: true, ConnectedAt: time.Now().UTC(), Machine: proto.Machine{ID: "box", Name: "Box", Online: true},
+		Connected: is, ConnectedAt: time.Now().UTC(), Machine: proto.Machine{ID: "box", Name: "Box", Online: is},
 	}}})
 	f.wantResyncs(t, 0)
-	return f
 }
 
 func (f *fleetFixture) send(t *testing.T, event string, params any) {

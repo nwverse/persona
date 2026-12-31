@@ -200,10 +200,7 @@ func (d *Devices) BlocksAgentSession(id, session, dir string) bool {
 			return false
 		}
 	}
-	m.mu.Lock()
-	home, real := m.info.Home, m.info.HomeReal
-	m.mu.Unlock()
-	return err != nil || dir == "" || proto.DirPatternMatchedOn(dir, home, real, patterns) != ""
+	return err != nil || dir == "" || m.folderMatches(dir, patterns)
 }
 
 // blockedAgentDirsParam is node.configure's agent_dirs_blocked: the patterns of the rules that block ([] when none

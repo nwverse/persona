@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -241,8 +242,8 @@ func (p codexSparePort) AbandonFreshStart(id string) {
 	p.n.mu.Lock()
 	p.n.localTranscripts.Paths().Delete(id)
 	p.n.settings.Delete(id)
-	delete(p.n.ultracodes, id)
 	p.n.mu.Unlock()
+	p.n.ultracodeBook.Forget(id)
 }
 
 func (p codexSparePort) Lock(id string) func() { return p.n.assistantExec().Life().Take(id) }
@@ -277,7 +278,7 @@ func (d w123bCodexCommandDeps) ShellEnvCarriers(assignments []string) (args, env
 }
 func (d w123bCodexCommandDeps) ShellFlag(shell string) string { return shellFlag(shell) }
 func (d w123bCodexCommandDeps) WithOpGuardEnv(env []string, dir string) []string {
-	return withOpGuardEnv(env, dir)
+	return secgate.WithOpGuardEnv(env, dir)
 }
 func (d w123bCodexCommandDeps) PowerShellCodexCommand(command string, args []string, routeCodex bool) string {
 	return powerShellCodexCommand(command, args, routeCodex)

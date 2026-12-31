@@ -46,9 +46,11 @@ type SessionsBotsRequest struct {
 	Sessions []wireids.SessionID `json:"sessions"`
 }
 
-// SessionsBots are those that are a bot's chats. One that is not among them is nobody's, or the computer does not know it any more.
+// SessionsBots are those that are a bot's chats, and those that the computer has seen to be no bot's. Of one that is in neither it does
+// not know whose it is: that is no word that it is nobody's.
 type SessionsBots struct {
-	Chats []SessionOfBot `json:"chats"`
+	Chats   []SessionOfBot      `json:"chats"`
+	Nobodys []wireids.SessionID `json:"nobodys,omitempty"`
 }
 
 // SessionOfBot is a chat of a bot: the folder it works in and the bot's own, "" when that is not known.

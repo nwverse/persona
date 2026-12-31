@@ -36,7 +36,7 @@ var startShellEnv = []string{
 	"POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD=true",
 }
 
-// startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (withOpGuardEnv) for Agent tabs.
+// startShellEnvFor returns startShellEnv plus the node's 1Password CLI guard environment (secgate.WithOpGuardEnv) for Agent tabs.
 func startShellEnvFor(nodeDir string) []string {
 	env := append([]string(nil), startShellEnv...)
 	return append(env, secgate.OpGuardEnvList(nodeDir)...)

@@ -59,6 +59,19 @@ HUB_PROGRAMS = ("personad", "persona-hub", "persona-manager")
 CORE_TAG = "persona_core_only"
 ARCH = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}[platform.machine()]
 PLAT = f"linux-{ARCH}"
+MIN_SHM_FREE_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _make_work_dir():
+    """Place the disposable ~500 MB package/site tree on /dev/shm when >= 2 GiB is free to avoid CI disk io_psi stalls."""
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK | os.X_OK):
+        try:
+            if shutil.disk_usage(shm).free >= MIN_SHM_FREE_BYTES:
+                return Path(tempfile.mkdtemp(prefix="persona-core-install-", dir=str(shm)))
+        except OSError:
+            pass
+    return Path(tempfile.mkdtemp(prefix="persona-core-install-"))
 
 
 class Failed(Exception):
@@ -272,7 +285,11 @@ def has_core_tag(binary, env):
 # --- the site --------------------------------------------------------------------------------------------------------
 
 class Site:
-    """The publisher's site: the flat directory over HTTP on the containers' gateway, with every path asked for."""
+    """The publisher's site: the flat directory over HTTP on the containers' gateway, with every path asked for.
+
+    Records `(client_ip, path)` per request so concurrent core and full containers hitting the same flat directory can
+    each assert their own HTTP request stream without cross-talk.
+    """
 
     def __init__(self, directory, address):
         asked, lock = [], threading.Lock()
@@ -286,8 +303,9 @@ class Site:
                 pass
 
             def do_GET(self):
+                client_ip = self.client_address[0] if self.client_address else ""
                 with lock:
-                    asked.append(self.path)
+                    asked.append((client_ip, self.path))
                 super().do_GET()
 
         self.server = http.server.ThreadingHTTPServer((address, 0), Handler)
@@ -300,9 +318,12 @@ class Site:
         with self.lock:
             return len(self.asked)
 
-    def since(self, mark):
+    def since(self, mark, client_ip=None):
         with self.lock:
-            return list(self.asked[mark:])
+            entries = self.asked[mark:]
+        if client_ip is None:
+            return [path for _, path in entries]
+        return [path for ip, path in entries if ip == client_ip]
 
     def close(self):
         self.server.shutdown()
@@ -323,8 +344,15 @@ class Machine:
 
     def __init__(self, name, network):
         self.name = name
+        self.network = network
         r = docker("run", "--detach", "--name", name, "--network", network, MACHINE, "sleep", "3600", timeout=300)
         check(r.returncode == 0, f"start {name}: {r.stderr.strip()}")
+        self.ip = must(
+            [DOCKER, "inspect", name, "--format", f"{{{{(index .NetworkSettings.Networks {json.dumps(network)}).IPAddress}}}}"],
+            30,
+            f"container IP of {name}",
+        ).strip()
+        check(bool(self.ip), f"container IP of {name} is empty")
 
     def sh(self, script, timeout=300):
         try:
@@ -483,7 +511,7 @@ def main():
     run_id = secrets.token_hex(4)
     prefix = f"persona-core-install-{run_id}"
     network, pg = f"{prefix}-net", f"{prefix}-pg"
-    work = Path(tempfile.mkdtemp(prefix="persona-core-install-"))
+    work = _make_work_dir()
     home = work / "home"
     (home / "tmp").mkdir(parents=True)
     site, machines, verdict, started = None, [], "FAIL", time.monotonic()
@@ -524,84 +552,142 @@ def main():
             release = pkg_future.result()
             core, full = ctr_future.result()
         machines.extend((core, full))
-        for program in PROGRAMS:
+
+        def _check_edition_tags(program):
             check(has_core_tag(release["core"] / f"{program}-{PLAT}", env), f"the core edition's {program} lacks {CORE_TAG}")
             check(not has_core_tag(release["full"] / f"{program}-{PLAT}", env), f"the full edition's {program} has {CORE_TAG}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROGRAMS)) as tpool:
+            list(tpool.map(_check_edition_tags, PROGRAMS))
         print(f"packages: {release['version']} for {PLAT}, both editions, served at {site_url}", flush=True)
 
-        # 1. The core edition, by the document.
-        mark = site.mark()
-        out, head = install(core, blocks, site_url, database("persona"), "core edition")
-        asked = site.since(mark)
-        check(not full_names(asked), f"the --core install asked for a full edition file: {full_names(asked)}")
-        check(f"/dl/core-personad-{PLAT}.gz" in asked and "/dl/core-SHA256SUMS" in asked, f"the --core install asked for {asked}")
-
-        def documented_checks(machine, expect_core):
+        def documented_checks(machine, head_script, expect_core):
             checks = blocks[4] if expect_core else blocks[4].replace("grep 'modules: loaded none'", "grep 'modules: loaded'") \
                 .replace("cat ~/.persona/bin/.edition", "test ! -e ~/.persona/bin/.edition")
-            return machine.sh(head + checks, 30)
+            return machine.sh(head_script + checks, 30)
 
-        def passes(machine, expect_core):
-            r = documented_checks(machine, expect_core)
+        def passes(machine, head_script, expect_core):
+            r = documented_checks(machine, head_script, expect_core)
             return r if r.returncode == 0 else None
 
-        try:
-            r = wait_for("the document's checks on the core edition", 180, lambda: passes(core, True))
-        except TimedOut:
-            raise Failed("the document's checks never passed on the core edition:\n" + documented_checks(core, True).stderr[-800:]
-                         + "\n" + core.log())
-        check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
-        check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
-        check("modules: loaded none" in r.stdout, "the manager's module list")
-        def _verify_core_program(program):
-            got = core.copy_out(f"/root/.persona/bin/{program}", work / f"installed-core-{program}")
-            check(sha256(got) == sha256(release["core"] / f"{program}-{PLAT}"), f"the installed {program} is not the core edition's build")
-            check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
-            list(vpool.map(_verify_core_program, HUB_PROGRAMS))
-        version = core.must("~/.persona/bin/personad version -v", "personad version")
-        check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
-              f"personad version -v: {version!r}")
-        def wait_hello_features(machine, seconds=30):
-            def probe():
-                code, body, _ = api(machine, "GET", "/api/v1/health")
-                if code != 0:
-                    return None
-                try:
-                    data = json.loads(body)
-                except json.JSONDecodeError:
-                    return None
-                feats = set(data.get("features") or [])
-                return feats if "modules" in feats else None
-            return wait_for("the hello modules marker", seconds, probe)
+        # Precompute expected SHA-256 digests once in parallel so core and full container checks do not re-hash them.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS) * 2) as hpool:
+            core_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(release["core"] / f"{p}-{PLAT}"), HUB_PROGRAMS)))
+            full_hub_hashes = dict(zip(HUB_PROGRAMS, hpool.map(lambda p: sha256(release["full"] / f"{p}-{PLAT}"), HUB_PROGRAMS)))
 
-        health = json.loads(r.stdout.splitlines()[0])
-        features = set(health.get("features") or [])
-        if "modules" not in features:
-            # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
-            # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
-            features = wait_hello_features(core, 30)
-        check("modules" in features, "the hello lacks the modules marker")
-        built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
-        module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
-        check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
-        client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
-        print(f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})",
-              flush=True)
-        print(browser_sign_in(core), flush=True)
-        mark = site.mark()
-        node = pair_node(core, head, node_blocks, release, work, env)
-        asked = site.since(mark)
-        check(not full_names(asked), f"the core node install asked for a full edition file: {full_names(asked)}")
-        check(f"/dl/core-persona-node-{PLAT}.gz" in asked and f"/dl/core-persona-link-{PLAT}.gz" in asked
-              and f"/dl/{release['version']}/core-manifest.json" in asked,
-              f"the core node install asked for {asked}")
-        print(f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link", flush=True)
-        print("core edition: installed by the document, hub and manager run, modules: loaded none", flush=True)
+        # Run phase 1 (core edition install/checks/browser sign-in/node pairing) and phase 4 (full edition
+        # install/checks/update check from the same flat directory) concurrently in their isolated containers and
+        # databases (`persona` vs `persona_full`). Per-container IP filtering on Site keeps HTTP request assertions
+        # exact, and phase 4 finishes before phase 2 mutates `dl/latest.json` and `dl/core-latest.json`.
+        dl = release["site"] / "dl"
+
+        def run_core_install_and_checks():
+            logs = []
+            mark = site.mark()
+            _, head = install(core, blocks, site_url, database("persona"), "core edition")
+            asked = site.since(mark, client_ip=core.ip)
+            check(not full_names(asked), f"the --core install asked for a full edition file: {full_names(asked)}")
+            check(f"/dl/core-personad-{PLAT}.gz" in asked and "/dl/core-SHA256SUMS" in asked, f"the --core install asked for {asked}")
+            try:
+                r = wait_for("the document's checks on the core edition", 180, lambda: passes(core, head, True))
+            except TimedOut:
+                raise Failed("the document's checks never passed on the core edition:\n"
+                             + documented_checks(core, head, True).stderr[-800:] + "\n" + core.log())
+            check('"ok":true' in r.stdout.replace(" ", ""), f"health: {r.stdout[:200]}")
+            check(r.stdout.strip().splitlines()[-1] == "core", f"the edition file says {r.stdout.strip().splitlines()[-1]!r}")
+            check("modules: loaded none" in r.stdout, "the manager's module list")
+
+            def _verify_core_program(program):
+                got = core.copy_out(f"/root/.persona/bin/{program}", work / f"installed-core-{program}")
+                check(sha256(got) == core_hub_hashes[program], f"the installed {program} is not the core edition's build")
+                check(has_core_tag(got, env), f"the installed {program} lacks {CORE_TAG}")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+                list(vpool.map(_verify_core_program, HUB_PROGRAMS))
+            version = core.must("~/.persona/bin/personad version -v", "personad version")
+            check(version.splitlines()[0] == release["version"] and f"channel release, build {release['build']}" in version,
+                  f"personad version -v: {version!r}")
+
+            def wait_hello_features(machine, seconds=30):
+                def probe():
+                    code, body, _ = api(machine, "GET", "/api/v1/health")
+                    if code != 0:
+                        return None
+                    try:
+                        data = json.loads(body)
+                    except json.JSONDecodeError:
+                        return None
+                    feats = set(data.get("features") or [])
+                    return feats if "modules" in feats else None
+                return wait_for("the hello modules marker", seconds, probe)
+
+            health = json.loads(r.stdout.splitlines()[0])
+            features = set(health.get("features") or [])
+            if "modules" not in features:
+                # The manager prints `modules: loaded none` slightly before its bus hello reaches the hub's /api/v1/health
+                # feature set; wait briefly for that handshake instead of flaking on a tight poll window.
+                features = wait_hello_features(core, 30)
+            check("modules" in features, "the hello lacks the modules marker")
+            built_in = {p.parent.name for p in (SERVER / "internal/modules").glob("*/module.json")}
+            module_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") in built_in)
+            check(not module_flags, f"the core-only hello announces built-in module flags: {module_flags}")
+            client_flags = sorted(f for f in features if f.startswith("module.") and f.removeprefix("module.") not in built_in)
+            logs.append(f"hello: modules marker present, no built-in module.<id> flag (client-only: {', '.join(client_flags) or 'none'})")
+            logs.append(browser_sign_in(core))
+            mark = site.mark()
+            node = pair_node(core, head, node_blocks, release, work, env)
+            asked = site.since(mark, client_ip=core.ip)
+            check(not full_names(asked), f"the core node install asked for a full edition file: {full_names(asked)}")
+            check(f"/dl/core-persona-node-{PLAT}.gz" in asked and f"/dl/core-persona-link-{PLAT}.gz" in asked
+                  and f"/dl/{release['version']}/core-manifest.json" in asked,
+                  f"the core node install asked for {asked}")
+            logs.append(f"node: {node['id']} paired and online over Persona Link; core persona-node and persona-link")
+            logs.append("core edition: installed by the document, hub and manager run, modules: loaded none")
+            return head, logs
+
+        def run_full_install_and_checks():
+            mark = site.mark()
+            _, full_head = install(full, blocks, site_url, database("persona_full"), "full edition",
+                                   edit=lambda s: s.replace(" --core", ""))
+            asked = site.since(mark, client_ip=full.ip)
+            check(not core_names(asked), f"the full install asked for a core file: {core_names(asked)}")
+            check(f"/dl/personad-{PLAT}.gz" in asked and "/dl/SHA256SUMS" in asked, f"the full install asked for {asked}")
+            try:
+                r = wait_for("the checks on the full edition", 180, lambda: passes(full, full_head, False))
+            except TimedOut:
+                raise Failed("the checks never passed on the full edition:\n"
+                             + documented_checks(full, full_head, False).stderr[-800:] + "\n" + full.log())
+            loaded = re.search(r"modules: loaded (.+)", r.stdout)
+            check(loaded and loaded.group(1).strip() != "none",
+                  f"the full edition's manager loaded {loaded.group(1) if loaded else '?'}")
+
+            def _verify_full_program(program):
+                got = full.copy_out(f"/root/.persona/bin/{program}", work / f"installed-full-{program}")
+                check(sha256(got) == full_hub_hashes[program], f"the installed {program} is not the full edition's build")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
+                list(vpool.map(_verify_full_program, HUB_PROGRAMS))
+            mark = site.mark()
+            code, body, err = api(full, "POST", "/api/v1/hub/update/check")
+            check(code == 0, f"the full hub's update check failed: {err.strip()[-400:]}")
+            asked = site.since(mark, client_ip=full.ip)
+            check("/dl/latest.json" in asked and not core_names(asked), f"the full hub's update check asked for {asked}")
+            return f"full edition: installed from the same directory, modules: loaded {loaded.group(1).strip()}"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as inst_pool:
+            core_inst_f = inst_pool.submit(run_core_install_and_checks)
+            full_inst_f = inst_pool.submit(run_full_install_and_checks)
+            head, core_logs = core_inst_f.result()
+            full_log = full_inst_f.result()
+        for line in core_logs:
+            print(line, flush=True)
+        print(full_log, flush=True)
+
+        # Stop the full container before mutating dl/latest.json for the core update-isolation checks.
+        docker("rm", "--force", "--volumes", full.name, timeout=60)
 
         # 2. Updates stay core-only. A newer release of each edition appears; the hub sees only its own.
         newer_core, newer_full = "v0.0.1-ci-core", "v9.9.9-ci-full"
-        dl = release["site"] / "dl"
         real_core_manifest = (dl / "core-latest.json").read_text()
         (dl / "core-latest.json").write_text(manifest(release, newer_core, later(release["build"], 1), "core"))
         (dl / "latest.json").write_text(manifest(release, newer_full, later(release["build"], 2), "full"))
@@ -613,7 +699,7 @@ def main():
         check(view.get("can_update") is True, f"a release build with an update URL does not update itself: {body[:400]}")
         check(latest.get("version") == newer_core and latest.get("newer") is True,
               f"the hub's newest release is {latest.get('version')!r}, want the core edition's {newer_core}")
-        asked = site.since(mark)
+        asked = site.since(mark, client_ip=core.ip)
         check("/dl/core-latest.json" in asked and "/dl/latest.json" not in asked, f"the update check asked for {asked}")
         # A full manifest under the core's name is refused: the hub does not offer it.
         (dl / "core-latest.json").write_text(manifest(release, newer_full, later(release["build"], 3), "full"))
@@ -629,40 +715,12 @@ def main():
         mark = site.mark()
         again = core.must(head + blocks[2].replace(" --core", ""), "the installer again without --core", timeout=600)
         check("core edition" in again, f"the installer did not say it keeps the core edition:\n{again[-600:]}")
-        asked = site.since(mark)
+        asked = site.since(mark, client_ip=core.ip)
         check(not full_names(asked) and core_names(asked), f"the second install asked for {asked}")
         got = core.copy_out("/root/.persona/bin/personad", work / "installed-again-personad")
-        check(sha256(got) == sha256(release["core"] / f"personad-{PLAT}"), "the second install replaced the core edition's personad")
+        check(sha256(got) == core_hub_hashes["personad"], "the second install replaced the core edition's personad")
         check(core.must("cat ~/.persona/bin/.edition", "the edition file").strip() == "core", "the edition file changed")
         print("installer: a second run without --core kept the core edition", flush=True)
-
-        # 4. The full edition from the same directory: the same commands without --core.
-        # Stop the core container first so its background update poller cannot hit /dl/core-latest.json while we
-        # record the full install's own HTTP requests on the shared Site.
-        docker("rm", "--force", "--volumes", core.name, timeout=60)
-        shutil.copy2(release["full"] / "latest.json", dl / "latest.json")
-        mark = site.mark()
-        install(full, blocks, site_url, database("persona_full"), "full edition", edit=lambda s: s.replace(" --core", ""))
-        asked = site.since(mark)
-        check(not core_names(asked), f"the full install asked for a core file: {core_names(asked)}")
-        check(f"/dl/personad-{PLAT}.gz" in asked and "/dl/SHA256SUMS" in asked, f"the full install asked for {asked}")
-        try:
-            r = wait_for("the checks on the full edition", 180, lambda: passes(full, False))
-        except TimedOut:
-            raise Failed("the checks never passed on the full edition:\n" + documented_checks(full, False).stderr[-800:] + "\n" + full.log())
-        loaded = re.search(r"modules: loaded (.+)", r.stdout)
-        check(loaded and loaded.group(1).strip() != "none", f"the full edition's manager loaded {loaded.group(1) if loaded else '?'}")
-        def _verify_full_program(program):
-            got = full.copy_out(f"/root/.persona/bin/{program}", work / f"installed-full-{program}")
-            check(sha256(got) == sha256(release["full"] / f"{program}-{PLAT}"), f"the installed {program} is not the full edition's build")
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(HUB_PROGRAMS)) as vpool:
-            list(vpool.map(_verify_full_program, HUB_PROGRAMS))
-        mark = site.mark()
-        code, body, err = api(full, "POST", "/api/v1/hub/update/check")
-        check(code == 0, f"the full hub's update check failed: {err.strip()[-400:]}")
-        asked = site.since(mark)
-        check("/dl/latest.json" in asked and not core_names(asked), f"the full hub's update check asked for {asked}")
-        print(f"full edition: installed from the same directory, modules: loaded {loaded.group(1).strip()}", flush=True)
         verdict = "PASS"
     except Failed as e:
         print(f"core-install: {e}", file=sys.stderr)

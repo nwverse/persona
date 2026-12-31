@@ -205,6 +205,25 @@ type botChatMeta struct {
 	folderIDs   map[string]proto.OrcaRef
 	folderNames map[string]string
 	untitled    map[string]proto.OrcaRef // the chats, closed ones too, that Orca has no name for, by their bot's id
+	nobodys     map[string]bool          // the open chats that are no bot's (nobodysOf)
+}
+
+// nobodysOf are those of chats, open in Orca now, that are no bot's: Orca has just listed all chats of all its bots, ofBots, without
+// them, and has them in no workspace of a bot's. It takes a complete list, read after chats: that a chat is not in one that is not, or
+// that Orca does not have a chat open any more, says nothing.
+func nobodysOf(chats []orcaChat, ofBots map[string]bool, homes []orcaBotHome) map[string]bool {
+	nobodys := map[string]bool{}
+	for _, c := range chats {
+		if path := c.tree.Path; path != "" && c.tree.Bot == "" && !c.tree.BotHome && !ofBots[c.orca] &&
+			!slices.ContainsFunc(homes, func(h orcaBotHome) bool { return UnderBot(path, h.folder) }) {
+			nobodys[c.orca] = true
+		}
+	}
+	return nobodys
+}
+
+func (m *botChatMeta) isNobodys(orca string) bool {
+	return m != nil && m.nobodys[orca] && m.botIDs[orca] == ""
 }
 
 func (m *botChatMeta) botNameFor(orca string) (string, bool) {
@@ -305,6 +324,7 @@ func (m *botChatMeta) copyOf(o *botChatMeta, of func(bot proto.OrcaRef) bool) {
 			m.untitled[id] = owner
 		}
 	}
+	m.nobodys = o.nobodys
 	for folder, owner := range o.folderIDs {
 		if !of(owner) {
 			continue
@@ -322,7 +342,7 @@ func (m *botChatMeta) same(o *botChatMeta) bool {
 	}
 	return maps.Equal(m.names, o.names) && maps.Equal(m.titles, o.titles) && maps.Equal(m.botIDs, o.botIDs) &&
 		maps.Equal(m.homes, o.homes) && maps.Equal(m.folderIDs, o.folderIDs) && maps.Equal(m.folderNames, o.folderNames) &&
-		maps.Equal(m.untitled, o.untitled)
+		maps.Equal(m.untitled, o.untitled) && maps.Equal(m.nobodys, o.nobodys)
 }
 
 // orcaBotsState is the bridge's part for the bots.
@@ -420,7 +440,7 @@ func (b *Bridge) recheckedBots(ctx context.Context, chats []orcaChat) bool {
 	meta := newBotChatMeta()
 	for id := range moved {
 		bot, folder := known.bot(id)
-		if open, titles, untitled, err := b.c.BotChatTitles(ctx, &bot); err == nil {
+		if open, titles, untitled, _, err := b.c.BotChatTitles(ctx, &bot); err == nil {
 			meta.take(&bot, folder, open, titles, untitled)
 		} else {
 			delete(moved, id)
@@ -585,10 +605,14 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	live := map[string]bool{}    // the questions waiting now, and whether a chat Persona lists can hold their card
 	waiting := map[string]bool{} // the items waiting on the owner, by the question they ask
 	read := map[string]bool{}    // the bots whose items were read
+	ofBots, complete := map[string]bool{}, true
 	for i := range bots {
 		bot := &bots[i]
 		botName := strings.TrimSpace(bot.Name)
-		if open, titles, untitled, err := b.c.BotChatTitles(ctx, bot); err == nil {
+		if open, titles, untitled, all, err := b.c.BotChatTitles(ctx, bot); err == nil {
+			for _, o := range all {
+				ofBots[string(o)] = true
+			}
 			for _, o := range open {
 				if p := personaOf[string(o)]; p != "" {
 					homes.keep[p] = true
@@ -603,7 +627,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 			if p := personaOf[home]; folder != "" && (p != "" || bot.BotID != "" || botName != "") {
 				homes.homes = append(homes.homes, orcaBotHome{folder: folder, session: p, botID: proto.BotID(bot.BotID), botName: botName})
 			}
-		} else if prev != nil {
+		} else if complete = false; prev != nil {
 			meta.copyOf(prev, func(owner proto.OrcaRef) bool { return owner == bot.BotID })
 		}
 		items, err := b.c.BotItems(ctx, bot.BotID, proto.OrcaItemNeedsYou)
@@ -637,6 +661,9 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		}
 	}
 	b.bots.mu.Unlock()
+	if complete {
+		meta.nobodys = nobodysOf(chats, ofBots, homes.homes)
+	}
 	slices.SortFunc(homes.homes, func(a, b orcaBotHome) int { return strings.Compare(a.folder, b.folder) })
 	if ctx.Err() != nil {
 		return

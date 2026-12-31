@@ -845,7 +845,7 @@ func TestGuestRuntimeGuardsRound5Regressions(t *testing.T) {
 	if handled, _, err := n.launcherModes(context.Background(), stoppedGuestID, "codex", "claude", "gpt-5", "", ""); !handled || err == nil {
 		t.Fatalf("launcherModes(stopped guest) = (%v, %v), want handled+error", handled, err)
 	}
-	if err := n.setUltracode(context.Background(), stoppedGuestID, nil, true); err == nil {
+	if _, err := n.ultraSwitches().Set(context.Background(), stoppedGuestID, nil, true); err == nil {
 		t.Fatal("setUltracode(dismiss_lost) allowed mutating stopped Claude extension guest")
 	}
 
@@ -1604,7 +1604,7 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 
 	// P2-1: setUltracode, launcherModes, and saveStoppedClaudeMode fail closed when stateMissed is closed.
 	on := true
-	if err := missedNode.setUltracode(context.Background(), "11111111-1111-1111-1111-111111111111", &on, false); err == nil {
+	if _, err := missedNode.ultraSwitches().Set(context.Background(), "11111111-1111-1111-1111-111111111111", &on, false); err == nil {
 		t.Fatal("setUltracode succeeded when stateMissed is closed")
 	}
 	if _, _, err := missedNode.launcherModes(context.Background(), "11111111-1111-1111-1111-111111111111", "claude", "", "", "plan", ""); err == nil {

@@ -77,8 +77,8 @@ managed_test.go 2
 mcp_gate_tools_test.go 2
 model_probe_test.go 1
 model_source_codex_test.go 1
-modelrun_agy_pool_test.go 3
-modelrun_test.go 8
+modelrun_agy_pool_test.go 0
+modelrun_test.go 7
 opencodebridge_test.go 1
 paseobridge_test.go 1
 pathlaunchers_agy_test.go 9
@@ -88,8 +88,6 @@ prompts_golden_test.go 1
 readonly_start_test.go 2
 routine_check_test.go 1
 runner_handover_gate_test.go 1
-secretenv_test.go 1
-secretrun_test.go 2
 selfprogram_test.go 1
 skills_import_test.go 2
 suggestion_test.go 1

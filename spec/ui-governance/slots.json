@@ -62,6 +62,7 @@
             "web/src/views/LazyOverlay.tsx",
             "web/src/views/SectionAdd.tsx",
             "web/src/views/StartSessionButton.tsx",
+            "web/src/views/after-paint.tsx",
             "web/src/views/agents/AgentsAdd.tsx",
             "web/src/views/assistant/AssistantChat.tsx",
             "web/src/views/assistant/MochiFace.tsx",
@@ -270,7 +271,8 @@
         "web/src/views/shell/chat/MessageStream.tsx": {"bindings": ["renderProcessBlocks", "renderInteractiveCards"]},
         "web/src/views/chat/SegmentView.tsx": {"containers": ["SegmentView"], "bindings": ["Answer", "BubbleText", "TurnMemoryInjections"]},
         "web/src/views/chat/TurnMemoryInjections.tsx": {"bindings": ["TurnMemoryInjections"]},
-        "web/src/views/shell/chat/Messages.tsx": {"bindings": ["MergedBubble", "PeerMessage", "InjectedHint"]}
+        "web/src/views/shell/chat/Messages.tsx": {"bindings": ["MergedBubble", "InjectedHint"]},
+        "web/src/views/chat/PeerMessages.tsx": {"bindings": ["PeerMessage"]}
       }
     },
     {

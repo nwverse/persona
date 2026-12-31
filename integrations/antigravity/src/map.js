@@ -1336,6 +1336,133 @@ async function readCheckpointSliceAsync(target, byteStart, byteEnd, expectedStep
   }
 }
 
+async function readTranscriptTailSliceAsync(target, byteStart, byteEnd, opts = {}) {
+  const reqSignal = opts?.signal;
+  if (reqSignal?.aborted) throw abortErr(reqSignal);
+  const length = byteEnd - byteStart;
+  const maxBytes = Number.isInteger(opts?.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : HUGE_TRANSCRIPT_READ_BYTES;
+  if (!target || byteStart < 0 || length <= 0 || length > maxBytes) return null;
+  const reqPrio = normalizePriority(opts?.priority ?? "high");
+  const effPrio = Math.max(reqPrio, opts?._parentCtrl?.prio ?? 0);
+  const endHigh = effPrio >= 2 ? beginHighWork() : null;
+  const isHuge = length > HUGE_TRANSCRIPT_READ_BYTES;
+  const isSmall = !isHuge && length <= SMALL_TRANSCRIPT_BYTES;
+  const makeCtrl = () => makeWorkCtrl(effPrio, reqSignal, opts?._parentCtrl);
+  let ctrl = makeCtrl();
+  try {
+    for (;;) {
+      try {
+        return await withTranscriptReadSlot(ctrl, async () => {
+          const handle = await openAsync(target, "r");
+          try {
+            if (opts?.dev !== undefined && opts?.ino !== undefined) {
+              const st = await handle.stat();
+              if (st.dev !== opts.dev || st.ino !== opts.ino || st.size < byteEnd) return null;
+            }
+            const checkBoundary = byteStart > 0;
+            const readStart = checkBoundary ? byteStart - 1 : 0;
+            const readLen = checkBoundary ? length + 1 : length;
+            const buf = await readRangeAsync(handle, readStart, readLen, ctrl);
+            if (buf.length !== readLen) return null;
+            if (checkBoundary && buf[0] !== 10) return null;
+            const sliceBuf = checkBoundary ? buf.subarray(1) : buf;
+            const parsed = await parseTranscriptBufferAsync(sliceBuf, undefined, "", "", undefined, undefined, ctrl);
+            if (parsed.branch || parsed.committedTail || parsed.committedRestored || parsed.out.length === 0) {
+              return null;
+            }
+            if (Number.isInteger(opts?.minStepIndex) &&
+                typeof parsed.out[0]?.step_index === "number" &&
+                parsed.out[0].step_index < opts.minStepIndex) {
+              return null;
+            }
+            return parsed.out;
+          } finally {
+            await handle.close();
+          }
+        }, isHuge, isSmall);
+      } catch (err) {
+        if (!isPreemptedError(err)) throw err;
+        if (reqSignal?.aborted) throw abortErr(reqSignal);
+        ctrl.cleanup?.();
+        ctrl = makeCtrl();
+      }
+    }
+  } catch (err) {
+    if (err?.code === "cancelled" || reqSignal?.aborted) throw err;
+    return null;
+  } finally {
+    ctrl.cleanup?.();
+    endHigh?.();
+  }
+}
+
+function collectStepMedia(step, index, stepOffset, media) {
+  if (!step) return;
+  const type = step.type;
+  if ((type !== "USER_INPUT" && type !== "GENERIC") || !Array.isArray(step.media) || step.media.length === 0) {
+    return;
+  }
+  if (type === "USER_INPUT") {
+    if (step.source && step.source !== "USER_EXPLICIT") return;
+    const text = cleanUserText(step.content);
+    if (isCompactCommand(text)) return;
+    const k = typeof step.step_index === "number" ? step.step_index : stepOffset + index;
+    const seq = k + 1;
+    const identity = step[STEP_IDENTITY] ?? stepIdentity(step);
+    const line = identity ? (identity.includes("@") ? identity : `${seq}@${identity}`) : String(seq);
+    const attached = attachedImagePaths(text);
+    for (const [idx, ref] of step.media.entries()) {
+      if (!isImageReference(ref)) continue;
+      const local = ref.uri && localMediaPath(ref.uri);
+      if (local && attached.has(local)) continue;
+      media.set(`${line}#media${idx}`, ref);
+    }
+    return;
+  }
+  const k = typeof step.step_index === "number" ? step.step_index : stepOffset + index;
+  const seq = k + 1;
+  const identity = step[STEP_IDENTITY] ?? stepIdentity(step);
+  const line = identity ? (identity.includes("@") ? identity : `${seq}@${identity}`) : String(seq);
+  for (const [idx, ref] of step.media.entries()) {
+    if (!isImageReference(ref)) continue;
+    media.set(`${line}#media${idx}`, ref);
+  }
+}
+
+function indexMediaSteps(steps, opts = {}) {
+  const media = new Map();
+  if (!Array.isArray(steps) || steps.length === 0) return media;
+  const stepOffset = Number.isInteger(opts.stepOffset) ? opts.stepOffset : 0;
+  for (let i = 0; i < steps.length; i++) {
+    collectStepMedia(steps[i], i, stepOffset, media);
+  }
+  return media;
+}
+
+async function indexMediaStepsAsync(steps, opts = {}) {
+  const prio = normalizePriority(opts.priority ?? "normal");
+  const ctrl = opts._ctrl || { prio, signal: opts.signal, wake: null, onPromote: null };
+  if (ctrl.signal?.aborted) throw abortErr(ctrl.signal);
+  const media = new Map();
+  if (!Array.isArray(steps) || steps.length === 0) return media;
+  const endHigh = prio >= 2 ? beginHighWork() : null;
+  const stepOffset = Number.isInteger(opts.stepOffset) ? opts.stepOffset : 0;
+  try {
+    let t0 = Date.now();
+    for (let i = 0; i < steps.length; i++) {
+      collectStepMedia(steps[i], i, stepOffset, media);
+      if (((i + 1) & 63) === 0 &&
+          (ctrl.signal?.aborted || Date.now() - t0 >= YIELD_SLICE_MS || (ctrl.prio === 0 && activeHighWork > 0))) {
+        await yieldCooperative(ctrl);
+        t0 = Date.now();
+      }
+    }
+    return media;
+  } finally {
+    endHigh?.();
+  }
+}
+
 function awaitFlightWithSignal(flight, signal) {
   if (!signal) {
     flight.waiters++;
@@ -1870,7 +1997,7 @@ function cleanUserText(raw, opts) {
   }
   return body.trim();
 }
-export{HUGE_TRANSCRIPT_READ_BYTES,cancelledAfterToolsTurnError,isCompletedGenericResult,isPlannerErrorStep,parseTranscriptBuffer,plannerHasMoreCalls,resolveProjectedHistory,SAMPLED_VERIFY_MIN_BYTES,isUpdateStepsTool,hasExternalOutput,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,PREFIX,RUNTIME,abortErr,agyModeToPersona,applyHandoffIdentities,beginHighWork,captureTranscriptCursor,canonicalizeManagedBrainPath,cleanAssistantText,cleanGenericOutput,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,clearPagingBrain,completedReply,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isSilentFinishTailNoise,itemWeight,itemsStateCacheStats,lookupCachedItem,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,mapToolCall,mapToolInput,mapToolName,markImmutableSteps,modelWork,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,saveCheckpointIndex,setSampledVerifyMinBytes,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,toAgyId,toPersonaId,touchTranscriptRevision,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,verifiedTranscriptVersion,workspacePathOf};
+export{HUGE_TRANSCRIPT_READ_BYTES,cancelledAfterToolsTurnError,indexMediaSteps,indexMediaStepsAsync,isCompletedGenericResult,isPlannerErrorStep,parseTranscriptBuffer,plannerHasMoreCalls,resolveProjectedHistory,SAMPLED_VERIFY_MIN_BYTES,isUpdateStepsTool,hasExternalOutput,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,PREFIX,RUNTIME,abortErr,agyModeToPersona,applyHandoffIdentities,beginHighWork,captureTranscriptCursor,canonicalizeManagedBrainPath,cleanAssistantText,cleanGenericOutput,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,clearPagingBrain,completedReply,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isSilentFinishTailNoise,itemWeight,itemsStateCacheStats,lookupCachedItem,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,mapToolCall,mapToolInput,mapToolName,markImmutableSteps,modelWork,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,readTranscriptTailSliceAsync,releaseColdTranscriptCaches,rememberObservedWake,saveCheckpointIndex,setSampledVerifyMinBytes,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,toAgyId,toPersonaId,touchTranscriptRevision,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,verifiedTranscriptVersion,workspacePathOf};
 
 const streamTimeout=s=>s?.type==="ERROR_MESSAGE"&&/\bstream idle timeout \(10m0s\)/i.test(s.error||s.content);export const stalledContextError={turn_error_kind:"user",turn_error_code:"context_stalled"};export function repeatedStreamTimeout(steps,after=-1,i=steps.length-1){const l=steps[i],x=l?.step_index??i;if(x<=after||!streamTimeout(l))return!1;for(;--i>=0;){const s=steps[i];if(s.type==="ERROR_MESSAGE")return streamTimeout(s)&&(s.step_index??i)<x;if(completedReply(s)||s.type==="CHECKPOINT")break}return!1}
 

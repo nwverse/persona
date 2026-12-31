@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -265,7 +266,7 @@ func DriveEffort(ctx context.Context, d EffortKeys, pane, effort string, canType
 		s, err := d.ReadPane(ctx, pane)
 		if err == nil && effortPicker(s) == "" {
 			pickerGone = true
-			return EffortOutcome(s, effort)
+			return claude.EffortOutcome(s, effort)
 		}
 	}
 	return ErrEffortPickerStuck

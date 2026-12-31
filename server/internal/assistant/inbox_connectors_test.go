@@ -926,6 +926,12 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 	s, _, _, _ := forwardHub(t, nil)
 	now := time.Now().UTC().Truncate(time.Second)
 
+	setSettings(t, s, func(v *Settings) {
+		on, off := true, false
+		v.InboxTodoForward = &off
+		v.PREventsRouteToAgent = &on
+	})
+
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -934,12 +940,13 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 		s.todos.todos = map[string]*Todo{}
 	}
 	s.todos.todos["todo_active_61"] = &Todo{
-		ID:        "todo_active_61",
-		Title:     "Fix PR 61",
-		Audience:  "autonomous",
-		PRURL:     "https://github.com/example/repo/pull/61",
-		CreatedAt: now,
-		UpdatedAt: now,
+		ID:          "todo_active_61",
+		Title:       "Fix PR 61",
+		Audience:    "autonomous",
+		PRURL:       "https://github.com/example/repo/pull/61",
+		Supervision: &Supervision{},
+		CreatedAt:   now,
+		UpdatedAt:   now,
 	}
 	s.todos.todos["todo_waiting_62"] = &Todo{
 		ID:          "todo_waiting_62",
@@ -947,8 +954,18 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 		Audience:    "autonomous",
 		WaitingKind: "owner_decision",
 		PRURL:       "https://github.com/example/repo/pull/62",
+		Supervision: &Supervision{},
 		CreatedAt:   now,
 		UpdatedAt:   now,
+	}
+	s.todos.todos["todo_idle_63"] = &Todo{
+		ID:        "todo_idle_63",
+		Title:     "Unassigned PR 63",
+		Audience:  "human",
+		PRURL:     "https://github.com/example/repo/pull/63",
+		Agents:    []TodoAgent{{MachineID: "m1", SessionID: "s1"}},
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	s.todos.mu.Unlock()
 
@@ -982,6 +999,18 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/62"}},
 			},
 			{
+				Thread: "ci:example/repo@feat-63",
+				Kind:   "ci_failed",
+				Label:  "CI 失败",
+				Title:  "repo · feat-63 的 CI 失败",
+				URL:    "https://github.com/example/repo/actions?query=branch%3Afeat-63",
+				At:     now.Add(-90 * time.Second),
+				Last:   now.Add(-90 * time.Second).Format(time.RFC3339),
+				Tier:   connector.TierAction,
+				Why:    "规则：你开着的 PR 的 CI 失败",
+				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/63"}},
+			},
+			{
 				Thread: "ci-billing:example",
 				Kind:   "ci_failed",
 				Label:  "Actions 受限",
@@ -991,7 +1020,6 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 				Last:   now.Add(-2 * time.Minute).Format(time.RFC3339),
 				Tier:   connector.TierAction,
 				Why:    "规则：GitHub Actions 账单或消费额度受限（非代码 CI 失败）",
-				Tags:   []connector.Tag{{Key: connector.TagExternalObject, Value: "https://github.com/example/repo/pull/61"}},
 			},
 		},
 	}
@@ -1012,7 +1040,10 @@ func TestCollectSourceDemotesActiveAutonomousOwnedPRCI(t *testing.T) {
 	if got := items["ci:example/repo@feat-62"]; got == nil || got.Tier != record.TierAction {
 		t.Fatalf("expected waiting-on-owner PR CI failure to stay action, got %+v", got)
 	}
+	if got := items["ci:example/repo@feat-63"]; got == nil || got.Tier != record.TierAction {
+		t.Fatalf("expected unsupervised human PR CI failure without handoff to stay action, got %+v", got)
+	}
 	if got := items["ci-billing:example"]; got == nil || got.Tier != record.TierAction {
-		t.Fatalf("expected account billing notice to stay action, got %+v", got)
+		t.Fatalf("expected account billing notice without PR link to stay action, got %+v", got)
 	}
 }

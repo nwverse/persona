@@ -230,7 +230,7 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) er
 	// On the bulk lane with credit: a push of a page with images otherwise went to the transport at once, and the
 	// pong behind it waited for all of it (rpc.Peer.NotifyBulk). Never called from the hub connection's read loop.
 	for _, part := range sessionexec.PushParts(sessionexec.PushImages(items), span) {
-		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.Items())}, part.Span(), true))
+		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(part.Items())}, part.Span(), true))
 	}
 	n.commitOutputCursor(id, span.To)
 	n.refreshWatchedBotmux(w)

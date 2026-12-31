@@ -262,17 +262,14 @@ func TestSecretStartListsNoAnswers(t *testing.T) {
 	withPaneShell(t, "/bin/zsh")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Second, time.Second)
-	n.secrets, n.handsOn = newSecretStage(), newResidentShare().kept
-	staged, err := stageForTest(t, n, envVar("GITHUB_TOKEN", handoffTestValue))
-	if err != nil {
-		t.Fatal(err)
-	}
+	n.handsOn = newResidentShare().kept
+	ticket := stagedTicket(t, n)
 	watchShell(n)
 	n.shellAsk, n.shellQuiet = 300*time.Millisecond, 200*time.Millisecond
 	newShellTab(f, "zsh")
 	f.setScreen("w1:p2", "Last login: today\n"+omzQuestion+" ")
 	if _, err := request(t, n, "session.start", map[string]any{"session_id": startID, "cwd": home, "workspace_id": "w1",
-		"launcher": "claude", "async": true, "secret_ticket": staged.Ticket}); err != nil {
+		"launcher": "claude", "async": true, "secret_ticket": ticket}); err != nil {
 		t.Fatal(err)
 	}
 	if err := n.starts.wait(t.Context(), startID); rpcCode(err) != proto.CodeShellWaiting {

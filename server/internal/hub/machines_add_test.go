@@ -3,9 +3,6 @@ package hub
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -18,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
+	"github.com/nwverse/persona/server/internal/hub/push"
 )
 
 // The ids these tests add (cleared first: the test database outlives a run).
@@ -340,24 +337,18 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 // computer's Persona Link trading it: the one to confirm.
 func TestComputerCodePushes(t *testing.T) {
 	h, _, tok := addHub(t)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
 	sent := make(chan map[string]any, 4)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	apnsKey := apnsKeyFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
 		if json.NewDecoder(r.Body).Decode(&payload) == nil {
 			payload["to"] = strings.TrimPrefix(r.URL.Path, "/3/device/")
 			sent <- payload
 		}
 	}))
-	t.Cleanup(srv.Close)
-	h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-	h.push.direct.Base = srv.URL
+	testPush(h, withAPNs(apnsKey))
 	phoneID := principalFor(t, h, tok).ID
-	h.push.devices["mine"] = Device{DeviceID: "mine", Name: "小林的手机", APNSToken: "self-token", Credential: phoneID}
-	h.push.devices["other"] = Device{DeviceID: "other", Name: "小林的 iPad", APNSToken: "other-token"}
+	requireNoError(t, register(h.push, push.Device{DeviceID: "mine", Name: "小林的手机", APNSToken: "self-token", Credential: phoneID}))
+	requireNoError(t, register(h.push, push.Device{DeviceID: "other", Name: "小林的 iPad", APNSToken: "other-token"}))
 
 	c := askCode(t, h, tok, `{"add":{"name":"小林的 Onb Laptop"}}`, 200, "")
 	body := alertTo(t, sent, "other-token")

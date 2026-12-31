@@ -76,11 +76,10 @@ func TestSharingDefaultOriginAndPublicViewerThroughEntryHub(t *testing.T) {
 			logger:  log.New(io.Discard, "", 0),
 			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
 		}
+		testPush(h)
 		h.live = newLiveActivities(h)
-		h.push.hubID = h.hubID
 		h.public.id = id
 		setAdmin(h, AdminConfig{Access: accessAny})
 

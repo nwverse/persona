@@ -75,6 +75,10 @@ func (f *fakeCI) server(t *testing.T) *connector {
 			if f.checkSuites != nil {
 				for id, body := range f.checkSuites {
 					if mid == jsonNumber(id) {
+						if body == "ERROR" {
+							w.WriteHeader(500)
+							return
+						}
 						w.Write([]byte(`{"check_runs":` + body + `}`))
 						return
 					}
@@ -376,6 +380,17 @@ func TestCIBillingFailuresCoalesceAndCooldown(t *testing.T) {
 		t.Fatalf("billing notice was bumped during 24h cooldown: before=%v after=%v", th.At, after.At)
 	}
 
+	// Transient check-suite API errors must NOT falsely close ci-billing:example-org.
+	f.mu.Lock()
+	f.checkSuites[902] = "ERROR"
+	f.mu.Unlock()
+	if c.poller().FollowUpCI(context.Background()) {
+		t.Fatal("transient check-suite failure must not settle billing notice")
+	}
+	if still := things(t, c)["ci-billing:example-org"]; still.Done != "" {
+		t.Fatalf("billing notice closed on transient error: %+v", still)
+	}
+
 	// Once Actions recovers, FollowUpCI settles ci-billing:example-org.
 	f.mu.Lock()
 	f.runs["feat/x"] = `[{"name":"CI","event":"pull_request","status":"completed","conclusion":"success","updated_at":"2026-12-31T08:10:00Z"}]`
@@ -385,6 +400,53 @@ func TestCIBillingFailuresCoalesceAndCooldown(t *testing.T) {
 	}
 	if done := things(t, c)["ci-billing:example-org"]; done.Done != "read" || done.Why != "GitHub：Actions 已恢复运行" {
 		t.Fatalf("unexpected settled billing item: %+v", done)
+	}
+}
+
+// When an already-open ci:<repo>@<branch> item hits billing on FollowUpCI and no ci-billing:<owner>
+// exists yet, FollowUpCI creates ci-billing:<owner> before closing the branch item.
+func TestCIFollowUpCreatesBillingReminderWhenFoldingBranchItem(t *testing.T) {
+	oldRecheck := ciRecheck
+	ciRecheck = 0
+	t.Cleanup(func() { ciRecheck = oldRecheck })
+
+	f := &fakeCI{
+		branches: map[string]bool{"main": true},
+		runs: map[string]string{
+			"main": `[{"name":"CI","event":"push","status":"completed","conclusion":"failure","check_suite_id":0,"updated_at":"2026-12-31T07:50:49Z"}]`,
+		},
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	f.noteAt("301", "CI workflow run failed for main branch", "example-org/example-repo", now.Add(-10*time.Minute))
+	c := f.server(t)
+	if _, _, err := c.poller().Poll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := things(t, c); got["ci:example-org/example-repo@main"].Done != "" {
+		t.Fatalf("expected open branch CI item initially: %+v", got)
+	}
+
+	// Subsequent follow-up sees billing suite annotation on the branch's failed run.
+	f.mu.Lock()
+	f.runs["main"] = `[{"name":"CI","event":"push","status":"completed","conclusion":"failure","check_suite_id":910,"updated_at":"2026-12-31T07:55:00Z"}]`
+	f.checkSuites = map[int64]string{
+		910: `[{"id":8100,"name":"verify","status":"completed","conclusion":"failure","output":{"annotations_count":1}}]`,
+	}
+	f.annotations = map[int64]string{
+		8100: `[{"annotation_level":"failure","message":"The job was not started because recent account payments have failed or your spending limit needs to be increased."}]`,
+	}
+	f.mu.Unlock()
+	if !c.poller().FollowUpCI(context.Background()) {
+		t.Fatal("expected FollowUpCI to fold branch item into billing notice")
+	}
+	got := things(t, c)
+	branchItem := got["ci:example-org/example-repo@main"]
+	billingItem, ok := got["ci-billing:example-org"]
+	if branchItem.Done != "read" || branchItem.Why != "GitHub：已合并至账户 Actions 账单受限提醒" {
+		t.Fatalf("unexpected folded branch item: %+v", branchItem)
+	}
+	if !ok || billingItem.Done != "" || billingItem.Label != "Actions 受限" {
+		t.Fatalf("expected created open ci-billing:example-org reminder, got %+v (present=%v)", billingItem, ok)
 	}
 }
 

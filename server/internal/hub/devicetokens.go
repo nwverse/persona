@@ -16,7 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
-
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -220,7 +220,7 @@ func (h *Hub) tokenDeps() httpauth.TokenDeps {
 		NotifyJoining:    h.notifyComputerJoining,
 		NotifyPairing:    h.notifyPairing,
 		RecoverySelfList: func(r *http.Request) bool { return compat.RecoverySelfList(r.Context()) },
-		PushRoutes:       func() map[string]pushRoute { return h.push.routesByCredential() },
+		PushRoutes:       func() map[string]push.Route { return h.push.RoutesByCredential() },
 		PhonePrimary:     h.phonePrimaryView,
 		Online:           h.onlineCredentials,
 		Revoked: func(id string) {

@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
 )
@@ -196,7 +197,7 @@ func TestRapidModesEffort(t *testing.T) {
 			rt.Fatalf("effortSliderConfirmKey(%q) = %q", screen, got)
 		}
 		effort := rapid.SampledFrom(levels).Draw(rt, "effort")
-		_ = EffortOutcome(screen, effort) // total: nil or a plain error
+		_ = claude.EffortOutcome(screen, effort) // total: nil or a plain error
 
 		// Canonical 2.1.330/2.1.2xx footers classify exactly.
 		f := rapid.SampledFrom(footers).Draw(rt, "footer")
@@ -212,10 +213,10 @@ func TestRapidModesEffort(t *testing.T) {
 		// A status line for the requested level confirms; auto accepts any concrete level.
 		level := rapid.SampledFrom(proto.EffortLevels).Draw(rt, "statusLevel")
 		statusScreen := "  ● " + level + " · /effort\n────\n❯ "
-		if err := EffortOutcome(statusScreen, level); err != nil {
+		if err := claude.EffortOutcome(statusScreen, level); err != nil {
 			rt.Fatalf("matching status %q rejected: %v", level, err)
 		}
-		if err := EffortOutcome(statusScreen, EffortAuto); err != nil {
+		if err := claude.EffortOutcome(statusScreen, EffortAuto); err != nil {
 			rt.Fatalf("auto should accept any concrete status %q: %v", level, err)
 		}
 	})

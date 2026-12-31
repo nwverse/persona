@@ -121,7 +121,7 @@ func TestHealthToolReportsIOSWakeFailureInsteadOfIPadNotOffered(t *testing.T) {
 }
 func TestHealthToolReportsIOSOfflineWhenPushUnavailableBesideOnlineIPad(t *testing.T) {
 	h, _, _ := primaryPhoneHub(t, "phone_device_info")
-	h.push.relay, h.push.devices = nil, map[string]Device{}
+	testPush(h)
 	seedDeviceOS(h, "dev_iphone", "iOS")
 	ipad := connectPhoneWithOS(t, h, "ipad", "Test iPad", "ios", "iPadOS", "phone_device_info")
 	if got := h.callPhone(context.Background(), "phone_health_summary", nil); !got.IsError || textOf(got) != phoneNotConnected {

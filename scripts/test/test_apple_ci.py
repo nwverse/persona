@@ -929,6 +929,8 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
     PHONE = '11111111-1111-4111-8111-111111111111'
     TABLET = '22222222-2222-4222-8222-222222222222'
 
+    real_collect = staticmethod(apple_diagnostics.apple_simulator_logs.collect)
+
     def setUp(self):
         collector = patch.object(apple_diagnostics.apple_simulator_logs, 'collect')
         self.simulator_logs = collector.start()
@@ -998,6 +1000,20 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
             self.assertEqual(json.loads((archive / 'regular-readiness-context.json').read_text()),
                              {'unavailable': 'regular iPad probe context failed validation (scope-context-time)'})
 
+    def test_log_only_probe_publishes_a_real_not_run_postmortem_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
+            output.mkdir()
+            (output / 'regular-readiness.log').write_text('probe failed before context')
+            with patch.object(apple_diagnostics.apple_simulator_logs, 'collect',
+                              wraps=self.real_collect) as collect:
+                apple_diagnostics.collect(output, destination,
+                                          lambda command, **kwargs: subprocess.CompletedProcess(command, 0, '', ''))
+            collect.assert_called_once()
+            report = json.loads((destination / 'live-regular-readiness/simulator-log-postmortem.json').read_text())
+            self.assertEqual(report['query'], {'status': 'not-run', 'exit_code': None, 'reason': 'scope-context-fields'})
+            self.assertFalse((destination / 'live-readiness').exists())
+
     def test_unstarted_probe_has_no_context_and_postmortem_failure_keeps_later_collection(self):
         with tempfile.TemporaryDirectory() as directory:
             output, destination = Path(directory) / 'output', Path(directory) / 'artifacts'
@@ -1060,7 +1076,9 @@ class AppleFailureDiagnosticsTests(unittest.TestCase):
                                  ('regular-readiness-context.json', 'regular iPad')):
                 self.assertEqual(json.loads((destination / 'readiness-context' / name).read_text()),
                                  {'unavailable': f'{device} probe did not publish an owned regular-file context'})
-            self.simulator_logs.assert_not_called()
+            # A probe that left only its readiness log still gets a postmortem not-run report.
+            self.assertEqual([call.args[1].name for call in self.simulator_logs.call_args_list],
+                             ['live-readiness', 'live-regular-readiness'])
             self.assertEqual((destination / 'ios-unit.xcresult/summary.json').read_text(), 'test results')
             self.assertEqual((destination / 'native-ssh-trace.log').read_text(), 'diagnostic fixture')
             self.assertFalse((destination / 'ios-unit.xcresult/external-key').exists())

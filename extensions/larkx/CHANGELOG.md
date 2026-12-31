@@ -1,5 +1,11 @@
 # larkx changelog
 
+## 0.33.1 - 2026-12-31
+
+- Switch the local SQLite cache to WAL mode with `busy_timeout=5000` and `synchronous=NORMAL`, so long-connection reads, history/feed catch-up writes and concurrent inbox queries no longer fail with `database is locked`. `secure_delete=ON` stays enabled; pruning runs `VACUUM` followed by `wal_checkpoint(TRUNCATE)`, and closing checkpoints the WAL, so deleted message plaintext is removed from both the main database and the `-wal` sidecar.
+- Decouple WebSocket frame reading and immediate ACKs from packet processing: a bounded queue (256) feeds a single ordered consumer that performs Feishu pulls and SQLite writes, so a slow request no longer blocks later frames or their acknowledgements and avoids heartbeat-driven reconnect storms. The connection now reports `up` only after the WebSocket handshake succeeds; failed handshakes emit no link event, and every receive/heartbeat/process task is cancelled and awaited on shutdown with no leaked tasks.
+- Re-trigger the owner's own fresh `/agent` command when it was missed by the long connection and first arrives through feed sync, gap backfill, or unpushed-message recovery. Catch-up only accepts own messages sent after the current sign-in, within the 10-minute freshness window, with a timestamp and not recalled/deleted/history-only; visitor, trusted-sender, guest-DM, hook, auto-reaction and bot-mention paths are never replayed. Feed/gap/unpushed recovery carries the current account generation, and a persistent `agent:<message id>` claim makes live versus catch-up races and repeated pulls hand the command to the hub exactly once.
+
 ## 0.33.0 - 2026-12-31
 
 - Tell an external sender where an answer goes and whom it mentions by Feishu's numeric ids, which the id exchange of the official API converts exactly, so it needs no permission to read chats or messages. An offer now has `chat_kind`, `mention_targets` (`id` and `name`, `[]` when the answer mentions nobody) and, for an answer that goes into a topic, `reply_to_id`. That covers groups, topic groups and direct chats, quoted requests and long tasks. `open_chat_id` is looked up instead of only read from the cache, for direct chats too, also in the assistant's context. Senders written for an earlier version keep working.

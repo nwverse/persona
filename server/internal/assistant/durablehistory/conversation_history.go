@@ -136,6 +136,7 @@ type conversationHistoryBook struct {
 	archiveSync singleflight.Group
 	deltaSync   singleflight.Group
 	persisting  histguard.PersistGate[searchKey]
+	imageCache  previewImageCache
 	// deltaPending and deltaWorker coalesce active-conversation rev/activity hints into one bounded incremental
 	// catch-up worker (delta_sync.go).
 	deltaPending map[searchKey]struct{}
@@ -690,7 +691,10 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 		}
 	}
 	if method == "session.item" || method == "session.image" {
-		if h == nil || (method == "session.image" && p.Preview != 0) {
+		if method == "session.image" && (p.Preview < 0 || p.Preview > proto.ThumbMax) {
+			return nil, true, errInvalidPreviewSize
+		}
+		if h == nil {
 			return nil, false, nil
 		}
 		if !frozenCovered && listed && (c.Rev == 0 || c.Rev != h.Revision || s.dirty(searchKey{machine, p.SessionID})) {
@@ -706,6 +710,10 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 		if method == "session.image" {
 			if row.Item.Image == nil || row.Item.Image.Data == "" {
 				return nil, false, nil
+			}
+			if p.Preview != 0 {
+				out, previewErr := s.history.imageCache.getOrRender(ctx, machine, p.SessionID, h.History, p.ItemID, p.Preview, row.Item.Image)
+				return out, true, previewErr
 			}
 			result = row.Item.Image
 		}

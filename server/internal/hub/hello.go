@@ -116,7 +116,7 @@ func (h *Hub) hello() wsHello {
 		// The hubs of this hub's mesh group, itself included (docs/archive/operations/plan-hub-mesh.md 2.6): only after authentication.
 		Mesh: wsHelloMesh{Hubs: h.meshHubs()},
 		// Push grading switch synced on hello and on switch toggles.
-		PushGrading: h.push.pushGradingOn(),
+		PushGrading: h.push.GradingOn(),
 		// the user's language (feature locale, locale.go)
 		Locale: string(h.userLang()),
 		// The pictures a message may carry (#12973): the clients size their pickers by them, the send routes check them.
@@ -173,7 +173,7 @@ func (h *Hub) pushFeatures() bool {
 func (h *Hub) helloFor(who principal) wsHello {
 	out := h.hello()
 	out.Features, out.UIPlacementsOwner = h.featuresFor(who.Role, out.Features)
-	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.routed(who.ID)
+	out.NotifyReplay = ringable(who.ID) && who.Role != roleScoped && who.Role != roleReadOnly && !h.push.Routed(who.ID)
 	if who.Role == roleReadOnly {
 		out.ReadOnly = true
 		out.Isolated = new(false)
