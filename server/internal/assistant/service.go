@@ -330,10 +330,10 @@ type Service struct {
 	// extOwners keeps the extensions the user marked as their own for the profile (internal/assistant/infoaccess).
 	extOwners infoaccess.OwnerCache
 	// startDefaultsFor answers a task start's defaults from the extension layer (start_defaults.go); nil: no defaults.
-	startDefaultsFor func(ctx context.Context, facts StartFacts) (StartDefaults, bool, error)
-	// startCandidates lists the presets a start-defaults rule can pick on a machine (start_candidates.go); nil: the
+	startDefaultsFor func(ctx context.Context, facts models.StartFacts) (models.StartDefaults, bool, error)
+	// startCandidates lists the presets a start-defaults rule can pick on a machine (models/start_candidates.go); nil: the
 	// built-in model-profile source. A dynamic candidates source is injected here without touching matching or retries.
-	startCandidates startCandidateSource
+	startCandidates models.CandidateSource
 	modelsComponent atomic.Pointer[models.Component] // platform_host.go: models()
 	viewsComponent  atomic.Pointer[views.Component]  // platform_host.go: viewsComp()
 	// todoCategoriesComponent is Smart Categories, optional to-do organization metadata (todocategories_wire.go:

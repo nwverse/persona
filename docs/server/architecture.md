@@ -1704,9 +1704,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
   through `s.agentNaming()`, which makes it on first use in the `Service`'s own `agentNames` field. `kernel/assembly`
   supplies its `Host` and registers the autoname route through `kernel/seam`; no root wire adapter remains. A start's
-  tab naming (`agent_tab_start.go`) stays in the root and
-  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
-  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
+  tab naming (`agentnaming/start_tab.go`) runs as one of the component's jobs (`Go`): none starts once the assistant has
+  stopped, and a test waits for it with the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
   with the settings (`profile.go` and `profile_write.go`), which hand the component its `Prefs`. The fleet's lists call
   `NameRow` directly, and `dispatch_test.go` exercises that same component entry through its `Service`. The root's
   integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger

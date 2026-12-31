@@ -270,8 +270,8 @@ func TestTaskPlanAgyModeCardSnapshotAndEdits(t *testing.T) {
 		}
 		setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 		if defaultRuleMode != "" {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{AgyMode: defaultRuleMode, By: "Policy"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{AgyMode: defaultRuleMode, By: "Policy"}, true
 			})
 		}
 		task := map[string]any{
@@ -512,8 +512,8 @@ func TestAgyModeEngineIsolationNonAgyLaunchersNeverInject(t *testing.T) {
 	for _, launcher := range []string{"claude", "gateway", "cx", "cursor"} {
 		t.Run("via start_defaults/"+launcher, func(t *testing.T) {
 			s, f := agyDefaultsHub(t)
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-				return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+			stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+				return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 			})
 			task := defaultsTask()
 			task.Launcher = launcher
@@ -555,8 +555,8 @@ func TestStartDefaultsAgyModeNotStoredAndRetryBehavior(t *testing.T) {
 	ctx := context.Background()
 	s, f := agyDefaultsHub(t)
 	policy := true
-	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-		return StartDefaults{AgyMode: "boost", By: "Policy"}, policy
+	stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+		return models.StartDefaults{AgyMode: "boost", By: "Policy"}, policy
 	})
 	res, err := s.toolTaskPlan(ctx, "conv9", json.RawMessage(`{"tasks":[{"title":"Refactor sync","prompt":"split sync layer",
 		"machine":"box","cwd":"/Users/me/code/app","launcher":"agy","why":"repo is on box",
@@ -623,8 +623,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 	t.Run("origin:inbox blocks all agy_mode paths", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
 		s.originSet(ctx, "server", "inbox-conv", conversationhistory.OriginInbox, "lark:msg1", "")
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 
 		// 1. task_plan rejects explicit agy_mode in origin:inbox conversation.
@@ -715,8 +715,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		if err := s.guestSet(ctx, "server", "guest-conv", []string{"lark_agent_reply"}); err != nil {
 			t.Fatal(err)
 		}
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 
 		// 1. task_plan rejects explicit agy_mode.
@@ -783,8 +783,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 				}
 				st := &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}, failKey: failKey}
 				s := newServiceOn(t, f, st)
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{AgyMode: "boost", By: "Policy"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
 				})
 				putTodo(s, Todo{ID: "todo_outage", Origin: "conv_any"})
 				task := agyDefaultsTask()
@@ -804,8 +804,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 
 	t.Run("unreadable planID fails closed and blocks agy_mode", func(t *testing.T) {
 		s, f := agyDefaultsHub(t)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 		})
 		for _, explicit := range []*string{nil, strp("boost")} {
 			task := agyDefaultsTask()
@@ -870,8 +870,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				s, f := agyDefaultsHub(t)
-				stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-					return StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
+				stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+					return models.StartDefaults{AgyMode: "teamwork", By: "Policy"}, true
 				})
 				task := agyDefaultsTask()
 				tc.edit(&task)
@@ -898,8 +898,8 @@ func TestAgyModeSecurityGuardrails(t *testing.T) {
 		}
 
 		s, f := agyDefaultsHub(t)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
-			return StartDefaults{AgyMode: "boost", By: "Policy"}, true
+		stubStartDefaults(s, func(models.StartFacts) (models.StartDefaults, bool) {
+			return models.StartDefaults{AgyMode: "boost", By: "Policy"}, true
 		})
 		ro := agyDefaultsTask()
 		ro.Readonly = true
