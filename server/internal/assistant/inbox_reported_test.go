@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -469,11 +470,11 @@ func TestInboxReportedWithRefusedChangeKeepsNothing(t *testing.T) {
 	it.Doc = &InboxDoc{Rows: []DocRow{{Ref: "r1", Status: []DocStatus{{Field: "状态", Options: []DocOption{{Name: "完成"}}}}}}}
 	before := len(it.Chain)
 	h.Service.inbox.Release()
-	_, refused, _, _, _ := h.Service.suggestFrom(t.Context(), "s1", suggestIn{
+	_, refused, _, _, _ := h.Service.suggestFrom(t.Context(), "s1", assist.SuggestIn{
 		Kind:     record.SuggestReply,
 		Text:     "改好了",
 		Changes:  []DocChange{{Ref: "r1", Field: "状态", Value: "不存在的值"}},
-		Reported: &suggestReported{Text: "改了表格的状态"},
+		Reported: &assist.SuggestReported{Text: "改了表格的状态"},
 	})
 	if refused == nil {
 		t.Fatal("a change the item does not offer was taken")

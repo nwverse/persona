@@ -129,7 +129,7 @@ func TestOnlyLarkDMTriageNamesLatestPreview(t *testing.T) {
 			if tc.connector {
 				it.Connector = &InboxConnector{}
 			}
-			got := prompts.RenderInboxItem(h.Service.inbox.triagePromptItem(it, ""))
+			got := prompts.RenderInboxItem(h.Service.inbox.sorter.TriagePromptItem(it, ""))
 			if strings.Contains(got, "本次新消息："+it.Preview) != tc.want || !strings.HasSuffix(strings.TrimSpace(got), it.Context) {
 				t.Fatalf("triage input names the newest preview incorrectly:\n%s", got)
 			}

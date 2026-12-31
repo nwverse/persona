@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -20,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
 	"github.com/nwverse/persona/server/internal/assistant/outboundcomposeadapt"
-	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -33,42 +33,6 @@ import (
 )
 
 // ---- the suggestion tool (inbox_suggest; inbox_draft is its older name for a reply) ----
-
-// suggestReported is one externally visible step the processing conversation says it or an Agent took. The hub records
-// the statement without treating it as execution the program observed.
-type suggestReported struct {
-	Text string `json:"text"`
-	By   string `json:"by"`
-}
-
-type suggestIn struct {
-	Kind      string                           `json:"kind"`
-	Text      string                           `json:"text"`
-	Note      string                           `json:"note"`
-	Handback  bool                             `json:"handback"`
-	Outcome   string                           `json:"outcome"`
-	Recap     string                           `json:"recap"`
-	Title     string                           `json:"title"`
-	Summary   string                           `json:"summary"`
-	Machine   string                           `json:"machine"`
-	Session   string                           `json:"session"`
-	Cwd       string                           `json:"cwd"`
-	Tier      string                           `json:"tier"`
-	Model     string                           `json:"model"`
-	Readonly  bool                             `json:"readonly"`
-	Due       string                           `json:"due"`
-	Related   []string                         `json:"related"`
-	Links     []InboxSuggestionLink            `json:"links,omitempty"`
-	Artifacts []InboxSuggestionLink            `json:"artifacts,omitempty"`
-	Mentions  []InboxMention                   `json:"mentions"`
-	Changes   []DocChange                      `json:"changes"`
-	Follow    *suggestFollow                   `json:"follow"`
-	Reported  *suggestReported                 `json:"reported"`
-	TaskLink  *assistantwire.TwinTaskLinkInput `json:"task_link,omitempty"`
-	// Item names the event: needed from a conversation it was handed to (Hand to AI, inbox_handoff.go).
-	Item           string `json:"item"`
-	ProcessingTurn string `json:"processing_turn"`
-}
 
 var errNotProcessing = i18n.ErrEnglish("inbox-errors.not_processing")
 
@@ -87,47 +51,16 @@ var errSuggestFiled = errSuggestion{"this inbox item is already filed, so the su
 var errReportedFiled = errSuggestion{"this inbox item is already filed, so the reported step was not recorded; end this turn"}
 var errTodoFromHandoff = errSuggestion{"a to-do is suggested by the conversation that processes the item, not one it was handed to"}
 
-func (in *suggestIn) check() error {
-	repText, repBy := "", ""
-	if in.Reported != nil {
-		repText, repBy = in.Reported.Text, in.Reported.By
-	}
-	var validateLink func() error
-	if in.TaskLink != nil {
-		validateLink = func() error { return taskapp.ValidateTwinTaskLink(in.TaskLink) }
-	}
-	kind, text, outcome, machine, session, due, tier, model, rText, rBy, err := inboxreconcile.CheckSuggestCore(
-		in.Kind, in.Text, in.Outcome, in.Machine, in.Session, in.Item, in.Due, in.Recap, in.Tier, in.Model,
-		in.Handback, in.Readonly, in.Follow != nil, in.TaskLink != nil, len(in.Changes) > 0, len(in.Mentions) > 0,
-		in.Reported != nil, repText, repBy, validateLink, draftPlaceholder,
-	)
-	if err != nil {
-		return errSuggestion{err.Error()}
-	}
-	in.Kind, in.Text, in.Outcome, in.Machine, in.Session, in.Due, in.Tier, in.Model = kind, text, outcome, machine, session, due, tier, model
-	if in.Reported != nil {
-		in.Reported.Text, in.Reported.By = rText, rBy
-	}
-	if len(in.Mentions) > 0 {
-		normalized, err := outboundtext.NormalizeReplyMentions(in.Text, in.Mentions)
-		if err != nil {
-			return errSuggestion{err.Error()}
-		}
-		in.Mentions = normalized
-	}
-	return nil
-}
-
 // suggest keeps the suggestion of the conversation sessionID on its event: the item's id, or a change the item does
 // not offer (nothing kept then); errNotProcessing when no event's conversation runs there.
-func (s *Service) suggest(ctx context.Context, sessionID string, in suggestIn) (string, *DocChange, error) {
+func (s *Service) suggest(ctx context.Context, sessionID string, in assist.SuggestIn) (string, *DocChange, error) {
 	id, refused, _, _, err := s.suggestFrom(ctx, sessionID, in)
 	return id, refused, err
 }
 
 // suggestFrom is suggest, also naming the conversation the event was handed to when the suggestion came from one
 // (in.Item; nil for the event's processing conversation). titleIgnored says a source-named item kept its own title.
-func (s *Service) suggestFrom(ctx context.Context, sessionID string, in suggestIn) (string, *DocChange, *SessionRef, bool, error) {
+func (s *Service) suggestFrom(ctx context.Context, sessionID string, in assist.SuggestIn) (string, *DocChange, *SessionRef, bool, error) {
 	id, refused, from, titleIgnored, _, _, err := s.suggestFromWithLink(ctx, sessionID, in)
 	return id, refused, from, titleIgnored, err
 }
@@ -138,7 +71,7 @@ func (s *Service) suggestFrom(ctx context.Context, sessionID string, in suggestI
 type suggesting struct {
 	s        *Service
 	session  string
-	in       suggestIn
+	in       assist.SuggestIn
 	cfg      assistantwire.InboxConfig
 	policy   record.ReplyPolicySpec
 	v        *ledger.Viewed
@@ -647,7 +580,7 @@ type composedSuggestion struct {
 
 // card makes the suggestion of what was handed in, with the marks of the checks of its text. It writes the downgrade of a
 // reply that says what the item does not into in.
-func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, c composedSuggestion) *record.InboxSuggestion {
+func (x *suggesting) card(ctx context.Context, in *assist.SuggestIn, to suggestTarget, c composedSuggestion) *record.InboxSuggestion {
 	s, it, lang := x.s, x.it, x.s.inbox.UserLang()
 	links := inboxcontext.ResolveSuggestionLinks(in.Links, in.Artifacts, in.Text, in.Note)
 	if in.Kind == record.SuggestReply && !in.Handback {
@@ -689,13 +622,13 @@ func (x *suggesting) card(ctx context.Context, in *suggestIn, to suggestTarget, 
 	return g
 }
 
-func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in suggestIn) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
+func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in assist.SuggestIn) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
 	refuse := func(id string, linked *assistantwire.TwinTaskLinkResult, err error) (string, *DocChange, *SessionRef, bool, bool, *assistantwire.TwinTaskLinkResult, error) {
 		return id, nil, nil, false, false, linked, afterLink(linked, err)
 	}
 	suggested := time.Now()
-	if err := in.check(); err != nil {
-		return refuse("", nil, err)
+	if err := in.Check(); err != nil {
+		return refuse("", nil, errSuggestion{err.Error()})
 	}
 	var follow *InboxFollow
 	var loc *time.Location
@@ -859,7 +792,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 
 // suggestionTaken goes on with a stored hand-in: it may be sent or started at once, and the conversations it concerns see
 // its card.
-func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledger.Proposed, in suggestIn, owner string, mode outboundcompose.Mode, cards bool) error {
+func (s *Service) suggestionTaken(ctx context.Context, x *suggesting, done *ledger.Proposed, in assist.SuggestIn, owner string, mode outboundcompose.Mode, cards bool) error {
 	it, g, id := done.Item(), done.Offered(), x.it.ID
 	if g != nil && g.Kind == record.SuggestReply && !g.Handback && mode == outboundcompose.ModeShadow {
 		if snap := s.snapshotInboxShadow(it, owner, x.from, g.Version, g.Text, "").WithMentions(g.Mentions); snap.Valid() {
@@ -902,7 +835,7 @@ func (s *Service) inboxOriginAllowsTaskLink(ctx context.Context, sessionID, item
 
 // inboxDraft keeps the reply drafted in conversation sessionID (inbox_draft, the older name): suggest with kind reply.
 func (s *Service) inboxDraft(ctx context.Context, sessionID, text, note string, proposed []DocChange, processingTurn string) (string, *DocChange, error) {
-	id, refused, err := s.suggest(ctx, sessionID, suggestIn{Kind: record.SuggestReply, Text: text, Note: note, Changes: proposed, ProcessingTurn: processingTurn})
+	id, refused, err := s.suggest(ctx, sessionID, assist.SuggestIn{Kind: record.SuggestReply, Text: text, Note: note, Changes: proposed, ProcessingTurn: processingTurn})
 	var se errSuggestion
 	if err != nil && !errors.Is(err, ledger.ErrNotPersisted) && !errors.Is(err, errSuggestFiled) && !errors.Is(err, errStaleInboxTurn) && !errors.As(err, &se) {
 		return "", nil, nil
@@ -911,7 +844,7 @@ func (s *Service) inboxDraft(ctx context.Context, sessionID, text, note string, 
 }
 
 func (s *Service) toolInboxSuggest(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	var in suggestIn
+	var in assist.SuggestIn
 	if err := json.Unmarshal(args, &in); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}

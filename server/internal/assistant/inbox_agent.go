@@ -532,7 +532,7 @@ func (b *inboxBook) inboxAgentFor(it *record.InboxItem, owner string, linked *pr
 }
 
 func (b *inboxBook) inboxAgentForIn(it *record.InboxItem, owner string, linked *prompts.InboxTask, larkDefault int, loc *time.Location, language string) prompts.InboxAgent {
-	a := prompts.InboxAgent{Language: language, Owner: owner, EventID: it.ID, Title: it.Title, Item: b.promptItemIn(it, language), Task: it.Agent.Task, Reason: it.Agent.Reason,
+	a := prompts.InboxAgent{Language: language, Owner: owner, EventID: it.ID, Title: it.Title, Item: b.sorter.PromptItemIn(it, language), Task: it.Agent.Task, Reason: it.Agent.Reason,
 		Linked: linked}
 	a.Resumed = len(it.Agent.Lost) > 0
 	if a.Resumed || it.Agent.HasRetryNote() {

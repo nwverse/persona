@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -108,7 +109,7 @@ func TestInboxGroupStateWakeRepliedRestoresWaiting(t *testing.T) {
 	t.Run("recap only", func(t *testing.T) {
 		h, it := inboxGroupStateWakeOrdinaryReplied(t, true)
 		h.Service.deliverPending(context.Background())
-		if _, _, err := h.Service.suggest(context.Background(), "session-1", suggestIn{Recap: "Synthetic recap without an outcome", ProcessingTurn: inboxTestProcessingTurn(h, "session-1")}); err != nil {
+		if _, _, err := h.Service.suggest(context.Background(), "session-1", assist.SuggestIn{Recap: "Synthetic recap without an outcome", ProcessingTurn: inboxTestProcessingTurn(h, "session-1")}); err != nil {
 			t.Fatal(err)
 		}
 		state, wake, _ := handlingNow(h, it)
@@ -122,7 +123,7 @@ func TestInboxGroupStateWakeRepliedRestoresWaiting(t *testing.T) {
 	t.Run("conclusion done files", func(t *testing.T) {
 		h, it := inboxGroupStateWakeOrdinaryReplied(t, true)
 		h.Service.deliverPending(context.Background())
-		in := suggestIn{Kind: SuggestConclusion, Text: "Synthetic conclusion", Outcome: "done"}
+		in := assist.SuggestIn{Kind: SuggestConclusion, Text: "Synthetic conclusion", Outcome: "done"}
 		in.ProcessingTurn = inboxTestProcessingTurn(h, "session-1")
 		if _, _, err := h.Service.suggest(context.Background(), "session-1", in); err != nil {
 			t.Fatal(err)
@@ -208,7 +209,7 @@ func TestInboxGroupStateWakeRepliedKeepsAgentAndReportsStop(t *testing.T) {
 
 	// A recap-only answer to the stop notice must not resume the stopped Agent.
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the Agent stopped"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the Agent stopped"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, wake, back := handlingNow(h, it); state == record.HandlingAgent {
@@ -434,7 +435,7 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 	followCheckNoFailure(t, h, it)
 
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale sweep"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale sweep"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
@@ -519,7 +520,7 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 	followCheckNoFailure(t, h, it)
 
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale timeout sweep"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale timeout sweep"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
@@ -617,7 +618,7 @@ func TestInboxGroupStateWakeAgentStopWhileLookingClearsAgentBack(t *testing.T) {
 	h.Service.inboxAgentTurnSettled(ctx, "server", "agent-session")
 	h.Service.deliverPending(ctx)
 
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the looking stop"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the looking stop"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingDone {
@@ -790,7 +791,7 @@ func TestInboxGroupStateWakeOlderAgentStopRecapKeepsNewerAgent(t *testing.T) {
 		t.Fatalf("recorded stop = %+v, want Agent A", stop)
 	}
 
-	if _, _, err := h.Service.suggest(ctx, "s1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "s1"), Recap: "Synthetic recap while Agent B continues"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "s1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "s1"), Recap: "Synthetic recap while Agent B continues"}); err != nil {
 		t.Fatal(err)
 	}
 	state, wake, back := handlingNow(h, it)
@@ -1023,7 +1024,7 @@ func TestInboxGroupStateWakeFollowSurvivesCurrentAgentStop(t *testing.T) {
 			rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
 			requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 			h.Service.deliverPending(ctx)
-			_, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"),
+			_, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"),
 				Recap:  "The owner replied; keep waiting while the synthetic Agent finishes",
 				Follow: &suggestFollow{Who: "Example teammate", Next: "Wait for the answer", CheckIn: "4h"},
 			})
@@ -1046,7 +1047,7 @@ func TestInboxGroupStateWakeFollowSurvivesCurrentAgentStop(t *testing.T) {
 			}
 
 			if tc.status == "" {
-				if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "The Agent finished; the wait is unchanged"}); err != nil {
+				if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "The Agent finished; the wait is unchanged"}); err != nil {
 					t.Fatal(err)
 				}
 			} else {
