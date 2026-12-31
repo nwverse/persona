@@ -1,4 +1,4 @@
-package assistant
+package organize
 
 import (
 	"context"
@@ -19,34 +19,28 @@ import (
 // the summary and the title stay; the twin's part is read when the inbox escalates and queues. A mute wins over a
 // policy (the item is filed); among policies the most specific tag wins (sender, then chat, then repository).
 
-// What a policy does with the AI twin.
-const (
-	TwinFirst = "first" // escalated even when not Needs you, and started before the others
-	TwinNever = "never" // never escalated: the item stays the user's
-)
-
-// setPolicy adds a policy or, when one for the same target is there (set by id or by target), changes its tier and
+// SetPolicy adds a policy or, when one for the same target is there (set by id or by target), changes its tier and
 // twin to p's; a policy that then sets neither is removed. It persists before memory changes (a failed save changes
 // nothing, a retry is idempotent), applies the tiers to the open items and returns the policy and how many it changed.
-// When some of those items' rows fail, they keep their old tier and it returns errInboxNotPersisted: the policy stays
+// When some of those items' rows fail, they keep their old tier and it returns ledger.ErrNotPersisted: the policy stays
 // kept, and setting it again (the same target, idempotent) applies it to them.
-func (s *Service) setPolicy(ctx context.Context, p ledger.InboxPolicy) (ledger.InboxPolicy, int, error) {
-	saved, applied, kept, err := s.inbox.SetPolicy(ctx, p)
+func (s *Organizer) SetPolicy(ctx context.Context, p ledger.InboxPolicy) (ledger.InboxPolicy, int, error) {
+	saved, applied, kept, err := s.book.SetPolicy(ctx, p)
 	if !kept {
 		return saved, 0, err
 	}
-	reconcileInboxAutoStarts(ctx, s)
-	if saved.Twin == TwinFirst {
-		s.handInbox(ctx) // what it covers may be the twin's now; the kept policy's twin part holds either way
+	s.host.ReconcileStarts(ctx)
+	if saved.Twin == ledger.TwinFirst {
+		s.host.Resume(ctx) // what it covers may be the twin's now; the kept policy's twin part holds either way
 	}
 	return saved, applied, err
 }
 
-// listedPolicies are the policies with their source's name.
-func (s *Service) listedPolicies() []ledger.InboxPolicy {
-	policies := s.inbox.ListedPolicies()
+// ListedPolicies are the policies with their source's name.
+func (s *Organizer) ListedPolicies() []ledger.InboxPolicy {
+	policies := s.book.ListedPolicies()
 	for i := range policies {
-		policies[i].SourceName = s.inbox.sourceName(policies[i].Source)
+		policies[i].SourceName = s.book.SourceName(policies[i].Source)
 	}
 	return policies
 }
@@ -60,21 +54,21 @@ func validatePolicyFields(tier, twin, autoAgent string) error {
 	return nil
 }
 
-func (s *Service) inboxPolicyRoutes() {
+func (s *Organizer) registerPolicies(handle func(string, http.HandlerFunc)) {
 	savePolicy := func(ctx context.Context, p ledger.InboxPolicy) (any, error) {
-		saved, applied, err := s.setPolicy(ctx, p)
+		saved, applied, err := s.SetPolicy(ctx, p)
 		if err != nil {
 			return nil, err
 		}
-		saved.SourceName, saved.CreatedByExtension = s.inbox.sourceName(saved.Source), inboxcontext.ShownCreator(ctx, saved.CreatedByExtension)
+		saved.SourceName, saved.CreatedByExtension = s.book.SourceName(saved.Source), inboxcontext.ShownCreator(ctx, saved.CreatedByExtension)
 		return map[string]any{"policy": saved, "applied": applied}, nil
 	}
-	s.handle("GET /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxRuleList(inboxVisGate(s), w, r, "policies", s.listedPolicies, s.inbox.VisibleGroupChats,
+	handle("GET /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
+		inboxcontext.ServeInboxRuleList(s.gate, w, r, "policies", s.ListedPolicies, s.book.VisibleGroupChats,
 			func(p *ledger.InboxPolicy) (string, string, string) { return p.Source, p.Tag, p.Value },
 			func(p *ledger.InboxPolicy) *string { return &p.CreatedByExtension })
 	})
-	s.handle("POST /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
+	handle("POST /api/v1/inbox/policies", func(w http.ResponseWriter, r *http.Request) {
 		type policyIn struct {
 			ItemID    string `json:"item_id"`
 			Tag       string `json:"tag"`
@@ -82,11 +76,11 @@ func (s *Service) inboxPolicyRoutes() {
 			Twin      string `json:"twin"`
 			AutoAgent string `json:"auto_agent"`
 		}
-		inboxcontext.ServeInboxItemRule(inboxVisGate(s), w, r,
+		inboxcontext.ServeInboxItemRule(s.gate, w, r,
 			func(in policyIn) string { return in.ItemID },
 			func(in policyIn) error { return validatePolicyFields(in.Tier, in.Twin, in.AutoAgent) },
 			func(in policyIn) (string, record.MuteOption, bool, bool) {
-				return s.inbox.MuteOptionFor(in.ItemID, in.Tag)
+				return s.book.MuteOptionFor(in.ItemID, in.Tag)
 			},
 			func(opt record.MuteOption) string { return opt.Tag }, errNoPolicyOption,
 			func(ctx context.Context, in policyIn, src string, opt record.MuteOption) (any, error) {
@@ -97,28 +91,28 @@ func (s *Service) inboxPolicyRoutes() {
 				})
 			})
 	})
-	s.handle("PATCH /api/v1/inbox/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
+	handle("PATCH /api/v1/inbox/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
 		type patchIn struct {
 			Tier      string `json:"tier"`
 			Twin      string `json:"twin"`
 			AutoAgent string `json:"auto_agent"`
 		}
-		inboxcontext.ServeInboxPolicyPatch(inboxVisGate(s), w, r,
+		inboxcontext.ServeInboxPolicyPatch(s.gate, w, r,
 			func(in patchIn) error { return validatePolicyFields(in.Tier, in.Twin, in.AutoAgent) },
 			func(id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) bool {
-				return s.inbox.PolicyPatchAllowed(id, ext, visCfg, allowed)
+				return s.book.PolicyPatchAllowed(id, ext, visCfg, allowed)
 			},
 			ledger.ErrNoPolicy,
 			func(ctx context.Context, id string, in patchIn) (any, error) {
 				return savePolicy(ctx, ledger.InboxPolicy{ID: id, Tier: in.Tier, Twin: in.Twin, AutoAgent: in.AutoAgent, CreatedByExtension: inboxcontext.RuleCreator(ctx)})
 			})
 	})
-	s.handle("DELETE /api/v1/inbox/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
-		inboxcontext.ServeInboxRuleDelete(inboxVisGate(s), w, r,
+	handle("DELETE /api/v1/inbox/policies/{id}", func(w http.ResponseWriter, r *http.Request) {
+		inboxcontext.ServeInboxRuleDelete(s.gate, w, r,
 			func(ctx context.Context, id string, visCfg *assistantwire.InboxVisibilityConfig, allowed map[string]bool, ext bool) error {
-				removed, err := s.inbox.RemoveVisiblePolicy(ctx, id, visCfg, allowed, ext)
+				removed, err := s.book.RemoveVisiblePolicy(ctx, id, visCfg, allowed, ext)
 				if err == nil && removed {
-					reconcileInboxAutoStarts(ctx, s)
+					s.host.ReconcileStarts(ctx)
 				}
 				return err
 			})

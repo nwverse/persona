@@ -435,9 +435,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "inbox_suggest":
 		return s.toolInboxSuggest(ctx, self, args)
 	case "inbox_folders":
-		return s.toolInboxFolders(ctx, args) // inbox_folders.go
+		return s.inboxOrganizer().ToolFolders(ctx, args)
 	case "inbox_move":
-		return s.toolInboxMove(ctx, args)
+		return s.inboxOrganizer().ToolMove(ctx, args)
 	case "inbox_post":
 		if s.isPageRoutineConversation(ctx, machine, self) {
 			return "", errors.New("inbox_post is not available to a dashboard routine; update the dashboard with page patch instead")

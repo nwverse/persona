@@ -68,7 +68,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 	s.inbox.SaveWrites(ctx, kept, "its triage by rule")
 	if len(todo) == 0 {
 		b.triaging.Unlock()
-		s.fileFoldersSoon(ctx)
+		s.inboxOrganizer().FileFoldersSoon(ctx)
 		s.handInbox(ctx)
 		return
 	}
@@ -96,7 +96,7 @@ func (s *Service) triageInbox(ctx context.Context) {
 			}(r)
 		}
 		wg.Wait()
-		s.fileFoldersSoon(ctx) // where the items go (inbox_folders.go), in its own background pass
+		s.inboxOrganizer().FileFoldersSoon(ctx) // where the items go (inbox/organize/folders.go), in its own background pass
 		s.handInbox(ctx)
 	}()
 }

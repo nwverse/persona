@@ -1,4 +1,4 @@
-package assistant
+package organize
 
 import (
 	"context"
@@ -35,8 +35,8 @@ type inboxScopeAnswer struct {
 	Channels []modapi.InboxScopeChannel `json:"channels"`
 }
 
-// inboxScopeCache is the scopes and each asked scope's channels as last read, and when. A failure is never kept.
-type inboxScopeCache struct {
+// scopeCache is the scopes and each asked scope's channels as last read, and when. A failure is never kept.
+type scopeCache struct {
 	mu       sync.Mutex
 	listAt   time.Time
 	list     inboxScopeList
@@ -48,11 +48,6 @@ type inboxScopeKept struct {
 	answer inboxScopeAnswer
 }
 
-func (s *Service) inboxScopeSource() modapi.InboxScopeSource {
-	source, _ := s.ext.(modapi.InboxScopeSource)
-	return source
-}
-
 // inboxScopeList is GET /api/v1/inbox/scopes' answer: the scopes offered, and the providers that could not be asked
 // now (a scope of theirs the user picked is not gone).
 type inboxScopeList struct {
@@ -62,12 +57,12 @@ type inboxScopeList struct {
 
 // inboxScopes is every provider's scopes, read at most once in inboxScopeEvery; a read with a provider that could
 // not be asked is not kept. Its Scopes are never nil.
-func (s *Service) inboxScopes(ctx context.Context) inboxScopeList {
-	source := s.inboxScopeSource()
+func (s *Organizer) inboxScopes(ctx context.Context) inboxScopeList {
+	source := s.host.ScopeSource()
 	if source == nil {
 		return inboxScopeList{Scopes: []modapi.InboxScope{}}
 	}
-	c := &s.inbox.scopes
+	c := &s.scopes
 	c.mu.Lock()
 	if !c.listAt.IsZero() && time.Since(c.listAt) < inboxScopeEvery {
 		defer c.mu.Unlock()
@@ -89,12 +84,12 @@ func (s *Service) inboxScopes(ctx context.Context) inboxScopeList {
 
 // inboxScopeOf is the scope and its channels, read at most once in inboxScopeEvery. modapi.ErrInboxScopeUnknown when
 // no provider offers it; another error when its provider could not be asked.
-func (s *Service) inboxScopeOf(ctx context.Context, id modapi.InboxScopeID) (inboxScopeAnswer, error) {
-	source := s.inboxScopeSource()
+func (s *Organizer) inboxScopeOf(ctx context.Context, id modapi.InboxScopeID) (inboxScopeAnswer, error) {
+	source := s.host.ScopeSource()
 	if source == nil {
 		return inboxScopeAnswer{}, modapi.ErrInboxScopeUnknown
 	}
-	c := &s.inbox.scopes
+	c := &s.scopes
 	c.mu.Lock()
 	kept, ok := c.channels[id]
 	c.mu.Unlock()
@@ -137,13 +132,13 @@ type inboxScopedResponse struct {
 // writeInboxScoped answers GET /api/v1/inbox?scope=<id>: always the whole scoped list (no cursor: ?since is not
 // read). An unknown scope is 404 not_found; a provider that could not be asked is 503 scope_unavailable, so the apps
 // keep what they show instead of taking an empty or unfiltered list for the scope's.
-func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all bool, id string, filter db.InboxSourceFilter, aiVisible bool) {
+func (s *Organizer) writeInboxScoped(w http.ResponseWriter, r *http.Request, all bool, id string, filter db.InboxSourceFilter, aiVisible bool) {
 	scope, err := s.inboxScopeOf(r.Context(), modapi.InboxScopeID(id))
 	if err != nil {
 		inboxcontext.WriteInboxScopeError(w, errors.Is(err, modapi.ErrInboxScopeUnknown), proto.CodeNotFound)
 		return
 	}
-	visCfg, providerAllowed, ok := inboxVisGate(s).FilterConfig(w, r.Context(), aiVisible)
+	visCfg, providerAllowed, ok := s.gate.FilterConfig(w, r.Context(), aiVisible)
 	if !ok {
 		return
 	}
@@ -156,20 +151,20 @@ func (s *Service) writeInboxScoped(w http.ResponseWriter, r *http.Request, all b
 	if aiVisible {
 		q = q.WithVisibility(visCfg, providerAllowed)
 	}
-	res := s.inbox.List(q)
+	res := s.book.List(q)
 	items, asOf := res.Items(), res.AsOf()
 	collected(len(items))
-	if s.projectInboxItems(w, r, items) {
+	if s.projectItems(w, r, items) {
 		apierr.WriteJSON(w, inboxScopedResponse{
 			AsOf: asOf, Items: items, Scope: scope,
-			StoredSources: presence, Triage: s.inboxTriage(), AIVisible: aiVisible,
+			StoredSources: presence, Triage: s.host.Triage(), AIVisible: aiVisible,
 		})
 	}
 }
 
-// inboxScopeRoutes: GET /api/v1/inbox/scopes lists what the apps' scope switcher offers; none, no switcher.
-func (s *Service) inboxScopeRoutes() {
-	s.handle("GET /api/v1/inbox/scopes", func(w http.ResponseWriter, r *http.Request) {
+// RegisterScopes binds GET /api/v1/inbox/scopes lists what the apps' scope switcher offers; none, no switcher.
+func (s *Organizer) RegisterScopes(handle func(string, http.HandlerFunc)) {
+	handle("GET /api/v1/inbox/scopes", func(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, s.inboxScopes(r.Context()))
 	})
 }
