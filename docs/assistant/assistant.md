@@ -2239,7 +2239,7 @@ Push says whether a run reaches the phone; `inbox` says whether it leaves a row 
 `null`, non-string, unknown values return 400. `schedule_routine` / `schedule_followup` accept optional `push` (`every` / `asked`) and `POST /api/v1/assistant/tasks` accepts optional `push` (`""` / `"asked"`); omission defaults new recurring tasks (`daily`, `interval`, `cron`) to `"asked"`, defaults new one-shot follow-ups to every run (`""`), and preserves existing values (including stored tasks with no `push` field, which keep every-run push). `schedule_routine` with `id` / `push` can change only this field on any task. Web, iOS / Mac, Android editors include the switch (#2570, #2676: shown with hub `task_push` or an already-asked task; "Only when it notifies" hides "Continue original chat", list marks "Push only on notification"; tasks without prior `push` omit it on save for old hubs).
 
 `schedule_routine` with `push: "every"` also lets the routine's own briefing through low-distraction mode (its notice grant,
-`ScheduledBriefingAllowed` in `assistant/schedule/schedule_grant.go`; 
+`ScheduledBriefingAllowed` in `assistant/schedule/schedule_grant.go`;
 When the owner asked for that change in this turn (`user_requested: true` on a verified owner turn via `VerifiedOwnerTurn`),
 the grant is recorded with no card. Otherwise (the model's own idea, a scheduled run, an unverified turn) a phone card
 asks first, and a denial changes nothing. Recurring schedule creates, edits, and promotions themselves require no
