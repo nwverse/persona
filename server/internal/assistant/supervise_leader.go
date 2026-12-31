@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -216,7 +219,7 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 	defer b.dedupMu.Unlock()
 	b.mu.Lock()
 	b.init()
-	var memory, remaining []superviseSignal
+	var memory, remaining []supervisequeue.Signal
 	for _, g := range b.queued[old] {
 		if ids[g.Todo] {
 			memory = append(memory, g)
@@ -224,40 +227,13 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 			remaining = append(remaining, g)
 		}
 	}
-	var replay []superviseSignal
-	_, _ = s.dropQueuedSupervisionTasksAtomic(old, ids, known, func(pending map[string]superviseSignal, queued, regather []superviseSignal) bool {
-		replay = mergeSignals(regather, remaining)
-		replay = mergeSignals(replay, queued)
-		replay = mergeSignals(replay, memory)
-		for _, g := range pending { // an earlier attempt may already have committed the replay before its supervisor write
-			if ids[g.Todo] {
-				replay = mergeSignals(replay, []superviseSignal{g})
-			}
-		}
-		dirty := false
-		for _, g := range replay {
-			cur, ok := b.pending[g.id()]
-			if !ok {
-				// First-load rehoming precedes the normal outbox restore. A newer durable stretch with the same id
-				// must win over this older queued replay rather than being overwritten before that restore reads it.
-				cur, ok = pending[g.id()]
-			}
-			if !ok {
-				cur = g
-			}
-			if old, exists := pending[g.id()]; !exists || old.Key != cur.Key {
-				dirty = true
-			}
-			b.pending[g.id()] = cur
-			pending[g.id()] = cur
-		}
-		return dirty
-	})
+	replay, changed := s.relays.RehomeSignals(context.Background(), old, ids, todoIDsOf(known), remaining, memory, b.pending)
+	maps.Copy(b.pending, changed)
 	if len(memory) > 0 {
 		b.setQueuedLocked(old, nil)
 	}
 	for _, g := range replay {
-		delete(b.sent, g.id())
+		delete(b.sent, g.ID())
 	}
 	b.mu.Unlock()
 
@@ -272,27 +248,27 @@ func (s *Service) rehomeQueuedSupervision(ctx context.Context, old string, ids m
 // digestTo routes supervision to the persisted planning/transfer assignment. Explicit escalations and card rungs
 // keep their special target; unmarked legacy tasks retain their compatibility policy. Task
 // leaders' Agent-supervised workers are handled by leaderRoute before this function.
-func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
-	if g.Kind == sigLeaderStuck || g.Kind == sigLeaderDown || g.Kind == sigDirectionIdle {
+func (s *Service) digestTo(ctx context.Context, cfg Settings, g supervisequeue.Signal) string {
+	if g.Kind == supervisequeue.SigLeaderStuck || g.Kind == leaderdown.Kind || g.Kind == supervisequeue.SigDirectionIdle {
 		return cfg.Main
 	}
-	if (g.matterWake() || g.BgJob != nil || g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+	if (g.MatterWake() || g.BgJob != nil || g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
 		return cfg.Main
 	}
 	// Explicit escalations keep their destination; needs_user alone is not an escalation.
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.Assigned() &&
-		g.Kind != sigAsk && g.Kind != sigEscalated && g.Kind != sigStuckEscalated &&
-		!(g.Kind == sigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
+		g.Kind != supervisequeue.SigAsk && g.Kind != supervisequeue.SigEscalated && g.Kind != supervisequeue.SigStuckEscalated &&
+		!(g.Kind == supervisequeue.SigDecide && g.Unreachable && g.Recipient != "" && g.To == cfg.Main) {
 		return s.effectiveSupervisor(ctx, cfg, t)
 	}
 	if s.independentFollowup(cfg, g) {
 		return cfg.BackgroundSupervisor
 	}
 	own := s.ownSupervisor(cfg)
-	if g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
+	if g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigParentCloseout || g.TodoV2Wake() {
 		// Preserve explicit destinations for work outside independent follow-up.
 		if g.To != "" && g.To != cfg.BackgroundSupervisor {
 			return g.To
@@ -301,7 +277,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 	}
 	if g.To != "" {
 		switch {
-		case (g.Kind == sigDecide || g.Kind == sigCheck) && g.To == cfg.Main:
+		case (g.Kind == supervisequeue.SigDecide || g.Kind == supervisequeue.SigCheck) && g.To == cfg.Main:
 			// A task leader's decision, or the owner's answer to a check's decision on its worker, goes to the conversation
 			// above it. ownSupervisor is main for new work (#5732); only legacy queued work keeps a background route.
 			return own
@@ -312,7 +288,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 		return g.To
 	}
 	switch g.Kind {
-	case sigEscalated, sigStarted, sigStuckEscalated:
+	case supervisequeue.SigEscalated, supervisequeue.SigStarted, supervisequeue.SigStuckEscalated:
 		return cfg.Main
 	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil {
@@ -323,7 +299,7 @@ func (s *Service) digestTo(ctx context.Context, cfg Settings, g superviseSignal)
 			}
 			return sup
 		}
-		if g.Kind == sigFailed {
+		if g.Kind == supervisequeue.SigFailed {
 			// Only an explicitly assigned manual leader keeps this route. New task_plan work, including a capable-runtime
 			// side chat's, still uses main's failed-start remedies (#5732).
 			return cfg.Main
@@ -348,14 +324,14 @@ func (s *Service) runtimeSupervisorFallback(ctx context.Context, cfg Settings) s
 
 // digestConversation resolves the notification recipient for immediate delivery and queue drains.
 // Outside directions have no conversation. Main receives their signals without taking ownership of the task.
-func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superviseSignal, to string) string {
-	if (g.matterWake() || g.BgJob != nil || g.Kind == sigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
+func (s *Service) digestConversation(ctx context.Context, cfg Settings, g supervisequeue.Signal, to string) string {
+	if (g.MatterWake() || g.BgJob != nil || g.Kind == supervisequeue.SigAgentSendReplies || g.TaskResultID != "") && g.To != "" {
 		if s.sideDigestWaits(ctx, cfg, g.To) {
 			return ""
 		}
 		return g.To
 	}
-	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == sigParentCloseout || g.Kind == sigPRMerged) {
+	if t, ok := s.todoNow(g.Todo); ok && t.IsConcern() && (g.Kind == supervisequeue.SigParentCloseout || g.Kind == supervisequeue.SigPRMerged) {
 		return cfg.Main
 	}
 	if to == "" || to == cfg.BackgroundSupervisor {
@@ -390,7 +366,7 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 	if to != cfg.Main && !s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, to), to) {
 		return to
 	}
-	if g.Kind == sigFailed || g.Kind == sigTodoReady || g.Kind == sigStaleTodo || g.Kind == sigParentCloseout || g.todoV2Wake() {
+	if g.Kind == supervisequeue.SigFailed || g.Kind == supervisequeue.SigTodoReady || g.Kind == supervisequeue.SigStaleTodo || g.Kind == supervisequeue.SigParentCloseout || g.TodoV2Wake() {
 		return cfg.Main // a runtime fallback never delegates startup rights
 	}
 	own := s.runtimeSupervisorFallback(ctx, cfg)
@@ -399,18 +375,18 @@ func (s *Service) digestConversation(ctx context.Context, cfg Settings, g superv
 }
 
 // digestTarget resolves the delivery conversation for a new signal.
-func (s *Service) digestTarget(ctx context.Context, cfg Settings, g superviseSignal) string {
+func (s *Service) digestTarget(ctx context.Context, cfg Settings, g supervisequeue.Signal) string {
 	return s.digestConversation(ctx, cfg, g, s.digestTo(ctx, cfg, g))
 }
 
 // escalatedIn: one of the entries is a leader's needs_user.
 func escalatedIn(list []prompts.SuperviseEntry) bool {
-	return slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == sigEscalated })
+	return slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == supervisequeue.SigEscalated })
 }
 
 // askedIn: one of the entries is a card that came to the supervisor before the user (ask_route.go).
 func askedIn(list []prompts.SuperviseEntry) bool {
-	return slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == sigAsk })
+	return slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == supervisequeue.SigAsk })
 }
 
 // escalateToMain tells the main conversation that leader task t needs the user (task_review needs_user from its leader):
@@ -420,11 +396,11 @@ func askedIn(list []prompts.SuperviseEntry) bool {
 func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
 	seat, _ := s.activeSupervisor(ctx, by)
 	if s.privateSupervisor(ctx, seat.Space) {
-		why, recommend = sigEscalated, ""
+		why, recommend = supervisequeue.SigEscalated, ""
 	} else if seat.IsSpace() {
 		why = "[space:" + seat.Space + "] " + why
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, DecisionAskedAt: askedAt, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
+	s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigEscalated, DecisionAskedAt: askedAt, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
 		Detail: clip(oneLine(why), 200), Ask: clip(oneLine(recommend), 200)})
 }
 

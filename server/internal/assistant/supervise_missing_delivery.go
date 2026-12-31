@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -15,7 +16,7 @@ func (s *Service) watchMissingDeliveryPR(ctx context.Context, t Todo, now time.T
 		return
 	}
 
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigReport, Key: "missing-delivery-pr:" + t.Stage, At: now, Report: upReportBlocked,
+	s.signal(supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigReport, Key: "missing-delivery-pr:" + t.Stage, At: now, Report: supervisequeue.UpReportBlocked,
 		Detail: i18n.T(s.lang(ctx), "assistant-tasks.delivery_pr_missing")})
 }
 

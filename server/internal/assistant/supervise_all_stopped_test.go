@@ -18,6 +18,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue/queuetest"
@@ -85,9 +87,9 @@ func TestAllStoppedSignal(t *testing.T) {
 			g, ok := allStoppedSignal(task, nil, agents, now)
 			failSupervisionIf(t, ok != tc.want, "signal=%+v, holds=%v; want %v", g, ok, tc.want)
 			watch := watchSignals(task, agents, now)
-			got := slices.ContainsFunc(watch, func(g superviseSignal) bool { return g.Kind == sigAllStopped })
+			got := slices.ContainsFunc(watch, func(g supervisequeue.Signal) bool { return g.Kind == supervisequeue.SigAllStopped })
 			failSupervisionIf(t, got != tc.want, "watch signals=%+v, want all_stopped=%v", watch, tc.want)
-			failSupervisionIf(t, ok && (g.Minutes != 30 || !g.immediate() || !strings.Contains(g.Detail, "box/first: agent: the other agent's review") || !strings.Contains(g.Detail, "box/second:")), "incomplete signal: %+v", g)
+			failSupervisionIf(t, ok && (g.Minutes != 30 || !relay.SignalClass(g).AtOnce() || !strings.Contains(g.Detail, "box/first: agent: the other agent's review") || !strings.Contains(g.Detail, "box/second:")), "incomplete signal: %+v", g)
 		})
 	}
 }
@@ -280,7 +282,7 @@ func TestAllStoppedDeliveryAndDedup(t *testing.T) {
 }
 
 func TestGoldenAllStopped(t *testing.T) {
-	entries := []prompts.SuperviseEntry{{ID: "example", Title: "Example task", Kind: sigAllStopped, Minutes: 30,
+	entries := []prompts.SuperviseEntry{{ID: "example", Title: "Example task", Kind: supervisequeue.SigAllStopped, Minutes: 30,
 		Detail: "box/leader: agent: waiting for the worker\nbox/worker: agent: waiting for the leader"}}
 	worker := prompts.RenderWorkerSupervise(entries)
 	golden(t, "task_leader.all_stopped", worker)
@@ -331,13 +333,13 @@ func TestAllStoppedRestartDedup(t *testing.T) {
 	g, ok := allStoppedSignal(task, nil, agents, now)
 	failSupervisionIf(t, !ok, "fixture must be stopped")
 	entry := prompts.SuperviseEntry{ID: task.ID, Kind: g.Kind, Detail: g.Detail}
-	_, kept, _, err := first.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(-31*time.Minute))
+	_, kept, _, err := first.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(-31*time.Minute))
 	failSupervisionIf(t, err != nil || len(kept) != 1, "initial checkpoint: %d %v", len(kept), err)
 	first.tasks.turns.RememberTold(ctx, turnReceipts(kept))
 	restarted, _ := newQuietServiceOn(t, store)
 	entry.Detail = "The same wait, reworded by triage"
 	for _, later := range []time.Time{now, now.Add(7 * 24 * time.Hour)} {
-		_, kept, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, later)
+		_, kept, _, err = restarted.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, later)
 		failSupervisionIf(t, err != nil || len(kept) != 0, "same group reserved again after restart: %d %v", len(kept), err)
 	}
 }
@@ -361,7 +363,7 @@ func TestAllStoppedFingerprintLifecycle(t *testing.T) {
 				}
 				for i := range count {
 					g.Key = fmt.Sprintf("group-%d-%d", destination, i)
-					_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(time.Duration(i)*gap))
+					_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(time.Duration(i)*gap))
 					requireSupervisionOK(t, err)
 					failSupervisionIf(t, len(kept) != 1, "new key %s did not rearm", g.Key)
 					history := stopTestHistory(t, store)
@@ -370,10 +372,10 @@ func TestAllStoppedFingerprintLifecycle(t *testing.T) {
 			}
 			// A failed delivery must not consume even an indefinitely retained key.
 			g.Key = "failed-delivery"
-			_, _, rollback, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now)
+			_, _, rollback, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now)
 			requireSupervisionOK(t, err)
 			rollback()
-			_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now)
+			_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now)
 			failSupervisionIf(t, err != nil || len(kept) != 1, "failed delivery could not retry: %d %v", len(kept), err)
 			s.todos.mu.Lock()
 			s.todos.todos[task.ID].DoneAt = &now
@@ -465,8 +467,8 @@ func TestAllStoppedTransientReadMustRetry(t *testing.T) {
 			}
 			s.sendDigest(ctx)
 			s.supervise.mu.Lock()
-			sent := s.supervise.sent[g.id()]
-			pending := s.supervise.pending[g.id()]
+			sent := s.supervise.sent[g.ID()]
+			pending := s.supervise.pending[g.ID()]
 			scheduled := s.supervise.timer != nil
 			s.supervise.mu.Unlock()
 			failSupervisionIf(t, sent == g.Key || pending.Key != g.Key || !scheduled, "unknown read consumed the signal: sent=%q pending=%+v retry=%v", sent, pending, scheduled)
@@ -543,7 +545,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 			ownerTurnTimes(t, 0, 0)
 			bg := withBackgroundBG1(t, s, f)
 			base := time.Now().Add(-time.Hour)
-			next := func(step int) superviseSignal {
+			next := func(step int) supervisequeue.Signal {
 				at := base.Add(time.Duration(step) * time.Minute)
 				agent := proto.Session{MachineID: "box", SessionID: "s1", Status: proto.StatusDone, State: proto.StateUnread, UpdatedAt: at, StateSince: at}
 				f.setSessions("box", agent)
@@ -552,7 +554,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 				return g
 			}
 			ctx, b := context.Background(), &s.supervise
-			send := func(g superviseSignal) {
+			send := func(g supervisequeue.Signal) {
 				s.signal(g)
 				s.sendDigest(ctx)
 				synctest.Wait()
@@ -567,7 +569,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 			}
 			g := next(4)
 			g.To = bg
-			id := g.id()
+			id := g.ID()
 			check := func(background, main int) {
 				t.Helper()
 				failSupervisionIf(t, f.sentTo(bg) != background || f.sentTo("conv1") != main, "background/main %d/%d, want %d/%d", f.sentTo(bg), f.sentTo("conv1"), background, main)
@@ -582,7 +584,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 			synctest.Wait()
 			first := storedSupervisePending(t, s)[id]
 			until := time.Now().Add(background.BreakerBase)
-			failSupervisionIf(t, first.Key != g.Key || !first.hold.Pending(until.Add(-1)) || first.hold.Pending(until), "lost suppression: %+v", first)
+			failSupervisionIf(t, first.Key != g.Key || !first.RetryHold.Pending(until.Add(-1)) || first.RetryHold.Pending(until), "lost suppression: %+v", first)
 			var taken, faults atomic.Int32
 			s.digestTakenHook = func() {
 				b.mu.Lock()
@@ -613,12 +615,12 @@ func TestAllStoppedBackoff(t *testing.T) {
 						return errors.New("fingerprint write")
 					}
 				}
-				if key == relayKey && fail.Load() {
-					state := v.(relayState)
+				if key == relayStateKey && fail.Load() {
+					state := savedRelayOf(v)
 					p := state.SupervisePending[id]
 					switch scenario {
 					case "sibling-slow":
-						if len(queueIn(state.Queue, bg)) > 0 || p.hold.Pending(until) {
+						if len(state.Queue[bg]) > 0 || p.RetryHold.Pending(until) {
 							if faults.Add(1) == 3 {
 								close(entered)
 								<-finish
@@ -626,7 +628,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 							return errors.New("slow checkpoint")
 						}
 					case "busy", "sibling":
-						if len(queueIn(state.Queue, bg)) > 0 || scenario == "sibling" && p.hold.Pending(until) {
+						if len(state.Queue[bg]) > 0 || scenario == "sibling" && p.RetryHold.Pending(until) {
 							faults.Add(1)
 							return errors.New("outbox write")
 						}
@@ -660,13 +662,13 @@ func TestAllStoppedBackoff(t *testing.T) {
 			switch scenario {
 			case "restart", "restart-reassign":
 				first.PendingPredecessors = []string{"prior"}
-				first.hold = first.hold.Retry(time.Now(), background.BreakerBase+delay)
+				first.RetryHold = first.RetryHold.Retry(time.Now(), background.BreakerBase+delay)
 				until = until.Add(delay)
-				s.updateSupervisePending(func(p map[string]superviseSignal) { p[id] = first })
+				keepPending(s, first)
 				s.resetBackgroundBreakerForTodo(task.ID)
 				simulateSupervisionRestart(t, s)
 				fault.setting = func(ctx context.Context, key string, out any) (bool, error) {
-					if key == relayKey && fail.Load() {
+					if key == relayStateKey && fail.Load() {
 						faults.Add(1)
 						return false, errors.New("cold relay")
 					}
@@ -684,12 +686,12 @@ func TestAllStoppedBackoff(t *testing.T) {
 					advanceStop(delay)
 				}
 				saved := storedSupervisePending(t, s)[id]
-				failSupervisionIf(t, !settingJSONEqual(first.hold.Due(time.Time{}), saved.hold.Due(time.Time{})) || !saved.NotBefore.Equal(first.NotBefore) || saved.To != bg || !slices.Equal(saved.PendingPredecessors, first.PendingPredecessors) || !saved.hold.Pending(until.Add(-1)), "bad recovery: %+v", saved)
+				failSupervisionIf(t, !reconcile.SettingJSONEqual(first.RetryHold.Due(time.Time{}), saved.RetryHold.Due(time.Time{})) || !saved.NotBefore.Equal(first.NotBefore) || saved.To != bg || !slices.Equal(saved.PendingPredecessors, first.PendingPredecessors) || !saved.RetryHold.Pending(until.Add(-1)), "bad recovery: %+v", saved)
 				simulateSupervisionRestart(t, s)
 				s.restoreSupervisePending(ctx)
 				if scenario == "restart-reassign" {
 					restored := storedSupervisePending(t, s)[id]
-					failSupervisionIf(t, !settingJSONEqual(restored, first), "after handoff %+v, expected %+v", restored, first)
+					failSupervisionIf(t, !reconcile.SettingJSONEqual(restored, first), "after handoff %+v, expected %+v", restored, first)
 				}
 			case "disabled", "moved":
 				setSettings(t, s, func(v *Settings) {
@@ -708,12 +710,12 @@ func TestAllStoppedBackoff(t *testing.T) {
 			case "ack-cancelled", "ack-interrupted", "ack-interleaved", "stale-release-read", "stale-release-write", "stale-deferred-same", "stale-deferred-later", "sibling-slow", "route-queued", "withdraw", "queued-ack", "doubted", "busy", "sibling":
 				listRound(f, bg, proto.StatusWorking, false)
 			case "reserved":
-				_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []superviseSignal{g}, time.Now())
+				_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []supervisequeue.Signal{g}, time.Now())
 				failSupervisionIf(t, err != nil || len(kept) != 1, "reservation failed: %v", err)
 				simulateSupervisionRestart(t, s)
 				s.restoreSupervisePending(ctx)
 			}
-			sibling := func(name string, at time.Time) superviseSignal {
+			sibling := func(name string, at time.Time) supervisequeue.Signal {
 				other, agents := stoppedFixture(time.Now())
 				other.ID, other.Origin, other.Supervision.Supervisor = name, "conv1", "conv1"
 				s.todos.mu.Lock()
@@ -725,7 +727,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 				stop, ok := allStoppedSignal(other, nil, agents, time.Now())
 				failSupervisionIf(t, !ok, "sibling is inactive")
 				stop.To = "conv1"
-				stop.hold, stop.NotBefore = stop.hold.DeferUntil(at, time.Time{})
+				stop.RetryHold, stop.NotBefore = stop.RetryHold.DeferUntil(at, time.Time{})
 				return stop
 			}
 			if scenario == "sibling" || scenario == "sibling-slow" {
@@ -773,7 +775,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 					// Settle the independent half-hour estimate reminder first.
 					brief := s.withBrief(task).Brief
 					failSupervisionIf(t, brief == nil, "missing estimate brief before watch")
-					s.estimateDueTold(ctx, []superviseSignal{{Todo: task.ID, Kind: sigEstimateDue, Key: estimateDueKey(*brief)}})
+					s.estimateDueTold(ctx, []supervisequeue.Signal{{Todo: task.ID, Kind: supervisequeue.SigEstimateDue, Key: estimateDueKey(*brief)}})
 					s.superviseWatch(ctx, time.Now())
 					watched := storedSupervisePending(t, s)[id]
 					failSupervisionIf(t, watched.Key != g.Key || watched.To != "", "missing implicit observation")
@@ -803,7 +805,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 				return
 			case "ack", "ack-write":
 				check(3, 1)
-				advanceStop(2 * relayWriteBackoff)
+				advanceStop(2 * relay.ResaveAfter)
 				failSupervisionIf(t, scenario == "ack-write" && faults.Load() == 0 || storedSupervisePending(t, s)[id].Key != "", "retirement did not recover")
 				if scenario == "ack-write" {
 					s.backgroundRoundTurnEnded(ctx, bg, time.Now())
@@ -812,10 +814,10 @@ func TestAllStoppedBackoff(t *testing.T) {
 				simulateSupervisionRestart(t, s)
 				send(g)
 			case "busy", "sibling":
-				failSupervisionIf(t, faults.Load() == 0 || s.queuedFor(bg) != 0, "missed queue fault")
+				failSupervisionIf(t, faults.Load() == 0 || s.relays.QueueCount(bg) != 0, "missed queue fault")
 				if scenario == "busy" {
 					send(sibling("same", time.Now()))
-					failSupervisionIf(t, !storedSupervisePending(t, s)[id].hold.Pending(time.Now().Add(delay-1)), "missing retry floor")
+					failSupervisionIf(t, !storedSupervisePending(t, s)[id].RetryHold.Pending(time.Now().Add(delay-1)), "missing retry floor")
 				}
 				advanceStop(delay / 2)
 				if scenario == "busy" {
@@ -836,31 +838,33 @@ func TestAllStoppedBackoff(t *testing.T) {
 				return
 			case "ack-cancelled", "ack-interrupted", "ack-interleaved", "stale-release-read", "stale-release-write", "stale-deferred-same", "stale-deferred-later", "stale-doubted", "route-queued", "withdraw", "queued-ack", "doubted":
 				checkSupervisionQueue(t, s, bg, 1)
-				queued, _ := decodeDigestSignals(queuedRelays(s, bg)[0].Signals)
+				queued, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](queuedRelays(s, bg)[0].Signals)
 				if strings.HasPrefix(scenario, "stale-deferred") {
 					old := queued[0]
 					if scenario == "stale-deferred-later" {
 						advanceStop(time.Nanosecond)
 					}
 					// Commit the mixed-head split before the delayed callback takes dedupMu.
-					report := superviseSignal{Kind: sigReport, Todo: task.ID, Key: "access", Detail: "waiting for access", To: bg}
-					s.relays.mu.Lock()
-					head := queueIn(s.relays.st.Queue, bg)[0]
-					head.Signals = encodeDigestSignals([]superviseSignal{old, report})
-					queueIn(s.relays.st.Queue, bg)[0] = head
-					requireSupervisionOK(t, s.saveRelayLocked())
-					s.relays.mu.Unlock()
+					report := supervisequeue.Signal{Kind: supervisequeue.SigReport, Todo: task.ID, Key: "access", Detail: "waiting for access", To: bg}
+					head := queuedRelays(s, bg)[0]
+					head.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{old, report})
+					editRelay(t, s, func(rs *savedRelay) { rs.Queue[bg][0] = head })
+					head = queuedRelays(s, bg)[0]
 					left := head
-					left.Signals = encodeDigestSignals([]superviseSignal{report})
-					revision := &digestRevision{s: s, to: bg, msg: head, next: &left, deferred: []superviseSignal{old}}
-					failSupervisionIf(t, !s.superviseOutbox().Revise(ctx, bg, true, revision), "rewrite failed")
+					left.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{report})
+					revised, saved := s.relays.ReviseDigest(ctx, bg, true, relay.DigestChange{Original: head, Next: &left, Deferred: []supervisequeue.Signal{old}})
+					failSupervisionIf(t, !saved, "rewrite failed")
+					// The record of the deferral, which holds off a renewal, was settled before the callback came.
+					editRelay(t, s, func(rs *savedRelay) {
+						maps.DeleteFunc(rs.LegacyBackground, func(key string, _ bool) bool { return strings.HasPrefix(key, "stop/v1:") })
+					})
 					requireStoredStretch(t, s, old)
 					failSupervisionIf(t, queuedRelays(s, bg)[0].Signals != left.Signals, "lost report")
-					_, fresh, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []superviseSignal{g}, time.Now())
+					_, fresh, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []supervisequeue.Signal{g}, time.Now())
 					requireSupervisionOK(t, err)
 					failSupervisionIf(t, len(fresh) != 1 || !fresh[0].Generation.After(old.Generation), "missing renewal")
-					s.restoreDrainedWakeSignals(ctx, revision.deferred, "", time.Now())
-					failSupervisionIf(t, !fresh[0].ownsStop(fp(bg)) || b.sent[id] != g.Key || b.pending[id].Key != "", "old callback touched renewed stop")
+					s.restoreDrainedWakeSignals(ctx, revised.Deferred, "", time.Now())
+					failSupervisionIf(t, !ownsStop(fresh[0], fp(bg)) || b.sent[id] != g.Key || b.pending[id].Key != "", "old callback touched renewed stop")
 					return
 				}
 				if scenario == "route-queued" {
@@ -939,7 +943,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 				f.mu.Unlock()
 				if scenario == "stale-doubted" {
 					check(3, 1)
-					expireQueuedSupervision(s, bg)
+					expireQueuedSupervision(t, s, bg)
 					head := queuedRelays(s, bg)[0]
 					s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 					synctest.Wait()
@@ -949,7 +953,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 					send(g)
 					check(3, 1)
 					failSupervisionIf(t, fp(bg).Key != g.Key, "lost unresolved attempt")
-					f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: proto.SegmentOnceIDPrefix + relayMsgID(bg, head), Text: head.Text, TS: time.Now()})
+					f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: proto.SegmentOnceIDPrefix + relay.MessageID(bg, head), Text: head.Text, TS: time.Now()})
 					advanceStop(delay)
 					simulateSupervisionRestart(t, s)
 					send(g)
@@ -959,7 +963,7 @@ func TestAllStoppedBackoff(t *testing.T) {
 				}
 				draining.Store(true)
 				if scenario == "doubted" {
-					expireQueuedSupervision(s, bg)
+					expireQueuedSupervision(t, s, bg)
 					s.recheckQueuedDigest(ctx, bg, queuedRelays(s, bg)[0])
 					b.mu.Lock()
 					defer b.mu.Unlock()
@@ -969,9 +973,9 @@ func TestAllStoppedBackoff(t *testing.T) {
 				s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 				synctest.Wait()
 				check(2, 1)
-				failSupervisionIf(t, s.queuedFor(bg) != 0, "stale stop still queued")
+				failSupervisionIf(t, s.relays.QueueCount(bg) != 0, "stale stop still queued")
 				if strings.HasPrefix(scenario, "stale-release") {
-					failSupervisionIf(t, faults.Load() == 0 || len(supervisequeue.OpenStops(s.relays.st.LegacyBackground)) == 0, "missing release journal")
+					failSupervisionIf(t, faults.Load() == 0 || openStops(s) == 0, "missing release journal")
 					fail.Store(false)
 					advanceStop(delay)
 				}
@@ -1033,7 +1037,7 @@ func TestAllStoppedReplacement(t *testing.T) {
 					close(done)
 				}()
 				<-done
-				saved := storedSupervisePending(t, s)[g.id()]
+				saved := storedSupervisePending(t, s)[g.ID()]
 				failSupervisionIf(t, saved.Key != g.Key || slices.Contains(saved.PendingPredecessors, g.Key) || slices.Contains(saved.PendingPredecessors, old.Key), "history poisoned: %+v", saved)
 			}
 			switch scenario {
@@ -1062,7 +1066,7 @@ func TestAllStoppedReplacement(t *testing.T) {
 				s.sendDigest(ctx)
 				f.beforeNodeCall(DeviceSessionGet, nil)
 				failSupervisionIf(t, scenario == "route-side" && failures.Load() == 0 || f.sentTo("conv1")+f.sentTo("side") != 0, "misrouted before recovery")
-				failSupervisionIf(t, storedSupervisePending(t, s)[g.id()].To != "side", "lost side conversation")
+				failSupervisionIf(t, storedSupervisePending(t, s)[g.ID()].To != "side", "lost side conversation")
 			default:
 				repeat()
 			}
@@ -1123,7 +1127,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 				s.leaderResume = time.Second
 				s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 				mixed := strings.HasSuffix(mode, "mixed")
-				batch := []superviseSignal{g}
+				batch := []supervisequeue.Signal{g}
 				control := mode == "leader-cut-control"
 				legacy := mode == "leader-cut-sent" || mode == "leader-cut-pending" || mode == "leader-cut-moved"
 				split := legacy || control || mode == "leader-cut-ordinary" || mode == "leader-cut-stop"
@@ -1135,7 +1139,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					g, ok = allStoppedSignal(worker, []Todo{root, worker, other}, agents, time.Now())
 					failSupervisionIf(t, !ok, "missing three-member group")
 					batch[0] = g
-					batch = append(batch, superviseSignal{Kind: sigReport, Report: upReportBlocked, Todo: other.ID, Key: "second", Detail: "sibling report", Machine: "box", Session: other.Agents[0].SessionID})
+					batch = append(batch, supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Todo: other.ID, Key: "second", Detail: "sibling report", Machine: "box", Session: other.Agents[0].SessionID})
 					if mode == "leader-cut-stop" {
 						batch[1], ok = allStoppedSignal(other, []Todo{root, worker, other}, agents, time.Now())
 						failSupervisionIf(t, !ok, "second stop missing")
@@ -1143,7 +1147,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					f.setSessions("box", agents...)
 				}
 				if mixed {
-					batch = append(batch, superviseSignal{Kind: sigReport, Report: upReportBlocked, Todo: worker.ID, Key: "access", Detail: "waiting for access", Machine: "box", Session: agents[1].SessionID})
+					batch = append(batch, supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Todo: worker.ID, Key: "access", Detail: "waiting for access", Machine: "box", Session: agents[1].SessionID})
 				}
 				for _, x := range batch {
 					s.signal(x)
@@ -1218,7 +1222,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					}
 
 					fault := &storeOver{Store: st, putSetting: func(c context.Context, k string, v any) error {
-						if k != relayKey || writes == 0 && len(supervisequeue.OpenStops(v.(relayState).LegacyBackground)) == 0 {
+						if k != relayStateKey || writes == 0 && len(supervisequeue.OpenStops(savedRelayOf(v).LegacyBackground)) == 0 {
 							return st.PutSetting(c, k, v)
 						}
 						writes++
@@ -1270,7 +1274,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						err = s.sendLeaderSupervision(ctx, root.Agents[0], body, list)
 					}()
 					<-exited
-					id := list[0].leaderAttempt
+					id := list[0].LeaderAttempt
 					expected := 1
 					if mode == "leader-cut-stop" {
 						expected = 2
@@ -1298,7 +1302,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 							delete(saved.LegacyBackground, token)
 							saved.LegacyBackground["stop/v1:"+string(raw)] = false
 						}
-						requireSupervisionOK(t, st.PutSetting(ctx, relayKey, saved))
+						requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, saved))
 					}
 					simulateSupervisionRestart(t, s)
 					if control {
@@ -1312,7 +1316,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						image := stopTestRelay(t, st)
 						for i, response := range []string{"old-hub", "leader-cut-pending", "leader-cut-sent", "retire"} {
 							outcome = response
-							requireSupervisionOK(t, st.PutSetting(ctx, relayKey, image))
+							requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, image))
 							simulateSupervisionRestart(t, s)
 							s.reconcileStops(ctx)
 							want := 1
@@ -1344,7 +1348,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						failSupervisionIf(t, len(storedSupervisePending(t, s)) != 0, "withdrawal did not finish")
 						simulateSupervisionRestart(t, s)
 						setAutoSupervisionQuietly(t, s, true)
-						s.signal(superviseSignal{Kind: sigReport, Report: upReportBlocked, Todo: root.ID, Key: "new", Detail: "unrelated blocker"})
+						s.signal(supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Todo: root.ID, Key: "new", Detail: "unrelated blocker"})
 					case "leader-cut-slow":
 						s.stopSuperviseTimers() // Drive both passes explicitly while the probe advances the clock.
 						f.beforeNodeCall(DeviceSessionItems, func(call context.Context, _ DeviceCall) error {
@@ -1378,7 +1382,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						s.sendDigest(ctx)
 						advanceStop(s.superviseTimings().urgent)
 						if mixed || legacy {
-							pending := storedSupervisePending(t, s)[batch[1].id()].Key
+							pending := storedSupervisePending(t, s)[batch[1].ID()].Key
 							queuetest.CheckReports(t, stopLeaderMessages(f, lead), batch[1].Detail, mode, outcome, restart)
 							held := legacy && outcome != "retire" && outcome != "leader-cut-sent"
 							failSupervisionIf(t, legacy && queries == 0 || (pending == batch[1].Key) != held || round != 2 && (readOpen() != 0) != held || outcome == "retire" && !retired, "round=%d queries=%d pending=%q open=%d retired=%t", round, queries, pending, readOpen(), retired)
@@ -1407,21 +1411,21 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					_, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
 					receipt := after[supervisequeue.ReceiptSlot(g.Todo, list[0].Recipient)]
 					if split {
-						failSupervisionIf(t, !retired || accepted != 1 || identity == id || !strings.Contains(delivered, "all participants") || strings.Contains(delivered, "sibling report") || receipt.Hash != hash || storedSupervisePending(t, s)[g.id()].Key != "", "split retired=%t accepted=%d confirmed=%t", retired, accepted, receipt.Hash == hash)
+						failSupervisionIf(t, !retired || accepted != 1 || identity == id || !strings.Contains(delivered, "all participants") || strings.Contains(delivered, "sibling report") || receipt.Hash != hash || storedSupervisePending(t, s)[g.ID()].Key != "", "split retired=%t accepted=%d confirmed=%t", retired, accepted, receipt.Hash == hash)
 						return
 					}
 					if mode == "leader-cut-drop" {
-						failSupervisionIf(t, attempts != 1 || readOpen() != 0 || receipt.Hash != hash || storedSupervisePending(t, s)[g.id()].Key != "", "late receipt: calls=%d open=%d confirmed=%t", attempts, readOpen(), receipt.Hash == hash)
+						failSupervisionIf(t, attempts != 1 || readOpen() != 0 || receipt.Hash != hash || storedSupervisePending(t, s)[g.ID()].Key != "", "late receipt: calls=%d open=%d confirmed=%t", attempts, readOpen(), receipt.Hash == hash)
 						return
 					}
-					failSupervisionIf(t, mode == "leader-cut-slow" && !probed || accepted != 1 || delivered != body || identity != id || receipt.Hash != hash || readOpen() != 0 || storedSupervisePending(t, s)[g.id()].Key != "", "leader replay delivered=%d original=%t matched=%t open=%d confirmed=%t pending=%t", accepted, delivered == body, identity == id, readOpen(), receipt.Hash == hash, storedSupervisePending(t, s)[g.id()].Key != "")
+					failSupervisionIf(t, mode == "leader-cut-slow" && !probed || accepted != 1 || delivered != body || identity != id || receipt.Hash != hash || readOpen() != 0 || storedSupervisePending(t, s)[g.ID()].Key != "", "leader replay delivered=%d original=%t matched=%t open=%d confirmed=%t pending=%t", accepted, delivered == body, identity == id, readOpen(), receipt.Hash == hash, storedSupervisePending(t, s)[g.ID()].Key != "")
 					return
 				}
 				if mode == "leader-late-old-key" {
 					b := &s.supervise
 					b.dedupMu.Lock()
 					entries, list, _ := s.selectDigestEntries(ctx, batch, "", time.Now(), time.Time{}, true)
-					reserve := func(list []superviseSignal) []superviseSignal {
+					reserve := func(list []supervisequeue.Signal) []supervisequeue.Signal {
 						_, out, _, err := s.reserveSupervision(ctx, entries, list, time.Now())
 						requireSupervisionOK(t, err)
 						failSupervisionIf(t, len(out) != 1, "missing leader reservation")
@@ -1463,7 +1467,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 				if mode == "leader-refusal-cleanup" {
 					st := s.store()
 					fault := &storeOver{Store: st, putSetting: func(ctx context.Context, key string, v any) error {
-						if key == relayKey && blocked.Load() && len(supervisequeue.OpenStops(v.(relayState).LegacyBackground)) == 0 && blocked.Swap(false) {
+						if key == relayStateKey && blocked.Load() && len(supervisequeue.OpenStops(savedRelayOf(v).LegacyBackground)) == 0 && blocked.Swap(false) {
 							failures.Add(1)
 							return errors.New("refused attempt cleanup interrupted")
 						}
@@ -1524,8 +1528,8 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 				}
 				s.supervise.mu.Lock()
 				for _, x := range batch {
-					delete(s.supervise.pending, x.id())
-					s.supervise.sent[x.id()] = x.Key
+					delete(s.supervise.pending, x.ID())
+					s.supervise.sent[x.ID()] = x.Key
 				}
 				s.supervise.mu.Unlock()
 				s.supervise.dedupMu.Lock()
@@ -1537,7 +1541,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 				f.mu.Unlock()
 				failSupervisionIf(t, len(first) != 1 || strings.Count(first[0], "all participants") != 1 || strings.Contains(first[0], "waiting for access") != mixed, "first: %q", first)
 				if mode == "leader-busy" || mode == "leader-refusal-cleanup" {
-					failSupervisionIf(t, mode != "leader-busy" && failures.Load() != 1 || storedSupervisePending(t, s)[g.id()].Key != g.Key, "missing failed cleanup or pending retry")
+					failSupervisionIf(t, mode != "leader-busy" && failures.Load() != 1 || storedSupervisePending(t, s)[g.ID()].Key != g.Key, "missing failed cleanup or pending retry")
 					s.superviseTimes = shortSuperviseTimings
 					if restart || mode == "leader-busy" {
 						simulateSupervisionRestart(t, s)
@@ -1550,7 +1554,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 						s.sendDigest(ctx)
 						synctest.Wait()
 					}
-					recovered := len(bodies) == 2 && storedSupervisePending(t, s)[g.id()].Key == ""
+					recovered := len(bodies) == 2 && storedSupervisePending(t, s)[g.ID()].Key == ""
 					simulateSupervisionRestart(t, s)
 					s.signal(g)
 					s.sendDigest(ctx)
@@ -1560,7 +1564,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					_, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
 					receipt := history[supervisequeue.ReceiptSlot(worker.ID, worker.Supervision.SupervisorSource+":"+worker.Supervision.Supervisor)]
 					open := len(supervisequeue.OpenStops(state.LegacyBackground))
-					failSupervisionIf(t, !recovered || len(bodies) != 2 || f.sentTo("conv1") != 0 || open != 0 || receipt.Hash != hash || state.SupervisePending[g.id()].Key != "", "refusal recovery attempts=%d open=%d confirmed=%t", len(bodies), open, receipt.Hash == hash)
+					failSupervisionIf(t, !recovered || len(bodies) != 2 || f.sentTo("conv1") != 0 || open != 0 || receipt.Hash != hash || state.SupervisePending[g.ID()].Key != "", "refusal recovery attempts=%d open=%d confirmed=%t", len(bodies), open, receipt.Hash == hash)
 					return
 				}
 				if probe {
@@ -1587,7 +1591,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					_, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
 					receipt := history[supervisequeue.ReceiptSlot(worker.ID, worker.Supervision.SupervisorSource+":"+worker.Supervision.Supervisor)]
 					state = stopTestRelay(t, s.store())
-					failSupervisionIf(t, len(supervisequeue.OpenStops(state.LegacyBackground)) != 0 || clientID == "" || receipt.Hash != hash || len(bodies) != 1 || storedSupervisePending(t, s)[g.id()].Key != "", "leader restart failed to settle, attempts=%d confirmed=%t", len(bodies), receipt.Hash == hash)
+					failSupervisionIf(t, len(supervisequeue.OpenStops(state.LegacyBackground)) != 0 || clientID == "" || receipt.Hash != hash || len(bodies) != 1 || storedSupervisePending(t, s)[g.ID()].Key != "", "leader restart failed to settle, attempts=%d confirmed=%t", len(bodies), receipt.Hash == hash)
 					return
 				}
 				if mode == "leader-slow" {
@@ -1599,7 +1603,7 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					for _, fp := range history {
 						confirmed = confirmed || fp.Hash == hash && fp.Key == ""
 					}
-					failSupervisionIf(t, !confirmed || storedSupervisePending(t, s)[g.id()].Key != "" || len(bodies) != 1, "slow RPC receipt lost, attempts=%d", len(bodies))
+					failSupervisionIf(t, !confirmed || storedSupervisePending(t, s)[g.ID()].Key != "" || len(bodies) != 1, "slow RPC receipt lost, attempts=%d", len(bodies))
 					return
 				}
 				if mode == "leader-retry-route" {
@@ -1609,13 +1613,13 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					s.todos.mu.Unlock()
 					requireSupervisionOK(t, s.retargetPendingAsksLocked(ctx, leaderRef("box", lead), "conv1", map[string]bool{worker.ID: true}))
 					advanceStop(s.leaderResumeTime())
-					failSupervisionIf(t, len(bodies) != 2 || !strings.Contains(bodies[1], "sibling report") || strings.Contains(bodies[1], "all participants") || storedSupervisePending(t, s)[batch[1].id()].Key != "" || s.supervise.pending[g.id()].To != "conv1", "old leader retry misrouted: %q", bodies)
+					failSupervisionIf(t, len(bodies) != 2 || !strings.Contains(bodies[1], "sibling report") || strings.Contains(bodies[1], "all participants") || storedSupervisePending(t, s)[batch[1].ID()].Key != "" || s.supervise.pending[g.ID()].To != "conv1", "old leader retry misrouted: %q", bodies)
 					return
 				}
 				if mode == "leader-ack" {
 					blocked.Store(true)
 					advanceStop(s.leaderResumeTime())
-					failSupervisionIf(t, len(bodies) != 2 || failures.Load() == 0 || storedSupervisePending(t, s)[g.id()].Key != "", "retry or failure missing")
+					failSupervisionIf(t, len(bodies) != 2 || failures.Load() == 0 || storedSupervisePending(t, s)[g.ID()].Key != "", "retry or failure missing")
 					blocked.Store(false)
 					setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 					s.superviseTimes = shortSuperviseTimings
@@ -1623,18 +1627,18 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 					s.signal(g)
 					s.sendDigest(ctx)
 					synctest.Wait()
-					failSupervisionIf(t, len(bodies) != 2 || storedSupervisePending(t, s)[g.id()].Key != "", "delivered retry repeated after restart: %d", len(bodies))
+					failSupervisionIf(t, len(bodies) != 2 || storedSupervisePending(t, s)[g.ID()].Key != "", "delivered retry repeated after restart: %d", len(bodies))
 					return
 				}
 				agents[1].PendingInteractions = 1
 				f.setSessions("box", agents...)
 				advanceStop(s.leaderResumeTime())
-				failSupervisionIf(t, len(bodies) != 1+map[bool]int{true: 1}[mixed] || storedSupervisePending(t, s)[g.id()].Key != "" || s.supervise.sent[g.id()] == g.Key, "retry: %q", bodies)
+				failSupervisionIf(t, len(bodies) != 1+map[bool]int{true: 1}[mixed] || storedSupervisePending(t, s)[g.ID()].Key != "" || s.supervise.sent[g.ID()] == g.Key, "retry: %q", bodies)
 				if mixed {
 					failSupervisionIf(t, strings.Contains(bodies[1], "all participants") || strings.Contains(bodies[1], g.Detail) || strings.Count(bodies[1], "waiting for access") != 1, "mixed retry: %s", bodies[1])
 				}
 				for _, x := range batch {
-					failSupervisionIf(t, storedSupervisePending(t, s)[x.id()].Key == x.Key, "unsettled %s", x.Kind)
+					failSupervisionIf(t, storedSupervisePending(t, s)[x.ID()].Key == x.Key, "unsettled %s", x.Kind)
 				}
 				return
 			}
@@ -1643,19 +1647,19 @@ func TestAllStoppedLeaderRetry(t *testing.T) {
 			f.sessionsFail["box"] = 100
 			f.mu.Unlock()
 			s.sendDigest(ctx)
-			failSupervisionIf(t, !storedSupervisePending(t, s)[g.id()].hold.Pending(time.Now()), "unknown did not retry")
+			failSupervisionIf(t, !storedSupervisePending(t, s)[g.ID()].RetryHold.Pending(time.Now()), "unknown did not retry")
 			f.mu.Lock()
 			f.sessionsFail["box"] = 0
 			f.sessions["box"][1].PendingInteractions = 1
 			f.mu.Unlock()
 			if mode == "mixed" {
-				report := superviseSignal{Kind: sigReport, Report: upReportBlocked, Todo: worker.ID, Key: "access", Detail: "waiting for access", Machine: "box", Session: agents[1].SessionID}
-				report.hold, report.NotBefore = report.hold.DeferUntil(time.Now().Add(s.superviseTimings().urgent), time.Time{})
+				report := supervisequeue.Signal{Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportBlocked, Todo: worker.ID, Key: "access", Detail: "waiting for access", Machine: "box", Session: agents[1].SessionID}
+				report.RetryHold, report.NotBefore = report.RetryHold.DeferUntil(time.Now().Add(s.superviseTimings().urgent), time.Time{})
 				s.signal(report)
 			}
 			advanceStop(s.superviseTimings().urgent)
 			before := stopLeaderMessages(f, lead)
-			failSupervisionIf(t, len(before) != map[string]int{"mixed": 1, "all": 0}[mode] || storedSupervisePending(t, s)[g.id()].Key != "", "stale batch %v", before)
+			failSupervisionIf(t, len(before) != map[string]int{"mixed": 1, "all": 0}[mode] || storedSupervisePending(t, s)[g.ID()].Key != "", "stale batch %v", before)
 			agents[1].PendingInteractions = 0
 			f.setSessions("box", agents...)
 			for range 2 {
@@ -1676,20 +1680,20 @@ func TestAllStoppedRetirement(t *testing.T) {
 			f := newFakeHub()
 			f.ownModels = true
 			s := newQuietServiceOnHub(t, f, st, shortSuperviseTimings, Options{})
-			old := superviseSignal{Kind: sigAllStopped, Todo: "task", Key: "old", At: time.Now().UTC()}
-			id := old.id()
+			old := supervisequeue.Signal{Kind: supervisequeue.SigAllStopped, Todo: "task", Key: "old", At: time.Now().UTC()}
+			id := old.ID()
 			newer := old
 			newer.Key, newer.To, newer.PendingPredecessors = "new", "side", []string{"old", "other"}
-			newer.hold, newer.NotBefore = newer.hold.DeferUntil(time.Now().Add(time.Hour), time.Time{})
-			put := func(g superviseSignal) {
-				requireSupervisionOK(t, st.PutSetting(ctx, relayKey, relayState{SupervisePending: map[string]superviseSignal{id: g}}))
+			newer.RetryHold, newer.NotBefore = newer.RetryHold.DeferUntil(time.Now().Add(time.Hour), time.Time{})
+			put := func(g supervisequeue.Signal) {
+				requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, savedRelay{SupervisePending: map[string]supervisequeue.Signal{id: g}}))
 			}
 			conflict := mode == "cas-ack-same-key-generation"
 			if conflict {
 				old.To, old.Generation = "old-owner", old.At
 				newer.Key, newer.Generation = old.Key, old.At.Add(time.Second)
 				newer.PendingPredecessors = []string{"other"}
-				newer.hold = newer.hold.Retry(time.Now(), 2*time.Hour)
+				newer.RetryHold = newer.RetryHold.Retry(time.Now(), 2*time.Hour)
 			} else if strings.HasPrefix(mode, "cas-") {
 				old.Key = "w@2020-01-01T00:00:00Z"
 				local, current := old, old
@@ -1704,11 +1708,11 @@ func TestAllStoppedRetirement(t *testing.T) {
 				if mode == "cas-delay" {
 					current.PendingPredecessors = []string{"prior"}
 				}
-				current.hold, current.NotBefore = current.hold.DeferUntil(now.Add(time.Hour), time.Time{})
-				local.hold = local.hold.Retry(now, 2*time.Hour)
+				current.RetryHold, current.NotBefore = current.RetryHold.DeferUntil(now.Add(time.Hour), time.Time{})
+				local.RetryHold = local.RetryHold.Retry(now, 2*time.Hour)
 				writes := 0
 				st.compare = func(_ context.Context, key string, _ int64, _ any) error {
-					if key == relayKey {
+					if key == relayStateKey {
 						writes++
 						if writes == 1 {
 							put(current)
@@ -1718,10 +1722,10 @@ func TestAllStoppedRetirement(t *testing.T) {
 				}
 				s.signal(local)
 				if mode == "cas-delay" {
-					current.hold = current.hold.Later(local.hold)
+					current.RetryHold = current.RetryHold.Later(local.RetryHold)
 				}
 				got := storedSupervisePending(t, s)[id]
-				failSupervisionIf(t, writes < 2 || !settingJSONEqual(got, current) || !settingJSONEqual(s.supervise.pending[id], current), "conflict writes=%d key=%s target=%s due=%v prior=%v", writes, got.Key, got.To, got.hold.Due(got.NotBefore), got.PendingPredecessors)
+				failSupervisionIf(t, writes < 2 || !reconcile.SettingJSONEqual(got, current) || !reconcile.SettingJSONEqual(s.supervise.pending[id], current), "conflict writes=%d key=%s target=%s due=%v prior=%v", writes, got.Key, got.To, got.RetryHold.Due(got.NotBefore), got.PendingPredecessors)
 				return
 			}
 			if mode == "ack-cas" || conflict {
@@ -1734,7 +1738,7 @@ func TestAllStoppedRetirement(t *testing.T) {
 			failSupervisionIf(t, s.supervise.pending[id].Key == "", "cold read missed fixture")
 			writes := 0
 			st.compare = func(_ context.Context, key string, _ int64, _ any) error {
-				if key == relayKey {
+				if key == relayStateKey {
 					writes++
 					if writes == 1 {
 						return errors.New("retire first write")
@@ -1745,13 +1749,13 @@ func TestAllStoppedRetirement(t *testing.T) {
 				}
 				return nil
 			}
-			s.ackSupervisePending([]superviseSignal{old})
+			s.ackSupervisePending([]supervisequeue.Signal{old})
 			advanceStop(s.superviseTimings().urgent)
 			if conflict {
 				got := storedSupervisePending(t, s)[id]
-				failSupervisionIf(t, writes < 3 || !settingJSONEqual(got, newer) || !settingJSONEqual(s.supervise.pending[id], newer), "old ACK removed reassignment, writes=%d target=%q generation=%v", writes, got.To, got.Generation)
-				s.ackSupervisePending([]superviseSignal{old})
-				failSupervisionIf(t, !settingJSONEqual(storedSupervisePending(t, s)[id], newer), "retry deleted new owner")
+				failSupervisionIf(t, writes < 3 || !reconcile.SettingJSONEqual(got, newer) || !reconcile.SettingJSONEqual(s.supervise.pending[id], newer), "old ACK removed reassignment, writes=%d target=%q generation=%v", writes, got.To, got.Generation)
+				s.ackSupervisePending([]supervisequeue.Signal{old})
+				failSupervisionIf(t, !reconcile.SettingJSONEqual(storedSupervisePending(t, s)[id], newer), "retry deleted new owner")
 			}
 			if mode == "ack-lineage" {
 				failSupervisionIf(t, !slices.Equal(s.supervise.pending[id].PendingPredecessors, []string{"other"}), "old ancestor still live")
@@ -1764,9 +1768,22 @@ func TestAllStoppedRetirement(t *testing.T) {
 			s.restoreSupervisePending(ctx)
 			newer.PendingPredecessors = []string{"other"}
 			got := storedSupervisePending(t, s)[id]
-			failSupervisionIf(t, writes < 3 || !settingJSONEqual(got, newer), "writes=%d pending=%+v want %+v", writes, got, newer)
+			failSupervisionIf(t, writes < 3 || !reconcile.SettingJSONEqual(got, newer), "writes=%d pending=%+v want %+v", writes, got, newer)
 		})
 	}
+}
+
+// openStops counts the stops that s has not settled, saved or not.
+func openStops(s *Service) int {
+	_, book, _ := s.relays.Receipts().ReadWithin(context.Background())
+	return len(supervisequeue.OpenStops(book))
+}
+
+// stopsOf is what relay.RecordStops notes in an empty book.
+func stopsOf(action string, list []supervisequeue.Signal, to string, msg relay.Message, target string) supervisequeue.LeaderAttempt {
+	book := map[string]bool{}
+	relay.RecordStops(book, action, list, to, msg, target)
+	return book
 }
 
 type stopFence func() context.Context
@@ -1778,19 +1795,16 @@ func TestAllStoppedJournal(t *testing.T) {
 		ctx := context.Background()
 		s, _ := newQuietServiceOn(t, &memStore{})
 		b := &s.supervise
-		g := superviseSignal{Kind: sigAllStopped, Todo: "held", Key: "one", Generation: time.Now().UTC()}
+		g := supervisequeue.Signal{Kind: supervisequeue.SigAllStopped, Todo: "held", Key: "one", Generation: time.Now().UTC()}
 		slot, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
 		requireSupervisionOK(t, s.store().PutSetting(ctx, superviseDedupKey, map[string]superviseFingerprint{slot: stampStop(g.Todo, g.Key, hash, g.Generation)}))
-		requireSupervisionOK(t, s.legacyBackgroundTold().Register(ctx, func(book map[string]bool) bool {
-			recordStops(book, supervisequeue.ReleaseStop, []superviseSignal{g}, "", relayMsg{}, "")
-			return true
-		}))
+		requireSupervisionOK(t, s.relays.Receipts().Begin(ctx, stopsOf(supervisequeue.ReleaseStop, []supervisequeue.Signal{g}, "", relay.Message{}, "")))
 		lease, revoke := context.WithCancel(ctx)
 		defer revoke()
 		s.writerLease.SetFence(stopFence(func() context.Context { return lease }))
 		b.mu.Lock()
 		b.init()
-		b.sent[g.id()] = g.Key
+		b.sent[g.ID()] = g.Key
 		done := make(chan bool, 1)
 		go func() { done <- s.reconcileStops(ctx) }()
 		// The scheduler stays busy through revocation. A settlement must return independently.
@@ -1808,7 +1822,7 @@ func TestAllStoppedJournal(t *testing.T) {
 			<-done
 		}
 		b.mu.Lock()
-		marked := b.sent[g.id()] == g.Key
+		marked := b.sent[g.ID()] == g.Key
 		b.mu.Unlock()
 		state := stopTestRelay(t, s.store())
 		failSupervisionIf(t, !returned || !marked || len(supervisequeue.OpenStops(state.LegacyBackground)) != 1, "returned while locked=%t, sent retained=%t", returned, marked)
@@ -1832,7 +1846,7 @@ func TestAllStoppedJournal(t *testing.T) {
 			failSupervisionIf(t, !ok, "missing stop")
 			g.To = to
 			b, st := &s.supervise, s.store()
-			id := g.id()
+			id := g.ID()
 			slot, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
 			read := func(k string) superviseFingerprint {
 				book := stopTestHistory(t, st)
@@ -1844,7 +1858,7 @@ func TestAllStoppedJournal(t *testing.T) {
 			}
 			send := func() { s.signal(g); s.sendDigest(ctx); synctest.Wait() }
 			drain := func() { s.drainRelays("server", listRound(f, to, proto.StatusIdle, false)); synctest.Wait() }
-			report := superviseSignal{Kind: sigReport, Todo: task.ID, To: to, Report: upReportBlocked, Key: "access", Detail: "waiting for access", Machine: "box", Session: "s1"}
+			report := supervisequeue.Signal{Kind: supervisequeue.SigReport, Todo: task.ID, To: to, Report: supervisequeue.UpReportBlocked, Key: "access", Detail: "waiting for access", Machine: "box", Session: "s1"}
 			update := mode == "update-retry"
 			untried := mode == "untried-return"
 			double := mode == "transfer-return-checkpoint-retry" || update
@@ -1902,7 +1916,7 @@ func TestAllStoppedJournal(t *testing.T) {
 						send()
 					} else {
 						b.dedupMu.Lock()
-						_, first, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []superviseSignal{g}, now)
+						_, first, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []supervisequeue.Signal{g}, now)
 						requireSupervisionOK(t, err)
 						s.ackSupervisionDedupLocked(ctx, first)
 						b.dedupMu.Unlock()
@@ -1943,11 +1957,11 @@ func TestAllStoppedJournal(t *testing.T) {
 						to = g.To
 						listRound(f, to, proto.StatusWorking, false)
 						g.Recipient = "explicit:" + to
-						_, first, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []superviseSignal{g}, now)
+						_, first, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{{Kind: g.Kind}}, []supervisequeue.Signal{g}, now)
 						requireSupervisionOK(t, err)
 						failSupervisionIf(t, len(first) != 1, "initial reservation missing")
 						msg := digestRelayMsg(first, now)
-						msg.Text, msg.Signals = "untried stop", encodeDigestSignals(first)
+						msg.Text, msg.Signals = "untried stop", supervisequeue.EncodeSignals(first)
 						failSupervisionIf(t, s.queueRelay(to, msg) != 1, "initial queue admission failed")
 					} else {
 						send()
@@ -1968,7 +1982,7 @@ func TestAllStoppedJournal(t *testing.T) {
 						limit++
 					}
 					fault := &storeOver{Store: st, putSetting: func(ctx context.Context, k string, v any) error {
-						if k == relayKey && len(supervisequeue.OpenStops(v.(relayState).LegacyBackground)) > 0 && failed.Load() < limit {
+						if k == relayStateKey && len(supervisequeue.OpenStops(savedRelayOf(v).LegacyBackground)) > 0 && failed.Load() < limit {
 							failed.Add(1)
 							return errors.New("outbound checkpoint interrupted")
 						}
@@ -1990,7 +2004,7 @@ func TestAllStoppedJournal(t *testing.T) {
 						confirmed := read(receipt)
 						reload()
 						send()
-						failSupervisionIf(t, before.Key != g.Key || confirmed.Hash != hash || !confirmed.At.After(read(assignment).At) || read(receipt) != confirmed || f.sentTo(to) != 1 || s.queuedFor(to) != 0 || open() != 0 || storedSupervisePending(t, s)[id].Key != "", "return reservation=%t sent=%d confirmed=%t open=%d", before.Key == g.Key, f.sentTo(to), confirmed.Hash == hash, open())
+						failSupervisionIf(t, before.Key != g.Key || confirmed.Hash != hash || !confirmed.At.After(read(assignment).At) || read(receipt) != confirmed || f.sentTo(to) != 1 || s.relays.QueueCount(to) != 0 || open() != 0 || storedSupervisePending(t, s)[id].Key != "", "return reservation=%t sent=%d confirmed=%t open=%d", before.Key == g.Key, f.sentTo(to), confirmed.Hash == hash, open())
 						return
 					}
 					if double {
@@ -2038,11 +2052,11 @@ func TestAllStoppedJournal(t *testing.T) {
 				}
 				b.dedupMu.Lock()
 				entries := []prompts.SuperviseEntry{{Kind: g.Kind}}
-				_, first, _, err := s.reserveSupervision(ctx, entries, []superviseSignal{g}, now)
+				_, first, _, err := s.reserveSupervision(ctx, entries, []supervisequeue.Signal{g}, now)
 				b.dedupMu.Unlock()
 				requireSupervisionOK(t, err)
 				msg := digestRelayMsg(first, now)
-				msg.Text, msg.Signals, msg.OnceID, msg.TriedAt, msg.DoubtedAt = "old stop", encodeDigestSignals(first), "outbound", now, now
+				msg.Text, msg.Signals, msg.OnceID, msg.TriedAt, msg.DoubtedAt = "old stop", supervisequeue.EncodeSignals(first), "outbound", now, now
 				failSupervisionIf(t, s.queueRelay(g.To, msg) != 1, "old admission")
 				if cold {
 					if reverse {
@@ -2067,7 +2081,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				}
 				s.signal(g)
 				b.dedupMu.Lock()
-				_, fresh, undo, err := s.reserveSupervision(ctx, entries, []superviseSignal{g}, now)
+				_, fresh, undo, err := s.reserveSupervision(ctx, entries, []supervisequeue.Signal{g}, now)
 				if undo != nil {
 					undo()
 				}
@@ -2096,7 +2110,7 @@ func TestAllStoppedJournal(t *testing.T) {
 					checkSupervisionQueue(t, s, to, 1)
 					drain()
 				}
-				failSupervisionIf(t, len(*tries) != 1 || s.queuedFor(to) != 0 || read(slot).Hash != "" || open() != 0 || read(supervisequeue.ReceiptSlot(g.Todo, "")).Hash != "", "refusal attempts=%d slot=%+v open=%d", len(*tries), read(slot), open())
+				failSupervisionIf(t, len(*tries) != 1 || s.relays.QueueCount(to) != 0 || read(slot).Hash != "" || open() != 0 || read(supervisequeue.ReceiptSlot(g.Todo, "")).Hash != "", "refusal attempts=%d slot=%+v open=%d", len(*tries), read(slot), open())
 				return
 			}
 			if mode == "upgrade-cache" {
@@ -2114,9 +2128,9 @@ func TestAllStoppedJournal(t *testing.T) {
 				if mode == "upgrade-legacy" {
 					to = "conv1"
 					g.To = ""
-					msg := digestRelayMsg([]superviseSignal{g}, now)
+					msg := digestRelayMsg([]supervisequeue.Signal{g}, now)
 					msg.Text = "legacy stop"
-					msg.Signals = encodeDigestSignals([]superviseSignal{g})
+					msg.Signals = supervisequeue.EncodeSignals([]supervisequeue.Signal{g})
 					failSupervisionIf(t, s.queueRelay(to, msg) != 1, "legacy admission")
 					simulateSupervisionRestart(t, s)
 					drain()
@@ -2126,7 +2140,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				simulateSupervisionRestart(t, s)
 				brief := s.withBrief(task).Brief
 				failSupervisionIf(t, brief == nil, "missing estimate brief after upgrade")
-				s.estimateDueTold(ctx, []superviseSignal{{Todo: task.ID, Kind: sigEstimateDue, Key: estimateDueKey(*brief)}})
+				s.estimateDueTold(ctx, []supervisequeue.Signal{{Todo: task.ID, Kind: supervisequeue.SigEstimateDue, Key: estimateDueKey(*brief)}})
 				s.superviseWatch(ctx, time.Now())
 				requireStoredStretch(t, s, g)
 				s.sendDigest(ctx)
@@ -2137,20 +2151,17 @@ func TestAllStoppedJournal(t *testing.T) {
 			}
 			if strings.HasPrefix(mode, "doubt-") || strings.HasPrefix(mode, "blocked-") || mode == "settlement-context" || mode == "settlement-slow-sibling" {
 				g.Generation = now
-				msg := relayMsg{OnceID: "late", TriedAt: now, DoubtedAt: now.Add(-time.Minute)}
+				msg := relay.Message{OnceID: "late", TriedAt: now, DoubtedAt: now.Add(-time.Minute)}
 				requireSupervisionOK(t, st.PutSetting(ctx, superviseDedupKey, map[string]superviseFingerprint{slot: {Hash: hash, Key: g.Key, At: now, Todo: task.ID}}))
-				requireSupervisionOK(t, s.legacyBackgroundTold().Register(ctx, func(book map[string]bool) bool {
-					recordStops(book, supervisequeue.DoubtedStop, []superviseSignal{g}, to, msg, "")
-					return true
-				}))
+				requireSupervisionOK(t, s.relays.Receipts().Begin(ctx, stopsOf(supervisequeue.DoubtedStop, []supervisequeue.Signal{g}, to, msg, "")))
 				if mode == "blocked-batch" {
 					s.signal(report)
 					send()
-					failSupervisionIf(t, f.sentTo(to) != 1 || !strings.Contains(strings.Join(f.sentTexts(to), ""), report.Detail) || storedSupervisePending(t, s)[id].Key != g.Key || storedSupervisePending(t, s)[report.id()].Key != "", "isolated report sends=%d", f.sentTo(to))
+					failSupervisionIf(t, f.sentTo(to) != 1 || !strings.Contains(strings.Join(f.sentTexts(to), ""), report.Detail) || storedSupervisePending(t, s)[id].Key != g.Key || storedSupervisePending(t, s)[report.ID()].Key != "", "isolated report sends=%d", f.sentTo(to))
 					return
 				}
 				if mode == "blocked-resume" {
-					_, kept, rollback, err := s.reserveSupervisionDelivery(ctx, []prompts.SuperviseEntry{{Kind: report.Kind}, {Kind: g.Kind}}, []superviseSignal{report, g}, now, leaderResumeDelivery)
+					_, kept, rollback, err := s.reserveSupervisionDelivery(ctx, []prompts.SuperviseEntry{{Kind: report.Kind}, {Kind: g.Kind}}, []supervisequeue.Signal{report, g}, now, leaderResumeDelivery)
 					if rollback != nil {
 						rollback()
 					}
@@ -2163,16 +2174,15 @@ func TestAllStoppedJournal(t *testing.T) {
 					defer s.stopSuperviseTimers()
 					sibling := g
 					sibling.Todo = "healthy"
-					requireSupervisionOK(t, s.settlingOutbox(func(book map[string]bool) {
-						recordStops(book, supervisequeue.DeferredStop, []superviseSignal{sibling}, to, msg, "")
-					}).Register(ctx, func(p map[string]superviseSignal) bool { p[sibling.id()] = sibling; return true }))
+					requireSupervisionOK(t, s.relays.Receipts().Begin(ctx, stopsOf(supervisequeue.DeferredStop, []supervisequeue.Signal{sibling}, to, msg, "")))
+					keepPending(s, sibling)
 					var budget time.Duration
 					var ready bool
 					f.beforeNodeCall(DeviceSessionItems, func(call context.Context, _ DeviceCall) error {
 						limit, _ := call.Deadline()
 						budget = time.Until(limit)
 						b.mu.Lock()
-						ready = b.pending[sibling.id()].Key == sibling.Key
+						ready = b.pending[sibling.ID()].Key == sibling.Key
 						b.mu.Unlock()
 						ready = ready && open() == 1
 						<-call.Done()
@@ -2258,10 +2268,10 @@ func TestAllStoppedJournal(t *testing.T) {
 			send()
 			checkSupervisionQueue(t, s, to, 1)
 			head := queuedRelays(s, to)[0]
-			signals, _ := decodeDigestSignals(head.Signals)
+			signals, _ := supervisequeue.DecodeSignals[supervisequeue.Signal](head.Signals)
 			var faults atomic.Int32
 			fault := &storeOver{Store: st, putSetting: func(c context.Context, k string, v any) error {
-				if (prefix || mode == "move-release-replay") && k == relayKey && len(supervisequeue.OpenStops(v.(relayState).LegacyBackground)) == 0 && faults.CompareAndSwap(0, 1) {
+				if (prefix || mode == "move-release-replay") && k == relayStateKey && len(supervisequeue.OpenStops(savedRelayOf(v).LegacyBackground)) == 0 && faults.CompareAndSwap(0, 1) {
 					return errors.New("move committed but journal cleanup interrupted")
 				}
 				if !prefix && mode != "move-release-replay" && k == superviseDedupKey && mode != "deferred-read" && faults.Add(1) == 1 {
@@ -2280,11 +2290,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				return st.Setting(c, k, v)
 			}
 			replace := func() {
-				s.relays.mu.Lock()
-				queueIn(s.relays.st.Queue, to)[0] = head
-				err := s.saveRelayLocked()
-				s.relays.mu.Unlock()
-				requireSupervisionOK(t, err)
+				editRelay(t, s, func(rs *savedRelay) { rs.Queue[to][0] = head })
 			}
 			if legacy || mode == "move-release-replay" {
 				state := stopTestRelay(t, st)
@@ -2293,9 +2299,9 @@ func TestAllStoppedJournal(t *testing.T) {
 				at := signals[0].Generation
 				origin, _ := supervisequeue.StopFingerprint(task.ID, to, g.Key)
 				via, _ := supervisequeue.StopFingerprint(task.ID, middle, g.Key)
-				recordStops(book, supervisequeue.MoveStop, signals, to, head, middle)
+				relay.RecordStops(book, supervisequeue.MoveStop, signals, to, head, middle)
 				if legacy {
-					recordStops(book, supervisequeue.MoveStop, signals, middle, head, to)
+					relay.RecordStops(book, supervisequeue.MoveStop, signals, middle, head, to)
 					for _, token := range slices.Collect(maps.Keys(book)) {
 						prefix, raw, _ := strings.Cut(token, "[")
 						var fields []string
@@ -2313,15 +2319,15 @@ func TestAllStoppedJournal(t *testing.T) {
 					history := map[string]superviseFingerprint{via: stampStop(task.ID, g.Key, hash, at)}
 					if mode == "legacy-cycle-missing" {
 						clear(history)
-						recordStops(book, supervisequeue.MoveStop, signals, "prior", head, middle)
+						relay.RecordStops(book, supervisequeue.MoveStop, signals, "prior", head, middle)
 					}
 					terminal := mode == "legacy-cycle-terminal"
 					if terminal {
 						delete(state.Queue, to)
-						recordStops(book, supervisequeue.DeliveredStop, signals, to, head, "")
+						relay.RecordStops(book, supervisequeue.DeliveredStop, signals, to, head, "")
 					}
 					requireSupervisionOK(t, st.PutSetting(ctx, superviseDedupKey, history))
-					requireSupervisionOK(t, st.PutSetting(ctx, relayKey, state))
+					requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, state))
 					simulateSupervisionRestart(t, s)
 					if mode == "legacy-cycle-missing" {
 						failSupervisionIf(t, s.reconcileStops(ctx) || open() != 3, "lost predecessor gap")
@@ -2343,10 +2349,10 @@ func TestAllStoppedJournal(t *testing.T) {
 				action := supervisequeue.ReleaseStop
 				if reverse {
 					action = supervisequeue.DeferredStop
-					state.SupervisePending = map[string]superviseSignal{id: signals[0]}
+					state.SupervisePending = map[string]supervisequeue.Signal{id: signals[0]}
 				}
-				recordStops(book, action, signals, middle, head, "")
-				requireSupervisionOK(t, st.PutSetting(ctx, relayKey, state))
+				relay.RecordStops(book, action, signals, middle, head, "")
+				requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, state))
 				simulateSupervisionRestart(t, s)
 				s.setStore(func() Store { return fault })
 				failSupervisionIf(t, s.reconcileStops(ctx) || faults.Load() != 1 || open() != 2 || read(origin).Key != "" || read(via).Key != "", "release interruption missing")
@@ -2362,7 +2368,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				return
 			}
 			if strings.HasPrefix(mode, "deferred-") {
-				head.Signals = encodeDigestSignals(append(signals, report))
+				head.Signals = supervisequeue.EncodeSignals(append(signals, report))
 				replace()
 				f.mu.Lock()
 				f.sessionsFail["box"] = 100
@@ -2395,7 +2401,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				move("b")
 				checkSupervisionQueue(t, s, to, 1)
 				checkSupervisionQueue(t, s, "b", 0)
-				failSupervisionIf(t, !sameRelayValue(head, queuedRelays(s, to)[0]), "lost attempted identity")
+				failSupervisionIf(t, !relay.SameValue(head, queuedRelays(s, to)[0]), "lost attempted identity")
 				f.setItems(proto.Item{Kind: proto.KindText, Role: "user", Seq: 1, ClientMsgID: proto.SegmentOnceIDPrefix + "first", TS: now})
 				drain()
 				checkSupervisionQueue(t, s, to, 0)
@@ -2438,7 +2444,7 @@ func TestAllStoppedJournal(t *testing.T) {
 				history := stopTestHistory(t, st)
 				origin, _ := supervisequeue.StopFingerprint(task.ID, "z", g.Key)
 				for range 64 {
-					requireSupervisionOK(t, st.PutSetting(ctx, relayKey, state))
+					requireSupervisionOK(t, st.PutSetting(ctx, relayStateKey, state))
 					requireSupervisionOK(t, st.PutSetting(ctx, superviseDedupKey, history))
 					simulateSupervisionRestart(t, s)
 					failSupervisionIf(t, !s.reconcileStops(ctx) || read(origin).Key != g.Key || open() != 0, "lost return move after restart")
@@ -2465,10 +2471,10 @@ func TestAllStoppedJournal(t *testing.T) {
 	}
 }
 
-func stopTestRelay(t *testing.T, st Store) relayState {
+func stopTestRelay(t *testing.T, st Store) savedRelay {
 	t.Helper()
-	var state relayState
-	_, err := st.Setting(t.Context(), relayKey, &state)
+	var state savedRelay
+	_, err := st.Setting(t.Context(), relayStateKey, &state)
 	requireSupervisionOK(t, err)
 	return state
 }

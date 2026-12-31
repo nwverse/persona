@@ -1,7 +1,6 @@
 # One RegisterStandard ID per server/extensions/<id>/manifest.json.
 # Additions require a documented reason to bundle, Core review and maintainer
 # approval under docs/extensions/extensions.md "Extension admission".
-github
 imessage
 mail
 # Recording extraction (Tracking #34719, #36339 Wave C6/C7): standalone official package lives under

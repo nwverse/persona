@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -73,14 +75,14 @@ func a2aPromptExecutable(t *testing.T, text string) string {
 	return ""
 }
 
-func seedA2ATask(t *testing.T, st *memA2AStore, row db.A2ARow, body a2aBody) *a2aTask {
+func seedA2ATask(t *testing.T, st *memA2AStore, row db.A2ARow, body a2ahop.Body) *a2ahop.Task {
 	t.Helper()
 	raw, err := json.Marshal(body)
 	if err != nil {
 		t.Fatal(err)
 	}
 	row.Body = raw
-	created, err := decodeA2A(st.A2ACreate(t.Context(), row))
+	created, err := a2ahop.DecodeA2A(st.A2ACreate(t.Context(), row))
 	if err != nil || created == nil {
 		t.Fatalf("seed task: %+v %v", created, err)
 	}
@@ -123,8 +125,8 @@ func TestA2ADeliverExecutableBySession(t *testing.T) {
 			s, h, st := a2aExecFixture(t)
 			h.sessions["box"] = []proto.Session{tc.session}
 			ctx := t.Context()
-			cfg := s.a2aConfig(ctx)
-			tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(a2aRef{"mac", "caller-0001"}), a2aRef{"box", "target-0001"}, "req-1", "", "Inspect the build.", true, nil)
+			cfg := s.a2aHop.A2AConfig(ctx)
+			tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{"box", "target-0001"}, "req-1", "", "Inspect the build.", true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -198,10 +200,10 @@ func TestA2AReturnUpdateAndWakeUseSenderNodeExecutable(t *testing.T) {
 			h.sessions["box"] = []proto.Session{{SessionID: "target-0001", Status: proto.StatusIdle, Agent: "pi", SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{Send: true, Read: true}}}
 			h.sessions["mac"] = []proto.Session{tc.sender}
 			ctx := t.Context()
-			cfg := s.a2aConfig(ctx)
-			parent := a2aRef{"mac", "caller-0001"}
-			child := a2aRef{"box", "target-0001"}
-			tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(parent), child, "req-1", "", "Check tests.", true, nil)
+			cfg := s.a2aHop.A2AConfig(ctx)
+			parent := a2ahop.Ref{"mac", "caller-0001"}
+			child := a2ahop.Ref{"box", "target-0001"}
+			tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(parent), child, "req-1", "", "Check tests.", true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -209,8 +211,8 @@ func TestA2AReturnUpdateAndWakeUseSenderNodeExecutable(t *testing.T) {
 			if len(h.nodeInfoCalls()) != 0 {
 				t.Fatalf("runtime target queried node.info: %v", h.nodeInfoCalls())
 			}
-			tk, err = s.a2aMutate(ctx, st, cfg, a2aSessionCaller(child), tk.ID, func(tk *a2aTask) (bool, error) {
-				return a2aReport(tk, child, "ask-1", a2aInput, "Which target?")
+			tk, err = s.a2aHop.A2AMutate(ctx, st, cfg, a2aSessionCaller(child), tk.ID, func(tk *a2ahop.Task) (bool, error) {
+				return a2ahop.Report(tk, child, "ask-1", a2ahop.Input, "Which target?")
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -456,19 +458,19 @@ func TestA2ALaunchAndDispatchStartExecutable(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					cfg := s.a2aConfig(ctx)
+					cfg := s.a2aHop.A2AConfig(ctx)
 					if tc.mode != "plan" && tc.mode != "" {
 						// A mode above plan needs the caller's live attestation, as a2a_send checks it (#9671).
 						ctx = devicewire.WithSourcePermission(ctx, testSourcePermission("caller-0001", "a2a_send", nil, "bypass"))
 					}
-					tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(a2aRef{"mac", "caller-0001"}), a2aRef{Machine: "box"}, "launch-1", "", "Run checks.", true,
-						&a2aLaunch{CWD: "/code/app", Launcher: tc.launcher, PermissionMode: tc.mode, Pending: true})
+					tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{Machine: "box"}, "launch-1", "", "Run checks.", true,
+						&a2ahop.Launch{CWD: "/code/app", Launcher: tc.launcher, PermissionMode: tc.mode, Pending: true})
 					if err != nil {
 						t.Fatal(err)
 					}
 					processMemA2A(t, s, st, cfg, tk.ID)
 					waitFor(t, "A2A launch finished", func() bool {
-						cur, err := decodeA2A(st.A2AGet(t.Context(), tk.ID))
+						cur, err := a2ahop.DecodeA2A(st.A2AGet(t.Context(), tk.ID))
 						return err == nil && cur != nil && !cur.Launch.Pending
 					})
 					if len(h.starts) != 1 {
@@ -538,13 +540,13 @@ func TestA2AExecutableMissingMetadataDoesNotBlock(t *testing.T) {
 				t.Cleanup(func() { agentStartListTimeout = old })
 			}
 			ctx := t.Context()
-			cfg := s.a2aConfig(ctx)
-			tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(a2aRef{"mac", "caller-0001"}), a2aRef{"box", "target-0001"}, "meta-"+state, "", "Run checks.", true, nil)
+			cfg := s.a2aHop.A2AConfig(ctx)
+			tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{"box", "target-0001"}, "meta-"+state, "", "Run checks.", true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			tk = processMemA2A(t, s, st, cfg, tk.ID)
-			if tk.State != a2aWorking || len(h.sentCalls()) != 1 {
+			if tk.State != a2ahop.Working || len(h.sentCalls()) != 1 {
 				t.Fatalf("missing metadata blocked delivery: state=%s sends=%d", tk.State, len(h.sentCalls()))
 			}
 			text := a2aSentText(t, h.sentCalls()[0])
@@ -566,15 +568,15 @@ func TestA2AExecutableMissingMetadataDoesNotBlock(t *testing.T) {
 			return nil
 		}
 		ctx := t.Context()
-		cfg := s.a2aConfig(ctx)
-		tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(a2aRef{"mac", "caller-0001"}), a2aRef{Machine: "box"}, "slow-list", "", "Run checks.", true,
-			&a2aLaunch{CWD: "/code/app", Launcher: "codex", Pending: true})
+		cfg := s.a2aHop.A2AConfig(ctx)
+		tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{Machine: "box"}, "slow-list", "", "Run checks.", true,
+			&a2ahop.Launch{CWD: "/code/app", Launcher: "codex", Pending: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		processMemA2A(t, s, st, cfg, tk.ID)
 		waitFor(t, "A2A launch completed despite slow launchers.list", func() bool {
-			cur, err := decodeA2A(st.A2AGet(ctx, tk.ID))
+			cur, err := a2ahop.DecodeA2A(st.A2AGet(ctx, tk.ID))
 			return err == nil && cur != nil && !cur.Launch.Pending
 		})
 		prompt, _ := h.starts[0]["prompt"].(string)
@@ -597,8 +599,8 @@ func TestA2AExecutableIsJSONData(t *testing.T) {
 			s, h, st := a2aExecFixture(t)
 			h.info["box"] = proto.NodeInfo{Executable: path}
 			ctx := t.Context()
-			cfg := s.a2aConfig(ctx)
-			tk, err := s.a2aStart(ctx, st, cfg, a2aSessionCaller(a2aRef{"mac", "caller-0001"}), a2aRef{"box", "target-0001"}, "data-1", "", "Run checks.", true, nil)
+			cfg := s.a2aHop.A2AConfig(ctx)
+			tk, err := s.a2aHop.A2AStart(ctx, st, cfg, a2aSessionCaller(a2ahop.Ref{"mac", "caller-0001"}), a2ahop.Ref{"box", "target-0001"}, "data-1", "", "Run checks.", true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -624,12 +626,12 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			tk := seedA2ATask(t, st, db.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
-				State: a2aSubmitted,
-			}, a2aBody{
+				State: "submitted",
+			}, a2ahop.Body{
 				Wake:   true,
-				Events: []a2aEvent{{Seq: 1, ID: "req-1", Kind: "message", State: a2aSubmitted, Text: "Inspect the build.", Delivery: a2aQueued}},
+				Events: []a2ahop.Event{{Seq: 1, ID: "req-1", Kind: "message", State: "submitted", Text: "Inspect the build.", Delivery: relaypriority.A2AQueued}},
 			})
-			processMemA2A(t, s, st, s.a2aConfig(t.Context()), tk.ID)
+			processMemA2A(t, s, st, s.a2aHop.A2AConfig(t.Context()), tk.ID)
 			golden(t, "a2a_message.terminal_request."+locale, a2aSentText(t, h.sentCalls()[0]))
 		})
 
@@ -640,15 +642,15 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			tk := seedA2ATask(t, st, db.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
-				State: a2aInput,
-			}, a2aBody{
+				State: a2ahop.Input,
+			}, a2ahop.Body{
 				Wake: true,
-				Events: []a2aEvent{
-					{Seq: 1, ID: "req-1", Kind: "message", State: a2aSubmitted, Text: "Inspect the build.", Delivery: a2aDelivered},
-					{Seq: 2, ID: "ask-1", Kind: "status", State: a2aInput, Text: "Which build target?", Delivery: a2aQueued},
+				Events: []a2ahop.Event{
+					{Seq: 1, ID: "req-1", Kind: "message", State: "submitted", Text: "Inspect the build.", Delivery: relaypriority.A2ADelivered},
+					{Seq: 2, ID: "ask-1", Kind: "status", State: a2ahop.Input, Text: "Which build target?", Delivery: relaypriority.A2AQueued},
 				},
 			})
-			processMemA2A(t, s, st, s.a2aConfig(t.Context()), tk.ID)
+			processMemA2A(t, s, st, s.a2aHop.A2AConfig(t.Context()), tk.ID)
 			golden(t, "a2a_message.terminal_reply."+locale, a2aSentText(t, h.sentCalls()[0]))
 		})
 
@@ -659,12 +661,12 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			tk := seedA2ATask(t, st, db.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "req-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "target-0001",
-				State: a2aSubmitted,
-			}, a2aBody{
+				State: "submitted",
+			}, a2ahop.Body{
 				Wake:   true,
-				Events: []a2aEvent{{Seq: 1, ID: "req-1", Kind: "message", State: a2aSubmitted, Text: "Inspect the build.", Delivery: a2aQueued}},
+				Events: []a2ahop.Event{{Seq: 1, ID: "req-1", Kind: "message", State: "submitted", Text: "Inspect the build.", Delivery: relaypriority.A2AQueued}},
 			})
-			processMemA2A(t, s, st, s.a2aConfig(t.Context()), tk.ID)
+			processMemA2A(t, s, st, s.a2aHop.A2AConfig(t.Context()), tk.ID)
 			golden(t, "a2a_message.mcp_request."+locale, a2aSentText(t, h.sentCalls()[0]))
 		})
 
@@ -680,15 +682,15 @@ func TestGoldenA2AMessageCallerLanguages(t *testing.T) {
 			tk := seedA2ATask(t, st, db.A2ARow{
 				ID: "a2a-task-0001", Owner: "session:mac/caller-0001", Request: "launch-1", Context: "ctx-1",
 				SourceMachine: "mac", SourceSession: "caller-0001", TargetMachine: "box", TargetSession: "sub-0001",
-				State: a2aSubmitted,
-			}, a2aBody{
+				State: "submitted",
+			}, a2ahop.Body{
 				Wake:   true,
-				Launch: &a2aLaunch{CWD: "/code/app", Launcher: "codex", Pending: true, Subagent: true},
-				Events: []a2aEvent{{Seq: 1, ID: "launch-1", Kind: "message", State: a2aSubmitted, Text: "Run the Linux checks.", Delivery: a2aQueued}},
+				Launch: &a2ahop.Launch{CWD: "/code/app", Launcher: "codex", Pending: true, Subagent: true},
+				Events: []a2ahop.Event{{Seq: 1, ID: "launch-1", Kind: "message", State: "submitted", Text: "Run the Linux checks.", Delivery: relaypriority.A2AQueued}},
 			})
-			processMemA2A(t, s, st, s.a2aConfig(t.Context()), tk.ID)
+			processMemA2A(t, s, st, s.a2aHop.A2AConfig(t.Context()), tk.ID)
 			waitFor(t, "launch_codex golden finished", func() bool {
-				cur, err := decodeA2A(st.A2AGet(t.Context(), tk.ID))
+				cur, err := a2ahop.DecodeA2A(st.A2AGet(t.Context(), tk.ID))
 				return err == nil && cur != nil && !cur.Launch.Pending
 			})
 			golden(t, "a2a_message.launch_codex."+locale, h.starts[0]["prompt"].(string))

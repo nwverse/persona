@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -85,7 +86,7 @@ func TestLinkedRunsInOneConversationKeepTheirOwnReasons(t *testing.T) {
 	cur := todoNow(s, backfill.ID)
 	cur.Supervision.Criteria[0].State = "met"
 	putTodo(s, cur)
-	s.noteProgress(t.Context(), other.ID, TaskProgress{Kind: upReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
+	s.noteProgress(t.Context(), other.ID, TaskProgress{Kind: supervisequeue.UpReportProgress, Text: "Compared the first fields", Step: 1, Steps: 3, At: time.Now()})
 	if mine, theirs := run(1); mine.State != "progress" || mine.Reason != backfillReply || theirs.State != "progress" || theirs.Reason != otherReply {
 		t.Fatalf("a run quoted another run's reply: backfill %+v, other %+v", mine, theirs)
 	}

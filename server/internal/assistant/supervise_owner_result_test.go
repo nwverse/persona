@@ -64,7 +64,7 @@ func TestSupervisorReviewKeepsOwnerResultOpen(t *testing.T) {
 			if tc.readonly {
 				reportCleanFindings(t, s, todo)
 			}
-			entry, ok := s.digestEntry(ctx, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview}, "")
+			entry, ok := s.digestEntry(ctx, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview}, "")
 			digest := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{entry}})
 			hasAudience := todo.Audience != ""
 			if !ok || strings.Contains(digest, "audience="+todo.Audience) != hasAudience {

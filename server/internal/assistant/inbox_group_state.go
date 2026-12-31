@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext/history"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
@@ -28,7 +29,7 @@ func (s *Service) logicalConversationKey(machine, session string) string {
 }
 
 func (s *Service) sendSilentOriginWake(ctx context.Context, machine, session, cardID, notice string, private bool) {
-	msg := relayMsg{From: coordWakeFrom + cardID, FromTitle: "Outbound update", Tool: noticeTool, Text: cardpolicy.OriginSendWakeText(cardID, notice), At: time.Now().UTC(), Private: private}
+	msg := relay.Message{From: coordWakeFrom + cardID, FromTitle: "Outbound update", Tool: relay.NoticeTool, Text: cardpolicy.OriginSendWakeText(cardID, notice), At: time.Now().UTC(), Private: private}
 	if c, ok := s.session(ctx, machine, session); !ok || (c.Status != proto.StatusWorking && !c.Starting) {
 		if err := s.tryDirectRelay(ctx, machine, session, &msg); err == nil || refusedForGood(err) {
 			return

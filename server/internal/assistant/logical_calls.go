@@ -5,7 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
+	"time"
+
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
@@ -24,7 +29,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
-	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -41,9 +45,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
-	"net/http"
-	"strings"
-	"time"
 )
 
 type logicalRefusalError struct {
@@ -310,9 +311,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		kind = db.LeaseSend
 	}
 	var a2aMachine string
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		a2aMachine = active.MachineID
-		if !s.a2aMachineAllowed(ctx, s.a2aConfig(ctx), a2aMachine) {
+		if !s.a2aHop.A2AMachineAllowed(ctx, s.a2aHop.A2AConfig(ctx), a2aMachine) {
 			return nil, true, logicalRefusal(ctx, "unavailable")
 		}
 		// Bound concurrent background deliveries per manager. This no longer guards the pool (a lease holds no
@@ -576,7 +577,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		}
 	}
 	if !sideEffect && (errors.Is(err, db.ErrConversationEpoch) || errors.Is(err, db.ErrConversationSwitchBusy)) {
-		if logicalSendMethod(method) || a2aDeliveryMethod(method) {
+		if logicalSendMethod(method) || a2ahop.DeliveryMethod(method) {
 			if c := s.logicalSwitchInFlight(ctx, machine, id); c != nil {
 				return nil, true, logicalSwitchingRefusal(ctx, c)
 			}
@@ -1065,16 +1066,8 @@ func (s *Service) logicalSwitchRoutes() {
 
 func (s *Service) relayExecutionSnapshot(ctx context.Context, machine, id string, fresh bool) (queued int, known, draining, held, recovering bool, blocker string, compactPending bool) {
 	compactPending = fresh && s.autoCompact().HasPendingInteraction(machine, id)
-	b := &s.relays
-	b.mu.Lock()
-	loaded := b.loaded
-	if !loaded && (s.store() != nil || b.st.Queue == nil) {
-		loaded = s.relayLocked(ctx)
-	}
-	queued, known, draining, held = b.st.Queue.Waiting(id), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue.Of(id), b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
-	b.mu.Unlock()
-	recovering, blocker = s.relays.patrol.Load().Status(id)
-	return queued, known, draining, held, recovering, blocker, compactPending
+	v := s.relays.ExecutionView(ctx, id, !fresh && s.convswitch().HasPendingBatch(id))
+	return v.Waiting, v.Known, v.Sending, v.Held, v.Recovering, v.Blocker, compactPending
 }
 
 func (s *Service) logicalExecutionMachine(ctx context.Context, machine, session string) string {
@@ -1355,17 +1348,10 @@ func (w historyWire) ReservedCardError(ix proto.Interaction) error {
 }
 
 func (w historyWire) RelayReleaseUnstartedTurn(id, clientMsgID string) {
-
-	b := &w.relays
-	b.mu.Lock()
-	if turn, ok := b.ownerTurns[id]; ok && clientMsgID != "" && turn.clientMsgID == clientMsgID && !turn.working {
-		delete(b.ownerTurns, id)
-	}
-	b.mu.Unlock()
-
+	w.relays.ReleaseUnstartedTurn(id, clientMsgID)
 }
 
-func (w historyWire) QueuedFor(id string) int { return w.queuedFor(id) }
+func (w historyWire) QueuedFor(id string) int { return w.relays.QueueCount(id) }
 
 func (w historyWire) DrainIfIdle(ctx context.Context, machine, id string) {
 	w.drainIfIdle(ctx, machine, id)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
@@ -397,11 +398,11 @@ func TestPRStatusPassRunsAfterTheDeployChecksOnItsOwnDeadline(t *testing.T) {
 	}
 }
 
-func pendingPRConflictFor(s *Service, id, url string) (superviseSignal, bool) {
+func pendingPRConflictFor(s *Service, id, url string) (supervisequeue.Signal, bool) {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	g, ok := b.pending[(superviseSignal{Todo: id, Kind: sigPRConflict, PRURL: url}).id()]
+	g, ok := b.pending[(supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigPRConflict, PRURL: url}).ID()]
 	return g, ok
 }
 
@@ -429,7 +430,7 @@ func TestPRStatusConflictSignalsWithoutRunningAgents(t *testing.T) {
 			if ok != tc.want {
 				t.Fatalf("conflict signal = %+v, %v; want %v", g, ok, tc.want)
 			}
-			if tc.want && (!g.immediate() || g.level() != supervisionTriage) {
+			if tc.want && (!relay.SignalClass(g).AtOnce() || g.Level() != supervisequeue.SupervisionTriage) {
 				t.Fatalf("conflict is not actionable and urgent: %+v", g)
 			}
 			sendPendingPRConflicts(t, s)
@@ -498,7 +499,7 @@ func TestPRStatusConflictQueuedSignalRechecksCurrentFacts(t *testing.T) {
 			if _, holds := s.digestEntry(ctx, g, ""); holds {
 				t.Fatal("the old queued conflict still holds")
 			}
-			if s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}) ||
+			if s.deliverDigest(ctx, s.settings(ctx), "conv1", []supervisequeue.Signal{g}, "", time.Now(), time.Time{}) ||
 				len(f.notices()) != 0 {
 				t.Fatalf("a stale queued conflict was delivered: %q", f.notices())
 			}
@@ -576,14 +577,14 @@ func TestPRStatusConflictResolvedWhileSupervisorBusyIsNotDelivered(t *testing.T)
 			f.setSessions("server", supervisor)
 			want := 0
 			if existing {
-				s.signal(superviseSignal{Todo: task.ID, Kind: sigStalled, Key: "earlier", Detail: "Earlier status event."})
+				s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigStalled, Key: "earlier", Detail: "Earlier status event."})
 				sendPendingPRConflicts(t, s)
 				want = 1
 			}
 			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-a", Conflicts: true, CheckedAt: time.Now()}
 			mustDo(t, s.applyPRStatus(ctx, task, status))
 			sendPendingPRConflicts(t, s)
-			if _, pending := pendingPRConflict(s, task.ID); !pending || s.queuedFor("conv1") != want || len(f.notices()) != 0 {
+			if _, pending := pendingPRConflict(s, task.ID); !pending || s.relays.QueueCount("conv1") != want || len(f.notices()) != 0 {
 				t.Fatal("the conflict was not left pending outside the rendered relay queue")
 			}
 			for _, msg := range queuedRelays(s, "conv1") {
@@ -625,12 +626,12 @@ func TestPRStatusConflictRetriesAfterBusySupervisor(t *testing.T) {
 		t.Fatal(err)
 	}
 	sendPendingPRConflicts(t, s)
-	key := wakeDeliveryKey(superviseSignal{Todo: task.ID, Kind: sigPRConflict, Key: task.PRURL + "@head-a"})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigPRConflict, Key: task.PRURL + "@head-a"})
 	requireTodoDeliveryState(t, s, key, todoruntime.Queued())
 	supervisor.Status = "idle"
 	f.setSessions("server", supervisor)
 	sendPendingPRConflicts(t, s)
-	if len(f.notices()) != 1 || s.queuedFor("conv1") != 0 {
+	if len(f.notices()) != 1 || s.relays.QueueCount("conv1") != 0 {
 		t.Fatalf("the still-current conflict did not retry once: %q", f.notices())
 	}
 	requireTodoDeliveryState(t, s, key, todoruntime.Acked())

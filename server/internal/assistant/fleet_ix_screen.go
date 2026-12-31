@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -370,8 +371,8 @@ func (s *Service) screenDialog(ctx context.Context, machine, session string) (st
 var screenCardCodexWait, screenCardHookWait = 3 * time.Second, 1500 * time.Millisecond
 
 // heldDeclined is the notice for the conversation whose message to Agent sess the owner declined on its card (#25941).
-func heldDeclined(locale string, sess proto.Session, h dialogwire.HeldSend) relayMsg {
+func heldDeclined(locale string, sess proto.Session, h dialogwire.HeldSend) relay.Message {
 	text := prompts.RenderRelayRefused(prompts.RelayRefused{Language: answerLanguage(locale), Tool: "agent_send", ID: sess.SessionID,
 		Title: agentLabel(sess), Code: "owner_declined", Excerpt: clip(oneLine(h.Text), 120)})
-	return relayMsg{From: sess.SessionID, FromTitle: agentLabel(sess), Tool: relayRefusedTool, Text: text, At: time.Now().UTC()}
+	return relay.Message{From: sess.SessionID, FromTitle: agentLabel(sess), Tool: relay.RefusedTool, Text: text, At: time.Now().UTC()}
 }

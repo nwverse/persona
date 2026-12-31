@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1946,7 +1948,7 @@ func (e *completedNodeWriteError) Unwrap() error             { return e.error }
 func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
+	return assistantwire.TracksSessionWrite(method) || a2ahop.DeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {
@@ -2006,7 +2008,7 @@ func (s *Service) pendingAgentStart(ctx context.Context, task Todo, m Device, cw
 	current, ok := s.todoNow(task.ID)
 	closed := ok && current.DoneAt != nil
 	if !closed {
-		s.signal(superviseSignal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: startUnknownDetail})
+		s.signal(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigUnjudged, Key: "start-unknown@" + task.ID, Detail: relay.StartUnknownDetail})
 	}
 	return startfailure.PendingAgentStart(m.Name, cwd, task.ID, note, closed)
 }

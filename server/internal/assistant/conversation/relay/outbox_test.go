@@ -163,6 +163,7 @@ func TestRestoreSeesTheQueues(t *testing.T) {
 type aside map[string]map[string]int
 
 func (a aside) Entries() map[string]int     { return a["book"] }
+func (a aside) Copy() map[string]int        { return maps.Clone(a["book"]) }
 func (a aside) SetEntries(e map[string]int) { a["book"] = e }
 
 // The queues, the entries and a second record go together: when the save fails all three are as before, whichever operation
@@ -189,7 +190,7 @@ func TestRecordsGoTogether(t *testing.T) {
 		for _, fault := range []string{"", refused} {
 			p, book := newPost(full()), aside{"book": {"old": 1}}
 			p.fault = fault
-			err := do(WithRecord(p.outbox(), book, func(e map[string]int) { e["new"] = 2 }))
+			err := do(withRecord(p.outbox(), book, func(e map[string]int) { e["new"] = 2 }))
 			if (err == nil) != (fault == "") || (len(book["book"]) == 2) != (fault == "") || book["book"]["old"] != 1 {
 				t.Errorf("%s, save %q: %v, the second record is %v", name, fault, err, book["book"])
 			}

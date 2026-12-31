@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -122,5 +123,5 @@ func rateLimitScreen(t *testing.T) string {
 	return string(b)
 }
 func decisionHandbackSlot(todo, key string) string {
-	return (superviseSignal{Todo: todo, Kind: sigIdle, Key: key, Handoff: true}).id()
+	return (supervisequeue.Signal{Todo: todo, Kind: supervisequeue.SigIdle, Key: key, Handoff: true}).ID()
 }

@@ -1346,7 +1346,7 @@ func (h *Hub) revokeBusToken(ctx context.Context, id string) (bool, error) {
 		return false, err
 	}
 	h.clearModuleHold(id, true)
-	h.todoAnswers.forgetManager(id)
+	h.listReads.ForgetManager(id)
 	h.ownersChanged()      // the roster kept (ownership.go) no longer has it
 	h.extRoster.forget(id) // not in the roster any more, from now on (extensions_proof.go)
 	h.releaseComponentPrefixes(id)

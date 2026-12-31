@@ -12,6 +12,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/tokens"
@@ -205,7 +206,7 @@ func (c *casTestClient) PutSettings(ctx context.Context, values map[string]any) 
 }
 
 func (c *casTestClient) CompareSettingRevision(_ context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
-	if key == relayKey {
+	if key == relayStateKey {
 		if n := c.relayWrites.Add(1); c.transientOnce.CompareAndSwap(true, false) || c.transientAt.Load() == n {
 			return 0, false, context.DeadlineExceeded
 		}
@@ -374,9 +375,7 @@ func TestConcurrentScheduleRunRecordersPreserveBothRuns(t *testing.T) {
 func mustLoadRelay(t *testing.T, svcs ...*Service) {
 	t.Helper()
 	for _, s := range svcs {
-		s.relays.mu.Lock()
-		ok := s.relayLocked(t.Context())
-		s.relays.mu.Unlock()
+		ok := s.relays.EnsureLoaded(t.Context())
 		if !ok {
 			t.Fatal("failed to load relay")
 		}
@@ -389,21 +388,21 @@ func TestConcurrentRelayWritersPreserveIndependentQueues(t *testing.T) {
 	mustLoadRelay(t, s1, s2)
 
 	now := time.Now().UTC()
-	if _, err := s1.queueRelayDurable("conv-1", relayMsg{From: "src-1", Tool: "conversation_send", Text: "msg-1", At: now}); err != nil {
+	if _, err := s1.queueRelayDurable("conv-1", relay.Message{From: "src-1", Tool: "conversation_send", Text: "msg-1", At: now}); err != nil {
 		t.Fatalf("s1 queueRelayDurable: %v", err)
 	}
-	if _, err := s2.queueRelayDurable("conv-2", relayMsg{From: "src-2", Tool: "conversation_send", Text: "msg-2", At: now}); err != nil {
+	if _, err := s2.queueRelayDurable("conv-2", relay.Message{From: "src-2", Tool: "conversation_send", Text: "msg-2", At: now}); err != nil {
 		t.Fatalf("s2 queueRelayDurable: %v", err)
 	}
 
-	var stored relayState
-	if ok, err := st.Setting(t.Context(), relayKey, &stored); err != nil || !ok {
+	var stored savedRelay
+	if ok, err := st.Setting(t.Context(), relayStateKey, &stored); err != nil || !ok {
 		t.Fatalf("read stored relay: ok=%v err=%v", ok, err)
 	}
-	if len(queueIn(stored.Queue, "conv-1")) != 1 || queueIn(stored.Queue, "conv-1")[0].Text != "msg-1" {
+	if len(stored.Queue["conv-1"]) != 1 || stored.Queue["conv-1"][0].Text != "msg-1" {
 		t.Fatalf("writer 1 relay queue for conv-1 was clobbered: %+v", stored.Queue)
 	}
-	if len(queueIn(stored.Queue, "conv-2")) != 1 || queueIn(stored.Queue, "conv-2")[0].Text != "msg-2" {
+	if len(stored.Queue["conv-2"]) != 1 || stored.Queue["conv-2"][0].Text != "msg-2" {
 		t.Fatalf("writer 2 relay queue for conv-2 was lost: %+v", stored.Queue)
 	}
 }
@@ -414,23 +413,23 @@ func TestConcurrentRelayWritersSameConversationPreserveBothMessages(t *testing.T
 	mustLoadRelay(t, s1, s2)
 
 	now := time.Now().UTC()
-	if _, err := s1.queueRelayDurable("conv-shared", relayMsg{OnceID: "once-1", From: "src-1", Tool: "conversation_send", Text: "first", At: now}); err != nil {
+	if _, err := s1.queueRelayDurable("conv-shared", relay.Message{OnceID: "once-1", From: "src-1", Tool: "conversation_send", Text: "first", At: now}); err != nil {
 		t.Fatalf("s1 queueRelayDurable: %v", err)
 	}
-	if _, err := s2.queueRelayDurable("conv-shared", relayMsg{OnceID: "once-2", From: "src-2", Tool: "conversation_send", Text: "second", At: now.Add(time.Second)}); err != nil {
+	if _, err := s2.queueRelayDurable("conv-shared", relay.Message{OnceID: "once-2", From: "src-2", Tool: "conversation_send", Text: "second", At: now.Add(time.Second)}); err != nil {
 		t.Fatalf("s2 queueRelayDurable: %v", err)
 	}
 
-	var stored relayState
-	if ok, err := st.Setting(t.Context(), relayKey, &stored); err != nil || !ok {
+	var stored savedRelay
+	if ok, err := st.Setting(t.Context(), relayStateKey, &stored); err != nil || !ok {
 		t.Fatalf("read stored relay: ok=%v err=%v", ok, err)
 	}
-	q := queueIn(stored.Queue, "conv-shared")
+	q := stored.Queue["conv-shared"]
 	if len(q) != 2 {
 		t.Fatalf("expected both messages queued to conv-shared, got %+v", q)
 	}
-	hasFirst := slices.ContainsFunc(q, func(m relayMsg) bool { return m.OnceID == "once-1" && m.Text == "first" })
-	hasSecond := slices.ContainsFunc(q, func(m relayMsg) bool { return m.OnceID == "once-2" && m.Text == "second" })
+	hasFirst := slices.ContainsFunc(q, func(m relay.Message) bool { return m.OnceID == "once-1" && m.Text == "first" })
+	hasSecond := slices.ContainsFunc(q, func(m relay.Message) bool { return m.OnceID == "once-2" && m.Text == "second" })
 	if !hasFirst || !hasSecond {
 		t.Fatalf("missing message after same-conversation relay CAS replay: %+v", q)
 	}
@@ -530,7 +529,7 @@ func TestWriterLeaseWriteErrorReclaimsBeforeStopping(t *testing.T) {
 		base.now = func() time.Time { return time.Now().Add(defaultWriterLeaseTTL) }
 
 		write := func() error {
-			_, err := s.queueRelayDurable("conv", relayMsg{From: "src", Tool: "conversation_send", Text: "message"})
+			_, err := s.queueRelayDurable("conv", relay.Message{From: "src", Tool: "conversation_send", Text: "message"})
 			return err
 		}
 		rejectedWrite := func() {
@@ -638,9 +637,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	s1 := newServiceOn(t, readyHub(), c1)
 	s2 := newServiceOn(t, readyHub(), c2)
 	s1.schedule().LoadSchedule(t.Context())
-	s1.relays.mu.Lock()
-	_ = s1.relayLocked(t.Context())
-	s1.relays.mu.Unlock()
+	_ = s1.relays.EnsureLoaded(t.Context())
 
 	leaseLostCh := make(chan struct{})
 	var lostOnce sync.Once
@@ -675,7 +672,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	if w1.Code == http.StatusOK {
 		t.Fatalf("expected stale manager 1 task write to be rejected, got 200")
 	}
-	if _, err := s1.queueRelayDurable("conv-stale", relayMsg{From: "src", Tool: "conversation_send", Text: "stale", At: time.Now().UTC()}); !errors.Is(err, db.ErrWriterLeaseLost) {
+	if _, err := s1.queueRelayDurable("conv-stale", relay.Message{From: "src", Tool: "conversation_send", Text: "stale", At: time.Now().UTC()}); !errors.Is(err, db.ErrWriterLeaseLost) {
 		t.Fatalf("expected stale manager 1 relay write to fail with ErrWriterLeaseLost, got %v", err)
 	}
 
@@ -696,11 +693,11 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	if ok, err := base.Setting(t.Context(), schedule.TasksKey, &storedTasks); err != nil || !ok || len(storedTasks) != 1 || storedTasks[0].Title != "Manager 2" {
 		t.Fatalf("manager 2 task state was corrupted by stale manager 1: %+v", storedTasks)
 	}
-	var storedRelay relayState
-	if _, err := base.Setting(t.Context(), relayKey, &storedRelay); err != nil {
+	var storedRelay savedRelay
+	if _, err := base.Setting(t.Context(), relayStateKey, &storedRelay); err != nil {
 		t.Fatal(err)
 	}
-	if len(queueIn(storedRelay.Queue, "conv-stale")) != 0 {
+	if len(storedRelay.Queue["conv-stale"]) != 0 {
 		t.Fatalf("stale manager 1 relay write leaked into store: %+v", storedRelay.Queue)
 	}
 
@@ -766,7 +763,7 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 		t.Fatal(err)
 	}
 	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub, Logf: testLogf(t)})
-	if _, err := s.queueRelayDurable("conv-relay", relayMsg{
+	if _, err := s.queueRelayDurable("conv-relay", relay.Message{
 		From: "sender", FromTitle: "Sender", Tool: "conversation_send", Text: relayText, At: past,
 	}); err != nil {
 		t.Fatal(err)
@@ -808,8 +805,8 @@ func TestShutdownDrainsInflightScheduledAndRelayWork(t *testing.T) {
 	if ok, err := h.st.Setting(t.Context(), schedule.RunsKey, &storedRuns); err != nil || !ok || len(storedRuns) == 0 {
 		t.Fatalf("expected scheduled run outcome persisted before shutdown returned: ok=%v err=%v runs=%+v", ok, err, storedRuns)
 	}
-	var storedRelay relayState
-	if ok, err := h.st.Setting(t.Context(), relayKey, &storedRelay); err != nil || !ok || len(queueIn(storedRelay.Queue, "conv-relay")) != 0 {
+	var storedRelay savedRelay
+	if ok, err := h.st.Setting(t.Context(), relayStateKey, &storedRelay); err != nil || !ok || len(storedRelay.Queue["conv-relay"]) != 0 {
 		t.Fatalf("expected relay queue drained and persisted before shutdown returned: ok=%v err=%v queue=%+v", ok, err, storedRelay.Queue)
 	}
 }
@@ -840,7 +837,7 @@ func TestShutdownDrainGivesUpAtItsDeadline(t *testing.T) {
 	}
 	h.releaseAll()
 	h.s.schedule().SchedState().Inflight.Wait()
-	h.s.relays.inflight.Wait()
+	h.s.relays.AwaitDelivery()
 }
 
 func TestShutdownDrainWaitsForSuperviseParkWatchAndNotifications(t *testing.T) {
@@ -892,7 +889,7 @@ func TestStartupSweepDrainsRelaysImmediatelyWithoutTickDelay(t *testing.T) {
 		}
 	})
 	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub})
-	if _, err := s.queueRelayDurable("conv-startup", relayMsg{
+	if _, err := s.queueRelayDurable("conv-startup", relay.Message{
 		From: "sender", FromTitle: "Sender", Tool: "conversation_send", Text: "startup catchup", At: time.Now().Add(-time.Minute).UTC(),
 	}); err != nil {
 		t.Fatal(err)

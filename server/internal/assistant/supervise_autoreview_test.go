@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -1226,7 +1227,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 		if _, err := s4.editTodo(ctx, todo4.ID, db.TodoEdit{Done: &doneTrue}); err != nil {
 			t.Fatalf("human editTodo close: %v", err)
 		}
-		var heldPending *superviseSignal
+		var heldPending *supervisequeue.Signal
 		defer func() {
 			if heldPending != nil {
 				t.Logf("cancelled auto-review left held done report pending: %+v", *heldPending)
@@ -1236,7 +1237,7 @@ func TestAutoReviewGovernancePR2(t *testing.T) {
 			s4.supervise.mu.Lock()
 			heldPending = nil
 			for _, g := range s4.supervise.pending {
-				if g.Todo == todo4.ID && g.Kind == sigReport && g.Report == upReportDone {
+				if g.Todo == todo4.ID && g.Kind == supervisequeue.SigReport && g.Report == supervisequeue.UpReportDone {
 					heldPending = &g
 					break
 				}

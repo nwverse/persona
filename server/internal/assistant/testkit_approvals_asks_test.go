@@ -556,7 +556,7 @@ func (e *routeEnv) noticeWith(to, want string) string {
 func (e *routeEnv) noticeIn(to, want string) string {
 	e.t.Helper()
 	n := e.noticeWith(to, want)
-	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.queuedFor(to) == 0 })
+	waitFor(e.t, to+"'s relay queue to empty", func() bool { return e.s.relays.QueueCount(to) == 0 })
 	return n
 }
 

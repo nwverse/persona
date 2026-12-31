@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/leaderdown"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/db"
@@ -135,7 +136,7 @@ func limitFallbackBatches(state convswitch.ConversationSwitchState) (fallbacks, 
 	return fallbacks, restores
 }
 func wantLeaderDown(t *testing.T, s *Service, id string, want bool) {
-	if _, ok := s.supervise.pending[sigLeaderDown+"@server/"+id]; ok != want {
+	if _, ok := s.supervise.pending[leaderdown.Kind+"@server/"+id]; ok != want {
 		t.Fatalf("leader_down %s present=%v want %v", id, ok, want)
 	}
 }

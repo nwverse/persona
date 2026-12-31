@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -57,7 +59,7 @@ func TestParkReadyPRUsesCurrentHeadAndFreshFacts(t *testing.T) {
 		}
 	}
 	hasSignal := func(at time.Time) bool {
-		return slices.ContainsFunc(watchSignals(todoNow(s, task.ID), nil, at), func(g superviseSignal) bool {
+		return slices.ContainsFunc(watchSignals(todoNow(s, task.ID), nil, at), func(g supervisequeue.Signal) bool {
 			return g.Kind == "park_pr_review_due" && strings.Contains(g.Detail, pr.HeadOID)
 		})
 	}
@@ -123,8 +125,8 @@ func TestExhaustedParkReminderAppearsInBriefingUntilHandled(t *testing.T) {
 		t.Fatalf("exhausted park should be visible without claiming delivery: %q", line)
 	}
 	p := todoNow(s, task.ID).Supervision.Parking()
-	s.relayDelivered(ctx, "conv1", relayMsg{Tool: superviseTool, Signals: encodeDigestSignals([]superviseSignal{
-		{Todo: task.ID, Kind: sigParkedDue, Key: parkKey(p)},
+	s.relayDelivered(ctx, "conv1", relay.Message{Tool: relay.SuperviseTool, Signals: supervisequeue.EncodeSignals([]supervisequeue.Signal{
+		{Todo: task.ID, Kind: supervisequeue.SigParkedDue, Key: parkKey(p)},
 	})})
 	if line := row(); !strings.Contains(line, i18n.T(s.botLang(ctx), "assistant-briefing.park_reminder_delivered")) {
 		t.Fatalf("confirmed delivery must be distinct from handling: %q", line)

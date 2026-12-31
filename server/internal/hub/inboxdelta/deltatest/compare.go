@@ -3,7 +3,11 @@ package deltatest
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/inboxdelta"
@@ -59,4 +63,35 @@ func Compare(t *testing.T, raw []byte, merge func(ids []string, bodies [][]byte)
 			t.Fatalf("%s: got %.500s, want %.500s", mode, got, want)
 		}
 	}
+}
+
+// InboxBody is an inbox answer of n items made from the mock hub's (scripts/mock/inbox_events.json, their Chinese
+// chain text kept), encoded as the manager encodes it (apierr.WriteJSON: HTML escaped).
+func InboxBody(tb testing.TB, root string, n int) []byte {
+	tb.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, "scripts", "mock", "inbox_events.json"))
+	if err != nil {
+		tb.Fatal(err)
+	}
+	var fixture struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &fixture); err != nil || len(fixture.Items) == 0 {
+		tb.Fatalf("inbox_events.json: %v", err)
+	}
+	at := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	items := make([]map[string]any, n)
+	for i := range items {
+		dec := json.NewDecoder(bytes.NewReader(fixture.Items[i%len(fixture.Items)]))
+		dec.UseNumber()
+		if err := dec.Decode(&items[i]); err != nil {
+			tb.Fatal(err)
+		}
+		items[i]["id"] = fmt.Sprintf("%s:seed%05d", items[i]["source"], i)
+		items[i]["updated_at"] = at.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339Nano)
+	}
+	var b bytes.Buffer
+	_ = json.NewEncoder(&b).Encode(map[string]any{"as_of": at.Format(time.RFC3339Nano), "items": items,
+		"triage": map[string]any{"waiting": 3, "reason": "", "sources": []any{}}})
+	return b.Bytes()
 }

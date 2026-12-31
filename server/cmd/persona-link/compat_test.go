@@ -259,6 +259,63 @@ func TestCompatCanonicalLinuxServicesSelfHealAliasSymlinksAndResidualLegacyText(
 	}
 }
 
+func TestCompatLinkInstallSelfHealsDropinBeforeRestart(t *testing.T) {
+	f := newFakeEnv(t)
+	dir := filepath.Dir(f.unitPath())
+	newUnit := filepath.Join(dir, unitName)
+	oldUnit := filepath.Join(dir, legacyLinkUnit)
+	dropin := filepath.Join(newUnit+".d", "90-override.conf")
+	_, legacyHome := compat.EnvNames("PERSONA_HOME")
+
+	compatSeed(t, newUnit, "[Service]\nExecStart=old\n")
+	compatSeed(t, dropin, "[Service]\nExecStart=\nExecStart=\""+filepath.Join(f.personaDir(), "bin", legacyLinkBinary)+"\" run\nEnvironment=\""+legacyHome+"="+f.personaDir()+"\"\n")
+	if err := os.Symlink(unitName, oldUnit); err != nil {
+		t.Fatal(err)
+	}
+
+	healedBeforeReload := false
+	healedBeforeRestart := false
+	f.onCommand = func(call string) (string, error) {
+		switch call {
+		case "systemctl --user daemon-reload":
+			b, err := os.ReadFile(dropin)
+			_, aliasErr := os.Lstat(oldUnit)
+			if err == nil && !strings.Contains(string(b), legacyHome) && !strings.Contains(string(b), "/bin/"+legacyLinkBinary) && os.IsNotExist(aliasErr) {
+				healedBeforeReload = true
+			}
+		case "systemctl --user restart " + unitName:
+			b, err := os.ReadFile(dropin)
+			if err != nil || strings.Contains(string(b), "/bin/"+legacyLinkBinary) || strings.Contains(string(b), legacyHome) {
+				return "stale legacy drop-in still present at restart", errors.New("exit 1")
+			}
+			healedBeforeRestart = true
+		}
+		return "", nil
+	}
+
+	if err := install(f.env, []string{"--no-node"}); err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if !healedBeforeReload {
+		t.Fatalf("expected drop-in and alias symlink to be healed before daemon-reload; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if !healedBeforeRestart {
+		t.Fatalf("expected drop-in to be healed before restart; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	reloadIdx, restartIdx := -1, -1
+	for i, c := range f.calls {
+		if c == "systemctl --user daemon-reload" && reloadIdx < 0 {
+			reloadIdx = i
+		}
+		if c == "systemctl --user restart "+unitName {
+			restartIdx = i
+		}
+	}
+	if reloadIdx < 0 || restartIdx < 0 || reloadIdx >= restartIdx {
+		t.Fatalf("expected daemon-reload before restart; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
 func TestCompatNodeMigrationRollsBackOnFailure(t *testing.T) {
 	f := newFakeEnv(t)
 	dir := filepath.Dir(f.unitPath())

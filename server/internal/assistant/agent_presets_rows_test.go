@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -70,10 +71,10 @@ func TestA2ALaunchRowsWithoutATierStillWork(t *testing.T) {
 		`"at":"2026-11-20T00:00:00Z","delivery":"queued"}],"launch":{"cwd":"/code/app","launcher":"codex","pending":true,"subagent":true}}`
 	if _, err := st.A2ACreate(ctx, db.A2ARow{ID: "t-old", Owner: parent.Owner, Request: "old-1", Context: "c-old",
 		TargetMachine: "box", TargetSession: newStartSessionID(), SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session,
-		State: a2aSubmitted, Body: json.RawMessage(body)}); err != nil {
+		State: "submitted", Body: json.RawMessage(body)}); err != nil {
 		t.Fatal(err)
 	}
-	task, err := decodeA2A(st.A2AGet(ctx, "t-old"))
+	task, err := a2ahop.DecodeA2A(st.A2AGet(ctx, "t-old"))
 	if err != nil || task == nil || task.Launch == nil || task.Launch.Launcher != "codex" || task.Launch.Tier != "" || task.Launch.Resolved != nil {
 		t.Fatalf("an old launch row: %+v %v", task, err)
 	}
@@ -85,7 +86,7 @@ func TestA2ALaunchRowsWithoutATierStillWork(t *testing.T) {
 	if id := presetsTaskID(t, retry); id != "t-old" {
 		t.Fatalf("the old launch's retry made task %s", id)
 	}
-	processMemA2A(t, s, st, s.a2aConfig(ctx), "t-old")
+	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), "t-old")
 	waitFor(t, "the old launch", func() bool { return len(startsOf(h.fakeHub)) == 1 })
 	if got := startsOf(h.fakeHub)[0]; got["launcher"] != "codex" || !unset(got["model"]) || !unset(got["speed"]) || got["permission_mode"] != "plan" {
 		t.Fatalf("an old launch row started %v", got)

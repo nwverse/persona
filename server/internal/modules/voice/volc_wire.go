@@ -3,6 +3,7 @@ package voice
 import (
 	"encoding/base64"
 	"encoding/json"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 	"net/http"
 	"strings"
 )
@@ -182,11 +183,11 @@ func (w *volcWire) decode(raw []byte) []event {
 		}
 		ev := event{kind: evStarted, rate: 24000, name: name}
 		if f.Skydive != nil {
-			ev.skydive = &skydiveCapabilities{Provider: skydiveProviderVolc, Video: f.Skydive.Video,
+			ev.skydive = &skydivecore.Capabilities{Provider: skydivecore.ProviderVolc, Video: f.Skydive.Video,
 				FunctionCalling: f.Skydive.FunctionCalling, ToolResult: f.Skydive.ToolResult,
 				Interruption: f.Skydive.Interruption, Mode: f.Skydive.Mode}
 		} else if len(f.Capabilities) > 0 {
-			caps := skydiveCapabilities{Provider: skydiveProviderVolc}
+			caps := skydivecore.Capabilities{Provider: skydivecore.ProviderVolc}
 			for _, c := range f.Capabilities {
 				switch c {
 				case "video":

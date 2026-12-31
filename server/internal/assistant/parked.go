@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -31,14 +32,6 @@ import (
 // Repeated waits carry persisted fingerprints: Agent turns alone do not reset their streak.
 // The second identical reading warns; the third is refused except for typed external-event waits. The watch reconciles legacy owner_priority parks into
 // needs_user and hands missing questions back to their supervisor; it never reconstructs a question or consent.
-
-const (
-	// sigParkedDue: a parked task's time came (parkedDueSignal).
-	sigParkedDue = "parked_due"
-	// sigParkDecided: a decision of the owner's was recorded on a task parked for them or for someone else, which
-	// ended the parking (parkDecided).
-	sigParkDecided = "park_decided"
-)
 
 // What a parked task waits on (task_review waiting_on).
 const (
@@ -146,17 +139,17 @@ func parkedAnswerForPolicy(id string, p Parked, loc *time.Location, modelLed boo
 // parkedDueSignal: supervised open task t is parked and its time came, and no supervision message carried that yet
 // (kept on the review once one did: parkedDueTold): the signal that hands it back. Its key names the park, so the
 // watch raising it again every tick tells it once.
-func parkedDueSignal(t Todo, now time.Time) (superviseSignal, bool) {
+func parkedDueSignal(t Todo, now time.Time) (supervisequeue.Signal, bool) {
 	r := todobook.TodoParking(t)
 	if t.DoneAt != nil || r == nil || r.Handoff != nil || r.WaitingOn == parkCoveredBy || !currentUndispatchedPark(t, r) || now.Before(r.Until) {
 		// A covered-by park ends when the covering task reaches a terminal state (todo_covered_by.go), not on a clock.
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	// Only ordinary reminder receipts advance the bounded resend schedule for an unanswered park.
 	if !r.DueAt.IsZero() && (r.DueResends >= maxParkedDueResends || now.Before(laterTime(r.DueAt, r.Until).Add(parkedDueResendAfter))) {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigParkedDue, Key: parkDueKey(r), Detail: r.Reason,
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigParkedDue, Key: parkDueKey(r), Detail: r.Reason,
 		Minutes: int(now.Sub(r.At).Minutes())}, true
 }
 
@@ -172,9 +165,9 @@ func parkDueKey(r *TaskReview) string { return parkwatch.ParkDueKey(r.At, r.DueA
 // parkedDueTold keeps on each park in list that a supervision message carried its parked_due (sent, or queued where a
 // restart keeps it), so a manager started again does not tell it a second time; until then the signal is raised again
 // from the ledger, so a restart before the message went loses nothing.
-func (s *Service) parkedDueTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) parkedDueTold(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigParkedDue {
+		if g.Kind != supervisequeue.SigParkedDue {
 			continue
 		}
 		if _, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {
@@ -236,7 +229,7 @@ func (s *Service) endParkOnDecision(ctx context.Context, row db.TodoDecisionRow)
 	if err != nil || !changed {
 		return err
 	}
-	s.dropPendingSignals(t.ID, sigParkedDue, sigUndecidable, sigEstimateDue)
+	s.dropPendingSignals(t.ID, supervisequeue.SigParkedDue, supervisequeue.SigUndecidable, supervisequeue.SigEstimateDue)
 	s.logf("task %s: decision %s was recorded while it was parked: the parking ends, its supervisor is told", t.ID, row.ID)
 	t.Supervision = &v
 	if g, ok := parkDecidedSignal(t); ok {
@@ -279,24 +272,24 @@ func (s *Service) parkDecidedRetry(ctx context.Context, t Todo) bool {
 // carried that yet (kept on the review once one did: parkDecidedTold): the signal that tells its supervisor, even when
 // it was reviewed or parked again since. Its key names the decision, so the watch raising it again every tick tells it
 // once, and a manager restarted before the message went raises it again from the ledger.
-func parkDecidedSignal(t Todo) (superviseSignal, bool) {
+func parkDecidedSignal(t Todo) (supervisequeue.Signal, bool) {
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
 	r := v.DecidedPark()
 	if r == nil || !r.DecidedTold.IsZero() {
-		return superviseSignal{}, false
+		return supervisequeue.Signal{}, false
 	}
-	return superviseSignal{Todo: t.ID, Kind: sigParkDecided, Key: parkDecidedKey(r), Detail: "搁置时在等：" + r.Reason}, true // i18n-ignore: the supervision message is the assistant's prompt
+	return supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigParkDecided, Key: parkDecidedKey(r), Detail: "搁置时在等：" + r.Reason}, true // i18n-ignore: the supervision message is the assistant's prompt
 }
 
 // parkDecidedTold keeps on each park in list that a supervision message carried its park_decided (sent, or queued
 // where a restart keeps it), as parkedDueTold does for parked_due. An earlier park a decision ended that was not told
 // yet is marked too: the message carried every decision of the to-do.
-func (s *Service) parkDecidedTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) parkDecidedTold(ctx context.Context, list []supervisequeue.Signal) {
 	for _, g := range list {
-		if g.Kind != sigParkDecided {
+		if g.Kind != supervisequeue.SigParkDecided {
 			continue
 		}
 		if _, _, err := s.updateSupervision(ctx, g.Todo, func(v *Supervision) bool {

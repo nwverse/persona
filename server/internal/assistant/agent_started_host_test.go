@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,10 +25,10 @@ import (
 
 // startedLaunch makes a new a2a_send launch with args (in ctx, which may carry the caller's attestation) and runs it
 // until its start has an outcome: the task as it ended up.
-func startedLaunch(t *testing.T, ctx context.Context, s *Service, st *memA2AStore, parent a2aCaller, args string) *a2aTask {
+func startedLaunch(t *testing.T, ctx context.Context, s *Service, st *memA2AStore, parent a2ahop.Caller, args string) *a2ahop.Task {
 	t.Helper()
 	res := startedCall(ctx, s, parent, "a2a_send", args)
-	var view a2aTaskView
+	var view assistantwire.A2ATaskView
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &view) != nil || view.ID == "" {
 		t.Fatalf("a2a_send: %s", resultText(res))
 	}
@@ -34,15 +37,15 @@ func startedLaunch(t *testing.T, ctx context.Context, s *Service, st *memA2AStor
 
 // startedOutcome runs launch id once through the delivery loop and waits for what its start came to: started or failed
 // (no longer pending), or in doubt.
-func startedOutcome(t *testing.T, s *Service, st *memA2AStore, id string) *a2aTask {
+func startedOutcome(t *testing.T, s *Service, st *memA2AStore, id string) *a2ahop.Task {
 	t.Helper()
 	ctx := t.Context()
-	processMemA2A(t, s, st, s.a2aConfig(ctx), id)
-	var task *a2aTask
+	processMemA2A(t, s, st, s.a2aHop.A2AConfig(ctx), id)
+	var task *a2ahop.Task
 	waitFor(t, "the launch's outcome", func() bool {
 		var err error
-		task, err = decodeA2A(st.A2AGet(ctx, id))
-		return err == nil && task != nil && (!task.Launch.Pending || task.Events[0].Delivery == a2aUncertain)
+		task, err = a2ahop.DecodeA2A(st.A2AGet(ctx, id))
+		return err == nil && task != nil && (!task.Launch.Pending || task.Events[0].Delivery == relaypriority.A2AUncertain)
 	})
 	return task
 }
@@ -58,9 +61,9 @@ func startedHosts(f *fakeHub) []string {
 }
 
 // failedWith is the text of task's failed status, "" while it has none.
-func failedWith(task *a2aTask) string {
+func failedWith(task *a2ahop.Task) string {
 	for i := len(task.Events) - 1; i >= 0; i-- {
-		if e := task.Events[i]; e.Kind == "status" && e.State == a2aFailed {
+		if e := task.Events[i]; e.Kind == "status" && e.State == "failed" {
 			return e.Text
 		}
 	}
@@ -177,7 +180,7 @@ func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 		raw := `{"machine_id":"box","cwd":"/code/app","launcher":"agy","permission_mode":"bypassPermissions","message_id":"m-stopped","text":"Review the change."}`
 		ctx := devicewire.WithSourcePermission(t.Context(), testSourcePermission(parent.Ref.Session, "a2a_send", json.RawMessage(raw), "bypass"))
 		task := startedLaunch(t, ctx, s, st, parent, raw)
-		if !task.Launch.Pending || task.Events[0].Delivery != a2aUncertain {
+		if !task.Launch.Pending || task.Events[0].Delivery != relaypriority.A2AUncertain {
 			t.Fatalf("a lost answer = %+v", task)
 		}
 		h.mu.Lock()
@@ -197,7 +200,7 @@ func TestA2ALaunchSaysWhyItDidNotStart(t *testing.T) {
 		ctx := devicewire.WithSourcePermission(t.Context(), testSourcePermission(parent.Ref.Session, "a2a_send", json.RawMessage(raw), "bypass"))
 		task := startedLaunch(t, ctx, s, st, parent, raw)
 		task.Events[0].Attempted = task.Events[0].Attempted.Add(-agentStartTimeout - 2*time.Minute) // no session since
-		if err := s.a2aSave(t.Context(), st, task); err != nil {
+		if err := s.a2aHop.A2ASave(t.Context(), st, task); err != nil {
 			t.Fatal(err)
 		}
 		task = startedOutcome(t, s, st, task.ID)
@@ -225,7 +228,7 @@ func TestAgentStartedRetryIsAnsweredAsBefore(t *testing.T) {
 	h.launcherList = paneLaunchers()
 	h.mu.Unlock()
 	s.models().InvalidateLauncherListCache("box") // launchers.list is cached for a minute (assistant/launcherlist)
-	var again a2aTaskView
+	var again assistantwire.A2ATaskView
 	res := startedCall(a2aCtx, s, parent, "a2a_send", a2aRaw)
 	if res.IsError || json.Unmarshal([]byte(resultText(res)), &again) != nil || again.ID != first.ID {
 		t.Fatalf("launch retry: %s", resultText(res))
@@ -284,7 +287,7 @@ func TestDispatchStartTakesTheAgentStartHost(t *testing.T) {
 					t.Fatalf("dispatch_start lost its own mode: %v", start)
 				}
 			}
-			if task, err := decodeA2A(st.A2ARequest(ctx, parent.Owner, "d-agy")); err != nil || task == nil || task.Launch.Pending || failedWith(task) != "" {
+			if task, err := a2ahop.DecodeA2A(st.A2ARequest(ctx, parent.Owner, "d-agy")); err != nil || task == nil || task.Launch.Pending || failedWith(task) != "" {
 				t.Fatalf("dispatch task = %+v, %v", task, err)
 			}
 		})

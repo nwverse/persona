@@ -174,7 +174,7 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if answerOnly(r) {
 		// Validate this caller's target before joining another request's receipt.
 		s, ok := m.session(sid)
-		if !ok || len(h.shown(m.cfg.ID, []proto.Session{s})) == 0 {
+		if !ok || len(h.deletions().Shown(m.cfg.ID, []proto.Session{s})) == 0 {
 			writeErr(w, http.StatusNotFound, errors.New("no such session"))
 			return
 		}

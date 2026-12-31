@@ -3,10 +3,10 @@ package githubtest
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,46 +16,68 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/connector/proc"
 	"github.com/nwverse/persona/server/internal/connector/serve"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// RunChild serves the registered program in a test process. Only this
-// process redirects GitHub traffic to the synthetic upstream.
-func RunChild() {
-	if len(os.Args) != 4 || os.Args[1] != "github-fixture" {
-		return
+// RunChild is retained as a no-op hook for test binaries now that the standalone
+// marketplace binary under extensions/github serves every GitHub conformance fixture.
+func RunChild() {}
+
+var (
+	builtMarketOnce sync.Once
+	builtMarketBin  string
+	builtMarketMan  []byte
+	builtMarketErr  error
+)
+
+func buildMarketplaceBinary(t *testing.T) (binary string, manifestRaw []byte) {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("go is required to compile the marketplace GitHub extension")
 	}
-	run, ok := builtinext.LookupProgram("github")
-	http.DefaultTransport = upstream{os.Args[2], os.Args[3] == "inbox"}
-	if !ok || run(context.Background(), "1.0.0") != nil {
-		os.Exit(1)
+	root := repoRoot(t)
+	extDir := filepath.Join(root, "extensions", "github")
+	builtMarketOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "persona-githubtest-bin-*")
+		if err != nil {
+			builtMarketErr = err
+			return
+		}
+		bin := filepath.Join(dir, "github")
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "go", "build", "-buildvcs=false", "-trimpath", "-o", bin, ".")
+		cmd.Dir = extDir
+		cmd.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			builtMarketErr = &execError{err: err, out: string(out)}
+			return
+		}
+		raw, err := os.ReadFile(filepath.Join(extDir, "persona-extension.json"))
+		if err != nil {
+			builtMarketErr = err
+			return
+		}
+		builtMarketBin = bin
+		builtMarketMan = raw
+	})
+	if builtMarketErr != nil {
+		t.Fatalf("build marketplace github extension: %v", builtMarketErr)
 	}
-	os.Exit(0)
+	return builtMarketBin, builtMarketMan
 }
 
-type upstream struct {
-	address string
-	inbox   bool
+type execError struct {
+	err error
+	out string
 }
 
-func (u upstream) RoundTrip(r *http.Request) (*http.Response, error) {
-	if !u.inbox && r.URL.Path == "/notifications" {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("[]"))}, nil
-	}
-	if r.URL.Host != "api.github.com" || !strings.HasPrefix(u.address, "127.0.0.1:") {
-		return nil, errors.New("unexpected GitHub fixture destination")
-	}
-	req := r.Clone(r.Context())
-	req.URL.Scheme, req.URL.Host = "http", u.address
-	return (&http.Transport{DisableKeepAlives: true}).RoundTrip(req)
-}
+func (e *execError) Error() string { return e.err.Error() + "\n" + e.out }
 
 type memory struct {
 	mu   sync.Mutex
@@ -77,52 +99,91 @@ func (s *memory) Save(_ context.Context, data []byte) error {
 
 func (s *memory) Delete(ctx context.Context) error { return s.Save(ctx, nil) }
 
-// Start runs the real stdio program with the given owner store. The caller
-// selects the source before starting the connector, just as the Manager does.
+// proxyToURL forwards TLS requests intercepted for api.github.com to a plain HTTP
+// httptest.Server URL, stubbing /notifications with [] when inbox is false.
+func proxyToURL(t *testing.T, apiRoot string, inbox bool) http.Handler {
+	t.Helper()
+	var target *url.URL
+	if apiRoot != "" {
+		var err error
+		target, err = url.Parse(apiRoot)
+		if err != nil {
+			t.Fatalf("parse apiRoot %q: %v", apiRoot, err)
+		}
+	}
+	transport := &http.Transport{DisableKeepAlives: true}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !inbox && r.URL.Path == "/notifications" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("[]"))
+			return
+		}
+		if target == nil {
+			http.Error(w, "no upstream fixture configured", http.StatusBadGateway)
+			return
+		}
+		req := r.Clone(r.Context())
+		req.RequestURI = ""
+		req.URL.Scheme = target.Scheme
+		req.URL.Host = target.Host
+		resp, err := transport.RoundTrip(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	})
+}
+
+// Start runs the standalone extensions/github stdio binary against apiRoot with the given owner store.
+// The caller selects the source before starting the connector, just as the Manager does.
 func Start(t *testing.T, apiRoot string, secrets connectorwire.Secrets, inbox bool) *proc.Conn {
 	t.Helper()
-	var m serve.Manifest
-	for _, desc := range builtinext.StandardExtensions(moduleswitch.Set{}) {
-		if desc.Module != "github" {
-			continue
-		}
-		var manifest struct {
-			Contributes struct{ Connectors []serve.Manifest }
-		}
-		if err := json.Unmarshal(desc.Manifest, &manifest); err != nil {
-			t.Fatal(err)
-		}
-		if len(manifest.Contributes.Connectors) != 1 {
-			t.Fatal("expected one GitHub connector")
-		}
-		m = manifest.Contributes.Connectors[0]
+	return startMarketplace(t, proxyToURL(t, apiRoot, inbox), secrets)
+}
+
+func startMarketplace(t *testing.T, handler http.Handler, secrets connectorwire.Secrets) *proc.Conn {
+	t.Helper()
+	binary, manifestRaw := buildMarketplaceBinary(t)
+	var manifest struct {
+		Version     string `json:"version"`
+		Contributes struct {
+			Connectors []serve.Manifest `json:"connectors"`
+		} `json:"contributes"`
 	}
-	if m.ID != "github" {
-		t.Fatal("GitHub program is not registered")
+	if err := json.Unmarshal(manifestRaw, &manifest); err != nil || len(manifest.Contributes.Connectors) != 1 {
+		t.Fatalf("marketplace github manifest: %v", err)
 	}
+	m := manifest.Contributes.Connectors[0]
 	if secrets == nil {
 		secrets = &memory{}
 	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	proxyURL, certPath := marketplaceProxy(t, handler)
+	runDir := t.TempDir()
 	link := &proc.Link{ID: m.ID}
-	c := proc.New(proc.Config{ID: m.ID, Name: m.Name, Manifest: m.Of(), Link: link, Secrets: secrets,
-		Identity: &connectorwire.ExtensionIdentity{Extension: m.ID, Source: extension.SourceBuiltin, Version: "1.0.0"},
+	c := proc.New(proc.Config{ID: m.ID, Name: m.Name, Manifest: m.Of(), Link: link, Secrets: secrets, Logf: t.Logf,
+		Identity: &connectorwire.ExtensionIdentity{Extension: m.ID, Source: extension.SourceInstalled, Version: manifest.Version},
 		GhToken: func(_ context.Context, machine, host string) (string, error) {
 			if machine == "read-only" {
 				return "read-only", nil
 			}
 			return "example-token", nil
 		}})
-	mode := "read"
-	if inbox {
-		mode = "inbox"
-	}
-	link.Proc = host.Start(t.Context(), host.Spec{ID: m.ID, Command: self, Args: []string{"github-fixture", strings.TrimPrefix(apiRoot, "http://"), mode}, RPC: true, Startup: true,
+	link.Proc = host.Start(t.Context(), host.Spec{ID: m.ID, Command: binary, Dir: runDir, RPC: true, Startup: true, Logf: t.Logf,
+		Env: []string{"SSL_CERT_FILE=" + certPath, "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
+			"HTTP_PROXY=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "http_proxy=" + proxyURL, "https_proxy=" + proxyURL,
+			"ALL_PROXY=" + proxyURL, "all_proxy=" + proxyURL},
 		Init: func(context.Context) (extension.InitializeParams, error) {
-			return extension.InitializeParams{Extension: extension.ExtensionInfo{ID: m.ID, Version: "1.0.0"}, Granted: extension.Permissions{GhLogin: true}, Active: map[string][]string{"connectors": {m.ID}}}, nil
+			return extension.InitializeParams{Extension: extension.ExtensionInfo{ID: m.ID, Version: manifest.Version},
+				Granted: extension.Permissions{GhLogin: true},
+				Active:  map[string][]string{"connectors": {m.ID}}}, nil
 		},
 		Handle: func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 			return c.Handle(ctx, strings.TrimPrefix(method, "connector."), raw)
@@ -133,13 +194,13 @@ func Start(t *testing.T, apiRoot string, secrets connectorwire.Secrets, inbox bo
 	return c
 }
 
-// Open starts the registered program with a synthetic machine login.
+// Open starts the standalone extensions/github binary with a synthetic machine login.
 func Open(t *testing.T, apiRoot string) *proc.Conn {
 	t.Helper()
 	return open(t, apiRoot, false)
 }
 
-// OpenHandler serves h on loopback HTTP and runs the built-in program against it.
+// OpenHandler serves h on loopback HTTP and runs the standalone extensions/github binary against it.
 func OpenHandler(t *testing.T, h http.Handler) *proc.Conn {
 	t.Helper()
 	srv := httptest.NewServer(h)
@@ -150,16 +211,18 @@ func OpenHandler(t *testing.T, h http.Handler) *proc.Conn {
 func open(t *testing.T, apiRoot string, inbox bool) *proc.Conn {
 	t.Helper()
 	c := Start(t, apiRoot, nil, inbox)
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	if _, err := c.SetAuth(ctx, serve.AuthSource{Source: "machine", Machine: "mac"}); err != nil {
 		t.Fatal(err)
 	}
 	go c.Run(t.Context())
 	go c.Watch(t.Context(), func(connectorwire.Scope) {})
-	tick := time.NewTicker(5 * time.Millisecond)
+	changed, _ := json.Marshal(serve.ChangedEvent{Contribution: mID, Scope: "inbox"})
+	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	for {
+		c.Event(serve.EChanged, changed)
 		if c.Status(ctx).State == connectorwire.StateOK && len(c.Actions()) == 2 {
 			if !inbox {
 				return c
@@ -182,60 +245,7 @@ func open(t *testing.T, apiRoot string, inbox bool) *proc.Conn {
 // SSL_CERT_FILE for the child only.
 func Marketplace(t *testing.T, handler http.Handler) *proc.Conn {
 	t.Helper()
-	if _, err := exec.LookPath("go"); err != nil {
-		t.Skip("go is required to compile the marketplace GitHub extension")
-	}
-	root := repoRoot(t)
-	extDir := filepath.Join(root, "extensions", "github")
-	buildDir := t.TempDir()
-	binary := filepath.Join(buildDir, "github")
-	buildCtx, cancelBuild := context.WithTimeout(t.Context(), 3*time.Minute)
-	defer cancelBuild()
-	build := exec.CommandContext(buildCtx, "go", "build", "-buildvcs=false", "-trimpath", "-o", binary, ".")
-	build.Dir = extDir
-	build.Env = append(os.Environ(), "GOWORK=off", "GOPROXY=off", "CGO_ENABLED=0")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build marketplace github extension: %v\n%s", err, out)
-	}
-	manifestRaw, err := os.ReadFile(filepath.Join(extDir, "persona-extension.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var manifest struct {
-		Version     string `json:"version"`
-		Contributes struct {
-			Connectors []serve.Manifest `json:"connectors"`
-		} `json:"contributes"`
-	}
-	if err := json.Unmarshal(manifestRaw, &manifest); err != nil || len(manifest.Contributes.Connectors) != 1 {
-		t.Fatalf("marketplace github manifest: %v", err)
-	}
-	m := manifest.Contributes.Connectors[0]
-	proxyURL, certPath := marketplaceProxy(t, handler)
-	link := &proc.Link{ID: m.ID}
-	c := proc.New(proc.Config{ID: m.ID, Name: m.Name, Manifest: m.Of(), Link: link, Secrets: &memory{}, Logf: t.Logf,
-		Identity: &connectorwire.ExtensionIdentity{Extension: m.ID, Source: extension.SourceInstalled, Version: manifest.Version},
-		GhToken: func(_ context.Context, machine, host string) (string, error) {
-			if machine == "read-only" {
-				return "read-only", nil
-			}
-			return "example-token", nil
-		}})
-	link.Proc = host.Start(t.Context(), host.Spec{ID: m.ID, Command: binary, Dir: buildDir, RPC: true, Startup: true, Logf: t.Logf,
-		Env: []string{"SSL_CERT_FILE=" + certPath, "NO_PROXY=127.0.0.1,localhost", "no_proxy=127.0.0.1,localhost",
-			"HTTP_PROXY=" + proxyURL, "HTTPS_PROXY=" + proxyURL, "http_proxy=" + proxyURL, "https_proxy=" + proxyURL,
-			"ALL_PROXY=" + proxyURL, "all_proxy=" + proxyURL},
-		Init: func(context.Context) (extension.InitializeParams, error) {
-			return extension.InitializeParams{Extension: extension.ExtensionInfo{ID: m.ID, Version: manifest.Version},
-				Granted: extension.Permissions{GhLogin: true},
-				Active:  map[string][]string{"connectors": {m.ID}}}, nil
-		},
-		Handle: func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-			return c.Handle(ctx, strings.TrimPrefix(method, "connector."), raw)
-		},
-		OnEvent: func(event string, params json.RawMessage) { c.Event(strings.TrimPrefix(event, "connector."), params) },
-	})
-	t.Cleanup(link.Proc.Stop)
+	c := startMarketplace(t, handler, nil)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -246,7 +256,7 @@ func Marketplace(t *testing.T, handler http.Handler) *proc.Conn {
 	go c.Watch(t.Context(), func(connectorwire.Scope) {})
 	// The marketplace connector polls status on the hub's 30s interval and does not emit a status-change event after
 	// its asynchronous sign-in check; a changed event wakes the same refresh the hub uses in production.
-	changed, _ := json.Marshal(serve.ChangedEvent{Contribution: m.ID, Scope: "inbox"})
+	changed, _ := json.Marshal(serve.ChangedEvent{Contribution: mID, Scope: "inbox"})
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
@@ -285,8 +295,7 @@ func WaitRateLimited(t *testing.T, c *proc.Conn) {
 const mID = "github"
 
 // repoRoot finds the repository root from the test working directory. Tests run with the package under test as
-// cwd, which can be extmgr or this helper package; the top-level marketplace module is identified by its go.mod
-// (server/extensions/github is the built-in program's separate module and must not be selected).
+// cwd, which can be extmgr or this helper package; the top-level marketplace module is identified by its go.mod.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	wd, err := os.Getwd()

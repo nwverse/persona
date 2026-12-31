@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -111,8 +112,8 @@ func TestMachineFallbackMovesLeaderPreservesSupervisionAndDrainsRelay(t *testing
 	quiesceRelaysBeforeRestore(t, r.s)
 	r.supervisionOK["backup-a"] = false
 	// Keep the cached revision in sync so the first failover wake can claim the head.
-	_, err := r.s.queueRelayDurable("leader-1", relayMsg{
-		From: "todo_42", Tool: superviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
+	_, err := r.s.queueRelayDurable("leader-1", relay.Message{
+		From: "todo_42", Tool: relay.SuperviseTool, Text: "Task T-42 finished and awaits review.", At: time.Now().Add(-time.Minute),
 	})
 	mustDo(t, err)
 	text := r.moveFromAlias(t, "leader-1", "backup-b", "Supervising task T-42.")
@@ -280,20 +281,21 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 	fleet.add("server", "server")
 	fleet.setSessions("server", []proto.Session{{SessionID: "neighbor", Assistant: true, Status: proto.StatusIdle}})
 	r.s.devs = fleet
-	b := &r.s.relays
 	batch := convswitch.ConversationSwitchBatch{CreatedAt: time.Now(), MachineFallback: &convswitch.ConversationSwitchMachineFallback{}}
 	for _, id := range []string{"accepted", "refused"} {
 		keepForFailover(t, r.s, id)
 		batch.Items = append(batch.Items, convswitch.ConversationSwitchItem{Machine: "server", ConversationID: id, Outcome: convswitch.Switching})
 	}
-	b.mu.Lock()
-	r.s.relayLocked(ctx)
-	for _, item := range batch.Items {
-		setQueueIn(&b.st.Queue, item.ConversationID, []relayMsg{{Text: "pending"}})
-	}
-	setQueueIn(&b.st.Queue, "neighbor", []relayMsg{{Text: "waiting", Due: time.Now().Add(time.Hour)}})
-	b.tries.Restore(db.DeliveryTries{Wait: map[string]bool{"neighbor": true}, Failed: map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}}, time.Time{}, 9, 9)
-	b.mu.Unlock()
+	editRelay(t, r.s, func(rs *savedRelay) {
+		for _, item := range batch.Items {
+			rs.Queue[item.ConversationID] = []relay.Message{{Text: "pending"}}
+		}
+		rs.Queue["neighbor"] = []relay.Message{{Text: "waiting", Due: time.Now().Add(time.Hour)}}
+	})
+	editRelayMemory(t, r.s, func(m *relayMemory) {
+		m.Wait = map[string]bool{"neighbor": true}
+		m.Failed = map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}
+	})
 	state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{batch}}
 	before, _ := r.s.keptMessages().Views(ctx)
 	batch.Items[1].Outcome = convswitch.Refused
@@ -305,8 +307,6 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 		t.Fatal("expected one settlement")
 	}
 	after, _ := r.s.keptMessages().Views(ctx)
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	for _, id := range []string{"accepted", "refused"} {
 		want := id == "accepted"
 		if !relayFacts(r.s).Wait["neighbor"] || relayFacts(r.s).Failed[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {

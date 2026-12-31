@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -89,7 +90,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 	if s.store() == nil {
 		return
 	}
-	st, err := s.a2aStore()
+	st, err := s.a2aHop.A2AStore()
 	if err != nil {
 		return
 	}
@@ -108,7 +109,7 @@ func (s *Service) ensureSubagentsChecked(ctx context.Context, machine string, se
 func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows []db.A2ARow) {
 	seenTarget := map[string]bool{}
 	for i := range rows {
-		t, err := decodeA2A(&rows[i], nil)
+		t, err := a2ahop.DecodeA2A(&rows[i], nil)
 		if err != nil || t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetSession == "" {
 			continue
 		}
@@ -129,7 +130,7 @@ func (s *Service) applyLoadedA2ALaunches(machine string, checked []string, rows 
 // recordA2ASubagent records a newly created or resolved A2A/dispatch launch in the in-memory
 // subagent index so decoration immediately tags the target session without waiting for a reload, and its custody
 // record beside it (custody_ledger.go). A launch not started yet has no target session and records nothing.
-func (s *Service) recordA2ASubagent(t *a2aTask) {
+func (s *Service) recordA2ASubagent(t *a2ahop.Task) {
 	if t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetMachine == "" || t.TargetSession == "" {
 		return
 	}
@@ -185,7 +186,7 @@ func (s *Service) lookupSubagentLink(ctx context.Context, machine, session strin
 }
 
 // isA2ASubagent reports whether ref is a session launched as a subagent by an A2A (or A2A-backed dispatch) task.
-func (s *Service) isA2ASubagent(ctx context.Context, ref a2aRef) bool {
+func (s *Service) isA2ASubagent(ctx context.Context, ref a2ahop.Ref) bool {
 	if ref.Machine == "" || ref.Session == "" {
 		return false
 	}
@@ -202,7 +203,7 @@ func (s *Service) decorateSubagents(ctx context.Context, machine string, list []
 	}
 	s.ensureLegacySubagentsLoaded(ctx)
 	if s.store() != nil {
-		if st, err := s.a2aStore(); err == nil {
+		if st, err := s.a2aHop.A2AStore(); err == nil {
 			if missing := s.fleet.subagents.MissingRows(machine, list); len(missing) > 0 {
 				if rows, err := st.A2ALaunchesForTargets(ctx, machine, missing); err != nil {
 					s.logf("subagent index: load A2A launches for %s: %v", machine, err)

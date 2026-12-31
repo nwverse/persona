@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -73,7 +74,7 @@ func (s *Service) completionFallbackReport(ctx context.Context, t Todo, work tim
 		work = *t.ReopenedAt
 	}
 	if p := v.Progress; p != nil && !p.At.Before(work) {
-		if p.Kind != upReportDone {
+		if p.Kind != supervisequeue.UpReportDone {
 			return "", nil
 		}
 		if p.Detail != "" {
@@ -91,7 +92,7 @@ func (s *Service) completionFallbackReport(ctx context.Context, t Todo, work tim
 			continue
 		}
 		var report reportBody
-		if json.Unmarshal(item.Body, &report) == nil && report.Kind == upReportDone {
+		if json.Unmarshal(item.Body, &report) == nil && report.Kind == supervisequeue.UpReportDone {
 			return report.Text, report.Evidence
 		}
 		break

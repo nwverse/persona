@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/updatelayers"
@@ -425,10 +426,15 @@ func (h *Hub) managerDeps() federation.ManagerDeps {
 		},
 		OwnsMachine: h.managerOwnsMachine,
 
-		Commands:                 h.managerCommands,
-		RestartManager:           h.restartManager,
-		MoveMachine:              h.moveMachine,
-		MoveSource:               h.moveSource,
+		Commands:       h.managerCommands,
+		RestartManager: h.restartManager,
+		MoveMachine:    h.moveMachine,
+		MoveSource: h.moving.sources.Bind(h.moving.managers.RLocker(), h.knownManager, func(id string) buswire.Caller {
+			if h.busConnOf(id) == nil {
+				return nil
+			}
+			return h.managerCaller(id)
+		}, h.logf, errUnknownManager, errMoveOffline, errSourceInDoubt),
 		DevicesOwner:             h.devicesOwner,
 		UIPlacementsOwner:        h.uiPlacementsOwner,
 		RemovingManager:          h.removingManager,

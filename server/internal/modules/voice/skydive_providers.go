@@ -7,188 +7,117 @@ import (
 	"net/http"
 	"strings"
 
-	skydivecore "github.com/nwverse/persona/server/internal/skydive"
+	skydivecore "github.com/nwverse/persona/server/internal/skydive/contract"
 )
 
-// ---- OpenAI Realtime GA (first provider) ----
-
-func (realtimeWire) skydiveCapabilities() skydiveCapabilities {
-	return skydiveCapabilities{Provider: skydiveProviderRealtime, Video: true, FunctionCalling: true,
-		ToolResult: true, Interruption: true, Mode: true}
+// Realtime sends one item, while Volc wraps it in an items array.
+func realtimeItem(item any) any {
+	return map[string]any{"type": "conversation.item.create", "item": item}
 }
 
-func (realtimeWire) videoCapabilities() videoWireCaps {
-	return videoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
-		Formats: []videoFormat{videoFormatJPEG, videoFormatPNG}}
+func volcItem(item any) any {
+	return map[string]any{"type": "conversation.item.create", "items": []any{item}}
 }
 
-func (realtimeWire) videoFrame(f screenFrame) (any, error) {
+func imageFrame(f skydivecore.ScreenFrame, wrap func(any) any) (any, error) {
 	if len(f.Data) == 0 || !f.Format.Valid() {
 		return nil, errors.New("invalid video frame")
 	}
-	return map[string]any{
-		"type": "conversation.item.create",
-		"item": map[string]any{
-			"type": "message",
-			"role": "user",
-			"content": []any{map[string]any{
-				"type":      "input_image",
-				"image_url": dataURL(f.Format, f.Data),
-			}},
-		},
-	}, nil
+	image := map[string]any{"type": "input_image", "image_url": dataURL(f.Format, f.Data)}
+	return wrap(map[string]any{"type": "message", "role": "user", "content": []any{image}}), nil
 }
 
-func (realtimeWire) functionCall(c typedFunctionCall) (any, error) {
+func functionFrame(c skydivecore.FunctionCall, wrap func(any) any) (any, error) {
 	if c.CallID == "" || c.Name == "" {
 		return nil, errors.New("function call requires call_id and name")
 	}
-	return map[string]any{
-		"type": "conversation.item.create",
-		"item": map[string]any{
-			"type":      "function_call",
-			"call_id":   string(c.CallID),
-			"name":      c.Name,
-			"arguments": c.Arguments,
-		},
-	}, nil
+	return wrap(map[string]any{"type": "function_call", "call_id": string(c.CallID), "name": c.Name, "arguments": c.Arguments}), nil
 }
 
-func (realtimeWire) toolResult(r typedToolResult) ([]any, error) {
-	if r.CallID == "" {
-		return nil, errors.New("tool result requires call_id")
-	}
-	frames := []any{map[string]any{
-		"type": "conversation.item.create",
-		"item": map[string]any{
-			"type":    "function_call_output",
-			"call_id": string(r.CallID),
-			"output":  clipRunes(r.Output, commentaryRunes),
-		},
-	}}
-	if r.Final {
-		frames = append(frames, map[string]any{"type": "response.create"})
-	}
-	return frames, nil
-}
-
-func (realtimeWire) interrupt(i interruption) []any {
-	frames := []any{
-		map[string]any{"type": "response.cancel"},
-		map[string]any{"type": "input_audio_buffer.clear"},
-	}
+func interruptFrames(i skydivecore.Interruption, wrap func(any) any) []any {
+	frames := []any{map[string]any{"type": "response.cancel"}, map[string]any{"type": "input_audio_buffer.clear"}}
 	if i.Kind == skydivecore.InterruptHumanPreempt || i.Kind == skydivecore.InterruptEmergencyStop {
-		frames = append(frames, map[string]any{
-			"type": "conversation.item.create",
-			"item": map[string]any{
-				"type":    "message",
-				"role":    "system",
-				"content": inputContent("skydive_" + string(i.Kind)),
-			},
-		})
+		frames = append(frames, wrap(map[string]any{"type": "message", "role": "system", "content": inputContent("skydive_" + string(i.Kind))}))
 	}
 	return frames
 }
 
-func (realtimeWire) mode(m skydivecore.Mode) (any, error) {
+func modeFrame(m skydivecore.Mode, session map[string]any) (any, error) {
 	if !m.Valid() {
 		return nil, errors.New("invalid skydive mode")
 	}
-	return map[string]any{
-		"type": "session.update",
-		"session": map[string]any{
-			"type":     "realtime",
-			"metadata": map[string]any{"skydive_mode": string(m)},
-		},
-	}, nil
+	session["metadata"] = map[string]any{"skydive_mode": string(m)}
+	return map[string]any{"type": "session.update", "session": session}, nil
+}
+
+// ---- OpenAI Realtime GA (first provider) ----
+
+func (realtimeWire) skydiveCapabilities() skydivecore.Capabilities {
+	return skydivecore.Capabilities{Provider: skydivecore.ProviderRealtime, Video: true, FunctionCalling: true,
+		ToolResult: true, Interruption: true, Mode: true}
+}
+
+func (realtimeWire) videoCapabilities() skydivecore.VideoWireCaps {
+	return skydivecore.VideoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
+		Formats: []skydivecore.VideoFormat{skydivecore.VideoFormatJPEG, skydivecore.VideoFormatPNG}}
+}
+
+func (realtimeWire) videoFrame(f skydivecore.ScreenFrame) (any, error) {
+	return imageFrame(f, realtimeItem)
+}
+
+func (realtimeWire) functionCall(c skydivecore.FunctionCall) (any, error) {
+	return functionFrame(c, realtimeItem)
+}
+
+func (w realtimeWire) toolResult(r skydivecore.ToolResult) ([]any, error) {
+	if r.CallID == "" {
+		return nil, errors.New("tool result requires call_id")
+	}
+	return w.reply(string(r.CallID), r.Output, r.Final, ""), nil
+}
+
+func (realtimeWire) interrupt(i skydivecore.Interruption) []any {
+	return interruptFrames(i, realtimeItem)
+}
+
+func (realtimeWire) mode(m skydivecore.Mode) (any, error) {
+	return modeFrame(m, map[string]any{"type": "realtime"})
 }
 
 // ---- Volcengine Seed Realtime (second provider) ----
 
-func (*volcWire) skydiveCapabilities() skydiveCapabilities {
-	return skydiveCapabilities{Provider: skydiveProviderVolc, Video: true, FunctionCalling: true,
+func (*volcWire) skydiveCapabilities() skydivecore.Capabilities {
+	return skydivecore.Capabilities{Provider: skydivecore.ProviderVolc, Video: true, FunctionCalling: true,
 		ToolResult: true, Interruption: true, Mode: true}
 }
 
-func (*volcWire) videoCapabilities() videoWireCaps {
-	return videoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
-		Formats: []videoFormat{videoFormatJPEG}}
+func (*volcWire) videoCapabilities() skydivecore.VideoWireCaps {
+	return skydivecore.VideoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
+		Formats: []skydivecore.VideoFormat{skydivecore.VideoFormatJPEG}}
 }
 
-func (*volcWire) videoFrame(f screenFrame) (any, error) {
-	if len(f.Data) == 0 || !f.Format.Valid() {
-		return nil, errors.New("invalid video frame")
-	}
-	return map[string]any{
-		"type": "conversation.item.create",
-		"items": []any{map[string]any{
-			"type": "message",
-			"role": "user",
-			"content": []any{map[string]any{
-				"type":      "input_image",
-				"image_url": dataURL(f.Format, f.Data),
-			}},
-		}},
-	}, nil
+func (*volcWire) videoFrame(f skydivecore.ScreenFrame) (any, error) {
+	return imageFrame(f, volcItem)
 }
 
-func (*volcWire) functionCall(c typedFunctionCall) (any, error) {
-	if c.CallID == "" || c.Name == "" {
-		return nil, errors.New("function call requires call_id and name")
-	}
-	return map[string]any{
-		"type": "conversation.item.create",
-		"items": []any{map[string]any{
-			"type":      "function_call",
-			"call_id":   string(c.CallID),
-			"name":      c.Name,
-			"arguments": c.Arguments,
-		}},
-	}, nil
+func (*volcWire) functionCall(c skydivecore.FunctionCall) (any, error) {
+	return functionFrame(c, volcItem)
 }
 
-func (*volcWire) toolResult(r typedToolResult) ([]any, error) {
+func (w *volcWire) toolResult(r skydivecore.ToolResult) ([]any, error) {
 	if r.CallID == "" {
 		return nil, errors.New("tool result requires call_id")
 	}
-	return []any{map[string]any{
-		"type": "conversation.item.create",
-		"items": []any{map[string]any{
-			"call_id": string(r.CallID),
-			"role":    "tool",
-			"content": inputContent(clipRunes(r.Output, commentaryRunes)),
-		}},
-	}}, nil
+	return w.reply(string(r.CallID), r.Output, r.Final, ""), nil
 }
 
-func (*volcWire) interrupt(i interruption) []any {
-	frames := []any{
-		map[string]any{"type": "response.cancel"},
-		map[string]any{"type": "input_audio_buffer.clear"},
-	}
-	if i.Kind == skydivecore.InterruptHumanPreempt || i.Kind == skydivecore.InterruptEmergencyStop {
-		frames = append(frames, map[string]any{
-			"type": "conversation.item.create",
-			"items": []any{map[string]any{
-				"type":    "message",
-				"role":    "system",
-				"content": inputContent("skydive_" + string(i.Kind)),
-			}},
-		})
-	}
-	return frames
+func (*volcWire) interrupt(i skydivecore.Interruption) []any {
+	return interruptFrames(i, volcItem)
 }
 
 func (*volcWire) mode(m skydivecore.Mode) (any, error) {
-	if !m.Valid() {
-		return nil, errors.New("invalid skydive mode")
-	}
-	return map[string]any{
-		"type": "session.update",
-		"session": map[string]any{
-			"metadata": map[string]any{"skydive_mode": string(m)},
-		},
-	}, nil
+	return modeFrame(m, map[string]any{})
 }
 
 // ---- Gemini Live (third provider, incremental adapter hook) ----
@@ -296,22 +225,22 @@ func (geminiLiveWire) decode(raw []byte) []event {
 	return out
 }
 
-func (geminiLiveWire) skydiveCapabilities() skydiveCapabilities {
-	return skydiveCapabilities{Provider: skydiveProviderGemini, Video: true, FunctionCalling: true,
+func (geminiLiveWire) skydiveCapabilities() skydivecore.Capabilities {
+	return skydivecore.Capabilities{Provider: skydivecore.ProviderGemini, Video: true, FunctionCalling: true,
 		ToolResult: true, Interruption: true, Mode: true}
 }
 
-func (geminiLiveWire) videoCapabilities() videoWireCaps {
-	return videoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 2,
-		Formats: []videoFormat{videoFormatJPEG}}
+func (geminiLiveWire) videoCapabilities() skydivecore.VideoWireCaps {
+	return skydivecore.VideoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 2,
+		Formats: []skydivecore.VideoFormat{skydivecore.VideoFormatJPEG}}
 }
 
-func (geminiLiveWire) videoFrame(f screenFrame) (any, error) {
+func (geminiLiveWire) videoFrame(f skydivecore.ScreenFrame) (any, error) {
 	if len(f.Data) == 0 || !f.Format.Valid() {
 		return nil, errors.New("invalid video frame")
 	}
 	mime := "image/jpeg"
-	if f.Format == videoFormatPNG {
+	if f.Format == skydivecore.VideoFormatPNG {
 		mime = "image/png"
 	}
 	return map[string]any{"realtimeInput": map[string]any{"mediaChunks": []any{map[string]any{
@@ -319,7 +248,7 @@ func (geminiLiveWire) videoFrame(f screenFrame) (any, error) {
 	}}}}, nil
 }
 
-func (geminiLiveWire) functionCall(c typedFunctionCall) (any, error) {
+func (geminiLiveWire) functionCall(c skydivecore.FunctionCall) (any, error) {
 	if c.CallID == "" || c.Name == "" {
 		return nil, errors.New("function call requires call_id and name")
 	}
@@ -332,17 +261,14 @@ func (geminiLiveWire) functionCall(c typedFunctionCall) (any, error) {
 	}}}}, nil
 }
 
-func (geminiLiveWire) toolResult(r typedToolResult) ([]any, error) {
+func (w geminiLiveWire) toolResult(r skydivecore.ToolResult) ([]any, error) {
 	if r.CallID == "" {
 		return nil, errors.New("tool result requires call_id")
 	}
-	return []any{map[string]any{"toolResponse": map[string]any{"functionResponses": []any{map[string]any{
-		"id":       string(r.CallID),
-		"response": map[string]any{"output": clipRunes(r.Output, commentaryRunes)},
-	}}}}}, nil
+	return w.reply(string(r.CallID), r.Output, r.Final, ""), nil
 }
 
-func (geminiLiveWire) interrupt(i interruption) []any {
+func (geminiLiveWire) interrupt(i skydivecore.Interruption) []any {
 	frames := []any{map[string]any{"realtimeInput": map[string]any{"audioStreamEnd": true}}}
 	if i.Kind == skydivecore.InterruptHumanPreempt || i.Kind == skydivecore.InterruptEmergencyStop {
 		frames = append(frames, map[string]any{"clientContent": map[string]any{
@@ -365,17 +291,17 @@ func (geminiLiveWire) mode(m skydivecore.Mode) (any, error) {
 
 // ---- Fake dialect (end-to-end tests) ----
 
-func (fakeWire) skydiveCapabilities() skydiveCapabilities {
-	return skydiveCapabilities{Provider: skydiveProviderFake, Video: true, FunctionCalling: true,
+func (fakeWire) skydiveCapabilities() skydivecore.Capabilities {
+	return skydivecore.Capabilities{Provider: skydivecore.ProviderFake, Video: true, FunctionCalling: true,
 		ToolResult: true, Interruption: true, Mode: true}
 }
 
-func (fakeWire) videoCapabilities() videoWireCaps {
-	return videoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
-		Formats: []videoFormat{videoFormatJPEG, videoFormatPNG}}
+func (fakeWire) videoCapabilities() skydivecore.VideoWireCaps {
+	return skydivecore.VideoWireCaps{MaxWidth: 1920, MaxHeight: 1200, MaxBytes: 512 << 10, MaxFPS: 4,
+		Formats: []skydivecore.VideoFormat{skydivecore.VideoFormatJPEG, skydivecore.VideoFormatPNG}}
 }
 
-func (fakeWire) videoFrame(f screenFrame) (any, error) {
+func (fakeWire) videoFrame(f skydivecore.ScreenFrame) (any, error) {
 	if len(f.Data) == 0 || !f.Format.Valid() {
 		return nil, errors.New("invalid video frame")
 	}
@@ -383,16 +309,16 @@ func (fakeWire) videoFrame(f screenFrame) (any, error) {
 		"format": string(f.Format), "data": base64.StdEncoding.EncodeToString(f.Data)}, nil
 }
 
-func (fakeWire) functionCall(c typedFunctionCall) (any, error) {
+func (fakeWire) functionCall(c skydivecore.FunctionCall) (any, error) {
 	return map[string]any{"type": "fake.function_call", "call_id": string(c.CallID), "name": c.Name, "arguments": c.Arguments}, nil
 }
 
-func (fakeWire) toolResult(r typedToolResult) ([]any, error) {
+func (fakeWire) toolResult(r skydivecore.ToolResult) ([]any, error) {
 	return []any{map[string]any{"type": "fake.tool_result", "call_id": string(r.CallID), "name": r.Name,
 		"output": r.Output, "final": r.Final}}, nil
 }
 
-func (fakeWire) interrupt(i interruption) []any {
+func (fakeWire) interrupt(i skydivecore.Interruption) []any {
 	return []any{map[string]any{"type": "fake.interrupt", "kind": string(i.Kind), "reason": i.Reason}}
 }
 

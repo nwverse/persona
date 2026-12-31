@@ -48,7 +48,7 @@ func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Ses
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.Active()
 	}, func(ctx context.Context, m, id string) *proto.Session {
-		return taskapp.ProbeStoppedHistoryRow(ctx, m, id, s.call, s.machineFresh, s.tasks.turns.ProofEpoch, s.loadWork, s.queuedFor, func(m, id string) (proto.WorkState, bool, bool, bool) {
+		return taskapp.ProbeStoppedHistoryRow(ctx, m, id, s.call, s.machineFresh, s.tasks.turns.ProofEpoch, s.loadWork, s.relays.QueueCount, func(m, id string) (proto.WorkState, bool, bool, bool) {
 			e, ok := s.workEntry([2]string{m, id})
 			return e.Work, e.InteractionID != "", e.WakeAt != nil, ok
 		})
@@ -73,7 +73,7 @@ func (s *Service) taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone 
 }
 
 func (s *Service) taskAgentSettledIn(t Todo, agents []proto.Session, c proto.Session) bool {
-	return (s == nil || s.queuedFor(c.SessionID) == 0) && todobook.TaskAgentSettledIn(t, agents, c)
+	return (s == nil || s.relays.QueueCount(c.SessionID) == 0) && todobook.TaskAgentSettledIn(t, agents, c)
 }
 
 // taskAgentSettled: c's turn is over and nothing of it goes on: no question or card waits, no background work runs
@@ -201,7 +201,7 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 		return roundRefused
 	},
 		func(i int) (string, string) { return active[i].MachineID, active[i].SessionID },
-		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.queuedFor, func(c proto.Session) bool {
+		s.sessionsMutedWithCompleteness, s.readNodeSession, s.machineFresh, s.tasks.turns.ProofEpoch, s.relays.QueueCount, func(c proto.Session) bool {
 			return limitwait.LimitTakenUp(c, time.Now()) || models.TransientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		})
 	if check == nil {
