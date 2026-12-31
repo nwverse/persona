@@ -239,41 +239,30 @@ func (x *suggesting) overtaken() bool {
 }
 
 func (x *suggesting) check() error {
-	state, why := assist.CheckSuggestionState(x.in, x.it, x.from != nil, x.v.Hidden(x.cfg.Visibility),
+	err := assist.CheckSuggestionState(x.in, x.it, x.from != nil, x.v.Hidden(x.cfg.Visibility),
 		record.ReplyPolicyApplies(x.cfg.ReplyPolicy, x.it) || x.policy.AppliesTo(x.it))
-	switch state {
-	case assist.SuggestStateOK:
+	switch {
+	case err == nil:
 		return nil
-	case assist.SuggestStateReviewItemRequired:
-		return errSuggestion{"use the item and processing_turn from the Inbox review"}
-	case assist.SuggestStateTodoFromHandoff:
-		return errTodoFromHandoff
-	case assist.SuggestStateTaskLinkFromHandoff:
-		return errSuggestion{"task_link is only allowed in the item's own Inbox processing conversation"}
-	case assist.SuggestStateStaleTurn:
+	case errors.Is(err, assist.ErrSuggestionStaleTurn):
 		return errStaleInboxTurn
-	case assist.SuggestStateCannotReply:
-		return record.ErrCannotReply
-	case assist.SuggestStateFiled:
+	case errors.Is(err, assist.ErrSuggestionTodoFromHandoff):
+		return errTodoFromHandoff
+	case errors.Is(err, assist.ErrSuggestionFiled):
 		return errSuggestFiled
-	case assist.SuggestStateReportedFiled:
+	case errors.Is(err, assist.ErrSuggestionReportedFiled):
 		return errReportedFiled
-	case assist.SuggestStateIneligibleTaskLink:
-		return errSuggestion{"this inbox item is not eligible for task links"}
-	case assist.SuggestStateTierRefused:
-		return errSuggestion{why}
+	case errors.Is(err, record.ErrCannotReply):
+		return record.ErrCannotReply
+	default:
+		return errSuggestion{err.Error()}
 	}
-	return nil
 }
 
 // fits reports whether the item takes this kind of hand-in at all.
 func (x *suggesting) fits() error {
-	state, why := assist.CheckSuggestionFits(x.in, x.it, x.from != nil)
-	switch state {
-	case assist.SuggestStateIneligibleTaskLink:
-		return errSuggestion{"this inbox item is not eligible for task links"}
-	case assist.SuggestStateTierRefused:
-		return errSuggestion{why}
+	if err := assist.CheckSuggestionFits(x.in, x.it, x.from != nil); err != nil {
+		return errSuggestion{err.Error()}
 	}
 	return nil
 }
