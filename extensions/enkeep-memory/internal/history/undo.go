@@ -142,7 +142,12 @@ type UndoJournal struct {
 	SidecarDigests         []SidecarDigest `json:"sidecar_digests,omitempty"`
 	EventsBaseRecorded     bool            `json:"events_base_recorded,omitempty"`
 	EventsBaseOffset       int64           `json:"events_base_offset,omitempty"`
+	EventsBaseDigest       string          `json:"events_base_digest,omitempty"`
 	EventsFileMonth        string          `json:"events_file_month,omitempty"`
+	UndoEventsBaseRecorded bool            `json:"undo_events_base_recorded,omitempty"`
+	UndoEventsBaseOffset   int64           `json:"undo_events_base_offset,omitempty"`
+	UndoEventsBaseDigest   string          `json:"undo_events_base_digest,omitempty"`
+	UndoEventsFileMonth    string          `json:"undo_events_file_month,omitempty"`
 	EventsAppendedIDs      []string        `json:"events_appended_ids,omitempty"`
 	SealedFile             string          `json:"sealed_file,omitempty"`
 	CleanupPending         bool            `json:"cleanup_pending,omitempty"`
@@ -1053,7 +1058,7 @@ func CleanupOrphanSealedPayloads(hs *Store) error {
 
 // RecordUndoEventsBaseOffset persists the pre-append events.jsonl byte boundary
 // (with EventsBaseRecorded=true to distinguish legal 0-byte offsets from unset)
-// and active file month so retries handle empty files and month rotation cleanly.
+// and active file month/digest so retries handle empty files and rotation cleanly.
 func RecordUndoEventsBaseOffset(hs *Store, path string, j *UndoJournal, offset int64, fileMonth ...string) error {
 	if offset < 0 {
 		offset = 0
@@ -1063,6 +1068,23 @@ func RecordUndoEventsBaseOffset(hs *Store, path string, j *UndoJournal, offset i
 	if len(fileMonth) > 0 {
 		j.EventsFileMonth = strings.TrimSpace(fileMonth[0])
 	}
+	if len(fileMonth) > 1 {
+		j.EventsBaseDigest = strings.TrimSpace(fileMonth[1])
+	}
+	return UpdateUndoJournal(hs, path, j)
+}
+
+// RecordUndoPhaseEventsBase persists the independent Undo-phase events.jsonl
+// boundary (separate from Apply's EventsBaseOffset) so same-month size rotation
+// between Apply and Undo can never reuse Apply's stale offset (R6 R4-P0-27-tail).
+func RecordUndoPhaseEventsBase(hs *Store, path string, j *UndoJournal, offset int64, fileMonth, digest string) error {
+	if offset < 0 {
+		offset = 0
+	}
+	j.UndoEventsBaseRecorded = true
+	j.UndoEventsBaseOffset = offset
+	j.UndoEventsFileMonth = strings.TrimSpace(fileMonth)
+	j.UndoEventsBaseDigest = strings.TrimSpace(digest)
 	return UpdateUndoJournal(hs, path, j)
 }
 

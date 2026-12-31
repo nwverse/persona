@@ -1016,8 +1016,10 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 	if evSz, serr := st.EventsFileSize(); serr == nil {
 		evMonth, _ := st.EventsFileMonth()
+		evDig, _ := st.EventsBoundaryDigest(evSz)
 		journal.EventsBaseRecorded = true
 		journal.EventsBaseOffset = evSz
+		journal.EventsBaseDigest = evDig
 		journal.EventsFileMonth = evMonth
 	}
 	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
