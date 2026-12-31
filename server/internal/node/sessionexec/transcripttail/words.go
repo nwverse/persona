@@ -39,11 +39,11 @@ func LastWordsBefore(f *os.File, end int64) (string, bool) {
 			if len(line) == 0 {
 				continue
 			}
-			if bytes.Contains(line, []byte(`"type":"user"`)) && len(line) > 8<<10 && !notAPrompt(line) && !transcript.IsPureRequestMetaLine(line) {
+			if isSkippedLargeUserLineForWords(line) {
 				tm.ObserveSkippedUserSDK(line)
-				if !bytes.Contains(line, []byte(`"tool_result"`)) && !tm.Codex {
+				if !bytes.Contains(line, toolResultKey) && !tm.Codex {
 					tm.TurnOpen, tm.TurnClosed = true, false
-					tm.ClaudeTurnStarted(bytes.Contains(line, []byte(`<task-notification>`)))
+					tm.ClaudeTurnStarted(bytes.Contains(line, taskNotificationKey))
 				}
 				continue
 			}
@@ -61,7 +61,75 @@ func LastWordsBefore(f *os.File, end int64) (string, bool) {
 	return "", tm.TurnSucceeded()
 }
 
+// isSkippedLargeUserLineForWords matches Line's >8 KiB user skip condition without
+// OrcaPrompt (LastWordsBefore only inspects assistant text and turn close state).
+func isSkippedLargeUserLineForWords(line []byte) bool {
+	return bytes.Contains(line, userTypeCompact) && len(line) > 8<<10 &&
+		!notAPrompt(line) && !turnClosingUserLine(line) && !transcript.IsPureRequestMetaLine(line)
+}
+
 // notAPrompt: a user line that is not a message to the agent whatever its size: a compaction's summary or a meta line.
 func notAPrompt(line []byte) bool {
 	return bytes.Contains(line, []byte(`"isCompactSummary":true`)) || bytes.Contains(line, []byte(`"isMeta":true`))
+}
+
+var (
+	requestInterruptedKey       = []byte(`[Request interrupted by user`)
+	localCommandStdoutEscLower  = []byte(`\u003clocal-command-stdout`)
+	localCommandStdoutEscUpper  = []byte(`\u003Clocal-command-stdout`)
+	localCommandStderrEscLower  = []byte(`\u003clocal-command-stderr`)
+	localCommandStderrEscUpper  = []byte(`\u003Clocal-command-stderr`)
+	bashStdoutEscLower          = []byte(`\u003cbash-stdout`)
+	bashStdoutEscUpper          = []byte(`\u003Cbash-stdout`)
+	bashStderrEscLower          = []byte(`\u003cbash-stderr`)
+	bashStderrEscUpper          = []byte(`\u003Cbash-stderr`)
+	localCommandStdoutTagPrefix = []byte(`<local-command-stdout>`)
+	localCommandStderrTagPrefix = []byte(`<local-command-stderr>`)
+	bashStdoutTagPrefix         = []byte(`<bash-stdout>`)
+	bashStderrTagPrefix         = []byte(`<bash-stderr>`)
+)
+
+// hasLocalOutputMarker reports whether line contains any literal or JSON \u003c-escaped
+// local-command or bash stdout/stderr marker.
+func hasLocalOutputMarker(line []byte) bool {
+	return bytes.Contains(line, localCommandStdoutTagPrefix) ||
+		bytes.Contains(line, localCommandStderrTagPrefix) ||
+		bytes.Contains(line, bashStdoutTagPrefix) ||
+		bytes.Contains(line, bashStderrTagPrefix) ||
+		bytes.Contains(line, localCommandStdoutEscLower) ||
+		bytes.Contains(line, localCommandStdoutEscUpper) ||
+		bytes.Contains(line, localCommandStderrEscLower) ||
+		bytes.Contains(line, localCommandStderrEscUpper) ||
+		bytes.Contains(line, bashStdoutEscLower) ||
+		bytes.Contains(line, bashStdoutEscUpper) ||
+		bytes.Contains(line, bashStderrEscLower) ||
+		bytes.Contains(line, bashStderrEscUpper)
+}
+
+// hasLocalCommandOutputMarker reports whether line contains any literal or JSON \u003c-escaped
+// local-command stdout/stderr marker (used for system subtype:"local_command" lines).
+func hasLocalCommandOutputMarker(line []byte) bool {
+	return bytes.Contains(line, localCommandStdoutTagPrefix) ||
+		bytes.Contains(line, localCommandStderrTagPrefix) ||
+		bytes.Contains(line, localCommandStdoutEscLower) ||
+		bytes.Contains(line, localCommandStdoutEscUpper) ||
+		bytes.Contains(line, localCommandStderrEscLower) ||
+		bytes.Contains(line, localCommandStderrEscUpper)
+}
+
+// turnClosingUserLine reports whether a >8 KiB user line may close a Claude turn
+// in full transcript.ParseLine (via [Request interrupted by user...] -> endTurn or
+// <local-command-stdout/stderr> / <bash-stdout/stderr> -> endLocalTurn) and therefore
+// must not take the >8 KiB skip branch that blindly sets TurnOpen=true, TurnClosed=false.
+// Pure tool_result user lines stay on the fast path even if a tool's output quotes one
+// of these markers literally, while mixed content[] lines (e.g. tool_result + interrupt
+// or local-command/bash output text block) still fall through to full ParseLine.
+func turnClosingUserLine(line []byte) bool {
+	if !bytes.Contains(line, requestInterruptedKey) && !hasLocalOutputMarker(line) {
+		return false
+	}
+	if bytes.Contains(line, toolResultKey) && isPureToolResultUserLine(line) {
+		return false
+	}
+	return true
 }
