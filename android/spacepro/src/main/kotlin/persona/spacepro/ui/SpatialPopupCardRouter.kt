@@ -190,12 +190,13 @@ class SpatialPopupCardRouter(
             val interaction = pendingInteractions.firstOrNull { it.id == interactionId }
             // The hub broadcasts the interaction first and opens the alert lease with this event. A receipt sent for a
             // card that was already on screen arrived before the lease existed, so it is repeated here.
-            repeatReceiptIfShown(interactionId)
             if (interaction != null) {
-                val item = popupItemFromInteraction(interaction, nowMs)
-                    ?: return PopupDecision.Ignored("filtered_interaction")
-                return enqueue(item, nowMs, suppression)
+                // Route through onInteractionEvent so same-ID projection changes replace and filtered updates drop
+                // stale cards exactly like a live interaction event; a filtered update never repeats a receipt.
+                if (popupItemFromInteraction(interaction, nowMs) != null) repeatReceiptIfShown(interactionId)
+                return onInteractionEvent(interaction, nowMs, suppression)
             }
+            repeatReceiptIfShown(interactionId)
             val id = interactionId.takeIf { it.isNotEmpty() }
                 ?: event.id?.trim()?.takeIf { it.isNotEmpty() }
                 ?: deliveryId
