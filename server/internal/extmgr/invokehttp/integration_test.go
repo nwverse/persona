@@ -246,19 +246,20 @@ func installDir(t *testing.T, m *extmgr.Manager, dir string) {
 // window is a definite extension_not_called, and a later call is delivered.
 func waitInvokeDelivered(t *testing.T, m *extmgr.Manager, role, ext, path, body string) (int, map[string]any) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
+	timeout := time.After(20 * time.Second)
+	var code int
+	var out map[string]any
 	for {
-		code, out := asCaller(t, m, role, ext, "POST", path, body)
+		code, out = asCaller(t, m, role, ext, "POST", path, body)
 		if code == http.StatusOK {
 			return code, out
 		}
 		if code != http.StatusConflict || out["code"] != "extension_not_called" {
 			t.Fatalf("unexpected invoke while waiting for readiness: %d %v", code, out)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("invoke was not delivered after readiness wait: %d %v", code, out)
-		}
 		select {
+		case <-timeout:
+			t.Fatalf("invoke was not delivered after readiness wait: %d %v", code, out)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
@@ -581,16 +582,15 @@ func TestInvokeRefusedWhileRegistrantInitializingThenDelivered(t *testing.T) {
 	}
 
 	close(sender.releaseInit)
-	deadline := time.Now().Add(15 * time.Second)
+	timeout := time.After(15 * time.Second)
 	for {
 		code, out = asCaller(t, m, "extension", "point-owner", "POST", path, `{}`)
 		if code == http.StatusOK {
 			break
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after initialize: %d %v", code, out)
-		}
 		select {
+		case <-timeout:
+			t.Fatalf("after initialize: %d %v", code, out)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}
