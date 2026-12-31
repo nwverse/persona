@@ -40,7 +40,7 @@ import (
 type stateFile struct {
 	// persistMu orders each snapshot and Sessions mutation with its persist callback. Acquire it before mu and release
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
-	// their recoveryPersistMu / ultracodeState.persistMu before this lock (releasing n.mu after their own snapshots),
+	// their own lock (nodeassistant.Owner.RecordMark, ultracodeState.persistMu) before this one (releasing n.mu after their own snapshots),
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
 	persistMu             sync.Mutex
 	mu                    sync.Mutex
@@ -1093,8 +1093,8 @@ func (s *stateFile) recordRuntimeModelEffort(id, agent, reqModel, reqEffort, res
 }
 
 // recordDesktopStart records a new Claude Desktop chat's startup facts.
-func (s *stateFile) recordDesktopStart(id string, st desktop.DesktopNewState) {
-	s.put(id, sessionState{Launcher: st.Launcher(), Cwd: st.Cwd(), StartedAt: st.StartedAt(), DesktopImportPlan: st.ImportPlan(), PlanThen: st.PlanThen()})
+func (s *stateFile) recordDesktopStart(id, cwd string, at time.Time, importPlan bool, planThen string) {
+	s.put(id, sessionState{Launcher: claudeDesktopLauncher, Cwd: cwd, StartedAt: at, DesktopImportPlan: importPlan, PlanThen: planThen})
 }
 
 // confirmDesktopPlan applies a resume import-plan confirmation under the lock.
@@ -1592,7 +1592,7 @@ func (s *stateFile) modelSessions() map[string]nodeassistant.W122ModelSession {
 	out := make(map[string]nodeassistant.W122ModelSession, len(s.Sessions))
 	for id, v := range s.Sessions {
 		recovery := record.CloneDeep(v.ModelRecovery)
-		out[id] = nodeassistant.W122NewModelSession(true, v.Launcher, v.ModelFromRecovery, recovery)
+		out[id] = nodeassistant.W122NewModelSession(true, v.IsMain, v.FollowsSetting, v.Launcher, v.ModelFromRecovery, recovery)
 	}
 	return out
 }

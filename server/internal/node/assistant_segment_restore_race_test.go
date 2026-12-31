@@ -52,7 +52,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 	}
 	host.mu.Unlock()
 
-	// Start the first send so assistantSend holds n.execution().Writes().Take(sid) across the runtime RPC.
+	// Start the first send so admitAssistant holds n.execution().Writes().Take(sid) across the runtime RPC.
 	firstDone := make(chan error, 1)
 	go func() {
 		_, err := nodeCall(t, n, "session.send", map[string]any{"session_id": sid, "text": "first", "client_msg_id": "active-send-1", "segment_epoch": 2})
@@ -116,7 +116,7 @@ func TestSegmentRestoreActivePassesWhileSendAndLifeHeld(t *testing.T) {
 		secondDone <- err
 	}()
 	waitFor(t, "second send queued behind typing lock", func() bool {
-		_, ok := n.echoes.record(sid, "active-send-2")
+		_, ok := n.echoes.Record(sid, "active-send-2")
 		return ok
 	})
 

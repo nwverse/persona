@@ -56,7 +56,7 @@ func TestRequestedModelSurvivesStateReloadAndGatewayEcho(t *testing.T) {
 // A model picked in the app after the start (a switch typed into its Claude Code, a launcher switch's model) is the one
 // the session was last asked to run: the apps' model pill names it, not the start's and not a gateway's echo (#26534).
 func TestRequestedModelIsTheLatestPickInTheApp(t *testing.T) {
-	n := &Node{state: newState(), modes: map[string]sessionModes{}}
+	n := &Node{state: newState()}
 	n.state.put("agent", sessionState{Launcher: "gw", Model: "seed-ultrafast"})
 	row := proto.Session{SessionID: "agent", Model: "model_api/seed-serving-dev-test-20261128"}
 	n.decorateState(&row, true)
@@ -120,7 +120,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 		ProcFingerprint: "proc-gw",
 		Origin:          "lark_agent",
 	}
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "gw", "turn 1", nil, proto.ModeBypass, "", execLarge)
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "gw", text: "turn 1", mode: proto.ModeBypass}, execLarge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 	firstProc := f.proc(id)
 
 	// Follow-up message carrying the persisted model/fingerprint stays in the running process with zero restarts.
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "gw", "turn 2", nil, "", "", modelExecution{
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "gw", text: "turn 2"}, modelExecution{
 		Model:           "large-1m",
 		Effort:          "high",
 		UseEffort:       true,

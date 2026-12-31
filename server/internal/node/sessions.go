@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
@@ -383,11 +382,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	out = out[:j]
 	n.finishAgyRows(out, agyConversations, agyRuntimeIDs, now, pass)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
-	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
-		if out = desktop.FoldEarlier(out, folds.earlier, folds.before, n.alwaysListed()); len(out) == 0 {
-			n.foregroundStall.Observe(nil, now, nil)
-			return nil // as above
-		}
+	listing := n.offlineDesktop()
+	if out = listing.Fold(out, n.alwaysListed); len(out) == 0 {
+		n.foregroundStall.Observe(nil, now, nil)
+		return nil // as above
 	}
 	for i := range out {
 		s := &out[i]
@@ -402,14 +400,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 			runtimeextras.SettleDownstreamArchived(s)
 		}
 	}
-	parents, origins := n.offlineDesktop()
-	desktop.LinkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
+	listing.LinkSides(out)                             // the desktop app's side sessions under the sessions that started them (#5935)
 	nodekit.LinkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
 	linkHostChildren(out, agents)               // herdr's sub-agent terminals under the pane that started them
 	orcahost.LinkBotRuns(out, n.orcaBotHomes()) // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
-	placeClaudeDesktop(out, origins, n.home)    // and in their projects (#8521)
+	listing.Place(out, n.home, physicalRoot)    // and in their projects (#8521)
 	n.joinFolderSpaces(out, agents)             // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
@@ -459,7 +456,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		return
 	}
 	n.mu.Lock()
-	if n.driving[id] && s.Status == proto.StatusBlocked {
+	if n.settings.Driving(id) && s.Status == proto.StatusBlocked {
 		s.Status = proto.StatusIdle
 	}
 	n.mu.Unlock()
@@ -595,7 +592,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	}
 	pc, _ := n.ccPlugins.compaction(s.SessionID)
 	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, ccPluginCompactionTTL, func() { n.ccPlugins.endCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
-	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.processes.ShowMark(markRecords{n}, s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
 	n.decorateAssistantExitError(s)
 	if hasState && st.TaskExecution {
 		classifyTaskTurnFailure(s)
@@ -638,7 +635,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	}
 	n.modeRestartRow(s) // mode_restart.go
 	n.ultracodeRow(s, pass)
-	n.wakeEffortChange(s)
+	n.terminalEdits().WakeEffortChange(s)
 	n.assistantRewindCaps(s, st, pass)
 }
 

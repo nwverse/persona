@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -126,7 +125,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 		t.Fatal(err)
 	}
 	if watched {
-		n.watches[liveSession] = &watch{cancel: func() {}}
+		n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	}
 	return n, f, path, withLiveHub(t, n)
 }
@@ -299,7 +298,7 @@ func TestLiveReplyOnlyWhileWatched(t *testing.T) {
 	if got := ev.all(); len(got) != 0 {
 		t.Fatalf("an unwatched session was told: %q", got)
 	}
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	ev.wait(t, 1)
 	n.unwatch(liveSession)
@@ -474,7 +473,7 @@ func rewatch(n *Node) {
 		_, _ = f.Refresh()
 	}
 	n.mu.Lock()
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	n.mu.Unlock()
 	n.liveRecheck(liveSession)
 }
@@ -581,7 +580,7 @@ func TestLiveRepliesSetting(t *testing.T) {
 	}
 	hooks, live := filepath.Join(n.dir, "claude-hooks"), filepath.Join(n.dir, liveRepliesDir)
 	line := func() string {
-		return termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
+		return n.claudeCommandLine(claudeLaunch{Launcher: "claude", Hooks: hooks, Display: n.liveRepliesPlugin(hooks)}, "--session-id "+startID, shellQuote)
 	}
 	on := func(want bool, why string) {
 		t.Helper()
@@ -689,7 +688,7 @@ func TestLiveRepliesSettingQuickSwitchLeavesTheNewestResumeCommand(t *testing.T)
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	f.reset()
 
-	inFlight := n.resumes.Lock("w1:p2") // a report of the pane still waiting on herdr
+	inFlight := n.launches.Turn("w1:p2") // a report of the pane still waiting on herdr
 	for _, on := range []bool{false, true} {
 		if _, err := request(t, n, "node.configure", map[string]any{"claude_live_replies": on}); err != nil {
 			t.Fatal(err)

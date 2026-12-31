@@ -254,8 +254,8 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 		}
 	}
 	_, kept := n.keptStarts[pane]
-	return !n.driving[id] && v.Session(pane) == id && !kept && v.Wait(pane) == nil &&
-		n.terms[id] == nil && n.terms[panePrefix+pane] == nil
+	return !n.settings.Driving(id) && v.Session(pane) == id && !kept && v.Wait(pane) == nil &&
+		n.terms.Of(id) == nil && n.terms.Of(panePrefix+pane) == nil
 }
 
 // taskTerminalProcessesIdle treats unidentified processes sharing the terminal

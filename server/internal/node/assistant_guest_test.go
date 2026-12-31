@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"bufio"
 	"context"
 	"encoding/json"
@@ -106,7 +108,7 @@ func TestGuestConversationStarts(t *testing.T) {
 	}
 	t.Cleanup(spare.Stop)
 
-	id, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), "", cwd, "claude", "someone asks", nil, "", "")
+	id, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), assistantMessage{cwd: cwd, launcher: "claude", text: "someone asks"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +139,7 @@ func TestGuestConversationStarts(t *testing.T) {
 	}
 
 	// A later message naming another launcher still goes to it as it is.
-	if _, err := n.assistantSend(context.Background(), id, "", "codex", "more", nil, "", "", modelExecution{Fingerprint: "fp"}); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, launcher: "codex", text: "more"}, modelExecution{Fingerprint: "fp"}); err != nil {
 		t.Fatalf("a later message: %v", err)
 	}
 	if st, _ := n.state.get(id); st.Launcher != "claude" || st.Guest == nil {
@@ -150,7 +152,7 @@ func TestGuestRefusesOtherRuntimes(t *testing.T) {
 	fakeClaudeHome(t, "read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nsleep 30\n")
 	n := codexTestNode(t)
 	withFakeHub(t, n)
-	_, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), "", t.TempDir(), "codex", "hi", nil, "", "")
+	_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), assistantMessage{cwd: t.TempDir(), launcher: "codex", text: "hi"})
 	if !errors.Is(err, errGuestAgent) {
 		t.Fatalf("err = %v, want errGuestAgent", err)
 	}
@@ -180,7 +182,7 @@ func TestAssistantGuestStartDoesNotReadUnusedSourceSettings(t *testing.T) {
 	if _, err := os.Stat(profile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the guest's profile is not fresh: %v", err)
 	}
-	id, err := f.n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"larkbridge_docs"}, "", nil), "", t.TempDir(), "claude", "search", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"larkbridge_docs"}, "", nil), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "search"}, cliExec())
 	if err != nil {
 		t.Fatalf("an isolated guest was blocked by a settings file it never loads: %v", err)
 	}
@@ -324,7 +326,7 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 	tools := []string{"meeting_lines", "meeting_earlier"}
 	webOn := true
 	ctx := sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), tools, guestMeeting, &webOn), room)
-	id, err := n.assistantSend(ctx, "", cwd, "claude", "the meeting's header", nil, "", "")
+	id, err := n.admitAssistant(ctx, assistantMessage{cwd: cwd, launcher: "claude", text: "the meeting's header"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +361,7 @@ func TestMeetingRoomStartsUnderItsID(t *testing.T) {
 	roomNoWeb := "7d4a3c1e-1111-4222-8333-444455557777"
 	webOff := false
 	ctxNoWeb := sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), tools, guestMeeting, &webOff), roomNoWeb)
-	idNoWeb, err := n.assistantSend(ctxNoWeb, "", cwd, "claude", "the meeting's header", nil, "", "")
+	idNoWeb, err := n.admitAssistant(ctxNoWeb, assistantMessage{cwd: cwd, launcher: "claude", text: "the meeting's header"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,7 +495,7 @@ func TestExtensionGuestCarriesNoneOfTheOwnersSetup(t *testing.T) {
 	}
 	cwd, _ := out.(map[string]any)["cwd"].(string)
 	tools := []string{"lark_agent_reply"}
-	id, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), tools, "", nil), "", cwd, "claude", "someone asks", nil, "", "")
+	id, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), tools, "", nil), assistantMessage{cwd: cwd, launcher: "claude", text: "someone asks"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -519,7 +521,7 @@ func TestExtensionGuestCarriesNoneOfTheOwnersSetup(t *testing.T) {
 	}
 	assertGuestSettings(t, line, "assistant-guest-"+id+".json", cwd)
 
-	other, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "")
+	other, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -774,7 +776,7 @@ func TestMeetingRoomByItsDirectory(t *testing.T) {
 	n.dir = filepath.Join(n.home, ".persona")
 	dir = n.assistantDirOf(rel)
 	n.state.put(room, sessionState{Launcher: "claude", Cwd: dir})
-	if _, err := n.assistantSend(context.Background(), room, "", "", "a batch", nil, "", ""); !errors.Is(err, errRoomRecord) {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: room, text: "a batch"}); !errors.Is(err, errRoomRecord) {
 		t.Fatalf("a room without its tools resumed: %v", err)
 	}
 	if _, err := n.spawnClaude(room, dir, "claude", true, false); !errors.Is(err, errRoomRecord) {
@@ -801,16 +803,16 @@ func TestANewConversationsFirstMessageIDIsTiedOnceItStarted(t *testing.T) {
 		t.Fatalf("answer %v", out)
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
-	r, ok := n.echoes.record(id, "start-x")
+	r, ok := n.echoes.Record(id, "start-x")
 	if !ok || r.Text != text || r.AfterSeq != 0 || r.SentAt.Before(before) || r.SentAt.After(time.Now()) {
 		t.Fatalf("its first message is not expected under its id: %+v %v", r, ok)
 	}
 	line := []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: text, TS: time.Now()},
 		{ID: "u1#1", Seq: 1, Role: "user", Kind: proto.KindImage, TS: time.Now()}}
-	if found := n.echoes.match(id, echoInTranscript, line); len(found) != 1 || found[0].Line != "u1" {
+	if found := n.echoes.Match(id, transcriptindex.EchoInTranscript, line); len(found) != 1 || found[0].Line != "u1" {
 		t.Fatalf("its first line was not found: %+v", found)
 	}
-	for _, it := range n.echoes.tag(id, echoInTranscript, line) {
+	for _, it := range n.echoes.Tag(id, transcriptindex.EchoInTranscript, line) {
 		if it.ClientMsgID != "start-x" {
 			t.Fatalf("an item of its first line carries %q", it.ClientMsgID)
 		}
@@ -831,7 +833,7 @@ func TestNewSessionIDFirstMessageID(t *testing.T) {
 		t.Fatalf("answer %v: %v", out, err)
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
-	if r, ok := n.echoes.record(id, "followup-x"); !ok || r.Text != "Draft the email to the vendor." || r.AfterSeq != 0 {
+	if r, ok := n.echoes.Record(id, "followup-x"); !ok || r.Text != "Draft the email to the vendor." || r.AfterSeq != 0 {
 		t.Fatalf("its first message is not expected under its id: %+v %v", r, ok)
 	}
 	out, err = n.handle(context.Background(), "assistant.send", params)
@@ -839,8 +841,8 @@ func TestNewSessionIDFirstMessageID(t *testing.T) {
 		t.Fatalf("asked again: %v %v", out, err)
 	}
 	items := echoItems(t, userLine("first", time.Now(), "Draft the email to the vendor."))
-	n.echoes.match(id, echoInTranscript, items)
-	sameTags(t, n.echoes.tag(id, echoInTranscript, items), map[string]string{"first#0": "followup-x"})
+	n.echoes.Match(id, transcriptindex.EchoInTranscript, items)
+	sameTags(t, n.echoes.Tag(id, transcriptindex.EchoInTranscript, items), map[string]string{"first#0": "followup-x"})
 }
 
 // Regression test for local Claude Code enforcement gates with a 12-tool meeting room (above the 8-tool ordinary

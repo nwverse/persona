@@ -4,12 +4,16 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 func (in tuiPendingInput) orderTime() time.Time {
@@ -47,8 +51,14 @@ func nextInputOrder(path, launch string, sent time.Time) time.Time {
 func latestInputOrder(path string) time.Time {
 	var last time.Time
 	consider := func(in tuiPendingInput) {
-		if at := in.orderTime(); in.Status == "" && at.After(last) {
+		if at := in.orderTime(); (in.Status == "" || in.Status == tuiInputRead) && at.After(last) {
 			last = at
+		}
+		// Even a settled row can acquire a late read of a prior attempt.
+		for _, prior := range in.Earlier {
+			if at := prior.orderTime(); at.After(last) {
+				last = at
+			}
 		}
 	}
 	inputs, _ := readTUIInputs(path)
@@ -85,10 +95,11 @@ func heldInput(path string, line []byte) tuiPendingInput {
 // anew would give it a place behind the messages sent after it. A new attempt accepted meanwhile stays.
 func reacceptInput(path string, line []byte, held tuiPendingInput) error {
 	if held.ID == "" {
-		return AcceptInput(path, line)
-	}
-	if now, ok := readAccepted(path, held.ID); ok && !now.olderThan(held) {
-		return nil
+		var ok bool
+		if held, ok = ownedInput(line); !ok || path == "" {
+			return nil
+		}
+		held.Order = nextInputOrder(path, "", held.Sent)
 	}
 	raw, err := json.Marshal(held)
 	if err != nil {
@@ -97,7 +108,58 @@ func reacceptInput(path string, line []byte, held tuiPendingInput) error {
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
 		return err
 	}
-	return writeTUIInputFile(acceptedFile(path, held.ID), raw)
+	// A resend can arrive even while the temporary file is being synced.
+	// Publish only into an empty slot, without comparing either clock.
+	return publishInputFile(acceptedFile(path, held.ID), raw, func(tmp, name string) error {
+		if err := os.Link(tmp, name); !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if _, ok := readAccepted(path, held.ID); ok {
+			return nil
+		}
+		return repairAccepted(path, held.ID, tmp)
+	})
+}
+
+// A resend may have replaced the unreadable file since the first check.
+// Recheck under the same directory lock used by AcceptBridgeInput.
+func repairAccepted(path, id, tmp string) error {
+	unlock, err := managerconf.LockDir(acceptedDir(path))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, ok := readAccepted(path, id); ok {
+		return nil
+	}
+	name := acceptedFile(path, id)
+	if err := backupDamaged(name); err != nil {
+		// ReleaseOwner can remove the slot without this lock. A concurrent
+		// reaccept may already have filled it, so never overwrite it here.
+		if errors.Is(err, os.ErrNotExist) {
+			return os.Link(tmp, name)
+		}
+		return err
+	}
+	return os.Rename(tmp, name)
+}
+
+// Called with the accepted directory locked. A backup may already exist
+// from an interrupted repair or from a different damaged attempt.
+func backupDamaged(name string) error {
+	backup := name + ".damaged"
+	for i := 1; ; i++ {
+		err := os.Link(name, backup)
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if a, err := os.Lstat(name); err == nil {
+			if b, err := os.Lstat(backup); err == nil && os.SameFile(a, b) {
+				return nil
+			}
+		}
+		backup = name + ".damaged." + strconv.Itoa(i)
+	}
 }
 
 // Start with acceptance order. Reorder only the slots with hub times so

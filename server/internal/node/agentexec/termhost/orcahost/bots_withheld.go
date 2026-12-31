@@ -1,8 +1,12 @@
 package orcahost
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -30,17 +34,88 @@ func BlocksChats(blocked func(session, folder string) bool, worksIn func(session
 	}
 }
 
+// boundChats are the Orca sessions that the manager asking binds by hand (manager.json's bots.endpoints), as far as this node
+// knows them. said: the manager has just said them all (proto.OrcaBotRosterRequest). late: an older one has had its time to name
+// them.
+type boundChats struct {
+	chats      []proto.OrcaRef
+	said, late bool
+}
+
+// managerBinds learns which chats an older manager binds, which does not say so: it reads each of them by its id every minute.
+// What is learned is of the manager that asks now, and of no other. Its epoch alone does not tell it: a manager before v0.25.0
+// says none, and one that goes on with a database put back may say a lower one, or the last one's again.
+type managerBinds struct {
+	mu    sync.Mutex
+	epoch int64           // of the manager that asks; 0: it says none
+	says  bool            // it says what it binds with each roster
+	since time.Time       // its first call
+	named []proto.OrcaRef // the sessions it has asked for by their id
+}
+
+// olderManagerNames is how long an older manager gets to name the chats it binds: that minute, and as long again for what it
+// reads before them.
+const olderManagerNames = 2 * time.Minute
+
+// asked notes a call of the manager's, and answers what it binds. One whose connection is over notes nothing: a node lets go of a
+// connection before it serves the next (node.AttachWithTransport), so another manager may be asking by now.
+func (m *managerBinds) asked(ctx context.Context, epoch int64, method string, raw json.RawMessage, now time.Time) boundChats {
+	var req struct {
+		proto.OrcaBotRosterRequest
+		SessionID proto.OrcaRef `json:"session_id"`
+		BotID     proto.OrcaRef `json:"bot_id"`
+	}
+	_ = json.Unmarshal(raw, &req) // a call that cannot be read names nothing
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ctx.Err() != nil {
+		return boundChats{}
+	}
+	if says := req.Bound != nil; says || epoch != m.epoch || m.says && method == "agentbot.roster" {
+		m.epoch, m.says, m.since, m.named = epoch, says, time.Time{}, nil
+	}
+	if req.Bound != nil {
+		return boundChats{chats: req.Bound, said: true}
+	}
+	if req.SessionID != "" && req.BotID == "" && !slices.Contains(m.named, req.SessionID) { // beside a bot it is one this node named
+		m.named = append(m.named, req.SessionID)
+	}
+	if m.since.IsZero() {
+		m.since = now
+	}
+	return boundChats{chats: slices.Clone(m.named), late: now.Sub(m.since) >= olderManagerNames}
+}
+
+// tell is b as the manager is told of it: without is b without what is blocked. A Home Chat that is withheld is named to the
+// manager that binds it, which has named it first, so that it knows the bot for the one it lists already. While an older one
+// may still do that it is told nothing of the bot (ok false): it would list it once more.
+func (c boundChats) tell(b, without proto.OrcaBot) (told proto.OrcaBot, ok bool) {
+	switch {
+	case without.HomeSessionID == b.HomeSessionID:
+		return without, true
+	case slices.Contains(c.chats, b.HomeSessionID):
+		without.HomeSessionID = b.HomeSessionID
+		return without, true
+	}
+	return without, c.said || c.late
+}
+
 // withoutBlocked is answer, what method came to, without what blocked keeps out. sessions are the Orca chats this computer
-// lists, Orca session → Persona session.
-func (n *NodeBots) withoutBlocked(method string, raw json.RawMessage, answer any, sessions map[string]string, blocked BlocksChat) any {
+// lists, Orca session → Persona session, and bound those the manager binds.
+func (n *NodeBots) withoutBlocked(method string, raw json.RawMessage, answer any, sessions map[string]string, blocked BlocksChat, bound boundChats) any {
 	if blocked == nil {
 		return answer
 	}
 	switch got := answer.(type) {
 	case *proto.OrcaBotRoster:
-		for i, b := range got.Bots {
-			got.Bots[i] = agents.WithoutBlockedChats(b, n.roster.folder(b.BotID), func(session wireids.SessionID, folder string) bool { return blocked(session.String(), folder) })
+		bots := make([]proto.OrcaBot, 0, len(got.Bots))
+		for _, b := range got.Bots {
+			without := agents.WithoutBlockedChats(b, n.roster.folder(b.BotID), func(session wireids.SessionID, folder string) bool { return blocked(session.String(), folder) })
+			if told, ok := bound.tell(b, without); ok {
+				bots = append(bots, told)
+			}
 		}
+		got.Bots, got.Bound = bots, bound.said
 	case *proto.OrcaBotChats:
 		var req proto.OrcaBotChatRequest
 		_ = json.Unmarshal(raw, &req) // it has been answered
