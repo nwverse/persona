@@ -579,10 +579,9 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
     if not _has_merge_base(base_oid):
         # Deepen both ends in bounded steps using treeless fetches (commit metadata only; needed trees/blobs
         # are fetched on demand) before falling back to single-ref unshallow.
-        for deepen in (20, 100):
-            if head_oid:
-                _git_fetch(f"--deepen={deepen}", "origin", head_oid, git_filter="tree:0")
-            _git_fetch(f"--deepen={deepen}", "origin", _fetch_refspec(base), git_filter="tree:0")
+        for deepen in (50, 200):
+            refspecs = [r for r in dict.fromkeys([head_oid, _fetch_refspec(base)]) if r]
+            _git_fetch(f"--deepen={deepen}", "origin", *refspecs, git_filter="tree:0")
             if _has_merge_base(base_oid):
                 break
         if not _has_merge_base(base_oid):
@@ -595,7 +594,10 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
             _git_fetch(*extra, "origin", *refspecs, git_filter="tree:0")
 
     if full_range and _range_hits_shallow(base_oid):
-        for deepen in (10, 50, 200):
+        # For a shallow PR merge commit, `base..HEAD` can hit a shallow boundary on the second-parent chain
+        # when the PR branched >20 main commits back; deepen in larger single-round steps so one fetch
+        # usually closes the range instead of paying 2-3 sequential round trips.
+        for deepen in (64, 256):
             if head_oid:
                 _git_fetch(f"--deepen={deepen}", "origin", head_oid, git_filter="tree:0")
             if not _range_hits_shallow(base_oid):

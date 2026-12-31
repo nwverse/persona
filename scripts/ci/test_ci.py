@@ -523,11 +523,15 @@ class PullRequestBaseTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(wd_clone), "checkout", "-q", "origin/feat"], check=True)
             wd_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
             res = subprocess.run(
-                [sys.executable, str(Path(__file__).with_name("paths.py")), "--print-base", "--fetch-base"],
+                [sys.executable, str(Path(__file__).with_name("paths.py")), "--print-base", "--fetch-base", "--base", "origin/main"],
                 cwd=wd_clone, env=wd_env, capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip(), m1)
+            self.assertEqual(
+                subprocess.check_output(["git", "-C", str(wd_clone), "merge-base", "HEAD", "origin/main"], text=True).strip(),
+                m0,
+            )
             diff = subprocess.check_output(
                 ["git", "-C", str(wd_clone), "diff", "--name-only", f"{m1}...HEAD"], text=True
             ).splitlines()
@@ -678,17 +682,24 @@ class ManualWorkflowTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         required_job = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']['required']
         checkout = next(step for step in required_job['steps'] if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(checkout['with'], {'persist-credentials': 'false'},
-                         'the default depth fetches one commit instead of every branch')
+        self.assertEqual(checkout['with']['fetch-depth'], '1')
+        self.assertEqual(checkout['with']['filter'], 'tree:0')
+        self.assertEqual(checkout['with']['sparse-checkout-cone-mode'], 'false')
+        self.assertEqual(checkout['with']['persist-credentials'], 'false')
+        self.assertEqual(
+            checkout['with']['sparse-checkout'].splitlines(),
+            ['/scripts/ci/required.py'],
+        )
         tree = ast.parse((root / 'scripts/ci/required.py').read_text())
         imported = {alias.name for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
                     for alias in node.names}
-        self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow checkout has no history for git or subprocesses')
+        self.assertEqual(imported, {'json', 'os', 'sys'}, 'a shallow sparse checkout has no history or sibling files')
 
     def test_history_checkouts_fetch_file_contents_only_at_the_tip(self):
-        # Path selection uses a shallow depth-2 checkout + targeted base fetch; guards uses a shallow depth-20
-        # checkout + targeted base/range fetch (never pulling all 1,400+ remote branches or tags);
-        # scripts keeps its blobless full-history checkout (#12753).
+        # Path selection uses a shallow depth-2 treeless sparse checkout + targeted base fetch;
+        # guards uses a shallow depth-20 checkout + targeted base/range fetch;
+        # scripts shards use a shallow depth-20 blobless checkout + targeted origin/main merge-base fetch
+        # (never pulling all remote branches or tags).
         root = Path(__file__).resolve().parents[2]
         ci = yaml.load((root / '.github/workflows/ci.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
         scripts = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)['jobs']
@@ -713,7 +724,11 @@ class ManualWorkflowTests(unittest.TestCase):
 
         scripts_checkout = next(step for step in scripts['scripts']['steps'] if step.get('uses') == 'actions/checkout@v4')
         self.assertEqual(scripts_checkout['with'],
-                         {'fetch-depth': '0', 'filter': 'blob:none', 'persist-credentials': 'false'})
+                         {'fetch-depth': '20', 'filter': 'blob:none', 'persist-credentials': 'false'})
+        scripts_fetch_step = next(
+            step for step in scripts['scripts']['steps'] if step.get('name') == 'Fetch origin/main merge-base'
+        )
+        self.assertIn('scripts/ci/paths.py --print-base --fetch-base --base origin/main', scripts_fetch_step['run'])
 
     def test_ui_governance_always_checks_the_merge_with_read_only_access(self):
         path = Path(__file__).resolve().parents[2] / '.github/workflows/ui-governance.yml'
@@ -955,10 +970,17 @@ class ManualWorkflowTests(unittest.TestCase):
     def test_standalone_scripts_checkout_can_merge_base_origin_main(self):
         root = Path(__file__).resolve().parents[2]
         workflow = yaml.load((root / '.github/workflows/scripts-tests.yml').read_text(), Loader=yaml.BaseLoader)
-        checkout = next(step for step in workflow['jobs']['scripts']['steps']
-                        if step.get('uses') == 'actions/checkout@v4')
-        self.assertEqual(checkout.get('with', {}).get('fetch-depth'), '0',
-                         'standalone non-main dispatches need origin/main and shared history for git merge-base')
+        steps = workflow['jobs']['scripts']['steps']
+        checkout = next(step for step in steps if step.get('uses') == 'actions/checkout@v4')
+        self.assertEqual(checkout.get('with', {}),
+                         {'fetch-depth': '20', 'filter': 'blob:none', 'persist-credentials': 'false'},
+                         'scripts shards use bounded shallow blobless checkout instead of fetching every branch/tag')
+        fetch_step = next((step for step in steps if step.get('name') == 'Fetch origin/main merge-base'), None)
+        self.assertIsNotNone(fetch_step, 'standalone non-main dispatches must fetch origin/main and shared merge-base')
+        self.assertIn('scripts/ci/paths.py --print-base --fetch-base --base origin/main', fetch_step['run'])
+        self.assertLess(steps.index(checkout), steps.index(fetch_step))
+        check_step = next(step for step in steps if step.get('name') == 'Scripts and docs checks')
+        self.assertLess(steps.index(fetch_step), steps.index(check_step))
 
     def test_version_tag_publishes_a_release_after_the_image(self):
         root = Path(__file__).resolve().parents[2]
