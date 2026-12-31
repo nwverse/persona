@@ -7290,11 +7290,6 @@ function LazyChatEmptyState(props: { assistant?: boolean; personaName: string; c
 // right end the side panels' buttons (Background tasks, Team, Files), the terminal view, and ⋯. The state is said above the
 // composer (the running status bar) and in the sidebar, the git branch in the composer footer, the model is the composer's
 // pill, the permission mode the composer's picker; the rest is in ⋯ and Session info.
-const SPATIAL_READY_OBSERVER_OPTIONS: MutationObserverInit = {
-  attributes: true,
-  attributeFilter: ["data-spatial-ready"],
-};
-
 function useSpatialReady(enabled: boolean): boolean {
   const [spatialReady, setSpatialReady] = useState(
     () => enabled && typeof document !== "undefined" && document.documentElement.dataset.spatialReady === "true",
@@ -7309,7 +7304,7 @@ function useSpatialReady(enabled: boolean): boolean {
     sync();
     if (typeof MutationObserver === "undefined") return;
     const observer = new MutationObserver(sync);
-    observer.observe(rootEl, SPATIAL_READY_OBSERVER_OPTIONS);
+    observer.observe(rootEl, { attributes: true });
     return () => observer.disconnect();
   }, [enabled]);
   return spatialReady;
