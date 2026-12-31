@@ -209,7 +209,7 @@ func TestOtherCardsKeepTheirTurn(t *testing.T) {
 		ToolName: "todo_delete", Summary: "Delete a to-do", CreatedAt: now, ExpiresAt: now.Add(time.Minute)}
 	done := make(chan error, 1)
 	go func() {
-		_, err := e.s.ask(ctx, ix)
+		_, err := e.s.Ask(ctx, ix)
 		done <- err
 	}()
 	waitFor(t, "the card out", func() bool { return len(e.s.pendingQuestions()) == 1 })

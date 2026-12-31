@@ -98,7 +98,7 @@ func TestAskEscalateResumableCardStaysWithOwner(t *testing.T) {
 	answerOf(t, done)
 
 	s2 := newRestartedService(t, Options{Hub: e.f, Store: func() Store { return database }, Logf: testLogf(t), Devices: e.d})
-	s2.restoreInteractions(t.Context())
+	s2.RestoreInteractions(t.Context())
 	shown, ok := s2.pendingIx(ix.ID)
 	if !ok || shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason != "Owner choice" || shown.Delegate.Recommend != "Allow" {
 		t.Fatalf("restarted card lost the owner's handoff: %+v", shown)

@@ -211,7 +211,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		if allowKBContext && window > 0 {
 			filedSince = now.Add(-window)
 		}
-		turnDraftSeq, turnDraftSeqErr := s.approvalDurable().CurrentGlobalSeq(ctx)
+		turnDraftSeq, turnDraftSeqErr := s.Durable().CurrentGlobalSeq(ctx)
 		// Rebuilt from live state immediately before the outward call, including the carried-note cursor and policy scope
 		// captured in the prompt.
 		first, hidden := r.FirstMessage(ctx, ledger.NewReplyRules(jobCfg.ReplyPolicy, jobCfg.Visibility), turnDraftSeq, turnDraftSeqErr == nil, filedSince)

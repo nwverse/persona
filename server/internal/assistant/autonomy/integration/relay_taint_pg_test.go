@@ -141,7 +141,7 @@ func queuedOnNode(rows []relayRow) bool { return len(rows) == 1 && rows[0].Deliv
 
 // waitRelayStep waits for the drain a list update triggered to finish one real step: either a new send starts
 // (returns its record and true), or the durable head's look schedule moves past before (returns false). A saved
-// attempt placeholder is not that step: tryQueuedRelayText persists the new TriedAt before it calls the device, so
+// attempt placeholder is not that step: TryQueuedRelayText persists the new TriedAt before it calls the device, so
 // the row can change while the send record is not written yet. Only a row whose TriedAt is unchanged is a look
 // schedule advance; a TriedAt change means the send is in flight and the wait continues for its record. It never
 // waits on a wall-clock timeout to make progress; ctx bounds the test failure.
