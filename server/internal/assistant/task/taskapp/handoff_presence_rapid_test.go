@@ -42,7 +42,8 @@ func genHandoffRow(t *rapid.T) proto.Session {
 //   - never calls A unlisted while the node lists, or cannot rule out, any name the list knows the conversation by;
 //   - calls A unlisted when every row naming A is done on its cached words but held live as a runtime's and the node
 //     confirms every such name absent;
-//   - then hands the stop every one of those names (HeldNames), and otherwise answers as StopPresenceRowBy does.
+//   - hands the stop every one of those names (HeldNames) whatever it answers, listed or not;
+//   - and otherwise answers as StopPresenceRowBy does.
 func TestHandoffPresenceRowProperties(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		list := make([]proto.Session, rapid.IntRange(0, 4).Draw(t, "rows"))
@@ -62,6 +63,13 @@ func TestHandoffPresenceRowProperties(t *testing.T) {
 		handoff, hDone, hListed := StopPresenceRowBy(list, "A", AgentRowDone(testSwitchStopped, forHandoff))
 		_, cachedDone, _ := StopPresenceRowBy(list, "A", AgentRowDone(testSwitchStopped, false))
 		names := SessionNames(list, "A")
+		if forHandoff && len(names) > 1 || forHandoff && hListed {
+			for n := range names { // whatever the gate answers, the stop it hands over holds every name
+				if !slices.Contains(HeldNames("A", row), n) {
+					t.Fatalf("the stop does not hold %s: held %v, names %v (done=%v listed=%v)", n, HeldNames("A", row), names, done, listed)
+				}
+			}
+		}
 		if !forHandoff || !hListed || hDone || !cachedDone {
 			if len(asked) != 0 || done != hDone || listed != hListed || row.SessionID != handoff.SessionID {
 				t.Fatalf("outside the cached-runtime case: asked %v, got (%s %v %v), want (%s %v %v)", asked, row.SessionID, done, listed, handoff.SessionID, hDone, hListed)
@@ -195,3 +203,24 @@ func TestStopContinuedTaskAgentHandsAnUnlistedStopEveryName(t *testing.T) {
 		t.Fatalf("err %v, the stop holds %v, want A and P", err, HeldNames("A", target))
 	}
 }
+
+// TestHandoffPresenceRowProperties' minimized failure against the gate that carried every name only on its unlisted
+// answer: a live runtime row A, beside a cached row P that also names A, and a live plain row Q that names A and P. The gate answered
+// listed with row A alone, so the stop neither checked P and Q against another to-do's link nor fenced them.
+func TestHandoffPresenceRowHoldsEveryNameWhenListed(t *testing.T) {
+	live := proto.Session{SessionID: "A", SourceKind: proto.SourceRuntime, Status: proto.StatusWorking}
+	cached := proto.Session{SessionID: "P", Status: proto.StatusIdle, Archived: true}
+	cached.SetAliases([]string{"A"})
+	other := proto.Session{SessionID: "Q", Status: proto.StatusWorking} // a plain row: the first live row, A, is the one picked
+	other.SetAliases([]string{"A", "P"})
+	row, done, listed := HandoffPresenceRow([]proto.Session{live, cached, other}, "A", testSwitchStopped, true, func(string) bool {
+		t.Fatal("the node was asked although a row is live")
+		return false
+	})
+	if done || !listed || row.SessionID == "" || !slices.Equal(SortedNames(HeldNames("A", row)), []string{"A", "P", "Q"}) {
+		t.Fatalf("done=%v listed=%v row %s held %v, want listed holding A, P and Q", done, listed, row.SessionID, HeldNames("A", row))
+	}
+}
+
+// SortedNames is names sorted, for comparing held sets.
+func SortedNames(names []string) []string { return slices.Sorted(slices.Values(names)) }
