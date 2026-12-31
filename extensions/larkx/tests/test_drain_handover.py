@@ -124,12 +124,15 @@ class DrainProtocolTest(unittest.TestCase):
         self.assertTrue(short["committing"])
         self.assertIn("1", short["detail"])
 
-        # While draining, a new live /agent message is paused and not dispatched.
+        # While draining, a new live /agent message is persisted as pending and deferred
+        # (no handover thread starts, so it never blocks the active drain from finishing).
         m2 = _fresh_agent_msg("m_paused", position=2, text="/agent second")
         c._on_live(m2, generation=1)
-        self.assertFalse(c.store.claimed("agent:m_paused"))
+        self.assertTrue(c.store.claimed("agent:m_paused"))
+        self.assertEqual([r["id"] for r in c.store.pending_agent_handovers(ME, 0)], ["m_inflight", "m_paused"])
+        self.assertEqual(len(c._in_flight_handovers), 1)
 
-        # Drain with enough timeout waits until the in-flight handover finishes and clears its pending row.
+        # Drain with enough timeout waits only for m_inflight to finish; m_paused remains queued for resume/restart.
         result_holder = {}
 
         def run_drain():
@@ -146,17 +149,76 @@ class DrainProtocolTest(unittest.TestCase):
         self.assertTrue(res["drained"])
         self.assertTrue(res["safe_to_cutover"])
         self.assertFalse(res["committing"])
-        self.assertEqual(c.store.pending_agent_handovers(ME, 0), [])
+        self.assertEqual([r["id"] for r in c.store.pending_agent_handovers(ME, 0)], ["m_paused"])
 
-        # Resume re-enables new /agent triggers.
+        # Path B (cutover cancelled -> resume): resume replays m_paused once and re-enables new /agent triggers.
+        self.hub.got.clear()
         resumed = plugin.handle("drain", {"action": "resume"})
         self.assertTrue(resumed["resumed"])
+        self.assertTrue(self.hub.got.wait(2.0), "deferred message m_paused was not replayed on resume")
+        deadline = time.monotonic() + 2.0
+        while c.store.pending_agent_handovers(ME, 0) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(c.store.pending_agent_handovers(ME, 0), [])
+
+        # Calling resume again must not duplicate m_paused.
+        plugin.handle("drain", {"action": "resume"})
+        time.sleep(0.05)
+
         self.hub.got.clear()
         m3 = _fresh_agent_msg("m_after_resume", position=3, text="/agent third")
         c._on_live(m3, generation=1)
         self.assertTrue(self.hub.got.wait(2.0))
         ids = [p["message"]["id"] for p in self.hub.received]
-        self.assertEqual(ids, ["m_inflight", "m_after_resume"])
+        self.assertEqual(ids, ["m_inflight", "m_paused", "m_after_resume"])
+
+    def test_drain_live_message_persists_and_recovers_after_restart(self):
+        """Path A: a live /agent message arriving during drain does not block cutover, survives restart in larkx.db,
+        and is delivered exactly once by the new Connector instance."""
+        plugin1 = self._make_plugin()
+        c1 = plugin1.connector
+
+        drained = plugin1.handle("drain", {"action": "drain", "timeout_ms": 2000, "reason": "manager_shutdown"})
+        self.assertTrue(drained["drained"])
+        self.assertTrue(drained["safe_to_cutover"])
+
+        # Live /agent arrives during the drain window: written to messages + pending_agent_handovers, no handover starts.
+        m2 = _fresh_agent_msg("m_during_drain", position=2, text="/agent run during upgrade")
+        c1._on_live(m2, generation=1)
+        self.assertEqual(self.hub.received, [])
+        self.assertEqual([r["id"] for r in c1.store.pending_agent_handovers(ME, 0)], ["m_during_drain"])
+
+        # Drain status stays safe_to_cutover=True immediately because m2 did not enter _in_flight_handovers.
+        status = plugin1.handle("drain", {"action": "status"})
+        self.assertTrue(status["drained"])
+        self.assertTrue(status["safe_to_cutover"])
+        self.assertFalse(status["committing"])
+
+        # Old process exits cleanly (simulating upgrade cutover).
+        c1.close()
+
+        # New process starts against the same larkx.db and restores sign-in: m2 is automatically delivered once.
+        backend2 = Backend()
+        backend2.restore = lambda saved: {"id": ME, "name": "Owner"}
+        hub2 = ChannelHub()
+        hub2.saved = base64.b64encode(json.dumps({"token": "ok"}).encode()).decode()
+        store2 = Store(os.path.join(self.tmp.name, "larkx.db"))
+        self.addCleanup(store2.close)
+        c2 = Connector(backend2, store2, hub2)
+        self.addCleanup(c2.close)
+        c2.start()
+        self.assertTrue(hub2.got.wait(3.0), "message persisted during drain was not recovered after restart")
+        self.assertEqual([p["message"]["id"] for p in hub2.received], ["m_during_drain"])
+        self.assertEqual(hub2.received[0]["message"]["text"], "run during upgrade")
+        deadline = time.monotonic() + 2.0
+        while c2.store.pending_agent_handovers(ME, 0) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(c2.store.pending_agent_handovers(ME, 0), [])
+
+        # Re-ingesting the same message via catch-up or restarting again must not duplicate delivery.
+        c2._ingest_catch_up_message(m2, generation=c2._account_gen)
+        time.sleep(0.05)
+        self.assertEqual([p["message"]["id"] for p in hub2.received], ["m_during_drain"])
 
 
 class PendingHandoverRecoveryTest(unittest.TestCase):

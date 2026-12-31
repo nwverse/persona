@@ -1058,13 +1058,27 @@ class Connector:
         with self._drain_cond:
             return self._draining
 
-    def _begin_in_flight_handover(self, msg_id):
+    def _begin_in_flight_handover(self, msg_id, *, defer_if_draining=False):
+        """Atomically register an in-flight /agent handover or defer it if draining.
+
+        Returns (state, key) where state is:
+        - "started": key is registered in `_in_flight_handovers` and caller must call `_end_in_flight_handover(key)`.
+        - "deferred": connector is currently draining; `_deferred_pending_recovery` is set while holding `_drain_cond`
+          so a concurrent `drain(action="resume")` cannot miss the deferred row, and nothing is added to
+          `_in_flight_handovers` so the active drain can finish immediately.
+        - "rejected": connector is closed, draining without deferral, or this message id is already in flight.
+        """
         key = str(msg_id or "") or ("anon:%d" % time.monotonic_ns())
         with self._drain_cond:
-            if self._draining or self._closed or key in self._in_flight_handovers:
-                return ""
+            if self._draining:
+                if defer_if_draining:
+                    self._deferred_pending_recovery = True
+                    return "deferred", ""
+                return "rejected", ""
+            if self._closed or key in self._in_flight_handovers:
+                return "rejected", ""
             self._in_flight_handovers.add(key)
-            return key
+            return "started", key
 
     def _end_in_flight_handover(self, key):
         if not key:
@@ -1076,10 +1090,10 @@ class Connector:
 
     def _spawn_hand_over(self, m, request, *, trigger=None, custom_thread="", ack="", fields=None,
                          include_context=True, trusted_scope="", command_reply_in_thread=None,
-                         generation=None, account=None, pending_id=""):
-        key = self._begin_in_flight_handover(pending_id or m.get("id"))
-        if not key:
-            return False
+                         generation=None, account=None, pending_id="", defer_if_draining=False):
+        state, key = self._begin_in_flight_handover(pending_id or m.get("id"), defer_if_draining=defer_if_draining)
+        if state != "started":
+            return state
 
         def work():
             try:
@@ -1097,17 +1111,17 @@ class Connector:
         with self._worker_lock:
             if self._closed:
                 self._end_in_flight_handover(key)
-                return False
+                return "rejected"
             thread = threading.Thread(target=work, name="larkx-agent-handover", daemon=True)
             self._workers.add(thread)
             try:
                 thread.start()
-                return True
+                return "started"
             except Exception:
                 self._workers.discard(thread)
         self._end_in_flight_handover(key)
         self._log("starting /agent handover thread failed")
-        return False
+        return "rejected"
 
     def _recover_pending_agent_handovers(self, account, generation):
         """Replay still-fresh persisted /agent handovers that were interrupted by a prior restart."""
@@ -1142,7 +1156,7 @@ class Connector:
             if stored is not None and (stored.get("recalled") or stored.get("deleted")):
                 self.store.delete_pending_agent_handover(msg_id)
                 continue
-            if not self._spawn_hand_over(
+            outcome = self._spawn_hand_over(
                 m,
                 payload.get("request") or "",
                 trigger=payload.get("trigger") or None,
@@ -1155,11 +1169,10 @@ class Connector:
                 generation=generation,
                 account=account,
                 pending_id=msg_id,
-            ):
-                if self._is_draining():
-                    with self._drain_cond:
-                        self._deferred_pending_recovery = True
-                    return
+                defer_if_draining=True,
+            )
+            if outcome == "deferred":
+                return
 
     def _generation_active(self, generation, account=None):
         if generation is None and account is None:
@@ -2330,41 +2343,35 @@ class Connector:
             "trusted_scope": trusted_scope,
             "command_reply_in_thread": command_reply_in_thread,
         }
+        persisted_pending = False
         if pending_id:
             try:
                 self.store.save_pending_agent_handover(
                     pending_id, me, m.get("chat") or "", pending_payload, created_at,
                 )
+                persisted_pending = True
             except sqlite3.Error as error:
                 self._log("persisting pending /agent handover failed: %s" % type(error).__name__)
-        if self._is_draining():
-            with self._drain_cond:
-                self._deferred_pending_recovery = True
-            return True
-        if not self._spawn_hand_over(
+        outcome = self._spawn_hand_over(
             m, request, trigger=trigger, custom_thread=custom_thread, ack=ack,
             fields=fields, include_context=include_context, trusted_scope=trusted_scope,
             command_reply_in_thread=command_reply_in_thread,
             generation=generation, account=me, pending_id=pending_id,
-        ):
-            if self._is_draining():
-                with self._drain_cond:
-                    self._deferred_pending_recovery = True
-                return True
-            if pending_id:
-                try:
-                    self.store.delete_pending_agent_handover(pending_id)
-                except sqlite3.Error:
-                    pass
-            return False
-        return True
+            defer_if_draining=persisted_pending,
+        )
+        if outcome in ("started", "deferred"):
+            return True
+        if pending_id and persisted_pending:
+            try:
+                self.store.delete_pending_agent_handover(pending_id)
+            except sqlite3.Error:
+                pass
+        return False
 
     def _maybe_agent(self, m, prior_chat=None, generation=None, account=None):
         """Hands the user's own (or an authorized trusted sender's) fresh assistant command or mention to the hub,
         which puts it in the assistant's chat and answers through channel.send. Returns True when handled."""
         if not self._generation_active(generation, account):
-            return False
-        if self._is_draining():
             return False
         if account is None:
             with self._lock:
