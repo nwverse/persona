@@ -96,12 +96,11 @@ func newRelayIntegrationService(t *testing.T) (*assistant.Service, *relaySpyHub,
 
 func callNodeTool(t *testing.T, ctx context.Context, svc *assistant.Service, machine, session string, isAssistant bool, name string, args json.RawMessage) proto.ToolResult {
 	t.Helper()
-	raw, err := json.Marshal(map[string]any{
-		"session_id": session,
-		"assistant":  isAssistant,
-		"name":       name,
-		"args":       args,
-	})
+	call := map[string]any{"session_id": session, "assistant": isAssistant, "name": name, "args": args}
+	if isAssistant && name == "a2a_send" {
+		call["source_permission"] = proto.SourcePermission{At: time.Now().UTC(), Session: session, Generation: "test-caller", Class: "prompting", Digest: proto.SourceCallDigest(name, args)}
+	}
+	raw, err := json.Marshal(call)
 	if err != nil {
 		t.Fatal(err)
 	}
