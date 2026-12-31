@@ -6,13 +6,15 @@ import { activatePendingLink, auxClickLink, clickLink, prefetchLink } from "../.
 import { useResolvedLink } from "../../lib/use-link";
 import { Rule } from "./MorningParts";
 import { stateName } from "../../lib/state-labels";
+import { normalizeSpaceSupervisors } from "../../lib/space-supervisors";
+import type { SupervisorProjectionProgress } from "../../lib/supervisor-projection-wire";
 
 export default function SupervisorProgress() {
   return <SupervisorProgressView tree={useDirectionTree()} />;
 }
 
 export function SupervisorProgressView({ tree }: { tree: DirectionTree | null | undefined }) {
-  const spaces = tree?.space_supervisors ?? [];
+  const spaces = normalizeSpaceSupervisors(tree?.space_supervisors);
   // Older hubs and people with no assigned space supervisors keep their existing overview.
   if (!spaces.length) return null;
   const directions = leaderDirections(tree);
@@ -31,11 +33,24 @@ function Counts({ counts }: { counts: DirectionCounts }) {
   })}</span>;
 }
 
+function normalizeSpaceProgress(raw: unknown): SupervisorProjectionProgress | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const progress = raw as Partial<Record<keyof SupervisorProjectionProgress, unknown>>;
+  if (typeof progress.at !== "string") return undefined;
+  return {
+    at: progress.at,
+    ...(typeof progress.reached === "string" ? { reached: progress.reached } : {}),
+    ...(typeof progress.doing === "string" ? { doing: progress.doing } : {}),
+    ...(typeof progress.needs_you === "string" ? { needs_you: progress.needs_you } : {}),
+    ...(Array.isArray(progress.links) ? { links: progress.links.filter((link): link is string => typeof link === "string") } : {}),
+  };
+}
+
 function ProgressRow({ row, space }: { row: Direction; space?: SpaceSupervisor }) {
   const privateSpace = space?.private === true;
   const title = privateSpace ? t("supervisor-progress.private_space") : directionTitle(row);
   const to: Route = space ? { name: "track", slug: space.space_slug, fresh: true } : row.external && row.machine_id && row.session_id ? { name: "session", mid: row.machine_id, sid: row.session_id } : { name: "persona", sid: row.id };
-  const progress = privateSpace ? undefined : space?.progress;
+  const progress = privateSpace ? undefined : normalizeSpaceProgress(space?.progress);
   return (
     <article className="border-b border-line py-3" data-space-progress={privateSpace ? undefined : space?.space_slug}>
       <div className="flex flex-wrap items-center gap-2">

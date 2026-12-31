@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,7 +47,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 			f, launcher, execution, _ := externalAssistantFixture(t)
 			id := execution.External.SessionID
 			cwd := t.TempDir()
-			f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true})
+			recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true})
 			writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
 			hold, marker := "init-hold", "initializing"
 			if phase == "inventory" {
@@ -137,7 +138,7 @@ func TestExternalCancelInterruptsInventoryAndInitializeBeforeInput(t *testing.T)
 func TestExternalCancelColdCompactionInitialization(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id := execution.External.SessionID
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: t.TempDir(), IsMain: true, ConfigDir: t.TempDir()})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: t.TempDir(), IsMain: true, ConfigDir: t.TempDir()})
 	controlTranscript(t, f, id)
 	externalMergeModelReply(f, launcher, execution)
 	writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
@@ -188,9 +189,9 @@ func TestColdCompactionFailureDropsStartOfRefusedOnlyConversation(t *testing.T) 
 	id := execution.External.SessionID
 	cwd := t.TempDir()
 	started := time.Now().Add(-time.Hour).UTC()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true, StartedAt: started})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true, StartedAt: started})
 	path := writeTranscript(t, f.n.home, cwd, id, started, refusalTurnLines("one")...)
-	f.n.setPath(id, path)
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	externalMergeModelReply(f, launcher, execution)
 
 	// initialize is acknowledged only after the native process closed its stdin, so spawn returns to a deterministic
@@ -330,12 +331,12 @@ func TestExternalCancelCompletedStartupDoesNotOwnProcessLifetime(t *testing.T) {
 }
 
 // If an external launcher send's context cancels while joining mode sync (controlErr == nil, ctx.Err() != nil),
-// assistantSend must return before setting p.busy = true so an idle conversation is not stranded as working.
+// admitAssistant must return before setting p.busy = true so an idle conversation is not stranded as working.
 func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 	f, launcher, execution, _ := externalAssistantFixture(t)
 	id := execution.External.SessionID
 	cwd := t.TempDir()
-	f.n.state.put(id, sessionState{Launcher: launcher, Cwd: cwd, IsMain: true})
+	recordtest.Put(f.n.state, id, recordtest.Row{Launcher: launcher, Cwd: cwd, IsMain: true})
 	writeFile(t, filepath.Join(f.dir, "example-native"), externalCancelNative)
 
 	firstParams, _ := json.Marshal(externalMergeParams(launcher, execution, "warm existing process"))
@@ -350,7 +351,7 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 		return !p.Turning()
 	})
 
-	// Hold settingsMu so SyncSettings blocks without touching ctx, allowing assistantSend to pass its pre-join
+	// Hold settingsMu so SyncSettings blocks without touching ctx, allowing admitAssistant to pass its pre-join
 	// ctx.Err() check and block on <-modec before ctx is canceled.
 	release := p.HoldSettings()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -361,7 +362,7 @@ func TestExternalCancelAfterModeSyncDoesNotLeakBusy(t *testing.T) {
 		_, err := f.n.handle(ctx, "assistant.send", secondParams)
 		done <- err
 	}()
-	// Wait until assistantSend has entered the send critical section and reached <-modec.
+	// Wait until admitAssistant has entered the send critical section and reached <-modec.
 	time.Sleep(100 * time.Millisecond) // sleep-ok: let the goroutine block on modec before the test cancels it
 	cancel()
 	release()

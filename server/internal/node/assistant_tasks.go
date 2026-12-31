@@ -10,10 +10,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func init() {
@@ -23,7 +25,7 @@ func init() {
 type stoppedBackgroundTasksKey struct{}
 
 // withStoppedBackgroundTasks attaches the background task descriptions explicitly stopped by the owner
-// so assistantSend delivers the stopped-tasks notice into the agent's next message.
+// so admitAssistant delivers the stopped-tasks notice into the agent's next message.
 func withStoppedBackgroundTasks(ctx context.Context, tasks []string) context.Context {
 	if len(tasks) == 0 {
 		return ctx
@@ -41,15 +43,29 @@ func (n *Node) clearTasks(id string) {
 	n.mu.Lock()
 	process := n.processes.Session(id)
 	n.mu.Unlock()
-	n.state.setAssistantTasks(launchOf(process, id), nil)
+	n.state.SetAssistantTasks(launchOf(process, id), nil)
 }
 
 // launchOf is what conversation id's process p was started with; a nil p names nothing.
-func launchOf(p *nodeassistant.Process, id string) assistantLaunch {
+func launchOf(p *nodeassistant.Process, id string) recordwire.AssistantLaunch {
 	if p == nil {
-		return assistantLaunch{id: id}
+		return recordwire.AssistantLaunch{ID: wireids.SessionID(id)}
 	}
-	return assistantLaunch{id: id, cwd: p.StartedWith().Cwd, launcher: p.StartedWith().Launcher}
+	return recordwire.AssistantLaunch{ID: wireids.SessionID(id), Cwd: p.StartedWith().Cwd, Launcher: p.StartedWith().Launcher}
+}
+
+// commitAssistantTasks is the only way a process's list reaches its record: change applies once, on the connection p is
+// on (n while none is bound), under the lock that orders what that connection sends the hub.
+func (n *Node) commitAssistantTasks(p *nodeassistant.Process, change nodeassistant.TaskChange) {
+	for here := false; !here; {
+		o := ownerOf(p, n)
+		here = o.state.CommitProcessTasks(p.ID(), func(recorded bool) (launch recordwire.AssistantLaunch, tasks []string, save, applied bool) {
+			o.mu.Lock()
+			tasks, save, applied = o.seat().ChangeTasks(p, change, recorded, o.assistantState.recoveryClosed)
+			o.mu.Unlock()
+			return launchOf(p, p.ID()), tasks, save, applied
+		})
+	}
 }
 
 // requestTaskSync schedules one reader and coalesces triggers into a trailing
@@ -191,8 +207,10 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.Alive() {
-		if row, h, ok := n.runtimes.rowOf(id); ok && h != nil && h.agent() == agyAgent {
-			return n.stopAgyBackground(ctx, h, id, row)
+		if row, h, ok := n.runtimes.rowOf(id); ok && h != nil {
+			if cli, stops := n.cli(h.agent()).(backgroundStopper); stops {
+				return cli.stopBackground(ctx, h, id, row)
+			}
 		}
 		n.clearTasks(id)
 		n.notifySessionsSoon()
@@ -219,9 +237,15 @@ func (n *Node) assistantStopBackgroundTasks(ctx context.Context, id string) ([]s
 	return subagentlife.Names(i18n.From(ctx), stopped), nil
 }
 
-// stopAgyBackground ends the request background work holds open (#32474/#32423): agy stops those commands and the
+// backgroundStopper is a CLI whose runtime ends a conversation's background work and keeps the conversation.
+type backgroundStopper interface {
+	stopBackground(ctx context.Context, h *runtimeConn, id string, row proto.Session) ([]string, error)
+}
+
+// stopBackground ends the request background work holds open (#32474/#32423): agy stops those commands and the
 // runtime keeps its FIFO queue, admitting the head as a new turn. A live foreground turn or owner question is refused; only a background-held Working projection passes the turnfsm StopGate.
-func (n *Node) stopAgyBackground(ctx context.Context, h *runtimeConn, id string, row proto.Session) ([]string, error) {
+func (c agyCLI) stopBackground(ctx context.Context, h *runtimeConn, id string, row proto.Session) ([]string, error) {
+	n := c.n
 	if !steerrest.AgyStopAllow(row, n.runtimes.agyTurnActive(h, id)) {
 		return nil, refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_stop_background_busy"), map[string]any{"reason": assistantwire.BusyReasonTurn})
 	}
@@ -274,7 +298,7 @@ func (n *Node) runningSubagentSet(ids []string) map[string]bool {
 // observed (or is empty) is left to the ordinary active decision: the #13246 guard seeds task fields directly in
 // tests and must not trigger a probe or recycle.
 func (n *Node) categoriesIdleRecycleAllowed(ctx context.Context, p *nodeassistant.Process) bool {
-	if p.StartedWith().Agent != "claude" || !p.OnlyReportedTasks() || n.hasRunningSubagent(p.ID()) {
+	if !p.HostsSubagents() || !p.OnlyReportedTasks() || n.hasRunningSubagent(p.ID()) {
 		return false
 	}
 	return p.RefreshClaudeTasks(ctx) == 0 && !n.hasRunningSubagent(p.ID())

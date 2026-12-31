@@ -637,15 +637,15 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	if len(queued) > 0 && !managed && !result && msg.DecisionImageRefs == "" &&
 		!taskapp.RelayImageRefsPresent(queued, func(g superviseSignal) string { return g.DecisionImageAskKey }) &&
-		!slices.ContainsFunc(queued, func(g superviseSignal) bool {
-			return hasTodoDelivery(g) || g.TaskResultID != ""
-		}) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+		!slices.ContainsFunc(queued, func(g superviseSignal) bool { return hasTodoDelivery(g) || g.TaskResultID != "" }) &&
+		!slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
-		all := mergeSignals(queued, kept)
+		recheckCtx := supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(queued))
+		all := mergeSignals(supervisequeue.MarkQueued(queued, func(g *superviseSignal) { g.queuedCopy = true }), kept)
 		var allEntries []prompts.SuperviseEntry
 		replace := true
 		for i, g := range all {
-			if e, ok, retry := s.digestEntryRecheck(ctx, g, web, false); ok {
+			if e, ok, retry := s.digestEntryRecheck(recheckCtx, g, web, false); ok {
 				if g.Kind == sigAsk {
 					all[i].Cards = e.Asks
 				}
@@ -1736,11 +1736,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	e.Detail = agentdelivery.BoundDiagnosticExcerpt(e.Detail, "", "supervision detail", detailBudget)
 	if advice != "" {
 		e.Detail = agentdelivery.AppendCheckpointHandoffAdvice(e.Detail, &s.compactionCycles, last.MachineID, last.SessionID)
-	}
-	e.Said = agentdelivery.BoundDiagnosticExcerpt(e.Said, "", "agent report", agentdelivery.DefaultDiagnosticExcerptBytes)
-	e.DeliveryEvidence = agentdelivery.BoundDiagnosticExcerpt(e.DeliveryEvidence, "", "delivery evidence", 4000)
-	if e.Review != nil && e.Review.Findings != "" {
-		e.Review.Findings = agentdelivery.BoundDiagnosticExcerpt(e.Review.Findings, "", "review findings", 4000)
 	}
 	return e, true, false
 }

@@ -650,29 +650,28 @@ export function DirectionDetail({ id, manager: named, onToggleSidebar, backRoute
         runningTotalCount: 0,
       };
     }
-    const rawWorkingTasks = (scopedTreeNode.tasks ?? []).filter((task) => task.state === "working");
-    // Prefer tasks with an actively executing agent while preserving direction-tree order within each group.
-    const liveTasks = rawWorkingTasks.filter((task) => hasActiveTreeAgent(task.agents));
-    const quietWorkingTasks = rawWorkingTasks.filter((task) => !hasActiveTreeAgent(task.agents));
-    const workingTasks: DirectionSummaryRunningItem[] = [...liveTasks, ...quietWorkingTasks].map((task) => ({
-      id: task.id,
-      title: task.title,
-      state: task.state,
-      waitKind: task.wait_kind,
-      clickable: true,
-    }));
-    const workingSessions: DirectionSummaryRunningItem[] = (scopedTreeNode.sessions ?? [])
+    const workingTasks = (scopedTreeNode.tasks ?? [])
+      .filter((task) => task.state === "working")
+      .map((task) => ({
+        id: task.id,
+        title: task.title,
+        state: task.state,
+        waitKind: task.wait_kind,
+        clickable: true,
+        active: hasActiveTreeAgent(task.agents),
+      }));
+    const workingSessions = (scopedTreeNode.sessions ?? [])
       .filter((session) => session.state === "working")
       .map((session) => ({
         id: `${session.machine_id}/${session.session_id}`,
         title: session.title || session.session_id,
-        state: "working",
+        state: "working" as const,
         clickable: false,
+        active: !session.background_waiting,
       }));
-    const combined = [...workingTasks, ...workingSessions];
+    const combined = [...workingTasks, ...workingSessions].sort((a, b) => Number(b.active) - Number(a.active));
     return {
       runningStatus: "ready" as const,
-      // Strictly follow the hub direction tree's `running` flag; task state `working` alone does not mean active execution.
       runningActive: directionExecuting(scopedTreeNode),
       runningItems: combined.slice(0, 2),
       runningTotalCount: combined.length,

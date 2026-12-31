@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -179,7 +180,7 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 	t.Run("task execution offline exit classifies transient failure as user", func(t *testing.T) {
 		n := assistantNode(t)
 		id := "aaaaaaaa-2222-3333-4444-555555555555"
-		n.state.put(id, sessionState{Cwd: "/tmp/task", Launcher: "claude", TaskExecution: true})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: "/tmp/task", Launcher: "claude", TaskExecution: true})
 		p := testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id)}, agentexec.ProcessRun{Busy: true}, modelExecution{}, printedError("503 Service Unavailable"))
 		n.recordAssistantExitError(id, p, errors.New("exit status 1"))
 		s := proto.Session{SessionID: id, Status: proto.StatusOffline}
@@ -204,3 +205,25 @@ func TestAssistantUnexpectedExitErrorLifecycle(t *testing.T) {
 
 // The Antigravity pane classifier mirrors the Claude node classification: context overflow is a user error, while
 // a 503 stays transient.
+
+// Two processes of a conversation crashed, one after the other. What the first says late, which is read only now, is not
+// the conversation's any more: why the second one ended stays.
+func TestALateLineOfAnEarlierCrashKeepsTheLaterExitError(t *testing.T) {
+	n := assistantNode(t)
+	first, second := testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"}), testProc(agentexec.ProcessStart{ID: "conv", Agent: "claude"})
+	for _, p := range []*nodeassistant.Process{first, second} {
+		p.WatchedOn(nil, nil, false)
+		n.publishSession(p)
+		p.WaitedFor()
+		n.AssistantExited(p, nil)
+	}
+	n.exitErrors = map[string]assistantExitError{"conv": {text: "why the second ended"}}
+	n.readAssistant(first, strings.NewReader(`{"type":"result","subtype":"success"}`))
+	if got := n.exitErrors["conv"].text; got != "why the second ended" {
+		t.Fatalf("the exit error became %q", got)
+	}
+	n.readAssistant(second, strings.NewReader(`{"type":"result","subtype":"success"}`))
+	if got := n.exitErrors["conv"].text; got != "" {
+		t.Fatalf("the process's own turn went on, and its exit error stays: %q", got)
+	}
+}

@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -539,5 +542,64 @@ func TestInboxBuiltinSourcesAsBefore(t *testing.T) {
 	}
 	if _, status := inboxTriageOf(t, h); status.State != "ok" || status.Waiting != 0 {
 		t.Fatalf("triage %+v", status)
+	}
+}
+
+type admissionMemoryReader struct {
+	kbtoolstest.PoolReader
+	primary bool
+}
+
+func (r *admissionMemoryReader) MemorySceneConfigured() bool { return r.primary }
+
+func TestInboxAdmissionReadsMemoryOncePerRound(t *testing.T) {
+	model, client := newTriageModel(t, "ok", `{"tier":"fyi","summary":"example","reason":"example"}`)
+	h, _ := admitHub(t, client)
+	setPrivateVisibility(h)
+	r := &admissionMemoryReader{}
+	s := h.Service
+	s.setMemorySources(r)
+	for round, want := range []int{1, 1, 0} {
+		r.primary = round == 2
+		batch := s.inbox.BeginRound(false)
+		var items []*record.InboxItem
+		for _, feed := range []string{"one", "two", "synthetic-private", "three", "four", "five"} {
+			it := actionItem(fmt.Sprintf("lark:%s:%d", feed, round), time.Now())
+			it.Source, it.Lark.FeedID, it.TriagedAt, it.Context = "lark", feed, "", feed
+			items = append(items, it)
+			batch.Stage(it, "lark")
+		}
+		s.inbox.ReadSource("lark", "Synthetic Lark")
+		s.inbox.EndRound()
+		before, calls := r.Reads, len(model.asked())
+		s.admit(t.Context(), batch, s.inbox.inboxRefs(items))
+		if got := r.Reads - before; got != want {
+			t.Errorf("round %d: got %d pool reads, want %d", round, got, want)
+		}
+		asked := model.asked()[calls:]
+		if len(asked) != len(items)-1 || !items[2].VisibilityExcluded {
+			t.Fatalf("round %d: %d model calls, excluded=%t", round, len(asked), items[2].VisibilityExcluded)
+		}
+		for _, call := range asked {
+			if strings.Contains(call.User, "synthetic-private") {
+				t.Fatal("excluded item reached the model")
+			}
+		}
+	}
+}
+
+func TestInboxAdmissionWindowIncludesMemoryRead(t *testing.T) {
+	old := admitWindow
+	t.Cleanup(func() { admitWindow = old })
+	for _, window := range []time.Duration{50 * time.Millisecond, old} {
+		admitWindow = window
+		model, client := newTriageModel(t, "ok", `{"tier":"fyi","summary":"example","reason":"example"}`)
+		h, _ := admitHub(t, client, &inboxConnector{things: []connector.InboxThing{genericThing("thread", "a", "example")}})
+		r := &slowMemoryRead{}
+		h.Service.memoryExtension = r
+		collectAndAdmit(h)
+		if r.budget <= 0 || r.budget > min(window, memrecall.UnifiedRecallTurnOpenTimeout) || (len(model.asked()) > 0) != (window == old) {
+			t.Fatalf("window %v, read budget %v, calls %d", window, r.budget, len(model.asked()))
+		}
 	}
 }

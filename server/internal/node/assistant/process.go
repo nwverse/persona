@@ -52,6 +52,7 @@ type Process struct {
 	// reaped is set as soon as Wait returns, before the process group is swept and exited closes: the system may give
 	// its pid to another process from then on, so it no longer names this conversation (attributable).
 	reaped      atomic.Bool
+	outlived    atomic.Bool // Outlived
 	mcpStartup  mcpcatalog.ClaudeStartup
 	startNotice mcpcatalog.TurnNotice
 	// categories is the (PERSONA_CATEGORIES value, known) state its commands start with (categories_env.go): from the immutable
@@ -94,9 +95,9 @@ type Process struct {
 	interruptedAt   time.Time // latest result proving a turn was interrupted; matches the steer issued time (#33624)
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
-	finalMessage bool
-	lastActive   time.Time
-	parentTextAt time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
+	finalMessage        bool
+	lastActive          time.Time
+	parentTextAt        time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
 	partial             strings.Builder // text of the assistant message being generated
 	codexLiveItemID     string          // Codex agentMessage item id for live delta handoff
 	codexLivePhase      string          // Codex agentMessage phase ("commentary", "final_answer", or "")
@@ -435,7 +436,14 @@ func (p *Process) WaitStderr(within time.Duration) {
 // TakeGuestLaunch is true once: the pre-start launcher environment of a guest's process is given out one time.
 func (p *Process) TakeGuestLaunch() bool { return p.guestLaunchDone.CompareAndSwap(false, true) }
 
-func (p *Process) GuestLaunched() bool { return p.guestLaunchDone.Load() }
+// AwaitsGuestLauncher: p is a guest's that has not started yet and is still to be given that environment, by the launcher
+// it was started with. nil awaits none.
+func (p *Process) AwaitsGuestLauncher() (launcher string, awaits bool) {
+	if p == nil || !p.start.Guest || p.start.Agent != "claude" || !p.Attributable() || p.HasStarted() || p.guestLaunchDone.Load() {
+		return "", false
+	}
+	return p.start.Launcher, p.start.Launcher != "" && p.start.Launcher != "claude"
+}
 
 // ExitHandled: whoever watched p's exit told everyone.
 func (p *Process) ExitHandled() {
@@ -516,6 +524,10 @@ func (p *Process) Alive() bool {
 		return true
 	}
 }
+
+// Outlived: another process had p's conversation after p, though none may have it now. What p says late is not the
+// conversation's any more, and what it finds there is not p's.
+func (p *Process) Outlived() bool { return p.outlived.Load() }
 
 // Attributable: the process still runs as this conversation, so its pid may name it. Not once Wait has returned
 // (reaped), even while its group is still being swept and exited is still open.
@@ -655,9 +667,9 @@ func (p *Process) Row(recovering bool, settle time.Duration) agentexec.ProcessRo
 	return r
 }
 
-// BeginTurn makes p work on the input that goes in next. background marks the turn as automated/injected in the same
+// beginTurn makes p work on the input that goes in next. background marks the turn as automated/injected in the same
 // lock the turn starts under.
-func (p *Process) BeginTurn(clientID string, execution modelswitch.Execution, recovery *Recovery, fromRecovery, background bool) {
+func (p *Process) beginTurn(clientID string, execution modelswitch.Execution, recovery *Recovery, fromRecovery, background bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.lastTurnBackground = background
@@ -665,8 +677,8 @@ func (p *Process) BeginTurn(clientID string, execution modelswitch.Execution, re
 	p.Printed()
 }
 
-// BeginClaudeTurn is beginTurn for a Claude process; it says whether a turn ran already.
-func (p *Process) BeginClaudeTurn(clientID string, execution modelswitch.Execution, recovery *Recovery, fromRecovery bool) (wasBusy bool) {
+// beginClaudeTurn is beginTurn for a Claude process; it says whether a turn ran already.
+func (p *Process) beginClaudeTurn(clientID string, execution modelswitch.Execution, recovery *Recovery, fromRecovery bool) (wasBusy bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	wasBusy = p.beginTurnLocked(clientID, execution, recovery, fromRecovery)
@@ -677,8 +689,8 @@ func (p *Process) BeginClaudeTurn(clientID string, execution modelswitch.Executi
 	return wasBusy
 }
 
-// TurnNotDelivered: Codex did not take the input beginTurn was for, so p works only if a turn of its own runs.
-func (p *Process) TurnNotDelivered() {
+// turnNotDelivered: Codex did not take the input beginTurn was for, so p works only if a turn of its own runs.
+func (p *Process) turnNotDelivered() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.busy = p.cx.Turn() != ""
@@ -692,8 +704,8 @@ func (p *Process) TakenFor(origin string) {
 	p.from = origin
 }
 
-// RetireOnceSettled has p let go once it settled (roundSettled): a message went in on what p no longer should run on.
-func (p *Process) RetireOnceSettled() {
+// retireOnceSettled has p let go once it settled (roundSettled): a message went in on what p no longer should run on.
+func (p *Process) retireOnceSettled() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.retire = true
@@ -1020,7 +1032,7 @@ func (p *Process) Identity() agentexec.ProcessIdentity {
 // a message always carries nodeassistant.InterjectNote, whatever the background setting: without it the model went on
 // with its tool calls for minutes and never said a word to the user who asked what was going on (#4883). Called before
 // the message marks it busy. A model recovery's resend is not such a message, though it finds p busy: that busy is the
-// recovery's hold on the failed turn the resend continues, and assistantSend asks neither midTurn nor interjects for it (#10178).
+// recovery's hold on the failed turn the resend continues, and admitAssistant asks neither midTurn nor interjects for it (#10178).
 func (p *Process) MidTurn() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1036,11 +1048,38 @@ func (p *Process) Interjects() bool {
 	return Interjects(p.start.Agent, p.claudeVersion, p.busy, p.finalMessage)
 }
 
-// RewindState is the Claude Code version p reported and whether messages wait in its queue.
-func (p *Process) RewindState() (version string, queued bool) {
+// RewindState is the Claude Code version p reported and whether messages wait in its queue; ok is false for another CLI's.
+func (p *Process) RewindState() (version string, queued, ok bool) {
+	if p.start.Agent != "claude" {
+		return "", false, false
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.claudeVersion, len(p.queuedLocked()) > 0
+	return p.claudeVersion, len(p.queuedLocked()) > 0, true
+}
+
+// NativeCodex is p's connection to Codex's own app-server. nil for every other CLI: TRAE speaks the protocol too, but has
+// neither its queue nor its thread tools.
+func (p *Process) NativeCodex() *CodexConn {
+	if p == nil || p.start.Agent != "codex" {
+		return nil
+	}
+	return p.cx
+}
+
+// ProvesHooks: a hook that runs below p is Claude Code's own and the owner's conversation's. nil proves none.
+func (p *Process) ProvesHooks() bool {
+	return p != nil && p.start.Agent == "claude" && !p.start.Guest && p.Origin() != "inbox" && p.Attributable()
+}
+
+// RewindThread is the connection a rewind of p's thread goes over, and whether no turn runs and nothing waits; ok is false
+// for another CLI's process.
+func (p *Process) RewindThread() (c *CodexConn, idle, ok bool) {
+	if p.start.Agent != "codex" {
+		return nil, false, false
+	}
+	busy := p.WorkingOrQueued()
+	return p.cx, p.cx != nil && !busy && p.cx.Turn() == "", true
 }
 
 func (p *Process) WorkingOrQueued() bool {
@@ -1112,14 +1151,14 @@ func (p *Process) LastState() agentexec.LastState {
 		StopReason: p.stopReason, Unread: p.unreadErr, Stderr: append([]string(nil), p.stderrTail...)}
 }
 
-// UsageCheckedTo is how far p's transcript was checked for an impossible usage.
-func (p *Process) UsageCheckedTo() int64 {
+// usageCheckedTo is how far p's transcript was checked for an impossible usage.
+func (p *Process) usageCheckedTo() int64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.usageChecked
 }
 
-func (p *Process) UsageCheckedUpTo(end int64) {
+func (p *Process) usageCheckedUpTo(end int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.usageChecked = end

@@ -126,3 +126,10 @@ func (n *Node) setAgyBackgroundWait(s *proto.Session, conversation string, tasks
 		s.BackgroundStalledSince = proto.UnixTime32Of(quiet)
 	}
 }
+
+func latest(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
+}

@@ -71,7 +71,7 @@ func (n *Node) signedInResume(ctx context.Context, id, launcher, selected string
 				short(id), launcher, profile, n.assistantConfigPath(to), err)
 			return selected
 		}
-		n.setPath(id, filepath.Join(dst, id+".jsonl"))
+		n.localTranscripts.Paths().SetNow(id, filepath.Join(dst, id+".jsonl"))
 		n.logf("assistant %s: %s is signed out of %s: resumes in %s, where it is signed in (transcript copied)",
 			short(id), launcher, profile, n.assistantConfigPath(to))
 		return to
@@ -99,8 +99,8 @@ func (n *Node) isOtherShellLauncherProfile(ctx context.Context, id, launcher, se
 	profile := n.assistantConfigPath(selected)
 	recordedLauncher := ""
 	if n.state != nil && id != "" {
-		if st, ok := n.state.get(id); ok {
-			recordedLauncher = st.Launcher
+		if st, ok := n.state.Get(id); ok {
+			recordedLauncher = st.Launcher()
 		}
 	}
 	return nodekit.IsOtherShellLauncherProfile(

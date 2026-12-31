@@ -21,6 +21,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -127,9 +128,9 @@ func (e *rsEnv) view(t *testing.T) proto.Session {
 		t.Fatal(err)
 	}
 	e.n.mu.Lock()
-	if m, ok := e.n.metas[e.path]; ok {
+	if m, ok := e.n.transcriptMetaCache.Metas().Get(e.path); ok {
 		m.readAt = time.Time{}
-		e.n.metas[e.path] = m
+		e.n.transcriptMetaCache.Metas().Put(e.path, m)
 	}
 	e.n.mu.Unlock()
 	m := e.n.meta(e.path, st)
@@ -196,7 +197,7 @@ func TestRestoreModelClosesIdleSendsNothing(t *testing.T) {
 // No process running (it was let go already): nothing to close, the next start uses the configured model all the same.
 func TestRestoreModelWithoutProcess(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	res, err := e.n.restoreModel(context.Background(), rsID)
 	if err != nil {
 		t.Fatal(err)
@@ -468,7 +469,7 @@ func TestRestoreMarkLifetime(t *testing.T) {
 // A half-written line after the restore is looked at again once whole: a reply that ends there still counts.
 func TestRestoreMarkPartialLine(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	if _, err := e.n.restoreModel(context.Background(), rsID); err != nil {
 		t.Fatal(err)
 	}
@@ -537,7 +538,7 @@ func TestRestoreModelCancelledDuringReads(t *testing.T) {
 // compactIdle leaves a process a send, a restore or the user's compaction holds, and one no longer listed.
 func TestCompactIdleTakesTurns(t *testing.T) {
 	e := newRestoreEnv(t, rsUser)
-	e.n.state.put(rsID, sessionState{IsMain: true})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{IsMain: true})
 	p, c := rsProc(rsID)
 	e.setProc(p)
 	unlock := e.n.assistantExec().Life().Take(rsID)
@@ -560,7 +561,7 @@ func TestCompactIdleTakesTurns(t *testing.T) {
 // The session list carries the pending restore on the wire, and a list built again says the same.
 func TestModelRestoreOnTheWire(t *testing.T) {
 	e := newRestoreEnv(t, rsUser, rsRefusal, rsNotFound)
-	e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home)})
+	recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home)})
 	if _, err := e.n.restoreModel(context.Background(), rsID); err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +600,7 @@ func TestRestoreModelWhileScanPending(t *testing.T) {
 	blob := `{"type":"api-request-blob","content":"` + strings.Repeat("x", quickTail+1) + `"}`
 	e := newRestoreEnv(t, rsUser, rsRefusal, blob, rsNotFound)
 	e.n.mu.Lock()
-	e.n.bgScans[e.path] = &bgScan{pending: true} // the first read of a big transcript is running
+	e.n.transcriptMetaCache.Scans().Put(e.path, &bgScan{pending: true}) // the first read of a big transcript is running
 	e.n.mu.Unlock()
 	p, c := rsProc(rsID)
 	e.setProc(p)
@@ -639,8 +640,8 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newRestoreEnv(t, rsUser, rsReplyOld)
-			e.n.state.put(rsID, sessionState{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
-			e.n.putModelRecovery(rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
+			recordtest.Put(e.n.state, rsID, recordtest.Row{Cwd: identity.AssistantDir(e.n.home), IsMain: true})
+			e.n.processes.PutMark(markRecords{e.n}, rsID, &proto.ModelRecovery{From: "configured-model", To: "fallback-model", At: time.Now().UTC()})
 			var p *nodeassistant.Process
 			var counter *stopCounter
 			if tc.withProc {
@@ -665,9 +666,10 @@ func TestRestoreModelRefusesActiveRecovery(t *testing.T) {
 			if s := e.view(t); s.ModelRestore != nil {
 				t.Fatalf("unexpected ModelRestore during active recovery: %+v", s.ModelRestore)
 			}
-			e.n.mu.Lock()
 			e.n.recoveries().Drop(rsID)
-			e.n.mu.Unlock()
+			if p != nil {
+				p.ReleaseTurn() // the turn it was delivered to is over too
+			}
 			res, err := e.n.restoreModel(context.Background(), rsID)
 			if err != nil {
 				t.Fatalf("restoreModel after recovery cleared: %v", err)

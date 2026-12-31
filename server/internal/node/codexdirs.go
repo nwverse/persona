@@ -110,6 +110,9 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		r.retryBook.Forget(id)
 		delete(r.config.Joined, id)
 	}
+	if r.exits != nil {
+		r.exits.Prune(shouldRemove, serverIDs)
+	}
 	for sid, inst := range r.config.Joined {
 		if serverIDs[inst] {
 			delete(r.config.Joined, sid)
@@ -122,6 +125,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		homes = append(homes, src.home)
 		delete(r.threads, id)
 		delete(r.lastRows, id)
+		delete(r.lastPaneRows, id)
 		delete(r.liveRollouts, id)
 		delete(r.liveEndpoints, id)
 		delete(r.liveCanQuit, id)
@@ -148,6 +152,7 @@ func (n *Node) removeCodexHomesLocked(shouldRemove func(string) bool) ([]string,
 		}
 		homes = append(homes, c.spec.Home)
 		closed = append(closed, c)
+		c.queues.Retire()
 		delete(r.remotes, id)
 		r.retryBook.Forget(id)
 		delete(r.remoteDiags, c.spec.Endpoint)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +24,7 @@ func (n *Node) recordSegmentInput(sessionID, clientMsgID string) {
 	}
 	n.assistantExec().Segments().Record(sessionID, clientMsgID)
 	if n.state != nil {
-		n.state.rememberSegmentInput(sessionID, clientMsgID)
+		n.state.RememberSegmentInput(sessionID, clientMsgID)
 	}
 }
 
@@ -35,7 +36,7 @@ func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
 		return true
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(sessionID); ok && slices.Contains(st.SegmentInputs, clientMsgID) {
+		if st, ok := n.state.Get(sessionID); ok && slices.Contains(st.SegmentInputs(), clientMsgID) {
 			return true
 		}
 	}
@@ -43,14 +44,14 @@ func (n *Node) segmentInputAccepted(sessionID, clientMsgID string) bool {
 }
 
 // flushSegmentInputs folds receipts accepted before state.load completed into
-// loaded sessionState records so they are persisted via state.put.
+// loaded session records so they are persisted via state.put.
 func (n *Node) flushSegmentInputs() {
 	if n.state == nil {
 		return
 	}
 	pending := n.assistantExec().Segments().Snapshot()
 	for sid, ids := range pending {
-		n.state.mergeSegmentInputs(sid, ids)
+		n.state.MergeSegmentInputs(sid, ids)
 	}
 }
 
@@ -75,14 +76,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 		}
 		accepted := n.segmentInputAccepted(id, client)
 		if !accepted {
-			n.echoes.mu.Lock()
-			for _, r := range n.echoes.recs[id] {
-				if r.ClientMsgID == client && r.Accepted {
-					accepted = true
-					break
-				}
-			}
-			n.echoes.mu.Unlock()
+			accepted = n.echoes.AcceptedRecord(id, client)
 		}
 		return map[string]bool{"accepted": accepted}, nil
 	}
@@ -92,28 +86,24 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 		agent := ""
 		runtime := n.assistantRuntime(launcher)
 		if runtime == nil {
-			switch {
-			case launcher == "claude" || launcher == "codex":
+			if provider, known := n.managed.Launcher(launcher); n.ownSegments(launcher) {
 				agent = launcher
-			default:
-				if provider, known := n.managed.Launcher(launcher); known {
-					agent = provider.AgentType()
-				} else if !proto.IsExternalLauncher(launcher) {
-					agent = nodeassistant.W122SegmentShellAgent(w122SegmentDeps{n}, ctx, launcher)
-					if agent == agyAgent {
-						runtime = n.assistantRuntime(launcher)
-					}
-				} else {
-					var err error
-					agent, err = n.assistantAgent(ctx, launcher)
-					if err != nil {
-						return nil, err
-					}
+			} else if known {
+				agent = provider.AgentType()
+			} else if !proto.IsExternalLauncher(launcher) {
+				agent = n.segmentShellAgent(ctx, launcher)
+				if _, ok := n.cli(agent).(segmentRuntime); ok {
+					runtime = n.assistantRuntime(launcher) // the probe has found whose launcher it is
+				}
+			} else {
+				var err error
+				if agent, err = n.assistantAgent(ctx, launcher); err != nil {
+					return nil, err
 				}
 			}
 		}
 		engine := proto.AssistantExecutionIdentity(agent, "", "", launcher)
-		policy := agent == "claude" || agent == "codex"
+		policy := n.ownSegments(agent)
 		registered := policy
 		if h := runtime; h != nil {
 			registered = true
@@ -136,15 +126,17 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 			return nil, refusal("unknown_engine", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unknown_engine"), nil)
 		}
 		result := map[string]any{"engine": engine, "registered": registered, "supervision_policy": policy, "prepare": true}
-		if id, _ := p["resume_session"].(string); id != "" && agent == agyAgent && n.canResumeAgy(ctx, runtime, launcher, id) {
-			result["resume_session"] = id
+		if id, _ := p["resume_session"].(string); id != "" {
+			if r, ok := n.cli(agent).(segmentRuntime); ok && r.resumesSegment(ctx, runtime, launcher, id) {
+				result["resume_session"] = id
+			}
 		}
 		return result, nil
 	}
 	if operation == "" || len(operation) > 128 {
 		return nil, errors.New("invalid segment operation")
 	}
-	if err := n.state.loaded(ctx); err != nil {
+	if err := n.state.Loaded(ctx); err != nil {
 		return nil, err
 	}
 	if v, _ := p["visitor"].(bool); v {
@@ -152,7 +144,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	}
 	// A positive persisted receipt can reconcile a lost manager reply. Absence is
 	// deliberately unknown after a node restart: it never authorizes a second start.
-	if id, ok := n.state.bySegmentOperation(operation); ok {
+	if id, ok := n.state.BySegmentOperation(operation); ok {
 		return map[string]any{"session_id": id, "prepared": true}, nil
 	}
 	if method == "assistant.segment.receipt" {
@@ -185,19 +177,80 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	if json.Unmarshal(out, &reply) != nil || strings.TrimSpace(reply.SessionID) == "" {
 		return nil, errors.New("segment start returned no identity")
 	}
-	if !n.state.prepareSegment(reply.SessionID, operation) {
-		return nil, nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
+	if !n.state.PrepareSegment(reply.SessionID, operation) {
+		return nil, nodeassistant.W122SegmentMissingGeneration(ctx)
 	}
 	return map[string]any{"session_id": reply.SessionID, "prepared": true}, nil
+}
+
+// preparesSegments is a CLI the node prepares and retires segments of in processes of its own.
+type preparesSegments interface{ preparesSegments() }
+
+func (claudeCLI) preparesSegments() {}
+func (codexCLI) preparesSegments()  {}
+
+func (n *Node) ownSegments(agent string) bool {
+	_, ok := n.cli(agent).(preparesSegments)
+	return ok && agent != ""
+}
+
+// segmentShellAgent is what a launcher runs that is neither a runtime's, managed nor external. Unlike assistantAgent an
+// unrecognized name has none, so it is refused, while a Claude Code or Codex wrapper found in the shell or on PATH stays
+// one to switch to when a probe fails or names no agent.
+func (n *Node) segmentShellAgent(ctx context.Context, launcher string) string {
+	argv := func() bool { _, ok := n.codexArgv(launcher); return ok }
+	if argv() {
+		return "codex"
+	}
+	if detail, _ := n.launcherProbeCached(ctx, launcher); detail.Agent != "" {
+		return detail.Agent
+	}
+	if !n.knownLauncher(ctx, launcher) {
+		return ""
+	}
+	if argv() {
+		return "codex"
+	}
+	return n.agentKindOf(launcher, "")
+}
+
+// segmentRuntime is a CLI behind a runtime that knows more of a conversation than the row it lists.
+type segmentRuntime interface {
+	// resumesSegment asks the runtime to load session id without sending input.
+	resumesSegment(ctx context.Context, h *runtimeConn, launcher, id string) bool
+	// segmentWork is a turn or background work of conversation id that its row does not show.
+	segmentWork(h *runtimeConn, id string) (turn, background bool)
+	// segmentSettled says a conversation listed with status is at rest, and the status to tell.
+	segmentSettled(id, status string) (string, bool)
+}
+
+func (c agyCLI) resumesSegment(ctx context.Context, h *runtimeConn, launcher, id string) bool {
+	return c.n.canResumeAgy(ctx, h, launcher, id)
+}
+func (c agyCLI) segmentWork(h *runtimeConn, id string) (turn, background bool) {
+	return c.n.runtimes.agyTurnActive(h, id), c.n.agySwarmWorks(id)
+}
+
+// The Antigravity companion always marks live companion turns as working, and leaves finished turns unknown when summary
+// metadata is behind or an idle ACP worker was reaped. With no active companion work and no external terminal holding the
+// conversation, the session is at rest.
+func (c agyCLI) segmentSettled(id, status string) (string, bool) {
+	if status != proto.StatusUnknown && !steerrest.AtRest(status) {
+		return "", false
+	}
+	if _, _, held := c.n.agyOpenIn(id); held {
+		return "", false
+	}
+	if status == proto.StatusUnknown {
+		status = proto.StatusIdle
+	}
+	return status, true
 }
 
 // w122SegmentDeps adapts the node state store, execution directory and runtime
 // registry to the assistant subpackage segment ports.
 type w122SegmentDeps struct{ n *Node }
 
-func (d w122SegmentDeps) W122SegmentRefusal(code, message string) error {
-	return refusal(code, message, nil)
-}
 func (d w122SegmentDeps) W122SegmentsRetire(id string) (func(), bool) {
 	return d.n.assistantExec().Segments().Retire(id)
 }
@@ -250,25 +303,22 @@ func (d w122SegmentDeps) WithIdleProcess(id string, process *nodeassistant.Proce
 func (d w122SegmentDeps) W122RuntimeState(id string) nodeassistant.W122SegmentRuntimeState {
 	h, _, _ := d.n.runtimes.belongs(id)
 	if h == nil {
-		return nodeassistant.NewW122SegmentRuntimeState(false, false, false, proto.Session{}, false, false)
+		return nodeassistant.W122SegmentRuntimeState{}
 	}
 	row, listed := h.row(id)
-	return nodeassistant.NewW122SegmentRuntimeState(true, listed, h.agent() == agyAgent, row,
-		d.n.runtimes.agyTurnActive(h, id), d.n.agySwarmWorks(id))
+	turn, background, settled := false, false, func(_, status string) (string, bool) { return status, steerrest.AtRest(status) }
+	if r, ok := d.n.cli(h.agent()).(segmentRuntime); ok {
+		turn, background = r.segmentWork(h, id)
+		settled = r.segmentSettled
+	}
+	return nodeassistant.NewW122SegmentRuntimeState(row, turn, background, func() (string, bool) {
+		if !listed {
+			return "", false
+		}
+		return settled(id, row.Status)
+	})
 }
 func (d w122SegmentDeps) W122CancelRecovery(id string) { d.n.cancelAssistantRecovery(id) }
 func (d w122SegmentDeps) W122SendHeld(ctx context.Context, id string) {
 	go d.n.sendHeld(context.WithoutCancel(ctx), id)
-}
-func (d w122SegmentDeps) W122CodexArgv(launcher string) ([]string, bool) {
-	return d.n.codexArgv(launcher)
-}
-func (d w122SegmentDeps) W122LauncherProbe(ctx context.Context, launcher string) (proto.LauncherDetail, error) {
-	return d.n.launcherProbeCached(ctx, launcher)
-}
-func (d w122SegmentDeps) W122KnownLauncher(ctx context.Context, name string) bool {
-	return d.n.knownLauncher(ctx, name)
-}
-func (d w122SegmentDeps) W122AgentKind(name, given string) string {
-	return d.n.agentKindOf(name, given)
 }

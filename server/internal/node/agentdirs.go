@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"os"
@@ -13,11 +14,11 @@ import (
 
 // Blocked Agent folders (node.configure agent_dirs_blocked, nodeproto.AgentDirsBlocked, #10053): the Agent folder rules
 // set to Block. A session whose working folder matches is kept out of Persona on this computer, whatever runtime runs
-// it: it is in no list (sessions.go, sessions_offline.go), and nothing of it is sent (events, interaction cards,
-// notifications); a permission, question or plan it asks for gets no decision at once, so the agent asks in its own
-// interface. The assistant's own conversations and the sessions the hub keeps are never blocked. The rules set to Hide
-// are the manager's alone: the node is not told of them. The patterns and their shared directory matcher live in the
-// machineops ClaudeDirs owner; this file keeps the session-level exemptions and the on-disk fallback.
+// it: it is in no list (sessions.go, sessions_offline.go), and nothing of it is sent (events, interaction cards, notifications,
+// or with the Orca bot it is a chat of, orcahost/bots_withheld.go); a permission, question or plan it asks for gets no
+// decision at once, so the agent asks in its own interface. The assistant's own conversations and the sessions the hub keeps
+// are never blocked. The rules set to Hide are the manager's alone: the node is not told of them. The patterns and their
+// matcher live in the machineops ClaudeDirs owner; this file keeps the session-level exemptions and the on-disk fallback.
 
 // sessionBlocked: the session is kept out by a blocked Agent folder, with the exemptions the list makes (the assistant's
 // conversations, the sessions the hub keeps). cwd is the session's working folder as the caller knows it.
@@ -67,11 +68,14 @@ func (n *Node) sessionCwd(sid string) string {
 			return row.Cwd
 		}
 	}
-	if st, ok := n.state.get(sid); ok {
-		return st.Cwd
+	if st, ok := n.state.Get(sid); ok {
+		return st.Cwd()
 	}
 	return ""
 }
+
+// sessionFolder is sessionCwd, else what the session's transcript says.
+func (n *Node) sessionFolder(sid string) string { return cmp.Or(n.sessionCwd(sid), n.metaOf(sid).cwd) }
 
 // loadBlockedAgentDirs takes the last patterns the hub gave (~/.persona/agent-dirs-blocked.json): a hook, a runtime's
 // card or a replay of what standby kept that comes before the hub's node.configure is held to them. The file contents
@@ -132,7 +136,7 @@ func (h claudeDirHost) SessionConfigDirs() []string {
 	if h.n.state == nil {
 		return nil
 	}
-	return h.n.state.configDirs()
+	return h.n.state.ConfigDirs()
 }
 
 func (h claudeDirHost) ResolveDir(dir string, deadline time.Time) (string, error) {

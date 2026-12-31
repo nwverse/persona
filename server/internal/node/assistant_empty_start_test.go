@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,7 +45,7 @@ func TestAssistantEmptyStartWaitsForFirstMessage(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", text, nil, "default", "", cliExec())
+				id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: text, mode: "default"}, cliExec())
 				if err != nil || id == "" {
 					t.Fatalf("start: id=%q, error=%v", id, err)
 				}
@@ -64,11 +65,11 @@ func TestAssistantEmptyStartWaitsForFirstMessage(t *testing.T) {
 				if s := f.session(t, id); s.Status != proto.StatusIdle {
 					t.Fatalf("empty creation was listed as %q", s.Status)
 				}
-				if st, ok := f.n.state.get(id); !ok || !st.AwaitingFirstMessage {
+				if st, ok := recordtest.Get(f.n.state, id); !ok || !st.AwaitingFirstMessage {
 					t.Fatal("empty creation lost its pending first message")
 				}
 				const message = "The first real message"
-				got, err := f.n.assistantSend(context.Background(), id, cwd, "claude", message, nil, "plan", "", cliExec())
+				got, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: message, mode: "plan"}, cliExec())
 				if err != nil || got != id {
 					t.Fatalf("first message: id=%q, error=%v", got, err)
 				}
@@ -86,7 +87,7 @@ func TestAssistantEmptyStartWaitsForFirstMessage(t *testing.T) {
 				if snapshots.Load() != 1 {
 					t.Fatalf("read %d snapshots for one message", snapshots.Load())
 				}
-				if st, _ := f.n.state.get(id); st.AwaitingFirstMessage {
+				if st, _ := recordtest.Get(f.n.state, id); st.AwaitingFirstMessage {
 					t.Fatal("delivered message left the conversation waiting for its first input")
 				}
 			})
@@ -97,7 +98,7 @@ func TestAssistantEmptyStartWaitsForFirstMessage(t *testing.T) {
 func TestAssistantImageOnlyStartStillSends(t *testing.T) {
 	f := cliTest(t)
 	images := []proto.Image{{Mime: "image/png", Data: "aW1hZ2U="}}
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "", images, "default", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", images: images, mode: "default"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +125,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 		t.Fatalf("empty start: %s, error=%v", raw, err)
 	}
 	id := created.SessionID
-	previous, _ := f.n.state.get(id)
+	previous, _ := recordtest.Get(f.n.state, id)
 	wire, err := json.Marshal(previous)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +138,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var restored sessionState
+	var restored recordtest.Row
 	if err := json.Unmarshal(wire, &restored); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +149,7 @@ func TestAssistantEmptyStartSurvivesNodeRestart(t *testing.T) {
 	// The restarted node is the same computer's: the same home and state directory, so it still owns the assistant's.
 	next.home, next.dir = f.n.home, f.n.dir
 	withFakeHub(t, next)
-	next.state.merge(map[string]sessionState{id: restored})
+	recordtest.Load(next.state, map[string]recordtest.Row{id: restored})
 	t.Cleanup(func() {
 		if p := next.takeAssistant(id); p != nil {
 			stopAndWait([]*nodeassistant.Process{p})
@@ -190,7 +191,7 @@ func TestAssistantEmptyCodexStartWaitsForFirstMessage(t *testing.T) {
 	fh.mu.Lock()
 	fh.onContext = func(context.Context) { snapshots.Add(1) }
 	fh.mu.Unlock()
-	id, err := n.assistantSend(context.Background(), "", cwd, launcher, "", nil, "", "")
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: launcher})
 	if err != nil || id != testThread {
 		t.Fatalf("start: id=%q, error=%v", id, err)
 	}
@@ -200,11 +201,11 @@ func TestAssistantEmptyCodexStartWaitsForFirstMessage(t *testing.T) {
 	if snapshots.Load() != 0 {
 		t.Fatal("empty creation read a snapshot")
 	}
-	if st, _ := n.state.get(id); !st.AwaitingFirstMessage {
+	if st, _ := recordtest.Get(n.state, id); !st.AwaitingFirstMessage {
 		t.Fatal("empty Codex creation lost its pending first message")
 	}
 	const message = "The first real message"
-	if _, err := n.assistantSend(context.Background(), id, cwd, launcher, message, nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: launcher, text: message}); err != nil {
 		t.Fatal(err)
 	}
 	turns := f.sent("turn/start")
@@ -220,7 +221,7 @@ func TestAssistantEmptyCodexStartWaitsForFirstMessage(t *testing.T) {
 	if len(turn.Input) != 2 || !strings.Contains(turn.Input[0].Text, "<persona-context>") || turn.Input[1].Text != message {
 		t.Fatalf("first Codex turn lost context or words: %+v", turn.Input)
 	}
-	if st, _ := n.state.get(id); st.AwaitingFirstMessage {
+	if st, _ := recordtest.Get(n.state, id); st.AwaitingFirstMessage {
 		t.Fatal("delivered Codex message left the conversation waiting for its first input")
 	}
 }
@@ -263,17 +264,17 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			if len(host.got("session.start")) != 1 || len(host.got("session.send")) != 0 {
 				t.Fatal("empty runtime creation sent a model message")
 			}
-			if st, _ := n.state.get(id); !st.AwaitingFirstMessage {
+			if st, _ := recordtest.Get(n.state, id); !st.AwaitingFirstMessage {
 				t.Fatal("empty runtime creation lost its pending instructions")
 			}
 			if restart {
 				// A new node loads the serialized record from the hub, with no in-memory context.
-				previous, _ := n.state.get(id)
+				previous, _ := recordtest.Get(n.state, id)
 				wire, err := json.Marshal(previous)
 				if err != nil {
 					t.Fatal(err)
 				}
-				var restored sessionState
+				var restored recordtest.Row
 				var stored db.NodeSession
 				if err := json.Unmarshal(wire, &stored); err != nil {
 					t.Fatal(err)
@@ -287,7 +288,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 				}
 				next, nextHub := runtimeNode(t)
 				next.home, next.dir = n.home, n.dir // the same computer: the same home and data directory
-				next.state.merge(map[string]sessionState{id: restored})
+				recordtest.Load(next.state, map[string]recordtest.Row{id: restored})
 				assistantHub(nextHub)
 				n, host = next, dialRuntime(t, next, assistantRuntimeHello())
 			}
@@ -305,7 +306,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 			if _, err := nodeCall(t, n, "assistant.send", message); err == nil {
 				t.Fatal("the runtime's refusal was ignored")
 			}
-			if st, _ := n.state.get(id); !st.AwaitingFirstMessage {
+			if st, _ := recordtest.Get(n.state, id); !st.AwaitingFirstMessage {
 				t.Fatal("a refused first message consumed the runtime instructions")
 			}
 			if _, err := nodeCall(t, n, "assistant.send", message); err != nil {
@@ -323,7 +324,7 @@ func TestAssistantEmptyRuntimeStartWaitsForFirstMessage(t *testing.T) {
 				!strings.Contains(sent.Context, remainder) {
 				t.Fatalf("first runtime message lost instructions or words: %+v", sent)
 			}
-			if st, _ := n.state.get(id); st.AwaitingFirstMessage {
+			if st, _ := recordtest.Get(n.state, id); st.AwaitingFirstMessage {
 				t.Fatal("delivered runtime message kept its pending instructions")
 			}
 			message["text"] = "The next message"

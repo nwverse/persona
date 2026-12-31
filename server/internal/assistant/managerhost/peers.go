@@ -60,7 +60,10 @@ type Peers struct {
 	report     func(error)
 	runDevices func(context.Context) error
 	agentDirs  func(ctx context.Context, machine string) ([]proto.HiddenAgentDir, string, error)
-	startGate  <-chan struct{}
+	blocks     agents.BlocksSession
+	// blocksFolder is the same of a folder alone (agents.BlocksFolder).
+	blocksFolder agents.BlocksFolder
+	startGate    <-chan struct{}
 }
 
 // SetStartGate delays launching devices and extension hosts until ready closes (Stage-B post-Confirm).
@@ -78,7 +81,7 @@ type generation struct {
 func New(opts devices.Options, report func(error)) (*Peers, *devices.Devices) {
 	peers := &Peers{report: report}
 	fleet := devices.New(peers.devices(opts))
-	peers.runDevices, peers.agentDirs = fleet.Run, fleet.HiddenAgentDirs
+	peers.runDevices, peers.agentDirs, peers.blocks, peers.blocksFolder = fleet.Run, fleet.HiddenAgentDirs, fleet.BlocksAgentSession, fleet.BlocksAgentFolder
 	return peers, fleet
 }
 
@@ -88,7 +91,7 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket = assistant.ServeSocket
+	opts.AssistantSocket, opts.BlocksAgentSession, opts.BlocksAgentFolder = assistant.ServeSocket, peers.blocks, peers.blocksFolder
 	if policy, ok := assistant.(titlePolicy); ok {
 		opts.KeepsChatTitle = keepsChatTitle(policy, peers.agentDirs)
 	}
@@ -163,9 +166,9 @@ type titlePolicy interface {
 // titleRulesWait bounds the read of a computer's folder rules, which is from memory but for the first one.
 const titleRulesWait = 2 * time.Second
 
-// keepsChatTitle is policy for the chats of the bots, which run in the bot's home folder (agents.KeepsChatTitle): a title is
-// kept back also where the policy cannot tell. It goes by the folder rules as they were read last, so they are read first;
-// while that fails it cannot tell.
+// keepsChatTitle is policy for the chats of the bots (agents.KeepsChatTitle): a title is kept back also where the policy
+// cannot tell. A chat that a list has is judged as its card is, by what the list says of it; folder is for one no list has. It
+// goes by the folder rules as they were read last, so they are read first; while that fails it cannot tell.
 func keepsChatTitle(policy titlePolicy, rules func(ctx context.Context, machine string) ([]proto.HiddenAgentDir, string, error)) agents.KeepsChatTitle {
 	return func(machine, session, folder string) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), titleRulesWait)
@@ -173,7 +176,10 @@ func keepsChatTitle(policy titlePolicy, rules func(ctx context.Context, machine 
 		if _, _, err := rules(ctx, machine); err != nil {
 			return true
 		}
-		_, _, known, kept := policy.TitlePolicy(machine, session, folder)
+		_, listed, known, kept := policy.TitlePolicy(machine, session, "")
+		if !listed {
+			_, _, known, kept = policy.TitlePolicy(machine, session, folder)
+		}
 		return kept || !known
 	}
 }

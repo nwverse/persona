@@ -6,6 +6,7 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 )
 
 // A resident node keeps headless conversations across a hub restart/reconnect (docs/operations/hub-restart.md "Chats
@@ -92,13 +93,15 @@ func (n *Node) takeOverAssistants() (taken []*nodeassistant.Process) {
 // would read empty state and write it back (#3495). Without state, or when a failure cannot continue, publish it final.
 func (n *Node) resumeAdoptedFailures(loaded bool) {
 	n.mu.Lock()
-	carried := n.carriedFailures
+	carried, recoveries := n.carriedFailures, n.recoveries()
 	n.carriedFailures = nil
 	n.mu.Unlock()
 	for _, c := range carried {
 		p, chain, text, kinds := c.Resume()
 		if !loaded || !n.recoverAssistantResultFor(p, chain, true, text, kinds...) {
-			n.finishAssistantRecovery(p, chain)
+			n.finishAssistantRecovery(p, chain, func(on *nodeassistant.Process) (nodeassistant.ChainEnd, bool) {
+				return recoveries.End(p.ID(), chain, on)
+			})
 		}
 	}
 }
@@ -119,11 +122,11 @@ func (n *Node) AssistantLog(format string, args ...any) { n.logf(format, args...
 func (n *Node) resumeAssistants(adopted []*nodeassistant.Process) {
 	n.persistAdoptedTasks(adopted)
 	for _, p := range adopted {
-		n.deltaMu.Lock()
+		n.deltaOrder.Lock()
 		if text := p.UnfinishedText(); text != "" {
 			n.notifyLive(p, text)
 		}
-		n.deltaMu.Unlock()
+		n.deltaOrder.Unlock()
 		if p.Codex() != nil {
 			scheduleTaskSync(p, false)
 		}
@@ -143,7 +146,7 @@ func (n *Node) persistAdoptedTasks(adopted []*nodeassistant.Process) {
 
 // takeStoppedTasks are the conversations stopped while no record of theirs was at hand. Nothing is taken once n handed its
 // conversations over: the next connection reads it.
-func (n *Node) takeStoppedTasks() (stopped []assistantLaunch) {
+func (n *Node) takeStoppedTasks() (stopped []recordwire.AssistantLaunch) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.assistantState.recoveryClosed {

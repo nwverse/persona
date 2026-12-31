@@ -61,7 +61,7 @@ func (n *Node) searchClaudeCandidates(ctx context.Context) []sessionexec.SearchC
 		sessionsearch.PutCachedCandidate(p, st, id, title, cwd, eligible)
 		seen[id] = true
 		if eligible {
-			n.setPath(id, p)
+			n.localTranscripts.Paths().SetNow(id, p)
 			out = append(out, sessionexec.SearchCandidate{ID: id, Harness: "claude", Cwd: cwd, Title: title, Mtime: st.ModTime(), Path: p})
 		}
 	}
@@ -237,8 +237,8 @@ func (n *Node) searchTranscript(id, path string) (*transcript.File, []proto.Item
 		return nil, nil, err
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.hasRewound() {
-			st.restoreRewound(f)
+		if st, ok := n.state.Get(id); ok && st.HasRewound() {
+			st.RestoreRewound(f)
 		}
 	}
 	items, _ := f.LoadedItems()

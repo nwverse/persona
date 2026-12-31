@@ -261,6 +261,9 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
+		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+			s.background.Progress(ref, "supervision_finish", "")
+		}
 	}
 	return res, err
 }
@@ -355,26 +358,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
-		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
-			args = norm
+		var outcome todobook.ReviewOutcome
+		res, err := s.toolTaskReview(ctx, self, args, &outcome)
+		if err != nil {
+			return res, err
 		}
-		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
-		if err == nil {
-			var a struct {
-				TodoID    string `json:"todo_id"`
-				Verdict   string `json:"verdict"`
-				UserCheck bool   `json:"user_check"`
-			}
-			if json.Unmarshal(args, &a) == nil {
-				if a.Verdict == todobook.ReviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
-					message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
-					body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
-					return string(body), marshalErr
-				}
-				if a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewNeedsUser {
-					err = s.promoteSupervision(self)
-				}
-			}
+		quiet, promote := outcome.Visibility(ctx, s.quietInternalAcceptedReview)
+		if quiet {
+			message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
+			body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
+			return string(body), marshalErr
+		}
+		if promote {
+			err = s.promoteSupervision(self)
 		}
 		return res, err
 	case "todo_workspace":
@@ -426,7 +422,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
-		return s.toolInteractionAnswer(ctx, self, args)
+		return supervisepure.RunWithSilentFinish(args, func() (string, error) { return s.toolInteractionAnswer(ctx, self, args) }, func(f json.RawMessage) (string, error) { return s.toolSupervisionFinish(ctx, self, f) })
 	case "ask_escalate":
 		return s.toolAskEscalate(ctx, self, args) // ask_route.go
 	case "secret_run":
@@ -770,7 +766,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var inboxTodo Todo
 		if source.InboxItem != "" {
 			var onTask bool
-			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
+			inboxTodo, onTask = s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
 			if needsReopen {
 				inboxTodo, mayLink = pendingReopenTodo, true
@@ -825,7 +821,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var desktop *proto.Session
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
-			current, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			current, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
 			if err != nil {
 				return "", err
@@ -962,7 +958,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err := recipient.Check(ctx, am, c); err != nil || recipient == nil {
 				return rpc.NotSent(err)
 			}
-			now, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			now, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)

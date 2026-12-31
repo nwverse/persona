@@ -17,6 +17,8 @@ import {
 import type { IconName } from "../../ui/icons";
 import { tabInfo } from "../settings/nav";
 import { collectSearchableGroups, scoreSettingsMatch } from "../settings/search";
+import { searchInterfaceLayoutControls } from "./interface-layout-search";
+import type { EntryAvailabilityPredicate } from "./layout-workbench/module-gating";
 
 export type V2GroupId = keyof typeof SETTINGS_CATEGORY_GROUPS;
 export type V2CategoryId = SettingsCategoryId;
@@ -42,6 +44,7 @@ export interface V2SearchResult {
   integrationSub?: string;
   anchor?: string;
   title: string;
+  subtitle?: string;
   hint?: string;
   score?: number;
   target?: NamedFeatureSettingsTargetId;
@@ -134,6 +137,12 @@ export interface SearchV2Options {
   limit?: number;
   /** Hub feature flags used to filter capability-gated rows (`terminal-mode`, `sidebar-*`, `put-in-terminal`). */
   hubFeatures?: readonly string[] | null;
+  /** Assistant manager ID used for manager-scoped Interface Layout module availability checks. */
+  manager?: string;
+  /** Optional override for Interface Layout entry availability gating (defaults to `isWorkbenchEntryAvailable`). */
+  isEntryAvailable?: EntryAvailabilityPredicate;
+  /** Optional override for unified composer detection (defaults to the live public placements snapshot). */
+  unifiedComposer?: boolean;
 }
 
 /** Live cross-page search across all 19 categories, shared Settings rows, and v2 controls, ranked by relevance. */
@@ -181,6 +190,23 @@ export function searchV2Settings(
         score,
       });
     }
+  }
+
+  const layoutCat = categoryMeta("interface-layout");
+  for (const hit of searchInterfaceLayoutControls(q, categoryLabel(layoutCat), categoryHint(layoutCat), {
+    manager: options?.manager,
+    isEntryAvailable: options?.isEntryAvailable,
+    unifiedComposer: options?.unifiedComposer,
+  })) {
+    push({
+      key: `interface-layout/${hit.anchor}/${hit.title}`,
+      category: "interface-layout",
+      anchor: hit.anchor,
+      title: hit.title,
+      subtitle: hit.subtitle,
+      hint: hit.hint,
+      score: hit.score,
+    });
   }
 
   // Resolve each shared entry's v2 destination category BEFORE matching category keywords so cross-category

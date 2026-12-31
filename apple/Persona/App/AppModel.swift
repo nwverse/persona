@@ -218,6 +218,10 @@ final class AppModel {
     @ObservationIgnored var sessionsChangedCallsForTests = 0
     #endif
 
+    /// The listed agents in Needs You, without watching the list; nil until asked for after a full rebuild. The incremental
+    /// path keeps it: a row whose state changed never goes that way (`SessionIncrementalUpdate.canFastPath`).
+    @ObservationIgnored var agentsNeedingYouNow: Set<SessionKey>?
+
     /// What follows a change of the lists, the one place they land: folded once (`SideFold`, #7944; never in a view's
     /// body, docs/apple/performance.md P4/P5), then the index, the cells the views watch, the counts and the snapshot.
     func sessionsChanged(from previous: [MachineRef: [Session]]? = nil) {
@@ -253,6 +257,7 @@ final class AppModel {
         sessionRegistry.sideFoldGroups = groups
         sessionRegistry.sideFold = fold
         if fold.listed != allSessions { allSessions = fold.listed }
+        agentsNeedingYouNow = nil
         sessionsNow = allSessions
         let going = DockAgent.going(scoped(allSessions))
         if going != goingAgents { goingAgents = going }
@@ -310,59 +315,78 @@ final class AppModel {
         resolveProvisionalChat()
     }
 
-    /// O(1) fast path when `sessionsByMachine` is unchanged or only a single non-assistant, non-side session changed
-    /// tick/preview fields (`rev`, `updatedAt`, `lastText`, `activityAt`) without affecting folds, dock pills, badges,
-    /// assistant lists, or watched spaces. Falls back to full `sessionsChanged()` for any structural or state edit.
+    /// The incremental path: `sessionsByMachine` is unchanged, or rows were replaced in place whose changes no fold, dock
+    /// pill, badge or watched space reads (`SessionIncrementalUpdate`). It touches those rows alone, however many the
+    /// push brought (#50715). Falls back to the full `sessionsChanged()` for any structural or state edit.
     func trySessionsChangedFastPath(from previous: [MachineRef: [Session]]) -> Bool {
         let currentGroups = Set(links.lazy.filter(\.foldsSides).map(\.group))
         guard currentGroups == sideFoldGroups else { return false }
+        let updates: [(old: Session, new: Session)]
         switch SessionIncrementalUpdate.classify(from: previous, to: sessionsByMachine, foldsSidesGroups: currentGroups) {
-        case .unchanged:
-            #if DEBUG
-            sessionsChangedFastPathCount += 1
-            #endif
-            return true
-        case .singleUpdate(let old, let new):
+        case .unchanged: updates = []
+        case .updates(let rows): updates = rows
+        case .fullRebuild: return false
+        }
+        // Every row is checked before the first is written: a full rebuild never starts from a half-applied push.
+        for (old, new) in updates {
             let key = new.key
-            guard sessionIndex[key] != nil else { return false }
             // Folded parents carry rolled-up side state, pending count, children rollup, and newest-side timestamp
-            // in `allSessions`; never overwrite a folded row with a raw hub session on the O(1) fast path.
-            if sideFold.rollups[key] != nil || sideFold.sides[key] != nil || sideFold.unreadSummaries[key] != nil
-                || (old.children?.sides ?? 0) > 0 || (new.children?.sides ?? 0) > 0 {
-                return false
+            // in `allSessions`; never overwrite a folded row with a raw hub session here.
+            guard sessionIndex[key] != nil,
+                  sideFold.rollups[key] == nil, sideFold.sides[key] == nil, sideFold.unreadSummaries[key] == nil,
+                  (old.children?.sides ?? 0) == 0, (new.children?.sides ?? 0) == 0,
+                  ChildSessions.parentKey(old) == ChildSessions.parentKey(new) else { return false }
+        }
+        if !updates.isEmpty { landUpdatedRows(updates) }
+        #if DEBUG
+        sessionsChangedFastPathCount += 1
+        #endif
+        return true
+    }
+
+    private func landUpdatedRows(_ updates: [(old: Session, new: Session)]) {
+        let rows = Dictionary(updates.map { ($0.new.key, $0.new) }, uniquingKeysWith: { first, _ in first })
+        for (old, new) in updates {
+            sessionIndex[new.key] = new
+            chats[new.key]?.updateSendFeedback(new, previous: old)
+        }
+        // One write for the lot, so a push of several rows tells the lists' readers once.
+        var listed = sessionsNow
+        var touched = false
+        let ids = Set(updates.map(\.new.sessionID))
+        for i in listed.indices where ids.contains(listed[i].sessionID) {
+            guard let new = rows[listed[i].key], listed[i] != new else { continue }
+            listed[i] = new
+            touched = true
+        }
+        if touched {
+            allSessions = listed
+            sessionsNow = listed
+            // The assistant's lists hold whole rows, newest first. The rows changed only where no list's membership is
+            // decided (`SessionIncrementalUpdate.canFastPath`): they are replaced where listed, and only a list a row
+            // moved in is ordered again, instead of filtering and sorting every session and comparing every list.
+            if updates.contains(where: { $0.new.assistant }), let lists = assistantLists.replacing(rows) {
+                assistantLists = lists
             }
-            let oldParent = ChildSessions.parentKey(old)
-            let newParent = ChildSessions.parentKey(new)
-            guard oldParent == newParent else { return false }
-            sessionIndex[key] = new
-            chats[key]?.updateSendFeedback(new, previous: old)
-            if let listedIdx = allSessions.firstIndex(where: { $0.key == key }) {
-                if allSessions[listedIdx] != new {
-                    allSessions[listedIdx] = new
-                }
-                sessionsNow = allSessions
-            }
-            if let parent = newParent, sessionRegistry.hasChildFoldCell(for: parent) {
-                refreshChildFold(parent)
-            }
-            if sessionRegistry.hasChildFoldCell(for: key) {
-                refreshChildFold(key)
-            }
-            if ultracodeAsks[key] != nil {
-                dropSpentUltracodeAsks()
-            }
+        }
+        for (_, new) in updates {
+            if let parent = ChildSessions.parentKey(new), sessionRegistry.hasChildFoldCell(for: parent) { refreshChildFold(parent) }
+            if sessionRegistry.hasChildFoldCell(for: new.key) { refreshChildFold(new.key) }
             #if os(iOS)
-            if let replySpeech, replySpeech.key == key { replySpeech.sessionChanged(new) }
+            if let replySpeech, replySpeech.key == new.key { replySpeech.sessionChanged(new) }
             #endif
             sessionRegistry.syncFastPathLineCell(new)
-            saveSnapshot()
-            #if DEBUG
-            sessionsChangedFastPathCount += 1
-            #endif
-            return true
-        case .fullRebuild:
-            return false
         }
+        // Which of two sessions in one pane a space shows goes by `updatedAt`.
+        sessionRegistry.syncSpaceCells(allSessions: listed, touching: Set(updates.compactMap(\.new.spaceKey)),
+                                       liveBySpace: Self.liveBySpace, sameForTheirPages: Self.sameForTheirPages)
+        // A new turn settles a mark by `updatedAt` (`SeenOutbox.land`), which is all these two follow here.
+        if !batchSeenPending.isEmpty {
+            batchSeenPending = batchSeenPending.filter { seenOutbox.marks[$0] != nil && sessionIndex[$0]?.needsSeen() == true }
+        }
+        if !shownThisVisit.isEmpty { holdNotedSeen(rows.keys) }
+        if updates.contains(where: { ultracodeAsks[$0.new.key] != nil }) { dropSpentUltracodeAsks() }
+        saveSnapshot()
     }
 
     /// The lists are folded again when a hub's hello says it folds side sessions now, or no longer.
@@ -530,6 +554,12 @@ final class AppModel {
     }
     /// The extension page opened from a notification, widget or shortcut; not written to UserDefaults.
     var extensionOpen: ExtensionSystemOpen?
+    var extensionQuickPrompt: ExtensionQuickPrompt? {
+        didSet {
+            // Swipe dismissal and replacement both release the original notification for another tap.
+            if oldValue !== extensionQuickPrompt { oldValue?.finish(nil) }
+        }
+    }
     /// What a chat's model last did on each Mac (`ComputerActivity`), kept by the open chat: the live screen shows it
     /// over the picture.
     var computerActivities: [MachineRef: ComputerActivity] = [:]
@@ -894,20 +924,6 @@ final class AppModel {
     var directionTree: DirectionTree? {
         get { assistantDomain.directionTree }
         set { assistantDomain.directionTree = newValue }
-    }
-    @ObservationIgnored lazy var sidebarConversationTreePreference = StoredValue(
-        wrappedValue: SidebarConversationTreePrefs.enabledByDefault, SidebarConversationTreePrefs.enabledKey,
-        store: hubSelectionDefaults
-    )
-    var sidebarConversationTreeEnabled: Bool { sidebarConversationTreePreference.wrappedValue }
-    var directionTreeReadConversationHomes: Bool {
-        get { assistantDomain.directionTreeReadConversationHomes }
-        set { assistantDomain.directionTreeReadConversationHomes = newValue }
-    }
-    /// The ordinary and Main Chat sidebar rows wait for an answer in the current mode. An opt-in answer may omit
-    /// `conversations` when there are no ordinary homes. Pinned and other tree readers keep the last good answer.
-    var sidebarConversationTree: DirectionTree? {
-        directionTreeReadConversationHomes && sidebarConversationTreeEnabled ? directionTree : nil
     }
     /// Counts the current hub's hellos (its socket connecting again): a page that reads on reconnect follows it, so it
     /// reads on that alone and not on every push (#11516's page).
@@ -2240,7 +2256,7 @@ final class AppModel {
             lists[machineID] = list
             olds.append((old, list))
         }
-        if lists != sessionsByMachine {
+        if !olds.isEmpty {
             sessionsByMachine = lists
             if agentsHighlightsEnabled { highlightsInvalidationRevision &+= 1 }
         }
@@ -3666,6 +3682,8 @@ final class AppModel {
     @ObservationIgnored var machineRemovalRevision: [String: Int] = [:]
     @ObservationIgnored var namingAgents: Set<SessionKey> = []
     @ObservationIgnored var deletingConversations: Set<SessionKey> = []
+    /// The sidebar's delete answers for the rows drawn in this turn of the main actor (`sidebarConversationRemoval`).
+    @ObservationIgnored var conversationRemovalPass: AssistantConversationRemoval?
 }
 
 extension AppModel {

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,7 +39,7 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.processes.KeepSpare(p)
-			id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, tc.explicit,
+			id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "cx_test", text: "hello", mode: proto.ModeBypass, effort: tc.explicit},
 				execution)
 			if err != nil || id != testThread {
 				t.Fatalf("start: id %q err %v", id, err)
@@ -64,7 +65,7 @@ func TestCodexAssistantAliasDeliversNativeEffort(t *testing.T) {
 				return !p.Turning() && c.Turn() == ""
 			})
 			// A follow-up inherits both the custom launcher and effort from the saved conversation.
-			if id, err := n.assistantSend(context.Background(), testThread, cwd, "", "Continue", nil, "", ""); err != nil || id != testThread {
+			if id, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, text: "Continue"}); err != nil || id != testThread {
 				t.Fatalf("follow-up: id %q err %v", id, err)
 			}
 			turns = f.sent("turn/start")
@@ -165,7 +166,7 @@ func TestCodexAssistantSetModesAcceptsMinimalAndUltra(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.processes.KeepSpare(p)
-	id, err := n.assistantSend(context.Background(), "", cwd, "cx_test", "hello", nil, proto.ModeBypass, "high", execution)
+	id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "cx_test", text: "hello", mode: proto.ModeBypass, effort: "high"}, execution)
 	if err != nil || id != testThread {
 		t.Fatalf("start: id %q err %v", id, err)
 	}
@@ -186,14 +187,14 @@ func TestCodexAssistantSetModesAcceptsMinimalAndUltra(t *testing.T) {
 		if err := n.setModes(context.Background(), testThread, "", want); err != nil {
 			t.Fatalf("setModes(%q): %v", want, err)
 		}
-		if st, _ := n.state.get(testThread); st.AppEffort != want || st.ModelEffort != want {
+		if st, _ := recordtest.Get(n.state, testThread); st.AppEffort != want || st.ModelEffort != want {
 			t.Fatalf("after setModes(%q): AppEffort=%q ModelEffort=%q", want, st.AppEffort, st.ModelEffort)
 		}
 		turnID := "turn-" + string(rune('2'+i))
 		f.mu.Lock()
 		f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": turnID, "status": "inProgress"}}
 		f.mu.Unlock()
-		if _, err := n.assistantSend(context.Background(), testThread, cwd, "", "next "+want, nil, "", ""); err != nil {
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, text: "next " + want}); err != nil {
 			t.Fatalf("follow-up %q: %v", want, err)
 		}
 		turns := f.sent("turn/start")
@@ -213,7 +214,7 @@ func TestCodexAssistantSetModesAcceptsMinimalAndUltra(t *testing.T) {
 
 	// Non-Codex assistant must keep rejecting Codex-only levels with bad_request.
 	claudeID := "22222222-3333-4444-8555-666666666666"
-	n.state.put(claudeID, sessionState{Launcher: "chat-gateway", Cwd: cwd, OriginKnown: true, RuntimeAssistant: true})
+	recordtest.Put(n.state, claudeID, recordtest.Row{Launcher: "chat-gateway", Cwd: cwd, OriginKnown: true, RuntimeAssistant: true})
 	for _, level := range []string{"ultra", "minimal"} {
 		if err := n.setModes(context.Background(), claudeID, "", level); err == nil || refusalCode(err) != "bad_request" {
 			t.Fatalf("non-Codex assistant accepted %q: %v, want bad_request", level, err)
@@ -230,7 +231,7 @@ func TestStoppedAssistantSetModesUpdatesModelEffort(t *testing.T) {
 	}
 
 	codexID := "c0de-1111-2222-4333-8444-555555555555"
-	n.state.put(codexID, sessionState{
+	recordtest.Put(n.state, codexID, recordtest.Row{
 		Launcher:         "cx_test",
 		Cwd:              cwd,
 		Model:            "example",
@@ -242,12 +243,12 @@ func TestStoppedAssistantSetModesUpdatesModelEffort(t *testing.T) {
 	if err := n.setModes(context.Background(), codexID, "", "ultra"); err != nil {
 		t.Fatalf("stopped Codex assistant setModes(ultra): %v", err)
 	}
-	if st, _ := n.state.get(codexID); st.AppEffort != "ultra" || st.ModelEffort != "ultra" {
+	if st, _ := recordtest.Get(n.state, codexID); st.AppEffort != "ultra" || st.ModelEffort != "ultra" {
 		t.Fatalf("stopped Codex assistant after setModes(ultra): AppEffort=%q ModelEffort=%q", st.AppEffort, st.ModelEffort)
 	}
 
 	claudeID := "33333333-4444-4555-8666-777777777777"
-	n.state.put(claudeID, sessionState{
+	recordtest.Put(n.state, claudeID, recordtest.Row{
 		Launcher:         "claude",
 		Cwd:              cwd,
 		Model:            "opus",
@@ -260,7 +261,7 @@ func TestStoppedAssistantSetModesUpdatesModelEffort(t *testing.T) {
 	if err := n.setModes(context.Background(), claudeID, "", "high"); err != nil {
 		t.Fatalf("stopped Claude assistant setModes(high): %v", err)
 	}
-	if st, _ := n.state.get(claudeID); st.AppEffort != "high" || st.ModelEffort != "high" {
+	if st, _ := recordtest.Get(n.state, claudeID); st.AppEffort != "high" || st.ModelEffort != "high" {
 		t.Fatalf("stopped Claude assistant after setModes(high): AppEffort=%q ModelEffort=%q", st.AppEffort, st.ModelEffort)
 	}
 }

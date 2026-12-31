@@ -71,7 +71,7 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 			// Opt-in urgent interrupt on a busy Antigravity runtime assistant cleanly reuses native
 			// runtime Interject preemption (steer: true + wrapped interject context, #22534).
 			if opt.Interrupt && n.runtimeAssistant(id) {
-				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.agent() == agyAgent {
+				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.traits().companionSteer {
 					return nil
 				}
 			}
@@ -134,7 +134,7 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 	if n.isAssistantSession(id) {
 		return n.interruptAssistantTarget(id)
 	}
-	if (kind == "claude" || kind == "") && !n.canSteerClaude(id) {
+	if !n.cli(kind).steerGate(id) {
 		return a2aBusy()
 	}
 	if _, live := n.agent(id); !live {
@@ -193,7 +193,7 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, opts sendOpts) error {
 	// A new turn must not start while the previous turn's checkpoint is still reading the working tree: otherwise
 	// edits made by this turn would be attributed to the previous one (#12533).
-	if err := n.waitCheckpoint(ctx, id); err != nil {
+	if err := n.checkpoints.Wait(ctx, id); err != nil {
 		return err
 	}
 	telemetry.NodeSendOf(ctx).Mark("checkpoint_waited", true)
@@ -411,7 +411,7 @@ func (n *Node) engineSwitchFirst(ctx context.Context, id, pane, kind string, msg
 	if !opts.ApplySwitch {
 		return nil, false, nil
 	}
-	_ = n.state.loaded(ctx)
+	_ = n.state.Loaded(ctx)
 	ps = n.pendingSwitch(id)
 	if ps == nil || ps.Agent == "" {
 		return ps, false, nil

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -26,10 +27,10 @@ func TestAssistantBackgroundedCallKeepsTheFinalReply(t *testing.T) {
 	t.Cleanup(func() { pw.Close() })
 	const id = "11111111-2222-3333-4444-555555555514"
 	const final = "The doc update waits for your approval on the card; once you approve it, it goes through."
-	n.state.put(id, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
 	path := filepath.Join(n.home, "transcript.jsonl")
-	n.files[id] = transcript.NewFile(path)
-	n.watches = map[string]*watch{id: {cancel: func() {}}}
+	n.localTranscripts.Files().Put(id, transcript.NewFile(path))
+	n.watchBook.ReplaceActive(map[string]*watch{id: {cancel: func() {}}})
 	p := testProc(agentexec.ProcessStart{ID: id})
 
 	env := `"isSidechain":false,"userType":"external","entrypoint":"sdk-cli","cwd":"/home/u/.persona/assistant","sessionId":"` + id + `","version":"2.1.293"`

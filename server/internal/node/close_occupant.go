@@ -12,7 +12,9 @@ import (
 	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,7 +73,7 @@ func (l keptPaneLook) same(id string) bool {
 // incomplete inventory, the session running elsewhere or recorded in another pane, the node's own view of another
 // session in it that the engine does not show, a restore that failed, no tab or workspace, an unknown folder, a pane
 // marked as another session's) is the plain terminal_changed refusal.
-func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st sessionState) (keptPaneLook, error) {
+func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st record.View) (keptPaneLook, error) {
 	busy := orca.TerminalChangedRefusal
 	// Host.Snapshot can reuse a disconnected named session's cached layout. Read the selected server directly,
 	// including when proving absence.
@@ -83,7 +85,7 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 		return keptPaneLook{}, busy()
 	}
 	var look keptPaneLook
-	for _, a := range fromHerdrAgents(target.SessionName(), snap.Agents) {
+	for _, a := range classic.FromHerdrAgents(target.SessionName(), snap.Agents) {
 		if a.PaneID == pane {
 			if look.agent != nil {
 				return keptPaneLook{}, busy()
@@ -93,7 +95,7 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 			return keptPaneLook{}, busy() // restarted elsewhere
 		}
 	}
-	if current, _ := n.state.get(id); current.Pane != "" && current.Pane != pane {
+	if current, _ := n.state.Get(id); current.Pane() != "" && current.Pane() != pane {
 		return keptPaneLook{}, busy()
 	}
 	v := n.panes.View()
@@ -105,7 +107,7 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 	if running || bound && look.agent == nil {
 		return keptPaneLook{}, busy()
 	}
-	for _, p := range fromHerdrAgents(target.SessionName(), snap.Panes) {
+	for _, p := range classic.FromHerdrAgents(target.SessionName(), snap.Panes) {
 		if p.PaneID != pane {
 			continue
 		}
@@ -114,7 +116,7 @@ func (n *Node) lookKeptHerdrPane(ctx context.Context, hh *herdrHost, target herd
 			return keptPaneLook{}, busy()
 		}
 		look.pane, look.present = p, true
-		look.foreign = look.agent != nil || p.Agent != "" || bound || mark != id || st.Cwd != "" && !samePaneDir(paneDir(p), st.Cwd)
+		look.foreign = look.agent != nil || p.Agent != "" || bound || mark != id || st.Cwd() != "" && !samePaneDir(paneDir(p), st.Cwd())
 		if look.agent == nil && p.Agent != "" {
 			look.agent = &p // detected in the pane, not yet in the agents list
 		}
@@ -272,7 +274,7 @@ func occupiedRefusal(o terminalOccupant, token string) error {
 // confirmOccupiedHerdrPane refuses with what first found in the pane, or, when session.close carries that
 // description's token, lets closeAfterExit close the pane once a fresh read still finds the same: quit says an agent
 // is quit first, gone that the pane went meanwhile. It never closes anything itself.
-func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st sessionState,
+func (n *Node) confirmOccupiedHerdrPane(ctx context.Context, hh *herdrHost, target herdrRoute, id, pane string, st record.View,
 	first keptPaneLook) (quit, gone bool, err error) {
 	o, ok, err := n.describeOccupant(ctx, hh, target, id, first)
 	if err != nil {

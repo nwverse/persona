@@ -140,7 +140,7 @@ extension ChatView {
             if let id = UserDefaults.standard.string(forKey: "showTaskDetail") {
                 // On the Sidebar layout's path (#13156) after the launch's first assistant switch, which empties that path.
                 if taskDetailByValue { try? await Task.sleep(for: .seconds(2)) }
-                TasksStore.shared.detailTask = id
+                TaskNavigationRouter.shared.openTaskDetailDirectly(id)
             }
             if UserDefaults.standard.bool(forKey: "showTaskBoard") { TasksStore.shared.showBoard = true }
             #endif
@@ -1331,6 +1331,12 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// This page has projected its lines once: only its first projection may build just the newest blocks.
+    var projectedOnce = false
+    /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
+    var tailWindow: ChatTailFirst.Window?
+    /// The list on screen was built from only the newest blocks; the rest is due (`ChatView.hydrateTail`).
+    var showsTail = false
     #if DEBUG
     var linesCacheHits = 0
     var linesCacheMisses = 0

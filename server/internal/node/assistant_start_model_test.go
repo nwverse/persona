@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -55,10 +56,9 @@ sleep 30
 
 			cwd := t.TempDir()
 			images := []proto.Image{{Mime: "image/png", Data: "iVBORw0KGgo="}}
-			id, err := n.assistantSend(context.Background(), "", cwd, "claude", "describe this image", images, "", "",
-				modelExecution{Model: tc.model, Fingerprint: "fp-pinned", IsMain: true})
+			id, err := n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "describe this image", images: images}, modelExecution{Model: tc.model, Fingerprint: "fp-pinned", IsMain: true})
 			if err != nil {
-				t.Fatalf("assistantSend(%q): %v", tc.model, err)
+				t.Fatalf("admitAssistant(%q): %v", tc.model, err)
 			}
 			defer n.stopAssistant(id)
 
@@ -72,7 +72,7 @@ sleep 30
 			if i < 0 || i+1 >= len(nowOf(p).Cmd.Args) || nowOf(p).Cmd.Args[i+1] != tc.model {
 				t.Fatalf("spawned args missing --model %q: %q", tc.model, nowOf(p).Cmd.Args)
 			}
-			st, ok := n.state.get(id)
+			st, ok := recordtest.Get(n.state, id)
 			if !ok || st.Model != tc.model {
 				t.Fatalf("persisted state model = %q (ok=%v), want %q", st.Model, ok, tc.model)
 			}
@@ -106,8 +106,7 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 		t.Run("unresolvable_"+tier, func(t *testing.T) {
 			n, marker := setupNode(t, unmapped)
 			ctx := i18n.With(context.Background(), i18n.En)
-			_, err := n.assistantSend(ctx, "", t.TempDir(), unmapped.Name, "hello", nil, "", "",
-				modelExecution{Model: tier, Fingerprint: "fp-unmapped"})
+			_, err := n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: unmapped.Name, text: "hello"}, modelExecution{Model: tier, Fingerprint: "fp-unmapped"})
 			if err == nil {
 				t.Fatalf("expected refusal for unresolvable tier %q", tier)
 			}
@@ -184,11 +183,10 @@ func TestAssistantGatewayModelResolutionFailsClosedOnUnresolvableTier(t *testing
 			t.Run("refuses_"+other, func(t *testing.T) {
 				n2, marker := setupNode(t, tierDefault)
 				ctx := i18n.With(context.Background(), i18n.En)
-				_, err := n2.assistantSend(ctx, "", t.TempDir(), tierDefault.Name, "hello", nil, "", "",
-					modelExecution{Model: other, Fingerprint: "fp-other-tier"})
+				_, err := n2.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: tierDefault.Name, text: "hello"}, modelExecution{Model: other, Fingerprint: "fp-other-tier"})
 				var re *rpc.Error
 				if !errors.As(err, &re) || re.Code != "assistant_model_unresolved" {
-					t.Fatalf("assistantSend(%q) = %v, want assistant_model_unresolved", other, err)
+					t.Fatalf("admitAssistant(%q) = %v, want assistant_model_unresolved", other, err)
 				}
 				if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
 					t.Fatalf("claude process was spawned despite unmapped tier %q", other)

@@ -594,6 +594,26 @@ ci_run() {
                            if re.search(r'^\s*import\s+PersonaWire\b', f.read_text(encoding='utf-8'), re.M))
         self.assertEqual(importing, [], 'a file inside PersonaWire imports its own module, a warning (an error in CI)')
 
+    def test_persona_input_unit_tests_run_in_packages_lane(self):
+        # The PersonaInput regression tests live beside the PersonaInput release build in the packages lane and
+        # compile with warnings as errors, like the other package test steps.
+        script = SCRIPT.read_text()
+        packages = script.split('if [ "$LANE" = all ] || [ "$LANE" = ios ] || [ "$LANE" = packages ]; then\n', 1)[1].split('\nfi', 1)[0]
+        commands = [line.strip() for line in packages.splitlines() if "ci_run 'Persona Input unit tests'" in line]
+        self.assertEqual(commands, [
+            "ci_run 'Persona Input unit tests' 300 xcrun swift test "
+            '--package-path "$SOURCE/apple/PersonaLink/Input" '
+            '--scratch-path "$SPM/PersonaInput" -Xswiftc -warnings-as-errors'])
+        command = commands[0]
+        self.assertIn('apple/PersonaLink/Input', command)
+        self.assertIn('--scratch-path "$SPM/PersonaInput"', command)
+        self.assertIn("'Persona Input unit tests' 300 ", command)
+        self.assertTrue(command.endswith('-Xswiftc -warnings-as-errors'))
+        self.assertLess(script.index("ci_run 'PersonaModuleAPI unit tests'"),
+                        script.index("ci_run 'Persona Input unit tests'"))
+        self.assertLess(script.index("ci_run 'Persona Input unit tests'"),
+                        script.index("ci_run 'Persona Input build'"))
+
     def test_existing_integration_exclusions_use_exact_swift_testing_selectors(self):
         script = SCRIPT.read_text()
         block = script.split('IOS_EXCLUSIONS=(', 1)[1].split('\n  )', 1)[0]
@@ -1158,6 +1178,8 @@ class MacOSDeploymentFloorTests(unittest.TestCase):
     AFFECTED_PACKAGES = {
         "BeautifulUI": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaAppCore": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaAssistant": [".iOS(.v18)", ".visionOS(.v26)"],
+        "PersonaChat": [".iOS(.v18)", ".visionOS(.v26)"],
         "PersonaClientInfo": [".iOS(.v18)", ".visionOS(.v26)", ".watchOS(.v10)"],
         "PersonaCore": [".iOS(.v18)"],
         "PersonaKit": [".iOS(.v18)", ".visionOS(.v26)"],
@@ -1213,11 +1235,14 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
         "PersonaClientInfo unit tests",
         "PersonaAppCore unit tests",
         "PersonaSettings unit tests",
+        "PersonaChat unit tests",
+        "PersonaAssistant unit tests",
         "PersonaKit unit tests",
         "PersonaScreenCore unit tests",
         "PersonaScreenKit unit tests",
         "PersonaInputKit unit tests",
         "PersonaModuleAPI unit tests",
+        "Persona Input unit tests",
         "Persona Input build",
         "Persona Screen build",
         "Stage isolation lint package",
@@ -1776,6 +1801,8 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
             "PersonaTerminalVT strict-concurrency tests and C-binding fixture replay",
             "PersonaAppCore unit tests",
             "PersonaSettings unit tests",
+            "PersonaChat unit tests",
+            "PersonaAssistant unit tests",
             "PersonaKit unit tests",
             "Blocking calls on the main actor (isolation lint)",
             "Resolve Swift packages (Persona)",
@@ -1933,14 +1960,16 @@ class AppleCoreOnlySplitTests(unittest.TestCase):
                 elif lane == "packages":
                     self.assertIn("PersonaSSH native tunnel integration tests", labels)
                     self.assertIn("PersonaClientInfo unit tests", labels)
-                    self.assertIn("PersonaAppCore unit tests", labels)
-                    self.assertIn("PersonaSettings unit tests", labels)
-                    settings = steps[labels.index("PersonaSettings unit tests")]["command"]
-                    self.assertEqual(settings[:4], ["xcrun", "swift", "test", "--package-path"])
-                    self.assertTrue(settings[4].endswith("/source/apple/Packages/PersonaSettings"))
-                    self.assertEqual(settings[5], "--scratch-path")
-                    self.assertTrue(settings[6].endswith("/spm-cache/PersonaSettings"))
-                    self.assertEqual(settings[7:], ["-Xswiftc", "-warnings-as-errors"])
+                    for package in ("PersonaAppCore", "PersonaSettings", "PersonaChat", "PersonaAssistant"):
+                        with self.subTest(package=package):
+                            label = f"{package} unit tests"
+                            self.assertEqual(labels.count(label), 1)
+                            command = steps[labels.index(label)]["command"]
+                            self.assertEqual(command[:4], ["xcrun", "swift", "test", "--package-path"])
+                            self.assertTrue(command[4].endswith(f"/source/apple/Packages/{package}"))
+                            self.assertEqual(command[5], "--scratch-path")
+                            self.assertTrue(command[6].endswith(f"/spm-cache/{package}"))
+                            self.assertEqual(command[7:], ["-Xswiftc", "-warnings-as-errors"])
                     self.assertIn("PersonaKit unit tests", labels)
                     self.assertNotIn("Unsigned iOS and embedded watch/extensions build", labels)
 

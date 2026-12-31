@@ -46,9 +46,10 @@ func (h *Manager) readsOrcaBots(m *Machine) bool {
 }
 
 // orcaBotsChanged reads machine's bots now, off the caller's goroutine: its node said they changed, or it has just
-// connected. What is kept of them is shown by the title policy of now at once, also when the computer does not answer.
+// connected. What is kept of them goes by the title policy and the folder rules of now at once, also when the computer does
+// not answer.
 func (h *Manager) orcaBotsChanged(machine string) {
-	h.agents.UpdatedBots(h.orcaBots.held.Retitle(machine))
+	h.agents.UpdatedBots(append(h.orcaBots.held.Retitle(machine), h.agents.RetoldBots(machine)...))
 	m := h.machineByID(machine)
 	if m == nil || !h.readsOrcaBots(m) {
 		return
@@ -71,6 +72,7 @@ func (h *Manager) readOrcaBots(ctx context.Context, m *Machine) {
 	for ok := d.beginRead(id); ok; ok = d.readAgain(id, ctx.Err() == nil) {
 		if roster, err := h.orcaRoster(ctx, m); err == nil {
 			h.keepOrcaBots(id, roster)
+			h.agents.UpdatedBots(h.agents.AskBots(ctx, id))
 		}
 	}
 }
@@ -124,5 +126,5 @@ func (h *Manager) holdOrcaBots(machine string, roster proto.OrcaBotRoster, compl
 	}
 	changed := d.held.Hold(machine, machineName, roster, complete, sources)
 	d.mu.Unlock()
-	h.agents.UpdatedBots(changed)
+	h.agents.UpdatedBots(append(changed, h.agents.RetoldBots(machine)...))
 }

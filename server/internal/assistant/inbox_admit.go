@@ -54,8 +54,9 @@ func (s *Service) admitInbox(ctx context.Context, batch *ledger.Round, todo []le
 func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.Ref) {
 	b := &s.inbox
 	verdicts := make([]assist.Verdict, len(todo))
-	window, stop := context.WithTimeout(context.Background(), admitWindow)
+	window, stop := context.WithTimeout(ctx, admitWindow)
 	defer stop()
+	triageCtx := context.WithValue(ctx, triageMemoryKey{}, s.turnExtensionMemoryBatch(window))
 	sem := make(chan struct{}, triageConcurrency)
 	var wg sync.WaitGroup
 	for i, r := range todo {
@@ -77,7 +78,7 @@ func (s *Service) admit(ctx context.Context, batch *ledger.Round, todo []ledger.
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			_, verdicts[i] = s.askTriage(ctx, r, admitTimeout)
+			_, verdicts[i] = s.askTriage(triageCtx, r, admitTimeout)
 		}()
 	}
 	wg.Wait()
@@ -160,7 +161,7 @@ func (s *Service) inboxTriage() InboxTriage {
 	for id, f := range mailErrs {
 		code := inboxcontext.KnownReadError(f.ReadError)
 		out.Sources = append(out.Sources, InboxTriageSource{Source: "mail:" + id, Name: f.Email, State: "ok", ReadError: code,
-			ReadReason: i18n.T(l, "assistant-inbox_admit.read_"+code)})
+			ReadReason: i18n.T(l, inboxcontext.MailReadReasonKey(code))})
 	}
 	sort.Slice(out.Sources, func(i, j int) bool { return out.Sources[i].Source < out.Sources[j].Source })
 	return out

@@ -1452,3 +1452,57 @@ outlives the change as well: the page's opened card, a kept list, and a notifica
 every paired group. Reading it to draw a notification again gave a request of one hub the lock screen setting of another. Ask for
 `knownPreferences(GroupKeys.namespaceOf(machineId))`, take null as "show nothing on the lock screen", and test with two groups whose
 settings differ: with one hub, or two that agree, the mistake does not show.
+
+## What a later answer says can be older (#51008)
+
+A block of a bot reaches the app by a row it reads, a list and cards that are pushed, and requests that are refused. The row read
+before the block can come after all of them and open the chat again, and the list still has the chat while the row already says that it
+is blocked. Give each question a number, let an answer count only against words from before it was asked, and take a chat's return to
+the list as news only once it was gone. A fixed order of events in a test hides all of this: the state came to rest wrongly only
+in a simulation that delivers pushes in order and answers whenever they like. A kept list restored at a start is no news either.
+
+## A refusal speaks for one try (#51008)
+
+"Not delivered" on a refusal is about the request it answers. When an earlier try of the same message ended without a receipt, that one
+may have arrived. The queue loses this on the way: a message the user sends again goes back to Queued, and offline to Waiting, both of
+which look like never sent. Keep the doubt with the entry until a try is decided, and test the refusal after a lost answer, after a
+retry by hand and after a try that never left the phone.
+
+## A hub that is back at once leaves no gap to see (#51008)
+
+`connection.state` is a `StateFlow`: a hub that restarts and answers within a moment goes from Online to Online for a collector that was
+busy, so the cards were not read again and a card the hub had dropped stayed on the phone. Go by the hello as well
+(`currentHello.generation`), which is another one for every socket. The first read after a reconnect in `GroupRuntime` only holds the
+sending gate and throws its answer away.
+
+## A page can be open on a chat that no list has (#51008)
+
+A chat opened from a notification is outside the first page of the sessions, its bot may have been taken off the list by the user, and a
+bot entered by hand has a row without any `bot` while nothing is wrong with it. Tests with one listed bot and one listed chat passed for
+all three, and against a real hub the page stayed open, or never opened again. When a page depends on a row, read the rows an event
+names by themselves if the list lacks them, remember which row said something so that the same row can take it back, and find out whose a
+chat is from the chat's own row. Test with more rows than one page holds and with the row off the list.
+
+## A copy with fields set to null forgets the next field (#51080)
+
+`Session.inOrcaOnly()` took the previews off a blocked bot's row by naming them, and left the failure, the start and turn errors, the work
+line with its closeout and the held messages, which the row's line and the search read. A session has over a hundred fields and gets new
+ones. Where a value must lose all text, build it from the few fields that stay (`Interaction.inOrcaOnly`), or walk the serial descriptor in
+a test, fill every text and compare what is left with a list of names. Copies held elsewhere, such as a search's answer, need it as well.
+
+## A StateFlow's first value is shown too (#51111)
+
+The kept rows were held back with `filterNotNull` until the phone had read what is blocked, but `stateIn` had been given the rows as its
+first value, and a flow that is filtered never takes back what the StateFlow already has. Whether the rows were there at that moment was a
+race between two files, so a single run passed. Start such a state empty, let "not known yet" be a value of its own (`null`) for
+everything that draws kept words, and in the test read the slower file last.
+
+Three starts in a row passed after that and eight of twenty-five still showed the words. A chat counted as gone from a list that had not
+been read yet, so the kept list looked like its return and let the bot go, for good while the phone was offline. "Not in the list" needs a
+list: keep "none yet" apart from an empty one. Run a race test often enough to count, and log what the state was when it fails.
+
+## Ask what a word is about before widening it (#51111)
+
+The card of a bot's chat says `bot.blocked` and names the bot, and the app locked the whole bot. The server says it of one chat as well,
+when only the folder that chat works in is blocked. Widening a word because it carries a bigger name takes messages off the queue and
+notices off the shade that have nothing to do with it. Hold what the word is about, and ask the one who speaks for the rest.

@@ -14,6 +14,7 @@ type liveProc struct {
 	*Process
 	name, said string
 	exited     bool
+	outlived   bool // the conversation ran a later process
 }
 
 func newLiveProc(name string) *liveProc {
@@ -29,8 +30,9 @@ func (p *liveProc) show(text string) {
 
 // liveConversation is the conversation on a resident node, the text its clients see, and the processes it ever had.
 type liveConversation struct {
-	now seated
-	out *sessionexec.Output
+	now  seated
+	out  *sessionexec.Output
+	last *liveProc // that had it
 }
 
 const liveID = "conversation"
@@ -38,6 +40,10 @@ const liveID = "conversation"
 func (c *liveConversation) publish(p *liveProc) {
 	if !p.exited {
 		c.now.Publish(p.Process)
+		if c.last != nil {
+			c.last.outlived = true
+		}
+		c.last = p
 	}
 }
 
@@ -51,7 +57,8 @@ func (c *liveConversation) send(at seated, p *liveProc, text string) {
 
 // However starts, starts that end before they are published, words, late sends, turn ends, exits and reconnects of one
 // conversation's processes follow each other: an exited process is in no table, only the present process's words appear,
-// nothing an earlier one sends changes them once there are any, and a clear with nobody else's words up always clears.
+// nothing an earlier one sends changes them once there are any, nor after the present one is gone too, and a clear with
+// nobody else's words up always clears.
 func TestLiveTextFollowsTheConversationsProcess(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		r := newTestResident()
@@ -102,6 +109,10 @@ func TestLiveTextFollowsTheConversationsProcess(t *testing.T) {
 					if after != before {
 						rt.Fatalf("step %d, %s by %s: %q became %q while %s has the conversation", i, step, p.name, before, after, current.name)
 					}
+				case p.outlived && text != "":
+					if after != before {
+						rt.Fatalf("step %d, %s by %s: %q became %q though the conversation went on in another process", i, step, p.name, before, after)
+					}
 				case after != text:
 					rt.Fatalf("step %d, %s by %s: shown %q, want %q", i, step, p.name, after, text)
 				}
@@ -137,5 +148,27 @@ func TestAHalfAnswerIsClearedUntilTheNextProcessSpeaks(t *testing.T) {
 	next.show("new")
 	if at.Shows(stopped.Process, "") {
 		t.Error("the stopped process's exit takes the new answer down")
+	}
+}
+
+// A connection hands over as its context ends and again as Serve returns, by then with nothing left. The process that had
+// the conversation last is still known after that: its late words do not appear once a later one had the conversation.
+func TestLateTextStaysOutAfterARepeatedHandOver(t *testing.T) {
+	r := newTestResident()
+	first, next := seatAt(r, "first"), seatAt(r, "next")
+	ended := func(s seated, name string) *liveProc {
+		p := newLiveProc(name)
+		s.Publish(p.Process)
+		s.owner.ForgetProc(liveID, p.Process)
+		s.Forget(p.Process, false)
+		return p
+	}
+	earlier := ended(first, "earlier")
+	first.HandOver()
+	first.HandOver()
+	next.TakeOver()
+	ended(next, "later")
+	if next.Shows(earlier.Process, "late words") {
+		t.Fatal("the words of the process before last appear")
 	}
 }

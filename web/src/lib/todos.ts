@@ -164,6 +164,19 @@ export function activeDecisionLater(todo: DecisionRound & Pick<Todo, "decision_l
   if (todo.decision_later?.round_at === laterRound(todo)) return todo.decision_later;
 }
 
+/** The review round, not the task id alone: a later decision must remain visible. */
+export function decisionRound(todo: Todo): string {
+  return todo.supervision?.reviews?.at(-1)?.at || todo.decision_review?.review_at || todo.ask?.asked_at || "";
+}
+
+export function decisionLaterKey(todo: Todo): string {
+  return `decision:${todo.manager || ""}:${todo.id}:${decisionRound(todo)}`;
+}
+
+export function decisionSuppressed(todo: Todo, lookup?: SessionLookup): boolean {
+  return Boolean(activeDecisionLater(todo) || decisionDismissed(todo) || lookup?.deferred?.[decisionLaterKey(todo)]);
+}
+
 export interface Todo {
   story_progress?: import("./task-core-wire").TaskStoryProgress;
   /** The version of the task's card in the list it came with (#39368): the card on screen reads the task's detail again
@@ -576,6 +589,8 @@ export const TODO_STATUS_INFO: Record<TodoStatus, { label: string; tone: TodoTon
 };
 
 export type SessionLookup = ((mid: string, sid: string) => Session | undefined) & {
+  /** Local Later choices keyed by decision round, before the hub catches up. */
+  deferred?: Readonly<Record<string, unknown>>;
   /** Exact pending-card lookup, present when the caller supplied its current interaction list. */
   interaction?: (id: string) => Interaction | undefined;
   /** A run's own pending cards and any folded under it. */
@@ -738,22 +753,52 @@ function runCardIndex(interactions: readonly Interaction[]): Map<string, Interac
   return runs;
 }
 
-export function withInteractionLookup(base: SessionLookup, interactions: readonly Interaction[]): SessionLookup {
+export function withInteractionLookup(base: SessionLookup, interactions: readonly Interaction[], deferred = base.deferred): SessionLookup {
   const lookup: SessionLookup = (mid: string, sid: string) => base(mid, sid);
+  lookup.deferred = deferred;
   // Resolve an explicit park by ID. Share the run index across lookups of the same pending list.
   lookup.interaction = (id) => interactions.find((ix) => ix.id === id);
   lookup.pendingCards = (mid, sid) => runCardIndex(interactions).get(sessionKey(mid, sid));
   return lookup;
 }
 
+// Session arrays are replaced, never edited in place, so an index is good for as long as its array object lives.
+// The two shapes resolve duplicates differently, so each keeps its own cache.
+const sessionsByKey = new WeakMap<readonly Session[], Map<string, Session>>();
+const machineSessionsById = new WeakMap<readonly Session[], Map<string, Session>>();
+
+/** A flat list, by machine and session: the later row wins. */
+function listIndex(sessions: readonly Session[]): Map<string, Session> {
+  let index = sessionsByKey.get(sessions);
+  if (!index) {
+    index = new Map();
+    for (const s of sessions) index.set(sessionKey(s.machine_id, s.session_id), s);
+    sessionsByKey.set(sessions, index);
+  }
+  return index;
+}
+
+/** One machine's list, by session_id alone: the first row wins. */
+function machineIndex(sessions: readonly Session[]): Map<string, Session> {
+  let index = machineSessionsById.get(sessions);
+  if (!index) {
+    index = new Map();
+    for (const s of sessions) if (!index.has(s.session_id)) index.set(s.session_id, s);
+    machineSessionsById.set(sessions, index);
+  }
+  return index;
+}
+
 export function makeSessionLookup(sessions: Session[] | Record<string, Session[]>, interactions?: readonly Interaction[]): SessionLookup {
   let base: SessionLookup;
   if (Array.isArray(sessions)) {
-    const map = new Map<string, Session>();
-    for (const s of sessions) map.set(sessionKey(s.machine_id, s.session_id), s);
-    base = (mid, sid) => map.get(sessionKey(mid, sid));
+    const index = listIndex(sessions);
+    base = (mid, sid) => index.get(sessionKey(mid, sid));
   } else {
-    base = (mid, sid) => (sessions[mid] ?? []).find((s) => s.session_id === sid);
+    base = (mid, sid) => {
+      const rows = sessions[mid];
+      return rows ? machineIndex(rows).get(sid) : undefined;
+    };
   }
   return interactions ? withInteractionLookup(base, interactions) : base;
 }
@@ -780,16 +825,25 @@ export function todoAgentState(agent: TodoAgent, session: Session | undefined, l
   return session ? foldedState(session) : "offline";
 }
 
+/** Only decisions and verification follow Later and dismissal. Independent actions such as sign-in stay visible. */
+export function projectedOwnerAction(todo: Todo): "decision" | "other" | undefined {
+  const reason = todo.view?.section === "needs_you" ? todo.view.reason : undefined;
+  const kind = todo.phase === "needs_you" && !coreAgentAsks(todo) ? todo.needs?.kind : undefined;
+  if (reason && reason !== "agent_asks" && reason !== "owner_decides" && reason !== "verify") return "other";
+  if (kind && kind !== "decision" && kind !== "verify") return "other";
+  if (kind || (reason && reason !== "agent_asks")) return "decision";
+}
+
 /** A task can need its owner independently of the cards on its runs. */
-function taskNeedsOwner(todo: Todo): boolean {
-  return (todo.view?.section === "needs_you" && todo.view.reason !== "agent_asks") ||
-    (todo.phase === "needs_you" && !!todo.needs && !coreAgentAsks(todo)) ||
-    waitsForOwner(todo) || reviewState(todo) === "user_check" || heldDelivery(todo)?.unblock === "user";
+function taskNeedsOwner(todo: Todo, lookup?: SessionLookup): boolean {
+  const action = projectedOwnerAction(todo);
+  if (action === "other" || heldDelivery(todo)?.unblock === "user") return true;
+  return !decisionSuppressed(todo, lookup) && (action === "decision" || waitsForOwner(todo) || reviewState(todo) === "user_check");
 }
 
 /** Name the handler only when all pending cards agree. Mixed handlers keep the generic Working label. */
 export function todoSupervisorLabel(todo: Todo, status: TodoStatus, lookup?: SessionLookup): string | undefined {
-  if (status !== "working" || todo.wait != null || taskNeedsOwner(todo)) return undefined;
+  if (status !== "working" || todo.wait != null || taskNeedsOwner(todo, lookup)) return undefined;
   let handler: "supervisor" | "assistant" | undefined;
   for (const a of todo.agents ?? []) {
     if (a.released_at || a.start_error) continue;
@@ -926,7 +980,7 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
   }
 
   if (hasHeldCards) {
-    if (taskNeedsOwner(todo)) return "needs_you";
+    if (taskNeedsOwner(todo, lookup)) return "needs_you";
     return todo.wait != null ? "waiting" : "working";
   }
   if (hasInterrupted && !hasWorking && !hasWaiting && todo.supervision?.state !== "parked") return "interrupted";

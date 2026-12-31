@@ -1751,7 +1751,7 @@ export interface UIItem {
   fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
-  /** nav_page only. */
+  /** A nav_page, or a side_panel opened from a conversation (conversation). */
   icon?: NavIcon;
   /**
    * nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
@@ -1775,6 +1775,12 @@ export interface UIItem {
   web_bundle?: WebBundle;
   /** Full pages and side panels only: the files a button of this page (action.upload) may take from the user. */
   upload?: UIUpload;
+  /**
+   * Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which
+   * conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for
+   * Agent sessions.
+   */
+  conversation?: boolean;
 }
 
 /**
@@ -2473,6 +2479,61 @@ export interface UIParams {
   item?: UIInboxItem;
   /** ui.action only, for an action with upload: the files the user picked, in the order picked. */
   files?: UIFile[];
+  /**
+   * Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+   * kind.
+   */
+  conversation?: UIConversation;
+}
+
+/**
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+ */
+export type UIConversationKind = "assistant" | "agent";
+export const UICONVERSATION_KINDS: readonly UIConversationKind[] = ["assistant", "agent"];
+
+/** A UIConversationKind this app does not know, kept as it came. */
+export interface UnknownUIConversationKind {
+  unknown: string;
+}
+
+/** A raw UIConversationKind: one this app knows, or UnknownUIConversationKind with the raw value. */
+export function parseUIConversationKind(raw: string): UIConversationKind | UnknownUIConversationKind {
+  const known = UICONVERSATION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIConversationKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's.
+ */
+export type UIConversationID = string & { readonly __brand: "UIConversationID" };
+/** A UIConversationID from its raw string. */
+export function uIConversationID(raw: string): UIConversationID {
+  return raw as UIConversationID;
+}
+
+/**
+ * The computer an Agent session is on.
+ */
+export type UIConversationMachineID = string & { readonly __brand: "UIConversationMachineID" };
+/** A UIConversationMachineID from its raw string. */
+export function uIConversationMachineID(raw: string): UIConversationMachineID {
+  return raw as UIConversationMachineID;
+}
+
+/**
+ * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
+ * title or messages.
+ */
+export interface UIConversation {
+  kind: UIConversationKind;
+  id: UIConversationID;
+  /** agent only. */
+  machine_id?: UIConversationMachineID;
 }
 
 /**
@@ -5020,8 +5081,9 @@ export interface Action {
   reply?: string;
   /**
    * Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https
-   * URL or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+   * persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+   * panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+   * session, task, terminal, ext-terminal, kb or file target, opened inside the app.
    */
   open?: string;
   /** Assistant only: return one page within the card. */
@@ -11156,8 +11218,10 @@ export interface SupervisorProjectionProgress {
 }
 
 /**
- * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress; opaque identity and
- * aggregate state remain. Missing array means no space supervisor projection on older hubs.
+ * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress. Opaque identity and
+ * aggregate state remain. Running retains the legacy working signal, including background waits. Optional executing
+ * reports active work. Clients fall back to running when executing is absent. Missing array means no space supervisor
+ * projection on older hubs.
  */
 export interface SpaceSupervisorProjection {
   id: SupervisorProjectionID;
@@ -11167,6 +11231,7 @@ export interface SpaceSupervisorProjection {
   private?: boolean;
   counts: SupervisorProjectionCounts;
   running: boolean;
+  executing?: boolean;
   tasks: SupervisorProjectionTask[];
   progress?: SupervisorProjectionProgress;
 }
@@ -11908,12 +11973,12 @@ export interface AssistantMessagesResult {
 /**
  * An RFC 3339 expiry timestamp, or null when absent.
  */
-export type AssistantEntryNullableTime = unknown;
+export type AssistantEntryNullableTime = string | null;
 
 /**
  * Whether the choice is reversible; null means unknown.
  */
-export type AssistantEntryNullableBool = unknown;
+export type AssistantEntryNullableBool = boolean | null;
 
 export interface AssistantEntrySource {
   machine: string;
@@ -11945,7 +12010,7 @@ export interface AssistantEntryDecision {
   selected: string[];
   rejected: string[];
   reason: string;
-  reversible: unknown;
+  reversible: AssistantEntryNullableBool;
 }
 
 /**
@@ -12014,7 +12079,7 @@ export interface AssistantLedgerEntry {
   relayed_via: string[];
   scope: AssistantEntryScope;
   at: string;
-  expires_at: unknown;
+  expires_at: AssistantEntryNullableTime;
   supersedes: string;
   trust: string;
   status: string;

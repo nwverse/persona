@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,14 +40,15 @@ func goalPlanLoopTranscript(cwd, prompt, condition, activeForm string, nextFire 
 func TestAssistantSessionsReportsGoal(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, proj := claudeHome(t)
-	n.metas, n.bgScans, n.state = map[string]quickMeta{}, map[string]*bgScan{}, newState()
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.state = newRecords()
 
 	const id = "11111111-1111-4111-8111-111111111111"
 	cwd := identity.AssistantDir(n.home)
 	nextFire := time.Now().UTC().Add(time.Hour)
 	transcriptPath := filepath.Join(proj, id+".jsonl")
 	writeFile(t, transcriptPath, goalPlanLoopTranscript(cwd, "keep checking until tests pass", "all tests pass", "Running tests", nextFire))
-	n.setPath(id, transcriptPath)
+	n.localTranscripts.Paths().SetNow(id, transcriptPath)
 	n.processes.Register(id, "", testProc(agentexec.ProcessStart{ID: id, Cwd: cwd, Launcher: "claude", Agent: "claude", LastActive: time.Now()}))
 
 	found := findListedSession(t, "assistantSessionsIn", n.assistantSessionsIn(nil), id)
@@ -64,7 +66,8 @@ func TestAssistantSessionsReportsGoal(t *testing.T) {
 func TestScanOfflineReportsGoal(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans, n.state = map[string]quickMeta{}, map[string]*bgScan{}, newState()
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.state = newRecords()
 
 	const id = "22222222-2222-4222-8222-222222222222"
 	cwd := identity.AssistantDir(n.home)
@@ -75,7 +78,7 @@ func TestScanOfflineReportsGoal(t *testing.T) {
 	nextFire := time.Now().UTC().Add(time.Hour)
 	// Pad past scanOffline's 2 KB small-file probe threshold.
 	writeFile(t, filepath.Join(proj, id+".jsonl"), goalPlanLoopTranscript(cwd, strings.Repeat("x", 2200), "deploy succeeds", "Verifying deploy", nextFire))
-	n.state.Sessions[id] = sessionState{Cwd: cwd, Launcher: "claude", StartedAt: time.Now()}
+	recordtest.Set(n.state, id, recordtest.Row{Cwd: cwd, Launcher: "claude", StartedAt: time.Now()})
 
 	found := findListedSession(t, "scanOffline", n.scanOffline(), id)
 	if found.Goal == nil || found.Goal.Objective != "deploy succeeds" || found.Goal.Status != proto.GoalActive {
@@ -105,9 +108,7 @@ func TestCodexAssistantsAtRestReportsGoal(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.state.mu.Lock()
-	n.state.Sessions[id] = sessionState{Cwd: cwd, Launcher: "codex", StartedAt: time.Now()}
-	n.state.mu.Unlock()
+	recordtest.Set(n.state, id, recordtest.Row{Cwd: cwd, Launcher: "codex", StartedAt: time.Now()})
 
 	found := findListedSession(t, "codexAssistantsAtRest", n.codexAssistantsAtRestIn(nil, nil), id)
 	if found.Goal == nil || found.Goal.Objective != "Keep CI green" || found.Goal.Status != proto.GoalActive {

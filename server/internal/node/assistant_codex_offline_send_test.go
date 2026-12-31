@@ -18,6 +18,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,8 +27,8 @@ func clearOfflineCodexSources(n *Node) {
 	clear(n.codices.threads)
 	n.codices.mu.Unlock()
 	n.mu.Lock()
-	clear(n.paths)
-	clear(n.pathsAt)
+	n.localTranscripts.Paths().Clear()
+	n.localTranscripts.Paths().Clear()
 	clear(n.oldCache)
 	n.mu.Unlock()
 }
@@ -39,7 +40,7 @@ func TestCodexAssistantStartTiming(t *testing.T) {
 		t.Setenv("CODEX_HOME", n.legacyCodexHome())
 		cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 		return n.logger, trace, func(ctx context.Context) error {
-			_, err := n.assistantSend(sessionexec.WithSendTrace(ctx, "timing-test"), "", cwd, "codex", "First test input.", nil, "", "")
+			_, err := n.admitAssistant(sessionexec.WithSendTrace(ctx, "timing-test"), assistantMessage{cwd: cwd, launcher: "codex", text: "First test input."})
 			return err
 		}
 	})
@@ -59,23 +60,23 @@ func TestOfflineCodexAssistantColdOpaqueSend(t *testing.T) {
 	}
 	writeOfflineAssistantHeader(t, profile, raw, cwd, map[string]any{"source": "vscode"})
 	var persisted []byte
-	n.state.persist = func(_ string, row sessionState) {
+	recordtest.OnSave(n.state, func(_ string, row recordtest.Row) {
 		var err error
 		persisted, err = json.Marshal(row)
 		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	n.state.merge(map[string]sessionState{id: {Launcher: "codex", OriginKnown: true}})
+	})
+	recordtest.Load(n.state, map[string]recordtest.Row{id: {Launcher: "codex", OriginKnown: true}})
 	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("initial list = %+v", rows)
 	}
-	var saved sessionState
+	var saved recordtest.Row
 	if err := json.Unmarshal(persisted, &saved); err != nil || saved.Cwd != cwd {
 		t.Fatalf("expected a persisted Cwd after listing, got %+v (%v)", saved, err)
 	}
-	n.state = newState()
-	n.state.merge(map[string]sessionState{id: saved})
+	n.state = newRecords()
+	recordtest.Load(n.state, map[string]recordtest.Row{id: saved})
 	clearOfflineCodexSources(n)
 	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd {
 		t.Fatalf("list with persisted Cwd and cold registry = %+v", rows)
@@ -118,7 +119,7 @@ func TestOfflineCodexAssistantSameThreadInTwoHomes(t *testing.T) {
 	if got := n.registerCodex(homeB, raw, pathB); got == "" || got == raw {
 		t.Fatalf("alternate home registry ID = %q, want an opaque ID", got)
 	}
-	n.state.put(raw, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
+	recordtest.Put(n.state, raw, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	if _, err := requestCtx(t, ctx, n, "session.send", map[string]any{"session_id": raw, "text": "Continue in A"}); err != nil {
@@ -131,7 +132,7 @@ func TestOfflineCodexAssistantSameThreadInTwoHomes(t *testing.T) {
 	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": raw})
 	requireOfflineCodexFrame(t, trace, "turn-start", map[string]string{"threadId": raw})
 	n.mu.Lock()
-	path := n.paths[raw]
+	path := n.localTranscripts.Paths().Path(raw)
 	n.mu.Unlock()
 	if path != sessionScopePathIn(pathA, nil) {
 		t.Fatalf("resumed path = %q, want %q", path, pathA)
@@ -191,7 +192,7 @@ func TestOfflineCodexAssistantColdArchivedLegacyHome(t *testing.T) {
 			if path := writeOfflineAssistantHeader(t, profileB, testThread, t.TempDir(), nil); rolloutThreadID(homeB, path) != testThread {
 				t.Fatal("alternate home fixture has no colliding raw ID")
 			}
-			n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
+			recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 			clearOfflineCodexSources(n)
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
@@ -230,7 +231,7 @@ func TestOfflineCodexAssistantKnownOpaqueRolloutRemoved(t *testing.T) {
 	if id == "" || id == testThread || n.transcriptPath(id) != path {
 		t.Fatalf("failed to install readable opaque conversation %q", id)
 	}
-	n.state.put(id, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 	if err := os.Rename(path, filepath.Join(t.TempDir(), "moved.jsonl")); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +296,7 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 			n.configureCodex(proto.CodexConfig{})
 			cwd := filepath.Join(n.dir, identity.HealthDirName(manager))
 			writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
-			n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
+			recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 			if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": manager}); err != nil {
 				t.Fatal(err)
 			}
@@ -307,16 +308,14 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 			}
 			requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
 			requireOfflineCodexFrame(t, trace, "turn-start", map[string]string{"threadId": testThread})
-			n.mu.Lock()
-			p := n.processes.Session(testThread)
-			n.mu.Unlock()
+			p := n.localSessionProc(testThread)
 			if p == nil || !p.Alive() || p.StartedWith().Cwd != cwd {
 				t.Fatal("fixture did not establish a live process in the original manager's directory")
 			}
 			waitFor(t, "the original turn to finish", func() bool {
-				_, state := n.segmentTurn(testThread)
+				_, state := nodeassistant.W122SegmentTurn(w122InterruptDeps{n.state, w122SegmentDeps{n}}, testThread)
 				observed := nowOf(p).TasksObserved
-				return state.Status == proto.StatusIdle && observed
+				return state.Status() == proto.StatusIdle && observed
 			})
 			codexapptest.ClearTrace(t, trace)
 			if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "box", "manager_id": next.id}); err != nil {
@@ -329,7 +328,7 @@ func TestOfflineCodexAssistantLiveProcessChecksManager(t *testing.T) {
 				t.Fatalf("compact returned %v", err)
 			}
 			n.codexNotified(p.Codex(), "turn/started", json.RawMessage(`{"turn":{"id":"confirmed-turn"}}`))
-			if conn, state := n.segmentTurn(testThread); conn != p.Codex() || state.Status != proto.StatusWorking || state.Reason.refused() {
+			if conn, state := nodeassistant.W122SegmentTurn(w122InterruptDeps{n.state, w122SegmentDeps{n}}, testThread); conn != p.Codex() || state.Status() != proto.StatusWorking || state.Reason().Refused() {
 				t.Fatalf("segment interrupt precondition = %+v", state)
 			}
 			if _, err := requestCtx(t, ctx, n, "assistant.segment.interrupt", map[string]any{
@@ -350,7 +349,7 @@ func TestOfflineCodexAssistantColdOperationsRejectUnownedCwd(t *testing.T) {
 	if n.registerCodex(n.legacyCodexHome(), testThread, path) != testThread {
 		t.Fatal("failed to register the inaccessible rollout")
 	}
-	n.state.put(testThread, sessionState{Launcher: "codex", OriginKnown: true})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", OriginKnown: true})
 	if err := os.MkdirAll(n.assistantFallbackDir(), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +360,7 @@ func TestOfflineCodexAssistantColdOperationsRejectUnownedCwd(t *testing.T) {
 			}); !errors.Is(err, errAssistantDirectoryUnverified) {
 				t.Fatalf("%s returned %v", method, err)
 			}
-			if st, _ := n.state.get(testThread); st.Cwd != "" {
+			if st, _ := recordtest.Get(n.state, testThread); st.Cwd != "" {
 				t.Fatalf("refused operation persisted cwd %q", st.Cwd)
 			}
 			requireNoOfflineCodexFrames(t, trace)
@@ -373,8 +372,8 @@ func TestOfflineCodexAssistantRejectsUnmappedOpaqueID(t *testing.T) {
 	n, trace := offlineCodexProcessTest(t, testThread)
 	id := codexSourceID(filepath.Join(t.TempDir(), ".codex"), testThread, n.codexHome())
 	cwd := identity.HealthDir(n.home)
-	n.state.put(id, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
-	if _, err := n.assistantSend(t.Context(), id, "", "", "Do not send", nil, "", ""); !errors.Is(err, errCodexAssistantThreadUnresolved) {
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "codex", Cwd: cwd, OriginKnown: true})
+	if _, err := n.admitAssistant(t.Context(), assistantMessage{id: id, text: "Do not send"}); !errors.Is(err, errCodexAssistantThreadUnresolved) {
 		t.Fatalf("unmapped public ID returned %v", err)
 	}
 	for _, method := range []string{"thread-resume", "thread-start", "turn-start"} {
@@ -389,11 +388,11 @@ func TestOfflineCodexAssistantColdCompactAfterList(t *testing.T) {
 	n.configureCodex(proto.CodexConfig{})
 	cwd := identity.HealthDir(n.home)
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
-	n.state.put(testThread, sessionState{OriginKnown: true})
+	recordtest.Put(n.state, testThread, recordtest.Row{OriginKnown: true})
 	if rows := n.codexAssistantsAtRestIn(nil, newListRound()); len(rows) != 1 || rows[0].SessionID != testThread {
 		t.Fatalf("list = %+v", rows)
 	}
-	if st, _ := n.state.get(testThread); st.Cwd != cwd || st.Launcher != "" {
+	if st, _ := recordtest.Get(n.state, testThread); st.Cwd != cwd || st.Launcher != "" {
 		t.Fatalf("state after listing = %+v", st)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
@@ -413,7 +412,7 @@ func TestScheduledCodexFirstTurnAfterCatalogChange(t *testing.T) {
 	hub.setCatalog("initial", nil)
 	cwd := prepareCategoriesDir(t, n, ".persona/assistant", []string{})
 	task := modelExecution{Strict: true, Origin: "task", OriginKnown: true}
-	id, err := n.assistantSend(t.Context(), "", cwd, "codex", "", nil, "", "", task)
+	id, err := n.admitAssistant(t.Context(), assistantMessage{cwd: cwd, launcher: "codex"}, task)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +422,7 @@ func TestScheduledCodexFirstTurnAfterCatalogChange(t *testing.T) {
 	// For an existing task the manager explicitly attests an ordinary origin.
 	task.Origin = ""
 	hub.setCatalog("changed", nil)
-	got, err := n.assistantSend(t.Context(), id, cwd, "codex", "First scheduled input.", nil, "", "", task)
+	got, err := n.admitAssistant(t.Context(), assistantMessage{id: id, cwd: cwd, launcher: "codex", text: "First scheduled input."}, task)
 	if err != nil || got != id {
 		t.Fatalf("first send returned %q, want %q: %v", got, id, err)
 	}
@@ -459,7 +458,7 @@ func TestEmptyCodexStartPersistence(t *testing.T) {
 			if tc.refuse {
 				codexapptest.RejectMethod(t, trace, "thread-read")
 			}
-			id, err := n.assistantSend(t.Context(), "", cwd, "codex", "", nil, "", "", ex)
+			id, err := n.admitAssistant(t.Context(), assistantMessage{cwd: cwd, launcher: "codex"}, ex)
 			if (err != nil) != tc.refuse || (id == "") != tc.refuse || fileExists(filepath.Join(trace, "turn-start")) {
 				t.Fatalf("empty start: id=%q err=%v", id, err)
 			}

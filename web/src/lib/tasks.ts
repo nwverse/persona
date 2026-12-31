@@ -234,7 +234,7 @@ export function elapsed(fromIso: string | undefined, now: number): string {
 }
 
 export function subagentTitle(a: Subagent): string {
-  return a.description || a.type || t("lib-tasks.kind_agent");
+  return a.description || a.type || t("lib-tasks.wake_kind_agent");
 }
 
 // ── a subagent call in the chat (its card, cindy's AgentTaskCard) ──

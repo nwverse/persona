@@ -108,7 +108,7 @@ func (r *roundResult) set(context, why string) {
 }
 
 // keptBusy: the round goes in as before because the conversation's process works (roundWhyBusy), so it joins that
-// process (assistantSend).
+// process (admitAssistant).
 func (r *roundResult) keptBusy() bool {
 	if r == nil {
 		return false
@@ -162,7 +162,7 @@ func (n *Node) superviseRound(ctx context.Context, r *roundResult, id string, p 
 	}
 	version := ""
 	if p != nil && p.Alive() {
-		subagentBusy := p.StartedWith().Agent == "claude" && n.hasRunningSubagent(id)
+		subagentBusy := n.subagentUnder(p)
 		working, other, running := p.RoundFit()
 		if other {
 			return kept(nodeassistant.W123RoundWhyUnsupported)
@@ -208,7 +208,7 @@ func settleFor() time.Duration { return cmp.Or(time.Duration(assistantSettle.Loa
 func (n *Node) stopSettled(ctx context.Context, p *nodeassistant.Process) bool {
 	deadline := time.Now().Add(settleFor())
 	for {
-		subagentActive := p.StartedWith().Agent == "claude" && p.Alive() && n.hasRunningSubagent(p.ID())
+		subagentActive := p.Alive() && n.subagentUnder(p)
 		n.mu.Lock()
 		held := subagentActive || n.hookFlights.active(p.ID()) || n.recoveries().Of(p.ID()) != nil
 		look, current := n.processes.LetGoAndTake(p, held, settleFor())
@@ -247,10 +247,10 @@ func (n *Node) lookSettled(p *nodeassistant.Process, wait time.Duration) {
 
 // roundSettled looks at p, a round's process, until it settled: then its row goes to the manager as no longer working
 // (assistantSessionsIn), so a supervision message it kept back goes in now, and p, marked to retire, is let go, so the
-// conversation's next message starts a process with every tool (assistantSend). Under the conversation's assistantLife
+// conversation's next message starts a process with every tool (admitAssistant). Under the conversation's assistantLife
 // lock, as a send replaces a process; stopSettled looks again.
 func (n *Node) roundSettled(p *nodeassistant.Process) {
-	subagentActive := p.StartedWith().Agent == "claude" && p.Alive() && n.hasRunningSubagent(p.ID())
+	subagentActive := p.Alive() && n.subagentUnder(p)
 	again, terminalsOnly, retire, gone, wait := p.SettledNow(subagentActive, settleFor())
 	if gone {
 		return
@@ -289,17 +289,17 @@ func (n *Node) letRetiredGo(p *nodeassistant.Process) {
 // roundTurnWait bounds how long a message that needs every tool waits for a round's process to end its turn
 // (awaitRoundTurn) before it joins that process on the round's tools, as it did without the wait. The node's RPC carries
 // no deadline: the hub waits 90 s for an app's message to a working row (hub/send.go sendWait) and the manager's drain
-// 90 s (assistant/conversations.go drainRelays); after the wait come the settle second and the start (assistantStartWait),
+// 90 s (assistant/conversations.go drainRelays); after the wait come the settle second and the start (nodeassistant.StartWait),
 // and a message sent right behind this one waits for all of it on the typing lock. A variable so tests can shorten it.
 var roundTurnWait = 30 * time.Second
 
 // awaitRoundTurn: a message that needs every tool came for p, a round's process: wait while p runs a turn (busy, a
 // compaction, a message Claude Code holds), up to roundTurnWait, so the message goes into a plain resume with every tool
-// once p settled (assistantSend, stopSettled) rather than into p on the round's tools. The caller holds the
+// once p settled (admitAssistant, stopSettled) rather than into p on the round's tools. The caller holds the
 // conversation's typing and assistantLife locks: messages sent after it wait behind it, in their order, and nothing
 // starts a turn in p meanwhile. Not for background tasks alone (they may run for hours), nor once an earlier message
 // went into p (retire): this one joins it behind that one. A recovery of p's turn that begins meanwhile is cancelled,
-// as the message would have cancelled it had it come a moment later (assistantSend); a Stop ends p at once
+// as the message would have cancelled it had it come a moment later (admitAssistant); a Stop ends p at once
 // (the assistant interrupt owner), and the message goes in once p exited. A wait says in one log line how it ended and how long it
 // took.
 func (n *Node) awaitRoundTurn(ctx context.Context, p *nodeassistant.Process) {
@@ -355,15 +355,15 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 	p := n.processes.Session(baseID)
 	n.mu.Unlock()
 	if n.state != nil {
-		cur, hasCur := n.state.get(forkID)
-		if !hasCur || cur.RoundForkOf != baseID {
-			st, _ := n.state.get(baseID)
-			from := st.forkSource()
+		cur, hasCur := n.state.Get(forkID)
+		if !hasCur || cur.RoundForkOf() != baseID {
+			st, _ := n.state.Get(baseID)
+			from := st.ForkSource()
 			if p != nil {
-				from.cwd = cmp.Or(from.cwd, p.StartedWith().Cwd)
-				from.launcher = cmp.Or(from.launcher, p.StartedWith().Launcher)
+				from.Cwd = cmp.Or(from.Cwd, p.StartedWith().Cwd)
+				from.Launcher = cmp.Or(from.Launcher, p.StartedWith().Launcher)
 			}
-			n.state.forkRound(forkID, baseID, from, st.Opening, time.Now().UTC())
+			n.state.ForkRound(forkID, baseID, from, st.Opening(), time.Now().UTC())
 		}
 	}
 	if !already {
@@ -384,8 +384,8 @@ func (n *Node) roundForkParent(id string) string {
 		return base
 	}
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok && st.RoundForkOf != "" {
-			return st.RoundForkOf
+		if st, ok := n.state.Get(id); ok && st.RoundForkOf() != "" {
+			return st.RoundForkOf()
 		}
 	}
 	return ""

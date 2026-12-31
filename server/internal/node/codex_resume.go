@@ -15,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -200,7 +200,7 @@ func (n *Node) codexCanonicalBin() string {
 
 func (n *Node) codexLookupPATH() string {
 	loaded, shellPath := mprobe.DefaultDiscovery.CodexLookupInfo()
-	return nodekit.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
+	return codexwrapper.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
 }
 
 func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
@@ -208,13 +208,13 @@ func (n *Node) codexCanonicalResumeTarget() (unsafe bool, nativeBin string) {
 	if p == "" || codexdiscovery.IsCLIExecutable(p) {
 		return false, ""
 	}
-	return nodekit.AuditCanonicalCodexResumeTarget(p, n.codexLookupPATH(), n.home, bundledCodexCLI(), codexdiscovery.IsCLIExecutable, codexWrapperProbeFn)
+	return codexwrapper.AuditCanonicalCodexResumeTarget(p, n.codexLookupPATH(), n.home, bundledCodexCLI(), codexdiscovery.IsCLIExecutable, codexWrapperProbeFn)
 }
 
 // codexResumeSafeArgv rewrites bare "codex" in argv to a verified native Codex binary when
 // canonical PATH codex is an unsafe wrapper, preserving leading assignments and trailing args.
 func (n *Node) codexResumeSafeArgv(argv []string) ([]string, error) {
-	return nodekit.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
+	return codexwrapper.CodexResumeSafeArgv(argv, n.codexCanonicalResumeTarget, scriptShown(n.codexCanonicalBin(), n.home))
 }
 
 // codexResumeLauncher is the launcher a thread started outside Persona is resumed with: the caller's when it runs
@@ -236,10 +236,10 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 		return "codex"
 	}
 	if found {
-		if nodekit.CodexArgvUsesUnsafeLookup(argv) {
+		if codexwrapper.CodexArgvUsesUnsafeLookup(argv) {
 			return fallback()
 		}
-		path := nodekit.CodexArgvCommandPath(argv)
+		path := codexwrapper.CodexArgvCommandPath(argv)
 		if path == "" && len(argv) == 1 {
 			if sp := mprobe.DefaultDiscovery.ScriptPath(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
 				path = sp
@@ -248,7 +248,7 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 		if path != "" && path != n.bin && !codexdiscovery.IsCLIExecutable(path) {
 			p, err := scriptProbeIn(path, n.home, nil)
 			if err != nil || p.Agent != "codex" || p.EnvUnknown || p.Env["CODEX_HOME"] != "" || codexOnRemote(p.Args) || codexScriptHasRemote(path, n.home) ||
-				!nodekit.CodexWrapperChainSafeForDefaultHome(path, p.Program, n.codexLookupPATH(), n.home, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn) {
+				!codexwrapper.CodexWrapperChainSafeForDefaultHome(path, p.Program, n.codexLookupPATH(), n.home, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn) {
 				return fallback()
 			}
 		}
@@ -257,7 +257,7 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 	if picked == "codex" {
 		return fallback()
 	}
-	if found && nodekit.CodexArgvInvokesBareCodex(argv) {
+	if found && codexwrapper.CodexArgvInvokesBareCodex(argv) {
 		if unsafe, nativeBin := n.codexCanonicalResumeTarget(); unsafe && nativeBin == "" {
 			return ""
 		}
@@ -279,15 +279,15 @@ func (n *Node) paneOf(id string) string {
 // it with when it did, otherwise in its rollout's directory through launcher (when it runs Codex) or plain codex.
 // What it was resumed with is kept, so the next time it comes back the same way.
 func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string, images []proto.Image, mode string) error {
-	st, mine := n.state.get(id)
-	previousMode := st.AppMode
+	saved, mine := n.state.Get(id)
+	st, previousMode := codexResumeOf(saved), saved.AppMode()
 	if mode != "" {
-		st.AppMode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
+		st.mode = "" // An explicit non-plan choice restores the launcher's own permission behavior.
 		if codexModeIsReadOnly(mode) {
-			st.AppMode = proto.ModePlan
+			st.mode = proto.ModePlan
 		}
 	}
-	complete := mine && st.Launcher != "" && st.Cwd != ""
+	complete := mine && st.launcher != "" && st.cwd != ""
 	busy := refusal(codexResumeRefused, "这个 Codex 会话正在电脑上运行（或还在启动），这次没有发送：等它出现在列表里再发。", nil)
 	if at, ok := codexResumes.Load(id); ok && time.Since(at.(time.Time)) < codexResumeHold {
 		return busy
@@ -313,20 +313,15 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 		if !ok || path == "" {
 			return refusal(codexResumeRefused, "Codex 会话请在电脑上恢复（codex resume）：找不到它的会话记录。", nil)
 		}
-		st.Launcher = n.codexResumeLauncher(ctx, launcher)
-		if st.Launcher == "" {
-			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
+		st.launcher = n.codexResumeLauncher(ctx, launcher)
+		if st.launcher == "" {
+			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, scriptShown(n.codexCanonicalBin(), n.home), "")
 		}
-		st.Cwd = metaOf(src.home, path).cwd
+		st.cwd = metaOf(src.home, path).cwd
 	}
 	err := n.resumeOtherWith(ctx, id, st, text, images)
 	if err != nil && encryptedCodexFailure(err.Error()) {
-		n.takeovers.mu.Lock()
-		if n.takeovers.failed == nil {
-			n.takeovers.failed = map[string]bool{}
-		}
-		n.takeovers.failed[id] = true
-		n.takeovers.mu.Unlock()
+		n.takeovers.Fail(id)
 		codexResumes.Delete(id)
 		return takeoverRefusal("continue_only")
 	}
@@ -335,12 +330,12 @@ func (n *Node) resumeCodexThread(ctx context.Context, id, launcher, text string,
 	} else {
 		codexResumes.Delete(id)
 	}
-	if (!complete || st.AppMode != previousMode) && (err == nil || maybeDelivered(err)) {
+	if (!complete || st.mode != previousMode) && (err == nil || maybeDelivered(err)) {
 		pane := n.paneOf(id)
 		if a, ok := n.agent(id); ok {
 			pane = a.PaneID
 		}
-		n.state.resumeCodex(id, st.Launcher, st.Cwd, st.AppMode, pane)
+		n.state.ResumeCodex(id, st.launcher, st.cwd, st.mode, pane)
 	}
 	return err
 }
@@ -355,8 +350,8 @@ func (n *Node) resumeCodexSession(ctx context.Context, id, launcher, prompt, mod
 		}
 		return n.sessionFor(id, a), nil
 	}
-	st, mine := n.state.get(id)
-	if !n.codexResumableIn(ctx, id, nil) && (n.externalCodex(id) || !mine || st.Launcher == "" || st.Cwd == "") {
+	st, mine := n.state.Get(id)
+	if !n.codexResumableIn(ctx, id, nil) && (n.externalCodex(id) || !mine || st.Launcher() == "" || st.Cwd() == "") {
 		return nil, refusal(codexResumeRefused, "这个 Codex 会话正被别的程序打开，或不是在终端里开的：请在电脑上恢复（codex resume）。", nil)
 	}
 	if err := n.resumeCodexThread(ctx, id, launcher, prompt, nil, mode); err != nil {

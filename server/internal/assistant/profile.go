@@ -732,9 +732,8 @@ func (v Settings) hasTaskWorkspaceSettings() (bool, []string) {
 	return on, leaders
 }
 
-// directPromptOn is whether the main conversation has the direct prompt profile. It joins the tier, which the profile
-// holds, and the switch, which promptprofile does.
-func (v Settings) directPromptOn() bool { return v.Prompt.Direct(v.Permissions.SavedAutonomous()) }
+// directPromptOn is whether the main conversation has the direct prompt profile (assistant.prompt_direct).
+func (v Settings) directPromptOn() bool { return v.Prompt.Direct() }
 
 func (v Settings) restartAutoResumeOn() bool { return settings.BoolOn(v.RestartAutoResume) }
 func (s *Service) collaborationRolesEnabled(ctx context.Context) bool {
@@ -1466,11 +1465,11 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	policy := supervisionDigestPolicyOf(v)
 	retention, reclaimOnPRMerged, reclaimOnArchive := s.managedWorkspace().ReclaimPolicy(ctx)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
-		PromptWorkerSlim:              v.Prompt.WorkerSlim(v.Permissions.SavedAutonomous()),
+		PromptWorkerSlim:              v.Prompt.WorkerSlim(),
 		ApprovalMirrorMain:            quietOn(v.ApprovalMirrorMain),
 		ApprovalInlinePreview:         quietOn(v.ApprovalInlinePreview),
 		ApprovalInlinePreviewMaxChars: proto.ApprovalInlinePreviewMaxChars(v.ApprovalInlinePreviewMaxChars),
@@ -1516,7 +1515,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundHoldsTurn:         v.MainBackground.HoldsTurn(),
 		MainBackgroundToNotifications:   v.MainBackground.ToNotifications(),
 		WorkGuide:                       v.Prompt.WorkGuide(),
-		PromptRuntimeSlim:               v.Prompt.RuntimeSlim(v.Permissions.SavedAutonomous()),
+		PromptRuntimeSlim:               v.Prompt.RuntimeSlim(),
 		UsageTaskOutcomes:               v.UsageOutcomes.On(),
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes),
@@ -1615,7 +1614,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		AutoSupervisionMessages:         autoSupervisionOf(v),
 		AutoSupervisionMode:             supervisionModeOf(v),
 		SupervisionTriage:               v.supervisionTriageOn(),
-		PromptContextDedup:              v.Prompt.ContextDedup(v.Permissions.SavedAutonomous()),
+		PromptContextDedup:              v.Prompt.ContextDedup(),
 		ScheduleConclusionRelay:         v.Schedules.ConclusionRelay(v.Permissions.SavedAutonomous()),
 		ScheduleLauncherFallback:        v.Schedules.LauncherFallback(v.Permissions.SavedAutonomous()),
 		NextSuggestions:                 v.NextStep.On()}
@@ -1810,7 +1809,7 @@ func (s *Service) profileRoutes() {
 				out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
 			}
 			out.ConversationPinCapabilities = caps
-			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() && out.settingsFields.Features.On(featurechannel.FeatureHealthMainChat()) {
+			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() {
 				out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
 			}
 			membership.Apply(out.Conversations, out.Manager, s.sameMachine)

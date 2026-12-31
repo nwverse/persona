@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 )
 
 // writeRecords appends at least n bytes of the lines Claude Code 2.1.32x writes after a run's last message, none of which
@@ -40,7 +41,7 @@ func listedIDs(n *Node) map[string]bool {
 func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 	t.Setenv("PERSONA_HOME", "")
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const (
 		oneShot   = "5d500000-0000-4000-8000-000000000001"
 		resumed   = "5d500000-0000-4000-8000-000000000002" // started by `claude -p`, then resumed in a terminal
@@ -62,7 +63,7 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 	)
 	n.listPolicy.ReplaceKeep(map[string]bool{kept: true})
 	n.forked = map[string]bool{fork: true}
-	n.state.Sessions[driven] = sessionState{Cwd: "/src/app"}
+	recordtest.Set(n.state, driven, recordtest.Row{Cwd: "/src/app"})
 	projects := filepath.Join(home, ".claude", "projects")
 	dir := filepath.Join(projects, "-src-app")
 	under := func(root, sub string) string {
@@ -143,10 +144,10 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 // While the node still loads which sessions it keeps state for, no one-shot run is left out: one it drove might be.
 func TestOneShotRunsListedWhileStateLoads(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const id = "5d500000-0000-4000-8000-0000000000f1"
 	writeClaudeRun(t, filepath.Join(home, ".claude", "projects", "-src-app"), id, time.Minute, "sdk-cli")
-	n.state.beginLoad()
+	n.state.BeginLoad()
 	if !listedIDs(n)[id] {
 		t.Fatal("left out while the state loads")
 	}
@@ -155,7 +156,7 @@ func TestOneShotRunsListedWhileStateLoads(t *testing.T) {
 // Persona's state directory where PERSONA_HOME puts it, and reached through a link: what is started under it is listed.
 func TestOneShotRunsUnderAMovedOrLinkedStateDirectoryAreListed(t *testing.T) {
 	n, home := testNodeBeforePrepareHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	custom := filepath.Join(home, "elsewhere", "persona-state")
 	t.Setenv("PERSONA_HOME", custom)
 	real := filepath.Join(home, "real-persona")
@@ -180,7 +181,7 @@ func TestOneShotRunsUnderAMovedOrLinkedStateDirectoryAreListed(t *testing.T) {
 // being parsed: a script running `claude -p` all day does not push the user's older sessions out.
 func TestOneShotRunsDoNotTakeTheCap(t *testing.T) {
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-src-app")
 	for i := 0; i < 85; i++ {
 		writeClaudeRun(t, dir, fmt.Sprintf("5d5ff000-0000-4000-8000-%012d", i), time.Duration(i+1)*time.Minute, "sdk-cli")
@@ -191,7 +192,7 @@ func TestOneShotRunsDoNotTakeTheCap(t *testing.T) {
 	if len(rows) != 1 || rows[0].SessionID != older {
 		t.Fatalf("rows = %d, want only the user's older session", len(rows))
 	}
-	if len(n.metas) > 1 {
-		t.Fatalf("parsed %d transcripts, want only the listed one", len(n.metas))
+	if n.transcriptMetaCache.Metas().Len() > 1 {
+		t.Fatalf("parsed %d transcripts, want only the listed one", n.transcriptMetaCache.Metas().Len())
 	}
 }

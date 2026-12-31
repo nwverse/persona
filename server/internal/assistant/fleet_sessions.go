@@ -5,7 +5,6 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"time"
@@ -15,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -463,7 +461,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
-	hide, reviewWorktrees := s.fleetVisibility(pubCtx, pubCfg, machine, list, archived.Rows)
+	hide, reviewWorktrees := s.fleetVisibility(pubCtx, pubCfg, machine, list, archived.Rows, fleetinventory.ArchivedBots(s.agentDirs, machine, archived))
 	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
 	// Decoration can overlap a replacement of the device connection.
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
@@ -772,8 +770,8 @@ func (s *Service) fleetVisibility(ctx context.Context, cfg Settings, machine str
 	hide := logicalrow.CloneHiddenKeys(s.reviewerSessions())
 	for _, rows := range groups {
 		if len(rows) > 0 {
-			hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(ctx, machine, rows))
-			hide = logicalrow.MergeHiddenKeys(hide, s.shadowedAssistantKeys(cfg, machine, rows))
+			hide = logicalrow.MergeHiddenKeys(hide, s.hiddenBackgroundRoundForks(ctx, machine, rows), s.shadowedAssistantKeys(cfg, machine, rows),
+				fleetinventory.BlockedBots(s.agentDirs, machine, rows))
 		}
 	}
 	return hide, fleetinventory.CollectReviewWorktrees(machine, mustSessionReviews(s), func(e sessionReview) (string, string) { return e.MachineID, e.Worktree })
@@ -949,53 +947,12 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r.mu.RUnlock()
 }
 
-// todoWorkSource yields the todo fields the conversation-work projection reads. The caller holds s.todos.mu.
-func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time)) convworkapply.TodoSource {
-	return func(yield convworkapply.TodoYield) {
-		for _, t := range todos {
-			if t == nil {
-				continue
-			}
-			h, until := held(t.ID)
-			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.StateOf(*t), h, until)
-		}
-	}
-}
-
-func (s *Service) withTodoWorkSource(fn func(uint64, convworkapply.TodoSource)) {
-	held := s.briefingHolds()
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	fn(s.todos.gen.Load(), todoWorkSource(s.todos.todos, held))
-}
-
-func (s *Service) buildTodoIndexSnapshotLocked() fleetinventory.TodoIndexSnapshot {
-	var b fleetinventory.TodoIndexBuilder
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		openOrFailed := t.DoneAt == nil || t.StartError != ""
-		b.AddTodo(t.ID, t.Origin, openOrFailed)
-		for _, a := range t.Agents {
-			b.AddAgent(t.ID, a.MachineID, a.SessionID, a.Source == todobook.SourceReview, a.Source == sourceLeader, !openOrFailed)
-		}
-	}
-	return b.Build()
-}
-
-func (s *Service) withTodoIndexSnapshot(fn func(uint64, func() fleetinventory.TodoIndexSnapshot)) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	fn(s.todos.gen.Load(), s.buildTodoIndexSnapshotLocked)
-}
-
 // decorateConversationWork runs after folding, so Hierarchy.Children and Fold.TodoLinked are the single source for child sessions (cross-machine, multi-level and archive/hide filtered).
 func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
 	s.fleet.foldMu.Lock()
 	fold := s.fleet.folds[mid]
 	s.fleet.foldMu.Unlock()
-	s.todos.workCache.DecorateCached(list, time.Now(), s.todos.gen.Load(), s.withTodoWorkSource, fold.TodoLinked())
+	s.todos.decorateWork(list, time.Now(), s.briefingHolds, fold.TodoLinked())
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {

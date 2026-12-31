@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -227,7 +227,7 @@ func (n *Node) codexArchiveSafeCmd(ctx context.Context, launcher, home, sub, thr
 		}
 		return nil
 	}
-	bin, cmdArgs, env, handled, err := nodekit.PlanCodexArchiveDirect(
+	bin, cmdArgs, env, handled, err := codexwrapper.PlanCodexArchiveDirect(
 		argv, ok, n.codexCanonicalResumeTarget, shellEnv, sub, thread, os.Environ(), n.codexLookupPATH(),
 	)
 	if !handled || err != nil {
@@ -266,10 +266,10 @@ var codexArchiveCommand = func(ctx context.Context, n *Node, launcher, home, sub
 // CODEX_HOME is the thread's home either way.
 func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, archive bool) error {
 	launcher := n.codexResumeLauncher(ctx, "codex")
-	if st, mine := n.state.get(id); mine && st.Launcher != "" {
+	if st, mine := n.state.Get(id); mine && st.Launcher() != "" {
 		// A managed launcher (personad launch) runs its own words, not the shell's codex: plain codex instead.
-		if _, managed := n.managed.Launcher(st.Launcher); !managed {
-			launcher = n.codexResumeLauncher(ctx, st.Launcher)
+		if _, managed := n.managed.Launcher(st.Launcher()); !managed {
+			launcher = n.codexResumeLauncher(ctx, st.Launcher())
 		}
 	}
 	if launcher == "" {
@@ -294,5 +294,5 @@ func (n *Node) codexArchiveCLI(ctx context.Context, id, home, thread string, arc
 // codexSubcommandShell runs `<launcher> <sub> "$@"` in an interactive shell: launcher is plain codex, an alias of
 // it, or a quoted absolute binary path.
 func codexSubcommandShell(launcher, sub string) string {
-	return nodekit.CodexSubcommandShell(launcher, sub)
+	return codexwrapper.CodexSubcommandShell(launcher, sub)
 }

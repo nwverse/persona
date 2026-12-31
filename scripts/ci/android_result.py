@@ -7,16 +7,23 @@ import sys
 
 LANES = (
     "lint-core-module",
-    "lint-feature",
-    "lint-app-platform",
+    "lint-feature-heavy",
+    "lint-feature-other",
+    "lint-app",
+    "lint-platform-spacepro",
     "build-checks",
     "test-feature-chat",
     "test-feature-settings",
+    "test-feature-assistant-agents",
     "test-feature-other",
     "test-core-module",
-    "test-app-platform",
-    "core-alone",
-    "hub-editions",
+    "test-app-debug",
+    "test-app-release",
+    "test-platform-spacepro",
+    "core-alone-test",
+    "core-alone-lint",
+    "hub-edition-core-only",
+    "hub-edition-full",
 )
 SCHEMA = 1
 

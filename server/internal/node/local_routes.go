@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/resident"
@@ -80,9 +81,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 		cancel()
 	}()
 
-	if req.Kind == terminalOutputOpen {
+	if req.Kind == termhost.OutputOpenKind {
 		if !terminalOutputSocketPrivate(c, binding) {
-			refuseTerminalOutput(c)
+			termhost.RefuseOutput(c)
 			return
 		}
 		n.serveTerminalOutput(ctx, c, req.Input)
@@ -115,7 +116,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			p := n.processes.Session(id)
-			return p != nil && p.StartedWith().Agent == "claude" && !p.StartedWith().Guest && p.Origin() != originInbox && p.Attributable()
+			return p.ProvesHooks()
 		}
 		return n.handleHookWithResult(ctx, req, owns, func(id, tool string, out any) any {
 			out, postWrite = n.receipts.Attach(ctx, id, tool, out, owns, n.peer.Call)
@@ -615,7 +616,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 	b, _ := json.Marshal(resp)
 	if written, err := c.Write(append(b, '\n')); err == nil && written == len(b)+1 {
 		if recoveryDelivered != nil {
-			n.state.hookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
+			n.state.HookRecoveryDelivered(recoveryDelivered.session, recoveryDelivered.checkpoint)
 		}
 		if postWrite != nil {
 			postWrite()

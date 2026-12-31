@@ -1,14 +1,14 @@
 // Wire types for the external source bindings and policies endpoints.
 import { ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
 import type { LeaderInfo } from "../../lib/direction-names";
-import type {
-  Direction,
-  DirectionAgent,
-  DirectionCounts,
-  DirectionFiledSession,
-  DirectionTask,
-  DirectionTaskState,
-  DirectionTree,
+import {
+  normalizeFiledSession,
+  type Direction,
+  type DirectionAgent,
+  type DirectionCounts,
+  type DirectionTask,
+  type DirectionTaskState,
+  type DirectionTree,
 } from "../../lib/direction-tree";
 import { defaultManager, onDefaultManager, sameManager } from "../../lib/manager-choice";
 import { currentRoster } from "../../lib/managers";
@@ -606,7 +606,7 @@ export function resetScopedDirectionTrees() {
 
 export function hasActiveTreeAgent(agents: readonly DirectionAgent[] | undefined): boolean {
   if (!agents?.length) return false;
-  return agents.some((agent) => agent.state === "working" || hasActiveTreeAgent(agent.children));
+  return agents.some((agent) => (agent.state === "working" && agent.background_waiting !== true) || hasActiveTreeAgent(agent.children));
 }
 
 function validScopedAgent(raw: unknown): raw is DirectionAgent {
@@ -619,24 +619,6 @@ function normalizeScopedAgent(raw: DirectionAgent): DirectionAgent {
     title: raw.title ?? "",
     state: raw.state ?? "",
     children: Array.isArray(raw.children) ? raw.children.filter(validScopedAgent).map(normalizeScopedAgent) : [],
-  };
-}
-
-function normalizeScopedSession(raw: unknown): DirectionFiledSession | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const r = raw as Partial<Record<keyof DirectionFiledSession, unknown>>;
-  if (typeof r.machine_id !== "string" || !r.machine_id || typeof r.session_id !== "string" || !r.session_id) return undefined;
-  const at = typeof r.at === "string" && r.at ? r.at : undefined;
-  const agent = typeof r.agent === "string" && r.agent ? r.agent : undefined;
-  return {
-    machine_id: r.machine_id,
-    session_id: r.session_id,
-    title: typeof r.title === "string" ? r.title : "",
-    ...(agent ? { agent } : {}),
-    ...(r.assistant === true ? { assistant: true } : {}),
-    source: typeof r.source === "string" ? r.source : "",
-    ...(at ? { at } : {}),
-    state: typeof r.state === "string" ? r.state : "",
   };
 }
 
@@ -664,7 +646,7 @@ function normalizeScopedDirectionTree(raw: unknown): DirectionTree | null {
     .map((d) => {
       const counts = normalizeScopedCounts(d.counts);
       const sessions = Array.isArray(d.sessions)
-        ? d.sessions.map(normalizeScopedSession).filter((s): s is DirectionFiledSession => s !== undefined)
+        ? d.sessions.map(normalizeFiledSession).filter((s) => s !== undefined)
         : [];
       const tasks: DirectionTask[] = (Array.isArray(d.tasks) ? d.tasks : [])
         .filter((td): td is DirectionTask => Boolean(td) && typeof (td as DirectionTask).id === "string")
@@ -687,11 +669,11 @@ function normalizeScopedDirectionTree(raw: unknown): DirectionTree | null {
             agents: (Array.isArray(td.agents) ? td.agents : []).filter(validScopedAgent).map(normalizeScopedAgent),
           };
         });
-      // Strictly preserve the hub's live `running` flag; never treat task state `working` as active execution.
+      // Preserve the hub's legacy rollup. Older responses can fall back to active agents or filed sessions.
       const running =
         typeof d.running === "boolean"
           ? d.running
-          : tasks.some((td) => hasActiveTreeAgent(td.agents)) || sessions.some((s) => s.state === "working");
+          : tasks.some((td) => hasActiveTreeAgent(td.agents)) || sessions.some((s) => s.state === "working" && !s.background_waiting);
       return {
         id: d.id,
         name: typeof d.name === "string" ? d.name : "",

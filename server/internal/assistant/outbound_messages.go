@@ -80,7 +80,7 @@ func (h outboundComposeHost) Knowledge() (*kb.Engine, string) {
 	return h.s.knowledge.Current(), h.s.knowledge.Dir()
 }
 func (h outboundComposeHost) ActiveTodoContext(ctx context.Context, machine, session, explicitTodoID string) (outboundcomposeadapt.TodoContext, bool) {
-	t, ok := h.s.openTodoOfAgent(machine, session)
+	t, ok := h.s.todos.activeTodo([2]string{machine, session})
 	if !ok && explicitTodoID != "" {
 		t, ok, _ = h.s.todo(ctx, explicitTodoID)
 	}
@@ -133,7 +133,7 @@ func (s *Service) outboundSessionRestricted(ctx context.Context, machine, sessio
 	if c, ok := s.session(ctx, machine, session); ok && s.trackPolicy(ctx, runSpace(c)).Strictness() > 0 {
 		return true
 	}
-	t, open := s.openTodoOfAgent(machine, session)
+	t, open := s.todos.activeTodo([2]string{machine, session})
 	return open && s.todoRestrictedForOutbound(ctx, machine, t)
 }
 func (s *Service) recordNodeDocWrite(ctx context.Context, machine string, params json.RawMessage) {
@@ -418,7 +418,7 @@ func (s *Service) OutboundSendBlocked(ctx context.Context, machine, session stri
 	if s.selfPolicy(ctx, session).ConfirmsOutbound() || s.meetingHooks().JustMeNow(machine, session) {
 		return true
 	}
-	if t, open := s.openTodoOfAgent(machine, session); open && s.todoPolicyBlocked(ctx, machine, t) {
+	if t, open := s.todos.activeTodo([2]string{machine, session}); open && s.todoPolicyBlocked(ctx, machine, t) {
 		return true
 	}
 	return false
@@ -618,6 +618,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 				}
 				if !needsPrivacyReview && !hasVoiceHardBlocks {
 					sendApproval := a
+					ctx := outboundvoice.WithApprovalKind(ctx, outboundvoice.KindCompositeOneShot, s.store())
 					curIdentity, hasConsumed, consumeErr := sender.ConsumeBot(ctx, compositeMatcher, machine, session, in.Channel, in.Target, payloadHash, &sendApproval)
 					if consumeErr != nil {
 						return "", consumeErr
@@ -669,7 +670,13 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	allowUserAuto := func(allowed bool) bool {
 		return !settings.OutboundUserConfirm(ctx, s.store()) && allowed && quietOn(s.settings(ctx).ApprovalInlinePreview) && !prepared.HasAllMention()
 	}
-	usedUserFallback := allowUserAuto(s.autonomousCaller(ctx, machine, session).Allowed())
+	msgCaller := func() autonomy.TrustDecision {
+		if allowUserAuto(true) {
+			return s.ownerChannelAppOutboundCaller(ctx, machine, session)
+		}
+		return s.autonomousCaller(ctx, machine, session)
+	}
+	usedUserFallback := allowUserAuto(msgCaller().Allowed())
 	defaultSender := outboundvoice.ChooseMessageSendDefaultSenderWithUserFallback(prepOptions, in.Channel, in.Target, in.ReplyTo, in.SourceAccount, identity, usedUserFallback)
 	protoOpts := outboundvoice.ToProtoSenderOptions(prepOptions, outboundtext.SanitizeDisplay)
 	var autoFixes []proto.VoiceAutoFixCode
@@ -688,7 +695,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 		replyPreview = s.lookupInboxReplyPreview(in.Channel, in.Target, in.ReplyTo, visCfg)
 	}
 	// A failed standing probe must not become autonomous delivery through another option.
-	callerNowAllowed := s.autonomousCaller(ctx, machine, session).Allowed()
+	callerNowAllowed := msgCaller().Allowed()
 	defaultSender, autoSendEligible := outboundvoice.ResolveMessageSendAutoSend(prepOptions, protoOpts, in.Channel, in.Target, in.ReplyTo, in.SourceAccount, identity, defaultSender, grant != nil, usedUserFallback, allowUserAuto(callerNowAllowed), callerNowAllowed, autonomy.MessageSendSenderAllowsAutonomousWithUser)
 	if !needsPrivacyReview && autoSendEligible && privacyScreenedText != prepared.WireText {
 		needsPrivacyReview, privacyScreenedText = s.outboundPrivacyNeedsOwner(ctx, outboundcomposeadapt.JoinPrivacyText(prepared.WireText, msgIntent)), prepared.WireText

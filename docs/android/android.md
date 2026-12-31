@@ -671,6 +671,59 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
 - Tests: `HttpBotChatsTest`, `BotChatsRepositoryTest`, `BotChatsTest` (`core:domain`), `BotChatsSheetTest`, `ChatBotsTest`,
   `GroupAgentBotsTest`; screenshots `BotChatsShotsTest` in `build/bot-chats-shots/`.
 
+### A bot handled in Orca only (#51008)
+
+Who it serves: people who blocked the folder of one of their bots on its computer. The owner's decision is that such a bot is handled
+in Orca only. The hub decides it and refuses the rest (docs/protocol/protocol.md "Agent directory visibility"); the app says so and
+offers nothing that would be refused.
+
+- **What says it**: `bot.blocked` on the bot's row, on a session or on a card, HTTP 403 with the code `bot_blocked`, and the `error`
+  frame that a new subscription to its chat gets, with that code. Nothing else: not a missing field, an empty list, a computer that is away,
+  a Hide rule, another 403, a chat that fails to load or falls silent, or an older hub. A subscription that was open gets no word of its
+  own, so an open page follows the bots' rows. An `agents` event names the rows that changed; one that the list leaves out, since the
+  user took the bot off it, is read by itself (`AgentBotsApi.row`). It holds for one bot id on one computer of one hub group, never for a name (`BotRef`, `OrcaOnly` in `core:contracts`).
+- **What each word is about**: the bot's own row, for the bot with all of its chats. A card, a refusal and the `error` frame, for the one
+  chat they name: it can work in a blocked folder while its bot's is free. Such a chat is held at once and alone, and the bots' rows are
+  asked for, also while no page follows them, since the whole bot may be blocked (`OrcaOnlyBook.doubt`).
+- **One state per hub group** (`OrcaOnlyBook`, kept by `AgentBotsRepository` on the phone as `bots-in-orca`). Rows, pushes and refusals
+  overtake each other, so a row frees a bot only when it was asked for after the last word that held it, and so does a chat that was gone
+  from the list and is back. A failed read, an empty list and a restart change nothing. A chat opens again only once the hub offers it: in
+  the list, in the bot's own list of chats or by the chat's own row, both asked for when the bot is free again or the list of sessions has
+  changed, and by its bot's row (`sessionId`) unless a word was about the chat itself. Its own row also says whose a chat is that was
+  refused while no list here had it, and offers nothing before the bot was said to be free: it can be older than the block. A bot entered
+  by hand has a row without any `bot` while it is free, so the row that said it is blocked is remembered and says the lift too.
+- **The bots' rows** keep their name, state, counts and place, without their words. A tap says to handle the bot in Orca.
+- **An open chat** (`rememberBotInOrca`, `BotInOrcaPage`, in `ShellChat` and `ChatDestination`): the page stays where it is, with a neutral
+  notice in place of the conversation, the composer, the cards, the pickers and the files and terminal over it. There is no button to
+  Orca. The draft and the messages that did not go can be read and copied. `HubChatRepository` stops following the chat at once and
+  gives out none of what it has; what is on the disk stays. The page follows the bots, so it opens again by itself, with its draft.
+- **Cards** stay with their id, place and count, to read only and without what they ask (`Interaction.inOrcaOnly`, made from the few fields
+  that say which card it is, so a new field stays out by itself). The owner decided that only the hint that the bot waits and the count
+  remain, so a hub may send such a card without its content: it is the same card here as one with it. The mark says it, never what is missing. `HubInteractionCenter` refuses every answer before it is sent, however
+  old the screen it was given on. A refused answer is no answer. The hub's next word on a card opens it again, not the bot's row.
+  A hub or a computer that starts again meanwhile does not put the card up any more, also not after the block: it goes with the next list and
+  is never brought back from what the phone kept, and nothing calls it answered. The bot's row still counts it.
+- **Notifications**: a request on the shade is drawn again without its words and buttons, silently and as old as it was; none is
+  posted for one that is not there yet. A direct reply sends nothing and brings the request back to read only. If the hub is the first to
+  refuse, the claim is given back, since nothing was answered. A button of a request that is no longer listed says where it is
+  answered, not that it was handled. A finished turn's notification of such a chat is taken away.
+- **Messages** (`OutboxMessageSender.connectBots`): what waits to be sent is taken off the queue as the block comes, also while offline, and
+  never goes by itself afterwards; it stands as not sent, for the user to send. `bot_blocked` is about one try: after one whose outcome is
+  not known, also one the user sent again, the message stays "needs review" under its id and is not sent again. Its receipt on the hub may
+  still settle it (`MessageRequest.receiptOnly`); the chat is not read for that. A share still in the queue uploads nothing.
+- **New chats** keep to the rules above for a refusal: a first try is over, one after an unknown outcome keeps its id.
+- **Lists that still have such a session** (often for a moment: a refusal, a card or the bot's row can come before the list) show it by
+  the bot's name, with its state, place and counts, without words and actions (`Session.inOrcaOnly`). `OrcaOnlyContractTest` fills every
+  field a session has, every kind of `AgentReason` in its view included, and names the few texts that may stay, so a new field fails there
+  until somebody decides. A start has no row and no chat before the phone has read what is blocked (`AgentBotsRepository.known`). Search answers stay on the page while the query does, so both searches
+  (`AgentsViewModel.archivedSearchHits`, `AssistantFullSearch`) take the words away when a bot is blocked later.
+- Tests: `OrcaOnlyContractTest`, `OrcaOnlyRulesTest`, `OrcaOnlyBookTest` (with a hub whose words overtake each other at random),
+  `BotInOrcaTest`, `AgentBotsRepositoryTest`, `BotChatsRepositoryTest`, `BotRefusalsTest`, `BotInOrcaPageTest`, `AgentsBotsTest`,
+  `HttpAgentBotsTest`, `ArchivedAgentsParityTest`, `UnifiedAgentSearchArchivedTest`,
+  `InteractionNotificationPostingTest`, `NotificationExecutionTest`, `PendingRequestCatchUpTest`, `GroupAgentBotsTest`, `PlatformEntryTest`,
+  and `BotInOrcaHubTest`, the app's own runtime and network stack against two made-up hubs that use the same ids;
+  screenshots in `build/bot-in-orca-shots/` and `build/bots-shots/`.
+
 ## Orca worktrees: create, rename and delete (#17054)
 
 Who it serves: people who run Agents in Orca worktrees on their computers (Agents, not Assistant). The same flows as the
@@ -1327,13 +1380,11 @@ metadata; the app never guesses it.
 - **Input**: the Gradle property `-PpersonaBuildCommit`, then the environment variable `PERSONA_BUILD_COMMIT`, then `unknown`. An empty value is
   the same as not set. Any other value must be 7 to 64 hex digits (stored lowercase) or `unknown`; otherwise the build fails, so a branch
   name, a path or a stray space never reaches the APK. Gradle does not run git and reads no private configuration for this.
-- **Who passes it**: `scripts/ci/android.sh` (`PERSONA_BUILD_COMMIT`, else the runner's public `GITHUB_SHA`, else `unknown`);
+- **Who passes it**: `scripts/ci/android.sh` (`PERSONA_BUILD_COMMIT`, else the runner's public `GITHUB_SHA` on APK-producing lanes `full` and `build-checks`, else `unknown` so non-APK lint/test lanes keep `:app` remote Gradle Build Cache keys commit-invariant, #51244);
   `scripts/release/android_release_worker.py` (the full sha of the checkout it builds, for main and version-tag builds alike);
   `scripts/app/android.sh release` (this repository's `HEAD`, `unknown` when it cannot be read). Debug, test, lint and shots builds
   pass nothing and show Unknown, unless the caller sets the property or variable. A working tree with uncommitted changes still shows
-  its `HEAD`; the local release does not add a dirty mark. CI passes it on its one Gradle invocation, which runs lint, tests and
-  `:app:assembleDebug` together, so it is not injected only where the APK is produced; doing that would take a second invocation per
-  lane. Whether the changing value costs build or configuration cache hits is not measured.
+  its `HEAD`; the local release does not add a dirty mark.
 - **About**: the row's title is Commit. With a commit it shows the first 12 characters in the code font on one line (no chevron);
   tapping the row copies the whole commit through `rememberCopy()`, with a "Build commit copied" notice. Without one it shows the
   localized Unknown and does nothing on tap. Strings: `strings_about.xml` in `values`, `values-zh`, `values-ja`.
@@ -1831,7 +1882,7 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
 on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-checks` lane's tasks and its tests on their own, the `test-core-module` lane runs
-the `:module:*` tests, the `core-alone` lane runs the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-editions` lane runs the real-hub client check.
+the `:module:*` tests, the `core-alone-test` and `core-alone-lint` lanes run the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-edition-core-only` and `hub-edition-full` lanes run the real-hub client checks in parallel.
 
 **Adding a module:**
 

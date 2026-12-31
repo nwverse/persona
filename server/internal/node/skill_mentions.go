@@ -34,7 +34,7 @@ func withSkillOwner(ctx context.Context, owner string) context.Context {
 	return context.WithValue(ctx, skillOwnerKey{}, owner)
 }
 
-// skillCatalog uses the same launcher/profile selection as assistantSend. The manager supplies cwd,
+// skillCatalog uses the same launcher/profile selection as admitAssistant. The manager supplies cwd,
 // not a request's arbitrary filesystem path. External runtimes need their own inventory contract.
 func (n *Node) skillCatalog(ctx context.Context, in skillCatalogRequest) (assistantskills.Catalog, error) {
 	out := assistantskills.Catalog{Version: 1, Skills: []assistantskills.Entry{}}
@@ -59,10 +59,10 @@ func (n *Node) skillCatalog(ctx context.Context, in skillCatalogRequest) (assist
 		entries, _, err = agyCLI{plainCLI{n}}.discoverSkills(ctx, &in)
 	} else {
 		if in.Launcher == "" && in.SessionID != "" && n.state != nil {
-			if st, ok := n.state.get(in.SessionID); ok && st.Launcher != "" &&
-				n.assistantRuntime(st.Launcher) == nil && n.runtimeOf(st.Launcher) == nil {
-				if m, ok := n.managed.Launcher(st.Launcher); !ok || m.AgentType() != agyAgent {
-					in.Launcher = st.Launcher
+			if st, ok := n.state.Get(in.SessionID); ok && st.Launcher() != "" &&
+				n.assistantRuntime(st.Launcher()) == nil && n.runtimeOf(st.Launcher()) == nil {
+				if m, ok := n.managed.Launcher(st.Launcher()); !ok || m.AgentType() != agyAgent {
+					in.Launcher = st.Launcher()
 				}
 			}
 		}

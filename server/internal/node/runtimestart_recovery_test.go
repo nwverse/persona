@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -94,7 +95,7 @@ func TestRuntimeRowsSayWhichSessionsPersonaStarted(t *testing.T) {
 	}
 	agy, companion, _ := runtimeCompactFixture(t)
 	const id = "agy-11111111-2222-4333-8444-555555555553"
-	agy.state.put(id, sessionState{Launcher: "agy", Cwd: "/project"})
+	recordtest.Put(agy.state, id, recordtest.Row{Launcher: "agy", Cwd: "/project"})
 	pushAgyRow(t, agy, companion, proto.Session{SessionID: id, Status: proto.StatusDone, Hierarchy: &proto.SessionHierarchy{ScheduledRun: true}})
 	if row := listed(t, agy)[id]; !row.StartedByPersona || row.Hierarchy == nil || !row.Hierarchy.ScheduledRun || row.AgentIntroduced() {
 		t.Fatal("Node must restore launch ownership and preserve scheduler evidence independently of agent origin")
@@ -186,7 +187,7 @@ func TestRuntimeBranchGoesOnWithItsLauncher(t *testing.T) {
 	host.mu.Lock()
 	branch = id
 	host.mu.Unlock()
-	if st, _ := n.state.get(id); st.Launcher != "my-claude" {
+	if st, _ := recordtest.Get(n.state, id); st.Launcher != "my-claude" {
 		t.Fatalf("the branch's launcher: %q", st.Launcher)
 	}
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "carry on", "client_msg_id": "m-branch"}); err != nil {
@@ -235,7 +236,7 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 	h := n.runtimes.byRuntime(proto.EnginePaseo)
 	n.runtimes.mu.Unlock()
 	n.mu.Lock()
-	before := n.watches[sdkSession]
+	before := n.watchBook.ActiveValue(sdkSession)
 	n.mu.Unlock()
 	if h == nil || !n.runtimes.watches.Load().On(h.serial, sdkSession) || before == nil {
 		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.watches.Load().On(h.serial, sdkSession), before != nil)
@@ -249,7 +250,7 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 		t.Fatal("the runtime's list did not make the session its own")
 	}
 	n.mu.Lock()
-	after := n.watches[sdkSession]
+	after := n.watchBook.ActiveValue(sdkSession)
 	n.mu.Unlock()
 	if got := len(host.got("session.watch")); got != 1 || after != before || len(host.got("session.unwatch")) != 0 {
 		t.Fatalf("after the list: %d watches, %d unwatches, the same transcript watch %v", got, len(host.got("session.unwatch")), after == before)

@@ -118,7 +118,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	n.panes = boundPanes(nil)
 	for _, a := range agents {
 		a.id = newUUID()
-		line := n.agentCommand(withHerdrAgent("claude", termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
+		line := n.agentCommand(withHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
 		t.Logf("LIVE start %s in %s: %s", a.name, a.pane, line)
 		if err := c.PaneRun(ctx, a.pane, line); err != nil {
 			t.Fatal(err)
@@ -137,13 +137,11 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 			t.Fatalf("%s: no claude runs %s", a.name, a.id)
 		}
 		t.Logf("LIVE started %s: pid %d, --settings %q --model %q CLAUDE_CONFIG_DIR=%q", a.name, a.start.pid, a.start.settings, a.start.model, a.start.configDir)
-		st, _ := n.state.get(a.id) // the record control.go keeps for the start
+		st, _ := recordtest.Get(n.state, a.id) // the record control.go keeps for the start
 		st.Launcher = a.spec.Launcher
-		n.state.put(a.id, st)
+		recordtest.Put(n.state, a.id, st)
 		n.holdResume(ctx, h, a.pane, a.id, a.spec) // as control.go does after a start
-		n.mu.Lock()
-		got := n.launches[a.pane]
-		n.mu.Unlock()
+		got, _ := n.launches.Of(a.pane)
 		if got.Server == "" || got.Server != c.ServerID() {
 			t.Fatalf("%s: resume command not recorded against this server (%q, server %q)", a.name, got.Server, c.ServerID())
 		}

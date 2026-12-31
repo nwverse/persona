@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +33,7 @@ func viewErrorsClaude(t *testing.T, n *Node, stdin interface {
 	n.mu.Lock()
 	n.processes.Register(testThread, "", p)
 	n.mu.Unlock()
-	n.state.put(testThread, sessionState{Launcher: "claude", Cwd: p.StartedWith().Cwd, StartedAt: time.Now().UTC()})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude", Cwd: p.StartedWith().Cwd, StartedAt: time.Now().UTC()})
 	return p
 }
 
@@ -46,7 +47,7 @@ func TestViewErrorsGoWithAClaudeMessageAndAreAckedAfterIt(t *testing.T) {
 
 	// A message that does not go out acks nothing: the errors wait for the next one.
 	p := viewErrorsClaude(t, n, failingStdin{})
-	if _, err := n.assistantSend(context.Background(), testThread, p.StartedWith().Cwd, "claude", "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "hello"}); err == nil {
 		t.Fatal("a failed write answered ok")
 	}
 	if fh.ackCount() != 0 {
@@ -55,7 +56,7 @@ func TestViewErrorsGoWithAClaudeMessageAndAreAckedAfterIt(t *testing.T) {
 
 	in := &stdinBuf{}
 	p = viewErrorsClaude(t, n, in)
-	if _, err := n.assistantSend(context.Background(), testThread, p.StartedWith().Cwd, "claude", "hello", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	var msg struct {
@@ -103,12 +104,12 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(testThread, "", p)
 	n.mu.Unlock()
-	n.state.put(testThread, sessionState{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC()})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: launcher, Cwd: cwd, StartedAt: time.Now().UTC()})
 
 	f.mu.Lock()
 	f.errors = map[string]string{"turn/start": "overloaded"}
 	f.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), testThread, cwd, launcher, "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, launcher: launcher, text: "hello"}); err == nil {
 		t.Fatal("a refused turn answered ok")
 	}
 	if fh.ackCount() != 0 {
@@ -119,7 +120,7 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 	f.errors = nil
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
 	f.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), testThread, cwd, launcher, "hello", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, launcher: launcher, text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	ts := f.sent("turn/start")
@@ -229,7 +230,7 @@ func TestViewErrorsNotAckedWhenClaudeDoesNotStart(t *testing.T) {
 	fh.mu.Lock()
 	fh.context = viewErrorsAnswer
 	fh.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}); err == nil {
 		t.Fatal("a launcher that did not start answered ok")
 	}
 	time.Sleep(50 * time.Millisecond)
