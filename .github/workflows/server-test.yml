@@ -112,26 +112,28 @@ jobs:
 
   # The lanes' checks without a test shard. With tests they are a job of their own, so that a failing check hides no test
   # result and neither takes the other's time. CI's routine dispatch passes tests: false (ci.yml's server_tests): then only
-  # the parallel build sub-lanes (build-compile, build-windows, build-tags, build-modules-1..10, build-archguard,
-  # build-smoke, build-core-sample, build-schedule-sample, build-n1) and the core-only install from packages (core-other)
-  # run, keeping every PR job under 4 minutes on warm caches while preserving 100% check coverage. The test shards run on
-  # a direct dispatch of this workflow (tests defaults to true) or with ci.yml's server_tests.
+  # the parallel build sub-lanes (build-compile, build-vet-1..3, build-windows, build-windows-vet-1..3, build-tags,
+  # build-modules-1..10, build-archguard, build-smoke, build-core-sample, build-schedule-sample, build-n1) and the
+  # core-only install from packages (core-other) run, keeping every PR job under 3 minutes on warm caches while preserving
+  # 100% check coverage. The test shards run on a direct dispatch of this workflow (tests defaults to true) or with
+  # ci.yml's server_tests.
   build:
     name: Server ${{ matrix.shard }} (no tests)
     runs-on: persona-linux-heavy
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 23
+      max-parallel: 29
       matrix:
-        shard: ${{ fromJSON(inputs.tests && '["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || '["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]') }}
+        shard: ${{ fromJSON(inputs.tests && '["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || '["build-compile", "build-vet-1", "build-vet-2", "build-vet-3", "build-windows", "build-windows-vet-1", "build-windows-vet-2", "build-windows-vet-3", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-modules-6", "build-modules-7", "build-modules-8", "build-modules-9", "build-modules-10", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]') }}
     env:
       CI_SERVER_SHARD: ${{ matrix.shard }}
       CI_SERVER_TESTS: '0'
-      # Four caches: build (Linux compile/vet/tests, written by build-compile), build-windows (windows/amd64 cross-build/vet,
-      # written by build-windows), build-tags (release build-tags Linux+darwin/arm64, written by build-tags), and
-      # core-other (CGO_ENABLED=0 release programs, written by core-other). Each cache has exactly one writer.
-      CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (matrix.shard == 'build-windows' && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || 'build')) }}
+      # Four caches: build (Linux build-only cache written by build-compile, ~786 MB zstd, shared by vet/modules/smoke/
+      # samples/tests), build-windows (windows/amd64 build-only cache written by build-windows, shared by build-windows-vet-*),
+      # build-tags (release build-tags Linux+darwin/arm64, written by build-tags), and core-other (CGO_ENABLED=0 release
+      # programs, written by core-other). Each cache has exactly one writer.
+      CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (startsWith(matrix.shard, 'build-windows') && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || 'build')) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -158,7 +160,7 @@ jobs:
           restore-keys: |
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ env.CI_GO_CACHE }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             server-go-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ env.CI_GO_CACHE }}-
-            ${{ (matrix.shard == 'build-windows' || matrix.shard == 'build-tags') && format('server-go-build-v2-{0}-{1}-{2}-build-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
+            ${{ (startsWith(matrix.shard, 'build-windows') || matrix.shard == 'build-tags') && format('server-go-build-v2-{0}-{1}-{2}-build-{3}-', runner.os, runner.arch, steps.go.outputs.go-version, hashFiles('server/go.sum', 'sdk/go/go.sum')) || '' }}
       # Rewind restored Go build cache entries past Go's 1-hour mtimeInterval before Server checks run so Go refreshes
       # only the entries this run actually hits, letting trim-go-cache.sh drop every unused entry with zero accumulation.
       - name: Prepare Go build cache for trimming
