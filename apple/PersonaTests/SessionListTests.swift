@@ -499,6 +499,31 @@ import PersonaWire
         #expect(list.rows.count == 200)
     }
 
+    @Test func expiredCursorKeepsFirstCopiesAndReadsToUniqueDepth() async {
+        var requests: [String?] = []
+        var ids = 0
+        let list = SessionListModel<String>(id: { ids += 1; return String($0.prefix(1)) }, removalID: { $0 }, fetch: { _, cursor, _ in
+            requests.append(cursor)
+            if requests.count == 1 {
+                return SessionListPage(sessions: ["a0", "b0"], hasMore: true, nextCursor: "old", revision: "r0", total: 5)
+            }
+            switch cursor {
+            case "old": throw APIError(status: 409, message: "expired")
+            case nil: return SessionListPage(sessions: ["a1", "a2"], hasMore: true, nextCursor: "p2", revision: "r1", total: 5)
+            case "p2": return SessionListPage(sessions: ["a3", "b1", "b2"], hasMore: true, nextCursor: "p3", revision: "r1", total: 5)
+            case "p3": return SessionListPage(sessions: ["c1", "d1"], hasMore: true, nextCursor: "p4", revision: "r1", total: 5)
+            default: throw APIError(status: 400, message: "unexpected cursor")
+            }
+        }, counts: { _ in counts(5) })
+        await list.load()
+        let initialIDs = ids
+        await list.next()
+        #expect(requests == [nil, "old", nil, "p2", "p3"])
+        #expect(list.rows == ["a1", "b1", "c1", "d1"])
+        #expect(ids - initialIDs == 7)
+        #expect(list.hasMore && list.revision == "r1")
+    }
+
     /// The fresh window changing mid-read fails the read once and keeps the rows; it never starts over from 50.
     @Test func revisionChangeWhileRereadingKeepsTheRows() async throws {
         var expired = false

@@ -460,18 +460,19 @@ import PersonaWire
         let first = try await fetch(query, nil, nil)
         try Task.checkCancellation()
         guard generation == gen else { return }
-        var fresh = unique(first.sessions)
+        var seen = Set<String>()
+        var fresh: [Row] = []
         var page = first
         var pager = CursorPager()
-        while fresh.count < depth, page.hasMore == true, let next = page.nextCursor {
+        while true {
+            for row in page.sessions where seen.insert(id(row)).inserted { fresh.append(row) }
+            guard fresh.count < depth, page.hasMore == true, let next = page.nextCursor else { break }
             guard pager.markVisited(next) else { throw APIError(status: 0, message: "Repeated list cursor") }
             page = try await fetch(query, next, nil)
             try Task.checkCancellation()
             guard generation == gen else { return }
             // Not a 409: the recovery below would start over from the first page and shrink the list after all.
             guard page.revision == first.revision else { throw APIError(status: 0, message: "List snapshot changed") }
-            let seen = Set(fresh.map(id))
-            fresh += unique(page.sessions.filter { !seen.contains(id($0)) })
         }
         rows = fresh
         keep(page.spaceOrder ?? first.spaceOrder)
