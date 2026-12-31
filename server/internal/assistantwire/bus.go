@@ -610,7 +610,7 @@ var Routes = []string{
 	"POST /api/v1/assistant/tasks/{id}/skip-next",
 	"DELETE /api/v1/assistant/tasks/{id}/skip-next",
 	"POST /api/v1/assistant/tasks/{id}/fresh",
-		"GET /api/v1/assistant/places",
+	"GET /api/v1/assistant/places",
 	"GET /api/v1/assistant/repositories",
 	"GET /api/v1/assistant/repositories/{id}",
 	"GET /api/v1/assistant/repositories/providers",
