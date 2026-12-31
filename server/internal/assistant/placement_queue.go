@@ -65,22 +65,6 @@ var (
 	pendingPlacementRetryInterval = 30 * time.Second
 )
 
-// taskPlacementWait persists automatic placement state inside TaskQueue so hub restarts resume cleanly.
-type taskPlacementWait struct {
-	Version    int       `json:"version"`
-	BatchID    string    `json:"batch_id,omitempty"`
-	BatchSize  int       `json:"batch_size,omitempty"`
-	BatchIndex int       `json:"batch_index,omitempty"`
-	EnqueuedAt time.Time `json:"enqueued_at"`
-	FallbackAt time.Time `json:"fallback_at"`
-	DeferUntil time.Time `json:"defer_until,omitempty"`
-	LastReason string    `json:"last_reason,omitempty"`
-	Notified   bool      `json:"notified,omitempty"`
-	// CapacityOnly marks the last selection as hard-eligible candidates blocked only by capacity; such a wait has
-	// no 30-minute deadline.
-	CapacityOnly bool `json:"capacity_only,omitempty"`
-}
-
 // placementSchedulerBook holds short-TTL active scheduler leases and coordinates fallback sweeps.
 type placementSchedulerBook struct {
 	mu              sync.Mutex

@@ -1067,7 +1067,7 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 			}
 		}
 		if active {
-			if err := clearTodoQueuedPlansTx(ctx, tx, id); err != nil {
+			if err := clearTodoQueuedPlansTx(ctx, tx, id, false); err != nil {
 				return err
 			}
 		}
@@ -1077,16 +1077,24 @@ func (d *DB) SetTodoSomeday(ctx context.Context, id string, until *time.Time) (r
 	return row, err
 }
 
+// A reopened run cannot adopt or retire the previous run's session.
+func clearClosedAdmissionsTx(ctx context.Context, tx pgx.Tx, id string) error {
+	return editTodoQueuesTx(ctx, tx, id, false, "closed_admission")
+}
+
 // clearTodoQueuedPlansTx removes a to-do's queued start from its started task plans in the same transaction as
 // the state change: the plan queue and the to-do change together or not at all (#39660). The affected plans are
 // locked in id order before they are read and rewritten, so a sibling task another transaction edits and commits
 // while this one waits on the row lock is kept rather than overwritten by a stale snapshot.
-func clearTodoQueuedPlansTx(ctx context.Context, tx pgx.Tx, todoID string) error {
+func clearTodoQueuedPlansTx(ctx context.Context, tx pgx.Tx, todoID string, closing bool) error {
+	return editTodoQueuesTx(ctx, tx, todoID, closing, "queue")
+}
+
+func editTodoQueuesTx(ctx context.Context, tx pgx.Tx, todoID string, closing bool, field string) error {
 	rows, err := tx.Query(ctx, `SELECT id FROM task_plans
 		WHERE state = 'started' AND has_queue IS NOT FALSE AND jsonb_typeof(tasks) = 'array'
-		  AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text))
-		  AND jsonb_path_exists(tasks, '$[*] ? (@.todo_id == $id && @.queue.type() == "object")', jsonb_build_object('id', $1::text))
-		ORDER BY id FOR UPDATE`, todoID)
+		  AND tasks @> jsonb_build_array(jsonb_build_object('todo_id', $1::text, $2::text, '{}'::jsonb))
+		ORDER BY id FOR UPDATE`, todoID, field)
 	if err != nil {
 		return err
 	}
@@ -1095,15 +1103,20 @@ func clearTodoQueuedPlansTx(ctx context.Context, tx pgx.Tx, todoID string) error
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE task_plans p SET tasks = next.tasks,
-			has_queue = COALESCE(jsonb_path_exists(next.tasks, '$[*].queue ? (@.type() == "object")'), false),
+			has_queue = COALESCE(jsonb_path_exists(next.tasks, `+queueWorkPath+`), false),
 			updated_at = clock_timestamp()
 		FROM (
-			SELECT p2.id, jsonb_agg(CASE WHEN e->>'todo_id' = $1 AND jsonb_typeof(e->'queue') = 'object' THEN e - 'queue' ELSE e END ORDER BY o) AS tasks
+			SELECT p2.id, jsonb_agg(CASE WHEN e->>'todo_id' = $1 AND jsonb_typeof(e->$4::text) = 'object' THEN
+				CASE WHEN $3 AND e->'queue'->>'claimed' = 'true' AND e->'queue'->>'reconnect_machine' <> ''
+					AND e->>'start_op_id' <> '' AND e->'start_attempt' IS NULL AND e->'todo_run' IS NOT NULL
+				THEN (e - 'queue') || jsonb_build_object('closed_admission', e->'queue')
+				ELSE e - $4::text END
+				ELSE e END ORDER BY o) AS tasks
 			FROM task_plans p2
 			JOIN LATERAL jsonb_array_elements(p2.tasks) WITH ORDINALITY AS a(e, o) ON true
 			WHERE p2.id = ANY($2::text[])
 			GROUP BY p2.id
-		) next WHERE p.id = next.id`, todoID, ids)
+		) next WHERE p.id = next.id`, todoID, ids, closing, field)
 	return err
 }
 
@@ -1252,7 +1265,7 @@ func rebindPlanTaskRunTx(ctx context.Context, tx pgx.Tx, planID string, index in
 	// Only the verified admission operation can retire its interruption markers.
 	var clear []string
 	if claim, ok := ctx.Value(planClaimCheckKey{}).(planClaimCheck); ok && claim.machine != "" {
-		clear = []string{"queue", "start_op_id", "dispatch_action_key", "error", "error_code", "error_args", "retry_with"}
+		clear = []string{"queue", "closed_admission", "start_op_id", "dispatch_action_key", "error", "error_code", "error_args", "retry_with"}
 	}
 	tag, err := tx.Exec(ctx, `WITH updated AS (
 		SELECT id, jsonb_set(tasks, ARRAY[$2::integer::text],
@@ -1260,7 +1273,7 @@ func rebindPlanTaskRunTx(ctx context.Context, tx pgx.Tx, planID string, index in
 		FROM task_plans WHERE id = $1 AND state = 'started' AND tasks->$2::integer->>'todo_id' = $4
 	)
 	UPDATE task_plans p SET tasks = updated.tasks,
-		has_queue = jsonb_path_exists(updated.tasks, '$[*].queue ? (@.type() == "object")'),
+		has_queue = jsonb_path_exists(updated.tasks, `+queueWorkPath+`),
 		updated_at = clock_timestamp() FROM updated WHERE p.id = updated.id`,
 		planID, index, raw, todoID, clear)
 	if err != nil {
@@ -1297,7 +1310,7 @@ func settleRecoveredTodoPlansTx(ctx context.Context, tx pgx.Tx, todoID string, p
 		return err
 	}
 	_, err = tx.Exec(ctx, `UPDATE task_plans p SET tasks = next.tasks,
-			has_queue = COALESCE(jsonb_path_exists(next.tasks, '$[*].queue ? (@.type() == "object")'), false),
+			has_queue = COALESCE(jsonb_path_exists(next.tasks, `+queueWorkPath+`), false),
 			updated_at = clock_timestamp()
 		FROM (
 			SELECT p2.id, jsonb_agg(
@@ -1770,7 +1783,10 @@ func (d *DB) deleteTodoTx(ctx context.Context, tx pgx.Tx, id string) error {
 	} else if err != nil {
 		return err
 	}
-	if err := clearTodoQueuedPlansTx(ctx, tx, id); err != nil {
+	if err := clearTodoQueuedPlansTx(ctx, tx, id, false); err != nil {
+		return err
+	}
+	if err := clearClosedAdmissionsTx(ctx, tx, id); err != nil {
 		return err
 	}
 	if err := d.closeTrackedTodoTx(ctx, tx, id); err != nil {
@@ -2349,6 +2365,10 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 		committedRun, err = d.linkTodoRunTx(ctx, tx, todoID, startError, linkedAt, expected, false, handedOver, recoverStartFailed)
 		if err != nil {
 			return err
+		}
+		// Consume the receipt with the link so an old callback cannot register it again.
+		if claim, ok := ctx.Value(planClaimCheckKey{}).(planClaimCheck); ok && claim.machine != "" && allowDone && planLocked && expected != nil {
+			return rebindPlanTaskRunTx(ctx, tx, settlement.planID, settlement.index, todoID, *expected)
 		}
 		if committedRun != nil && expected != nil && planLocked {
 			if err := rebindPlanTaskRunTx(ctx, tx, settlement.planID, settlement.index, todoID, *committedRun); err != nil {

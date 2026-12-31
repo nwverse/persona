@@ -1819,3 +1819,101 @@ func TestAdmissionRelayedReplyPG(t *testing.T) {
 		})
 	}
 }
+
+func TestAuditAdmissionClockRollbackPG(t *testing.T) {
+	st, old, f, p, td := queuedSettlement(t)
+	holdAdmissionReply(t, old, f)
+	q := loadedQueue(t, old, p.ID)
+	if q == nil || !q.Claimed || q.ReconnectMachine == "" {
+		t.Fatal("expected an unanswered durable launch")
+	}
+	// An advanced boot cutoff must not let recovery take a live local dispatch.
+	mustDo(t, old.recoverAdmissionQueueClaims(t.Context(), time.Now().Add(time.Hour)))
+	if !startfailure.SameQueue(q, loadedQueue(t, old, p.ID)) {
+		t.Fatal("recovery took the live claim")
+	}
+	fresh, h, d := admissionHubWithStore(t, st)
+	holdDigest(fresh)
+	// A preflight claim on the same manager must survive the very same scan.
+	busyOverloaded(d)
+	live, other := startAdmissionRecoveryTask(t, fresh, *admissionPlanTask("busy", machineFixed))
+	claim := fresh.tasks.starts.TrackAdmission(other.TodoID)
+	defer fresh.tasks.starts.Finish(claim, proto.Session{}, false)
+	mustDo(t, fresh.patchPlanTask(t.Context(), live, 0, func(pt *PlanTask) { pt.Queue.Claimed = true }))
+	fresh.tasks.recoverBefore = q.QueuedAt.Add(-time.Second)
+	answerAdmissionStarted(h)
+	recoverAndSweepAdmission(t, fresh, d)
+	mustDo(t, fresh.recoverAdmissionQueueClaims(t.Context(), fresh.tasks.recoverBefore))
+	sweepAndSettle(t, fresh, t.Context())
+	if held := loadedQueue(t, fresh, live); held == nil || !held.Claimed {
+		t.Fatal("local preflight claim was released")
+	}
+	state := todoNow(fresh, td.ID)
+	if loadedQueue(t, fresh, p.ID) != nil || len(state.Agents) != 1 || state.Agents[0].SessionID != "existing" || st.Receipts.Load() != 0 {
+		t.Fatalf("lost old claim: settled=%v agents=%d receipts=%d", fresh.tasks.admissionClaimsRecovered.Load(), len(state.Agents), st.Receipts.Load())
+	}
+	if len(taskStartMachines(h)) != 0 || len(taskStartMachines(f)) != 1 {
+		t.Fatal("uncertain request was replayed")
+	}
+}
+
+func TestAuditCloseBetweenPendingAndStartedPG(t *testing.T) {
+	for _, action := range []string{"done", "cancel", "reopen"} {
+		t.Run(action, func(t *testing.T) {
+			st, old, f, p, td := queuedSettlement(t)
+			// The old RPC is released only in cleanup. Recovery must work without it.
+			holdAdmissionReply(t, old, f)
+			fresh, h, d := admissionHubWithStore(t, st)
+			holdDigest(fresh)
+			h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
+				return proto.StartStatus{State: proto.StartStatusPending}, nil
+			})
+			recoverAndSweepAdmission(t, fresh, d)
+			if q := loadedQueue(t, fresh, p.ID); q == nil || !q.Claimed || fresh.tasks.admissionClaimsRecovered.Load() {
+				t.Fatal("operation was not pending")
+			}
+			ctx := t.Context()
+			var err error
+			if action == "cancel" {
+				_, err = fresh.cancelTodo(ctx, td.ID, "cancel", nil)
+			} else {
+				_, err = fresh.editTodo(ctx, td.ID, todoDoneEdit(true))
+			}
+			mustDo(t, err)
+			if action != "done" {
+				sweepAndSettle(t, fresh, ctx)
+				h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) { return nil, rpc.ErrDropped })
+				mustDo(t, fresh.recoverAdmissionQueueClaims(ctx, fresh.tasks.recoverBefore))
+				if loadedQueue(t, fresh, p.ID) != nil || fresh.tasks.admissionClaimsRecovered.Load() || len(taskStartMachines(h)) != 0 {
+					t.Fatal("closed launch was requeued, forgotten or dispatched")
+				}
+				if action == "reopen" {
+					_, err = fresh.editTodo(ctx, td.ID, todoDoneEdit(false))
+					mustDo(t, err)
+				}
+				fresh, h, d = admissionHubWithStore(t, st)
+				holdDigest(fresh)
+				busyHealthy(d)
+			}
+			answerAdmissionStarted(h)
+			mustDo(t, fresh.recoverAdmissionQueueClaims(ctx, fresh.tasks.recoverBefore))
+			sweepAndSettle(t, fresh, ctx)
+			reader, _, _ := admissionHubWithStore(t, st)
+			mustDo(t, reader.ensureTodosLoaded(ctx))
+			got := todoNow(reader, td.ID)
+			if pt := loadAdmissionRecoveryTask(t, reader, p.ID); pt.Queue != nil || pt.closedAdmission != nil || got.Cancelled() != (action == "cancel") {
+				t.Fatal("settlement left queue work or changed cancellation")
+			}
+			if action == "reopen" {
+				if got.DoneAt != nil || len(got.Agents) != 0 || got.StartError != "" {
+					t.Fatal("late link changed the reopened run")
+				}
+			} else if got.DoneAt == nil || len(got.Agents) != 1 || got.Agents[0].SessionID != "existing" || got.StartError != "" {
+				t.Fatalf("closed=%v links=%d error=%q", got.DoneAt != nil, len(got.Agents), got.StartError)
+			}
+			if len(taskStartMachines(h)) != 0 || len(taskStartMachines(f)) != 1 || st.Receipts.Load() != 0 {
+				t.Fatal("unexpected dispatch or failure receipt")
+			}
+		})
+	}
+}

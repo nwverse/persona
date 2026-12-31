@@ -2,6 +2,7 @@ package taskapp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,9 +10,56 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
+
+// TaskQueue persists an admission wait across hub restarts.
+type TaskQueue[W any] struct {
+	Reason           string         `json:"reason"`          // Localized refusal shown on the task card.
+	Key              string         `json:"key,omitempty"`   // Stable refusal key, when known.
+	Attempt          int            `json:"attempt"`         // Refusals in this queue episode.
+	QueuedAt         time.Time      `json:"queued_at"`       // First refusal in this episode.
+	NextAt           time.Time      `json:"next_at"`         // Retry deadline or ordinary claim acquisition time.
+	Retry            bool           `json:"retry,omitempty"` // A retry has already reported its first failure.
+	Claimed          bool           `json:"claimed,omitempty"`
+	Blockers         []string       `json:"blockers,omitempty"`
+	Gateway          *GatewayWait   `json:"gateway_wait,omitempty"`
+	Workspace        *W             `json:"workspace_wait,omitempty"`
+	Placement        *PlacementWait `json:"placement_wait,omitempty"`
+	ReconnectMachine string         `json:"reconnect_machine,omitempty"`
+}
+
+// Released clears only the preflight ownership, preserving the wait episode.
+func (q TaskQueue[W]) Released(now time.Time, interval time.Duration, reconnect, blocker bool) *TaskQueue[W] {
+	q.Claimed = false
+	q.NextAt = startfailure.ReleasedDeadline(q.NextAt, now, interval, reconnect, blocker)
+	return &q
+}
+
+// PlacementWait persists automatic placement state inside TaskQueue so hub restarts resume cleanly.
+type PlacementWait struct {
+	Version    int       `json:"version"`
+	BatchID    string    `json:"batch_id,omitempty"`
+	BatchSize  int       `json:"batch_size,omitempty"`
+	BatchIndex int       `json:"batch_index,omitempty"`
+	EnqueuedAt time.Time `json:"enqueued_at"`
+	FallbackAt time.Time `json:"fallback_at"`
+	DeferUntil time.Time `json:"defer_until,omitempty"`
+	LastReason string    `json:"last_reason,omitempty"`
+	Notified   bool      `json:"notified,omitempty"`
+	// CapacityOnly marks the last selection as hard-eligible candidates blocked only by capacity; such a wait has
+	// no 30-minute deadline.
+	CapacityOnly bool `json:"capacity_only,omitempty"`
+}
+
+type GatewayWait struct {
+	Pool     assistantwire.GatewayQuotaPool `json:"pool"`
+	Launcher string                         `json:"launcher"`
+	Since    time.Time                      `json:"since"`
+	Deadline time.Time                      `json:"deadline"`
+}
 
 // PlanTaskSettlementStore checks the same locked task for both outcomes.
 type PlanTaskSettlementStore interface {
@@ -53,6 +101,22 @@ type admissionClaim struct {
 }
 
 func (r *AdmissionRecovery) Load() bool { return r.done.Load() }
+
+// ClaimSnapshot stays stable when closure moves a claim out of the dispatch queue.
+func (queue *TaskQueue[W]) ClaimSnapshot(run *db.TodoRun, op string) string {
+	raw, _ := json.Marshal([3]any{queue, run, op})
+	return string(raw)
+}
+
+// Tracks lets the ordinary sweep handle a closure outside the startup snapshot,
+// even while a different machine has not answered. Avoid waiting behind node I/O.
+func (r *AdmissionRecovery) Tracks(plan string, index int, todo, snapshot string) bool {
+	if !r.mu.TryLock() {
+		return true
+	}
+	defer r.mu.Unlock()
+	return r.pending[admissionClaim{plan, todo, index, snapshot}]
+}
 
 // VisitAdmission runs the recovery action only for a claim from the first pass.
 type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() error)

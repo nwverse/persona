@@ -44,30 +44,12 @@ func (s *Service) blockerWaitQueue(ctx context.Context, refs []string) *TaskQueu
 	if len(refs) > 0 {
 		reason = i18n.T(s.lang(ctx), "assistant-tasks.waiting_for_prerequisites", i18n.Args{"blockers": strings.Join(refs, ", ")})
 	}
-	return &TaskQueue{
-		Key:      blockerWaitQueueKey,
-		Reason:   reason,
-		QueuedAt: now,
-		NextAt:   now,
-		Blockers: append([]string(nil), refs...),
-	}
+	return &TaskQueue{Key: blockerWaitQueueKey, Reason: reason, QueuedAt: now, NextAt: now, Blockers: append([]string(nil), refs...)}
 }
 
-// TaskQueue persists an admission wait across hub restarts.
-type TaskQueue struct {
-	Reason           string             `json:"reason"`          // Localized refusal shown on the task card.
-	Key              string             `json:"key,omitempty"`   // Stable refusal key, when known.
-	Attempt          int                `json:"attempt"`         // Refusals in this queue episode.
-	QueuedAt         time.Time          `json:"queued_at"`       // First refusal in this episode.
-	NextAt           time.Time          `json:"next_at"`         // Retry deadline or ordinary claim acquisition time.
-	Retry            bool               `json:"retry,omitempty"` // A retry has already reported its first failure.
-	Claimed          bool               `json:"claimed,omitempty"`
-	Blockers         []string           `json:"blockers,omitempty"`
-	Gateway          *taskGatewayWait   `json:"gateway_wait,omitempty"`
-	Workspace        *taskWorkspaceWait `json:"workspace_wait,omitempty"`
-	Placement        *taskPlacementWait `json:"placement_wait,omitempty"`
-	ReconnectMachine string             `json:"reconnect_machine,omitempty"`
-}
+type TaskQueue = taskapp.TaskQueue[taskWorkspaceWait]
+type taskGatewayWait = taskapp.GatewayWait
+type taskPlacementWait = taskapp.PlacementWait
 
 // queueAdmissionRefusal parks a task the admission gate refused instead of failing it. The claim held by the start
 // is released in runPlanTaskStart's defer, so a queued task holds no machine or direction slot while it waits.
@@ -237,24 +219,31 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				continue
 			}
 			for i, pt := range p.Tasks {
+				pt.Queue = cmp.Or(pt.Queue, pt.closedAdmission)
 				q := pt.Queue
-				// A sibling edit can advance the plan timestamp past startup.
-				if pt.TodoID == "" || pt.Error != "" || !admissionQueueClaimRecoverable(pt, q) || q.QueuedAt.After(before) || s.tasks.starts.AdmissionBusy(pt.TodoID) {
+				// TrackAdmission precedes the claim write. Wall time cannot identify its owner.
+				if pt.TodoID == "" || pt.Error != "" || !admissionQueueClaimRecoverable(pt, q) || pt.reconnectQueued() && q.QueuedAt.After(before) || s.tasks.starts.AdmissionBusy(pt.TodoID) {
 					continue
 				}
 				pt.planID, pt.planIndex = p.ID, i
-				snapshot, _ := json.Marshal([3]any{q, pt.run, pt.StartOpID})
-				visit(p.ID, i, pt.TodoID, string(snapshot), func() error {
-					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
+				snapshot := q.ClaimSnapshot(pt.run, pt.StartOpID)
+				visit(p.ID, i, pt.TodoID, snapshot, func() error {
+					todo, ok, _, err := s.todoNowResult(ctx, pt.TodoID)
+					if err != nil {
+						return err
+					}
+					closed := todo.DoneAt != nil || todo.Cancelled()
+					if pt.closedAdmission != nil || ok && closed && pt.sentAdmission() {
+						return s.reconcileAdmissionStart(ctx, p, pt, true)
+					}
+					if !ok || closed || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
 						return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, nil, queueCAS))
 					}
 					if pt.startAttempt == nil && (pt.reconnectQueued() || pt.StartOpID != "" || q.ReconnectMachine != "") {
-						return s.reconcileAdmissionStart(ctx, p, pt)
+						return s.reconcileAdmissionStart(ctx, p, pt, false)
 					}
-					released := *q
-					released.Claimed = false
-					released.NextAt = startfailure.ReleasedDeadline(q.NextAt, time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
-					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, &released, queueCAS))
+					released := q.Released(time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
+					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, released, queueCAS))
 				})
 			}
 		}
@@ -284,6 +273,13 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			continue
 		}
 		for i := range p.Tasks {
+			if pt := p.Tasks[i]; pt.Queue == nil && pt.closedAdmission != nil && !s.tasks.starts.AdmissionBusy(pt.TodoID) &&
+				!s.tasks.admissionClaimsRecovered.Tracks(p.ID, i, pt.TodoID, pt.closedAdmission.ClaimSnapshot(pt.run, pt.StartOpID)) {
+				pt.planID, pt.planIndex, pt.Queue = p.ID, i, pt.closedAdmission
+				if err := s.reconcileAdmissionStart(cctx, p, pt, true); err != nil && !errors.Is(err, startfailure.ErrStillPending) {
+					s.logf("task %s: reconcile closed start: %v", pt.TodoID, err)
+				}
+			}
 			if p.Tasks[i].Queue != nil {
 				td, _ := s.todoNow(p.Tasks[i].TodoID)
 				entries = append(entries, queuedEntry{plan: p, idx: i, pt: p.Tasks[i], todo: td})
@@ -309,7 +305,11 @@ func (s *Service) sweepAdmissionQueue(ctx context.Context) {
 			if q.Key == pendingPlacementQueueKey {
 				s.placementSched.cooldowns.ClearTask(pt.TodoID)
 			}
-			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) { t.Queue = nil }); err != nil {
+			if err := s.patchPlanTask(cctx, p.ID, i, func(t *PlanTask) {
+				if t.TodoID == pt.TodoID && !t.sentAdmission() && startfailure.SameQueue(t.Queue, q) {
+					t.Queue = nil
+				}
+			}); err != nil {
 				s.logf("task %s: admission queue: clear ended task: %v", pt.TodoID, err)
 			}
 			continue
@@ -675,6 +675,9 @@ func (t PlanTask) guardAdmission(ctx context.Context, linking bool) context.Cont
 		}
 		current := stored.PlanTask
 		current.run, current.startAttempt = stored.Run, stored.StartAttempt
+		if stored.ClosedAdmission != nil {
+			return linking && closed && t.matchesClearedLaunch(current) && startfailure.SameQueue(stored.ClosedAdmission, t.Queue)
+		}
 		return current.StartOpID == t.StartOpID && (sameAdmissionClaim(current, t) || linking && (closed || current.Error != "") && t.matchesClearedLaunch(current))
 	})
 }
@@ -703,19 +706,25 @@ func (s *Service) recordAdmissionLaunch(ctx context.Context, t *PlanTask, machin
 
 // An operation ID lets us ask about a launch even on a node that cannot
 // deduplicate it. An absent or inconclusive answer never authorizes a replay.
-func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask) error {
+func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask, closed bool) error {
+	if closed && !pt.sentAdmission() {
+		return startfailure.ErrAttemptSuperseded
+	}
 	machine := cmp.Or(pt.Queue.ReconnectMachine, pt.Machine)
 	status, ok := s.queryStartOpStatus(ctx, machine, pt.StartOpID)
 	if ok {
-		if pt.sentAdmission() && status.State == proto.StartStatusPending && time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout())) {
+		if pt.sentAdmission() && status.State == proto.StartStatusPending && (closed || time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout()))) {
 			return startfailure.ErrStillPending
 		}
-		row, _, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
+		row, stopped, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
 			func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, machine) },
 			func(sid string) proto.Session { row, _ := s.session(ctx, machine, sid); return row },
 			func(sid string) bool { _, stopped := s.startedSession(ctx, machine, sid); return stopped })
 		if row.SessionID != "" && !(pt.Readonly && startfailure.SessionReportsWritable(row)) {
 			pt.startedAgent = row.Agent
+			if closed {
+				return s.linkPlanAgent(ctx, pt, machine, row.SessionID, true)
+			}
 			if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) || s.linkPlanAgent(ctx, pt, machine, row.SessionID, false) != nil {
 				return taskapp.AdmissionWrite(false)
 			}
@@ -725,6 +734,16 @@ func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt P
 				}
 			})
 		}
+		if closed && stopped {
+			return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
+				if pt.matchesClearedLaunch(*current) && startfailure.SameQueue(current.closedAdmission, pt.Queue) {
+					current.closedAdmission, current.StartOpID = nil, ""
+				}
+			})
+		}
+	}
+	if closed {
+		return startfailure.ErrStillPending
 	}
 	if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) {
 		return startfailure.ErrAttemptSuperseded

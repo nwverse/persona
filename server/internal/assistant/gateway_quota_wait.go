@@ -14,13 +14,6 @@ import (
 const gatewayQuotaWaitKey = "assistant-tasks.gateway_quota_wait"
 const gatewayQuotaMaxWait = 30 * time.Minute
 
-type taskGatewayWait struct {
-	Pool     models.GatewayQuotaPool `json:"pool"`
-	Launcher string                  `json:"launcher"`
-	Since    time.Time               `json:"since"`
-	Deadline time.Time               `json:"deadline"`
-}
-
 type gatewayQuotaWaitError struct {
 	queue TaskQueue
 }
