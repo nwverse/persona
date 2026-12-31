@@ -21,31 +21,28 @@ const (
 	artifactPeerManagerPrefix = "mesh:"
 )
 
-type BusCaller struct {
+type artifactBusCaller struct {
 	fromHub   string
 	managerID string
 }
 
-// NewLocalBusCaller builds a caller from a local manager connection.
-func NewLocalBusCaller(managerID string) BusCaller { return BusCaller{managerID: managerID} }
+func (a artifactBusCaller) isRelayed() bool { return a.fromHub != "" }
 
-func (a BusCaller) isRelayed() bool { return a.fromHub != "" }
-
-func (a BusCaller) storedManagerID() string {
+func (a artifactBusCaller) storedManagerID() string {
 	if !a.isRelayed() {
 		return a.managerID
 	}
 	return artifactPeerManagerKey(a.fromHub, a.managerID)
 }
 
-func (a BusCaller) uploadScope() string { return a.storedManagerID() }
+func (a artifactBusCaller) uploadScope() string { return a.storedManagerID() }
 
 // ownerLookupManagerID maps a caller to the manager identity evaluated by
 // ResolveArtifactManagerOwner on the publishing hub. A relayed built-in assistant
 // keeps BuiltinAssistantManagerID so single-owner auto-bind works automatically
 // without manual binding, whereas a relayed non-builtin manager uses its scoped
 // peer key so it can never be mistaken for a local manager on a registered hub.
-func (a BusCaller) ownerLookupManagerID() string {
+func (a artifactBusCaller) ownerLookupManagerID() string {
 	if !a.isRelayed() {
 		return a.managerID
 	}
@@ -177,7 +174,7 @@ func (h *Service) meshHandleArtifactsBus(ctx context.Context, from string, param
 	if req.ManagerID == "" || strings.HasPrefix(req.ManagerID, artifactPeerManagerPrefix) {
 		return nil, &rpc.Error{Code: "forbidden", Message: "invalid manager identity for web publishing"}
 	}
-	caller := BusCaller{fromHub: from, managerID: req.ManagerID}
+	caller := artifactBusCaller{fromHub: from, managerID: req.ManagerID}
 	raw := req.Params
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
@@ -464,10 +461,10 @@ func (h *Service) BusArtifactsBlobPut(ctx context.Context, c BusConnection, p as
 		}
 		return out, nil
 	}
-	return h.handleArtifactsBlobPut(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsBlobPut(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsBlobPut(ctx context.Context, caller BusCaller, p assistantwire.ArtifactBlobPutParams) (assistantwire.ArtifactBlobPutResult, error) {
+func (h *Service) handleArtifactsBlobPut(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactBlobPutParams) (assistantwire.ArtifactBlobPutResult, error) {
 	if h.artifactsOrigin() == "" {
 		return assistantwire.ArtifactBlobPutResult{}, errArtifactBusDisabled()
 	}
@@ -509,10 +506,10 @@ func (h *Service) BusArtifactsDraftSubmit(ctx context.Context, c BusConnection, 
 		}
 		return out, nil
 	}
-	return h.handleArtifactsDraftSubmit(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsDraftSubmit(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsDraftSubmit(ctx context.Context, caller BusCaller, p assistantwire.ArtifactDraftSubmitParams) (assistantwire.ArtifactDraftSubmitResult, error) {
+func (h *Service) handleArtifactsDraftSubmit(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactDraftSubmitParams) (assistantwire.ArtifactDraftSubmitResult, error) {
 	if h.artifactsOrigin() == "" {
 		return assistantwire.ArtifactDraftSubmitResult{}, errArtifactBusDisabled()
 	}
@@ -543,10 +540,10 @@ func (h *Service) BusArtifactsDraftBindCard(ctx context.Context, c BusConnection
 		}
 		return out, nil
 	}
-	return h.handleArtifactsDraftBindCard(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsDraftBindCard(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsDraftBindCard(ctx context.Context, caller BusCaller, p assistantwire.ArtifactDraftBindCardParams) (buswire.None, error) {
+func (h *Service) handleArtifactsDraftBindCard(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactDraftBindCardParams) (buswire.None, error) {
 	if p.DraftID == "" || p.InteractionID == "" || p.PublishLabel == "" || p.DeclineLabel == "" || p.ExpectedRevision <= 0 {
 		return buswire.None{}, &rpc.Error{Code: "invalid_request", Message: "draft_id, expected_revision, interaction_id, publish_label and decline_label are required"}
 	}
@@ -586,10 +583,10 @@ func (h *Service) BusArtifactsDraftWithdraw(ctx context.Context, c BusConnection
 		}
 		return out, nil
 	}
-	return h.handleArtifactsDraftWithdraw(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsDraftWithdraw(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsDraftWithdraw(ctx context.Context, caller BusCaller, p assistantwire.ArtifactDraftWithdrawParams) (assistantwire.ArtifactDraftWithdrawResult, error) {
+func (h *Service) handleArtifactsDraftWithdraw(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactDraftWithdrawParams) (assistantwire.ArtifactDraftWithdrawResult, error) {
 	if p.DraftID == "" {
 		return assistantwire.ArtifactDraftWithdrawResult{}, &rpc.Error{Code: "invalid_request", Message: "draft_id is required"}
 	}
@@ -637,10 +634,10 @@ func (h *Service) BusArtifactsUnpublish(ctx context.Context, c BusConnection, p 
 		}
 		return out, nil
 	}
-	return h.handleArtifactsUnpublish(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsUnpublish(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsUnpublish(ctx context.Context, caller BusCaller, p assistantwire.ArtifactUnpublishParams) (assistantwire.ArtifactUnpublishResult, error) {
+func (h *Service) handleArtifactsUnpublish(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactUnpublishParams) (assistantwire.ArtifactUnpublishResult, error) {
 	if !p.Interactive {
 		return assistantwire.ArtifactUnpublishResult{}, &rpc.Error{Code: "forbidden", Message: "only interactive owner conversations can unpublish a live page"}
 	}
@@ -690,10 +687,10 @@ func (h *Service) BusArtifactsConversationList(ctx context.Context, c BusConnect
 		}
 		return out, nil
 	}
-	return h.handleArtifactsConversationList(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsConversationList(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsConversationList(ctx context.Context, caller BusCaller, p assistantwire.ArtifactConversationListParams) (assistantwire.ArtifactConversationListResult, error) {
+func (h *Service) handleArtifactsConversationList(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactConversationListParams) (assistantwire.ArtifactConversationListResult, error) {
 	s, ok := h.artifactStore()
 	if !ok {
 		return assistantwire.ArtifactConversationListResult{}, errArtifactBusUnavailable()

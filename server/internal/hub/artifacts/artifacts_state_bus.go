@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -25,7 +26,7 @@ type meshArtifactStateSettled struct {
 
 func (h *Service) authorizeArtifactStateCaller(
 	ctx context.Context,
-	caller BusCaller,
+	caller artifactBusCaller,
 	sc assistantwire.ArtifactStateCaller,
 	artifactID assistantwire.ArtifactID,
 	write bool,
@@ -91,10 +92,10 @@ func (h *Service) BusArtifactsStateList(ctx context.Context, c BusConnection, p 
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateList(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateList(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateList(ctx context.Context, caller BusCaller, p assistantwire.ArtifactStateListParams) (assistantwire.ArtifactStateListResult, error) {
+func (h *Service) handleArtifactsStateList(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactStateListParams) (assistantwire.ArtifactStateListResult, error) {
 	s, issuer, ownerSubject, art, err := h.authorizeArtifactStateCaller(ctx, caller, p.ArtifactStateCaller, p.ArtifactID, false)
 	if err != nil {
 		return assistantwire.ArtifactStateListResult{}, err
@@ -113,10 +114,10 @@ func (h *Service) BusArtifactsStateGet(ctx context.Context, c BusConnection, p a
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateGet(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateGet(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateGet(ctx context.Context, caller BusCaller, p assistantwire.ArtifactStateGetParams) (assistantwire.ArtifactStateGetResult, error) {
+func (h *Service) handleArtifactsStateGet(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactStateGetParams) (assistantwire.ArtifactStateGetResult, error) {
 	s, issuer, ownerSubject, art, err := h.authorizeArtifactStateCaller(ctx, caller, p.ArtifactStateCaller, p.ArtifactID, false)
 	if err != nil {
 		return assistantwire.ArtifactStateGetResult{}, err
@@ -135,10 +136,10 @@ func (h *Service) BusArtifactsStateSet(ctx context.Context, c BusConnection, p a
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateSet(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateSet(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateSet(ctx context.Context, caller BusCaller, p assistantwire.ArtifactStateSetParams) (assistantwire.ArtifactStateSetResult, error) {
+func (h *Service) handleArtifactsStateSet(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactStateSetParams) (assistantwire.ArtifactStateSetResult, error) {
 	s, issuer, ownerSubject, art, err := h.authorizeArtifactStateCaller(ctx, caller, p.ArtifactStateCaller, p.ArtifactID, true)
 	if err != nil {
 		return assistantwire.ArtifactStateSetResult{}, err
@@ -159,10 +160,10 @@ func (h *Service) BusArtifactsStateDelete(ctx context.Context, c BusConnection, 
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateDelete(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateDelete(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateDelete(ctx context.Context, caller BusCaller, p assistantwire.ArtifactStateDeleteParams) (assistantwire.ArtifactStateDeleteResult, error) {
+func (h *Service) handleArtifactsStateDelete(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactStateDeleteParams) (assistantwire.ArtifactStateDeleteResult, error) {
 	s, issuer, ownerSubject, art, err := h.authorizeArtifactStateCaller(ctx, caller, p.ArtifactStateCaller, p.ArtifactID, true)
 	if err != nil {
 		return assistantwire.ArtifactStateDeleteResult{}, err
@@ -183,10 +184,10 @@ func (h *Service) BusArtifactsStateBindCard(ctx context.Context, c BusConnection
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateBindCard(BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateBindCard(artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateBindCard(caller BusCaller, p assistantwire.ArtifactStateBindCardParams) (buswire.None, error) {
+func (h *Service) handleArtifactsStateBindCard(caller artifactBusCaller, p assistantwire.ArtifactStateBindCardParams) (buswire.None, error) {
 	if p.PendingID == "" || p.InteractionID == "" || p.ConfirmLabel == "" || p.DeclineLabel == "" {
 		return buswire.None{}, &rpc.Error{Code: "invalid_request", Message: "pending_id, interaction_id, confirm_label and decline_label are required"}
 	}
@@ -212,10 +213,10 @@ func (h *Service) BusArtifactsStateCancel(ctx context.Context, c BusConnection, 
 		}
 		return out, nil
 	}
-	return h.handleArtifactsStateCancel(BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsStateCancel(artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
-func (h *Service) handleArtifactsStateCancel(caller BusCaller, p assistantwire.ArtifactStateCancelParams) (buswire.None, error) {
+func (h *Service) handleArtifactsStateCancel(caller artifactBusCaller, p assistantwire.ArtifactStateCancelParams) (buswire.None, error) {
 	if p.PendingID == "" {
 		return buswire.None{}, &rpc.Error{Code: "invalid_request", Message: "pending_id is required"}
 	}
@@ -305,7 +306,7 @@ func (h *Service) artifactStateInteractionGate(w http.ResponseWriter, r *http.Re
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, artifactStateInteractionResolveResponse{
+	apierr.WriteJSON(w, artifactStateInteractionResolveResponse{
 		OK:         true,
 		Status:     ev.Status,
 		ArtifactID: ev.ArtifactID,

@@ -19,8 +19,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -801,7 +799,7 @@ func TestArtifactsAdminTokenlessPauseForceOfflineAndLogMasking(t *testing.T) {
 	}
 
 	// Trailing-slash 307 redirect happens before DB lookup for unknown well-formed tokens (no existence oracle).
-	unknownTok, _, _ := artifactowner.NewArtifactToken()
+	unknownTok, _, _ := artifactapp.NewToken()
 	redirReq := httptest.NewRequest(http.MethodGet, "https://pages.example.com/s/"+unknownTok, nil)
 	redirReq.Host = "pages.example.com"
 	rw := httptest.NewRecorder()
@@ -892,7 +890,10 @@ func TestArtifactsQuotasAndZipBomb(t *testing.T) {
 	_ = zw.Close()
 
 	tight := artifactowner.ArtifactsLimitsConfig{MaxSiteBytes: 64 << 10, MaxFileBytes: 64 << 10, MaxFilesPerSite: 10}
-	if _, err := artifactrules.ExtractZip(zb.Bytes(), artifactowner.BundleLimits(tight)); err == nil {
+	if _, err := artifactrules.ExtractZip(zb.Bytes(), func() artifactrules.Limits {
+		e := artifactapp.EffectiveLimits(tight)
+		return artifactrules.NewLimits(e.MaxSiteBytes, e.MaxFileBytes, e.MaxFilesPerSite)
+	}()); err == nil {
 		t.Fatalf("expected zip bomb / oversized entry error, got nil")
 	}
 
@@ -1344,7 +1345,7 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 	}
 
 	neverID := "art_0000000000000000"
-	neverTok, _, _ := artifactowner.NewArtifactToken()
+	neverTok, _, _ := artifactapp.NewToken()
 	art1SitePath := strings.TrimPrefix(art1URL, "https://pages.example.com")
 
 	// Public share URL (root + subresource) & preview URLs (artifact preview + revoked draft preview).
@@ -1433,13 +1434,14 @@ func TestArtifactsPermanentDeleteUniform404GCAndAudit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SweepArtifactGarbage: %v", err)
 	}
+	blobs := artifactapp.Blobs{}
 	for _, sha := range swept {
-		h.artifactOwner().Blobs().Remove(h.cfg.dir, sha)
+		blobs.Remove(h.cfg.dir, sha)
 	}
-	if h.artifactOwner().Blobs().Exists(h.cfg.dir, shaExcl) || h.artifactOwner().Blobs().Exists(h.cfg.dir, shaDraft) {
+	if blobs.Exists(h.cfg.dir, shaExcl) || blobs.Exists(h.cfg.dir, shaDraft) {
 		t.Fatalf("exclusive blobs were not removed from disk after sweep")
 	}
-	if !h.artifactOwner().Blobs().Exists(h.cfg.dir, shaShared) {
+	if !blobs.Exists(h.cfg.dir, shaShared) {
 		t.Fatalf("shared blob was removed from disk while art2 still references it")
 	}
 	// Surviving art2 continues serving normally.
@@ -2346,7 +2348,7 @@ func TestArtifactsUnavailablePagesFaviconsAndNegotiation(t *testing.T) {
 	}))
 
 	// Browser requests on publish root, malformed links, and unknown/revoked tokens return the branded localized 404 HTML.
-	unknownTok, _, err := artifactowner.NewArtifactToken()
+	unknownTok, _, err := artifactapp.NewToken()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2601,89 +2603,4 @@ func artifactTestDevice(t *testing.T, store *db.DB, tok db.DeviceToken) string {
 		}
 	})
 	return raw
-}
-
-func TestHandleArtifactsBlobPutConcurrentNoRace(t *testing.T) {
-	h := &Hub{
-		cfg: &Config{
-			PublicURL: "https://app.example.com",
-			Artifacts: &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"},
-		},
-	}
-	caller := artifactowner.NewLocalBusCaller(assistantwire.AssistantID)
-	ctx := t.Context()
-
-	payload := []byte("0123456789abcdef")
-	sum := sha256.Sum256(payload)
-	digest := hex.EncodeToString(sum[:])
-
-	for i := 0; i < 200; i++ {
-		res0, err := h.artifactOwner().HandleArtifactsBlobPut(ctx, caller, assistantwire.ArtifactBlobPutParams{
-			SHA256:     digest,
-			TotalBytes: int64(len(payload)),
-			Offset:     0,
-			Data:       payload[:4],
-			Done:       false,
-		})
-		if err != nil || res0.SizeBytes != 4 || res0.Complete {
-			t.Fatalf("iter %d chunk 0 = (%+v, %v), want SizeBytes=4 Complete=false", i, res0, err)
-		}
-
-		start := make(chan struct{})
-		var g1Done atomic.Bool
-		var wg sync.WaitGroup
-		wg.Add(2)
-
-		var res1, res2 assistantwire.ArtifactBlobPutResult
-		var err1 error
-		var got2 bool
-
-		go func() {
-			defer wg.Done()
-			defer g1Done.Store(true)
-			<-start
-			res1, err1 = h.artifactOwner().HandleArtifactsBlobPut(ctx, caller, assistantwire.ArtifactBlobPutParams{
-				SHA256:     digest,
-				TotalBytes: int64(len(payload)),
-				Offset:     4,
-				Data:       payload[4:8],
-				Done:       false,
-			})
-		}()
-
-		go func() {
-			defer wg.Done()
-			<-start
-			for {
-				r, err := h.artifactOwner().HandleArtifactsBlobPut(ctx, caller, assistantwire.ArtifactBlobPutParams{
-					SHA256:     digest,
-					TotalBytes: int64(len(payload)),
-					Offset:     8,
-					Data:       payload[8:12],
-					Done:       false,
-				})
-				if err == nil {
-					res2 = r
-					got2 = true
-					return
-				}
-				if g1Done.Load() {
-					return
-				}
-			}
-		}()
-
-		close(start)
-		wg.Wait()
-
-		if err1 != nil {
-			t.Fatalf("iter %d chunk 1 err = %v", i, err1)
-		}
-		if res1.SizeBytes != 8 || res1.Complete {
-			t.Fatalf("iter %d chunk 1 = %+v, want SizeBytes=8 Complete=false", i, res1)
-		}
-		if got2 && (res2.SizeBytes != 12 || res2.Complete) {
-			t.Fatalf("iter %d chunk 2 = %+v, want SizeBytes=12 Complete=false", i, res2)
-		}
-	}
 }

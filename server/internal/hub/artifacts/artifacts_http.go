@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
@@ -60,7 +61,7 @@ func (h *Service) artifactRoutesDeps() artifactapp.Deps {
 
 func (h *Service) artifactErr(w http.ResponseWriter, r *http.Request, status int, code, key string) {
 	w.Header().Set("Cache-Control", "no-store")
-	writeErrCode(w, r, status, code, i18n.Err(key))
+	writeErrCode(w, r, h.RequestLang(r), status, code, i18n.Err(key))
 }
 
 // admitArtifactHumanOwner enforces live Postgres human-only interactive device admission
@@ -380,7 +381,7 @@ func (h *Service) artifactInteractionGate(w http.ResponseWriter, r *http.Request
 		return false
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, artifactInteractionResolveResponse{
+	apierr.WriteJSON(w, artifactInteractionResolveResponse{
 		OK:         true,
 		Status:     settledStatus,
 		DraftID:    draft.DraftID,

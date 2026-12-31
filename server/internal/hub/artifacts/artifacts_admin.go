@@ -17,7 +17,7 @@ func (h *Service) artifactAdminRoutesDeps() artifactapp.AdminDeps {
 		AdminSession:  h.AdminSession,
 		Err:           h.artifactErr,
 		ReasonRequired: func(w http.ResponseWriter, r *http.Request) {
-			writeErrCode(w, r, http.StatusBadRequest, "reason_required", i18n.Err("artifacts.admin_reason_required"))
+			writeErrCode(w, r, h.RequestLang(r), http.StatusBadRequest, "reason_required", i18n.Err("artifacts.admin_reason_required"))
 		},
 		DeleteReasonRequired: func(w http.ResponseWriter, r *http.Request) {
 			h.artifactErr(w, r, http.StatusBadRequest, "reason_required", "artifacts.admin_delete_reason_required")

@@ -227,19 +227,11 @@ func (h *Service) SNIMatch(serverName string) bool { return h.artifactsSNIMatch(
 func (h *Service) OpenArtifactLinkToken(sealed string) (string, error) {
 	return h.openArtifactLinkToken(sealed)
 }
-func (h *Service) Blobs() *artifactapp.Blobs { return &h.artifacts.blobs }
-
-func NewArtifactToken() (string, string, error)                 { return newArtifactToken() }
-func BundleLimits(c ArtifactsLimitsConfig) artifactrules.Limits { return artifactBundleLimits(c) }
 func (h *Service) AdminListArtifacts(w http.ResponseWriter, r *http.Request) {
 	artifactapp.AdminListArtifacts(w, r, h.artifactAdminRoutesDeps())
 }
 func (h *Service) AdminPermanentDeleteArtifact(w http.ResponseWriter, r *http.Request) {
 	artifactapp.AdminPermanentDeleteArtifact(w, r, h.artifactAdminRoutesDeps())
-}
-
-func (h *Service) HandleArtifactsBlobPut(ctx context.Context, caller BusCaller, params assistantwire.ArtifactBlobPutParams) (assistantwire.ArtifactBlobPutResult, error) {
-	return h.handleArtifactsBlobPut(ctx, caller, params)
 }
 
 // ProxyError writes the artifact-specific answer for a failed peer proxy request.

@@ -133,12 +133,12 @@ func (h *Service) BusArtifactsGuestAppendSet(ctx context.Context, c BusConnectio
 		}
 		return out, nil
 	}
-	return h.handleArtifactsGuestAppendSet(ctx, BusCaller{managerID: c.ManagerID()}, p)
+	return h.handleArtifactsGuestAppendSet(ctx, artifactBusCaller{managerID: c.ManagerID()}, p)
 }
 
 // handleArtifactsGuestAppendSet turns a page's guest-append scope off at once (it only narrows who can write), or
 // stages turning it on behind the owner's confirmation card: it widens who can write, so no model may decide it.
-func (h *Service) handleArtifactsGuestAppendSet(ctx context.Context, caller BusCaller, p assistantwire.ArtifactGuestAppendSetParams) (assistantwire.ArtifactGuestAppendSetResult, error) {
+func (h *Service) handleArtifactsGuestAppendSet(ctx context.Context, caller artifactBusCaller, p assistantwire.ArtifactGuestAppendSetParams) (assistantwire.ArtifactGuestAppendSetResult, error) {
 	s, issuer, ownerSubject, art, err := h.authorizeArtifactStateCaller(ctx, caller, p.ArtifactStateCaller, p.ArtifactID, true)
 	if err != nil {
 		return assistantwire.ArtifactGuestAppendSetResult{}, err

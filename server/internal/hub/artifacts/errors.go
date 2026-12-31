@@ -15,6 +15,6 @@ type languageWriter struct {
 func (w languageWriter) Lang() i18n.Lang             { return w.language }
 func (w languageWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
-func writeErrCode(w http.ResponseWriter, r *http.Request, status int, code string, err error) {
-	apierr.WriteCode(languageWriter{ResponseWriter: w, language: i18n.FromRequest(r)}, status, code, err)
+func writeErrCode(w http.ResponseWriter, r *http.Request, language i18n.Lang, status int, code string, err error) {
+	apierr.WriteCode(languageWriter{ResponseWriter: w, language: language}, status, code, err)
 }
