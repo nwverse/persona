@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
 
 // A computer's disk usage map and its trash (#14576) are for full credentials: one lists what is on the disk, the
@@ -26,10 +27,10 @@ func TestUsageMapRoutesNeedFullCredentials(t *testing.T) {
 		{http.MethodPost, "/api/v1/machines/mac/storage/trash/undo"},
 		{http.MethodPost, "/api/v1/machines/mac/storage/trash/purge"},
 	} {
-		if allowed(watch, rq[0], rq[1]) {
+		if httpauth.Allowed(watch.Role, rq[0], rq[1]) {
 			t.Errorf("an answer-only device may %s %s", rq[0], rq[1])
 		}
-		if !allowed(principal{Role: roleFull}, rq[0], rq[1]) {
+		if !httpauth.Allowed(roleFull, rq[0], rq[1]) {
 			t.Errorf("a full device may not %s %s", rq[0], rq[1])
 		}
 	}

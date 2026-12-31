@@ -728,7 +728,7 @@ func TestRelayedCallRevokedBeforeTracked(t *testing.T) {
 		r := httptest.NewRequest("GET", "/api/v1/extensions/x/ws", nil)
 		return r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{ID: id, Role: roleFull}))
 	}
-	h.revoked("dev_gone")
+	h.devtok.devices.RevokeCredential("dev_gone", h.revocationDeps())
 	r, done := h.trackRelayed(as("dev_gone"))
 	if r.Context().Err() == nil {
 		t.Fatal("a revoked device's call goes on")

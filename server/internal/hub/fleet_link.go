@@ -846,12 +846,14 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
 		},
-		Spoken:                          func(r *http.Request, body []byte) bool { return h.spoken(principalOf(r.Context()), r, body) },
-		HandoffGate:                     h.handoffGate,
-		ArtifactInteractionGate:         h.artifactOwner().InteractionGate,
-		AnswerOnly:                      answerOnly,
-		AnswerMayResolve:                answerMayResolve,
-		PicksFreeText:                   h.picksFreeText,
+		Spoken:                  func(r *http.Request, body []byte) bool { return h.spoken(principalOf(r.Context()), r, body) },
+		HandoffGate:             h.handoffGate,
+		ArtifactInteractionGate: h.artifactOwner().InteractionGate,
+		AnswerOnly:              answerOnly,
+		AnswerMayResolve:        httpauth.AnswerMayResolve,
+		PicksFreeText: func(id string, r proto.Resolution) bool {
+			return httpauth.PicksFreeText(&h.reported.cards, id, r)
+		},
 		PendingInteraction:              h.reported.cards.Find,
 		ScopedQuestion:                  h.scopedQuestion,
 		ScopedPermissionDenied:          scopedPermissionDenied,

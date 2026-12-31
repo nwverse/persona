@@ -141,28 +141,6 @@ export function taskFailed(n: TaskNote): boolean {
   return n.status === "failed" || (n.exit_code ?? 0) !== 0;
 }
 
-/** "Background command" / "Monitor event" / "Monitor ended" / "Subagent". */
-export function taskLabel(n: TaskNote): string {
-  switch (n.kind) {
-    case "shell":
-      return t("lib-tasks.kind_shell");
-    case "monitor":
-      return n.status === "event" ? t("lib-tasks.monitor_event") : t("lib-tasks.monitor_ended");
-    case "agent":
-      return t("lib-tasks.kind_agent");
-  }
-  return t("lib-tasks.kind_task");
-}
-
-/** The call's description when we know the call, else what the notice says (a Monitor event: the event's first line). */
-export function taskSubject(n: TaskNote, description?: string): string {
-  if (n.kind === "monitor" && n.status === "event" && n.detail) {
-    const line = firstLine(n.detail);
-    if (line) return line;
-  }
-  return description || n.title || "";
-}
-
 /** How long it ran, short: "40s", "5m", "2h 5m". */
 export function took(s: number): string {
   if (s < 60) return t("lib-tasks.took_seconds", { count: s });
@@ -184,21 +162,6 @@ export function taskState(status: string | undefined) {
   }
 }
 
-/** The outcome as a status pill (done green, failed red, stopped plain, waiting amber), with how long it ran. */
-export function taskPill(n: TaskNote, startedAt?: string, at?: string): { text: string; tone: Tone } | null {
-  let ran = "";
-  const s = Date.parse(startedAt ?? ""), e = Date.parse(at ?? "");
-  if (n.status !== "event" && Number.isFinite(s) && Number.isFinite(e) && e > s) ran = took(Math.floor((e - s) / 1000));
-  const withRan = (w: string) => (ran ? `${w} · ${ran}` : w);
-  const state = taskState(n.status);
-  if (n.status === "event") return { text: t("lib-tasks.state_event"), tone: "neutral" };
-  if (n.status === "waiting") return { text: t("lib-tasks.state_waiting"), tone: "orange" };
-  if (n.status === "failed" && n.exit_code !== undefined) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
-  if (state) return { text: withRan(t(state)), tone: n.status === "completed" ? "green" : n.status === "failed" ? "red" : "neutral" };
-  if (n.exit_code !== undefined && n.exit_code !== 0) return { text: withRan(t("lib-tasks.exit_code", { code: n.exit_code })), tone: "red" };
-  return null;
-}
-
 /** A wake notice in one line: the hub's text when it read the notification (`task`), else worked out from an older
  *  hub's summary: `Background command "Release" completed (exit code 0)` → "Background command done · Release". */
 export function wakeSummary(item: Item): { text: string; failed: boolean } {
@@ -212,10 +175,6 @@ export function wakeSummary(item: Item): { text: string; failed: boolean } {
   const failed = rest.includes("fail") || rest.includes("error") || (code ? Number(code[1]) !== 0 : false);
   const state = failed ? t("lib-tasks.wake_failed") : rest.includes("kill") || rest.includes("stop") ? t("lib-tasks.wake_stopped") : rest.includes("complet") ? t("lib-tasks.wake_completed") : t("lib-tasks.wake_updated");
   return { text: t("lib-tasks.wake_summary", { kind, state, subject: m[2] }), failed };
-}
-
-function firstLine(s: string): string {
-  return s.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
 }
 
 // ── the session's /loop and background tasks ──
@@ -275,7 +234,7 @@ export function elapsed(fromIso: string | undefined, now: number): string {
 }
 
 export function subagentTitle(a: Subagent): string {
-  return a.description || a.type || t("lib-tasks.kind_agent");
+  return a.description || a.type || t("lib-tasks.wake_kind_agent");
 }
 
 // ── a subagent call in the chat (its card, cindy's AgentTaskCard) ──

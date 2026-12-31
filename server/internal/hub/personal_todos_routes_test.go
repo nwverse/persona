@@ -2,6 +2,7 @@ package hub
 
 import (
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/url"
 	"strings"
@@ -59,7 +60,7 @@ func TestPersonalTodosRelayFollowsTheSelectedManager(t *testing.T) {
 			if method == http.MethodPost {
 				body = handoffBody
 			}
-			if allowed(principal{Role: roleExtension}, method, path) {
+			if httpauth.Allowed(roleExtension, method, path) {
 				t.Errorf("extension credentials can call %s", pattern)
 			}
 			before := manager.log()

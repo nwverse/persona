@@ -241,7 +241,7 @@ func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 		},
 		ShareHeaders: publicshare.ShareHeaders,
 		OnOwnerWithdrawn: func(id string) {
-			h.revoked(id)
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 			h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 		},
 	}

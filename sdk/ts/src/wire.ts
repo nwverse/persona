@@ -11218,8 +11218,10 @@ export interface SupervisorProjectionProgress {
 }
 
 /**
- * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress; opaque identity and
- * aggregate state remain. Missing array means no space supervisor projection on older hubs.
+ * Optional directions/tree space_supervisors row. Privacy hides name, task details and progress. Opaque identity and
+ * aggregate state remain. Running retains the legacy working signal, including background waits. Optional executing
+ * reports active work. Clients fall back to running when executing is absent. Missing array means no space supervisor
+ * projection on older hubs.
  */
 export interface SpaceSupervisorProjection {
   id: SupervisorProjectionID;
@@ -11229,6 +11231,7 @@ export interface SpaceSupervisorProjection {
   private?: boolean;
   counts: SupervisorProjectionCounts;
   running: boolean;
+  executing?: boolean;
   tasks: SupervisorProjectionTask[];
   progress?: SupervisorProjectionProgress;
 }

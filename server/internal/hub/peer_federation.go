@@ -113,14 +113,14 @@ func (p federationPort) OnSelfFenced() {
 }
 
 func (p federationPort) LookupCredential(ctx context.Context, token string) (any, federation.Principal, bool) {
-	pr, local, _ := p.Hub.lookupToken(ctx, token)
+	pr, local, _ := p.Hub.devtok.devices.Resolve[principal](ctx, token, p.Hub.credentialLookupDeps())
 	return pr, federation.Principal{
 		ID: pr.ID, Name: pr.Name, Role: pr.Role, Kind: pr.Kind, PairHash: pr.PairHash, Machine: pr.Machine,
 	}, local
 }
 func (p federationPort) PeerCredential(id federation.PeerIdentity) any { return principalOfPeer(id) }
 func (p federationPort) RequestAllowed(f federation.Principal, method, path string) bool {
-	return allowed(principal{Role: f.Role}, method, path)
+	return httpauth.Allowed(f.Role, method, path)
 }
 func (p federationPort) DeviceAccessDenied(w http.ResponseWriter) {
 	writeErr(w, http.StatusForbidden, errors.New("this device can only read and answer"))
@@ -237,7 +237,9 @@ var _ federation.Host = federationPort{}
 // Uppercase Host forwards for Hub methods that remain lowercase in root.
 func (p federationPort) MeshRebuild()                   { p.Hub.meshRebuild() }
 func (p federationPort) IsDeviceRevoked(id string) bool { return p.Hub.devtok.devices.Revoked(id) }
-func (p federationPort) Revoked(id string)              { p.Hub.revoked(id) }
+func (p federationPort) Revoked(id string) {
+	p.Hub.devtok.devices.RevokeCredential(id, p.Hub.revocationDeps())
+}
 func (p federationPort) SecurityError(w http.ResponseWriter, r *http.Request, st int, code string, f int) {
 	p.Hub.securityError(w, r, st, code, f)
 }

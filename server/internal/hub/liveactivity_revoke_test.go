@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
@@ -67,7 +68,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
 				})}
 				done := make(chan struct{})
-				go func() { h.revoked("dev_revoked"); close(done) }()
+				go func() { h.devtok.devices.RevokeCredential("dev_revoked", h.revocationDeps()); close(done) }()
 				synctest.Wait()
 				select {
 				case <-done:
@@ -118,8 +119,8 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					la.RowCount() != 1 || la.SentCount() != 1 || la.SentAtCount() != 1 || la.StartedCount() != 1 {
 					t.Fatal("revocation changed shared fleet state or retained revoked device state")
 				}
-				h.revoked("dev_revoked")
-				h.revoked("")
+				h.devtok.devices.RevokeCredential("dev_revoked", h.revocationDeps())
+				h.devtok.devices.RevokeCredential("", h.revocationDeps())
 				synctest.Wait()
 				if gotOther, _ := la.Row("other"); len(requests) != 2 || gotOther != other {
 					t.Fatal("repeated or empty revocation sent more pushes or changed another activity")

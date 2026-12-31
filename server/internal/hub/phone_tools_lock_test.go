@@ -75,7 +75,7 @@ func TestPhoneToolsWriteStallsNothingElse(t *testing.T) {
 func TestPhoneToolsRevokedDuringTheWrite(t *testing.T) {
 	h, st, done := stalledRegistration(t, db.PhoneToolRegistration{DeviceID: "d1", CredentialID: "dev_1", Tools: phoneToolsNamed("phone_device_info")})
 	revoked := make(chan struct{})
-	go func() { h.revoked("dev_1"); close(revoked) }()
+	go func() { h.devtok.devices.RevokeCredential("dev_1", h.revocationDeps()); close(revoked) }()
 	select {
 	case <-revoked:
 	case <-time.After(2 * time.Second):

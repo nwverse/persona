@@ -150,7 +150,7 @@ func TestRejectsUnknownTokensAcrossCacheLimit(t *testing.T) {
 	h.cfg.Security.AuthCacheEntries = 8
 	h.store = &tokenStore{rows: map[string]db.DeviceToken{}, rev: map[string]bool{}}
 	for i := 0; i < 40; i++ {
-		if _, ok := h.authenticate(context.Background(), fmt.Sprintf("jd_bad_%d", i)); ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), fmt.Sprintf("jd_bad_%d", i), h.credentialLookupDeps()); ok {
 			t.Fatal("invalid token accepted")
 		}
 	}

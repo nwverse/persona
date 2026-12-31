@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -270,7 +271,7 @@ func TestDoctorListsPushRoutes(t *testing.T) {
 		!strings.Contains(text, "  我的 iPhone (iphone): Can’t get background pushes: registering with the push relay failed (403 topic not served)") {
 		t.Fatalf("en:\n%s", text)
 	}
-	if allowed(principal{Role: roleAnswer}, http.MethodGet, "/api/v1/devices/push") {
+	if httpauth.Allowed(roleAnswer, http.MethodGet, "/api/v1/devices/push") {
 		t.Fatal("a watch may read every device's push way")
 	}
 	var body struct {

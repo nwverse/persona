@@ -175,7 +175,7 @@ func TestApprovalExplanationRequiresFullCredentials(t *testing.T) {
 			t.Fatalf("owner-only routes must not open to read-only credentials: %s", guestRoute)
 		}
 	}
-	if scope := extwire.RouteScopes[pattern]; scope != "" || allowed(principal{Role: roleAnswer}, "POST", "/api/v1/assistant/approvals/example/explanation") || extwire.RouteScopes[tensionPattern] != "" || allowed(principal{Role: roleAnswer}, "GET", "/api/v1/assistant/conversations/example/topics/items/example/tension-brief") {
+	if scope := extwire.RouteScopes[pattern]; scope != "" || httpauth.Allowed(roleAnswer, "POST", "/api/v1/assistant/approvals/example/explanation") || extwire.RouteScopes[tensionPattern] != "" || httpauth.Allowed(roleAnswer, "GET", "/api/v1/assistant/conversations/example/topics/items/example/tension-brief") {
 		t.Fatalf("owner-only routes must require full credentials: approval scope %q, tension scope %q", scope, extwire.RouteScopes[tensionPattern])
 	}
 }

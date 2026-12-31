@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -34,8 +35,8 @@ import (
 // A credential of kind and role peer opens /api/v1/peer and nothing else; only its hash is kept.
 
 const (
-	rolePeer     = "peer"      // another hub's mesh link (peer_link.go)
-	rolePeerPair = "peer_pair" // a pairing code: all it can do is pair (POST /api/v1/peer/pair)
+	rolePeer     = httpauth.RolePeer     // another hub's mesh link (peer_link.go)
+	rolePeerPair = httpauth.RolePeerPair // a pairing code: all it can do is pair (POST /api/v1/peer/pair)
 	peerCodeLife = 10 * time.Minute
 )
 
