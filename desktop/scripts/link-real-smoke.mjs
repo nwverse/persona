@@ -125,8 +125,8 @@ async function main() {
     const service = serviceVerdict(await readServiceCalls(serviceLog));
     artifacts.push("service-calls.log");
     const provenance = entry?.provenance ? { ...entry.provenance, source } : undefined;
-    const commands = [build, buildInfo, head, changes, electronRun];
-    const processReceipt = receiptVerdict({ commands, provenance, expectedProvenance: expected, cleanup: { ok: false } });
+    const captured = [build, buildInfo, head, changes, electronRun];
+    const processReceipt = receiptVerdict({ commands: captured, provenance, expectedProvenance: expected, cleanup: { ok: false } });
     const scenarios = scenarioVerdicts(entry, { pairStdinDigest: digest(INVALID_PAIR_STDIN) });
     const sandbox = sandboxVerdict(entry?.sandbox);
     const boundary = boundaryVerdict(entry?.boundary);
@@ -144,7 +144,7 @@ async function main() {
       scope: "Current-checkout development path on Linux: production setup renderer, preload, setup IPC and link.ts with the real persona-link built from source. Not a packaged first run, installation, service, live pairing, live reconnect, production Quit, macOS or Windows acceptance.",
       source: clean(source),
       provenance: { expected, observed: provenance ? { ...entry.provenance, source: clean(source) } : undefined },
-      commands: clean(commands.map(processSummary)),
+      commands: clean(captured.map(processSummary)),
       sandbox: { ...sandbox, evidence: entry?.sandbox },
       boundary: { ...boundary, evidence: entry?.boundary },
       service: clean(service),

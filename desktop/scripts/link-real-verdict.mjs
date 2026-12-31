@@ -124,9 +124,9 @@ function statusFailures(spawn, ipc, label) {
   return failures;
 }
 
-function commandFailures(spawn, ipc, dom, { label, args, action, stdinBytes, stdinDigest, stderr }) {
+function commandFailures(spawn, ipc, dom, { label, args, linkAction, stdinBytes, stdinDigest, stderr }) {
   const failures = [...spawnFailures(spawn, args, label)];
-  if (ipc?.channel !== "desktop:link-command" || ipc.args?.[0]?.action !== action) failures.push(`${label}: no desktop:link-command ${action} call`);
+  if (ipc?.channel !== "desktop:link-command" || ipc.args?.[0]?.action !== linkAction) failures.push(`${label}: no desktop:link-command ${linkAction} call`);
   if (!spawn) return failures;
   if (spawn.stdinBytes !== stdinBytes) failures.push(`${label}: stdin carried ${spawn.stdinBytes} bytes, expected ${stdinBytes}`);
   if (stdinDigest && spawn.stdinDigest !== stdinDigest) failures.push(`${label}: stdin was not the normalized pairing input`);
@@ -166,13 +166,13 @@ export function scenarioVerdicts(receipt, { pairStdinDigest } = {}) {
         if (dom?.reconnectDisabled !== false || dom?.installGuideHidden !== true) failures.push(`setup did not show an installed, stopped Link (${JSON.stringify(dom)})`);
         break;
       case "reconnect-without-connector":
-        failures.push(...commandFailures(spawns[0], ipc[0], dom, { label: "reconnect", args: ["reconnect"], action: "reconnect", stdinBytes: 0, stderr: /not running/i }));
+        failures.push(...commandFailures(spawns[0], ipc[0], dom, { label: "reconnect", args: ["reconnect"], linkAction: "reconnect", stdinBytes: 0, stderr: /not running/i }));
         failures.push(...statusFailures(spawns[1], ipc[1], "reconnect refresh"));
         break;
       case "invalid-pairing-input":
         if (ipc[0]?.args?.[0]?.value !== "<pairing-link>") failures.push("pairing: the renderer did not send the pairing input");
         failures.push(...commandFailures(spawns[0], ipc[0], dom, {
-          label: "pairing", args: ["pair", "-"], action: "pair-active", stdinBytes: Buffer.byteLength(INVALID_PAIR_STDIN), stdinDigest: pairStdinDigest, stderr: /no token/i,
+          label: "pairing", args: ["pair", "-"], linkAction: "pair-active", stdinBytes: Buffer.byteLength(INVALID_PAIR_STDIN), stdinDigest: pairStdinDigest, stderr: /no token/i,
         }));
         failures.push(...statusFailures(spawns[1], ipc[1], "pairing refresh"));
         break;
