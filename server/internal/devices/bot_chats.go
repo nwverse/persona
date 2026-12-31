@@ -252,8 +252,9 @@ func (m *Machine) keepBotChats() {
 
 // LearnBotChats has the computer id asked whose chats those of the kept sessions are, some that something is kept of here, of which nobody
 // has said it, while a folder is blocked there. kept is called when of, a pointer to what they are from, is another than at the last call. It
-// also says of which nothing here tells the app they ran in, with their folders: the computer is asked about those in a blocked one. rest are
-// those of them of which nothing tells a bot either, with when their record changed (bot_chats_rest.go).
+// also says of which nothing here tells the app they ran in, with their folders, "" when that is not known: the computer is asked about those in
+// a blocked one or in none that is known. rest are those with a folder of which nothing tells a bot either, with when their record changed
+// (bot_chats_rest.go).
 func (d *Devices) LearnBotChats(id string, of any, kept func() (sessions []string, unnamed map[string]string, rest map[string]time.Time)) {
 	m, ctx := d.machineByID(id), context.Background()
 	if m == nil {
@@ -499,12 +500,13 @@ func (m *Machine) unansweredBotChats(ctx context.Context) (peer *rpc.Peer, sessi
 	return peer, sessions, rest
 }
 
-// inBlockedFolders are those of sessions, given with the folders they work in, whose folder a rule blocks.
+// inBlockedFolders are those of sessions, given with the folders they work in, whose folder a rule blocks, or is not known: a rule may block
+// it, and such a session is held as one there once its computer has said that it is from Orca (UnknownOwners). It takes a rule that blocks.
 func (m *Machine) inBlockedFolders(ctx context.Context, sessions map[string]string) (there []string) {
 	blocks := map[string]bool{}
 	for session, folder := range sessions {
 		if _, looked := blocks[folder]; !looked {
-			blocks[folder] = m.blocksFolder(ctx, folder)
+			blocks[folder] = folder == "" || m.blocksFolder(ctx, folder)
 		}
 		if blocks[folder] {
 			there = append(there, session)

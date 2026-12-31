@@ -422,7 +422,7 @@ func (d *askedDevices) LearnBotChats(_ string, _ any, kept func() ([]string, map
 }
 
 // The computer is asked about the records that say Orca, and apart about those that name no app. Of these the ones that name no bot either may
-// still be a blocked bot's. One that names its app is another's, and one without a folder says too little.
+// still be a blocked bot's. One that names its app is another's. One without a folder may be in a blocked one, and is no part of the rest.
 func TestWhatAComputerIsAskedAbout(t *testing.T) {
 	at, part := time.Unix(1_700_000_000, 0), archiveread.Part{Records: map[string]archiveread.Record{}}
 	tool, codex := archivedRow("tool", "/work/site"), botRow("codex", "/work/site", "")
@@ -434,7 +434,7 @@ func TestWhatAComputerIsAskedAbout(t *testing.T) {
 	}
 	var asked askedDevices
 	fleetinventory.ArchivedBots(&asked, "studio", part)
-	if want := map[string]string{"plain": "/work/site", "codex": "/work/site", "a bot's": "/work/site"}; !slices.Equal(asked.sessions, []string{"orcas"}) || !maps.Equal(asked.unnamed, want) {
+	if want := map[string]string{"plain": "/work/site", "codex": "/work/site", "a bot's": "/work/site", "no folder": ""}; !slices.Equal(asked.sessions, []string{"orcas"}) || !maps.Equal(asked.unnamed, want) {
 		t.Errorf("asked about %q and %q", asked.sessions, asked.unnamed)
 	}
 	if want := map[string]time.Time{"plain": at, "codex": at}; !maps.Equal(asked.rest, want) {

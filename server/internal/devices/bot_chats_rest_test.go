@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -60,9 +61,13 @@ func newRestNode(t *testing.T, st Store, id string, up chan struct{}, folders ma
 	return r
 }
 
-// learns has the archive told, as with every list of the computer's.
+// learns has the archive told, as with every list of the computer's (fleetinventory.ArchivedBots).
 func (r *restNode) learns() {
-	r.d.LearnBotChats(r.m.cfg.ID, fmt.Sprint("archive ", r.of), func() ([]string, map[string]string, map[string]time.Time) { return nil, r.folders, r.changed })
+	r.d.LearnBotChats(r.m.cfg.ID, fmt.Sprint("archive ", r.of), func() ([]string, map[string]string, map[string]time.Time) {
+		rest := maps.Clone(r.changed)
+		maps.DeleteFunc(rest, func(session string, _ time.Time) bool { return r.folders[session] == "" })
+		return nil, r.folders, rest
+	})
 }
 
 // roster has the bots read, as the extensions' manager does. blocked: the bot's folder is, as the computer has it.
@@ -407,6 +412,96 @@ func TestASlowAnswerAboutTheRestHoldsNothingUp(t *testing.T) {
 		if got := r.keptBack(); got != "" {
 			t.Errorf("an answer that nobody waits for any more counts: %s", got)
 		}
+	})
+}
+
+// A record that has no folder either may be of a chat in a blocked one, so the computer is asked about it as soon as any rule there blocks,
+// whether or not a bot is known to be blocked, and with the ones that cannot wait. Only its word that the session is from Orca, or a blocked
+// bot's, keeps it back. That the folder is not known, an ordinary session and one that it has no word of do not, nor does its word on a
+// session in a folder that no rule blocks. The lift gives all back and sends nothing.
+func TestARecordWithoutAFolderIsAskedAboutToo(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st, up := newMemStore(), make(chan struct{})
+		folders := func() map[string]string {
+			return map[string]string{"lost": "", "nobodys": "", "ordinary": "", "site": "/work/site"}
+		}
+		r, other := newRestNode(t, st, "mac", up, folders()), newRestNode(t, st, "win", up, folders())
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(proto.SessionsBots{Nobodys: []wireids.SessionID{"nobodys"}, Unknown: []wireids.SessionID{"lost", "site"}}, nil)
+		for _, n := range []*restNode{r, other} {
+			n.learns()
+			n.want("no rule", "", "")
+			block(t, n.m, "/bots/helper")
+			n.learns()
+			later(time.Second)
+			n.want("away", "", "")
+		}
+		close(up)
+		later(time.Minute)
+		for _, n := range []*restNode{r, other} {
+			n.learns()
+			later(10 * time.Second)
+		}
+		const nowhere = "lost nobodys ordinary"
+		r.want("a rule blocks, and no bot is known to be blocked", nowhere, "lost")
+		other.want("the same ids on another computer, which knows none", nowhere, "")
+		r.roster(true)
+		later(10 * time.Second)
+		r.want("a bot is blocked: the known folder is asked about apart, and is not a blocked one", "site", "lost")
+
+		r.node.drop()
+		later(5 * time.Minute)
+		r.learns()
+		later(10 * time.Second)
+		if got := r.questions(); !strings.HasPrefix(got, nowhere) || strings.Count(got, "ordinary") != 1 || r.keptBack() != "lost" {
+			t.Errorf("it connects again: asked %q, %q are kept back", got, r.keptBack())
+		}
+		r.answers(proto.SessionsBots{Chats: []proto.SessionOfBot{{SessionID: "ordinary", Bot: proto.BotRef{ID: "b1"}, Folder: "/work/site", Home: "/bots/helper"}}, Nobodys: []wireids.SessionID{"nobodys"}}, nil)
+		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		later(10 * time.Second)
+		if got := r.keptBack(); got != "lost ordinary" {
+			t.Errorf("one is given to the blocked bot, and there is no word of another any more: %q are kept back", got)
+		}
+
+		next := newRestNode(t, st, "mac", make(chan struct{}), folders())
+		next.learns()
+		next.want("the next manager, the computer away", "", "lost ordinary")
+		r.questions()
+		block(t, r.m, "")
+		r.learns()
+		later(time.Minute)
+		r.want("lifted", "", "")
+		if sent := r.node.sent(); len(sent) != 0 {
+			t.Errorf("sent %v", sent)
+		}
+		block(t, r.m, "/bots/helper")
+		if got := r.keptBack(); got != "lost ordinary" {
+			t.Errorf("blocked again: %q are kept back", got)
+		}
+	})
+}
+
+// Without an answer, or with one from before the computer could say it, nothing is known of a record that has no folder. It is told, and asked
+// about again as any that cannot wait.
+func TestARecordWithoutAFolderAndWithoutAnAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		up := make(chan struct{})
+		close(up)
+		r := newRestNode(t, newMemStore(), "mac", up, map[string]string{"lost": "", "ordinary": ""})
+		t.Cleanup(func() { later(time.Minute) })
+		r.answers(proto.SessionsBots{}, errors.New("unknown method"))
+		later(time.Second)
+		block(t, r.m, "/bots/helper")
+		r.learns()
+		later(botChatsAgain * 5 / 2)
+		r.want("it fails", "lost ordinary | lost ordinary | lost ordinary", "")
+		r.answers(proto.SessionsBots{}, nil)
+		later(botChatsAgain)
+		r.want("an older one has no word for it", "lost ordinary", "")
+		r.answers(proto.SessionsBots{Unknown: []wireids.SessionID{"lost"}}, nil)
+		_ = r.node.peer.Notify(proto.EventOrcaBotsChanged, map[string]any{})
+		later(10 * time.Second)
+		r.want("it is updated, and says so", "lost ordinary", "lost")
 	})
 }
 

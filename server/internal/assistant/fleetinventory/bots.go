@@ -373,9 +373,9 @@ func ArchivedBots(devices any, machine string, part archiveread.Part) (rows []pr
 				case kept.MachineID != machine:
 				case rec.OfOrca():
 					sessions = append(sessions, kept.SessionID)
-				case rec.NamesNoApp() && kept.Cwd != "":
-					unnamed[kept.SessionID] = kept.Cwd
-					if !rec.OfBot() {
+				case rec.NamesNoApp():
+					unnamed[kept.SessionID] = kept.Cwd // "" too: nobody knows then that no rule blocks it (devices.UnknownOwners)
+					if kept.Cwd != "" && !rec.OfBot() {
 						rest[kept.SessionID] = rec.ChangedAt
 					}
 				}
