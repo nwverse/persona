@@ -104,6 +104,8 @@ internal fun rememberChatEngineWindowSnapshot(
 
 internal class ChatPageDecisionBundle(
     val ids: List<String>,
+    /** Those of [ids] that are listed without their words ([ToDecideCard.withheld]). */
+    val withheld: Set<String>,
     val state: ToDecideState,
     val autoShow: ToDecideAutoShow,
 )
@@ -118,7 +120,7 @@ internal fun rememberChatPageDecisionBundle(
     val shownStore = remember(appContext) { DecisionCardShownStore(appContext) }
     val state = rememberToDecideState(key)
     val autoShow = remember(key, state, shownStore) { ToDecideAutoShow(key, state, shownStore) }
-    return ChatPageDecisionBundle(ids, state, autoShow)
+    return ChatPageDecisionBundle(ids, remember(decisions) { decisions.filter { it.withheld }.mapTo(HashSet()) { it.id } }, state, autoShow)
 }
 
 @Composable
@@ -177,11 +179,13 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     val conversations = remember(isMain, sessionList, session?.manager, chrome.leaderConversations, key) {
         if (!isMain) emptySet() else otherConversations(sessionList, key.sessionId, session?.manager, null, chrome.leaderConversations)
     }
-    val askers = remember(conversations, allRequests, key) { passedUpAskers(allRequests, key, conversations) }
-    val askerRows by remember(tasks, askers) { tasks?.follow(askers) ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }
-        .collectAsStateWithLifecycle(emptyMap())
-    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, askerRows) {
-        passedUpFrom(conversations, sessionList, key, chrome.mutes, askerRows.values)
+    val asked = remember(conversations, allRequests, key) { passedUpAskers(allRequests, key, conversations) }
+    // Their rows are read while the page is in view; what is known of them outlasts a read that gives none.
+    val _ = remember(tasks, asked) { tasks?.follow(asked) ?: kotlinx.coroutines.flow.flowOf(emptyMap()) }.collectAsStateWithLifecycle(emptyMap())
+    val askers by (tasks?.askers ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyMap()) }).collectAsStateWithLifecycle()
+    val openedState = remember(key) { mutableStateOf(emptySet<String>()) }
+    val passedUpFrom = remember(conversations, sessionList, chrome.mutes, key, askers, asked, openedState.value) {
+        passedUpFrom(conversations, sessionList, key, chrome.mutes, askers, asked, openedState.value)
     }
     val decisions = remember(assistantChat, requests, taps, allRequests, key, taskKeys, taskTodos, sessionList, passedUpFrom) {
         if (!assistantChat) emptyList() else toDecideCards(
@@ -209,7 +213,7 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
     }).collectAsStateWithLifecycle()
     return ChatPageRequests(machine, tapsState, interactionFeedbackState, answeredHereState, offerNextState, tasks,
         taskTodosState, taskKeys, taskAgentSessionsState, requests, assistantChat, decisions, passedUpFrom, messages,
-        composerDeliveriesState)
+        composerDeliveriesState, open = { id -> openedState.value += id })
 }
 
 /** What [rememberChatPageRequests] hands back to ChatPage: plain values, and the state objects ChatPage reads and writes. */
@@ -230,6 +234,8 @@ internal class ChatPageRequests(
     val passedUpFrom: PassedUpFrom,
     val messages: List<OutboxMessage>,
     val composerDeliveries: State<Map<String, ComposerDelivery>>,
+    /** The user opens a card that is listed without its words ([PassedUpFrom.withholds]): this page then shows it as it is. */
+    val open: (String) -> Unit = {},
 )
 
 /**

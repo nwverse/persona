@@ -50,9 +50,10 @@ class PassedUpCardChatPageTest {
         Interaction("asked-there", "hub", "trip", kind = "question", createdAt = "2026-11-10T08:03:00Z"),
     )
 
+    private lateinit var captured: ChatPageRequests
+
     private fun page(id: String, mutes: AgentPreferences = AgentPreferences(), sessions: List<Session> = this.sessions,
         pending: List<Interaction> = this.pending, tasks: TasksStore? = null): ChatPageRequests {
-        lateinit var captured: ChatPageRequests
         rule.setContent {
             captured = rememberChatPageRequests(
                 key = SessionKey("hub", id),
@@ -74,7 +75,18 @@ class PassedUpCardChatPageTest {
     @Test fun theMainChatAnswersThem() {
         val got = page("main")
         assertEquals(setOf("trip", "garden"), got.passedUpFrom.conversations)
+        // The one of the direction whose row is not read yet is there without its words: that row may say that it is hidden (#51926).
+        assertEquals(listOf("trip-card" to "Trip", "garden-card" to null), got.decisions.map { it.id to it.title })
+        assertEquals(listOf(false, true), got.decisions.map { it.withheld })
+    }
+
+    @Test fun theUserOpensOneWhoseAskerIsNotRead() {
+        page("main")
+        rule.runOnIdle { captured.open("garden-card") }
+        rule.waitForIdle()
+        val got = captured
         assertEquals(listOf("trip-card" to "Trip", "garden-card" to "Garden"), got.decisions.map { it.id to it.title })
+        assertEquals(listOf(false, false), got.decisions.map { it.withheld })
     }
 
     @Test fun oneAMutedDirectionPassedUpStaysThere() {

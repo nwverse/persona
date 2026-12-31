@@ -179,7 +179,10 @@ rule below. Native clients keep their existing two-entry presentation until they
   neither lists nor counts it, as `persona_cards` leaves it out. The session that asked decides, never the one it
   folds under. The asking conversation keeps the card, and the Agents tab never lists it. On the web the sidebar
   counts it on the asking conversation's row while that row is shown, else on the main chat's.
-  `spec/fixtures/passed-up-cards` pins it. iOS and HarmonyOS do not follow it yet.
+  Whether the asking session is hidden can be unknown for a while: its row is not read yet, or the hub answered without
+  one, which proves nothing. Android then keeps out what it knew to be hidden or muted, over a restart too, and lists and
+  counts any other card without its words, closed, until a row settles it or the user opens it (#51926).
+  `spec/fixtures/passed-up-cards` pins the settled cases. iOS and HarmonyOS do not follow it yet.
 - **A supervisor's review is not the owner's.** A supervised task judged finished waits in `pending_review` for its
   supervisor (the background supervisor, a leader, or the conversation that handed it out; "Supervision" and
   "Background supervisor" below), who closes it with `task_review`. That review is Persona's to do, so the Needs you
