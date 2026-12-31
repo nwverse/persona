@@ -116,7 +116,7 @@ func RestoreLineageRecords(list []entry.LineageTombstone, target entry.LineageTo
 				continue
 			}
 		}
-		if len(targets) == 0 && tombstonesOverlap(existing, target) {
+		if len(ids) == 0 && tombstonesOverlap(existing, target) {
 			removed = append(removed, existing)
 			continue
 		}

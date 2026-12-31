@@ -489,6 +489,48 @@ func TestBlockedNewClassStandaloneForReleasedAction(t *testing.T) {
 	}
 }
 
+func TestRestoreOnlyNamedSameTextEntryAndReuseIt(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	bID := "i-same-text-b"
+	h.st.Lock()
+	h.st.S.Entries[bID] = &entry.Entry{ID: bID, Facet: entry.Interaction, Grain: entry.Action, Text: h.quote,
+		Status: entry.Stable, Origin: entry.Behavior, First: h.oldDay, Last: h.oldDay}
+	h.st.Unlock()
+	for _, id := range []string{h.oldID, bID} {
+		h.st.Lock()
+		_, err := h.c.MarkWrongBy(id, "assistant", "two independent wrong marks")
+		h.st.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := h.c.RestoreLiveDelta([]string{h.oldID}, "user", "restore A"); err != nil {
+		t.Fatal(err)
+	}
+	eff, _, _ := h.c.EffectiveState(h.st.S)
+	if a := eff.Entries[h.oldID]; a == nil || !a.Live() {
+		t.Fatalf("A not live before drain: %+v", a)
+	}
+	if b := eff.Entries[bID]; b == nil || b.Live() {
+		t.Fatalf("B revived before drain: %+v", b)
+	}
+	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain restore ok=%v err=%v", ok, err)
+	}
+	a := h.entry(h.oldID)
+	_, released := entry.OwnerReleaseValue(a)
+	if a == nil || !a.Live() || !released {
+		t.Fatalf("A not restored with release: %+v", a)
+	}
+	if b := h.entry(bID); b == nil || b.Live() {
+		t.Fatalf("B revived after drain: %+v", b)
+	}
+	if id := h.observe("2026-12-03", 2, h.quote, "chats/persona-main"); id != h.oldID {
+		t.Fatalf("new evidence id=%q want restored A=%q", id, h.oldID)
+	}
+}
+
 func seedWrongLineageParent(h *ownerRestatementHarness, members int) string {
 	h.t.Helper()
 	const pid = "parent-with-wrong-members"
