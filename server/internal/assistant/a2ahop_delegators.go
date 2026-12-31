@@ -504,6 +504,17 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			p := s.probeUnlistedSession(ctx, machine, id, matchPrefix)
 			return a2ahop.SessionPresenceView{Listed: p.listed, Absent: p.absent}
 		},
+		ReceiptRoute: func(machine, session string) a2ahop.ReceiptRouteView {
+			rootMachine, rootSession, hidden := s.logicalHistory().ReceiptRoute(machine, session)
+			if rootMachine != machine || rootSession != session {
+				return a2ahop.ReceiptRouteView{To: a2ahop.Ref{Machine: rootMachine, Session: rootSession}}
+			}
+			// session.get drops a row a newer hub deletion note hides (fleetSessionRow) while the node still lists it.
+			if row, ok := s.nodeSession(machine, session); !hidden && ok {
+				hidden = s.sessionHiddenByHubDeletion(machine, row)
+			}
+			return a2ahop.ReceiptRouteView{Hidden: hidden}
+		},
 		PendingInteractionsForSession: func(machine, session string) []proto.Interaction {
 			return s.pendingInteractionsForSession(machine, session)
 		},

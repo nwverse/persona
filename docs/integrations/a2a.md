@@ -257,6 +257,11 @@ and its reply was lost, the manager checks for delivery evidence. An unresolved
 delivery is shown as `uncertain` for up to ten minutes. It then records
 `unconfirmed` and releases the task's hold on the recipient. A closed receiving
 session ends the task and sends the parent a status update.
+A result for a sending session that has moved on to a new segment of its
+conversation goes to that conversation. A result that can no longer reach its
+sender waits ten minutes and is then recorded as `unconfirmed` in the task
+history. This covers a sender whose computer is gone, one that A2A no longer
+allows, and one the server hides while its computer still lists it.
 
 ## Read a session
 
