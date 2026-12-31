@@ -399,7 +399,10 @@ def shell_environment(role="auto", prepare=False):
     environment = service_environment(role=role)
     root = prepare_dir(environment=environment) if prepare else data_dir(environment=environment)
     values = {"_PERSONA_STATE_DIR": root, **{key: root for key in HOME_KEYS},
+              "_PERSONA_LEGACY_PREFIX": LEGACY_PREFIX,
               "_PERSONA_LEGACY_HOME_KEY": HOME_KEYS[1], "_PERSONA_LEGACY_EDGE_KEY": LEGACY_PREFIX + "HUB_EDGE",
+              "_PERSONA_LEGACY_DAEMON_BIN": BINARY_NAMES["hub"][1],
+              "_PERSONA_LEGACY_LINK_BIN": BINARY_NAMES["link"][1],
               "PERSONA_DB_CONTAINER": DATABASE_NAMES[0], "PERSONA_DB_LEGACY_CONTAINER": DATABASE_NAMES[1],
               "PERSONA_DB_VOLUME": DATABASE_VOLUMES[0], "PERSONA_DB_LEGACY_VOLUME": DATABASE_VOLUMES[1]}
     for item in ("hub", "node", "link") if role == "auto" else (role,):
@@ -410,6 +413,7 @@ def shell_environment(role="auto", prepare=False):
         values["_PERSONA_" + item.upper() + "_UNIT"] = unit
         values["_PERSONA_" + item.upper() + "_CANONICAL_UNIT"] = canonical_unit
         values["_PERSONA_" + item.upper() + "_LEGACY_UNIT"] = "" if unit == canonical_unit else unit
+        values["_PERSONA_" + item.upper() + "_LEGACY_UNITS"] = " ".join(SERVICE_NAMES[item][1:])
         values["_PERSONA_" + item.upper() + "_LABEL"] = label
         values["_PERSONA_" + item.upper() + "_CANONICAL_LABEL"] = canonical_label
         values["_PERSONA_" + item.upper() + "_LEGACY_LABEL"] = "" if label == canonical_label else label
