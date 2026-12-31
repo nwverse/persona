@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -224,14 +225,14 @@ func TestManagerStateIsKeptByManager(t *testing.T) {
 	a.notify(t, assistantwire.EventFleetLive, assistantwire.FleetLive{Stats: FleetStats{Requests: 1}})
 	b.notify(t, assistantwire.EventFleetLive, assistantwire.FleetLive{Stats: FleetStats{Requests: 2}})
 	eventually(t, 5*time.Second, "the assistant's live", func() bool { _, st := h.fleetLive(); return st.Requests == 1 })
-	if err := h.managerStore().PutSetting(context.Background(), managerDefaultKey, "m-0b0b0b"); err != nil {
+	if err := h.managerStore().PutSetting(context.Background(), federation.ManagerDefaultKey, "m-0b0b0b"); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()
 	if _, st := h.fleetLive(); st.Requests != 2 {
 		t.Fatalf("the default's live: %+v", st)
 	}
-	if err := h.managerStore().PutSetting(context.Background(), managerDefaultKey, assistantwire.AssistantID); err != nil {
+	if err := h.managerStore().PutSetting(context.Background(), federation.ManagerDefaultKey, assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

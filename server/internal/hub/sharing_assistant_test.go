@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -30,10 +31,10 @@ func TestHubAssistantSharingBindingIsolationAndAdminRevoke(t *testing.T) {
 	h.cfg.PublicURL = "http://app.example.test:18660"
 	h.cfg.Sharing = &SharingConfig{PublicOrigin: "http://share.example.test:18661"}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix {
-		return []ifacePrefix{{prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
+	h.admin.prefixes = func() []httpauth.InterfacePrefix {
+		return []httpauth.InterfacePrefix{{Prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
 	}
-	setAdmin(h, AdminConfig{Access: accessLAN})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessLAN})
 	if err := h.initHubID(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -382,10 +383,10 @@ func TestHubAssistantSharingSingleOwnerAutoBindAndUnbindRespect(t *testing.T) {
 	h.cfg.PublicURL = "http://app.example.test:18660"
 	h.cfg.Sharing = &SharingConfig{PublicOrigin: "http://share.example.test:18661"}
 	h.admin.container = func() bool { return false }
-	h.admin.prefixes = func() []ifacePrefix {
-		return []ifacePrefix{{prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
+	h.admin.prefixes = func() []httpauth.InterfacePrefix {
+		return []httpauth.InterfacePrefix{{Prefix: netip.MustParsePrefix(ip4(192, 168, 1, 0) + "/24")}}
 	}
-	setAdmin(h, AdminConfig{Access: accessLAN})
+	setAdmin(h, httpauth.AdminConfig{Access: httpauth.AccessLAN})
 	if err := h.initHubID(ctx); err != nil {
 		t.Fatal(err)
 	}

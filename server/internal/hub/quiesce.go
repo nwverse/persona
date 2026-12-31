@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -165,7 +166,7 @@ func (h *Hub) quiesceGate(next http.Handler) http.Handler {
 		}
 		if !h.quiesce.begin() {
 			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/managers/"+assistantwire.AssistantID+"/restart" && h.cfg.Assistant.StartsBuiltin() {
-				writeManagerRestartPaused(w)
+				federation.WriteManagerRestartPaused(w)
 				return
 			}
 			writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))

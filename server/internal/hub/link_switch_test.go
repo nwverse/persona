@@ -22,7 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -495,7 +495,7 @@ func TestLinkSwitchRollbackOnlyUndoesABegunSwitch(t *testing.T) {
 	held := newSwitchOp()
 	requireNoError(t, resultError(beginFixtureSwitch(h, "lsw-bare", held)))
 	h.kindLive("lsw-bare", "ssh")
-	requireNoError(t, editHubJSON(h.cfg.dir, func(o *jsonObject) error { return setMachineField(o, "lsw-bare", "kind", "ssh") }))
+	requireNoError(t, httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error { return httpauth.SetMachineField(o, "lsw-bare", "kind", "ssh") }))
 	ownTok, _ := linkToken(t, h, "lsw-bare")
 	requireNoError(t, rollBack("lsw-bare", held, ""))
 	requireThat(t, switchCredentialWorks(h, ctx, ownTok), "a rollback without the hash revoked a credential of a computer no longer on Persona Link")
@@ -816,7 +816,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 		{Machine: proto.Machine{ID: "lsw-box", Kind: "ssh", LinkSwitch: &proto.MachineLinkSwitch{Available: true}}},
 		{Machine: proto.Machine{ID: "lsw-bare", Kind: "ssh"}},
 		{Machine: proto.Machine{ID: "lsw-link", Kind: kindLink}}}})
-	for _, a := range h.adminMachines() {
+	for _, a := range h.adminCore().Machines() {
 		switch a.ID {
 		case "lsw-box":
 			if a.LinkSwitch == nil || !a.LinkSwitch.Available {
@@ -828,7 +828,7 @@ func TestAdminMachinesCarryTheLinkSwitch(t *testing.T) {
 			}
 		}
 	}
-	b, _ := json.Marshal(h.adminMachines())
+	b, _ := json.Marshal(h.adminCore().Machines())
 	requireThat(t, strings.Contains(string(b), `"link_switch":{"available":true`), "the admin list %s", b)
 }
 

@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -286,7 +286,7 @@ func connectKeeper(t *testing.T, h *Hub, srv *httptest.Server, id string, list .
 	t.Helper()
 	f := &fakeKeeper{id: id, list: map[string]json.RawMessage{}, clients: make(chan assistantwire.Clients, 64)}
 	for _, e := range list {
-		f.list[machineEntryID(e)] = e
+		f.list[httpauth.MachineEntryID(e)] = e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -334,7 +334,7 @@ func connectKeeper(t *testing.T, h *Hub, srv *httptest.Server, id string, list .
 			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: "none"}
 		case devicewire.MethodMachinesPut:
 			_ = json.Unmarshal(params, &put)
-			f.list[machineEntryID(put.Entry)] = put.Entry
+			f.list[httpauth.MachineEntryID(put.Entry)] = put.Entry
 			return map[string]any{}, nil
 		case devicewire.MethodMachinesRemove:
 			_ = json.Unmarshal(params, &ref)
@@ -615,7 +615,7 @@ func TestAKeptMachineMissingFromAReportStaysAsReported(t *testing.T) {
 // adminStates is each machine's state on the admin page, by id.
 func adminStates(h *Hub) map[string]string {
 	out := map[string]string{}
-	for _, m := range h.adminMachines() {
+	for _, m := range h.adminCore().Machines() {
 		out[m.ID] = m.State
 	}
 	return out

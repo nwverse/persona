@@ -19,11 +19,13 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -145,12 +147,12 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 
 	if caller := principalOf(r.Context()); caller.Role == roleScoped {
 		row, exists := m.session(sid)
-		if !exists || spaceSession(&row) {
+		if !exists || sessionlist.SpaceSession(&row) {
 			writeErr(w, http.StatusNotFound, errors.New("no such session"))
 			return
 		}
 		if !slices.Contains(caller.Scopes, extwire.ScopeAgentsPermissionMode) && scopedSendNeedsPermissionMode(row, p) {
-			scopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
+			httpauth.ScopedPermissionDenied(w, extwire.ScopeAgentsPermissionMode)
 			return
 		}
 	} else if caller.Role == roleExtension {
@@ -158,8 +160,8 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 			if rawMode == nil {
 				delete(p, "permission_mode")
 			} else if mode, ok := rawMode.(string); !ok || mode != "" {
-				if why := h.extensionModeRefused(caller, m.cfg.ID, sid, map[string]any{"permission_mode": rawMode}); why != "" {
-					h.refuseExtensionMode(w, r, caller, m.cfg.ID, sid, mode, why)
+				if why := h.modeAccess().ExtensionModeRefused(caller.facts(), m.cfg.ID, sid, map[string]any{"permission_mode": rawMode}); why != "" {
+					h.modeAccess().RefuseExtensionMode(w, r, caller.facts(), m.cfg.ID, sid, mode, why)
 					return
 				}
 			} else {

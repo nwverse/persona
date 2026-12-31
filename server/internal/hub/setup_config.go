@@ -17,8 +17,10 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/setupservice"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 // installInputs are what newInstallConfig needs to know about this machine.
@@ -51,7 +53,7 @@ func newInstallConfig(in installInputs) *Config {
 		// Only the LAN IPv4 address: Persona Link and mDNS need TLS, the internet over IPv6 does not get the port.
 		cfg.Public.TLSListen = net.JoinHostPort(in.lanIP, port)
 	}
-	cfg.Admin.FirstSetup = firstSetupCode
+	cfg.Admin.FirstSetup = httpauth.FirstSetupCode
 	cfg.InitialLocale = in.locale
 	if !in.agents {
 		cfg.Machines = []MachineConfig{}
@@ -73,7 +75,7 @@ func (e *setupEnv) hubJSON() string { return filepath.Join(e.root, "hub.json") }
 // write such files before the first run) gets every new-install default it does not have; one a hub has run with
 // keeps every value, and only gets what it cannot run without.
 func (e *setupEnv) config() (*setupConfig, error) {
-	raw, err := readHubJSON(e.root)
+	raw, err := httpauth.ReadHubJSON(e.root)
 	if err != nil {
 		return nil, e.fail("config", i18n.T(e.l, "hub-setup.config_unreadable", i18n.Args{"path": e.hubJSON(), "error": err.Error()}),
 			i18n.T(e.l, "hub-setup.config_unreadable_next"))
@@ -90,15 +92,15 @@ func (e *setupEnv) config() (*setupConfig, error) {
 	}
 	if fresh {
 		in := e.installInputs(&notes)
-		gen, err := marshalNoEscape(newInstallConfig(in))
+		gen, err := managerconf.MarshalNoEscape(newInstallConfig(in))
 		if err != nil {
 			return nil, err
 		}
-		genObj, err := parseJSONObject(gen)
+		genObj, err := managerconf.ParseObject(gen)
 		if err != nil {
 			return nil, err
 		}
-		if err := editHubJSON(e.root, func(o *jsonObject) error {
+		if err := httpauth.EditHubJSON(e.root, func(o *httpauth.JSONObject) error {
 			if err := setupservice.FillMissing(o, genObj); err != nil {
 				return err
 			}
@@ -122,7 +124,7 @@ func (e *setupEnv) config() (*setupConfig, error) {
 			notes = append(notes, note)
 		}
 		if e.o.outside {
-			if err := editHubJSON(e.root, outsideTLS); err != nil {
+			if err := httpauth.EditHubJSON(e.root, outsideTLS); err != nil {
 				return nil, e.fail("config", e.writeFailed(e.hubJSON(), err), i18n.T(e.l, "hub-setup.check_permissions"))
 			}
 		}
@@ -176,7 +178,7 @@ func (e *setupEnv) localMachine(ctx context.Context, cfg *setupConfig) error {
 	if len(kept) > 0 {
 		return nil
 	}
-	if err := editHubJSON(e.root, func(o *jsonObject) error {
+	if err := httpauth.EditHubJSON(e.root, func(o *httpauth.JSONObject) error {
 		if !noMachines(o) {
 			return nil
 		}
@@ -214,7 +216,7 @@ func keptMachines(ctx context.Context, cfg *Config) (map[string]string, error) {
 // keptListenNote is what a rerun says about --listen / --tls on a hub.json a hub has run with: those flags only shape
 // a new install, so a value given explicitly that differs from the file's is named with both sides; the same value
 // again (or a flag not given) says nothing.
-func (e *setupEnv) keptListenNote(raw *jsonObject) string {
+func (e *setupEnv) keptListenNote(raw *httpauth.JSONObject) string {
 	var file struct {
 		Listen string
 		Public struct {
@@ -309,7 +311,7 @@ func (e *setupEnv) writeFailed(path string, err error) string {
 }
 
 // noMachines: hub.json says "machines": []. Without the key the hub starts with this machine already (defaultConfig).
-func noMachines(o *jsonObject) bool {
+func noMachines(o *httpauth.JSONObject) bool {
 	raw, ok := o.Get("machines")
 	var list []json.RawMessage
 	return ok && json.Unmarshal(raw, &list) == nil && len(list) == 0
@@ -319,7 +321,7 @@ func (e *setupEnv) isInsideContainer() bool {
 	if e.isContainer != nil {
 		return e.isContainer()
 	}
-	return inContainer()
+	return httpauth.InContainer()
 }
 
 func (e *setupEnv) hasAgents() bool {
@@ -333,7 +335,7 @@ func (e *setupEnv) hasProgram(name string) bool {
 
 // outsideTLS is --outside on an existing hub.json: TLS on every address (a LAN-only "<address>:18662" becomes
 // ":18662"; none becomes ":18662"). The person asked for it, so this one existing value does change.
-func outsideTLS(o *jsonObject) error {
+func outsideTLS(o *httpauth.JSONObject) error {
 	pub, err := o.Object("public")
 	if err != nil {
 		return err

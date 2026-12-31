@@ -56,8 +56,8 @@ func editNetworkSection(o *JSONObject, section string, fields []NetworkField) er
 
 // NetworkView builds the GET /network body. It keeps the exact map key-set and value shapes.
 func (a *Admin) NetworkView(r *http.Request) map[string]any {
-	scope := a.scopeNow()
-	file := a.d.File()
+	scope := a.Scope()
+	file := a.fileConfig()
 	disk, _ := a.d.Disk()
 	public := a.d.Public()
 	publicURL := a.d.PublicURL
@@ -125,7 +125,7 @@ func (a *Admin) HandleNetworkAccess(w http.ResponseWriter, r *http.Request) {
 	if !ReadAdminJSON(w, r, &in) {
 		return
 	}
-	current := a.scopeNow()
+	current := a.Scope()
 	if current.FromEnv {
 		writeErrCode(w, http.StatusConflict, "from_env",
 			errors.New("the scope comes from PERSONA_ADMIN_ACCESS: change it where the hub is deployed"))
@@ -166,7 +166,7 @@ func (a *Admin) HandleNetworkAccess(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	a.d.ApplyFileAccess(cfg.Access, cfg.CIDRs)
+	a.applyFileAccess(cfg.Access, cfg.CIDRs)
 	a.logf("admin: access narrowed to %s from the admin UI", cfg.Access)
 	writeJSON(w, a.NetworkView(r))
 }

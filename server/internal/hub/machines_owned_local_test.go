@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/assignment"
 )
 
@@ -84,7 +85,7 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 		t.Fatal("existing owners changed")
 	}
 	for _, raw := range h.devicesConfig().Machines {
-		if machineEntryID(raw) == mc.ID {
+		if httpauth.MachineEntryID(raw) == mc.ID {
 			t.Fatal("carrier was given dedicated entry")
 		}
 	}
@@ -111,7 +112,7 @@ func TestOwnedLocalMachineFirstPublicationAndRestart(t *testing.T) {
 		t.Fatalf("missing owner fallback: %s", got)
 	}
 	for _, raw := range restarted.devicesConfig().Machines {
-		if machineEntryID(raw) == mc.ID {
+		if httpauth.MachineEntryID(raw) == mc.ID {
 			t.Fatal("missing owner sent to carrier")
 		}
 	}
@@ -290,7 +291,7 @@ func TestRemovedManagerCannotRegainDedicatedMachine(t *testing.T) {
 		t.Fatal("same manager ID recovered ownership")
 	}
 	for _, raw := range h.devicesConfig().Machines {
-		if machineEntryID(raw) == "work-local" {
+		if httpauth.MachineEntryID(raw) == "work-local" {
 			t.Fatal("removed manager's machine given to carrier")
 		}
 	}

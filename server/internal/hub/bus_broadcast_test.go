@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/netshape"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -619,7 +620,7 @@ func (s *broadcastOwnerStore) Setting(ctx context.Context, key string, out any) 
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if key == managerDefaultKey {
+	if key == federation.ManagerDefaultKey {
 		s.calls.Add(1)
 		if s.gate != nil {
 			select {
@@ -761,7 +762,7 @@ func TestBusBroadcastDecoupledFaultInjection30s(t *testing.T) {
 		h2 := newTestHub(t)
 		st := &broadcastOwnerStore{profileManagerStore: &profileManagerStore{settings: settingsStore{vals: map[string][]byte{}}, ids: map[string]bool{"m-0b0b0b": true}}}
 		h2.bus.idents = st
-		requireNoError(t, st.PutSetting(t.Context(), managerDefaultKey, "m-0b0b0b"))
+		requireNoError(t, st.PutSetting(t.Context(), federation.ManagerDefaultKey, "m-0b0b0b"))
 		o1, ok1 := h2.defaultOwnerForBroadcast(t.Context())
 		o2, ok2 := h2.defaultOwnerForBroadcast(t.Context())
 		requireThat(t, ok1 && ok2 && o1 == "m-0b0b0b" && o2 == "m-0b0b0b" && st.calls.Load() == 1, "cold/warm: %q %q %d", o1, o2, st.calls.Load())

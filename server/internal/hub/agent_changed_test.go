@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -362,7 +363,7 @@ func TestAgentChangedWaitingIsNotSentOnceTheSessionIsHidden(t *testing.T) {
 	hidden3, hidden4 := working("s3"), working("s4")
 	hidden3.Space, hidden4.Cwd = "health", identity.HealthDir("/home/me")
 	maSessions(h, hidden3, hidden4, working("s5"))
-	if !h.sessionHiddenFromExtensions("ma", "s3") || !h.sessionHiddenFromExtensions("ma", "s4") {
+	if !extsocket.SessionHiddenFromExtensions("ma", "s3", h.extensionSessionSpace) || !extsocket.SessionHiddenFromExtensions("ma", "s4", h.extensionSessionSpace) {
 		t.Fatal("the sessions are not hidden")
 	}
 	if got := waiting(); !slices.Equal(got, []agentKey{s5}) {
@@ -577,7 +578,7 @@ func TestAgentChangedWaitingForTheWriterIsWithdrawnOnceTheSessionIsHidden(t *tes
 			agentWaitsForWriter(t, h, w, agentKey{a.id, "ma", "s3"})
 
 			maSessions(h, hide(s3, s4)...)
-			if !h.sessionHiddenFromExtensions("ma", "s3") {
+			if !extsocket.SessionHiddenFromExtensions("ma", "s3", h.extensionSessionSpace) {
 				t.Fatal("the session is not hidden")
 			}
 			agentSendOver(t, h, w, "the send to give up while the writer is still held")
@@ -667,7 +668,7 @@ func TestAgentChangedBegunIsDelivered(t *testing.T) {
 		t.Fatal("the event's line was not written")
 	}
 	maSessions(h, proto.Session{SessionID: "s3", Status: proto.StatusWorking, Space: "health"})
-	if !h.sessionHiddenFromExtensions("ma", "s3") {
+	if !extsocket.SessionHiddenFromExtensions("ma", "s3", h.extensionSessionSpace) {
 		t.Fatal("the session is not hidden")
 	}
 	w.unhold()

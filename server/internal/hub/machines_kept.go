@@ -15,8 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/machinecards/keptentry"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -327,7 +329,7 @@ func (h *Hub) keptEntryFull(ctx context.Context, o, mid string) (json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	if len(out.Entry) == 0 || machineEntryID(out.Entry) != mid {
+	if len(out.Entry) == 0 || httpauth.MachineEntryID(out.Entry) != mid {
 		return nil, fmt.Errorf("%s gave no entry for %q", o, mid)
 	}
 	return out.Entry, nil
@@ -422,7 +424,7 @@ func (h *Hub) editKeptMachineIf(ctx context.Context, mid string, check func(json
 			return true, err
 		}
 	}
-	obj, err := parseJSONObject(entry)
+	obj, err := managerconf.ParseObject(entry)
 	if err != nil {
 		return true, err
 	}
@@ -502,7 +504,7 @@ func (h *Hub) settleOwnList(o string) {
 				continue // left the file (removed there; gone at the restart): nothing to settle
 			}
 			// hub.json lists no machines: the hub's default one, as it has it
-			if staged, err = marshalNoEscape(mc); err != nil {
+			if staged, err = managerconf.MarshalNoEscape(mc); err != nil {
 				continue
 			}
 		}
@@ -663,14 +665,14 @@ func (h *Hub) moveOutOfHubJSON(ctx context.Context, o string, ids []string) erro
 	}
 	d0.mu.Unlock()
 	var moved []json.RawMessage
-	err := editHubJSON(h.cfg.dir, func(obj *jsonObject) error {
-		list, err := machineEntries(obj)
+	err := httpauth.EditHubJSON(h.cfg.dir, func(obj *httpauth.JSONObject) error {
+		list, err := httpauth.MachineEntries(obj)
 		if err != nil {
 			return err
 		}
 		kept := make([]json.RawMessage, 0, len(list))
 		for _, raw := range list {
-			if slices.Contains(ids, machineEntryID(raw)) {
+			if slices.Contains(ids, httpauth.MachineEntryID(raw)) {
 				moved = append(moved, raw)
 				continue
 			}
@@ -689,7 +691,7 @@ func (h *Hub) moveOutOfHubJSON(ctx context.Context, o string, ids []string) erro
 	}
 	var removed []string // out of the file: the record is their owner now; the default one stays by its owner
 	for _, raw := range moved {
-		removed = append(removed, machineEntryID(raw))
+		removed = append(removed, httpauth.MachineEntryID(raw))
 	}
 	d := &h.devices
 	d.mu.Lock()
@@ -714,19 +716,19 @@ func hubJSONEntry(dir, mid string) (raw json.RawMessage, listed bool, err error)
 		}
 		return nil, false, err
 	}
-	o, err := parseJSONObject(b)
+	o, err := managerconf.ParseObject(b)
 	if err != nil {
 		return nil, false, err
 	}
 	if _, listed = o.Get("machines"); !listed {
 		return nil, false, nil
 	}
-	list, err := machineEntries(o)
+	list, err := httpauth.MachineEntries(o)
 	if err != nil {
 		return nil, true, err
 	}
 	for _, raw := range list {
-		if machineEntryID(raw) == mid {
+		if httpauth.MachineEntryID(raw) == mid {
 			return raw, true, nil
 		}
 	}
@@ -763,13 +765,13 @@ func (h *Hub) moveKept(ctx context.Context, mid, from, to string) error {
 			}
 		}
 	} else {
-		if err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-			list, err := machineEntries(o)
+		if err := httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error {
+			list, err := httpauth.MachineEntries(o)
 			if err != nil {
 				return err
 			}
 			for _, raw := range list {
-				if machineEntryID(raw) == mid {
+				if httpauth.MachineEntryID(raw) == mid {
 					return nil
 				}
 			}

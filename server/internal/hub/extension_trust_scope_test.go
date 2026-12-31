@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -267,7 +268,7 @@ func TestExtensionReadAuthorizationUsesCurrentAssistant(t *testing.T) {
 	h, srv, _ := managersHub(t)
 	h.cfg.Machines = []MachineConfig{{ID: "ma", Kind: "local"}, {ID: "mb", Kind: "local"}}
 	builtin := assistantwire.AssistantID
-	aToken, bToken := extTokenPrefix+randomToken(), extTokenPrefix+randomToken()
+	aToken, bToken := extTokenPrefix+httpauth.RandomToken(), extTokenPrefix+httpauth.RandomToken()
 	legacy := &extwire.Authorized{OK: true, Extension: trustExtension}
 	var reply atomic.Pointer[extwire.Authorized]
 	answer := func(token string, result func() *extwire.Authorized) func(string, json.RawMessage) (any, error) {

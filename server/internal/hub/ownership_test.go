@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -494,11 +495,11 @@ func TestReleaseKeepsMovesWhole(t *testing.T) {
 func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 	h, srv, store := newBusHub(t)
 	t.Cleanup(func() {
-		if err := store.PutSetting(context.Background(), managerDefaultKey, ""); err != nil {
+		if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, ""); err != nil {
 			t.Error(err)
 		}
 	})
-	if err := store.PutSetting(context.Background(), managerDefaultKey, assistantwire.AssistantID); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, assistantwire.AssistantID); err != nil {
 		t.Fatal(err)
 	}
 	reads := &rosterReads{DB: store}
@@ -541,7 +542,7 @@ func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 	if code, _ := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/extensions", map[string]string{ManagerHeader: missing}); code != http.StatusServiceUnavailable {
 		t.Fatalf("installed manager without cache: %d", code)
 	}
-	if err := store.PutSetting(context.Background(), managerDefaultKey, b); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, b); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()
@@ -565,7 +566,7 @@ func TestMergedExtensionsKeepOfflineManagers(t *testing.T) {
 func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	h, srv, store := newBusHub(t)
 	t.Cleanup(func() {
-		if err := store.PutSetting(context.Background(), managerDefaultKey, ""); err != nil {
+		if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, ""); err != nil {
 			t.Error(err)
 		}
 	})
@@ -575,7 +576,7 @@ func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	const a, b = assistantwire.AssistantID, "m-0b0b0b"
 	connectFakeManager(t, h, srv, a)
 	connectFakeManager(t, h, srv, b)
-	if err := store.PutSetting(context.Background(), managerDefaultKey, b); err != nil {
+	if err := store.PutSetting(context.Background(), federation.ManagerDefaultKey, b); err != nil {
 		t.Fatal(err)
 	}
 	h.ownersChanged()

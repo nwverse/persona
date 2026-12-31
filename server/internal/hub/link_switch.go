@@ -682,17 +682,17 @@ func (h *Hub) swapMachineKind(ctx context.Context, mid, kind string, check func(
 		return err
 	}
 	// Serialize the disk edit with adds and renames.
-	err := editHubJSON(h.cfg.dir, func(o *jsonObject) error {
-		list, err := machineEntries(o)
+	err := httpauth.EditHubJSON(h.cfg.dir, func(o *httpauth.JSONObject) error {
+		list, err := httpauth.MachineEntries(o)
 		if err != nil {
 			return err
 		}
 		for _, raw := range list {
-			if machineEntryID(raw) == mid {
+			if httpauth.MachineEntryID(raw) == mid {
 				if err := decoded(raw); err != nil {
 					return err
 				}
-				return setMachineField(o, mid, "kind", kind)
+				return httpauth.SetMachineField(o, mid, "kind", kind)
 			}
 		}
 		return errNoMachine
