@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { IconButton } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Segmented } from "../../../ui/Segmented";
+import { Segmented } from "../../assistant/parts";
 import { OverviewChart } from "../charts/OverviewChart";
 import { Quiet, Rule } from "../MorningParts";
 import { fetchAttentionPanel } from "./api";
@@ -75,12 +75,15 @@ export function AttentionMetricsCard() {
         <h2 id="attention-metrics-title" className="sr-only">{t("overview-attention.title")}</h2>
         <p className="min-w-0 flex-1 text-meta text-ink-3">{t("overview-attention.subtitle")}</p>
         {/* the shared concentric segments (8 px track, 2 px padding, 6 px thumb), not an 8 px thumb in an 8 px track */}
-        <Segmented
-          label={t("overview-attention.window")}
-          value={days}
-          onChange={setDays}
-          options={[{ value: 7, label: t("overview-attention.window_7") }, { value: 30, label: t("overview-attention.window_30") }]}
-        />
+        <div className="shrink-0">
+          <Segmented
+            label={t("overview-attention.window")}
+            value={String(days) as `${Days}`}
+            onChange={(v) => setDays(Number(v) as Days)}
+            compact
+            options={[{ v: "7", label: t("overview-attention.window_7") }, { v: "30", label: t("overview-attention.window_30") }]}
+          />
+        </div>
       </div>
 
       {unavailable ? (

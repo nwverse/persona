@@ -984,12 +984,12 @@ function ChatList({
             title={query ? t("messages.empty_no_match") : hasAnyStream ? t("messages.empty_none") : t("messages.empty_no_sources_title")}
             detail={query ? t("messages.empty_no_match_hint") : hasAnyStream ? t("messages.empty_none_hint") : t("messages.empty_no_sources_hint")}
             className="mt-10"
-            // opens Messages settings from the empty no-sources state
-            action={!query && !hasAnyStream ? (
+            action={!query && !hasAnyStream && (
+              /* opens Messages settings from the empty no-sources state */
               <Button tone="secondary" icon="gear" onClick={() => navigate(SETTINGS)}>
                 {t("messages.goto_messages_settings")}
               </Button>
-            ) : undefined}
+            )}
           />
         )}
 

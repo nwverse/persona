@@ -104,35 +104,3 @@ export function SegmentedTrack({ role, label, className, thumbClassName, childre
   );
 }
 
-/** A row of short mutually exclusive choices on the shared geometry: a radio group with one keyboard stop (Arrow keys,
- *  Home and End choose). Callers with more (icons, swatches, a row that scrolls sideways) build on SegmentedTrack and
- *  the same SEGMENT_* classes. */
-export function Segmented<T extends string | number>({ value, options, onChange, label, className, testId }: {
-  value: T;
-  options: readonly { value: T; label: string }[];
-  onChange: (v: T) => void;
-  label: string;
-  className?: string;
-  testId?: string;
-}) {
-  const chosen = options.findIndex((o) => o.value === value);
-  return (
-    <SegmentedTrack role="radiogroup" label={label} data-testid={testId} className={cx("inline-flex shrink-0 gap-0.5", SEGMENT_TRACK, className)} thumbClassName={SEGMENT_THUMB}>
-      {options.map((o, i) => (
-        <button
-          key={String(o.value)}
-          type="button"
-          role="radio"
-          aria-checked={o.value === value}
-          tabIndex={i === chosen || (chosen < 0 && i === 0) ? 0 : -1}
-          data-selected={o.value === value}
-          onClick={() => onChange(o.value)}
-          onKeyDown={(e) => onSegmentKey(e, i, options.length, (j) => onChange(options[j]!.value))}
-          className={cx(SEGMENT, "min-h-7 px-2.5 py-1 font-medium", o.value === value ? "text-ink" : "text-ink-3 hover:text-ink-2")}
-        >
-          {o.label}
-        </button>
-      ))}
-    </SegmentedTrack>
-  );
-}

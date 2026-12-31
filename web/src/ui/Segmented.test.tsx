@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Segmented } from "../views/assistant/parts";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { onSegmentKey, SEGMENT, SEGMENT_THUMB, SEGMENT_TRACK, Segmented as SharedSegmented, SegmentedTrack, selectedBox } from "./Segmented";
+import { onSegmentKey, SEGMENT, SEGMENT_THUMB, SEGMENT_TRACK, SegmentedTrack, selectedBox } from "./Segmented";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -259,17 +259,17 @@ describe("segmented geometry", () => {
   });
 
   it("draws the shared radio group on that geometry, one keyboard stop, choosing with a click", () => {
-    const picks: number[] = [];
-    act(() => root.render(<SharedSegmented label="Window" value={7} onChange={(v) => picks.push(v)} options={[{ value: 7, label: "7 days" }, { value: 30, label: "30 days" }]} />));
+    const picks: string[] = [];
+    act(() => root.render(<Segmented label="Window" value="7" onChange={(v) => picks.push(v)} options={[{ v: "7", label: "7 days" }, { v: "30", label: "30 days" }]} />));
     const track = host.querySelector<HTMLElement>('[role="radiogroup"]')!;
     expect(track.getAttribute("aria-label")).toBe("Window");
     expect(track.className).toContain("rounded-control p-0.5");
     const radios = [...host.querySelectorAll<HTMLElement>('[role="radio"]')];
     expect(radios.map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false"]);
     expect(radios.map((r) => r.tabIndex)).toEqual([0, -1]);
-    for (const r of radios) expect(r.className).toContain("rounded-chip");
+    for (const r of radios) expect(r.className).toContain("rounded-chip text-label");
     act(() => radios[1]!.click());
-    expect(picks).toEqual([30]);
+    expect(picks).toEqual(["30"]);
   });
 
   it.each([
@@ -279,7 +279,7 @@ describe("segmented geometry", () => {
     "../views/overview/attention/AttentionCard.tsx",
   ])("%s builds on the shared geometry, with no same-radius thumb", (rel) => {
     const src = readFileSync(fileURLToPath(new URL(rel, import.meta.url)), "utf8");
-    expect(src).toMatch(/SEGMENT_TRACK|<Segmented\b/);
+    expect(src).toMatch(/SEGMENT_TRACK|<Segmented\b[\s\S]*from "\.\.\/\.\.\/assistant\/parts"|from "\.\.\/\.\.\/assistant\/parts"/);
     expect(src).not.toMatch(/thumbClassName="rounded-\[6px\]"|rounded-\[8px\] p-0\.5|rounded-control bg-field p-0\.5/);
   });
 });
