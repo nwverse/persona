@@ -68,7 +68,7 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 		writeAgyProfileFixture(t, token, `{"refresh_token":"fixture"}`)
 		mustAgyWarmRun(t, node, proto.ModelRunParams{Launcher: "agy@" + id, Prompt: "hello"})
 	}
-	before := node.agyRuns().agyPool().workerPIDs()
+	before := profileWorkerDirs(readFakeTrace(t, fixture.tracePath))
 	finished := make(chan error, 1)
 	go func() {
 		_, err := runModelWithNode(t, node, proto.ModelRunParams{Launcher: "agy@work", Prompt: "BLOCK_GATE_1"})
@@ -82,9 +82,12 @@ func TestAgyProfileDeletionStopsOnlyItsWorkers(t *testing.T) {
 	if err := <-finished; err == nil {
 		t.Fatal("active request survived deletion")
 	}
-	after := node.agyRuns().agyPool().workerPIDs()
-	if after["agy-profile:work"] != 0 || after["agy-profile:other"] == 0 || after["agy-profile:other"] != before["agy-profile:other"] {
-		t.Fatalf("workers before %v, after %v", before, after)
+	after := profileWorkerDirs(readFakeTrace(t, fixture.tracePath))
+	if _, err := os.Stat(after["agy-profile:work"]); !os.IsNotExist(err) {
+		t.Fatalf("drained profile worker directory remains: %s (%v)", after["agy-profile:work"], err)
+	}
+	if _, err := os.Stat(after["agy-profile:other"]); err != nil || after["agy-profile:other"] != before["agy-profile:other"] {
+		t.Fatalf("other profile worker was disturbed: before %v, after %v, stat=%v", before, after, err)
 	}
 	if _, err := node.agyChannelFor(t.Context(), "agy@work"); err == nil {
 		t.Fatal("deleted profile still accepts requests")

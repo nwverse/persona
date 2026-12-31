@@ -508,6 +508,7 @@ type ScheduleRun struct {
 	emptyAnswer       bool      // the turn ended with an empty model answer (#26235); carried to the record path, never serialized
 	transientAttempt  int       // number of transient retries already performed for this occurrence; unexported
 	transientRetrying bool      // intermediate transient failure awaiting bounded retry; suppresses premature streak/alert
+	overtaken         bool      // settled by its own turn in history (overtakenTurn), not by the live session row; never serialized
 	// fallbackFrom: this run is a launcher fallback rerun standing in for that launcher (schedule_launcher_fallback.go).
 	fallbackFrom string
 	// NoticeOrigin is the task's source conversation before runTask changes the task's destination.
@@ -674,12 +675,16 @@ type taskDeletion struct {
 // The caller must hold sc.mu. Runs are appended when they end, so compare start times
 // across the whole history, using append order only to break equal-time ties.
 func (sc *Schedule) MissedRuns(since time.Time) []ScheduleRun {
-	return missedRuns(sc.Runs, since)
+	ownerIDs := moduleOwnerTaskIDs(sc.Tasks)
+	return missedRuns(sc.Runs, since, ownerIDs)
 }
 
-func missedRuns(runs []ScheduleRun, since time.Time) []ScheduleRun {
+func missedRuns(runs []ScheduleRun, since time.Time, hidden map[string]struct{}) []ScheduleRun {
 	var missed []ScheduleRun
 	for i, r := range runs {
+		if _, moduleTask := hidden[r.RefID]; moduleTask {
+			continue
+		}
 		if r.Phase.Unresolved() || r.At.Before(since) || (r.Status != RunFailed && r.Status != RunSkipped) || r.Manual || r.ConditionSkipped || r.OwnerSkipped || r.BackoffSkipped {
 			continue
 		}
@@ -1642,7 +1647,7 @@ func (c *Component) DeleteTaskFrom(ctx context.Context, id, sessionID string) (b
 	i := sc.IndexLocked(id)
 	deletedPageID := ""
 	if i >= 0 {
-		if sc.Tasks[i].owned() {
+		if sc.Tasks[i].hasModuleOwner() {
 			// Module-owned tasks are retired only through the ownership port; generic delete is absent.
 			sc.Mu.Unlock()
 			return false, nil
@@ -1708,7 +1713,7 @@ func (c *Component) DescribeScheduleScope(ctx context.Context, callerSpace strin
 	b.WriteString("Scheduled tasks (the user sees and edits them in Persona › 定时任务; permission mode is theirs to set; a launcher / model / effort is the task's own when it has one, Main chat's otherwise):\n")
 	n := 0
 	for _, t := range sc.Tasks {
-		if t.owned() || t.Done() || !c.scheduleSpaceVisible(ctx, callerSpace, scope, t.Space) || requestrole.Visitor(ctx) != "" && t.DMVisitor != requestrole.Visitor(ctx) {
+		if t.hasModuleOwner() || t.Done() || !c.scheduleSpaceVisible(ctx, callerSpace, scope, t.Space) || requestrole.Visitor(ctx) != "" && t.DMVisitor != requestrole.Visitor(ctx) {
 			continue // a visitor's tree lists its own alone
 		}
 		n++
@@ -3479,7 +3484,11 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			return nil
 		}
 		items, read := c.host.LastTurnItems(checkCtx, m.ID, run.SessionID)
-		if !read || !matchesRun(items, run, t.StateRunKey) || checkCtx.Err() != nil {
+		if !read || checkCtx.Err() != nil {
+			return nil
+		}
+		// The hub going on with a one-off after a model error is still that run's work, though not its prompt's turn.
+		if !matchesRun(items, run, t.StateRunKey) && (t.StateRunKey != "" || !continuedRun(c.runHistory(checkCtx, run).items, run)) {
 			return nil
 		}
 		now = c.scheduleNow()
@@ -3553,11 +3562,42 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 			return window.extend(false)
 		})
 		replayed = true
-		if !ended {
+		if !ended && baseCtx.Err() != nil {
+			c.EndRound(m.ID, run.SessionID, t.ID, run)
+			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
+		}
+		if t.StateRunKey == "" {
+			// Everything below reads the latest turn. A one-off that a later input overtook has no state key to find its own
+			// by, so look for it before the later turn's end, error or stop, or the deadline, decides about this run.
+			turn, failure := c.overtakenTurn(baseCtx, run)
 			if baseCtx.Err() != nil {
 				c.EndRound(m.ID, run.SessionID, t.ID, run)
-				return // manager is shutting down: keep the watching record in delayed_waits for the next manager
+				return // the shutdown cut the read short, which says nothing about the run: leave the durable watch
 			}
+			if len(turn) > 0 {
+				if failure == "" {
+					var known bool
+					if failure, known = c.questionCheckFailure(baseCtx, run); !known {
+						unconfirmed()
+						return
+					}
+					run.ToolRecovery.ChecksMissing = failure != ""
+				}
+				if failure != "" {
+					text, run.overtaken = failure, true
+					failedSession, hasSession = proto.Session{}, false // the live row can be a later turn's
+					ctx, cancelVerify = context.WithTimeout(baseCtx, runWatchVerifyTimeout)
+					break
+				}
+				if c.recoveredRunSuccess(baseCtx, run, turn) {
+					logSettlement(watchSettlement{exitReason: "turn_overtaken", promptStatus: promptStatusSuperseded, terminalEvidence: true, items: len(turn)})
+					c.EndRound(m.ID, run.SessionID, t.ID, run)
+					c.settleOvertakenRun(baseCtx, t, run, turn, finishWatch)
+					return
+				}
+			}
+		}
+		if !ended {
 			saveStagedState = true
 			finishUnknown("watch_timeout")
 			return
@@ -3795,8 +3835,9 @@ func (c *Component) WatchScheduledRun(run ScheduleRun, t Task, m assistantwire.D
 	now := time.Now()
 	hasPendingWake := c.hasPendingTransientWake(m.ID, run.SessionID)
 	// A completed turn missing source checks may already have acted. Keep
-	// outstanding checks due, but never replay the entire task to collect them.
-	runtimeStopped := run.ToolRecovery.ChecksMissing || sessionCode == proto.TurnErrorRuntimeRetryStopped
+	// outstanding checks due, but never replay the entire task to collect them. Nor replay a run a later input overtook:
+	// that input may already have picked its work up.
+	runtimeStopped := run.overtaken || run.ToolRecovery.ChecksMissing || sessionCode == proto.TurnErrorRuntimeRetryStopped
 	rec := scheduledRecovery{}
 	if !runtimeStopped && !run.Retried && !hasPendingWake && backoffCode == "" {
 		rec = c.runRecovery(ctx, m.ID, run.SessionID, failedSession, hasSession, full, now)
@@ -4133,9 +4174,14 @@ func (h scheduledRunTurnHost) MidTurnTail(ctx context.Context, machine, sid stri
 }
 
 func (h scheduledRunTurnHost) TransientRetryPending(ctx context.Context, machine, sid string, c proto.Session) bool {
-	e, exists := h.s.host.WorkEntry([2]string{machine, sid})
+	return h.s.transientRetryPending(ctx, machine, sid, c)
+}
+
+// transientRetryPending reports whether the hub is about to go on with row's failed turn by itself.
+func (c *Component) transientRetryPending(ctx context.Context, machine, sid string, row proto.Session) bool {
+	e, exists := c.host.WorkEntry([2]string{machine, sid})
 	wake := scheduledrun.NewTransientWake(e.WakeAt, string(e.Work.On), e.Work.RetiredAt)
-	return scheduledrun.TransientRetryPending(c, models.TurnErrorTransient(c) && !modelretry.LocalNetworkFailure(c.TurnError), h.s.host.TransientTriageOn(ctx), exists, wake)
+	return scheduledrun.TransientRetryPending(row, models.TurnErrorTransient(row) && !modelretry.LocalNetworkFailure(row.TurnError), c.host.TransientTriageOn(ctx), exists, wake)
 }
 
 func (c *Component) WaitTurnEndTracked(ctx context.Context, machine, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (ended, ran bool) {
@@ -4328,7 +4374,7 @@ func (c *Component) ForgetConversation(ctx context.Context, id string) (Task, bo
 		return Task{}, false, err
 	}
 	i := sc.IndexLocked(id)
-	if i >= 0 && sc.Tasks[i].owned() {
+	if i >= 0 && sc.Tasks[i].hasModuleOwner() {
 		sc.Mu.Unlock()
 		return Task{}, false, nil
 	}
@@ -4419,7 +4465,7 @@ func (c *Component) TaskViews(ctx context.Context) []assistantwire.TaskView {
 	defer sc.Mu.Unlock()
 	out := make([]assistantwire.TaskView, 0, len(sc.Tasks))
 	for _, t := range sc.Tasks {
-		if t.owned() {
+		if t.hasModuleOwner() {
 			continue // module-owned tasks are never projected through generic views
 		}
 		at := t.At
@@ -4453,7 +4499,7 @@ func (c *Component) TasksView(ctx context.Context, keep func(Task) bool) []Task 
 	ctx, projected := telemetry.ListPhase(ctx, telemetry.ListTasks, telemetry.PhaseProject)
 	out := []Task{}
 	for _, t := range tasks {
-		if t.owned() || !t.agentMode() || t.Done() || (keep != nil && !keep(t)) {
+		if t.hasModuleOwner() || !t.agentMode() || t.Done() || (keep != nil && !keep(t)) {
 			continue
 		}
 		t.Tags = append([]string{}, t.Tags...)
@@ -4781,7 +4827,7 @@ func (c *Component) ScheduleRoutes() {
 			return
 		}
 		old := sc.Tasks[i]
-		if old.owned() {
+		if old.hasModuleOwner() {
 			sc.Mu.Unlock()
 			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-schedule.gone"))
 			return
@@ -4927,8 +4973,12 @@ func (c *Component) ScheduleRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
+		ownerIDs := moduleOwnerTaskIDs(sc.Tasks)
 		runs := make([]ScheduleRun, 0, len(sc.Runs))
 		for i := len(sc.Runs) - 1; i >= 0; i-- { // newest first
+			if _, hidden := ownerIDs[sc.Runs[i].RefID]; hidden {
+				continue // retired module task and its history are never exposed
+			}
 			if ref := r.URL.Query().Get("ref"); ref == "" || sc.Runs[i].RefID == ref {
 				runs = append(runs, sc.Runs[i])
 			}
@@ -4970,7 +5020,7 @@ func (c *Component) ScheduleRoutes() {
 		old := map[string]Task{}
 		for _, t := range sc.Tasks {
 			switch {
-			case t.owned():
+			case t.hasModuleOwner():
 				// The legacy routine list can never edit or drop a module-owned task.
 				out = append(out, t)
 			case t.Repeat == RepeatDaily:
@@ -5088,7 +5138,7 @@ func (c *Component) RunTaskNow(ctx context.Context, id string, now time.Time) (p
 	var pending []DelayedWait
 	if i >= 0 {
 		t = sc.Tasks[i]
-		if t.owned() {
+		if t.hasModuleOwner() {
 			sc.Mu.Unlock()
 			return proto.Session{}, errTaskNotFound
 		}
@@ -5204,6 +5254,12 @@ func (c *Component) PeekSchedule(ctx context.Context) (tasks []Task, runs []Sche
 	if sc.Loaded {
 		tasks = slices.Clone(sc.Tasks)
 		runs = slices.Clone(sc.Runs)
+		ownerIDs := moduleOwnerTaskIDs(tasks)
+		tasks = slices.DeleteFunc(tasks, func(t Task) bool { return t.hasModuleOwner() })
+		runs = slices.DeleteFunc(runs, func(r ScheduleRun) bool {
+			_, hidden := ownerIDs[r.RefID]
+			return hidden
+		})
 		if len(sc.Sending) > 0 {
 			sending = make(map[string]bool, len(sc.Sending))
 			for k, v := range sc.Sending {
@@ -5228,6 +5284,8 @@ func (c *Component) PeekSchedule(ctx context.Context) (tasks []Task, runs []Sche
 	if !ok || len(tasks) == 0 {
 		return nil, nil, nil, nil
 	}
+	ownerIDs := moduleOwnerTaskIDs(tasks)
+	tasks = slices.DeleteFunc(tasks, func(t Task) bool { return t.hasModuleOwner() })
 	hasPageTask := false
 	for _, t := range tasks {
 		if t.PageID != "" {
@@ -5241,5 +5299,9 @@ func (c *Component) PeekSchedule(ctx context.Context) (tasks []Task, runs []Sche
 	if _, err := st.Setting(ctx, RunsKey, &runs); err != nil {
 		return nil, nil, nil, ErrScheduleUnavailable
 	}
+	runs = slices.DeleteFunc(runs, func(r ScheduleRun) bool {
+		_, hidden := ownerIDs[r.RefID]
+		return hidden
+	})
 	return tasks, runs, nil, nil
 }

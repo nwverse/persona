@@ -99,6 +99,15 @@ class ConcurrencyTests(unittest.TestCase):
         jobs = workflow('web-test.yml')['jobs']
         self.assertIn('build', jobs)
         self.assertEqual(jobs['build']['env']['PERSONA_WEB_MODE'], 'build-only')
+        self.assertEqual(jobs['build']['env']['PERSONA_TYPECHECK_JOBS'], '8')
+        self.assertEqual(jobs['build']['env']['PERSONA_WEB_LINT_CONCURRENCY'], '6')
+        build_steps = jobs['build']['steps']
+        restore_tsc = next(s for s in build_steps if s.get('name') == 'Restore Web TypeScript incremental cache')
+        self.assertEqual(restore_tsc['with']['path'], 'web/node_modules/.cache/tsc')
+        self.assertIn('web-tsc-v1-', restore_tsc['with']['key'])
+        save_tsc = next(s for s in build_steps if s.get('name') == 'Save Web TypeScript incremental cache')
+        self.assertIn("github.ref == 'refs/heads/main'", save_tsc['if'])
+        self.assertIn("github.event_name == 'push'", save_tsc['if'])
         job = jobs['web']
         self.assertIn('strategy', job)
         strategy = job['strategy']
@@ -110,13 +119,22 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 21, 21),
-                                              ('scripts-tests.yml', 'scripts', 8, 8)]:
+                                              ('android-test.yml', 'android', 23, 23),
+                                              ('scripts-tests.yml', 'scripts', 8, 8),
+                                              ('runtimes-test.yml', 'runtimes', 6, 6)]:
             with self.subTest(filename=filename):
                 strategy = workflow(filename)['jobs'][job]['strategy']
                 self.assertEqual(int(strategy['max-parallel']), maximum)
                 self.assertEqual(strategy['fail-fast'], 'false')
                 self.assertEqual(len(next(iter(strategy['matrix'].values()))), size)
+        runtimes_entries = workflow('runtimes-test.yml')['jobs']['runtimes']['strategy']['matrix']['include']
+        self.assertEqual(
+            [entry['shard'] for entry in runtimes_entries],
+            ['antigravity-1', 'antigravity-2', 'antigravity-3', 'opencode-1', 'opencode-2', 'sdk-and-integrations'],
+        )
+        for entry in runtimes_entries:
+            if entry['shard'].startswith('antigravity-'):
+                self.assertLessEqual(int(entry['test_concurrency']), 3)
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
         self.assertEqual(int(server_build['max-parallel']), 29)
         self.assertEqual(server_build['fail-fast'], 'false')

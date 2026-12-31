@@ -76,7 +76,7 @@ echo "OK"
 
 		n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newRecords(), logger: log.New(io.Discard, "", 0)}
 
-		t.Cleanup(n.agyRuns().close)
+		t.Cleanup(n.adapters.agy.Close)
 
 		// Ordinary interactive check (empty purpose) keeps running under normal HOME and succeeds.
 		plainRaw, err := nodeCall(t, n, "launchers.check", map[string]any{"name": "agy"})
@@ -138,7 +138,7 @@ echo "OK"
 
 		n, _ := runtimeNode(t)
 		n.home = home
-		t.Cleanup(n.agyRuns().close)
+		t.Cleanup(n.adapters.agy.Close)
 		const inst = "builtin-probe-wrapper"
 		n.runtimeHost.agy().mu.Lock()
 		n.runtimeHost.agy().instance = inst

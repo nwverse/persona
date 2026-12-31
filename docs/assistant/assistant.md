@@ -1206,7 +1206,7 @@ from a client, and names never serve as fallback lookup keys. Deleted or changed
 remain subject to existing runtime permissions and higher-priority instructions.
 
 Offline contracts: `server/internal/assistant/skill_mentions_test.go`,
-`server/internal/node/skill_mentions_test.go`, `server/internal/assistantskills/references_test.go`,
+`server/internal/node/localext/catalog_test.go`, `server/internal/assistantskills/references_test.go`,
 and `web/src/views/chat/MentionSkill.test.tsx`. Opt-in real runtime checks:
 `node scripts/test/skill-runtime-smoke.mjs codex` (actual inventory, no model),
 `node scripts/test/skill-runtime-smoke.mjs codex --model`, and
@@ -3754,14 +3754,15 @@ refusals keeping their code and data; operational store/configuration read failu
 previews the no-policy start without clearing the stored policy. It runs the same matching and candidate selection as
 a real start and writes nothing — a draft policy in the body is only validated, never stored.
 
-- **Candidate source** (`internal/assistant/start_candidates.go`): selection reads one small interface,
-  `startCandidateSource`, which answers only the rule's requested presets with their availability, reason and real
+- **Candidate source** (`internal/assistant/models/start_candidates.go`): selection reads one small interface,
+  `models.CandidateSource`, which answers only the rule's requested presets with their availability, reason and real
   launcher-agent metadata on a machine. The built-in source reads the active model profile with the machine's launcher
   list and health, the same data `GET worker-presets` serves, so a preview and a start cannot disagree. One ordinary
   inventory read covers visible candidates; each distinct requested hidden launcher gets at most one unhidden read per
   evaluation, with usability and metadata cached per launcher for that evaluation only. A dynamic candidates source
   implements that interface and is set on the Service at construction; rule matching, priority/weight selection and
-  the per-try retry reset do not change.
+  the per-try retry reset do not change. The task-facing facts, preset values and selection rules are the same package's
+  `start_defaults_rules.go`; `startdefaults` owns the stored policy, its validation and matching.
 
 - **Matching**, first rule that fits wins (the goal alone is decided apart, below): `supervisor` names the class of the
   conversation that follows the task up, with the dispatch policy's classes (`main`, `leader`, `background_supervisor`,
