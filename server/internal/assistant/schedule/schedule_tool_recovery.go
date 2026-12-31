@@ -114,7 +114,7 @@ func replacementPending(t Task, runs []ScheduleRun) bool {
 // Use the next regular dispatch, after its ordinary busy check. A later
 // interactive message or pending owner input vetoes the replacement.
 func (c *Component) replaceStalledConversation(ctx context.Context, t Task, run ScheduleRun) bool {
-	if run.Manual || run.Retried || run.transientAttempt != 0 || run.Briefing || t.StartGrant != nil || t.TodoID != "" || t.WorkoutID != "" || !t.CanCheckQuestions(t.RunMachineID, t.RunSessionID) {
+	if run.Manual || run.Retried || run.transientAttempt != 0 || run.Briefing || t.TodoID != "" || t.WorkoutID != "" || !t.CanCheckQuestions(t.RunMachineID, t.RunSessionID) {
 		return false
 	}
 	sc, err := c.LockedSchedule(ctx)

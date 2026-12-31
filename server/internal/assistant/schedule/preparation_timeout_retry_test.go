@@ -20,6 +20,8 @@ type startSequenceHost struct {
 	errs []error
 }
 
+func (h *startSequenceHost) NewGuestSessionID() string { return "new-1" }
+
 func (h *startSequenceHost) StartTaskConversation(_ context.Context, _ Task, _ string, ex TaskExecution, _ string) (proto.Session, error) {
 	h.fmu.Lock()
 	defer h.fmu.Unlock()

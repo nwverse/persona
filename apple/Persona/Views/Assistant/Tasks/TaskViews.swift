@@ -125,8 +125,6 @@ enum TaskPlace {
 @MainActor @Observable final class PlanChoices {
     /// Start These Directly: this kind of task starts without asking from now on.
     var remember = false
-    /// Let the scheduled task whose run planned this start this kind by itself from now on (#8045).
-    var scheduleGrant = false
     var editing = false
     /// Whether the inline advisory Second Opinion panel is expanded on the open plan card.
     var showSecondOpinion = false
@@ -242,7 +240,7 @@ enum TaskPlace {
         let startEdits = effectiveEdits(for: plan, blocked: Ultracode.blockedMachines(displayed))
         return Task {
             let result = await store.start(plan, edits: startEdits, remember: plan.rememberStart(remember),
-                                           scheduleGrant: grantsSchedule(plan), permissions: preview.permissions,
+                                           permissions: preview.permissions,
                                            startReadyOnly: blocked > 0, confirmUnverified: confirm,
                                            skipIndices: overlap.skipIndices,
                                            allowOverlapIndices: overlap.allowOverlapIndices,
@@ -283,7 +281,7 @@ enum TaskPlace {
         }
         return Task {
             let result = await store.start(plan, edits: startEdits, remember: plan.rememberStart(remember),
-                                           scheduleGrant: grantsSchedule(plan), skipIndices: skip,
+                                           skipIndices: skip,
                                            allowOverlapIndices: allow, api: api)
             if result == .started || result == .autoCovered { resetAfterStart() }
             if result == .overlap {
@@ -307,7 +305,6 @@ enum TaskPlace {
         edits = nil
         permissionChanged = false
         remember = false
-        scheduleGrant = false
         ownerConfirmed = [:]
         overlapOverrides = [:]
         conflictClearedEditedIndices = []
@@ -359,7 +356,6 @@ enum TaskPlace {
     func previewFailedChanged() {
         permissionChanged = true
         remember = false
-        scheduleGrant = false
         previewAttempt &+= 1
     }
 }
@@ -617,7 +613,6 @@ struct PlanCard: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let title = grantTitle { PlanScheduleGrant(title: title, choices: picked) }
             if let legacy = legacyOverlapNotice(plan: plan) {
                 NoticeBanner(text: legacy.message, tone: .danger, lineLimit: nil) {
                     if legacy.hasTarget {
@@ -722,14 +717,6 @@ struct PlanCard: View {
         }
     }
 
-    /// The name under which the card offers "Let … Start These by Itself" (#8045), nil where it offers nothing.
-    private var grantTitle: String? {
-        #if DEBUG
-        if StartGrantSample.on, plan.tasks.contains(where: { !$0.isReadOnly }) { return plan.grantableSchedule?.title ?? StartGrantSample.title }
-        #endif
-        return plan.grantableSchedule?.title
-    }
-
     private func settled(symbol: String, text: String, failed: [PlanTask], covered: [PlanSettledCovered]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             Label(text, systemImage: symbol)
@@ -767,52 +754,7 @@ struct PlanCard: View {
     }
 }
 
-#if DEBUG
-/// `-showStartGrantSample YES` (#8045, screenshots against a mock hub that has no start grants): every open plan with a
-/// task that changes files offers the schedule's option, and a scheduled task's editor lists two kinds.
-enum StartGrantSample {
-    static let on = UserDefaults.standard.bool(forKey: "showStartGrantSample")
-    static let title = Locale.current.language.languageCode?.identifier == "zh" ? "周报" : "Weekly report" // i18n-ignore
-    static let kinds = ["macbook|/Users/me/code/weather|edit", "studio|/Users/me/notes|read"]
-}
-#endif
 
-extension PlanChoices {
-    /// Whether Start lets the plan's scheduled task start this kind by itself: ticked, and offered on this plan.
-    func grantsSchedule(_ plan: TaskPlan) -> Bool { scheduleGrant && plan.grantableSchedule != nil }
-}
-
-/// "Let “…” Start These by Itself" under Start These Directly (#8045), on a plan a scheduled task's own run made: drawn
-/// as that one, with what it covers under it.
-struct PlanScheduleGrant: View {
-    var title: String
-    var choices: PlanChoices
-
-    var body: some View {
-        let name = title.isEmpty ? String(localized: "This Scheduled Task") : title
-        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-            Button {
-                withAnimation(Theme.Motion.state) { choices.scheduleGrant.toggle() }
-            } label: {
-                Label {
-                    Text("Let “\(name)” Start These by Itself").buttonLabelLine()
-                } icon: {
-                    // the same mark as Start These Directly's, so the two read as one group
-                    ThemedIcon(choices.scheduleGrant ? Theme.Icon.successFilled : Theme.Icon.unchecked)
-                }
-                .font(Theme.Font.caption)
-                .foregroundStyle(choices.scheduleGrant ? Theme.accent : .secondary)
-                .contentShape(.rect)
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(choices.scheduleGrant ? .isSelected : [])
-            Text("Only in this scheduled task's own runs, never after it read mail, Inbox or web pages. You can remove this on its page.")
-                .font(Theme.Font.label)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-}
 
 /// Start, Edit and Don't Start under an open plan: Start has the width, in one row when the three fit, else on its own
 /// line over the other two (docs/design/task-cards.md §3.1). On the card, or pinned under the tray's list so a tall card

@@ -86,7 +86,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	if fallback != nil {
 		// A launcher fallback rerun goes into a new conversation for this round, with no grant: the task's own
 		// conversation, launcher and grant stay for its next runs (schedule_launcher_fallback.go).
-		t.SessionID, t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunGrantBasis = "", "", "", "", ""
+		t.SessionID, t.RunMachineID, t.RunSessionID, t.RunLauncher = "", "", "", ""
 		run.fallbackFrom = fallbackFrom
 	}
 	run.Push = freezePushMode(t.Push)
@@ -176,7 +176,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			t.PageHeader = pageHeader
 		}
 	}
-	legacyExecution := policy.legacyFallback && t.SessionID == "" && t.Space == "" && t.StartGrant == nil &&
+	legacyExecution := policy.legacyFallback && t.SessionID == "" && t.Space == "" &&
 		t.ExecutionMachineID == "" && t.Cwd == "" && model.override == (assistantwire.ModelBinding{}) && !model.hasDefaultOverride()
 	fresh := t.startsFresh()
 	if fresh {
@@ -258,10 +258,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// Told it may end as nothing to report only where that can hold: not a briefing or a dashboard routine, and not in
 	// the main conversation (nor one that may be it). Its own or a new conversation never is; the tool checks again.
 	t.QuietOK = t.mayEndQuiet() && (t.SessionID == "" || !c.MayBeMain(ctx, t.SessionID))
-	// A schedule the owner let start some kinds by itself runs each round in a new conversation of its own whose
-	// context leaves out the live snapshot (schedule_grant.go cleanRound): only such a round may use the grant. Not a
-	// retry: it goes on in the round's conversation, which has its earlier work, and its plans ask.
-	clean := t.SessionID == "" && !retried && t.GrantEligible() && t.LiveGrant(t.RunGrantBasis) != nil
+	// The start-grant clean-round chat was removed with the grant: owner rounds continue their own conversation like
+	// any other scheduled run. The trusted-source check inspects the current turn for outside content instead.
+	clean := false
 	if fallback != nil && !workout.UsesOngoingChat() {
 		t.SessionID = ""
 	}
@@ -307,7 +306,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 						return taskAttemptResult{err: errScheduledBusyDeferred, handled: true}
 					}
 				}
-				c.noteRunRound(m.ID, t.SessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot) // before sending, so the turn may plan at once
+				c.noteRunRound(m.ID, t.SessionID, t.ID, "", run.ID, time.Now(), briefingSnapshot) // before sending, so the turn may plan at once
 				c.host.ClearConversationOriginDevice(t.SessionID)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.MachineID, t.SessionID)
 				if err = dispatch.check(ctx); err != nil {
@@ -356,8 +355,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			return taskAttemptResult{task: t, run: run, err: err}
 		}
 		if resolved != binding {
-			// A substitute is temporary and must not use the grant or legacy compatibility of the usual route.
-			clean, legacyExecution, t.RunGrantBasis = false, false, ""
+			// A substitute is temporary and must not use the legacy compatibility of the usual route.
+			clean, legacyExecution = false, false
 		}
 		binding = resolved
 	}
@@ -368,8 +367,8 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			return taskAttemptResult{task: t, run: run, err: err}
 		}
 		if resolved.Provider != binding.Provider {
-			// A substitute is temporary and must not use the grant or legacy compatibility of the usual route.
-			clean, legacyExecution, t.RunGrantBasis = false, false, ""
+			// A substitute is temporary and must not use the legacy compatibility of the usual route.
+			clean, legacyExecution = false, false
 		}
 		binding = resolved
 	}
@@ -435,7 +434,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			err := c.host.Models().FinishModel(ctx, "task."+t.ID, params, scheduledrun.ResumeBinding(ctx, c.host.Models(), t.RunMachineID, t.RunSessionID, ex.Launcher, assistantwire.ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort}, model.override))
 			preparationFailed := err != nil // no task text has been sent while building the model parameters
 			if err == nil {
-				c.noteRunRound(m.ID, t.RunSessionID, t.ID, t.RunGrantBasis, run.ID, time.Now(), briefingSnapshot)
+				c.noteRunRound(m.ID, t.RunSessionID, t.ID, "", run.ID, time.Now(), briefingSnapshot)
 				run.QuestionChecks = c.attachQuestionChecks(ctx, t, params)
 				dispatch.baseline = c.scheduledRunBaseline(ctx, t.RunMachineID, t.RunSessionID)
 				if err = c.resumeOwn(ctx, m.ID, t.RunSessionID, params, t.PromptSelections, dispatch); err != nil {

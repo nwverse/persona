@@ -56,10 +56,9 @@ struct UXInvariantsTests {
 
         choices.ownerConfirmed[0] = "rev-1"
         choices.remember = true
-        choices.scheduleGrant = true
         choices.previewFailedChanged()
         #expect(choices.permissionChanged)
-        #expect(!choices.remember && !choices.scheduleGrant, "changed permissions clear every standing grant choice")
+        #expect(!choices.remember, "changed permissions clear the standing remember choice")
         #expect(choices.previewAttempt == 1, "the view asks for a fresh preview")
         #expect(choices.activePreview(for: "plan-1") == review)
         #expect(choices.activePreview(for: "plan-1|1") == nil, "the retry key does not show the previous review")

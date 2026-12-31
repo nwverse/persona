@@ -39,9 +39,6 @@ func TestScheduledTaskRecoversInheritedDefaultLauncher(t *testing.T) {
 			f.zshrc = map[string][]proto.Launcher{"server": {{Name: "primary-shell", Agent: "claude", Source: "zshrc"}}}
 			s := newTestService(t, f)
 			task := schedule.Task{ID: "job", Prompt: "Check files", Repeat: schedule.RepeatDaily, Time: "09:00", Enabled: true}
-			if tc.wantLauncher == "standby" && tc.override == (ModelBinding{}) {
-				task.StartGrant = &schedule.StartGrant{Basis: task.GrantBasis(), Kinds: []string{"server|example|edit"}}
-			}
 			setTasks(s, task)
 			if tc.override != (ModelBinding{}) {
 				setModel(t, s, "task."+task.ID, tc.override)
@@ -89,15 +86,6 @@ func TestScheduledTaskRecoversInheritedDefaultLauncher(t *testing.T) {
 					t.Fatalf("expected one dispatch to server, got machine=%q sends=%d err=%v", got.MachineID, f.sent(), err)
 				}
 				p := f.lastSend(t)
-				if task.StartGrant != nil {
-					if p["new_session_id"] != nil {
-						t.Error("the temporary substitute used the normal route's grant")
-					}
-					stored, _ := taskByID(s, task.ID)
-					if stored.StartGrant == nil || stored.StartGrant.Basis != task.StartGrant.Basis {
-						t.Error("launcher recovery changed the stored grant")
-					}
-				}
 				model, _ := p["model"].(string)
 				effort, _ := p["effort"].(string)
 				if p["launcher"] != tc.wantLauncher || model != tc.wantModel || effort != tc.wantEffort || p["permission_mode"] != "plan" {

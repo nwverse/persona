@@ -53,12 +53,10 @@ const { AssistantCardBoundary, FeedLineView, PlanCard } = await import("./Tasks"
 
 type PlanViewProps = {
   remember: boolean;
-  scheduleGrant: boolean;
   editing: boolean;
   ultraChoice: Record<number, boolean>;
   workspaceChoice: Record<number, TaskWorkspace>;
   setRemember: Dispatch<SetStateAction<boolean>>;
-  setScheduleGrant: Dispatch<SetStateAction<boolean>>;
   setEditing: Dispatch<SetStateAction<boolean>>;
   setUltraChoice: Dispatch<SetStateAction<Record<number, boolean>>>;
   setWorkspaceChoice: Dispatch<SetStateAction<Record<number, TaskWorkspace>>>;
@@ -73,7 +71,6 @@ function PlanView(props: PlanViewProps) {
   if (chunks.plan.renderError) throw chunks.plan.renderError;
   const state = {
     remember: props.remember,
-    scheduleGrant: props.scheduleGrant,
     editing: props.editing,
     ultraChoice: props.ultraChoice,
     workspaceChoice: props.workspaceChoice,
@@ -82,7 +79,6 @@ function PlanView(props: PlanViewProps) {
     <span data-plan-state>{JSON.stringify(state)}</span>
     <button type="button" data-plan-set onClick={() => {
       props.setRemember(true);
-      props.setScheduleGrant(true);
       props.setEditing(true);
       props.setUltraChoice({ 0: true });
       props.setWorkspaceChoice({ 0: "none" });
@@ -122,7 +118,6 @@ const todayItem = (date: string): FeedItem => ({
 });
 const allPlanChoices = JSON.stringify({
   remember: true,
-  scheduleGrant: true,
   editing: true,
   ultraChoice: { 0: true },
   workspaceChoice: { 0: "none" },

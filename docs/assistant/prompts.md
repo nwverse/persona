@@ -437,7 +437,7 @@ When the owner pins a Persona shared skill, the Node adds its `SKILL.md` frontma
 When changing a work-management tool, check its workflow in the built-in `persona-work` skill
 (`server/internal/assistantskills/builtin/persona-work/`). The static instructions carry the hard guardrails and route
 read-only status checks straight to the snapshot and read tools. Keep the skill catalog focused on writes and orchestration.
-Put compact signatures for deferred operations in the relevant reference. A scheduled round with a start grant gets
+Put compact signatures for deferred operations in the relevant reference. A clean owner-scheduled round gets
 its planning steps inline and keeps `task_plan` available on its first call when the guide is enabled.
 The manager's prepare request reports which optional task tool families are available. The node renders the managed
 references and refreshes their digest for that selection. Deferred definitions use the runtime's tool search or `persona_call`

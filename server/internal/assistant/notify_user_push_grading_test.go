@@ -145,7 +145,7 @@ func TestNotifyUserScheduledBriefingGrading(t *testing.T) {
 			setTasks(s, task)
 			now := time.Now()
 			if tc.live {
-				s.schedule().NoteRound("server", "routine-conv", task.ID, task.GrantBasis(), now, task)
+				s.schedule().NoteRound("server", "routine-conv", task.ID, task.ConfigBasis(), now, task)
 			}
 			if tc.mutate {
 				edited := task

@@ -60,7 +60,7 @@ func checkScriptTask(t *Task) error {
 	if t.Prompt != "" || t.PromptSelections || t.SessionID != "" || t.RunSessionID != "" ||
 		t.RunMachineID != "" || t.RunLauncher != "" || t.Launcher != "" || t.Model != "" ||
 		t.Effort != "" || t.Tier != "" || t.PermissionMode != "" || t.Facts || t.Report ||
-		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil || t.StartGrant != nil ||
+		t.PageID != "" || t.RunIf != nil || t.WakeOn != nil ||
 		t.FreshEachRun || t.WorkoutID != "" || t.Delivery != nil || t.Inbox != InboxOff ||
 		t.TodoID != "" {
 		return errUnsupportedTaskMode

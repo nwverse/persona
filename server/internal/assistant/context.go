@@ -89,7 +89,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	dedup := memrecall.NewTurnDedup()
 	if firstAfterClear {
 		snapshot = s.directionClearSnapshotWith(ctx, p.MachineID, p.SessionID, dedup)
-	} else if !cleanRound { // a granted schedule's round reads nothing from outside (schedule_grant.go)
+	} else if !cleanRound { // an owner schedule's clean round reads nothing from outside (schedule_grant.go)
 		track, suppressMain, mainKnown := s.contextSpace(ctx, p, background)
 		ctx = memoryapp.WithTurnKnown(ctx, track, track != "" || mainKnown, p.Query)
 		if track != "" || suppressMain {

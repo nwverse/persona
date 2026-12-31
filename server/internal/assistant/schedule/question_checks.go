@@ -45,8 +45,8 @@ func (c *Component) QuestionCheckRun(ctx context.Context, machine, session strin
 	if r.runID == "" || !c.matchesQuestionRun(r, turn) {
 		return "", false
 	}
-	t, granted := c.taskForRound(ctx, r, true)
-	return r.runID, granted && t.CanCheckQuestions(machine, session) && RoundTurn(turn, r.at, t.Label())
+	t, ok := c.ScheduledTask(ctx, r.Task)
+	return r.runID, ok && t.CanCheckQuestions(machine, session) && RoundTurn(turn, r.at, t.Label())
 }
 
 // questionTurn reads the opening input while the round is live. The caller

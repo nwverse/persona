@@ -1,4 +1,4 @@
-import { lazy, Suspense, useId, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
+import { lazy, Suspense, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { ApiError } from "../../lib/api";
 import { agentName } from "../../lib/agent-kind";
 import { engineName } from "../../lib/engine-names";
@@ -180,23 +180,13 @@ function coveredStatusLabel(state?: string): string {
   }
 }
 
-/** The scheduled task whose own run planned this (#8045), named for the card's "Let … start these by itself"; null for
- *  every other plan, which the card draws as before. */
-export function planSchedule(plan: TaskPlan): { id: string; name: string } | null {
-  const task = plan.tasks.find((task) => task.schedule);
-  if (!task?.schedule) return null;
-  return { id: task.schedule, name: task.schedule_title?.trim() || t("assistant-tasks.plan_schedule_unnamed") };
-}
-
 type PlanCardViewProps = {
   plan: TaskPlan;
   remember: boolean;
-  scheduleGrant: boolean;
   editing: boolean;
   ultraChoice: Record<number, boolean>;
   workspaceChoice: Record<number, TaskWorkspace>;
   setRemember: Dispatch<SetStateAction<boolean>>;
-  setScheduleGrant: Dispatch<SetStateAction<boolean>>;
   setEditing: Dispatch<SetStateAction<boolean>>;
   setUltraChoice: Dispatch<SetStateAction<Record<number, boolean>>>;
   setWorkspaceChoice: Dispatch<SetStateAction<Record<number, TaskWorkspace>>>;
@@ -207,7 +197,7 @@ type PlanCardViewProps = {
 
 /** The loaded implementation. Tasks.tsx owns all useState values above this boundary and keeps them while this chunk
  *  is pending; this component only reads the stores and draws the same card as before the split. */
-export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoice, workspaceChoice, setRemember, setScheduleGrant, setEditing, setUltraChoice, setWorkspaceChoice, numberClass, rememberClass, rule }: PlanCardViewProps) {
+export function PlanCardView({ plan, remember, editing, ultraChoice, workspaceChoice, setRemember, setEditing, setUltraChoice, setWorkspaceChoice, numberClass, rememberClass, rule }: PlanCardViewProps) {
   const partial = hasDeferredPlanTasks(plan);
   const pending = plan.state === "open" || partial;
   const verifyPermissions = useStore((s) => hubHas(s.features, "permissions.task-plan-preview"));
@@ -220,7 +210,6 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const secondOpinionOpen = secondOpinionPlanId === plan.id;
   const checkSuperseded = plan.state === "started" && plan.tasks.some((task) => !task.skipped && !task.covered_by && Boolean(task.error) && Boolean(task.todo_id));
   const todosForSuperseded = useStore((s) => (checkSuperseded ? s.todos : EMPTY_TODOS));
-  const grantId = useId();
   const blocked = usePlanUltracodeBlocked(plan);
   const [legacyOverlap, setLegacyOverlap] = useState<{ planId: string; message: string; todoId: string; todoUrl: string }>({ planId: "", message: "", todoId: "", todoUrl: "" });
   const [runtimeConflicts, setRuntimeConflicts] = useState<{ planId: string; items: PlanTaskOverlap[] }>({ planId: "", items: [] });
@@ -354,9 +343,6 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   })) } : editedPlan;
   const scope = rememberScope(rememberTasks(grantScope, readyIndices), machines);
   const rememberStart = remember && scope !== "";
-  // This grant covers only the writable rows admitted in this start.
-  const schedule = rememberScope(grantScope.tasks.filter((_, i) => readyIndices.has(i)), machines) ? planSchedule(plan) : null;
-  const grant = Boolean(schedule) && scheduleGrant;
   const startWith = (edits?: Partial<PlanTask>[], options?: PlanStartOptions): Promise<unknown> | undefined => {
     if (options?.allowOverlapIndices?.length === 1 && options.allowOverlapIndices[0] === 0 && startCount === 0 && verifyPermissions) {
       setOverrideStart({ planId: plan.id, map: { 0: true } });
@@ -366,7 +352,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
       return startWithConfirmedPermissions();
     }
     return run(async () => {
-      const settled = await startPlan(plan, rememberStart, edits, grant, options);
+      const settled = await startPlan(plan, rememberStart, edits, options);
       if (settled?.state === "dismissed" && settled.resolution === "covered") {
         toast(t("assistant-tasks.plan_auto_covered_toast"), "ok");
       }
@@ -379,7 +365,7 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
     if (!preview || !ready) return;
     return run(async () => {
       try {
-        const settled = await startPlan(plan, rememberStart, selectedEdits, grant, {
+        const settled = await startPlan(plan, rememberStart, selectedEdits, {
           ...selectedOptions, permissions: preview.permissions, startReadyOnly: blocked > 0, ...(confirm.length ? { confirmUnverified: confirm } : {}),
         });
         if (settled?.state === "dismissed" && settled.resolution === "covered") {
@@ -389,12 +375,10 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         setPermissionChanged(false);
         setOwnerConfirmed({ planId: "", rows: {} });
         setRemember(false);
-        setScheduleGrant(false);
       } catch (error) {
         if (!(error instanceof ApiError) || error.code !== "permission_preview_changed") throw error;
         setPermissionChanged(true);
         setRemember(false);
-        setScheduleGrant(false);
         recheckPermissions();
       }
     });
@@ -642,11 +626,6 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
         <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} className="mt-0.5 shrink-0 accent-[var(--accent)]" />
         <span className="min-w-0 flex-1 break-all leading-snug">{scope}</span>
       </label>}
-      {schedule && <div className="grid grid-cols-[auto_1fr] items-center gap-x-2 gap-y-0.5">
-        <input id={grantId} type="checkbox" checked={scheduleGrant} onChange={(e) => setScheduleGrant(e.target.checked)} aria-describedby={`${grantId}-note`} className="accent-[var(--accent)]" />
-        <label htmlFor={grantId} className="cursor-pointer text-label text-ink-2">{t("assistant-tasks.plan_schedule_grant", { name: schedule.name })}</label>
-        <p id={`${grantId}-note`} className="col-start-2 text-label text-ink-3">{t("assistant-tasks.plan_schedule_grant_note")}</p>
-      </div>}
       {activeLegacyOverlap && (
         <div role="status" data-plan-overlap className="flex flex-wrap items-center justify-between gap-2 rounded-control bg-orange-tint px-3 py-2 text-label text-orange">
           <span className="min-w-0 flex-1">{activeLegacyOverlap.message}</span>

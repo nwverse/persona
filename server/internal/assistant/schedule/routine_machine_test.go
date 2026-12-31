@@ -99,7 +99,7 @@ func TestScheduleRoutineExecutionMachine(t *testing.T) {
 	f.setDevices(server, remote, second)
 	moved = edit(`"execution_machine_id":"server","launcher":"claude","model":""`, "server")
 	cleared := edit(`"execution_machine_id":""`, "")
-	if cleared.GrantBasis() == moved.GrantBasis() {
+	if cleared.ConfigBasis() == moved.ConfigBasis() {
 		t.Fatal("grant survived destination change")
 	}
 	// Moving a routine with a high-risk run_if command still triggers ApproveRoutineCheck.

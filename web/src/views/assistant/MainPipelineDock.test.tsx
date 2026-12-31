@@ -454,12 +454,10 @@ describe("Blind-spot fixes", () => {
         <PlanCardView
           plan={plan}
           remember={false}
-          scheduleGrant={false}
           editing={false}
           ultraChoice={{}}
           workspaceChoice={{}}
           setRemember={() => {}}
-          setScheduleGrant={() => {}}
           setEditing={() => {}}
           setUltraChoice={() => {}}
           setWorkspaceChoice={() => {}}

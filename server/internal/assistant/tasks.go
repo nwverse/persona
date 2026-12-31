@@ -226,14 +226,10 @@ type PlanTask struct {
 	TerminalTarget     taskTerminalTarget `json:"terminal_target,omitzero"`
 	TerminalCleanup    string             `json:"terminal_cleanup,omitempty"`
 	TerminalAuthorized bool               `json:"terminal_authorized,omitempty"`
-	// Schedule and ScheduleTitle: the scheduled task whose own round planned this (#8045), so its card can offer to let
-	// that schedule start this kind by itself. The hub's: set from the round the hub started, never from a tool call
-	// or an edit.
+	// Schedule and ScheduleTitle: the scheduled task whose own round planned this. The hub sets them from the live
+	// round, never from a tool call or an edit.
 	Schedule      string `json:"schedule,omitempty"`
 	ScheduleTitle string `json:"schedule_title,omitempty"`
-	// ScheduleBasis: the schedule's prompt and target when its round planned this (Task.grantBasis): a grant on Start
-	// applies only while they are the same.
-	ScheduleBasis string `json:"schedule_basis,omitempty"`
 	// Reroute is set once a flexible task has been moved to another machine; nil while it runs where it was asked.
 	// Repeated moves keep the original FromMachine and refresh ToMachine and Reason (#2271).
 	Reroute       *PlanReroute                     `json:"reroute,omitempty"`
@@ -375,9 +371,6 @@ type PlanTask struct {
 	// repoOf: the machine NUL folder Repo was resolved for, so that admission resolves again only when the folder
 	// that runs is another one.
 	repoOf string
-	// grantSchedule: the owner ticked "let this scheduled task start these" on Start; the kind is added to that
-	// schedule's StartGrant once admission fixed the folder that runs, as rememberKind is (schedule_grant.go).
-	grantSchedule string
 	// rememberKind: the owner ticked "start these directly" on Start; the kind is remembered once the task's
 	// workspace is admitted, from the repository that actually runs (startTaskAgent).
 	rememberKind bool
@@ -1029,9 +1022,9 @@ func (s *Service) pureReadOnlyRolePipeline(ctx context.Context, t PlanTask) bool
 	return err == nil && rolepipeline.PureReadOnly(p)
 }
 
-// planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A scheduled
-// round's grant is read only if a task needs it (schedule_grant.go).
-func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, granted func() func(PlanTask) bool) []string {
+// planAutoStartReasons gives each task's reason in plan order, or nil if the whole plan must wait. A verified
+// owner schedule round is trusted only while its turn is clean (schedule_grant.go).
+func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, scheduleCover func() func(PlanTask) bool) []string {
 	trusted := s.trustCover(ctx)
 	requested := s.startRequestedTasks(ctx)
 	reasons := make([]string, len(tasks))
@@ -1047,14 +1040,14 @@ func (s *Service) planAutoStartReasons(ctx context.Context, tasks []PlanTask, gr
 		case trustedTask(trusted, t):
 			reasons[i] = "trusted directory or repository"
 		default:
-			if cover == nil && granted != nil {
-				cover = granted()
-				granted = nil
+			if cover == nil && scheduleCover != nil {
+				cover = scheduleCover()
+				scheduleCover = nil
 			}
 			if cover == nil || !cover(t) {
 				return nil
 			}
-			reasons[i] = "allowed by the user's schedule grant"
+			reasons[i] = "trusted owner schedule round"
 		}
 	}
 	return reasons

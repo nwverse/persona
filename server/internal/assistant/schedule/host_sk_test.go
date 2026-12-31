@@ -46,7 +46,6 @@ func newServiceOnSK(t testing.TB, f *hubST, st platform.Store) *Component {
 		}
 		return f.appCall(ctx, app, method, params)
 	})
-	c.ScheduleGrantRoutes() // the root's New serves the grant's route beside the tasks' (ScheduleRoutes)
 	return c
 }
 

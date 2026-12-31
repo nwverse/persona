@@ -923,7 +923,6 @@ func New(o Options) *Service {
 	s.moduleChanges = settings.NewModuleChanges(nil)
 	s.healthRoutes() // permanent read-only Health history (health_layer.go)
 	s.schedule().ScheduleRoutes()
-	s.schedule().ScheduleGrantRoutes()
 	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()       // New returns it sealed: registering later is a defect
 	domainEntries.Register(reg,

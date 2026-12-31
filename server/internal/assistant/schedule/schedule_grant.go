@@ -5,17 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"net/http"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -26,53 +20,26 @@ import (
 	"github.com/nwverse/persona/server/internal/toolfold"
 )
 
-// A scheduled task's own start grant (#8045, docs/assistant/unified-entry.md "A scheduled task's own start grant").
-//
-// A round the hub starts for a scheduled task has no message from the owner, so a writable task it hands out with
-// task_plan used to wait on its card however much the owner wanted the schedule to do that work. The owner can now say,
-// on the card of one of that schedule's own rounds, "let this scheduled task start these by itself": the kind of each
-// writable task (trustKey: machine + repository or folder + edit, as the trust list's) is added to the schedule's
-// StartGrant. Everything else keeps the card:
-//
-//   - the grant is the schedule's only, and only the owner adds to it (Start on the card with schedule_grant, which
-//     no tool call and no app body can stand in for); the schedule's page shows it and removes it;
-//   - it holds while the schedule is what it was given under (grantBasis: its prompt, where its runs go, its space
-//     and whether it is given the briefing's facts or the north star's report); any change drops it;
-//   - a schedule that may read untrusted outside content never offers or uses it (grantEligible): no facts, report or
-//     saved state note, runs in a conversation of its own, not the health space;
-//   - it is used only in a clean round (cleanRound): one the hub started in a new conversation of its own, under an id
-//     it chose, whose context leaves out the live snapshot (Lark messages, Inbox items, agent lines: context.go), and
-//     whose whole conversation is that one prompt and the agent's own work with Persona's own tools that read nothing
-//     from outside (toolfold.GrantSafeTools). What the hub cannot read or tell keeps the card.
+// A scheduled task's own rounds start work by trusted source (#51797). The task is one the owner subscribed to
+// (OwnerSubscribed), its run conversation is the task's own, and the current turn is clean: it has read nothing
+// outside (turnClean). Such a round may start its writable tasks without an owner card. A round that read outside
+// content, runs into a source conversation or carries injected facts/report/state still waits on the owner's Start.
 
-// StartGrant is what the owner let one scheduled task's rounds start without the card.
-type StartGrant struct {
-	// Kinds are trust keys (trustKey): machine|repository or folder|edit. One covers its folder tree as a remembered
-	// kind does (trustCovers).
-	Kinds []string `json:"kinds"`
-	// Basis is the schedule's grantBasis when the owner gave it: another one drops it.
-	Basis     string    `json:"basis"`
-	GrantedAt time.Time `json:"granted_at"`
-}
-
-// GrantBasis names what a grant is given under: t's prompt, where its runs go, its space and what the hub adds to its
-// prompt. A plan keeps its round's (PlanTask.ScheduleBasis), so a Start after the schedule changed grants nothing.
-func (t Task) GrantBasis(binding ...assistantwire.ModelBinding) string {
+// ConfigBasis names what a schedule's configuration identity is: prompt, where its runs go, space and what the hub
+// adds to the prompt. Notice grants bind to it; the start-grant basis that invalidated auto-start after edits was
+// removed (#51797).
+func (t Task) ConfigBasis(binding ...assistantwire.ModelBinding) string {
 	parts := []string{strings.TrimSpace(t.Prompt), t.MachineID, t.SessionID, t.Space,
 		strconv.FormatBool(t.Facts), strconv.FormatBool(t.Report)}
 	if t.EveryRunNotice || t.Push != PushEvery {
 		parts = append(parts, "push", t.Push, strconv.FormatBool(t.EveryRunNotice))
 	}
-	// An owner can turn a literal example into a selected reference without changing its bytes.
 	if t.PromptSelections {
 		parts = append(parts, "prompt_selections")
 	}
-	// Keep existing grants valid when there are no execution overrides, but bind a grant to an explicit target.
 	if t.ExecutionMachineID != "" || t.Cwd != "" {
 		parts = append(parts, t.ExecutionMachineID, t.Cwd)
 	}
-	// A grant under a tier holds while the tier does, whichever model the profile in use gives it, as one without a
-	// model of its own holds across Main chat's.
 	if t.Tier != "" {
 		parts = append(parts, "tier", t.Tier)
 	}
@@ -107,191 +74,19 @@ func (t Task) ScheduledBriefingAllowed() bool {
 	return false
 }
 
-// NoticeBasis names the task configuration a scheduled-briefing notice grant is given under: changing any of these
-// drops the grant rather than letting an unapproved edit keep the exemption.
+// NoticeBasis names the task configuration a scheduled-briefing notice grant is given under.
 func (t Task) NoticeBasis() string {
-	config, _ := json.Marshal([]any{t.ID, t.Title, t.GrantBasis(), t.Repeat, t.Time, t.Weekdays,
+	config, _ := json.Marshal([]any{t.ID, t.Title, t.ConfigBasis(), t.Repeat, t.Time, t.Weekdays,
 		t.Cron, t.EveryMinutes, t.Inbox, t.TodoID, t.Delivery})
 	digest := sha256.Sum256(config)
 	return hex.EncodeToString(digest[:])
 }
 
-// GrantEligible: t's rounds can use a grant at all (and its cards offer one): nothing the hub adds to their prompt
-// comes from outside (the briefing's facts list Inbox matters, the report's lines, a state note an earlier run
-// wrote), they run in a conversation of their own, outside the health space.
-func (t Task) GrantEligible() bool {
-	return !t.PromptSelections && !t.Facts && !t.Report && t.SessionID == "" && t.Space == "" && (t.StateNote == nil || strings.TrimSpace(t.StateNote.Text) == "")
-}
-
-// LiveGrant is t's grant while it still applies: given under t as it is now, with a kind in it.
-func (t Task) LiveGrant(basis ...string) *StartGrant {
-	want := t.GrantBasis()
-	if len(basis) > 0 {
-		want = basis[0]
-	}
-	g := t.StartGrant
-	if g == nil || len(g.Kinds) == 0 || g.Basis != want {
-		return nil
-	}
-	return g
-}
-
-// Revoke grants on persisted task edits using only the task rows. The task editor checks model changes before
-// its atomic save. Authorization still checks the authoritative model and round at use.
-func dropEditedTaskGrants(previous, tasks []Task) {
-	bases := make(map[string]string)
-	for _, task := range previous {
-		if task.StartGrant != nil {
-			bases[task.ID] = task.GrantBasis()
-		}
-	}
-	for i := range tasks {
-		if old, ok := bases[tasks[i].ID]; ok && tasks[i].StartGrant != nil && old != tasks[i].GrantBasis() {
-			tasks[i].StartGrant = nil
-		}
-		if tasks[i].NoticeGrant != "" && tasks[i].NoticeGrant != tasks[i].NoticeBasis() {
-			tasks[i].NoticeGrant = ""
-		}
-	}
-}
-
-// Read the authoritative model record for granting or consuming authorization. Untouched tasks retain their
-// legacy hash and inheritance; configured tasks bind to the effective execution configuration.
-// Unlike resolveModel(task.ID), this accepts the already-locked task without reacquiring the schedule lock.
-func (c *Component) TaskGrantBasis(ctx context.Context, t Task) (string, error) {
-	if t.Tier != "" {
-		return t.GrantBasis(), nil // as its runs consume it (taskRecordSnapshot)
-	}
-	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
-	if err != nil {
-		return "", err
-	}
-	if record.Binding == (assistantwire.ModelBinding{}) {
-		return t.GrantBasis(), nil
-	}
-	base, err := c.TaskModelBaseline(ctx, t.ID, c.TaskMachine(ctx, t))
-	if err != nil {
-		return "", err
-	}
-	return t.GrantBasis(models.MergeModel(base, record.Binding)), nil
-}
-
-type scheduleGrantKey struct{}
-
-// ScheduleGranting marks the owner's Start (ownerStart) as also letting the plan's scheduled task start these kinds by
-// itself: the card's option (POST …/start schedule_grant). scheduleGrants reads the mark in startPlan.
-func ScheduleGranting(ctx context.Context) context.Context {
-	return context.WithValue(ctx, scheduleGrantKey{}, true)
-}
-
-func ScheduleGrants(ctx context.Context) bool {
-	on, _ := ctx.Value(scheduleGrantKey{}).(bool)
-	return on
-}
-
-// GrantScheduleBasisKind adds kind to schedule id's grant when its basis is still basis.
-func (c *Component) GrantScheduleBasisKind(ctx context.Context, id, scheduleBasis, kind string) {
-	c.host.Models().LockModels()
-	defer c.host.Models().UnlockModels()
-	sc, err := c.LockedSchedule(ctx)
-	if err != nil {
-		c.host.Logf("schedule grant: task %s: %v", id, err)
-		return
-	}
-	i := sc.IndexLocked(id)
-	if i < 0 || !sc.Tasks[i].GrantEligible() {
-		sc.Mu.Unlock() // gone, or no longer the schedule whose round the owner saw: nothing granted
-		return
-	}
-	basis, err := c.TaskGrantBasis(ctx, sc.Tasks[i])
-	if err != nil || basis != scheduleBasis {
-		sc.Mu.Unlock()
-		return
-	}
-	tasks := slices.Clone(sc.Tasks)
-	g := tasks[i].LiveGrant(basis)
-	if g == nil {
-		g = &StartGrant{Basis: basis, GrantedAt: time.Now().UTC()}
-	} else {
-		cp := *g
-		cp.Kinds = slices.Clone(g.Kinds)
-		g = &cp
-	}
-	if !slices.Contains(g.Kinds, kind) {
-		g.Kinds = append(g.Kinds, kind)
-		sort.Strings(g.Kinds)
-	}
-	tasks[i].StartGrant = g
-	err = c.SaveLocked(sc, tasks)
-	sc.Mu.Unlock()
-	if err != nil {
-		c.host.Logf("schedule grant: task %s: %v", id, err)
-		return
-	}
-	c.BroadcastSchedule()
-}
-
-// revokeScheduleGrant removes kind from schedule id's grant, or the whole grant when kind is "". False when the task
-// is gone.
-func (c *Component) revokeScheduleGrant(ctx context.Context, id, kind string) (bool, error) {
-	sc, err := c.LockedSchedule(ctx)
-	if err != nil {
-		return false, err
-	}
-	i := sc.IndexLocked(id)
-	if i < 0 {
-		sc.Mu.Unlock()
-		return false, nil
-	}
-	tasks := slices.Clone(sc.Tasks)
-	if g := tasks[i].StartGrant; g != nil && kind != "" {
-		cp := *g
-		cp.Kinds = slices.DeleteFunc(slices.Clone(g.Kinds), func(k string) bool { return k == kind })
-		tasks[i].StartGrant = &cp
-		if len(cp.Kinds) == 0 {
-			tasks[i].StartGrant = nil
-		}
-	} else {
-		tasks[i].StartGrant = nil
-	}
-	err = c.SaveLocked(sc, tasks)
-	sc.Mu.Unlock()
-	if err != nil {
-		return true, err
-	}
-	c.BroadcastSchedule()
-	return true, nil
-}
-
-func (c *Component) ScheduleGrantRoutes() {
-	// The schedule's page removes one kind (body {"kind": "machine|folder|edit"}) or the whole grant (no body). There is
-	// no route that adds one: only the owner's Start on a round's card does (startPlan).
-	c.host.Handle("DELETE /api/v1/assistant/tasks/{id}/start-grant", func(w http.ResponseWriter, r *http.Request) {
-		if !requestrole.Full(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change scheduled tasks"))
-			return
-		}
-		var in struct {
-			Kind string `json:"kind"`
-		}
-		if r.ContentLength != 0 {
-			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
-				apierr.Write(w, http.StatusBadRequest, err)
-				return
-			}
-		}
-		ok, err := c.revokeScheduleGrant(r.Context(), r.PathValue("id"), strings.TrimSpace(in.Kind))
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		}
-		if !ok {
-			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-schedule.gone"))
-			return
-		}
-		v, _ := c.TaskView(i18n.With(r.Context(), c.host.RequestLang(r)), r.PathValue("id"))
-		apierr.WriteJSON(w, map[string]any{"task": v})
-	})
+// cleanRoundEligible reports whether the hub adds no outside content to t's prompt and the round runs in a
+// conversation of its own outside a space.
+func (t Task) cleanRoundEligible() bool {
+	return !t.PromptSelections && !t.Facts && !t.Report && t.SessionID == "" && t.Space == "" &&
+		(t.StateNote == nil || strings.TrimSpace(t.StateNote.Text) == "")
 }
 
 // ---- the rounds the hub started ----
@@ -458,20 +253,20 @@ func (sc *Schedule) liveRoundsLocked(machine, session string, now time.Time) []s
 // (liveRound) and what the conversation says (its latest turn began with that task's own scheduled prompt, sent after
 // the round began, and no other message came into it). "" for every other turn.
 func (c *Component) ScheduledRoundOf(ctx context.Context, machine, session string) (task Task, ok bool) {
-	return c.scheduledRoundFor(ctx, machine, session, true)
+	return c.scheduledRoundFor(ctx, machine, session)
 }
 
 // ScheduledInboxTask resolves the scheduled task owning the active turn's prompt for inbox destination defaults.
 func (c *Component) ScheduledInboxTask(ctx context.Context, machine, session string) (task Task, ok bool) {
-	return c.scheduledRoundFor(ctx, machine, session, false)
+	return c.scheduledRoundFor(ctx, machine, session)
 }
 
-func (c *Component) scheduledRoundFor(ctx context.Context, machine, session string, verifyBasis bool) (task Task, ok bool) {
+func (c *Component) scheduledRoundFor(ctx context.Context, machine, session string) (task Task, ok bool) {
 	r, ok := c.LiveRound(machine, session, time.Now())
 	if !ok {
 		return Task{}, false
 	}
-	t, ok := c.taskForRound(ctx, r, verifyBasis)
+	t, ok := c.ScheduledTask(ctx, r.Task)
 	if !ok {
 		return Task{}, false
 	}
@@ -482,21 +277,6 @@ func (c *Component) scheduledRoundFor(ctx context.Context, machine, session stri
 	_, turn := splitLastTurn(items)
 	if !RoundTurn(turn, r.at, t.Label()) {
 		return Task{}, false
-	}
-	return t, true
-}
-
-func (c *Component) taskForRound(ctx context.Context, r schedRound, verifyBasis bool) (Task, bool) {
-	t, ok := c.ScheduledTask(ctx, r.Task)
-	if !ok {
-		return Task{}, false
-	}
-	if verifyBasis {
-		basis, err := c.TaskGrantBasis(ctx, t)
-		if err != nil || basis != r.basis {
-			return Task{}, false
-		}
-		t.RunGrantBasis = r.basis
 	}
 	return t, true
 }
@@ -572,11 +352,70 @@ func grantSafeAfterPrompt(it proto.Item) bool {
 	return it.Kind == proto.KindNotice
 }
 
-// cleanRound: the round of t in session is one its grant may start work from. The hub started session for it under
-// the id it chose, with no live snapshot (cleanRoundSession), and the whole conversation, as its machine reads it now,
-// is that round's prompt and the agent's own safe work. Anything the hub cannot read or tell is not clean.
-func (c *Component) cleanRound(ctx context.Context, t Task, machine, session string) bool {
-	if !t.GrantEligible() || !c.CleanRoundSession(session) {
+// TrustedOwnerScheduleRound verifies that session is a live round of an owner-subscribed schedule in its own run
+// conversation and that the current turn reads no outside content. onMachine accepts the run machine.
+func (c *Component) TrustedOwnerScheduleRound(ctx context.Context, machine, session string, onMachine func(string) bool) (Task, bool) {
+	round, ok := c.ScheduledRoundOf(ctx, machine, session)
+	if !ok || !round.OwnerSubscribed() {
+		return Task{}, false
+	}
+	owner, err := c.OwnerRunConversation(ctx, round.ID, session, onMachine)
+	if err != nil || !owner {
+		return Task{}, false
+	}
+	if !c.turnClean(ctx, round, machine, session) {
+		return Task{}, false
+	}
+	return round, true
+}
+
+// turnClean reports whether the current round turn carries no outside content: after the scheduled prompt the items
+// are the agent's own text, thinking and grant-safe tools (or tool results), and earlier turns hold no relayed,
+// inbox/channel or other-schedule user content.
+func (c *Component) turnClean(ctx context.Context, t Task, machine, session string) bool {
+	if !t.cleanRoundEligible() {
+		return false
+	}
+	var res struct {
+		Items []proto.Item `json:"items"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{"session_id": session, "turns": 4}, &res); err != nil || len(res.Items) == 0 {
+		return false
+	}
+	earlier, turn := splitLastTurn(res.Items)
+	if len(turn) == 0 || !scheduledPrompt(turn[0], t.Label()) || turn[0].Queued {
+		return false
+	}
+	for _, it := range earlier {
+		if it.Role != "user" || it.Kind == proto.KindToolResult || it.Kind == proto.KindNotice {
+			continue
+		}
+		if scheduledPrompt(it, t.Label()) {
+			continue
+		}
+		if prompts.ItemSource(it) != nil {
+			return false
+		}
+	}
+	for i, it := range turn {
+		if i == 0 {
+			continue
+		}
+		if i == len(turn)-1 && planCall(it) {
+			continue
+		}
+		if !grantSafeAfterPrompt(it) {
+			return false
+		}
+	}
+	return true
+}
+
+// CleanRound reports whether the whole conversation is the hub-started clean round it is expected to be.
+func (c *Component) CleanRound(ctx context.Context, t Task, machine, session string) bool {
+	if !t.cleanRoundEligible() || !c.CleanRoundSession(session) {
 		return false
 	}
 	c.sched.Mu.Lock()
@@ -645,28 +484,6 @@ func isScheduledTurnFirstItem(first proto.Item) bool {
 		}
 	}
 	return first.Injected != nil && prompts.ItemSource(first) == nil
-}
-
-// ScheduleGrantKinds are the kinds the live grant of t, whose round task_plan is called in, lets start without the
-// card; false when t has no live grant or the round is not clean.
-func (c *Component) ScheduleGrantKinds(ctx context.Context, t Task, machine, session string) (map[string]bool, bool) {
-	current, ok := c.ScheduledTask(ctx, t.ID)
-	if !ok {
-		return nil, false
-	}
-	basis, err := c.TaskGrantBasis(ctx, current)
-	if err != nil || basis != t.RunGrantBasis {
-		return nil, false
-	}
-	g := current.LiveGrant(basis)
-	if g == nil || !c.cleanRound(ctx, t, machine, session) {
-		return nil, false
-	}
-	have := map[string]bool{}
-	for _, k := range g.Kinds {
-		have[k] = true
-	}
-	return have, true
 }
 
 // ScheduledTask is task id as the schedule holds it now.

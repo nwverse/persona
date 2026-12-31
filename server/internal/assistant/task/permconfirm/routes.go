@@ -7,7 +7,6 @@ import (
 	"net/http"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -17,7 +16,6 @@ type planStartInput[T any] struct {
 	Remember            bool                                  `json:"remember"`
 	SkipIndices         []int                                 `json:"skip_indices"`
 	AllowOverlapIndices []int                                 `json:"allow_overlap_indices"`
-	ScheduleGrant       bool                                  `json:"schedule_grant"`
 	Permissions         []assistantwire.TaskPermissionPreview `json:"permissions"`
 	StartReadyOnly      bool                                  `json:"start_ready_only"`
 	ConfirmUnverified   []int                                 `json:"confirm_unverified"` // rows the owner starts although unverified (OwnerConfirmedSource)
@@ -98,9 +96,6 @@ func HandleStart[T any](
 		return
 	}
 	ctx := ownerCtx(r.Context())
-	if in.ScheduleGrant {
-		ctx = schedule.ScheduleGranting(ctx)
-	}
 	out, err := run(ctx, r.PathValue("id"), in.Tasks, in.Remember, in.SkipIndices, in.AllowOverlapIndices, MarkOwnerConfirmed(in.Permissions, in.ConfirmUnverified), in.StartReadyOnly)
 	if err != nil {
 		if review, conflict := ConflictReview(err); conflict {

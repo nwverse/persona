@@ -591,11 +591,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.rememberKind = false
 		s.trustKinds(ctx, []PlanTask{*t})
 	}
-	if t.grantSchedule != "" { // "let this scheduled task start these": the same kind, the schedule's own (#8045)
-		id := t.grantSchedule
-		t.grantSchedule = ""
-		s.grantScheduleKind(ctx, id, *t)
-	}
 	effectiveAgyMode := ""
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)

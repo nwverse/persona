@@ -65,11 +65,8 @@ nonisolated extension APIClient {
         var skipNextToken: String? = nil
         /// Optional user tags on a scheduled task (`tags`), backward-compatible with older hubs.
         var tags: [String]? = nil
-        /// Read-only (#8045): the kinds of task this task's own runs start without the plan card. Only the owner adds to it,
-        /// on one of its runs' cards; the editor shows it and removes kinds (`revokeStartGrant`), and never sends it.
-        var startGrant: StartGrant?
         enum CodingKeys: String, CodingKey {
-            case id, title, prompt, at, time, weekdays, enabled, launcher, effort, push, inbox, startGrant = "start_grant"
+            case id, title, prompt, at, time, weekdays, enabled, launcher, effort, push, inbox
             case repeats = "repeat", everyMinutes = "every_minutes", machineID = "machine_id", sessionID = "session_id"
             case permissionMode = "permission_mode", createdBy = "created_by"
             case lastRun = "last_run", lastSessionID = "last_session_id", nextRun = "next_run"
@@ -145,7 +142,6 @@ nonisolated extension APIClient {
             skipNextToken = text(.skipNextToken)
             tags = try? c.decodeIfPresent([String].self, forKey: .tags)
             runMachineID = text(.runMachineID); runSessionID = text(.runSessionID)
-            startGrant = (try? c.decodeIfPresent(StartGrant.self, forKey: .startGrant)) ?? nil
         }
         func encode(to e: Encoder) throws { // only what the user edits; "" = the default
             var c = e.container(keyedBy: CodingKeys.self)
@@ -178,128 +174,6 @@ nonisolated extension APIClient {
             }
         }
     }
-    /// A scheduled task's own start grant (#8045): the kinds of task its runs start without the plan card, each a trust key
-    /// ("machine|folder|read" or "…|edit", as Auto-Start Tasks' kinds), read into `kinds` once, as it is decoded.
-    struct StartGrant: Decodable, Hashable, Sendable {
-        /// One kind as the page names it: the computer, the folder (it covers the folders under it), whether the tasks only
-        /// read. A key whose computer and folder can't be told apart (one of them holds "|") keeps it whole as the folder.
-        struct Kind: Hashable, Sendable {
-            var key: String
-            var machine: String
-            var folder: String
-            var readonly: Bool
-
-            init(key: String) {
-                self.key = key
-                let parts = key.components(separatedBy: "|")
-                let mode = parts.count > 1 ? parts[parts.count - 1] : ""
-                readonly = mode == "read"
-                if parts.count == 3, mode == "read" || mode == "edit" {
-                    machine = parts[0]; folder = parts[1]
-                } else {
-                    machine = ""
-                    folder = mode == "read" || mode == "edit" ? parts.dropLast().joined(separator: "|") : key
-                }
-            }
-        }
-        var kinds: [Kind]
-        var grantedAt: Date?
-        enum CodingKeys: String, CodingKey { case kinds, grantedAt = "granted_at" }
-
-        init(keys: [String], grantedAt: Date? = nil) {
-            kinds = keys.filter { !$0.isEmpty }.map(Kind.init(key:))
-            self.grantedAt = grantedAt
-        }
-        init(from d: Decoder) throws {
-            let c = try d.container(keyedBy: CodingKeys.self)
-            self.init(keys: (try? c.decodeIfPresent([String].self, forKey: .kinds)) ?? [],
-                      grantedAt: (try? c.decodeIfPresent(Date.self, forKey: .grantedAt)) ?? nil)
-        }
-    }
-    struct TasksBody: Decodable { var tasks: [ScheduledTask] }
-    struct TaskBody: Codable { var task: ScheduledTask }
-    func scheduledTasks() async throws -> [ScheduledTask] { try await get("/api/v1/assistant/tasks", as: TasksBody.self).tasks }
-    /// Creates `t` (no id yet) or saves the user's changes to it; returns it as the hub has it.
-    func saveTask(_ t: ScheduledTask, includesModelSettings: Bool = true) async throws -> ScheduledTask {
-        var t = t
-        t.includesModelSettings = includesModelSettings
-        let reply: TaskBody = t.id.isEmpty
-            ? try await post("/api/v1/assistant/tasks", body: t)
-            : try await put("/api/v1/assistant/tasks/\(t.id)", body: t)
-        return reply.task
-    }
-    func deleteTask(_ id: String) async throws { try await delete("/api/v1/assistant/tasks/\(id)") }
-
-    /// Skips the next scheduled run of a routine (`POST /api/v1/assistant/tasks/{id}/skip-next`, matching Web `Routines.tsx`).
-    func skipNextTask(_ id: String, at: String) async throws -> ScheduledTask {
-        struct Body: Encodable { var at: String }
-        return try await post("/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", body: Body(at: at), as: TaskBody.self).task
-    }
-
-    /// Cancels a pending skip-next on a routine (`DELETE /api/v1/assistant/tasks/{id}/skip-next?at=...&token=...`).
-    func cancelSkipNextTask(_ id: String, at: String, token: String) async throws -> ScheduledTask {
-        try await delete("/api/v1/assistant/tasks/\(Self.kbID(id))/skip-next", query: ["at": at, "token": token], as: TaskBody.self).task
-    }
-
-    /// Hot-swaps the active role of a running role-orchestration pipeline (`POST /api/v1/tasks/{id}/pipeline/hot-swap`,
-    /// falling back to the legacy `/todos/{id}/pipeline/hot-swap` twin only via `TaskRouteFallback.twinWrite`).
-    func hotSwapRolePipeline(todoID: String, manager: String?, role: String, reason: String? = nil,
-                             expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
-        struct Body: Encodable {
-            let role: String
-            let reason: String?
-            let expected_revision: Int?
-            let idempotency_key: String?
-        }
-        let payload = Body(role: role, reason: reason, expected_revision: expectedRevision, idempotency_key: idempotencyKey)
-        try await pipelineWrite(todoID: todoID, manager: manager, tail: "hot-swap", payload: payload)
-    }
-
-    /// Applies one server-recommended recovery action (`POST /api/v1/tasks/{id}/pipeline/recover`, with the legacy
-    /// `/todos/{id}/pipeline/recover` twin), carrying the optimistic revision and idempotency key when known.
-    func recoverRolePipeline(todoID: String, manager: String?, action: RolePipelineRecoveryKind,
-                             expectedRevision: Int? = nil, idempotencyKey: String? = nil, note: String? = nil) async throws {
-        struct Body: Encodable {
-            let action: String
-            let expected_revision: Int?
-            let idempotency_key: String?
-            let note: String?
-        }
-        let payload = Body(action: action.rawValue, expected_revision: expectedRevision, idempotency_key: idempotencyKey, note: note)
-        try await pipelineWrite(todoID: todoID, manager: manager, tail: "recover", payload: payload)
-    }
-
-    /// Cancels a pipeline (`POST /api/v1/tasks/{id}/pipeline/cancel`, with the legacy twin).
-    func cancelRolePipeline(todoID: String, manager: String?, expectedRevision: Int? = nil, idempotencyKey: String? = nil) async throws {
-        struct Body: Encodable {
-            let expected_revision: Int?
-            let idempotency_key: String?
-        }
-        let payload = Body(expected_revision: expectedRevision, idempotency_key: idempotencyKey)
-        try await pipelineWrite(todoID: todoID, manager: manager, tail: "cancel", payload: payload)
-    }
-
-    /// Continues a blocked pipeline whose rework budget ran out (`POST /api/v1/tasks/{id}/pipeline/resume`, with the legacy twin).
-    func resumeRolePipeline(todoID: String, manager: String?) async throws {
-        struct Body: Encodable {}
-        try await pipelineWrite(todoID: todoID, manager: manager, tail: "resume", payload: Body())
-    }
-
-    private func pipelineWrite<Body: Encodable>(todoID: String, manager: String?, tail: String, payload: Body) async throws {
-        let encoded = HubPath.segment(todoID)
-        let extra = manager.flatMap { $0.isEmpty ? nil : [Self.managerHeader: $0] } ?? [:]
-        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
-            try await self.request("POST", "/api/v1/tasks/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
-        } legacy: {
-            try await self.request("POST", "/api/v1/todos/\(encoded)/pipeline/\(tail)", body: payload, extraHeaders: extra)
-        }
-    }
-    /// Stops one kind (a trust key) from starting without asking in task `id`'s runs (#8045); returns the task as the hub
-    /// then has it.
-    func revokeStartGrant(task id: String, kind: String) async throws -> ScheduledTask {
-        try await delete("/api/v1/assistant/tasks/\(TodosLogic.pathComponent(id))/start-grant", body: ["kind": kind], as: TaskBody.self).task
-    }
-
     /// A saved place (Settings › Assistant › Saved Places, #1598): what a reminder by place goes off at when the user says
     /// "home" or "the office". The hub keeps them; the assistant reads them (`list_places`).
     struct SavedPlace: Codable, Identifiable, Hashable, Sendable {

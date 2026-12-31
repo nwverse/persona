@@ -84,8 +84,6 @@ type Task struct {
 	StateRunKey  string         `json:"-"`
 	// promptRunID identifies the injected message of this attempt, including in a reused conversation.
 	promptRunID string
-	// RunGrantBasis belongs only to the model/task snapshot consumed by this run, never the stored task.
-	RunGrantBasis string `json:"-"`
 	// PageID is the dashboard page this routine refreshes (#13020, docs/assistant/dashboards.md). Immutable once set.
 	PageID         string `json:"page_id,omitempty"`
 	PageHeader     string `json:"-"`
@@ -204,10 +202,6 @@ type Task struct {
 	Space string `json:"space,omitempty"`
 	// Delivery routes a finished run's result to a group or an existing topic in it.
 	Delivery *TaskDelivery `json:"delivery,omitempty"`
-	// StartGrant: the owner let this schedule's own rounds start some kinds of task without the plan card (#8045,
-	// schedule_grant.go). The hub's: only the owner's Start on the card of one of its rounds adds to it; no app body and
-	// no tool sets or widens it, and a change of the prompt or of where it runs drops it.
-	StartGrant *StartGrant `json:"start_grant,omitempty"`
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
 	CreatedBy string `json:"created_by,omitempty"`
 	// Internal marks tasks created by non-owner internal conversations (Inbox AI twin or background
@@ -922,7 +916,6 @@ func (c *Component) SaveScheduleLocked(sc *Schedule, tasks []Task, addedRuns []S
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	dropEditedTaskGrants(sc.Tasks, tasks)
 	if st := c.host.Store(); st != nil {
 		if cas, ok := st.(settingRevisionCAS); ok {
 			return c.saveTasksAndRunsCASLocked(ctx, sc, cas, tasks, addedRuns, len(addedRuns) > 0)
@@ -2290,9 +2283,6 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 				before = &prev
 			}
 			if a.ExecutionMachineID != nil {
-				if execution.record != nil && candidate.StartGrant == nil {
-					t.StartGrant = nil
-				}
 				saveErr = s.commitTaskExecutionEdit(applyCtx, before, t, execution)
 			} else {
 				saveErr = s.saveToolTier(applyCtx, before, t)
