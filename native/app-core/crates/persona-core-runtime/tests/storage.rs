@@ -534,6 +534,31 @@ fn a_verified_but_uncacheable_replacement_never_replays_stale_or_falsely_empty_h
 }
 
 #[test]
+fn caller_snapshot_replaces_an_undrained_stored_miss_even_without_an_available_directory() {
+    let dir = Sandbox::new();
+    let rt = dir.runtime();
+    for chat in ["missing|m/s".to_owned(), format!("machine/{}", "Z".repeat(128))] {
+        send(&rt, Action::OpenChatStored { chat: chat.clone() });
+        latest(&rt, &chat, &format!("[{RAW}]"), 1, None);
+        send(
+            &rt,
+            Action::OpenChat {
+                chat: chat.clone(),
+                snapshot: ChatSnapshot {
+                    items_json: r#"[{"id":"caller"}]"#.into(),
+                    ..Default::default()
+                },
+            },
+        );
+        flush(&rt);
+        let patch: ChatPatch = wire::decode(&rt.drain(&chat)).unwrap();
+        assert!(matches!(&patch.ops[..], [ListOp::Insert { id, index: 0, .. }] if id == "caller"));
+        assert_eq!(patch.covered, 0);
+    }
+    assert_eq!(fs::read_dir(dir.path("chats")).unwrap().count(), 0);
+}
+
+#[test]
 fn bounded_reopens_do_not_mix_pending_lists_cursors_or_failed_writes() {
     for mask in 0..16 {
         let dir = Sandbox::new();

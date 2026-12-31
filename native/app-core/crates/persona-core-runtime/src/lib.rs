@@ -414,6 +414,8 @@ impl Drop for Runtime {
 struct Chat {
     session: Session,
     key: Option<storage::Key>,
+    /// Stored opens have a distinct patch generation even when the scope is unavailable or the key is too long.
+    stored_open: bool,
     /// The commit watermark may advance without changing any of the visible patch fields.
     stored_watermark: Option<i64>,
     /// The list as the client last received it, to diff against.
@@ -508,8 +510,13 @@ impl Worker {
                     Err(error) => return self.reject(error),
                 };
                 state.key = self.storage.pin(&chat);
-                if state.key.is_some() && self.chats.contains_key(&chat) {
+                if self
+                    .chats
+                    .get(&chat)
+                    .is_some_and(|old| old.stored_open || state.key.is_some())
+                {
                     // Finish the previous cache generation, never drain its list ops into the new snapshot.
+                    // Leave the no-storage, caller-only OpenChat path unchanged.
                     self.retire_chat(&chat);
                 }
                 self.chats.insert(chat.clone(), state);
@@ -528,6 +535,7 @@ impl Worker {
                     .and_then(|key| self.storage.restore_chat(key))
                     .unwrap_or_default();
                 state.key = key;
+                state.stored_open = true;
                 self.chats.insert(chat.clone(), state);
                 self.publish(&chat);
             }
