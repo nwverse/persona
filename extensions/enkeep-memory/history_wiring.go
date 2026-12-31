@@ -50,11 +50,12 @@ const historyDiscoverInterval = 10 * time.Minute
 // historyRunSeams are test overrides for the production ports. Nil fields fall back
 // to the real Hub/store adapters. Tests in package main set histSeams on a bare app.
 type historyRunSeams struct {
-	Caller     history.ContractCaller
-	Sink       history.HistorySink
-	Population history.SlotPopulationProvider
-	Now        func() time.Time
-	Sleep      history.SleepFunc
+	Caller        history.ContractCaller
+	Sink          history.HistorySink
+	Population    history.SlotPopulationProvider
+	DailyPipeline history.DailyPipeline
+	Now           func() time.Time
+	Sleep         history.SleepFunc
 	// MemorySample overrides the current-RSS memory sampler (tests inject a low
 	// fixed value so the yield never fires under -race instrumentation). When
 	// nil the engine's guard uses the live VmRSS sampler with the throttled GC
@@ -510,6 +511,45 @@ func (s *historyStateSink) CommitHistoryUnit(_ context.Context, p *history.UnitP
 	}
 	s.observeExternalSaveLocked(st)
 
+	// Entries produced through the shared daily pipeline port are ingested via
+	// Curator.Observe (assigning curate.EntryID, enforcing tombstones/LiveDelta/
+	// cold-tier non-resurrection, Candidate/Era=history/Count=0, newer-Last
+	// preservation, Claims updates, and v2 event logging), then staged for
+	// crash recovery and batched checkpoint persistence.
+	if p.ViaDailyPipeline && s.a != nil && s.a.c != nil {
+		runID := "history-" + strings.TrimSpace(p.Item.Day)
+		if runID == "history-" {
+			runID = "history"
+		}
+		written, err := s.a.c.ObserveHistoryLocked(p.Entries, runID)
+		if err != nil {
+			return err
+		}
+		if len(written) == 0 {
+			return nil
+		}
+		sizes := make([]int64, len(written))
+		for i, e := range written {
+			b, merr := json.Marshal(e)
+			if merr != nil {
+				return fmt.Errorf("marshal observed history entry for checkpoint accounting: %w", merr)
+			}
+			sizes[i] = int64(len(b))
+		}
+		if err := st.StageHistoryEntries(written); err != nil {
+			return fmt.Errorf("stage observed history entries: %w", err)
+		}
+		for _, sz := range sizes {
+			s.pendingBytes += sz
+			if s.flushing {
+				s.lateBytes += sz
+			}
+			s.needsPublish = true
+		}
+		s.setLastCommitted(written)
+		return nil
+	}
+
 	var pendingTombstones []entry.LineageTombstone
 	if snap := st.LiveDelta().Snapshot(); snap != nil {
 		pendingTombstones = snap.ActiveTombstones
@@ -790,6 +830,12 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 	} else {
 		population = historySlotPopulation{st: a.c.St}
 	}
+	var dailyPipeline history.DailyPipeline
+	if seams != nil && seams.DailyPipeline != nil {
+		dailyPipeline = seams.DailyPipeline
+	} else if a.c != nil {
+		dailyPipeline = a.c.HistoryDailyPipeline()
+	}
 	if seams != nil && seams.Now != nil {
 		now = seams.Now
 	}
@@ -838,6 +884,7 @@ func (a *app) RunHistoryExecute(ctx context.Context) (*history.ExecReport, error
 		Sink:            sink,
 		Population:      population,
 		Model:           caller,
+		DailyPipeline:   dailyPipeline,
 		Logf: func(format string, args ...any) {
 			log.Printf("enkeep-memory history: "+format, args...)
 		},

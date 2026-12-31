@@ -145,6 +145,7 @@ type UnitProjection struct {
 	DoneRecord       *ExtractDoneRecord `json:"-"`
 	IdentityVerified bool               `json:"-"`
 	KBVerified       bool               `json:"-"`
+	ViaDailyPipeline bool               `json:"-"`
 	KBMeta           *KBMeta            `json:"-"`
 	KBDay            *KBDay             `json:"-"`
 	AnswerBytes      int                `json:"answer_bytes"`
@@ -246,12 +247,6 @@ func mapDomain(d string) string {
 	default:
 		return ""
 	}
-}
-
-// projectObservation builds one history entry (or nil when the observation is
-// non-real context). Every evidence row is stamped EraHistory.
-func projectObservation(item QueueItem, idx int, o contractObsWire, nowRFC, promptVersion string) *entry.Entry {
-	return projectObservationWithOptions(item, idx, o, nowRFC, ProjectOptions{PromptVersion: promptVersion})
 }
 
 func projectObservationWithOptions(item QueueItem, idx int, o contractObsWire, nowRFC string, opts ProjectOptions) *entry.Entry {

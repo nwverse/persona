@@ -292,6 +292,47 @@ func (c *Curator) observePrimaryLocked(e *entry.Entry, run string, checkLiveDelt
 	return c.observePrimaryWithClaimsLocked(e, run, checkLiveDelta, claimObserveOpts{})
 }
 
+func allHistoryEvidenceRows(ev []entry.Evidence) bool {
+	if len(ev) == 0 {
+		return false
+	}
+	for _, row := range ev {
+		if row.Era != entry.EraHistory {
+			return false
+		}
+	}
+	return true
+}
+
+func evidenceDaySpan(ev []entry.Evidence) (string, string) {
+	first, last := "", ""
+	for _, row := range ev {
+		if row.Day == "" {
+			continue
+		}
+		if first == "" || row.Day < first {
+			first = row.Day
+		}
+		if last == "" || row.Day > last {
+			last = row.Day
+		}
+	}
+	return first, last
+}
+
+func isProtectedHistoryTarget(old *entry.Entry) bool {
+	if old == nil {
+		return false
+	}
+	if old.Deleted || !old.Live() || entry.IsTrueUserOwned(old) {
+		return true
+	}
+	if old.Export != nil && strings.TrimSpace(old.Export.User) != "" {
+		return true
+	}
+	return false
+}
+
 func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, checkLiveDelta bool, opts claimObserveOpts) string {
 	s := c.St.S
 	if tombstoned(s, e.Facet, e.Text, e.Person) {
@@ -306,6 +347,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			e.Evidence[i].Quote = verify.Redact(e.Evidence[i].Quote)
 		}
 	}
+	isHistory := allHistoryEvidenceRows(e.Evidence)
 	unifySinglePrimaryDomain(s, e)
 	if e.Grain == "" {
 		e.Grain = entry.Action
@@ -340,13 +382,14 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return ""
 	}
 	now := c.stamp()
-	day := ""
-	if len(e.Evidence) > 0 {
-		day = e.Evidence[0].Day
-	}
+	minDay, maxDay := evidenceDaySpan(e.Evidence)
+	day := maxDay
 	old := s.Entries[id]
 	if old == nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if coldOld, ok, err := c.St.LookupColdOnly(id); err == nil && ok && coldOld != nil {
+			if isHistory && isProtectedHistoryTarget(coldOld) {
+				return ""
+			}
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
@@ -359,6 +402,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		}
 	}
 	if old != nil {
+		if isHistory && isProtectedHistoryTarget(old) {
+			return ""
+		}
 		if old.Deleted || !old.Live() {
 			if isExpiredRetired(old) && !c.wrongLineageBlocks(old, id, checkLiveDelta) {
 				old = c.mutateEntry(id)
@@ -381,6 +427,9 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		twin = overlapTwin(s, e)
 	}
 	if old := twin; old != nil {
+		if isHistory && isProtectedHistoryTarget(old) {
+			return ""
+		}
 		if c.wrongLineageBlocks(old, old.ID, checkLiveDelta) {
 			return ""
 		}
@@ -393,21 +442,27 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		return old.ID
 	}
 	e.ID = id
-	if e.Status == entry.Stable && s.NeedsCorroboration(e, len(HistoryFreeOccurrences(e))) {
+	if isHistory {
+		// History invariants: newly observed all-history entries stay Candidate with Count=0.
 		e.Status = entry.Candidate
-	}
-	if e.Status == "" {
-		e.Status = entry.Candidate
-		// Only T0 user-sovereign origins (SelfReport / FromOnboarding) start Stable; S6 assistant_note starts Candidate.
-		if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding {
-			e.Status = entry.Stable
+		e.Count = 0
+	} else {
+		if e.Status == entry.Stable && s.NeedsCorroboration(e, len(HistoryFreeOccurrences(e))) {
+			e.Status = entry.Candidate
+		}
+		if e.Status == "" {
+			e.Status = entry.Candidate
+			// Only T0 user-sovereign origins (SelfReport / FromOnboarding) start Stable; S6 assistant_note starts Candidate.
+			if e.Origin == entry.SelfReport || e.Origin == entry.FromOnboarding {
+				e.Status = entry.Stable
+			}
+		}
+		if e.Count == 0 {
+			e.Count = 1
 		}
 	}
 	if e.First == "" {
-		e.First, e.Last = day, day
-	}
-	if e.Count == 0 {
-		e.Count = 1
+		e.First, e.Last = minDay, maxDay
 	}
 	if e.Facet == entry.World && e.Predicate != "" && e.ValidFrom == "" {
 		e.ValidFrom = e.First // a relation holds from when it was first seen until newer evidence says otherwise
@@ -599,7 +654,7 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	}
 	fresh := false
 	for _, ev := range e.Evidence {
-		if !seen[ev.Ref+"@"+ev.Day] {
+		if ev.Era != entry.EraHistory && !seen[ev.Ref+"@"+ev.Day] {
 			fresh = true
 		}
 		if k := fmt.Sprintf("%s@%s#%d#%d", ev.Ref, ev.Day, ev.N, ev.Seq); !lines[k] {
@@ -629,11 +684,20 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	if fresh {
 		old.Count++
 	}
-	if day != "" && (old.Last == "" || day > old.Last) {
-		old.Last = day
+	minEvDay, maxEvDay := evidenceDaySpan(e.Evidence)
+	if day != "" {
+		if maxEvDay == "" || day > maxEvDay {
+			maxEvDay = day
+		}
+		if minEvDay == "" || day < minEvDay {
+			minEvDay = day
+		}
 	}
-	if day != "" && (old.First == "" || day < old.First) {
-		old.First = day
+	if maxEvDay != "" && (old.Last == "" || maxEvDay > old.Last) {
+		old.Last = maxEvDay
+	}
+	if minEvDay != "" && (old.First == "" || minEvDay < old.First) {
+		old.First = minEvDay
 	}
 	recountOwn(old)
 }

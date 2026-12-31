@@ -178,9 +178,10 @@ type ExecConfig struct {
 	Aliases map[string]string
 
 	// Ports.
-	Sink       HistorySink
-	Population SlotPopulationProvider
-	Model      ContractCaller
+	Sink          HistorySink
+	Population    SlotPopulationProvider
+	Model         ContractCaller
+	DailyPipeline DailyPipeline
 
 	Logf func(format string, args ...any)
 }
@@ -735,6 +736,8 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	}
 	rep.Scanned = len(scanWindow)
 	signals := make(map[string]QueuePrioritySignal, len(scanWindow))
+	dayTokens := make(map[string]int, len(scanWindow))
+	scanHasDone := make(map[string]bool, len(scanWindow))
 	inputPrivacy := InputPrivacy{
 		Keywords:     cfg.PrivacyKeywords,
 		BlockSenders: cfg.BlockSenders,
@@ -777,6 +780,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					if has {
 						// Preserve zero-model archive replay when no privacy
 						// filter requires re-reading the day text.
+						scanHasDone[key] = true
 						signals[key] = QueuePrioritySignal{}
 						continue
 					}
@@ -865,6 +869,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				continue
 			}
 		}
+		if !hasDoneChecked {
+			if has, lerr := done.Has(key); lerr == nil {
+				hasDoneChecked = true
+				hasDoneRecord = has
+			}
+		}
+		if hasDoneRecord {
+			scanHasDone[key] = true
+		}
+		dayTokens[key] = dayBodyTokens(messages)
 		text := strings.Join(CanonicalDayLines(messages), "\n")
 		sig := ScanEventSignals(text)
 		ps := QueuePrioritySignal{
@@ -996,366 +1010,48 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		return nil
 	}
 
-	processOne := func(r RankedQueueItem) UnitOutcome {
+	// Group ranked units into work items: done-covered units stay 1-item replay
+	// units (zero model calls), while fresh days of the same chat pack into
+	// chronological multi-day batches up to ~8K body tokens and 90-day span
+	// (single-day is the exact 1-day special case).
+	type execWorkItem struct {
+		Items []RankedQueueItem
+	}
+	var workItems []execWorkItem
+	var freshPackCands []packCandidate
+	for _, r := range ranked {
+		key := QueueKey(r.Item.Chat, r.Item.Day, r.Item.Fingerprint)
+		if scanHasDone[key] {
+			workItems = append(workItems, execWorkItem{Items: []RankedQueueItem{r}})
+			continue
+		}
+		freshPackCands = append(freshPackCands, packCandidate{
+			Ranked: r,
+			Tokens: dayTokens[key],
+		})
+	}
+	for _, pk := range buildChatDayPacks(freshPackCands, DefaultPackMaxBodyTokens, DefaultPackMaxSpanDays) {
+		items := make([]RankedQueueItem, len(pk.Days))
+		for i, d := range pk.Days {
+			items[i] = d.Ranked
+		}
+		workItems = append(workItems, execWorkItem{Items: items})
+	}
+
+	// finalizeDay executes the serialized state-touching tail (settlement,
+	// extraction-done marker, sink commit, periodic checkpoint flush) for one
+	// projected day. Callers do not hold commitMu.
+	finalizeDay := func(r RankedQueueItem, p *UnitProjection, raw, answerPrompt, month, archiveKey string,
+		replayed, hadDone bool, existingRec ExtractDoneRecord, unitModelCalls int, nowRFCUnit string) UnitOutcome {
 		it := r.Item
 		oc := UnitOutcome{
 			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
 			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(r.Tier),
+			Replayed: replayed, ModelCalls: unitModelCalls,
 		}
-		if cfg.Mode != ModeShadow && checkpointStop.Load() {
-			oc.Status = "yielded"
-			oc.Reason = historyCheckpointStopReason
-			return oc
-		}
-		// Per-unit memory check: yield and leave the item pending.
-		if yield, miB := guard.ShouldYield(); yield {
-			ys.trigger("memory_pressure")
-			recordMemPeak(&memPeak, miB)
-			memYields.Add(1)
-			oc.Status = "yielded"
-			oc.Reason = "memory_pressure"
-			return oc
-		}
-		recordMemPeak(&memPeak, guard.Sample())
-		// Per-unit daily-lane yield signal.
-		if cfg.YieldCheck != nil {
-			if y, reason := cfg.YieldCheck(ctx); y {
-				ys.trigger(reason)
-				oc.Status = "yielded"
-				oc.Reason = reason
-				return oc
-			}
-		}
-		if ctx.Err() != nil {
-			oc.Status = "skipped"
-			oc.Reason = ctx.Err().Error()
-			return oc
-		}
-
-		nowRFCUnit := cfg.Now().UTC().Format(time.RFC3339Nano)
-		month := it.Day
-		if len(month) >= 7 {
-			month = month[:7]
-		}
-		var raw string
-		answerPrompt := schema.DailyPrompt
-		replayed := false
-		archiveKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
-		var existingRec ExtractDoneRecord
-		hadDone := false
-		privacy := inputPrivacy
-
-		// 1. Extraction-done marker. The archived answer is not loaded until the
-		// current day has passed the same privacy filter when those lists are
-		// active: a legacy shadow answer may contain lines now excluded.
-		if rec, has, derr := done.Latest(it.Chat, it.Day, it.Fingerprint); derr != nil {
-			addError("done lookup %s: %v", oc.Key, derr)
-		} else if has {
-			existingRec, hadDone = rec, true
-		}
-
-		var day KBDay
-		dayLoaded := false
-		removedLines := 0
-		if privacy.contentActive() {
-			var derr error
-			day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
-			if derr != nil {
-				if errors.Is(derr, ErrDayNotFound) {
-					commitMu.Lock()
-					ok := recordTerminalSkip(it, SkipReasonMissingDay)
-					commitMu.Unlock()
-					if !ok {
-						oc.Status = "error"
-						oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
-						return oc
-					}
-					oc.Status = "skipped"
-					oc.Reason = SkipReasonMissingDay
-					missingDaySkips.Add(1)
-					return oc
-				}
-				// Fail closed: without a fresh look at the source lines, neither
-				// an old archive nor a fresh request can be proven safe.
-				oc.Status = "error"
-				oc.Error = derr.Error()
-				return oc
-			}
-			dayLoaded = true
-			day.Messages, removedLines = privacy.filterMessages(day.Messages)
-			if !dayHasVisibleText(day.Messages) {
-				recordSkip(it, skipReasonPrivacyNoVisibleLines)
-				oc.Status = "skipped"
-				oc.Reason = skipReasonPrivacyNoVisibleLines
-				privacySkips.Add(1)
-				return oc
-			}
-			chatPrivate, _ := privacy.privateChatIdentity(it.Chat)
-			if hadDone && existingRec.PrivacyGuard != guardID {
-				unsafe := removedLines > 0 || chatPrivate
-				if !unsafe && existingRec.InputHasContext {
-					unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, existingRec, privacy)
-				}
-				if unsafe {
-					// The marker predates the exact active input guard (or was made
-					// without one), and this unit has content or (for metadata-bearing
-					// archives) ChatName/Owner/Known/Who metadata the old request may
-					// have included. Skip fail-closed rather than replaying that answer.
-					recordSkip(it, skipReasonUnsafeArchivedAnswer)
-					oc.Status = "skipped"
-					oc.Reason = skipReasonUnsafeArchivedAnswer
-					unsafeArchiveSkips.Add(1)
-					return oc
-				}
-			}
-		}
-
-		// 1b. Zero-model archive replay, only after the safety checks above.
-		var archivedLineWho map[int]string
-		var archivedLineSpeaker map[int]string
-		if hadDone {
-			if archived, aerr := loadArchivedAnswer(deps.Store, existingRec.Month, existingRec.ArchiveKey); aerr == nil && archived.Text != "" {
-				raw = archived.Text
-				replayed = true
-				month = existingRec.Month
-				archiveKey = existingRec.ArchiveKey
-				archivedLineWho = archived.LineWho
-				archivedLineSpeaker = archived.LineSpeaker
-				// Preserve the answer's own prompt version. Missing legacy metadata stays
-				// empty (unknown) rather than being replaced by the current binary's prompt.
-				answerPrompt = archived.Prompt
-				if answerPrompt == "" {
-					answerPrompt = existingRec.Prompt
-				}
-			} else if aerr != nil {
-				addError("archive replay %s: %v", oc.Key, aerr)
-			}
-		}
-
-		// 2. Fresh contract extraction through the dual rate gate.
-		var prov *schema.Provenance
-		var freshLineWho map[int]string
-		var freshLineSpeaker map[int]string
-		var freshLineBody map[int]string
-		var freshInputMeta []string
-		if raw == "" {
-			if cfg.Model == nil {
-				oc.Status = "error"
-				oc.Error = "history executor: model caller not configured"
-				return oc
-			}
-			// Only the selected batch's days are read here (the planning scan
-			// released its copies); at most MaxUnitsPerRun reads per round.
-			if !dayLoaded {
-				var derr error
-				day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
-				if derr != nil {
-					if errors.Is(derr, ErrDayNotFound) {
-						commitMu.Lock()
-						ok := recordTerminalSkip(it, SkipReasonMissingDay)
-						commitMu.Unlock()
-						if !ok {
-							oc.Status = "error"
-							oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
-							return oc
-						}
-						oc.Status = "skipped"
-						oc.Reason = SkipReasonMissingDay
-						missingDaySkips.Add(1)
-						return oc
-					}
-					oc.Status = "error"
-					oc.Error = derr.Error()
-					return oc
-				}
-			}
-			if visibleBodyRunes(day.Messages) < MinHistoryBodyRunes {
-				if removedLines > 0 {
-					recordSkip(it, skipReasonPrivacyNoVisibleLines)
-					oc.Status = "skipped"
-					oc.Reason = skipReasonPrivacyNoVisibleLines
-					privacySkips.Add(1)
-					return oc
-				}
-				commitMu.Lock()
-				ok := recordTerminalSkip(it, SkipReasonShortFragment)
-				commitMu.Unlock()
-				if !ok {
-					oc.Status = "error"
-					oc.Error = "skip queue item (" + SkipReasonShortFragment + ") failed"
-					return oc
-				}
-				oc.Status = "skipped"
-				oc.Reason = SkipReasonShortFragment
-				shortFragmentSkips.Add(1)
-				return oc
-			}
-			// One shared provenance value feeds BOTH the model input and the
-			// archive row below (same source as the live evidence stamping).
-			meta, metaErr := chatNames.resolveMeta(ctx, it.Chat)
-			var ictx DailyInputContext
-			ictxResolved := false
-			if metaErr == nil && !isBotKind(meta.Kind) && isGroupKind(meta.Kind) {
-				ictx = speakerCtx.resolveUnit(ctx, meta)
-				ictxResolved = true
-			}
-			if reason := checkChatStructuralAdmission(ctx, it, day.Messages, meta, metaErr == nil, ictx.Members, speakerCtx); reason != "" {
-				if reason == SkipReasonNoOwnerGroup && removedLines > 0 {
-					// Guard-derived zero-owner group: record non-terminal privacy
-					// skip so relaxing/removing the privacy filter restores this day.
-					recordSkip(it, skipReasonPrivacyNoVisibleLines)
-					oc.Status = "skipped"
-					oc.Reason = skipReasonPrivacyNoVisibleLines
-					privacySkips.Add(1)
-					return oc
-				}
-				commitMu.Lock()
-				ok := recordTerminalSkip(it, reason)
-				commitMu.Unlock()
-				if !ok {
-					oc.Status = "error"
-					oc.Error = "skip queue item (" + reason + ") failed"
-					return oc
-				}
-				oc.Status = "skipped"
-				oc.Reason = reason
-				if reason == SkipReasonBotChat {
-					botChatSkips.Add(1)
-				} else if reason == SkipReasonNoOwnerGroup {
-					noOwnerGroupSkips.Add(1)
-				}
-				return oc
-			}
-			prov = archiveProvenance(ctx, deps, it, day)
-			if len(cfg.PrivacyKeywords) > 0 {
-				privacy.DisplayName = meta.Name
-			}
-			if !ictxResolved {
-				ictx = speakerCtx.resolveUnit(ctx, meta)
-			}
-			in := BuildDailyInputWithContext(it, day, ictx, cfg.Language, prov, privacy)
-			freshLineWho = make(map[int]string, len(in.Lines))
-			freshLineSpeaker = make(map[int]string, len(in.Lines))
-			freshLineBody = make(map[int]string, len(in.Lines))
-			for _, l := range in.Lines {
-				freshLineWho[l.N] = l.Who
-				freshLineSpeaker[l.N] = l.Speaker
-				freshLineBody[l.N] = l.Text
-			}
-			freshInputMeta = collectInputMeta(in)
-			req, rerr := RenderContractRequest(it, in)
-			if rerr != nil {
-				oc.Status = "error"
-				oc.Error = rerr.Error()
-				return oc
-			}
-			req.Multiple = len(ranked) >= 2
-			call := func() (string, error) {
-				release, err := gate.Acquire(ctx)
-				if err != nil {
-					return "", err
-				}
-				defer release()
-				modelCalls.Add(1)
-				oc.ModelCalls++
-				answer, err := cfg.Model.CallContract(ctx, req)
-				if err != nil {
-					return "", err
-				}
-				var head struct {
-					Observations []json.RawMessage `json:"observations"`
-					Facts        []json.RawMessage `json:"facts"`
-				}
-				if json.Unmarshal([]byte(extractContractJSON(answer)), &head) != nil || (head.Observations == nil && head.Facts == nil) {
-					return "", &model.UnreadableOutputError{Message: "invalid history extraction JSON"}
-				}
-				return answer, nil
-			}
-			answer, merr := call()
-			invalidOutput := errors.Is(merr, model.ErrUnreadableOutput)
-			if caller, ok := cfg.Model.(*ModelContractCaller); ok && invalidOutput && caller.canLowerEffort() {
-				req.lowEffort = true
-				answer, merr = call()
-			}
-			if merr != nil {
-				if invalidOutput {
-					oc.Reason = pendingInvalidOutput
-				} else if errors.Is(merr, model.ErrRefused) {
-					oc.Status = "skipped"
-					oc.Reason = skipReasonModelRefused
-					refusalSkips.Add(1)
-					if werr := refusalSkipStore.Append(RefusalSkipRecord{
-						Key:    oc.Key,
-						Reason: skipReasonModelRefused,
-						At:     nowRFCUnit,
-					}); werr != nil {
-						addError("write refusal skip marker %s: %v", oc.Key, werr)
-					}
-					commitMu.Lock()
-					if aerr := queue.Ack(it); aerr != nil {
-						addError("ack refused queue item %s: %v", oc.Key, aerr)
-					} else {
-						ackedKeys[oc.Key] = true
-					}
-					commitMu.Unlock()
-					return oc
-				}
-				oc.Status = "error"
-				oc.Error = merr.Error()
-				return oc
-			}
-			raw = answer
-		}
-		oc.Replayed = replayed
-
-		// 3. Project (era stamping + entry/record build) before archiving fresh answers so
-		// unparseable or type-mismatched replies never land in history/raw/*.jsonl.gz.
-		projOpts := ProjectOptions{PromptVersion: answerPrompt}
-		if replayed {
-			projOpts.LineWho = archivedLineWho
-			projOpts.LineSpeaker = archivedLineSpeaker
-		} else {
-			projOpts.LineWho = freshLineWho
-			projOpts.LineSpeaker = freshLineSpeaker
-			projOpts.LineBody = freshLineBody
-		}
-		p, perr := ProjectUnitWithOptions(it, raw, nowRFCUnit, projOpts)
-		if perr != nil {
-			oc.Status = "error"
-			oc.Error = "project answer: " + perr.Error()
-			return oc
-		}
-		if !replayed {
-			arch, aerr := deps.Store.RawArchive()
-			if aerr != nil {
-				oc.Status = "error"
-				oc.Error = "open raw archive: " + aerr.Error()
-				return oc
-			}
-			if aerr := arch.Append(month, RawEntry{
-				Key: archiveKey, Chat: it.Chat, Day: it.Day, At: nowRFCUnit,
-				Step: "daily", Prompt: schema.DailyPrompt, Text: raw, Provenance: prov,
-				LineWho: freshLineWho, LineSpeaker: freshLineSpeaker, InputMeta: freshInputMeta,
-				VerifiedQuotes: collectVerifiedQuoteDigests(p, freshLineBody),
-			}); aerr != nil {
-				oc.Status = "error"
-				oc.Error = "archive raw answer: " + aerr.Error()
-				return oc
-			}
-			archived.Add(1)
-		}
-
-		// 4-6. State-touching tail serialized across workers: population read,
-		// pure settlement, done marker, sink commit and queue Ack all run under
-		// commitMu so the non-thread-safe runtime store sees a consistent
-		// order and two workers on the same slot observe each other's commit.
 		commitMu.Lock()
 		defer commitMu.Unlock()
 
-		// 4. Settle through the shared pure settler with the existing population.
-		// Build the slot index once per round under commitMu and append committed
-		// unit entries below so multi-unit rounds do not re-sort and re-resolve the
-		// entire store on every unit.
 		if cfg.Population != nil && !popIdxLoaded {
 			pop, perr := cfg.Population.SlotPopulation(ctx)
 			if perr != nil {
@@ -1378,24 +1074,15 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		oc.Current = cur
 		oc.Historical = hist
 
-		// 5. Durable extraction-done marker (separate from queue ack). A fresh
-		// extraction always records one; a replay only records a mode-transition
-		// marker (e.g. shadow -> pilot/active) so repeated same-mode replays do
-		// not append duplicate lines.
 		appendMarker := !replayed || (hadDone && existingRec.Mode != string(cfg.Mode))
 		if appendMarker {
 			donePrompt := answerPrompt
 			if replayed && existingRec.Prompt != "" {
-				// Zero-model replay preserves the original extraction's prompt
-				// version (including "" for older shadow records) and never
-				// stamps the current binary's prompt onto an older answer.
 				donePrompt = existingRec.Prompt
 			}
 			guardForMarker := guardID
 			inputHasContext := true
 			if replayed {
-				// A mode-transition marker describes the archived answer, not a
-				// fresh request under this round's lists.
 				guardForMarker = existingRec.PrivacyGuard
 				inputHasContext = existingRec.InputHasContext
 			}
@@ -1405,7 +1092,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				Month: month, ArchiveKey: archiveKey, AnswerBytes: len(raw),
 				Observations: p.Observations, Facts: p.Facts, NonRealFiltered: p.NonRealFiltered,
 				Entries: len(p.Entries), Slots: len(p.SlotResults),
-				ModelCalls: oc.ModelCalls, Replayed: replayed,
+				ModelCalls: unitModelCalls, Replayed: replayed,
 				PrivacyGuard: guardForMarker, InputHasContext: inputHasContext,
 			}
 			if derr := done.Append(doneRec); derr != nil {
@@ -1416,11 +1103,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			doneMarked.Add(1)
 		}
 
-		// 6. Commit to the in-memory state outside shadow. Durability and queue Ack are
-		// deferred to the checkpoint coordinator: a full Save+Publish happens only at the
-		// round boundary, every five minutes, at the pending-byte cap, or on an external
-		// save observed by the sink. If a flush fails, this item stays pending and is
-		// replayed from its archive/done marker on a later round without a model call.
 		if cfg.Mode == ModeShadow {
 			oc.Status = "shadow"
 			return oc
@@ -1446,8 +1128,6 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		committedUnits.Add(1)
 		pendingAcks = append(pendingAcks, it)
 		if ferr := flushCheckpointLocked(false, "periodic batch"); ferr != nil {
-			// Keep the base outcome; the round-end flush retries and finalization marks
-			// this unit unacked if no later attempt succeeds.
 			checkpointErr = ferr
 		}
 		if replayed {
@@ -1458,12 +1138,639 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		return oc
 	}
 
+	// prepareDay loads a day (or replays a safe archive / applies early skips).
+	// When resolvedOutcome is non-nil the day is completely handled (replayed,
+	// skipped, or errored); otherwise cand is ready for fresh model extraction.
+	prepareDay := func(r RankedQueueItem, nowRFCUnit string) (cand packCandidate, resolvedOutcome *UnitOutcome) {
+		it := r.Item
+		oc := UnitOutcome{
+			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+			Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(r.Tier),
+		}
+		month := it.Day
+		if len(month) >= 7 {
+			month = month[:7]
+		}
+		var raw string
+		answerPrompt := schema.DailyPrompt
+		replayed := false
+		archiveKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+		var existingRec ExtractDoneRecord
+		hadDone := false
+		privacy := inputPrivacy
+
+		if rec, has, derr := done.Latest(it.Chat, it.Day, it.Fingerprint); derr != nil {
+			addError("done lookup %s: %v", oc.Key, derr)
+		} else if has {
+			existingRec, hadDone = rec, true
+		}
+
+		var day KBDay
+		dayLoaded := false
+		removedLines := 0
+		if privacy.contentActive() {
+			var derr error
+			day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
+			if derr != nil {
+				if errors.Is(derr, ErrDayNotFound) {
+					commitMu.Lock()
+					ok := recordTerminalSkip(it, SkipReasonMissingDay)
+					commitMu.Unlock()
+					if !ok {
+						oc.Status = "error"
+						oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
+						return packCandidate{}, &oc
+					}
+					oc.Status = "skipped"
+					oc.Reason = SkipReasonMissingDay
+					missingDaySkips.Add(1)
+					return packCandidate{}, &oc
+				}
+				oc.Status = "error"
+				oc.Error = derr.Error()
+				return packCandidate{}, &oc
+			}
+			dayLoaded = true
+			day.Messages, removedLines = privacy.filterMessages(day.Messages)
+			if !dayHasVisibleText(day.Messages) {
+				recordSkip(it, skipReasonPrivacyNoVisibleLines)
+				oc.Status = "skipped"
+				oc.Reason = skipReasonPrivacyNoVisibleLines
+				privacySkips.Add(1)
+				return packCandidate{}, &oc
+			}
+			chatPrivate, _ := privacy.privateChatIdentity(it.Chat)
+			if hadDone && existingRec.PrivacyGuard != guardID {
+				unsafe := removedLines > 0 || chatPrivate
+				if !unsafe && existingRec.InputHasContext {
+					unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, existingRec, privacy)
+				}
+				if unsafe {
+					recordSkip(it, skipReasonUnsafeArchivedAnswer)
+					oc.Status = "skipped"
+					oc.Reason = skipReasonUnsafeArchivedAnswer
+					unsafeArchiveSkips.Add(1)
+					return packCandidate{}, &oc
+				}
+			}
+		}
+
+		var archivedLineWho map[int]string
+		var archivedLineSpeaker map[int]string
+		if hadDone {
+			if archived, aerr := loadArchivedAnswer(deps.Store, existingRec.Month, existingRec.ArchiveKey); aerr == nil && archived.Text != "" {
+				raw = archived.Text
+				replayed = true
+				month = existingRec.Month
+				archiveKey = existingRec.ArchiveKey
+				archivedLineWho = archived.LineWho
+				archivedLineSpeaker = archived.LineSpeaker
+				answerPrompt = archived.Prompt
+				if answerPrompt == "" {
+					answerPrompt = existingRec.Prompt
+				}
+			} else if aerr != nil {
+				addError("archive replay %s: %v", oc.Key, aerr)
+			}
+		}
+
+		if replayed {
+			p, perr := ProjectUnitWithOptions(it, raw, nowRFCUnit, ProjectOptions{
+				PromptVersion: answerPrompt,
+				LineWho:       archivedLineWho,
+				LineSpeaker:   archivedLineSpeaker,
+			})
+			if perr != nil {
+				oc.Status = "error"
+				oc.Error = "project answer: " + perr.Error()
+				return packCandidate{}, &oc
+			}
+			doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, true, hadDone, existingRec, 0, nowRFCUnit)
+			return packCandidate{}, &doneOc
+		}
+
+		if cfg.Model == nil {
+			oc.Status = "error"
+			oc.Error = "history executor: model caller not configured"
+			return packCandidate{}, &oc
+		}
+		if !dayLoaded {
+			var derr error
+			day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
+			if derr != nil {
+				if errors.Is(derr, ErrDayNotFound) {
+					commitMu.Lock()
+					ok := recordTerminalSkip(it, SkipReasonMissingDay)
+					commitMu.Unlock()
+					if !ok {
+						oc.Status = "error"
+						oc.Error = "skip queue item (" + SkipReasonMissingDay + ") failed"
+						return packCandidate{}, &oc
+					}
+					oc.Status = "skipped"
+					oc.Reason = SkipReasonMissingDay
+					missingDaySkips.Add(1)
+					return packCandidate{}, &oc
+				}
+				oc.Status = "error"
+				oc.Error = derr.Error()
+				return packCandidate{}, &oc
+			}
+		}
+		if visibleBodyRunes(day.Messages) < MinHistoryBodyRunes {
+			if removedLines > 0 {
+				recordSkip(it, skipReasonPrivacyNoVisibleLines)
+				oc.Status = "skipped"
+				oc.Reason = skipReasonPrivacyNoVisibleLines
+				privacySkips.Add(1)
+				return packCandidate{}, &oc
+			}
+			commitMu.Lock()
+			ok := recordTerminalSkip(it, SkipReasonShortFragment)
+			commitMu.Unlock()
+			if !ok {
+				oc.Status = "error"
+				oc.Error = "skip queue item (" + SkipReasonShortFragment + ") failed"
+				return packCandidate{}, &oc
+			}
+			oc.Status = "skipped"
+			oc.Reason = SkipReasonShortFragment
+			shortFragmentSkips.Add(1)
+			return packCandidate{}, &oc
+		}
+		return packCandidate{
+			Ranked:       r,
+			Day:          day,
+			RemovedLines: removedLines,
+			Tokens:       dayBodyTokens(day.Messages),
+		}, nil
+	}
+
+	var executeFreshPack func(days []packCandidate, meta KBMeta, ictx DailyInputContext, privacy InputPrivacy, depth int) []UnitOutcome
+	executeFreshPack = func(days []packCandidate, meta KBMeta, ictx DailyInputContext, privacy InputPrivacy, depth int) []UnitOutcome {
+		if len(days) == 0 {
+			return nil
+		}
+		nowRFCUnit := cfg.Now().UTC().Format(time.RFC3339Nano)
+		bisect := func() []UnitOutcome {
+			mid := len(days) / 2
+			left := executeFreshPack(days[:mid], meta, ictx, privacy, depth+1)
+			// Check yield/cancel between bisect halves so a pressure or shutdown
+			// signal stops remaining days cleanly while leaving completed days intact.
+			if ctx.Err() != nil {
+				for _, d := range days[mid:] {
+					left = append(left, UnitOutcome{
+						Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+						Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+						Status: "skipped", Reason: ctx.Err().Error(),
+					})
+				}
+				return left
+			}
+			if cfg.Mode != ModeShadow && checkpointStop.Load() {
+				for _, d := range days[mid:] {
+					left = append(left, UnitOutcome{
+						Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+						Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+						Status: "yielded", Reason: historyCheckpointStopReason,
+					})
+				}
+				return left
+			}
+			if yield, miB := guard.ShouldYield(); yield {
+				ys.trigger("memory_pressure")
+				recordMemPeak(&memPeak, miB)
+				memYields.Add(1)
+				for _, d := range days[mid:] {
+					left = append(left, UnitOutcome{
+						Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+						Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+						Status: "yielded", Reason: "memory_pressure",
+					})
+				}
+				return left
+			}
+			if cfg.YieldCheck != nil {
+				if y, reason := cfg.YieldCheck(ctx); y {
+					ys.trigger(reason)
+					for _, d := range days[mid:] {
+						left = append(left, UnitOutcome{
+							Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+							Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+							Status: "yielded", Reason: reason,
+						})
+					}
+					return left
+				}
+			}
+			right := executeFreshPack(days[mid:], meta, ictx, privacy, depth+1)
+			return append(left, right...)
+		}
+
+		first := days[0]
+		prov := archiveProvenance(ctx, deps, first.Ranked.Item, first.Day)
+		comp := buildCompositePackInput(days, ictx, cfg.Language, prov, privacy)
+
+		// Chunking: reuse dailyParts via DailyPipeline.ChunkLines for single days
+		// that exceed dailyBatchTokens; multi-day packs are already capped at ~8K
+		// tokens and stay as 1 chunk (bisected by date on failure).
+		var chunks []DailyChunk
+		if len(days) == 1 && cfg.DailyPipeline != nil {
+			chunks = cfg.DailyPipeline.ChunkLines(comp.ParsedLines)
+		}
+		if len(chunks) == 0 {
+			allShown := make(map[int]bool, len(comp.ParsedLines))
+			for _, l := range comp.ParsedLines {
+				allShown[l.N] = true
+			}
+			chunks = []DailyChunk{{Shown: allShown}}
+		}
+
+		chunkRaws := make([]string, 0, len(chunks))
+		var verifiedEntries []*entry.Entry
+		totalObs, totalFacts, totalNonReal := 0, 0, 0
+		packModelCalls := 0
+
+		for _, ch := range chunks {
+			chunkIn := comp.Input
+			if len(chunks) > 1 {
+				chunkIn = filterDailyInputByChunk(comp.Input, ch.Shown)
+			}
+			req, rerr := RenderContractRequest(first.Ranked.Item, chunkIn)
+			if rerr != nil {
+				if len(days) > 1 && depth < maxPackBisectDepth {
+					return bisect()
+				}
+				return []UnitOutcome{{
+					Chat: first.Ranked.Item.Chat, Day: first.Ranked.Item.Day, Fingerprint: first.Ranked.Item.Fingerprint,
+					Key: QueueKey(first.Ranked.Item.Chat, first.Ranked.Item.Day, first.Ranked.Item.Fingerprint), Tier: int(first.Ranked.Tier),
+					Status: "error", Error: rerr.Error(),
+				}}
+			}
+			req.Multiple = len(ranked) >= 2
+			call := func() (string, error) {
+				release, err := gate.Acquire(ctx)
+				if err != nil {
+					return "", err
+				}
+				defer release()
+				modelCalls.Add(1)
+				packModelCalls++
+				answer, err := cfg.Model.CallContract(ctx, req)
+				if err != nil {
+					return "", err
+				}
+				var head struct {
+					Observations []json.RawMessage `json:"observations"`
+					Facts        []json.RawMessage `json:"facts"`
+				}
+				if json.Unmarshal([]byte(extractContractJSON(answer)), &head) != nil || (head.Observations == nil && head.Facts == nil) {
+					return "", &model.UnreadableOutputError{Message: "invalid history extraction JSON"}
+				}
+				return answer, nil
+			}
+			answer, merr := call()
+			invalidOutput := errors.Is(merr, model.ErrUnreadableOutput)
+			if len(days) == 1 {
+				if caller, ok := cfg.Model.(*ModelContractCaller); ok && invalidOutput && caller.canLowerEffort() {
+					req.lowEffort = true
+					answer, merr = call()
+				}
+			}
+			if merr != nil {
+				if ctx.Err() == nil && len(days) > 1 && depth < maxPackBisectDepth {
+					return bisect()
+				}
+				oc := UnitOutcome{
+					Chat: first.Ranked.Item.Chat, Day: first.Ranked.Item.Day, Fingerprint: first.Ranked.Item.Fingerprint,
+					Key: QueueKey(first.Ranked.Item.Chat, first.Ranked.Item.Day, first.Ranked.Item.Fingerprint), Tier: int(first.Ranked.Tier),
+					ModelCalls: packModelCalls,
+				}
+				if invalidOutput {
+					oc.Reason = pendingInvalidOutput
+				} else if errors.Is(merr, model.ErrRefused) {
+					oc.Status = "skipped"
+					oc.Reason = skipReasonModelRefused
+					refusalSkips.Add(1)
+					if werr := refusalSkipStore.Append(RefusalSkipRecord{
+						Key:    oc.Key,
+						Reason: skipReasonModelRefused,
+						At:     nowRFCUnit,
+					}); werr != nil {
+						addError("write refusal skip marker %s: %v", oc.Key, werr)
+					}
+					commitMu.Lock()
+					if aerr := queue.Ack(first.Ranked.Item); aerr != nil {
+						addError("ack refused queue item %s: %v", oc.Key, aerr)
+					} else {
+						ackedKeys[oc.Key] = true
+					}
+					commitMu.Unlock()
+					return []UnitOutcome{oc}
+				}
+				oc.Status = "error"
+				oc.Error = merr.Error()
+				return []UnitOutcome{oc}
+			}
+			chunkRaws = append(chunkRaws, answer)
+
+			if cfg.DailyPipeline != nil {
+				vres, verr := cfg.DailyPipeline.VerifyAndProject(DailyVerifyRequest{
+					Chat:          first.Ranked.Item.Chat,
+					ChatName:      comp.Input.ChatName,
+					Kind:          comp.Input.Kind,
+					Source:        first.Ranked.Item.Source,
+					Entity:        ictx.Entity,
+					MailSourceID:  ictx.MailSourceID,
+					Tags:          ictx.Tags,
+					Day:           comp.Input.Day,
+					Language:      cfg.Language,
+					PromptVersion: schema.DailyPrompt,
+					NowRFC:        nowRFCUnit,
+					OwnerNames:    comp.Input.Owner,
+					Members:       ictx.Members,
+					Projects:      ictx.Projects,
+					Lines:         comp.ParsedLines,
+					Shown:         ch.Shown,
+					Who:           comp.Who,
+					WhoAuthority:  comp.WhoAuthority,
+					WhoReportedBy: comp.WhoReportedBy,
+					LineDay:       comp.LineDay,
+					LineOrigN:     comp.LineOrigN,
+					RawAnswer:     answer,
+				})
+				if verr != nil || (vres != nil && vres.NeedsBisect) {
+					if len(days) > 1 && depth < maxPackBisectDepth {
+						return bisect()
+					}
+					if verr != nil {
+						return []UnitOutcome{{
+							Chat: first.Ranked.Item.Chat, Day: first.Ranked.Item.Day, Fingerprint: first.Ranked.Item.Fingerprint,
+							Key: QueueKey(first.Ranked.Item.Chat, first.Ranked.Item.Day, first.Ranked.Item.Fingerprint), Tier: int(first.Ranked.Tier),
+							ModelCalls: packModelCalls, Status: "error", Error: "verify answer: " + verr.Error(),
+						}}
+					}
+				}
+				if vres != nil {
+					totalObs += vres.Observations
+					totalFacts += vres.Facts
+					totalNonReal += vres.NonRealFiltered
+					verifiedEntries = append(verifiedEntries, vres.Entries...)
+				}
+			}
+		}
+
+		// Produce per-day raw answers (remapping composite N -> day-local origN for
+		// multi-day packs, or merging dailyParts chunk answers for single days).
+		var perDayRaws []string
+		if len(days) == 1 {
+			perDayRaws = []string{mergeChunkAnswers(chunkRaws)}
+		} else {
+			var serr error
+			perDayRaws, serr = sliceCompositeAnswerByDay(chunkRaws[0], days, comp.LineDay, comp.LineOrigN)
+			if serr != nil {
+				if depth < maxPackBisectDepth {
+					return bisect()
+				}
+				out := make([]UnitOutcome, 0, len(days))
+				for _, d := range days {
+					out = append(out, UnitOutcome{
+						Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+						Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+						Status: "error", Error: "slice composite answer: " + serr.Error(),
+					})
+				}
+				return out
+			}
+		}
+
+		// Build per-day projections before archiving.
+		dayProjs := make([]*UnitProjection, len(days))
+		if cfg.DailyPipeline != nil {
+			dayIdxByDay := make(map[string]int, len(days))
+			for i, d := range days {
+				dayIdxByDay[d.Ranked.Item.Day] = i
+				dayProjs[i] = &UnitProjection{
+					Item:             d.Ranked.Item,
+					AsOf:             asOfDay(nowRFCUnit),
+					RawAnswer:        perDayRaws[i],
+					AnswerBytes:      len(perDayRaws[i]),
+					ViaDailyPipeline: true,
+					Entries:          []*entry.Entry{},
+				}
+				if parsed, perr := parseContractAnswer(perDayRaws[i]); perr == nil {
+					dayProjs[i].Observations = parsed.TotalObservations
+					dayProjs[i].Facts = parsed.TotalFacts
+				}
+			}
+			if len(days) == 1 {
+				dayProjs[0].Observations = totalObs
+				dayProjs[0].Facts = totalFacts
+				dayProjs[0].NonRealFiltered = totalNonReal
+				dayProjs[0].Entries = verifiedEntries
+			} else {
+				for _, e := range verifiedEntries {
+					if e == nil {
+						continue
+					}
+					idx, ok := dayIdxByDay[e.Last]
+					if !ok {
+						idx = len(days) - 1
+					}
+					dayProjs[idx].Entries = append(dayProjs[idx].Entries, e)
+				}
+			}
+		} else {
+			for i, d := range days {
+				projOpts := ProjectOptions{
+					PromptVersion: schema.DailyPrompt,
+					LineWho:       comp.DayLineWho[i],
+					LineSpeaker:   comp.DayLineSpeaker[i],
+					LineBody:      comp.DayLineBody[i],
+				}
+				p, perr := ProjectUnitWithOptions(d.Ranked.Item, perDayRaws[i], nowRFCUnit, projOpts)
+				if perr != nil {
+					if len(days) > 1 && depth < maxPackBisectDepth {
+						return bisect()
+					}
+					return []UnitOutcome{{
+						Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+						Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+						ModelCalls: packModelCalls, Status: "error", Error: "project answer: " + perr.Error(),
+					}}
+				}
+				dayProjs[i] = p
+			}
+		}
+
+		arch, aerr := deps.Store.RawArchive()
+		if aerr != nil {
+			out := make([]UnitOutcome, 0, len(days))
+			for i, d := range days {
+				mc := 0
+				if i == 0 {
+					mc = packModelCalls
+				}
+				out = append(out, UnitOutcome{
+					Chat: d.Ranked.Item.Chat, Day: d.Ranked.Item.Day, Fingerprint: d.Ranked.Item.Fingerprint,
+					Key: QueueKey(d.Ranked.Item.Chat, d.Ranked.Item.Day, d.Ranked.Item.Fingerprint), Tier: int(d.Ranked.Tier),
+					ModelCalls: mc, Status: "error", Error: "open raw archive: " + aerr.Error(),
+				})
+			}
+			return out
+		}
+
+		outcomes := make([]UnitOutcome, 0, len(days))
+		for i, d := range days {
+			it := d.Ranked.Item
+			month := it.Day
+			if len(month) >= 7 {
+				month = month[:7]
+			}
+			archiveKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+			unitMC := 0
+			if i == 0 {
+				unitMC = packModelCalls
+			}
+			if aerr := arch.Append(month, RawEntry{
+				Key: archiveKey, Chat: it.Chat, Day: it.Day, At: nowRFCUnit,
+				Step: "daily", Prompt: schema.DailyPrompt, Text: perDayRaws[i], Provenance: prov,
+				LineWho: comp.DayLineWho[i], LineSpeaker: comp.DayLineSpeaker[i], InputMeta: comp.DayInputMeta[i],
+				VerifiedQuotes: collectVerifiedQuoteDigests(dayProjs[i], comp.DayLineBody[i]),
+			}); aerr != nil {
+				outcomes = append(outcomes, UnitOutcome{
+					Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(d.Ranked.Tier),
+					ModelCalls: unitMC, Status: "error", Error: "archive raw answer: " + aerr.Error(),
+				})
+				continue
+			}
+			archived.Add(1)
+			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, month, archiveKey, false, false, ExtractDoneRecord{}, unitMC, nowRFCUnit)
+			outcomes = append(outcomes, oc)
+		}
+		return outcomes
+	}
+
+	processWork := func(work execWorkItem) []UnitOutcome {
+		if len(work.Items) == 0 {
+			return nil
+		}
+		makeAllStatus := func(status, reason string) []UnitOutcome {
+			out := make([]UnitOutcome, 0, len(work.Items))
+			for _, r := range work.Items {
+				it := r.Item
+				out = append(out, UnitOutcome{
+					Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(r.Tier),
+					Status: status, Reason: reason,
+				})
+			}
+			return out
+		}
+		if cfg.Mode != ModeShadow && checkpointStop.Load() {
+			return makeAllStatus("yielded", historyCheckpointStopReason)
+		}
+		if yield, miB := guard.ShouldYield(); yield {
+			ys.trigger("memory_pressure")
+			recordMemPeak(&memPeak, miB)
+			memYields.Add(1)
+			return makeAllStatus("yielded", "memory_pressure")
+		}
+		recordMemPeak(&memPeak, guard.Sample())
+		if cfg.YieldCheck != nil {
+			if y, reason := cfg.YieldCheck(ctx); y {
+				ys.trigger(reason)
+				return makeAllStatus("yielded", reason)
+			}
+		}
+		if ctx.Err() != nil {
+			return makeAllStatus("skipped", ctx.Err().Error())
+		}
+
+		nowRFCUnit := cfg.Now().UTC().Format(time.RFC3339Nano)
+		var out []UnitOutcome
+		var ready []packCandidate
+		for _, r := range work.Items {
+			cand, resolved := prepareDay(r, nowRFCUnit)
+			if resolved != nil {
+				out = append(out, *resolved)
+				continue
+			}
+			ready = append(ready, cand)
+		}
+		if len(ready) == 0 {
+			return out
+		}
+
+		// Resolve shared chat metadata + speaker context once for the chat pack and
+		// enforce structural admission per day before building any model request.
+		chatID := ready[0].Ranked.Item.Chat
+		meta, metaErr := chatNames.resolveMeta(ctx, chatID)
+		var ictx DailyInputContext
+		ictxResolved := false
+		if metaErr == nil && !isBotKind(meta.Kind) && isGroupKind(meta.Kind) {
+			ictx = speakerCtx.resolveUnit(ctx, meta)
+			ictxResolved = true
+		}
+
+		admitted := make([]packCandidate, 0, len(ready))
+		for _, d := range ready {
+			it := d.Ranked.Item
+			oc := UnitOutcome{
+				Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
+				Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(d.Ranked.Tier),
+			}
+			if reason := checkChatStructuralAdmission(ctx, it, d.Day.Messages, meta, metaErr == nil, ictx.Members, speakerCtx); reason != "" {
+				if reason == SkipReasonNoOwnerGroup && d.RemovedLines > 0 {
+					recordSkip(it, skipReasonPrivacyNoVisibleLines)
+					oc.Status = "skipped"
+					oc.Reason = skipReasonPrivacyNoVisibleLines
+					privacySkips.Add(1)
+					out = append(out, oc)
+					continue
+				}
+				commitMu.Lock()
+				ok := recordTerminalSkip(it, reason)
+				commitMu.Unlock()
+				if !ok {
+					oc.Status = "error"
+					oc.Error = "skip queue item (" + reason + ") failed"
+					out = append(out, oc)
+					continue
+				}
+				oc.Status = "skipped"
+				oc.Reason = reason
+				if reason == SkipReasonBotChat {
+					botChatSkips.Add(1)
+				} else if reason == SkipReasonNoOwnerGroup {
+					noOwnerGroupSkips.Add(1)
+				}
+				out = append(out, oc)
+				continue
+			}
+			admitted = append(admitted, d)
+		}
+		if len(admitted) == 0 {
+			return out
+		}
+		privacy := inputPrivacy
+		if len(cfg.PrivacyKeywords) > 0 {
+			privacy.DisplayName = meta.Name
+		}
+		if !ictxResolved {
+			ictx = speakerCtx.resolveUnit(ctx, meta)
+		}
+		out = append(out, executeFreshPack(admitted, meta, ictx, privacy, 0)...)
+		return out
+	}
+
 	// Worker pool bounded by the concurrency limit.
 	workers := cfg.MaxConcurrency
-	if workers > len(ranked) {
-		workers = len(ranked)
+	if workers > len(workItems) {
+		workers = len(workItems)
 	}
-	jobs := make(chan RankedQueueItem)
+	jobs := make(chan execWorkItem)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	outcomes := make([]UnitOutcome, 0, len(ranked))
@@ -1471,21 +1778,21 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for r := range jobs {
-				oc := processOne(r)
+			for work := range jobs {
+				ocs := processWork(work)
 				mu.Lock()
-				outcomes = append(outcomes, oc)
+				outcomes = append(outcomes, ocs...)
 				mu.Unlock()
 			}
 		}()
 	}
 dispatch:
-	for _, r := range ranked {
+	for _, work := range workItems {
 		if ys.stopped() || checkpointStop.Load() {
 			break
 		}
 		select {
-		case jobs <- r:
+		case jobs <- work:
 		case <-ctx.Done():
 			break dispatch
 		}
