@@ -9,7 +9,9 @@ func SetOwnerRelease(e *Entry, at, localDay string) {
 }
 
 func OwnerReleaseValue(e *Entry) (string, bool) {
-	if e == nil { return "", false }
+	if e == nil {
+		return "", false
+	}
 	for i := len(e.Flags) - 1; i >= 0; i-- {
 		if value, ok := strings.CutPrefix(e.Flags[i], ownerReleasePrefix); ok {
 			return value, true

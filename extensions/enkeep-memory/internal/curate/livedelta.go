@@ -153,12 +153,8 @@ func (c *Curator) wrongLineageState(includePending bool) *store.State {
 	return &cp
 }
 
-func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTombstone {
-	return c.wrongLineageState(includePending).WrongLineages
-}
-
 func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
-	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(includePending))
+	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageState(includePending).WrongLineages)
 }
 
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {

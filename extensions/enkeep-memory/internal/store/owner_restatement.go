@@ -11,9 +11,9 @@ import (
 )
 
 type OwnerRestatementDecision struct {
-	Blocked               bool
+	Blocked                      bool
 	NewID, ReleaseAt, ReleaseDay string
-	Evidence              []entry.Evidence
+	Evidence                     []entry.Evidence
 }
 
 func (d OwnerRestatementDecision) Apply(e *entry.Entry) (string, bool) {
@@ -21,7 +21,9 @@ func (d OwnerRestatementDecision) Apply(e *entry.Entry) (string, bool) {
 		return "", false
 	}
 	e.Evidence, e.Claims, e.ID = d.Evidence, nil, d.NewID
-	if d.ReleaseAt == "" { return d.NewID, false }
+	if d.ReleaseAt == "" {
+		return d.NewID, false
+	}
 	entry.SetOwnerRelease(e, d.ReleaseAt, d.ReleaseDay)
 	return d.NewID, true
 }

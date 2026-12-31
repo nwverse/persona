@@ -47,14 +47,14 @@ func (c *Curator) retireWrongLineages(specs []entry.LineageTombstone, v entry.Ve
 	return nil
 }
 
-// Older builds persisted the wrong verdict without retiring its entry. Marked
-// entries stay hot, so their lineages can be recovered during a normal pass.
 func (c *Curator) retireLegacyWrongLineages() error {
 	var specs []entry.LineageTombstone
 	for _, id := range sortedKeys(c.St.S.Entries) {
 		if e := c.St.S.Entries[id]; e != nil && e.Status != entry.Retired && markedWrong(e) {
 			spec := store.WrongLineageForEntry(e)
-			if n := len(e.Verdicts); n > 0 { spec.MarkedAt = e.Verdicts[n-1].At }
+			if n := len(e.Verdicts); n > 0 {
+				spec.MarkedAt = e.Verdicts[n-1].At
+			}
 			specs = append(specs, spec)
 		}
 	}

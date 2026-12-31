@@ -407,7 +407,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	bypass := entry.HasOwnerRelease(e)
 	fresh := false
 	if bypass {
-		if store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(checkLiveDelta)) {
+		if store.IsCurrentLineageBlocked(e, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 			return ""
 		}
 	} else {
@@ -453,7 +453,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
-			if store.IsCurrentLineageBlocked(coldOld, id, c.wrongLineageTombstones(checkLiveDelta)) {
+			if store.IsCurrentLineageBlocked(coldOld, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 				return ""
 			}
 			store.InternEntry(coldOld)
@@ -466,13 +466,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			return ""
 		}
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && !store.IsCurrentLineageBlocked(old, id, c.wrongLineageTombstones(checkLiveDelta)) {
+			if isExpiredRetired(old) && !store.IsCurrentLineageBlocked(old, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
 			return ""
 		}
-		if store.IsCurrentLineageBlocked(old, id, c.wrongLineageTombstones(checkLiveDelta)) {
+		if store.IsCurrentLineageBlocked(old, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 			return ""
 		}
 		old = c.mutateEntry(id)
