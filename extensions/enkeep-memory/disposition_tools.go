@@ -442,7 +442,7 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			}
 			for _, id := range append(slices.Clone(d.DropIDs), d.KeepID) {
 				r, err := dispositionNamedRule(ls, id)
-				if err != nil || r.UserEdited {
+				if err != nil || (r.UserEdited && id == d.KeepID) {
 					return fmt.Errorf("merge target %s missing, retired, aliased, or user-edited", id)
 				}
 				if rev, ok := d.ExpectedRevisions[r.ID]; !ok || rev != r.Revision {
