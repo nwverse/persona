@@ -531,6 +531,28 @@ func TestRestoreOnlyNamedSameTextEntryAndReuseIt(t *testing.T) {
 	}
 }
 
+func TestRestoreReleasedRKeepsOriginalARetired(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(true)
+	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if r == "" || r == h.oldID {
+		t.Fatalf("restatement=%q", r)
+	}
+	if _, err := h.c.RestoreLiveDelta([]string{r}, "user", "restore R"); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain ok=%v err=%v", ok, err)
+	}
+	if a := h.entry(h.oldID); a == nil || a.Live() {
+		t.Fatalf("old A revived when R restored: %+v", a)
+	}
+	if got := h.entry(r); got == nil || !got.Live() {
+		t.Fatalf("R not live: %+v", got)
+	}
+}
+
 func seedWrongLineageParent(h *ownerRestatementHarness, members int) string {
 	h.t.Helper()
 	const pid = "parent-with-wrong-members"
