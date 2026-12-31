@@ -2,36 +2,24 @@ package schedule
 
 import (
 	"context"
-
-	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
-	"github.com/nwverse/persona/server/internal/assistant/platform"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// originTaskKind is conversationhistory.OriginTask's persisted origin value. The schedule package must not import
-// conversationhistory because its tests import schedule, which would create a test import cycle.
-const originTaskKind = "task"
+// originsSettingsKey and originTaskKind mirror conversation/origins.Key and conversationhistory.OriginTask. The
+// schedule package cannot import those packages because conversationhistory's tests import schedule, which creates a
+// test import cycle.
+const (
+	originsSettingsKey = "assistant.origins"
+	originTaskKind     = "task"
+)
 
-// scheduleOriginStore is the small read-only host the origin book needs to read the persisted ledger. The schedule
-// component does not own conversation starts, so the other origin-book callbacks are unused by Of.
-type scheduleOriginStore struct{ store platform.Store }
-
-func (h scheduleOriginStore) OriginStore() origins.Store { return h.store }
-func (h scheduleOriginStore) Logf(string, ...any)        {}
-func (h scheduleOriginStore) SameMachine(a, b string) bool {
-	return a == b
+type persistedOriginRecord struct {
+	MachineID string `json:"machine_id"`
+	Origin    string `json:"origin"`
+	Ref       string `json:"ref"`
+	By        string `json:"by"`
+	Visitor   bool   `json:"visitor"`
+	DM        string `json:"dm"`
 }
-func (h scheduleOriginStore) AssistantRow(proto.Session) bool { return false }
-func (h scheduleOriginStore) SideStarting(string) bool        { return false }
-func (h scheduleOriginStore) MainConversation(context.Context) string {
-	return ""
-}
-func (h scheduleOriginStore) TitledBy(string) string { return "" }
-func (h scheduleOriginStore) FirstMessage(context.Context, string, string) (string, bool, bool) {
-	return "", false, false
-}
-func (h scheduleOriginStore) Evidence(context.Context) origins.Evidence               { return origins.Evidence{} }
-func (h scheduleOriginStore) Backfilled(context.Context, []origins.InboxConversation) {}
 
 // TaskOriginForRun resolves the immutable conversation that created the schedule task whose run session is self.
 // It accepts only a unique task claim and a server-recorded task-start origin for the run session. Missing, conflicting,
@@ -90,11 +78,14 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 	if store == nil {
 		return "", "", false
 	}
-	book := origins.NewBook(scheduleOriginStore{store: store})
-	record, read := book.Of(ctx, self)
-	if !read || !record.Is(originTaskKind) || !record.ByStart() ||
-		record.Ref() != task.ID || record.Visitor() || record.VisitorTree() != "" ||
-		!record.Names(machine) {
+	var ledger map[string]persistedOriginRecord
+	if found, readErr := store.Setting(ctx, originsSettingsKey, &ledger); readErr != nil || !found {
+		return "", "", false
+	}
+	record, ok := ledger[self]
+	if !ok || record.Origin != originTaskKind || record.By != "start" ||
+		record.Ref != task.ID || record.Visitor || record.DM != "" ||
+		(record.MachineID != "" && record.MachineID != machine) {
 		return "", "", false
 	}
 

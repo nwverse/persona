@@ -4,15 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 )
 
 func originResolverFixture(t *testing.T, tasks []Task, runs []ScheduleRun, ledger string) (*Component, *memSettingsCAS) {
 	t.Helper()
 	store := newMemSettingsCAS()
 	if ledger != "" {
-		store.docs[origins.Key] = []byte(ledger)
+		store.docs["assistant.origins"] = []byte(ledger)
 	}
 	c := New(&ownerRunHost{store: store})
 	c.sched.Loaded = true
@@ -142,7 +140,7 @@ func TestTaskOriginForRunReadsRunHistoryWhenScheduleNotLoaded(t *testing.T) {
 	if err := store.PutSetting(ctx, RunsKey, runs); err != nil {
 		t.Fatal(err)
 	}
-	store.docs[origins.Key] = []byte(taskOriginLedger("t1", "start", "srv", false))
+	store.docs["assistant.origins"] = []byte(taskOriginLedger("t1", "start", "srv", false))
 	c := New(&ownerRunHost{store: store})
 	om, os, ok := c.TaskOriginForRun(ctx, "srv", "run-1")
 	if !ok || om != "home" || os != "main" {
