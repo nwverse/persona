@@ -130,10 +130,8 @@ type ApplicabilityInput struct {
 	ID string `json:"id,omitempty"`
 
 	// Scopes mirrors entry.Entry.Scopes (Kind is one of entry.Scope*).
-	Scopes                   []entry.Scope `json:"scopes,omitempty"`
-	reviewLegacyProjectScope bool
-	scopeOriginVersion       string
-	scopeUserProtected       bool
+	Scopes                []entry.Scope `json:"scopes,omitempty"`
+	legacyScopeReviewable bool
 	// LegacyDefaultGlobal reports that a Scope{Kind:entry.ScopeGlobal} was
 	// written by the old "no scope written -> global" default fill
 	// (curate.scopesOf before the applicability redesign). Such a global is
@@ -446,23 +444,18 @@ func ActorFromSessionClass(source string, c entry.SessionClass) (ActorRole, bool
 	}
 }
 
-// ComputeApplicability derives the three applicability readings from one
-// entry projection. It is a pure calculation: no I/O, no model, no
-// clock. The result is deterministic for a given input; output order never
-// depends on evidence row order.
-func legacyEntryUserProtected(e *entry.Entry, seed *entry.SeedInfo) bool {
-	if e == nil {
-		return true
-	}
-	if seed != nil || e.Seed != nil || e.Origin == entry.Seed || entry.IsTrueUserOwned(e) {
-		return true
+// LegacyScopeReviewable reports whether an entry has an old, non-user-owned scope worth reviewing.
+func LegacyScopeReviewable(e *entry.Entry, seed *entry.SeedInfo) bool {
+	if e == nil || seed != nil || e.Seed != nil || e.Origin == entry.Seed || entry.IsTrueUserOwned(e) ||
+		e.OriginVersion == "" || entry.OriginVersionDailyAtLeast(e.OriginVersion, 21) {
+		return false
 	}
 	for _, v := range e.Verdicts {
 		if v.Mark == "right" && v.By == "user" {
-			return true
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // ReviewLegacyUniversalEntry reports whether a top-level universal-contract carrier may review old project bindings.
@@ -470,24 +463,10 @@ func ReviewLegacyUniversalEntry(e *entry.Entry) bool {
 	return e != nil && e.EffectiveMemoryClass() == entry.ClassUniversalContract
 }
 
-// LegacyProjectUserProtected reports whether an entry explicitly owns or seeds its scope.
-func LegacyProjectUserProtected(e *entry.Entry) bool {
-	return legacyEntryUserProtected(e, nil)
-}
-
-func bindLegacyEntryProvenance(in *ApplicabilityInput, e *entry.Entry, seed *entry.SeedInfo) {
-	in.scopeOriginVersion = ""
-	in.scopeUserProtected = legacyEntryUserProtected(e, seed)
-	if e != nil {
-		in.scopeOriginVersion = e.OriginVersion
-	}
-}
-
-func suppressLegacyProjectBinding(in ApplicabilityInput) bool {
-	return in.reviewLegacyProjectScope && !in.scopeUserProtected &&
-		in.scopeOriginVersion != "" && !entry.OriginVersionDailyAtLeast(in.scopeOriginVersion, 21)
-}
-
+// ComputeApplicability derives the three applicability readings from one
+// entry projection. It is a pure calculation: no I/O, no model, no
+// clock. The result is deterministic for a given input; output order never
+// depends on evidence row order.
 func ComputeApplicability(in ApplicabilityInput) Applicability {
 	mainNames, ok := in.MainSpaceNameSet.Lookup(in.MainSpaceNames)
 	if !ok || len(mainNames) == 0 {
@@ -786,7 +765,7 @@ func computePlace(in ApplicabilityInput, corr correctionState, mainNames, knownP
 				continue
 			}
 			node := Place{System: scopeSystem, Project: name}
-			if suppressLegacyProjectBinding(in) {
+			if in.legacyScopeReviewable {
 				used = append(used, node)
 				basis = append(basis, "legacy_project_scope_as_citation")
 			} else if in.PersonFact {
@@ -833,7 +812,7 @@ func computePlace(in ApplicabilityInput, corr correctionState, mainNames, knownP
 		// the full condition sentence, not a coordinate on the place line.
 		basis = append(basis, "reach_task_kind_to_condition_sentence")
 	case entry.ReachProject:
-		if suppressLegacyProjectBinding(in) {
+		if in.legacyScopeReviewable {
 			basis = append(basis, "legacy_reach_project_as_citation")
 			break
 		}

@@ -2939,7 +2939,6 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 			ReaderKey:           wireReaderKey,
 			UnifiedLine:         effectiveUnified,
 			PlaceIndex:          placeIndex,
-			coldLookup:          (&poolColdLookup{st: st, entries: map[string]*entry.Entry{}}).lookup,
 		}
 		wireOpts = &wo
 		cacheable := p.WireReader == nil || wireReaderKey != ""
@@ -3057,7 +3056,6 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			ReaderKey:           wireReaderKey,
 			UnifiedLine:         effectiveUnified,
 			PlaceIndex:          placeIndex,
-			coldLookup:          (&poolColdLookup{st: st, entries: map[string]*entry.Entry{}}).lookup,
 		}
 		wireOpts = &wo
 		cacheable := p.WireReader == nil || wireReaderKey != ""

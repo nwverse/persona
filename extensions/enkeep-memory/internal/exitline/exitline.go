@@ -1634,7 +1634,6 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 	b = appendCacheKeyStr(b, trimmedID)
 	b = appendCacheKeyStr(b, effBaseID)
 	b = appendCacheKeyBool(b, base.PersonFact)
-	b = appendCacheKeyBool(b, base.ReviewLegacyProjectScope)
 	b = append(b, baseKPDigest[:]...)
 	b = append(b, baseMSDigest[:]...)
 	b = append(b, effTodoDigest[:]...)
@@ -1658,8 +1657,7 @@ func claimsReadingCacheKey(src *ClaimsSource, id string, entries []*entry.Entry,
 			b = appendCacheKeyStr(b, e.Verdicts[n-1].Mark)
 		}
 		b = appendCacheKeyInt(b, len(e.Scopes))
-		b = appendCacheKeyStr(b, e.OriginVersion)
-		b = appendCacheKeyBool(b, settle.LegacyProjectUserProtected(e))
+		b = appendCacheKeyBool(b, base.ReviewLegacyProjectScope && settle.LegacyScopeReviewable(e, e.Seed))
 		b = appendCacheKeyInt(b, len(e.Members))
 		if len(e.Members) > 0 {
 			b = appendCacheKeyUintptr(b, reflect.ValueOf(e.Members).Pointer())
@@ -2210,6 +2208,7 @@ func readingFromEntriesInternal(src *ClaimsSource, id string, entries []*entry.E
 		rawLookup = func(entryID string) *entry.Entry {
 			return src.Lookup(strings.TrimSpace(entryID))
 		}
+		base.ColdEntryLookup = rawLookup
 	}
 	var rawHotLookup func(string) *entry.Entry
 	if src != nil && src.HotLookup != nil {

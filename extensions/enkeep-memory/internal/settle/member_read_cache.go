@@ -22,37 +22,32 @@ const (
 )
 
 type hotMemberCacheKey struct {
-	entryPtr           *entry.Entry
-	claimsPtr          *entry.Claims
-	seedPtr            *entry.SeedInfo
-	born               string
-	status             entry.Status
-	mergedInto         string
-	deleted            bool
-	validFrom          string
-	validTo            string
-	scopesLen          int
-	claimsVer          int
-	claimsSeen         string
-	claimsLen          int
-	evLen              int
-	personFact         bool
-	reviewLegacy       bool
-	scopeVersion       string
-	scopeUserProtected bool
-	supersede          bool
-	ctxDigest          [32]byte
+	entryPtr         *entry.Entry
+	claimsPtr        *entry.Claims
+	seedPtr          *entry.SeedInfo
+	born             string
+	status           entry.Status
+	mergedInto       string
+	deleted          bool
+	validFrom        string
+	validTo          string
+	scopesLen        int
+	claimsVer        int
+	claimsSeen       string
+	claimsLen        int
+	evLen            int
+	personFact       bool
+	legacyReviewable bool
+	supersede        bool
+	ctxDigest        [32]byte
 }
 
 type coldMemberCacheKey struct {
-	coldPtr            *entry.ColdClaimMember
-	groupsLen          int
-	supersede          bool
-	reviewLegacy       bool
-	coldLookup         uint8
-	scopeVersion       string
-	scopeUserProtected bool
-	ctxDigest          [32]byte
+	coldPtr          *entry.ColdClaimMember
+	groupsLen        int
+	supersede        bool
+	legacyReviewable bool
+	ctxDigest        [32]byte
 }
 
 type cachedHotMember struct {

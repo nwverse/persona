@@ -615,7 +615,6 @@ type WireFoldOptions struct {
 	// ReadingFromEntriesResolved caching intact on Source.ReadCache.
 	skipFoldCache bool
 	reviewLegacy  bool
-	coldLookup    func(string) *entry.Entry
 }
 
 // WireFoldResult is the output of folding one entry or reading for wire delivery.
@@ -1547,7 +1546,6 @@ func FoldEntriesForWire(id string, entries []*entry.Entry, opts WireFoldOptions,
 	}
 	claimsCtx := opts.Base.claimsContext(id)
 	claimsCtx.ReviewLegacyProjectScope = opts.reviewLegacy
-	claimsCtx.ColdEntryLookup = opts.coldLookup
 	rr := reader(opts.Source, id, live, bindStateClaimsContext(opts.State, claimsCtx))
 	if !rr.PerEntryCorrections {
 		res := foldResolvedReadingForWire(id, rr, live, opts, audit, true)
@@ -2174,31 +2172,6 @@ func recordWirePoolAttached(ws *wirePoolState, baseIdx int, id string, res WireF
 // folding for person:fact:* / person:portrait:* backing IDs resolves cold
 // person entries in O(1) from cold/person_index instead of scanning the full
 // cold entries/evidence segments.
-type poolColdLookup struct {
-	st      *store.State
-	mu      sync.Mutex
-	entries map[string]*entry.Entry
-	lookups int
-	elapsed time.Duration
-}
-
-func (p *poolColdLookup) lookup(id string) *entry.Entry {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if e, ok := p.entries[id]; ok {
-		return e
-	}
-	start := time.Now()
-	e, _, err := p.st.LookupColdOnly(id)
-	p.elapsed += time.Since(start)
-	p.lookups++
-	if err != nil {
-		e = nil
-	}
-	p.entries[id] = e
-	return e
-}
-
 type wirePersonColdLookup struct {
 	mu     sync.Mutex
 	st     *store.State
@@ -2288,7 +2261,6 @@ func evalWirePoolItemCore(st *store.State, id string, direct *entry.Entry, backi
 		effSrc := memsrcClaimsSource(st, opts.Source)
 		claimsCtx := opts.Base.claimsContext(id)
 		claimsCtx.ReviewLegacyProjectScope = opts.reviewLegacy
-		claimsCtx.ColdEntryLookup = opts.coldLookup
 		rr := memsrcReadingFromEntriesResolved(effSrc, id, backing, bindStateClaimsContext(st, claimsCtx))
 		if evalWirePoolUnavailableFallbackToAudit(id, rr, opts, effSrc, audit) {
 			return true, false, WireFoldResult{}
@@ -3414,25 +3386,11 @@ func applyWirePoolStateAt(ent Entry, ws *wirePoolState, baseIdx int, unifiedLine
 			}
 		}
 	}
-	if wa.reviewLegacy && ent.Where != nil {
+	if wa.reviewLegacy && ent.Where != nil && ent.Where.Mode != settle.WireModeLimited {
 		subjects := make([]string, 0, len(ent.Subjects))
 		for _, s := range ent.Subjects {
 			if !hasProjectScopePrefix(s) {
 				subjects = append(subjects, s)
-			}
-		}
-		if ent.Where.Mode == settle.WireModeLimited {
-			for _, p := range ent.Where.Places {
-				if p.Kind != "project" {
-					continue
-				}
-				id := p.ID
-				if id == "" {
-					id = p.Name
-				}
-				if ps := ProjectScopeSubject(id); ps != "" && !slices.Contains(subjects, ps) && len(subjects) < MaxSubjects {
-					subjects = append(subjects, ps)
-				}
 			}
 		}
 		ent.Subjects = subjects
