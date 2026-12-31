@@ -409,9 +409,18 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	h.seedOld(1)
 	h.markWrong(false)
 	first := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if first == "" || first == h.oldID {
+		t.Fatalf("first restatement=%q old=%q", first, h.oldID)
+	}
+	probe := &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate,
+		Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote+" another", entry.WhoSelf)}}
+	decision := h.c.wrongLineageDecision(probe, EntryID(probe.Facet, probe.Grain, probe.Text, ""), true)
+	if decision.Blocked || decision.NewID != first {
+		t.Fatalf("same-pass landing decision=%+v want R=%s", decision, first)
+	}
 	second := h.observe("2026-12-03", 3, h.quote, "chats/persona-main")
-	if first == "" || first == h.oldID || second != first {
-		t.Fatalf("first=%q second=%q old=%q; want one reused R", first, second, h.oldID)
+	if second != first {
+		t.Fatalf("second=%q first=%q; want same R", second, first)
 	}
 	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
 		t.Fatalf("drain pending mark ok=%v err=%v", ok, err)
