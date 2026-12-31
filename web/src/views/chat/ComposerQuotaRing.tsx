@@ -77,8 +77,9 @@ export function ComposerQuotaRing({ machineId, selection, session, assistant }: 
   const target = composerQuotaTarget(accounts, usageUnreadSeats() ?? [], {
     machineId, machineName, engine, launcher,
     route: launcherQuotaRoute(launcher, offered && [...offered, ...(left ?? [])]),
-    // The default model of a list that does not name it: the one the replies came from.
-    modelIds: ids.length || id !== "" || !session?.model ? ids : [session.model],
+    // The default model of a list that does not name it: the one the replies came from. They came from this launcher, so
+    // a switch to another one says nothing of its default.
+    modelIds: ids.length || id !== "" || !session?.model || launcher !== sessionLauncher(session) ? ids : [session.model],
     // A pending switch names the launcher's default instead of a model.
     model: selection.model === t("chat-modelpill.default_model") ? undefined : selection.model,
   }, windowMode);

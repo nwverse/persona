@@ -4,14 +4,16 @@ import (
 	"cmp"
 	"context"
 	"strings"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // launcherQuotaRoute says whose quota l's sessions on machine draw on, by the binding dispatch reads headroom with
-// (GatewayPoolFor), so that a client shows that quota without working the binding out from names and addresses.
-func (c *Component) launcherQuotaRoute(ctx context.Context, machine string, l proto.Launcher) *assistantwire.LauncherQuotaRoute {
+// (GatewayPoolFor), so that a client shows that quota without working the binding out from names and addresses. The
+// routes of one answer share keys (machineKeysOnce).
+func (c *Component) launcherQuotaRoute(ctx context.Context, machine string, l proto.Launcher, keys func() (map[string][]MachineKey, error)) *assistantwire.LauncherQuotaRoute {
 	if pool, ok := c.GatewayPoolFor(ctx, machine, l.Name); ok {
 		return &assistantwire.LauncherQuotaRoute{Source: proto.PublicUsageSource(pool.Source), Provider: canonicalHeadroomProvider(pool.Provider), ModelPools: c.channelModelPools(ctx, l.Name)}
 	}
@@ -21,7 +23,22 @@ func (c *Component) launcherQuotaRoute(ctx context.Context, machine string, l pr
 		return &assistantwire.LauncherQuotaRoute{}
 	}
 	m, managed := c.ManagedNamed(ctx, l.Name)
-	return &assistantwire.LauncherQuotaRoute{Local: !managed || m.KeySealed == "" && (m.Kind == "" || m.Kind == "launcher")}
+	if !managed {
+		return &assistantwire.LauncherQuotaRoute{Local: true}
+	}
+	if m.KeySealed != "" || m.Kind != "" && m.Kind != "launcher" {
+		return &assistantwire.LauncherQuotaRoute{}
+	}
+	// The key that counts is the one machine runs with. While the machines' own keys cannot be read, nothing says that
+	// it has none.
+	own, err := keys()
+	return &assistantwire.LauncherQuotaRoute{Local: err == nil && c.keySealedFor(m, own[m.Name], machine) == ""}
+}
+
+// machineKeysOnce is launcherMachineKeys, read when first asked for and only then: a failed read stays failed, so that
+// one answer about many launchers does not ask a failing store for each.
+func (c *Component) machineKeysOnce(ctx context.Context) func() (map[string][]MachineKey, error) {
+	return sync.OnceValues(func() (map[string][]MachineKey, error) { return c.launcherMachineKeys(ctx) })
 }
 
 // channelModelPools are the models of launcher's channel whose use is counted under another name (channelPoolModel). An
