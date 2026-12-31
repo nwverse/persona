@@ -36,6 +36,7 @@ type conversationInput struct {
 	Forget         []string          `json:"forget"`
 	Rows           []conversationRow `json:"rows"`
 	Query          string            `json:"query"`
+	Leader         string            `json:"leader,omitempty"`
 	Worker         []string          `json:"worker"`
 }
 
@@ -116,11 +117,9 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub) (map[s
 			return nil, err
 		}
 		for _, r := range page.Items {
-			if len(c.input.IDs) > 0 && !slices.Contains(c.input.IDs, r.ID) {
-				continue
-			}
+			selected := len(c.input.IDs) == 0 || slices.Contains(c.input.IDs, r.ID)
 			permitted := r.Main && r.Project == "" || !r.Main && r.Project != "" && slices.Contains(c.input.Projects, r.Project)
-			if permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
+			if selected && permitted && r.Origin == "user" && r.Space == "" && !slices.Contains(c.input.Forget, r.ID) {
 				rows[r.ID] = r
 			}
 		}
@@ -153,7 +152,8 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 				return nil, err
 			}
 			for _, m := range page.Messages {
-				user := m.Role == "user" && (m.Origin == "" || m.Origin == "human_direct")
+				historical := m.Origin == "" && (m.SenderKind == "" || m.SenderKind == "human")
+				user := m.Role == "user" && (historical || m.Origin == "human_direct")
 				if user || m.Role == "assistant" && m.Origin == "" && m.SenderKind == "agent" {
 					row.Messages = append(row.Messages, m)
 				}
@@ -201,7 +201,9 @@ func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []
 		} else {
 			return nil
 		}
-	case p.Scope == "owner" && p.Visibility == "private" && (p.CallerScene == "owner_main" || p.CallerScene == "owner_leader" && p.Project != "" && slices.Contains(in.Projects, p.Project)):
+	case p.Scope == "owner" && p.Visibility == "private" && p.CallerScene == "owner_main":
+	case p.Scope == "owner" && p.Visibility == "private" && p.CallerScene == "owner_leader" && p.Project != "" && slices.Contains(in.Projects, p.Project):
+		in.Leader = p.Project
 	default:
 		return nil
 	}

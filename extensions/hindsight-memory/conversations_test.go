@@ -57,6 +57,9 @@ func TestConversationPagesAndIdentity(t *testing.T) {
 		{Role: "user", Origin: "cron", SenderKind: "system", Text: "automatic"},
 		{Role: "user", SenderKind: "human", Origin: "human_direct", Text: "direct"},
 		{Role: "assistant", SenderKind: "agent", Truncated: true, Text: "available"},
+		{Role: "user", SenderKind: "bot"},
+		{Role: "user", SenderKind: "system"},
+		{Role: "user", SenderKind: "agent"},
 	}}
 	var sent []conversationRow
 	c := conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in.Rows; return nil, nil }}

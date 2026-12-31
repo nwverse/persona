@@ -6,9 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { text } from 'node:stream/consumers'
 
 const { endpoint, bank, root, rows, ids, query, worker, ...access } = JSON.parse(await text(process.stdin))
-const projects = access.projects ?? [], forget = access.forget ?? []
-const excluded = id => forget.includes(id) || (ids?.length && !ids.includes(id))
-const client = new HindsightClient({ baseUrl: endpoint, maxAttempts: 1 })
+const scope = access.leader ? [access.leader] : worker
+const excluded = id => access.forget?.includes(id) || (ids?.length && !ids.includes(id))
 const hook = fileURLToPath(import.meta.resolve('@vectorize-io/hindsight-coding-agents/dist/claude-stop-hook.js'))
 const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,110}$/.test(id)
 const tag = project => project ? 'project:' + project : 'owner:main'
@@ -20,7 +19,6 @@ async function remove(id) {
 }
 
 async function retain({ id, project, messages }) {
-  if (!valid(id)) throw Error('Invalid session ID')
   if (!messages?.some(m => m.role === 'user')) return remove(id)
   const cwd = join(root, id)
   const transcript_path = join(cwd, 'turns.jsonl')
@@ -57,16 +55,16 @@ async function sync() {
       if (!excluded(id)) continue
     }
     const current = rows.find(r => r.id === id)
-    if (excluded(id) || (project && !projects.includes(project)) || (current && current.project !== project)) await remove(id)
+    if (excluded(id) || (project && !access.projects?.includes(project)) || (current && current.project !== project)) await remove(id)
   }
-  for (const row of rows) await retain(row)
+  for (const row of rows) if (valid(row.id)) await retain(row)
 }
 async function recall() {
-  const result = await client.recall(bank, query, {
+  const result = await new HindsightClient({ baseUrl: endpoint, maxAttempts: 1 }).recall(bank, query, {
     minScores: access.recall_min_score == null ? undefined : {final: access.recall_min_score},
     types: ['world','experience','observation'], budget: 'mid', maxTokens: 4096,
     queryTimestamp: new Date().toISOString(), includeChunks: true, includeSourceFacts: true,
-    ...(worker && {tags: worker.map(tag), tagsMatch: 'any_strict'}),
+    ...(scope && {tags: scope.map(tag), tagsMatch: 'any_strict'}),
   })
   const entries = []
   for (const hit of result.results.slice(0,10)) {
@@ -74,7 +72,7 @@ async function recall() {
     const sources = observation ? hit.source_fact_ids?.map(id => result.source_facts?.[id]) : [hit]
     if (!sources?.length || (observation && result.source_facts_truncated)) continue
     const project = sources[0]?.metadata?.project
-    if (project === undefined || (project && !projects.includes(project)) || (worker && (!project || !worker.includes(project)))) continue
+    if (project === undefined || (project && !access.projects?.includes(project)) || (scope && (!project || !scope.includes(project)))) continue
     const refs = []
     let at
     for (const source of sources) {

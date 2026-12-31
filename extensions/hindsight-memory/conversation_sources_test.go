@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/sdk/go/wire"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -174,5 +175,86 @@ func TestConversationInterruptedConfig(t *testing.T) {
 				t.Fatal("interrupted config blocked cleanup of another conversation")
 			}
 		})
+	}
+}
+
+func conversationScript(t *testing.T) string {
+	t.Helper()
+	if script := os.Getenv("CONVERSATION_SCRIPT"); script != "" {
+		return script
+	}
+	if _, err := os.Stat("assets/conversations/node_modules/@vectorize-io/hindsight-client"); os.IsNotExist(err) {
+		t.Skip("install optional conversation dependencies first")
+	}
+	return "assets/conversations/run.mjs"
+}
+
+func TestConversationLeaderTags(t *testing.T) {
+	for _, scene := range []string{"owner_leader", "owner_main"} {
+		t.Run(scene, func(t *testing.T) {
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					w.WriteHeader(404)
+					return
+				}
+				var q struct {
+					Tags  []string
+					Match string `json:"tags_match"`
+				}
+				if json.NewDecoder(r.Body).Decode(&q) != nil {
+					t.Error("invalid recall")
+				}
+				if scene == "owner_leader" {
+					if len(q.Tags) != 1 || q.Tags[0] != "project:atlas" || q.Match != "any_strict" {
+						t.Errorf("wrong project query: %+v", q)
+					}
+				} else if len(q.Tags) > 0 {
+					t.Error("main query restricted")
+				}
+				var hits []any
+				for id, project := range map[string]string{"a": "atlas", "b": "reef", "c": ""} {
+					hits = append(hits, map[string]any{"id": id, "document_id": "conversation:" + id, "chunk_id": "chunk", "type": "world", "text": "fact", "metadata": map[string]string{"project": project, "conversation": id}})
+				}
+				w.Header().Set("Content-Type", "application/json")
+				json.NewEncoder(w).Encode(map[string]any{"results": hits, "chunks": map[string]any{"chunk": map[string]string{"text": `{"role":"user","timestamp":"2020-01-02T10:00:00Z"}`}}})
+			}))
+			defer s.Close()
+			c := &conversations{input: conversationInput{Endpoint: s.URL, Bank: "example", Projects: []string{"atlas", "reef"}}, run: nodeRunner(conversationScript(t))}
+			p := entriesV2Params("", nil, "query")
+			p.Scope, p.Visibility, p.CallerScene, p.Project = "owner", "private", wire.MemoryCallerScene(scene), "atlas"
+			ch := c.lookup(t.Context(), p)
+			if ch == nil {
+				t.Fatal("owner query skipped")
+			}
+			rows := <-ch
+			if scene == "owner_leader" && (len(rows) != 1 || rows[0].Project != "atlas") || scene == "owner_main" && len(rows) != 3 {
+				t.Fatalf("wrong result count: %d", len(rows))
+			}
+			for _, r := range rows {
+				if r.Visibility != "private" {
+					t.Fatal("owner visibility changed")
+				}
+			}
+		})
+	}
+}
+
+func TestConversationSkipUnsupportedID(t *testing.T) {
+	seen := make(chan string, 2)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && r.URL.Path == "/" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		seen <- r.Method + " " + r.URL.Path
+		w.WriteHeader(204)
+	}))
+	defer s.Close()
+	in := conversationInput{Endpoint: s.URL, Bank: "example", Root: t.TempDir(), Rows: []conversationRow{{ID: "opaque/id"}, {ID: "valid"}}}
+	if _, err := nodeRunner(conversationScript(t))(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 1 || <-seen != "DELETE /v1/default/banks/example/documents/conversation:valid" {
+		t.Fatal("valid row did not sync independently")
 	}
 }
