@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -376,7 +377,7 @@ func TestNotifyRingRemembersOnlyTheDevicesThatTakeIt(t *testing.T) {
 	if remembered("device-1") {
 		t.Fatal("a hello without ws_notify kept the device")
 	}
-	h.revoked("device-2")
+	h.devtok.devices.RevokeCredential("device-2", h.revocationDeps())
 	if remembered("device-2") {
 		t.Fatal("revoking the credential kept its ring")
 	}

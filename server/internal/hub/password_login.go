@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -118,17 +119,21 @@ func (h *Hub) passwordDeps() httpauth.PasswordDeps {
 			s, _ := h.store.(httpauth.PasswordStore)
 			return s
 		},
-		Limited:             h.passwordLimited,
-		PutFlow:             h.putPasswordFlow,
-		TakeFlow:            h.takePasswordFlow,
-		HubID:               h.hubID,
-		HubName:             h.hubName,
-		RandomHex:           randomHex,
-		RandomToken:         randomToken,
-		HashToken:           hashToken,
-		ReplaceToken:        h.replaceDeviceToken,
-		NotifyPairing:       h.notifyPairing,
-		Revoked:             h.revoked,
+		Limited:     h.passwordLimited,
+		PutFlow:     h.putPasswordFlow,
+		TakeFlow:    h.takePasswordFlow,
+		HubID:       h.hubID,
+		HubName:     h.hubName,
+		RandomHex:   randomHex,
+		RandomToken: randomToken,
+		HashToken:   hashToken,
+		ReplaceToken: func(ctx context.Context, newID, kind, old string) string {
+			return h.devtok.devices.ReplaceDeviceToken(ctx, h.revocationDeps(), newID, kind, old)
+		},
+		NotifyPairing: h.notifyPairing,
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
 		CurrentAdminSession: h.currentAdminSession,
 		MemberRefuses:       h.memberRefuses,
 		Forwarded: func(r *http.Request) bool {

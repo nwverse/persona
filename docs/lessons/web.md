@@ -1,5 +1,12 @@
 # Lessons: web UI and interactions
 
+## Check side panel navigation with real input (#51276)
+
+Chromium can run a microtask between a window capture listener and React's delegated click handler. Clearing the
+panel trigger there lost Back for both pointer and Enter activation. A scripted `element.click()` kept the JavaScript
+stack busy through both listeners and hid the bug. Check the event's dispatch phase and exercise the actual button
+with Playwright. Also check a stopped event followed by an unrelated open before the next microtask.
+
 ## Hold sidebar scroll across transit routes and async redirects (#50068)
 
 - Sidebar links to tasks and to-dos navigate through `/todos`, which `TodosSplitGateBody` replaces with `/tasks/...` or
@@ -11,6 +18,13 @@
   To-dos, yet an unbound re-armed hold (or a direct `tasks` open) can also leak onto a later `⌘K` or direct link within
   the 2 s window. Bind the hold to its `nav-stack` entry on initial open and again on the replaced destination inside
   `carrySidebarTodoScrollHold`, clearing the hold as soon as any later navigation leaves that entry.
+
+## Keep loaded Agent groups when the sort order refreshes (#51341)
+
+Archiving a session refreshes pins and mutes. Even identical values can produce a new comparator. Rebuilding
+every open section on that change briefly emptied the list, so Chromium clamped the scroll position and the
+second page disappeared. Update the order with `setPresentation` and test that a focused neighbor on the second
+page survives the removal and refresh. Checking the final first page alone misses the jump.
 
 ## A single edit and a replaced layout have different undo lifetimes (#45093)
 
@@ -2858,6 +2872,10 @@ Look for words too (#50952): the text of a model error's fix and of a `/loop` dr
 their namespaces were listed whole. The functions that read them moved to files of their own, and the words went along.
 What waits for such a chunk must not offer the wrong thing meanwhile: the error card holds its Retry back until
 it knows the fix. A further divider of 2.4 KB freed 39 B, as its lazy frame costs as much, so it stayed.
+
+Catalog entries match prefixes. The first screen's `lib-inbox.undo` entry also covers `lib-inbox.undone_failed`,
+which a single-item action can read before the full catalog arrives (#51337). Check both directions of the
+action with the rest of the catalog held back, then release it and check the bulk action.
 
 ## A missing field can be an answer, not a gap (#50607)
 

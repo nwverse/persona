@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"strings"
 	"testing"
@@ -70,7 +71,7 @@ func TestUsageRoutesReachTheManager(t *testing.T) {
 	for _, route := range []string{"/api/v1/usage/windows", "/api/v1/usage/directions?range=8h", "/api/v1/usage/annual-review?year=2026"} {
 		path, query, _ := strings.Cut(route, "?")
 		for _, role := range []string{roleFull, roleAnswer, roleLink, roleLinkPair, federation.RolePeer, federation.RolePeerPair} {
-			if allowed(principal{Role: role}, http.MethodGet, path) != (role == roleFull) {
+			if httpauth.Allowed(role, http.MethodGet, path) != (role == roleFull) {
 				t.Errorf("%s access to %s", role, path)
 			}
 		}

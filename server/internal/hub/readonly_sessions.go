@@ -83,14 +83,16 @@ func (h *Hub) readOnlySessionDeps() httpauth.ReadOnlyDeps {
 			p := principalOf(r.Context())
 			return p.Role == roleFull && p.ID == "" && p.PairHash == "" && h.sourceOf(r) == sourceLoopback
 		},
-		SessionsAllowed:   h.readOnlySessionsAllowed,
-		Probes:            &h.devtok.probes,
-		Store:             func() httpauth.TokenStore { return h.store },
-		Mu:                &h.readonlyMu,
-		RandomHex:         randomHex,
-		HashToken:         hashToken,
-		Logf:              h.logf,
-		Revoked:           h.revoked,
+		SessionsAllowed: h.readOnlySessionsAllowed,
+		Probes:          &h.devtok.probes,
+		Store:           func() httpauth.TokenStore { return h.store },
+		Mu:              &h.readonlyMu,
+		RandomHex:       randomHex,
+		HashToken:       hashToken,
+		Logf:            h.logf,
+		Revoked: func(id string) {
+			h.devtok.devices.RevokeCredential(id, h.revocationDeps())
+		},
 		DisconnectClients: h.disconnectReadOnlyClients,
 		SendRevocations:   func() { h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView())) },
 	}

@@ -1018,7 +1018,7 @@ func localizedPayload(payloads map[string]map[string]any, lang i18n.Lang) map[st
 // ---- an extension's token on the hub's own routes ----
 
 // extTokenPrefix starts every extension's token (the manager makes them).
-const extTokenPrefix = "pext_"
+const extTokenPrefix = httpauth.ExtTokenPrefix
 
 // roleExtension is an extension's token.
 const roleExtension = "extension"

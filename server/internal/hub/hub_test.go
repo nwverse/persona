@@ -404,7 +404,7 @@ func TestPhoneToolsDeviceRouting(t *testing.T) {
 	h.mu.Lock()
 	delete(h.clients, iphone)
 	h.mu.Unlock()
-	h.revoked(iphone.device)
+	h.devtok.devices.RevokeCredential(iphone.device, h.revocationDeps())
 	if len(h.phoneToolList()) != 0 {
 		t.Fatal("revoked credential retained tools")
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -181,7 +182,7 @@ func TestNewShellHomeThroughTheMiddleware(t *testing.T) {
 	if ok, err := h.store.RevokeDeviceToken(ctx, "dev_old"); !ok || err != nil {
 		t.Fatalf("revoke: %v %v", ok, err)
 	}
-	h.revoked("dev_old")
+	h.devtok.devices.RevokeCredential("dev_old", h.revocationDeps())
 	extTok := extTokensOf(t, h).issue("example-reader", "Example reader", []string{extension.ScopeAgentsRead})
 
 	api := http.NewServeMux()

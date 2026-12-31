@@ -307,7 +307,7 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 		t.Fatalf("redeem 1: %d", code)
 	}
 	firstTok := first["token"].(string)
-	if _, ok := h.authenticate(context.Background(), firstTok); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstTok, h.credentialLookupDeps()); !ok {
 		t.Fatal("first link token not accepted")
 	}
 	// Same name (it has not connected): its code again, and the first credential is gone.
@@ -315,7 +315,7 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 	if c2.Machine != "onb-laptop" || c2.Added {
 		t.Fatalf("again %+v", c2)
 	}
-	if _, ok := h.authenticate(context.Background(), firstTok); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstTok, h.credentialLookupDeps()); ok {
 		t.Fatal("the first link token still works after a new code")
 	}
 	code, second := call(t, h.routes(), "POST", "/api/v1/auth/tokens", c2.Token, `{"kind":"link"}`)
@@ -324,7 +324,7 @@ func TestComputerCodeAgainRevokesTheEarlier(t *testing.T) {
 	}
 	// {"machine"} again: the second one is revoked too.
 	askCode(t, h, tok, `{"machine":"onb-laptop"}`, 200, "")
-	if _, ok := h.authenticate(context.Background(), second["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), second["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("the second link token still works after {machine}")
 	}
 
@@ -398,7 +398,7 @@ func alertTo(t *testing.T, sent chan map[string]any, token string) string {
 
 func principalFor(t *testing.T, h *Hub, tok string) principal {
 	t.Helper()
-	p, ok := h.authenticate(context.Background(), tok)
+	p, ok := h.devtok.devices.Authenticate[principal](context.Background(), tok, h.credentialLookupDeps())
 	if !ok {
 		t.Fatal("token not accepted")
 	}
@@ -443,7 +443,7 @@ func TestAdminDeleteRevokesTheComputer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := h.authenticate(ctx, token); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); !ok {
 		t.Fatal("its credential does not work before the delete")
 	}
 	if w := adminMachinesRequest(h, "DELETE", "/api/v1/admin/machines/onb-own", ""); w.Code != http.StatusOK {
@@ -452,10 +452,10 @@ func TestAdminDeleteRevokesTheComputer(t *testing.T) {
 	if slices.Contains(hubJSONIDs(t, h), "onb-own") {
 		t.Fatal("still in hub.json")
 	}
-	if _, ok := h.authenticate(ctx, token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the delete")
 	}
-	if _, ok := h.authenticate(ctx, code.Token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, code.Token, h.credentialLookupDeps()); ok {
 		t.Fatal("an unused pairing code for it still works after the delete")
 	}
 	audit, err := database.MachineAudits(ctx, "onb-own")
@@ -489,7 +489,7 @@ func TestAdminDeleteOfAPendingComputer(t *testing.T) {
 	if err != nil || slices.ContainsFunc(list, func(p db.PendingMachine) bool { return p.ID == "onb-c" }) {
 		t.Fatalf("its pending row stays: %v %v", list, err)
 	}
-	if _, ok := h.authenticate(ctx, token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 		t.Fatal("its Persona Link credential still works after the delete")
 	}
 	audit, err := database.MachineAudits(ctx, "onb-c")
@@ -517,7 +517,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	gone := func(what string, tokens []string) {
 		t.Helper()
 		for _, tok := range tokens {
-			if _, ok := h.authenticate(ctx, tok); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, tok, h.credentialLookupDeps()); ok {
 				t.Fatalf("%s: what was left under its id still works", what)
 			}
 		}
@@ -535,7 +535,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	gone("master add", leftovers)
 	var c computerCode
 	_ = json.Unmarshal(w.Body.Bytes(), &c)
-	if _, ok := h.authenticate(ctx, c.Token); !ok || !c.Added {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, c.Token, h.credentialLookupDeps()); !ok || !c.Added {
 		t.Fatalf("the new computer's own code: %+v", c)
 	}
 
@@ -554,7 +554,7 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	if w := adminMachinesRequest(h, "POST", "/api/v1/admin/machines/onb-own/link-pair", ""); w.Code != http.StatusOK {
 		t.Fatalf("pairing link: %d %s", w.Code, w.Body.String())
 	}
-	if _, ok := h.authenticate(ctx, own); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, own, h.credentialLookupDeps()); !ok {
 		t.Fatal("a computer there is lost its credential")
 	}
 }
@@ -712,7 +712,7 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 	ctx := context.Background()
 	void := func(what, token string) {
 		t.Helper()
-		if _, ok := h.authenticate(ctx, token); ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 			t.Fatalf("%s: the earlier code still works", what)
 		}
 	}
@@ -763,7 +763,7 @@ func TestAComputerUsedAgainMovesToItsManager(t *testing.T) {
 	if h.keptBy("onb-kept") != addKeeper || h.entryOwner("onb-kept") != addKeeper {
 		t.Fatal("moved with its keeper away")
 	}
-	if _, ok := h.authenticate(ctx, kept.Token); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](ctx, kept.Token, h.credentialLookupDeps()); !ok {
 		t.Fatal("a refused request voided the computer's code")
 	}
 }
@@ -820,7 +820,7 @@ func TestAComputerAddedToAManagerThatIsRemoved(t *testing.T) {
 		t.Fatalf("its pending row stays: %v %v", rows, err)
 	}
 	for what, token := range map[string]string{"its Persona Link credential": keptLink, "its pairing code": kept.Token} {
-		if _, ok := h.authenticate(ctx, token); ok {
+		if _, ok := h.devtok.devices.Authenticate[principal](ctx, token, h.credentialLookupDeps()); ok {
 			t.Fatalf("%s still works", what)
 		}
 	}
