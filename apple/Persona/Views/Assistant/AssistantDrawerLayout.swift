@@ -209,8 +209,8 @@ struct AssistantDrawerLayout<Sidebar: View, Page: View>: View {
                                            own: geo.safeAreaInsets.top, minimum: SplitTopPadState.minimum)
             let travel = history ? width * Theme.PhoneChats.historyTravel : width
             ZStack(alignment: .leading) {
-                DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, top).padding(.bottom, drawer.screenBottom)
-                    .background { if inPlace && !history { DrawerSidebarGround(backdrop: backdrop) } })
+                DrawerSidebarHost(drawer: drawer, content: sidebar.padding(.top, top),
+                                  ground: inPlace && !history ? backdrop : nil)
                     .frame(width: width)
                     // Down under the faded tab bar, to the screen's own edge.
                     .ignoresSafeArea(.container, edges: .bottom)
@@ -331,12 +331,48 @@ private struct DrawerTabBarProbe: UIViewRepresentable {
 /// while iOS draws the app-switcher snapshots in the other look as the app goes to the background: the sidebar was then
 /// left with the other look's `Color.primary`, white text on the light backdrop, until the next update that did not
 /// always come (#4496). The window is where Settings › Appearance › Light & Dark and the system set the look (`ColorSchemeChoice`).
+/// Bottom clearance applied inside `DrawerSidebarHostContainer` so the sidebar stays above both
+/// the home indicator at rest and the docked keyboard while searching, without re-evaluating
+/// `AssistantDrawerLayout` or reassigning `host.rootView` on keyboard motion (#28824).
+@Observable final class DrawerSidebarBottomInset {
+    var value: CGFloat
+
+    init(_ value: CGFloat = 0) {
+        self.value = value
+    }
+}
+
+private struct DrawerSidebarFramedContent: View {
+    let content: AnyView
+    let bottomInset: DrawerSidebarBottomInset
+    let ground: Color?
+
+    var body: some View {
+        content
+            .padding(.bottom, bottomInset.value)
+            .background {
+                if let ground {
+                    DrawerSidebarGround(backdrop: ground)
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("assistant-sidebar")
+    }
+}
+
 private struct DrawerSidebarHost<Content: View>: UIViewControllerRepresentable {
     let drawer: AssistantDrawer
     let content: Content
+    var ground: Color? = nil
 
     func makeUIViewController(context: Context) -> DrawerSidebarHostContainer {
-        let c = DrawerSidebarHostContainer(root, context.environment, isOut: drawer.isOut)
+        let c = DrawerSidebarHostContainer(
+            AnyView(content),
+            context.environment,
+            isOut: drawer.isOut,
+            ground: ground,
+            screenBottom: drawer.screenBottom
+        )
         c.loadViewIfNeeded()
         drawer.sidebarView = c.host.view
         drawer.onWillRevealSidebar = { [weak c] in c?.syncIfDirty() }
@@ -344,13 +380,15 @@ private struct DrawerSidebarHost<Content: View>: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ c: DrawerSidebarHostContainer, context: Context) {
-        c.set(root, context.environment, isOut: drawer.isOut)
+        c.set(
+            AnyView(content),
+            context.environment,
+            isOut: drawer.isOut,
+            ground: ground,
+            screenBottom: drawer.screenBottom
+        )
         if drawer.sidebarView !== c.host.view { drawer.sidebarView = c.host.view }
         drawer.onWillRevealSidebar = { [weak c] in c?.syncIfDirty() }
-    }
-
-    private var root: AnyView {
-        AnyView(content.accessibilityElement(children: .contain).accessibilityIdentifier("assistant-sidebar"))
     }
 }
 
@@ -360,18 +398,35 @@ private struct DrawerSidebarHost<Content: View>: UIViewControllerRepresentable {
 /// blocking closed-drawer redraw bleed; revealing the drawer flushes `syncIfDirty()` synchronously (#48751).
 final class DrawerSidebarHostContainer: UIViewController {
     let host: UIHostingController<AnyView>
+    let bottomInset: DrawerSidebarBottomInset
     /// The page's content and environment, as last handed in (`set`): the look goes on top of it.
     private var content: AnyView
     private var environment: EnvironmentValues
+    private var ground: Color?
+    private var fallbackScreenBottom: CGFloat
     private var isOut: Bool
     private(set) var isDirty = false
+    private var isBottomInsetDirty = false
     private(set) var renderCount = 0
+    #if os(iOS)
+    /// Invisible Auto Layout probe pinned to `view.keyboardLayoutGuide.topAnchor` so UIKit
+    /// actively tracks docked keyboard transitions and drives `viewDidLayoutSubviews()` (#28824).
+    private let keyboardClearanceView = UIView()
+    #endif
 
-    init(_ content: AnyView, _ environment: EnvironmentValues, isOut: Bool = false) {
+    init(_ content: AnyView, _ environment: EnvironmentValues, isOut: Bool = false,
+         ground: Color? = nil, screenBottom: CGFloat = 0) {
         self.content = content
         self.environment = environment
         self.isOut = isOut
-        host = UIHostingController(rootView: AnyView(content.environment(\.self, environment)))
+        self.ground = ground
+        self.fallbackScreenBottom = max(0, screenBottom)
+        let inset = DrawerSidebarBottomInset(max(0, screenBottom))
+        self.bottomInset = inset
+        host = UIHostingController(rootView: AnyView(
+            DrawerSidebarFramedContent(content: content, bottomInset: inset, ground: ground)
+                .environment(\.self, environment)
+        ))
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -408,6 +463,7 @@ final class DrawerSidebarHostContainer: UIViewController {
             }
         }
         handleWindowAppearanceChange()
+        refreshBottomInset()
     }
 
     /// Applies the window's appearance immediately when visible, or marks dirty so it syncs when the drawer opens.
@@ -433,13 +489,30 @@ final class DrawerSidebarHostContainer: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .clear
-        // The frame given here is the sidebar's whole room; only the keyboard still insets it.
-        host.safeAreaRegions = .keyboard
+        // The container owns both resting home-indicator clearance and docked keyboard avoidance via
+        // UIKit's `keyboardLayoutGuide`, so the nested hosting controller never double-insets or relies
+        // on SwiftUI's nested `.keyboard` safe-area propagation (#28824).
+        host.safeAreaRegions = []
         host.sizingOptions = []
         host.view.backgroundColor = .clear
         addChild(host)
         view.addSubview(host.view)
         host.didMove(toParent: self)
+        #if os(iOS)
+        view.keyboardLayoutGuide.usesBottomSafeArea = false
+        view.keyboardLayoutGuide.followsUndockedKeyboard = false
+        keyboardClearanceView.backgroundColor = .clear
+        keyboardClearanceView.isUserInteractionEnabled = false
+        keyboardClearanceView.accessibilityElementsHidden = true
+        keyboardClearanceView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(keyboardClearanceView)
+        NSLayoutConstraint.activate([
+            keyboardClearanceView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            keyboardClearanceView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            keyboardClearanceView.topAnchor.constraint(equalTo: view.topAnchor),
+            keyboardClearanceView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+        ])
+        #endif
     }
 
     override func viewDidLayoutSubviews() {
@@ -447,31 +520,122 @@ final class DrawerSidebarHostContainer: UIViewController {
         // Bounds and center, not frame: the drawer keeps a transform on it.
         host.view.bounds = view.bounds
         host.view.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+        refreshBottomInset()
     }
 
-    func set(_ content: AnyView, _ environment: EnvironmentValues, isOut: Bool) {
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        refreshBottomInset()
+    }
+
+    func set(_ content: AnyView, _ environment: EnvironmentValues, isOut: Bool,
+             ground: Color? = nil, screenBottom: CGFloat = 0) {
         self.content = content
         self.environment = environment
+        self.ground = ground
+        self.fallbackScreenBottom = max(0, screenBottom)
         self.isOut = isOut
         guard isOut else {
             isDirty = true
+            isBottomInsetDirty = true
             return
         }
         if isViewLoaded {
             isDirty = false
             render()
+            refreshBottomInset()
         } else {
             isDirty = true
+            isBottomInsetDirty = true
         }
     }
 
     /// Flushes any deferred closed-state update right as the drawer begins opening.
     func syncIfDirty() {
         isOut = true
-        guard isDirty else { return }
         guard isViewLoaded else { return }
-        isDirty = false
-        render()
+        if isDirty {
+            isDirty = false
+            render()
+        }
+        refreshBottomInset()
+    }
+
+    /// Recomputes bottom clearance from the window's bottom safe area and UIKit's `keyboardLayoutGuide`.
+    func refreshBottomInset() {
+        guard isViewLoaded else { return }
+        guard isOut else {
+            isBottomInsetDirty = true
+            return
+        }
+        isBottomInsetDirty = false
+        let next = computeBottomInset()
+        if abs(bottomInset.value - next) > 0.5 {
+            bottomInset.value = next
+        }
+    }
+
+    private func computeBottomInset() -> CGFloat {
+        let containerHeight = view.bounds.height
+        let containerBottomInWindow: CGFloat?
+        let windowHeight: CGFloat?
+        let windowSafeAreaBottom: CGFloat
+        if let window = view.window {
+            containerBottomInWindow = view.convert(CGPoint(x: 0, y: view.bounds.maxY), to: window).y
+            windowHeight = window.bounds.height
+            windowSafeAreaBottom = window.safeAreaInsets.bottom
+        } else {
+            containerBottomInWindow = nil
+            windowHeight = nil
+            windowSafeAreaBottom = fallbackScreenBottom
+        }
+        #if os(iOS)
+        let guideFrame = view.keyboardLayoutGuide.layoutFrame
+        let keyboardTopInContainer: CGFloat? = (view.window != nil && guideFrame.width > 0 && guideFrame.height > 0) ? guideFrame.minY : nil
+        #else
+        let keyboardTopInContainer: CGFloat? = nil
+        #endif
+        return Self.effectiveBottomInset(
+            containerHeight: containerHeight,
+            containerBottomInWindow: containerBottomInWindow,
+            windowHeight: windowHeight,
+            windowSafeAreaBottom: windowSafeAreaBottom,
+            keyboardTopInContainer: keyboardTopInContainer,
+            fallbackScreenBottom: fallbackScreenBottom
+        )
+    }
+
+    /// Computes the sidebar's bottom padding so it clears the home indicator at rest and the docked
+    /// keyboard while active, without double-applying home-indicator padding above the keyboard or
+    /// when an outer container has already shrunk above the keyboard (#28824).
+    nonisolated static func effectiveBottomInset(
+        containerHeight: CGFloat,
+        containerBottomInWindow: CGFloat?,
+        windowHeight: CGFloat?,
+        windowSafeAreaBottom: CGFloat,
+        keyboardTopInContainer: CGFloat?,
+        fallbackScreenBottom: CGFloat
+    ) -> CGFloat {
+        let height = max(0, containerHeight.isFinite ? containerHeight : 0)
+        let keyboardOverlap: CGFloat
+        if let keyboardTopInContainer, keyboardTopInContainer.isFinite {
+            let clampedTop = min(height, max(0, keyboardTopInContainer))
+            keyboardOverlap = max(0, height - clampedTop)
+        } else {
+            keyboardOverlap = 0
+        }
+
+        let homeIndicatorOverlap: CGFloat
+        if let containerBottomInWindow, containerBottomInWindow.isFinite,
+           let windowHeight, windowHeight.isFinite, windowHeight > 0 {
+            let safeBottom = max(0, windowSafeAreaBottom.isFinite ? windowSafeAreaBottom : 0)
+            let safeBottomEdge = windowHeight - safeBottom
+            homeIndicatorOverlap = max(0, containerBottomInWindow - safeBottomEdge)
+        } else {
+            homeIndicatorOverlap = max(0, fallbackScreenBottom.isFinite ? fallbackScreenBottom : 0)
+        }
+
+        return max(homeIndicatorOverlap, keyboardOverlap)
     }
 
     /// The page's environment with the window's look in it; the hosting controller's traits on the same look, for
@@ -482,7 +646,10 @@ final class DrawerSidebarHostContainer: UIViewController {
         if style == .dark { look.colorScheme = .dark } else if style == .light { look.colorScheme = .light }
         if host.overrideUserInterfaceStyle != style { host.overrideUserInterfaceStyle = style }
         renderCount += 1
-        host.rootView = AnyView(content.environment(\.self, look))
+        host.rootView = AnyView(
+            DrawerSidebarFramedContent(content: content, bottomInset: bottomInset, ground: ground)
+                .environment(\.self, look)
+        )
     }
 }
 
