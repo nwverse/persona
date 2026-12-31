@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { initI18n } from "../../../i18n";
 import enTaskWorkspace from "../locales/en/task-workspace.json";
 import type { TaskSummary } from "../../../features/tasks";
+import { setCachedTaskDetail, setCachedTaskList } from "../../../features/tasks";
 import type { DirectionOkrSnapshot } from "../api";
 import { DirectionOkrSection } from "./DirectionOkrSection";
 
@@ -62,11 +63,14 @@ const SNAPSHOT: DirectionOkrSnapshot = {
     updated_at: T1,
   },
   notes: {
-    "kr-1": [
-      { id: "n3", direction_id: "dir_okr", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
-      { id: "n2", direction_id: "dir_okr", kr_id: "kr-1", text: "Second note.", at: T2 },
-      { id: "n1", direction_id: "dir_okr", kr_id: "kr-1", text: "First note (oldest).", at: T0 },
-    ],
+    "kr-1": {
+      items: [
+        { id: "n3", direction_id: "dir_okr", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
+        { id: "n2", direction_id: "dir_okr", kr_id: "kr-1", text: "Second note.", at: T2 },
+        { id: "n1", direction_id: "dir_okr", kr_id: "kr-1", text: "First note (oldest).", at: T0 },
+      ],
+      next_cursor: "cur-notes-1",
+    },
   },
   metrics: null,
   points: {},
@@ -212,35 +216,21 @@ describe("DirectionOkrSection key-result layout", () => {
     expect(tasks.querySelector("button")).toBe(link);
   });
 
-  it("paginates progress notes with kr_id/cursor, appends and de-duplicates by note id", async () => {
-    const pages: Record<string, unknown> = {
-      "": {
-        items: [
-          { id: "n3", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
-          { id: "n2", kr_id: "kr-1", text: "Second note.", at: T2 },
-          { id: "n1", kr_id: "kr-1", text: "First note (oldest).", at: T0 },
-          { id: "n0", kr_id: "kr-1", text: "Even older note.", at: "2026-12-19T00:00:00Z" },
-        ],
-        next_cursor: "cur-page-2",
-      },
-      "cur-page-2": {
-        items: [
-          { id: "n0", kr_id: "kr-1", text: "Even older note.", at: "2026-12-19T00:00:00Z" },
-          { id: "n-1", kr_id: "kr-1", text: "Oldest imported note." },
-        ],
-      },
-    };
-
+  it("paginates progress notes with the embedded next_cursor, appends and de-duplicates by id", async () => {
     const requested: string[] = [];
     mockFetch((url) => {
       requested.push(url);
       if (url.includes("/directions/dir_okr/okr?")) {
         const search = new URL(url, "http://hub.local").searchParams;
-        const cursor = search.get("cursor") ?? "";
-        const krId = search.get("kr_id");
-        expect(krId).toBe("kr-1");
-        const body = pages[cursor] ?? pages[""];
-        return json(body);
+        expect(search.get("kr_id")).toBe("kr-1");
+        // The first continuation call reuses the cursor embedded in the aggregate page.
+        expect(search.get("cursor")).toBe("cur-notes-1");
+        return json({
+          items: [
+            { id: "n3", kr_id: "kr-1", text: "Third note (newest).", at: T1 },
+            { id: "n0", kr_id: "kr-1", text: "Even older note.", at: "2026-12-19T00:00:00Z" },
+          ],
+        });
       }
       if (url.includes("/directions/dir_okr/okr")) return json(SNAPSHOT);
       return json({}, 404);
@@ -266,20 +256,61 @@ describe("DirectionOkrSection key-result layout", () => {
       loadMore().click();
     });
     await flush();
-    let notes = host.querySelectorAll('[data-testid^="tw-okr-kr-note-"]');
+
+    const notes = host.querySelectorAll('[data-testid^="tw-okr-kr-note-"]');
+    // n3 is duplicated by the page and de-duplicated; n0 is appended once.
     expect(notes.length).toBe(4);
-    expect(requested.some((url) => url.includes("kr_id=kr-1"))).toBe(true);
-    expect(loadMore()).toBeTruthy();
+    expect(
+      requested.some((url) => url.includes("kr_id=kr-1") && url.includes("cursor=cur-notes-1")),
+    ).toBe(true);
+    // No next_cursor on the page response: the button disappears.
+    expect(host.querySelector('[data-testid="tw-okr-kr-notes-loadmore-kr-1"]')).toBeNull();
+  });
+
+  it("never leaks cached/list titles when the task left taskById or the live detail is rejected", async () => {
+    const cachedTask = {
+      id: "task-known-1",
+      manager: "assistant",
+      title: "CACHED SECRET TITLE",
+      phase: "working",
+      updated_at: T1,
+    } as TaskSummary;
+    // The task exists in historical detail and list caches, but the current scope map omits it.
+    setCachedTaskDetail("assistant", "task-known-1", {
+      task: cachedTask,
+    } as never);
+    setCachedTaskList("assistant", { tasks: [cachedTask] } as never);
+
+    mockFetch();
 
     await act(async () => {
-      loadMore().click();
+      root.render(
+        <DirectionOkrSection
+          directionId="dir_okr"
+          manager="assistant"
+          owner="owner-1"
+          canWrite
+          refreshTick={0}
+          taskById={new Map()}
+          onSelectTask={onSelectTask}
+        />,
+      );
     });
     await flush();
-    notes = host.querySelectorAll('[data-testid^="tw-okr-kr-note-"]');
-    expect(notes.length).toBe(5);
-    // The second page request carried the opaque cursor returned by the first page.
-    expect(requested.some((url) => url.includes("cursor=cur-page-2"))).toBe(true);
-    expect(host.querySelector('[data-testid="tw-okr-kr-notes-loadmore-kr-1"]')).toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-kr-toggle-kr-1"]')!.click();
+    });
+    await flush();
+
+    const tasks = host.querySelector('[data-testid="tw-okr-kr-tasks-kr-1"]')!;
+    const placeholder = tasks.querySelector(
+      '[data-testid="tw-okr-task-placeholder-task-known-1"]',
+    ) as HTMLElement;
+    expect(placeholder).toBeTruthy();
+    expect(placeholder.textContent).toMatch(/^Task .{1,8}$/);
+    expect(tasks.textContent).not.toContain("CACHED SECRET TITLE");
+    expect(tasks.querySelector('[data-testid="tw-okr-task-link-task-known-1"]')).toBeNull();
+    expect(onSelectTask).not.toHaveBeenCalled();
   });
 
   it("renders an empty linked-task zone without fetching when no task ids exist", async () => {

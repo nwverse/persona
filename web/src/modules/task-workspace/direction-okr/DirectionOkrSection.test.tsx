@@ -57,9 +57,10 @@ function enabledSnapshot(directionId = "dir_refactor"): DirectionOkrSnapshot {
       updated_at: NOW_ISO,
     },
     notes: {
-      "kr-1": [
-        { id: "n1", direction_id: directionId, kr_id: "kr-1", text: "Slice extracted.", at: NOW_ISO },
-      ],
+      "kr-1": {
+        items: [{ id: "n1", direction_id: directionId, kr_id: "kr-1", text: "Slice extracted.", at: NOW_ISO }],
+        next_cursor: "",
+      },
     },
     metrics: null,
     points: {},
@@ -172,7 +173,10 @@ describe("DirectionOkrSection", () => {
       table: null,
     };
     snapshot.points = {
-      m1: [{ id: "p1", direction_id: "dir_indep", metric_id: "m1", value: 90, at: NOW_ISO }],
+      m1: {
+        items: [{ id: "p1", direction_id: "dir_indep", metric_id: "m1", value: 90, at: NOW_ISO }],
+        next_cursor: "",
+      },
     };
     vi.spyOn(globalThis, "fetch").mockImplementation(() => json(snapshot));
 
@@ -186,7 +190,7 @@ describe("DirectionOkrSection", () => {
     expect(host.querySelector('[data-testid="tw-okr-metric-m1"]')).not.toBeNull();
   });
 
-  it("renders metric latest value, chart, table and hides metrics when disabled or without readings", async () => {
+  it("renders metric latest value, chart and table; an empty metric shows its quiet empty state", async () => {
     const snapshot = enabledSnapshot("dir_metrics");
     snapshot.metrics = {
       direction_id: "dir_metrics",
@@ -199,12 +203,15 @@ describe("DirectionOkrSection", () => {
       table: { title: "Manual table", columns: ["Repo", "Count"], rows: [["core", "3"]] },
     };
     snapshot.points = {
-      m1: [
-        { id: "p3", direction_id: "dir_metrics", metric_id: "m1", value: 90, at: "2026-12-30T00:00:00Z" },
-        { id: "p2", direction_id: "dir_metrics", metric_id: "m1", value: 100, at: "2026-12-29T00:00:00Z" },
-        { id: "p1", direction_id: "dir_metrics", metric_id: "m1", value: 110, at: "2026-12-28T00:00:00Z" },
-      ],
-      m2: [],
+      m1: {
+        items: [
+          { id: "p3", direction_id: "dir_metrics", metric_id: "m1", value: 90, at: "2026-12-30T00:00:00Z" },
+          { id: "p2", direction_id: "dir_metrics", metric_id: "m1", value: 100, at: "2026-12-29T00:00:00Z" },
+          { id: "p1", direction_id: "dir_metrics", metric_id: "m1", value: 110, at: "2026-12-28T00:00:00Z" },
+        ],
+        next_cursor: "",
+      },
+      m2: { items: [], next_cursor: "" },
     };
     vi.spyOn(globalThis, "fetch").mockImplementation(() => json(snapshot));
 
@@ -213,8 +220,11 @@ describe("DirectionOkrSection", () => {
     });
     await flush();
 
-    // The metric without points is not rendered as an empty card.
-    expect(host.querySelector('[data-testid="tw-okr-metric-m2"]')).toBeNull();
+    // A metric definition without readings still renders its card with a quiet empty state.
+    const emptyMetric = host.querySelector('[data-testid="tw-okr-metric-m2"]');
+    expect(emptyMetric).not.toBeNull();
+    expect(emptyMetric?.textContent).toContain("No data");
+    expect(host.querySelector('[data-testid="tw-okr-trend-empty"]')).not.toBeNull();
     const latest = host.querySelector('[data-testid="tw-okr-metric-latest-m1"]');
     expect(latest?.textContent).toContain("90 ms");
     expect(host.querySelector('[data-testid="tw-okr-metric-baseline-m1"]')?.textContent).toContain("120 ms");
@@ -238,10 +248,13 @@ describe("DirectionOkrSection", () => {
       metrics: [{ id: "mz", title: "Count", unit: "count" }],
     };
     snapshot.points = {
-      mz: [
-        { id: "z1", direction_id: "dir_order", metric_id: "mz", value: 0, order: 2 },
-        { id: "o1", direction_id: "dir_order", metric_id: "mz", value: 5, order: 1 },
-      ],
+      mz: {
+        items: [
+          { id: "z1", direction_id: "dir_order", metric_id: "mz", value: 0, order: 2 },
+          { id: "o1", direction_id: "dir_order", metric_id: "mz", value: 5, order: 1 },
+        ],
+        next_cursor: "",
+      },
     };
     vi.spyOn(globalThis, "fetch").mockImplementation(() => json(snapshot));
 
@@ -255,7 +268,7 @@ describe("DirectionOkrSection", () => {
     expect(host.querySelector('[data-testid="tw-okr-metric-latest-mz"]')?.textContent).toContain("0 count");
   });
 
-  it("loads more metric points with metric_id/cursor and de-duplicates", async () => {
+  it("loads more metric points with the embedded cursor and de-duplicates", async () => {
     const snapshot = enabledSnapshot("dir_points");
     snapshot.metrics = {
       direction_id: "dir_points",
@@ -264,22 +277,22 @@ describe("DirectionOkrSection", () => {
       metrics: [{ id: "m1", title: "Latency", unit: "ms" }],
     };
     snapshot.points = {
-      m1: [{ id: "p3", direction_id: "dir_points", metric_id: "m1", value: 90, at: NOW_ISO }],
+      m1: {
+        items: [{ id: "p3", direction_id: "dir_points", metric_id: "m1", value: 90, at: NOW_ISO }],
+        next_cursor: "cur-m1",
+      },
     };
     const requested: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input);
       requested.push(url);
       if (url.includes("metric_id=m1")) {
-        if (url.includes("cursor=cur-1")) {
-          return json({ items: [{ id: "p0", direction_id: "dir_points", metric_id: "m1", value: 120 }] });
-        }
+        expect(url).toContain("cursor=cur-m1");
         return json({
           items: [
             { id: "p3", direction_id: "dir_points", metric_id: "m1", value: 90, at: NOW_ISO },
             { id: "p2", direction_id: "dir_points", metric_id: "m1", value: 100, at: NOW_ISO },
           ],
-          next_cursor: "cur-1",
         });
       }
       return json(snapshot);
@@ -294,15 +307,56 @@ describe("DirectionOkrSection", () => {
     expect(button).toBeTruthy();
     await act(async () => button.click());
     await flush();
+    // p3 is duplicated by the page and de-duplicated; p2 is appended.
     expect(host.querySelectorAll('[data-testid="tw-okr-trend-chart"] circle')).toHaveLength(2);
-    expect(requested.some((url) => url.includes("metric_id=m1"))).toBe(true);
-
-    const button2 = host.querySelector<HTMLButtonElement>('[data-testid="tw-okr-metric-loadmore-m1"]')!;
-    await act(async () => button2.click());
-    await flush();
-    expect(host.querySelectorAll('[data-testid="tw-okr-trend-chart"] circle')).toHaveLength(3);
-    expect(requested.some((url) => url.includes("cursor=cur-1"))).toBe(true);
+    expect(
+      requested.some((url) => url.includes("metric_id=m1") && url.includes("cursor=cur-m1")),
+    ).toBe(true);
     expect(host.querySelector('[data-testid="tw-okr-metric-loadmore-m1"]')).toBeNull();
+  });
+
+  it("shows the metrics board for a table-only definition without points", async () => {
+    const snapshot = enabledSnapshot("dir_table");
+    snapshot.metrics = {
+      direction_id: "dir_table",
+      revision: 1,
+      enabled: true,
+      // No metric definitions at all; the manual table alone makes the board visible.
+      metrics: [],
+      table: { title: "Manual table", columns: ["A", "B"], rows: [["x", "y"]] },
+    };
+    snapshot.points = {};
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => json(snapshot));
+
+    await act(async () => {
+      root.render(<DirectionOkrSection directionId="dir_table" owner="o1" canWrite refreshTick={0} />);
+    });
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-okr-metrics-section"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-okr-metrics-table"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid^="tw-okr-metric-"]')).toBeNull();
+  });
+
+  it("hides the metrics board entirely when metrics.enabled is false", async () => {
+    const snapshot = enabledSnapshot("dir_off");
+    snapshot.metrics = {
+      direction_id: "dir_off",
+      revision: 1,
+      enabled: false,
+      metrics: [{ id: "m1", title: "Latency" }],
+    };
+    snapshot.points = {
+      m1: { items: [{ id: "p1", direction_id: "dir_off", metric_id: "m1", value: 1 }], next_cursor: "" },
+    };
+    vi.spyOn(globalThis, "fetch").mockImplementation(() => json(snapshot));
+
+    await act(async () => {
+      root.render(<DirectionOkrSection directionId="dir_off" owner="o1" canWrite refreshTick={0} />);
+    });
+    await flush();
+
+    expect(host.querySelector('[data-testid="tw-okr-metrics-section"]')).toBeNull();
   });
 
   it("shows the legacy_changed notice once and lets the reader dismiss it", async () => {

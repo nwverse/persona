@@ -1546,11 +1546,11 @@ export interface DirectionMetrics {
 export interface DirectionOkrSnapshot {
   direction_id: string;
   okr: DirectionOkr | null;
-  /** Latest three notes per key result, newest first. */
-  notes: Record<string, OkrProgressNote[]>;
+  /** Embedded pages: up to three notes per key result, newest first, with a continuation cursor. */
+  notes: Record<string, OkrPage<OkrProgressNote>>;
   metrics: DirectionMetrics | null;
-  /** Latest thirty points per metric, newest first. */
-  points: Record<string, OkrMetricPoint[]>;
+  /** Embedded pages: up to thirty points per metric, newest first, with a continuation cursor. */
+  points: Record<string, OkrPage<OkrMetricPoint>>;
   legacy_changed: boolean;
 }
 
@@ -1733,16 +1733,29 @@ function normalizeMetrics(raw: unknown): DirectionMetrics | null {
   };
 }
 
-function normalizeIdMap<T>(
+function normalizePageMap<T>(
   raw: unknown,
   normalize: (value: unknown) => T | null,
-): Record<string, T[]> {
+): Record<string, OkrPage<T>> {
   if (!raw || typeof raw !== "object") return {};
-  const out: Record<string, T[]> = {};
+  const out: Record<string, OkrPage<T>> = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!Array.isArray(value)) continue;
-    const items = value.map(normalize).filter((item): item is T => item !== null);
-    out[key] = items;
+    // Current contract: { items, next_cursor }. Also tolerate the earlier bare-array projection.
+    if (Array.isArray(value)) {
+      const items = value.map(normalize).filter((item): item is T => item !== null);
+      out[key] = { items };
+      continue;
+    }
+    if (!value || typeof value !== "object") continue;
+    const page = value as Record<string, unknown>;
+    const items = Array.isArray(page.items)
+      ? page.items.map(normalize).filter((item): item is T => item !== null)
+      : [];
+    const nextCursor = asString(page.next_cursor);
+    out[key] = {
+      items,
+      ...(nextCursor ? { next_cursor: nextCursor } : {}),
+    };
   }
   return out;
 }
@@ -1751,9 +1764,9 @@ function normalizeSnapshot(raw: Partial<DirectionOkrSnapshot>, directionId: stri
   return {
     direction_id: asString(raw.direction_id) || directionId,
     okr: normalizeOkr(raw.okr),
-    notes: normalizeIdMap(raw.notes, normalizeNote),
+    notes: normalizePageMap(raw.notes, normalizeNote),
     metrics: normalizeMetrics(raw.metrics),
-    points: normalizeIdMap(raw.points, normalizePoint),
+    points: normalizePageMap(raw.points, normalizePoint),
     legacy_changed: raw.legacy_changed === true,
   };
 }

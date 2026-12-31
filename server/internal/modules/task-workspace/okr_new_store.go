@@ -14,6 +14,28 @@ import (
 
 // ---- request/response DTOs (strictly decoded by the MCP layer; JSON tags are the contract) ----
 
+// optionalNullable distinguishes an omitted field (Present false), an explicit JSON null
+// (Present true, Null true) and a concrete value. The top-level tool decoder keeps
+// DisallowUnknownFields; this type only owns the known nullable fields.
+type optionalNullable[T any] struct {
+	present bool
+	null    bool
+	value   T
+}
+
+func (o *optionalNullable[T]) UnmarshalJSON(data []byte) error {
+	o.present = true
+	if string(data) == "null" {
+		o.null = true
+		return nil
+	}
+	return json.Unmarshal(data, &o.value)
+}
+
+func (o optionalNullable[T]) Present() bool { return o.present }
+func (o optionalNullable[T]) IsNull() bool  { return o.null }
+func (o optionalNullable[T]) Value() T      { return o.value }
+
 type okrGetInput struct {
 	DirectionID string `json:"direction_id"`
 	Include     string `json:"include,omitempty"`
@@ -29,21 +51,21 @@ type okrPage[T any] struct {
 }
 
 type okrGetResponse struct {
-	DirectionID   string                    `json:"direction_id"`
-	OKR           *directionOKR             `json:"okr"`
-	Notes         map[string][]progressNote `json:"notes"`
-	Metrics       *directionMetrics         `json:"metrics"`
-	Points        map[string][]metricPoint  `json:"points"`
-	LegacyChanged bool                      `json:"legacy_changed"`
+	DirectionID   string                          `json:"direction_id"`
+	OKR           *directionOKR                   `json:"okr"`
+	Notes         map[string]okrPage[progressNote] `json:"notes"`
+	Metrics       *directionMetrics               `json:"metrics"`
+	Points        map[string]okrPage[metricPoint]  `json:"points"`
+	LegacyChanged bool                            `json:"legacy_changed"`
 }
 
 type keyResultPatch struct {
-	ID            string    `json:"id"`
-	Title         *string   `json:"title"`
-	Scale         *string   `json:"scale"`
-	Status        *string   `json:"status"`
-	Criteria      *[]string `json:"criteria"`
-	LinkedTaskIDs *[]string `json:"linked_task_ids"`
+	ID            string                     `json:"id"`
+	Title         *string                    `json:"title"`
+	Scale         optionalNullable[string]   `json:"scale"`
+	Status        optionalNullable[string]   `json:"status"`
+	Criteria      *[]string                  `json:"criteria"`
+	LinkedTaskIDs *[]string                  `json:"linked_task_ids"`
 }
 
 type okrSaveInput struct {
@@ -67,27 +89,27 @@ type okrNoteInput struct {
 }
 
 type metricPatch struct {
-	ID       string    `json:"id"`
-	Title    *string   `json:"title"`
-	Unit     *string   `json:"unit"`
-	Baseline **float64 `json:"baseline"`
-	Target   **float64 `json:"target"`
+	ID       string                    `json:"id"`
+	Title    *string                   `json:"title"`
+	Unit     *string                   `json:"unit"`
+	Baseline optionalNullable[float64] `json:"baseline"`
+	Target   optionalNullable[float64] `json:"target"`
 }
 
 type metricsSaveInput struct {
-	DirectionID     string         `json:"direction_id"`
-	Revision        *uint64        `json:"revision"`
-	Enabled         *bool          `json:"enabled"`
-	Metrics         *[]metricPatch `json:"metrics"`
-	RemoveMetricIDs *[]string      `json:"remove_metric_ids"`
-	Table           **plainTable   `json:"table"`
+	DirectionID     string                       `json:"direction_id"`
+	Revision        *uint64                      `json:"revision"`
+	Enabled         *bool                        `json:"enabled"`
+	Metrics         *[]metricPatch               `json:"metrics"`
+	RemoveMetricIDs *[]string                    `json:"remove_metric_ids"`
+	Table           optionalNullable[plainTable] `json:"table"`
 }
 
 type metricRecordInput struct {
 	DirectionID string     `json:"direction_id"`
 	MetricID    string     `json:"metric_id"`
 	ID          string     `json:"id"`
-	Value       float64    `json:"value"`
+	Value       *float64   `json:"value"`
 	At          *time.Time `json:"at,omitempty"`
 	Note        *string    `json:"note,omitempty"`
 	Revision    *uint64    `json:"revision,omitempty"`
@@ -257,8 +279,8 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 
 	resp := okrGetResponse{
 		DirectionID:   direction,
-		Notes:         map[string][]progressNote{},
-		Points:        map[string][]metricPoint{},
+		Notes:         map[string]okrPage[progressNote]{},
+		Points:        map[string]okrPage[metricPoint]{},
 		LegacyChanged: legacyChanged,
 	}
 	includeOKR := in.Include == "" || in.Include == "all" || in.Include == "okr"
@@ -266,21 +288,29 @@ func (s *okrStore) getOKR(ctx context.Context, in okrGetInput) (any, error) {
 	if includeOKR && okrRecord != nil {
 		resp.OKR = okrRecord
 		for _, kr := range okrRecord.KeyResults {
-			notes, err := s.latestNotes(ctx, direction, kr.ID, okrDefaultNotesPerKR)
+			notes, cursor, hasMore, err := s.scanNotesPage(ctx, direction, kr.ID, okrDefaultNotesPerKR, "")
 			if err != nil {
 				return nil, err
 			}
-			resp.Notes[kr.ID] = normalizeNotes(notes)
+			page := okrPage[progressNote]{Items: normalizeNotes(notes)}
+			if hasMore {
+				page.NextCursor = cursor
+			}
+			resp.Notes[kr.ID] = page
 		}
 	}
 	if includeMetrics && metricsRecord != nil {
 		resp.Metrics = metricsRecord
 		for _, metric := range metricsRecord.Metrics {
-			points, err := s.latestPoints(ctx, direction, metric.ID, okrDefaultPointsPerMetric)
+			points, cursor, hasMore, err := s.scanPointsPage(ctx, direction, metric.ID, okrDefaultPointsPerMetric, "")
 			if err != nil {
 				return nil, err
 			}
-			resp.Points[metric.ID] = normalizePoints(points)
+			page := okrPage[metricPoint]{Items: normalizePoints(points)}
+			if hasMore {
+				page.NextCursor = cursor
+			}
+			resp.Points[metric.ID] = page
 		}
 	}
 	return resp, nil
@@ -416,7 +446,7 @@ func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, e
 	storageExpected := modapi.RecordRevision(0)
 	changed := false
 	if current != nil {
-		next = *current
+		next = cloneOKR(*current)
 		storageExpected = expectedRevision(record)
 	}
 
@@ -538,6 +568,9 @@ func (s *okrStore) saveOKR(ctx context.Context, in okrSaveInput) (writeResult, e
 	if current == nil {
 		next.Revision = 1
 	} else {
+		if current.Revision >= maxSafeRevision {
+			return writeResult{}, okrInvalid("revision cannot exceed %d", maxSafeRevision)
+		}
 		next.Revision = current.Revision + 1
 	}
 	next.UpdatedAt = now
@@ -573,17 +606,27 @@ func applyKRPatch(kr *keyResult, p keyResultPatch, isNew bool) error {
 			return okrInvalid("key result title cannot be emptied")
 		}
 	}
-	if p.Scale != nil {
-		if err := validateUTF8Bytes("key_results.scale", *p.Scale, okrKeyResultTextMaxBytes); err != nil {
-			return err
+	if p.Scale.Present() {
+		if p.Scale.IsNull() {
+			kr.Scale = ""
+		} else {
+			scale := p.Scale.Value()
+			if err := validateUTF8Bytes("key_results.scale", scale, okrKeyResultTextMaxBytes); err != nil {
+				return err
+			}
+			kr.Scale = scale
 		}
-		kr.Scale = *p.Scale
 	}
-	if p.Status != nil {
-		if !validKRStatus(*p.Status) {
-			return okrInvalid("key result status must be one of met, partial, not_met, paused")
+	if p.Status.Present() {
+		if p.Status.IsNull() {
+			kr.Status = ""
+		} else {
+			status := p.Status.Value()
+			if !validKRStatus(status) {
+				return okrInvalid("key result status must be one of met, partial, not_met, paused")
+			}
+			kr.Status = status
 		}
-		kr.Status = *p.Status
 	}
 	if p.Criteria != nil {
 		values, err := validateTextList("key_results.criteria", *p.Criteria, okrCriteriaMaxCount, okrCriteriaMaxBytes)
@@ -671,6 +714,48 @@ func validateKeyResults(krs []keyResult) error {
 	return nil
 }
 
+// cloneOKR deep-copies every slice so patching an existing KR cannot mutate the decoded
+// current record used for revision and equality checks.
+func cloneOKR(o directionOKR) directionOKR {
+	c := o
+	c.Guardrails = append([]string(nil), o.Guardrails...)
+	c.OutOfScope = append([]string(nil), o.OutOfScope...)
+	c.KeyResults = make([]keyResult, len(o.KeyResults))
+	for i, kr := range o.KeyResults {
+		clone := kr
+		clone.Criteria = append([]string(nil), kr.Criteria...)
+		clone.LinkedTaskIDs = append([]string(nil), kr.LinkedTaskIDs...)
+		c.KeyResults[i] = clone
+	}
+	return c
+}
+
+// cloneMetrics deep-copies metric pointers and the optional table.
+func cloneMetrics(m directionMetrics) directionMetrics {
+	c := m
+	c.Metrics = append([]metric(nil), m.Metrics...)
+	for i := range c.Metrics {
+		if c.Metrics[i].Baseline != nil {
+			v := *c.Metrics[i].Baseline
+			c.Metrics[i].Baseline = &v
+		}
+		if c.Metrics[i].Target != nil {
+			v := *c.Metrics[i].Target
+			c.Metrics[i].Target = &v
+		}
+	}
+	if m.Table != nil {
+		table := *m.Table
+		table.Columns = append([]string(nil), m.Table.Columns...)
+		table.Rows = make([][]string, len(m.Table.Rows))
+		for i, row := range m.Table.Rows {
+			table.Rows[i] = append([]string(nil), row...)
+		}
+		c.Table = &table
+	}
+	return c
+}
+
 func sameOKR(a, b directionOKR) bool {
 	return a.Enabled == b.Enabled &&
 		a.Objective == b.Objective &&
@@ -751,9 +836,6 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 	if err != nil {
 		return writeResult{}, err
 	}
-	if err := s.checkAppRevision(in.Revision, okr); err != nil {
-		return writeResult{}, err
-	}
 	if okr == nil {
 		return writeResult{}, okrNotFoundf("direction OKR is not enabled yet")
 	}
@@ -779,6 +861,15 @@ func (s *okrStore) appendNote(ctx context.Context, in okrNoteInput) (writeResult
 			DirectionID: direction, Revision: okr.Revision, UpdatedAt: okr.UpdatedAt,
 			Replayed: true, ID: in.ID,
 		}, nil
+	}
+
+	// Replay/id_conflict is decided before optimistic revision: a retried append with its original
+	// revision must replay even after the main record advanced.
+	if err := s.checkAppRevision(in.Revision, okr); err != nil {
+		return writeResult{}, err
+	}
+	if okr.Revision >= maxSafeRevision {
+		return writeResult{}, okrInvalid("revision cannot exceed %d", maxSafeRevision)
 	}
 
 	note := progressNote{
@@ -839,7 +930,7 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 		return writeResult{}, err
 	}
 
-	hasField := in.Enabled != nil || in.Metrics != nil || in.RemoveMetricIDs != nil || in.Table != nil
+	hasField := in.Enabled != nil || in.Metrics != nil || in.RemoveMetricIDs != nil || in.Table.Present()
 	if !hasField {
 		return writeResult{}, okrInvalid("at least one of enabled, metrics, remove_metric_ids or table is required")
 	}
@@ -850,7 +941,7 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 	}
 	storageExpected := modapi.RecordRevision(0)
 	if current != nil {
-		next = *current
+		next = cloneMetrics(*current)
 		storageExpected = expectedRevision(record)
 	}
 	changed := false
@@ -918,15 +1009,15 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 		}
 		next.Metrics = kept
 	}
-	if in.Table != nil {
-		if *in.Table == nil {
+	if in.Table.Present() {
+		if in.Table.IsNull() {
 			next.Table = nil
 		} else {
-			table := *in.Table
-			if err := validateTable(table); err != nil {
+			table := in.Table.Value()
+			if err := validateTable(&table); err != nil {
 				return writeResult{}, err
 			}
-			next.Table = table
+			next.Table = &table
 		}
 		changed = true
 	}
@@ -948,6 +1039,9 @@ func (s *okrStore) saveMetrics(ctx context.Context, in metricsSaveInput) (writeR
 	if current == nil {
 		next.Revision = 1
 	} else {
+		if current.Revision >= maxSafeRevision {
+			return writeResult{}, okrInvalid("revision cannot exceed %d", maxSafeRevision)
+		}
 		next.Revision = current.Revision + 1
 	}
 	next.UpdatedAt = now
@@ -989,22 +1083,22 @@ func applyMetricPatch(m *metric, p metricPatch, isNew bool) error {
 		}
 		m.Unit = *p.Unit
 	}
-	if p.Baseline != nil {
-		if *p.Baseline == nil {
+	if p.Baseline.Present() {
+		if p.Baseline.IsNull() {
 			m.Baseline = nil
 		} else {
-			v := **p.Baseline
+			v := p.Baseline.Value()
 			if err := validateFinite("baseline", v); err != nil {
 				return err
 			}
 			m.Baseline = &v
 		}
 	}
-	if p.Target != nil {
-		if *p.Target == nil {
+	if p.Target.Present() {
+		if p.Target.IsNull() {
 			m.Target = nil
 		} else {
-			v := **p.Target
+			v := p.Target.Value()
 			if err := validateFinite("target", v); err != nil {
 				return err
 			}
@@ -1116,7 +1210,10 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 	if err := validateID("id", in.ID); err != nil {
 		return writeResult{}, err
 	}
-	if err := validateFinite("value", in.Value); err != nil {
+	if in.Value == nil {
+		return writeResult{}, okrInvalid("value is required and must be a finite number (0 is valid)")
+	}
+	if err := validateFinite("value", *in.Value); err != nil {
 		return writeResult{}, err
 	}
 	note := ""
@@ -1145,9 +1242,6 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 	if err != nil {
 		return writeResult{}, err
 	}
-	if err := s.checkMetricsRevision(in.Revision, metrics); err != nil {
-		return writeResult{}, err
-	}
 	if metrics == nil {
 		return writeResult{}, okrNotFoundf("direction metrics are not configured yet")
 	}
@@ -1165,7 +1259,7 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 		if err := json.Unmarshal(existing.Data, &stored); err != nil {
 			return writeResult{}, okrFail(okrCodeUnavailable, errOKRInvalid, "decode metric point: %v", err)
 		}
-		if stored.MetricID != in.MetricID || stored.Value != in.Value || stored.Note != note ||
+		if stored.MetricID != in.MetricID || stored.Value != *in.Value || stored.Note != note ||
 			(in.At != nil && (stored.At == nil || !stored.At.Equal(*at))) {
 			return writeResult{}, okrIDConflictf("point id %q already exists with different content", in.ID)
 		}
@@ -1175,8 +1269,16 @@ func (s *okrStore) recordPoint(ctx context.Context, in metricRecordInput) (write
 		}, nil
 	}
 
+	// Replay/id_conflict precedes the optimistic revision check for retried appends.
+	if err := s.checkMetricsRevision(in.Revision, metrics); err != nil {
+		return writeResult{}, err
+	}
+	if metrics.Revision >= maxSafeRevision {
+		return writeResult{}, okrInvalid("revision cannot exceed %d", maxSafeRevision)
+	}
+
 	point := metricPoint{
-		ID: in.ID, DirectionID: direction, MetricID: in.MetricID, Value: in.Value,
+		ID: in.ID, DirectionID: direction, MetricID: in.MetricID, Value: *in.Value,
 		At: at, Note: note,
 	}
 	if _, err := encodeMainRecord(point, okrNoteMaxBytes); err != nil {

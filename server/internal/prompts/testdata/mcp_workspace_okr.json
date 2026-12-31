@@ -644,15 +644,22 @@
                 "type": "string"
               },
               "scale": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "enum": [
                   "met",
                   "partial",
                   "not_met",
-                  "paused"
+                  "paused",
+                  null
                 ]
               },
               "criteria": {
@@ -727,15 +734,22 @@
                 "type": "string"
               },
               "scale": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "enum": [
                   "met",
                   "partial",
                   "not_met",
-                  "paused"
+                  "paused",
+                  null
                 ]
               },
               "criteria": {
@@ -810,15 +824,22 @@
                 "type": "string"
               },
               "scale": {
-                "type": "string"
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "status": {
-                "type": "string",
+                "type": [
+                  "string",
+                  "null"
+                ],
                 "enum": [
                   "met",
                   "partial",
                   "not_met",
-                  "paused"
+                  "paused",
+                  null
                 ]
               },
               "criteria": {

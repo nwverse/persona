@@ -5,9 +5,11 @@ import {
   buildChartPoints,
   formatOkrDelta,
   formatOkrValue,
-  initialNoteState,
+  latestMetricPoint,
   mergeItemsById,
+  notePageState,
   orderMetricPoints,
+  pointPageState,
   shortTaskId,
   sortProgressNotes,
 } from "./okr-model";
@@ -57,29 +59,48 @@ describe("OKR values in the interface language", () => {
 });
 
 describe("metric point ordering", () => {
-  it("orders unordered timed points chronologically regardless of server order", () => {
+  it("orders timed points newest-first regardless of arrival order", () => {
     const points = [
       point({ id: "p3", value: 30, at: "2026-12-29T00:00:00Z" }),
       point({ id: "p1", value: 10, at: "2026-12-27T00:00:00Z" }),
       point({ id: "p2", value: 20, at: "2026-12-28T00:00:00Z" }),
     ];
-    expect(orderMetricPoints(points).map((p) => p.id)).toEqual(["p1", "p2", "p3"]);
+    expect(orderMetricPoints(points).map((p) => p.id)).toEqual(["p3", "p2", "p1"]);
     const chart = buildChartPoints(points);
-    expect(chart.map((p) => p.value)).toEqual([10, 20, 30]);
+    expect(chart.map((p) => p.value)).toEqual([30, 20, 10]);
     expect(chart.every((p) => Boolean(p.label))).toBe(true);
+    expect(latestMetricPoint(points)?.id).toBe("p3");
   });
 
-  it("places order-only legacy points by order and labels them without a time", () => {
+  it("sorts order-only legacy points by descending order and labels them without a time", () => {
     const points = [
       point({ id: "o2", value: 2, order: 2 }),
       point({ id: "o1", value: 1, order: 1 }),
       point({ id: "o0", value: 0 }),
     ];
     const ordered = orderMetricPoints(points);
-    expect(ordered.map((p) => p.id)).toEqual(["o1", "o2", "o0"]);
+    expect(ordered.map((p) => p.id)).toEqual(["o2", "o1", "o0"]);
     const chart = buildChartPoints(points);
-    expect(chart.map((p) => p.label)).toEqual(["#1", "#2", "#3"]);
-    expect(chart.find((p) => p.id === "o1")?.at).toBeUndefined();
+    // Labels keep the legacy order number; the trailing order-less point falls back to its index.
+    expect(chart.map((p) => p.label)).toEqual(["#2", "#1", "#3"]);
+    expect(chart.find((p) => p.id === "o2")?.at).toBeUndefined();
+    expect(latestMetricPoint(points)?.id).toBe("o2");
+  });
+
+  it("puts a timed reading ahead of 35 order-only readings in the first 30-point page", () => {
+    const legacy = Array.from({ length: 35 }, (_, index) =>
+      point({ id: `order-${index}`, value: index, order: index + 1 }),
+    );
+    const timed = point({ id: "timed-latest", value: 42, at: "2026-12-31T00:00:00Z" });
+    // The server's descending scan puts the timed reading first, then order-only readings; its embedded
+    // page carries at most 30. The client must keep that order even if the list arrives shuffled.
+    const serverOrder = [timed, ...legacy.sort((a, b) => (b.order ?? 0) - (a.order ?? 0))];
+    const firstPage = serverOrder.slice(0, 30);
+    expect(firstPage).toHaveLength(30);
+    const shuffled = [...firstPage].reverse();
+    const sorted = orderMetricPoints(shuffled);
+    expect(sorted[0]?.id).toBe("timed-latest");
+    expect(latestMetricPoint(shuffled)?.id).toBe("timed-latest");
   });
 
   it("keeps a real zero reading instead of dropping it", () => {
@@ -105,9 +126,15 @@ describe("progress notes", () => {
     expect(merged.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
   });
 
-  it("marks an empty initial note page exhausted so no load-more request appears", () => {
-    expect(initialNoteState(undefined).exhausted).toBe(true);
-    expect(initialNoteState([note({ id: "n1", text: "1" })]).exhausted).toBe(false);
+  it("treats an embedded page without next_cursor as exhausted", () => {
+    expect(notePageState(undefined).exhausted).toBe(true);
+    expect(notePageState({ items: [note({ id: "n1", text: "1" })] }).exhausted).toBe(true);
+    expect(notePageState({ items: [note({ id: "n1", text: "1" })], next_cursor: "cur-1" }).cursor).toBe(
+      "cur-1",
+    );
+    expect(
+      pointPageState({ items: [], next_cursor: "cur-p" }).exhausted,
+    ).toBe(false);
   });
 });
 

@@ -20,8 +20,8 @@ Create or update a direction's lightweight OKR by stable key-result id. The firs
         "properties": {
           "id": {"type": "string"},
           "title": {"type": "string"},
-          "scale": {"type": "string"},
-          "status": {"type": "string", "enum": ["met", "partial", "not_met", "paused"]},
+          "scale": {"type": ["string", "null"]},
+          "status": {"type": ["string", "null"], "enum": ["met", "partial", "not_met", "paused", null]},
           "criteria": {"type": "array", "items": {"type": "string"}},
           "linked_task_ids": {"type": "array", "items": {"type": "string"}}
         }

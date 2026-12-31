@@ -2,7 +2,7 @@
 // The server owns every business rule; this module only orders imported/read points for the chart, merges
 // paginated lists and formats values for display. It never derives status, scores or progress.
 import { formatDate, formatNumber } from "../../../i18n";
-import type { OkrMetricPoint, OkrProgressNote } from "../api";
+import type { OkrMetricPoint, OkrPage, OkrProgressNote } from "../api";
 
 /** Formats a numeric metric value with its unit. */
 export function formatOkrValue(value: number | null | undefined, unit?: string): string {
@@ -50,41 +50,32 @@ function compareId(a: { id: string }, b: { id: string }): number {
 }
 
 /**
- * Orders readings chronologically for the trend line even when the server list arrives newest-first or in legacy
- * mainline order. Timed points come first (ascending by time); order-only legacy points follow, ascending by
- * order. Unknown placements keep a stable id tie-break.
+ * Canonical reading order, matching the server scan (SortKey descending): timed points come first, newest
+ * time first; order-only legacy readings follow by descending order; readings with neither time nor order
+ * come last. The chart order and the "latest value" pick use this same rule.
  */
-export function orderMetricPoints(points: readonly OkrMetricPoint[]): OkrMetricPoint[] {
-  return [...points].sort((a, b) => {
-    const ta = parseTime(a.at);
-    const tb = parseTime(b.at);
-    if (ta !== null && tb !== null) return ta - tb || compareId(a, b);
-    if (ta === null && tb === null) {
-      const oa = a.order ?? Number.POSITIVE_INFINITY;
-      const ob = b.order ?? Number.POSITIVE_INFINITY;
-      return oa - ob || compareId(a, b);
-    }
-    return ta !== null ? -1 : 1;
-  });
-}
-
-/** Descending order used to pick the latest reading; order-only points sort by order descending. */
-export function comparePointsDesc(a: OkrMetricPoint, b: OkrMetricPoint): number {
+export function compareMetricPoints(a: OkrMetricPoint, b: OkrMetricPoint): number {
   const ta = parseTime(a.at);
   const tb = parseTime(b.at);
   if (ta !== null && tb !== null) return tb - ta || compareId(a, b);
-  if (ta === null && tb === null) {
-    const oa = a.order ?? Number.NEGATIVE_INFINITY;
-    const ob = b.order ?? Number.NEGATIVE_INFINITY;
-    return ob - oa || compareId(a, b);
-  }
-  return ta !== null ? -1 : 1;
+  if (ta !== null) return -1;
+  if (tb !== null) return 1;
+  const oa = a.order;
+  const ob = b.order;
+  if (oa != null && ob != null) return ob - oa || compareId(a, b);
+  if (oa != null) return -1;
+  if (ob != null) return 1;
+  return compareId(a, b);
 }
 
-/** Latest reading for a metric; null when there are no points. Zero is a real value. */
+export function orderMetricPoints(points: readonly OkrMetricPoint[]): OkrMetricPoint[] {
+  return [...points].sort(compareMetricPoints);
+}
+
+/** Latest reading under the canonical order; null when there are no points. Zero is a real value. */
 export function latestMetricPoint(points: readonly OkrMetricPoint[]): OkrMetricPoint | null {
   if (points.length === 0) return null;
-  return [...points].sort(comparePointsDesc)[0] ?? null;
+  return orderMetricPoints(points)[0] ?? null;
 }
 
 /**
@@ -162,12 +153,24 @@ export interface OkrPointPageState {
   exhausted: boolean;
 }
 
-export function initialNoteState(notes: readonly OkrProgressNote[] | undefined): OkrNotePageState {
-  const items = sortProgressNotes(Array.isArray(notes) ? notes : []);
-  return { items, loading: false, exhausted: items.length === 0 };
+export function notePageState(page?: OkrPage<OkrProgressNote>): OkrNotePageState {
+  const items = sortProgressNotes(page?.items ?? []);
+  const cursor = page?.next_cursor;
+  return {
+    items,
+    ...(cursor ? { cursor } : {}),
+    loading: false,
+    exhausted: !cursor,
+  };
 }
 
-export function initialPointState(points: readonly OkrMetricPoint[] | undefined): OkrPointPageState {
-  const items = Array.isArray(points) ? [...points] : [];
-  return { items, loading: false, exhausted: items.length === 0 };
+export function pointPageState(page?: OkrPage<OkrMetricPoint>): OkrPointPageState {
+  const items = Array.isArray(page?.items) ? [...page.items] : [];
+  const cursor = page?.next_cursor;
+  return {
+    items,
+    ...(cursor ? { cursor } : {}),
+    loading: false,
+    exhausted: !cursor,
+  };
 }

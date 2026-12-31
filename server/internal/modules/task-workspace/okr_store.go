@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -38,6 +39,17 @@ type okrStore struct {
 	directions okrDirectionReader
 	lead       modapi.WorkspaceLeadAuthority
 	now        func() time.Time
+
+	// importMu guards the per-direction first-import single flight.
+	importMu      sync.Mutex
+	importFlights map[string]*importFlight
+}
+
+// importFlight is the shared result of one in-process first import for a direction.
+type importFlight struct {
+	done    chan struct{}
+	receipt *legacyImport
+	err     error
 }
 
 // okrDirectionReader is the narrow existence/tenure boundary supplied by the selected manager. A missing port means

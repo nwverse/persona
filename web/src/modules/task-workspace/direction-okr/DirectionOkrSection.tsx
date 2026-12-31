@@ -18,9 +18,9 @@ import { OkrKeyResultList } from "./OkrKeyResultList";
 import { OkrMetricCard } from "./OkrMetricCard";
 import { OkrMetricsTable } from "./OkrMetricsTable";
 import {
-  initialNoteState,
-  initialPointState,
   mergeItemsById,
+  notePageState,
+  pointPageState,
   sortProgressNotes,
   type OkrNotePageState,
   type OkrPointPageState,
@@ -93,12 +93,12 @@ function DirectionOkrSectionInner({
         setSnapshot(data);
         const nextNotes: Record<string, OkrNotePageState> = {};
         for (const kr of data.okr?.key_results ?? []) {
-          nextNotes[kr.id] = initialNoteState(data.notes[kr.id]);
+          nextNotes[kr.id] = notePageState(data.notes[kr.id]);
         }
         setNotesByKr(nextNotes);
         const nextPoints: Record<string, OkrPointPageState> = {};
         for (const metric of data.metrics?.metrics ?? []) {
-          nextPoints[metric.id] = initialPointState(data.points[metric.id]);
+          nextPoints[metric.id] = pointPageState(data.points[metric.id]);
         }
         setPointsByMetric(nextPoints);
         setLoading(false);
@@ -127,7 +127,7 @@ function DirectionOkrSectionInner({
       pageAbortsRef.current.set(`n:${krId}`, ac);
       setNotesByKr((prev) => ({
         ...prev,
-        [krId]: { ...(prev[krId] ?? initialNoteState([])), loading: true },
+        [krId]: { ...(prev[krId] ?? notePageState()), loading: true },
       }));
       try {
         const page = await fetchOkrNotesPage(directionId, krId, {
@@ -138,7 +138,7 @@ function DirectionOkrSectionInner({
         });
         if (ac.signal.aborted || !aliveRef.current) return;
         setNotesByKr((prev) => {
-          const old = prev[krId] ?? initialNoteState([]);
+          const old = prev[krId] ?? notePageState();
           const items = sortProgressNotes(mergeItemsById(old.items, page.items));
           return {
             ...prev,
@@ -154,7 +154,7 @@ function DirectionOkrSectionInner({
         if (ac.signal.aborted || !aliveRef.current) return;
         setNotesByKr((prev) => ({
           ...prev,
-          [krId]: { ...(prev[krId] ?? initialNoteState([])), loading: false },
+          [krId]: { ...(prev[krId] ?? notePageState()), loading: false },
         }));
       } finally {
         if (pageAbortsRef.current.get(`n:${krId}`) === ac) pageAbortsRef.current.delete(`n:${krId}`);
@@ -171,7 +171,7 @@ function DirectionOkrSectionInner({
       pageAbortsRef.current.set(`p:${metricId}`, ac);
       setPointsByMetric((prev) => ({
         ...prev,
-        [metricId]: { ...(prev[metricId] ?? initialPointState([])), loading: true },
+        [metricId]: { ...(prev[metricId] ?? pointPageState()), loading: true },
       }));
       try {
         const page = await fetchMetricPointsPage(directionId, metricId, {
@@ -182,7 +182,7 @@ function DirectionOkrSectionInner({
         });
         if (ac.signal.aborted || !aliveRef.current) return;
         setPointsByMetric((prev) => {
-          const old = prev[metricId] ?? initialPointState([]);
+          const old = prev[metricId] ?? pointPageState();
           const items = mergeItemsById(old.items, page.items);
           return {
             ...prev,
@@ -198,7 +198,7 @@ function DirectionOkrSectionInner({
         if (ac.signal.aborted || !aliveRef.current) return;
         setPointsByMetric((prev) => ({
           ...prev,
-          [metricId]: { ...(prev[metricId] ?? initialPointState([])), loading: false },
+          [metricId]: { ...(prev[metricId] ?? pointPageState()), loading: false },
         }));
       } finally {
         if (pageAbortsRef.current.get(`p:${metricId}`) === ac) pageAbortsRef.current.delete(`p:${metricId}`);
@@ -238,14 +238,13 @@ function DirectionOkrSectionInner({
   const okr = snapshot.okr;
   const okrOn = okr?.enabled === true;
   const metrics = snapshot.metrics?.enabled === true ? snapshot.metrics : null;
-  const metricCards = metrics
-    ? metrics.metrics.filter((metric) => (pointsByMetric[metric.id]?.items.length ?? 0) > 0)
-    : [];
   const table =
     metrics?.table && (metrics.table.columns.length > 0 || metrics.table.rows.length > 0)
       ? metrics.table
       : null;
-  const showMetrics = Boolean(metrics && metrics.metrics.length > 0 && (metricCards.length > 0 || table));
+  // The independent board appears whenever a metric definition exists or a manual table is present; readings
+  // are optional, and a metric without points renders its quiet empty state.
+  const showMetrics = Boolean(metrics && (metrics.metrics.length > 0 || table));
   const legacyBanner =
     snapshot.legacy_changed && !legacyDismissed ? (
       <div
@@ -398,7 +397,7 @@ function DirectionOkrSectionInner({
             </h3>
             <p className="text-submeta text-ink-3">{t("task-workspace.okr_metrics_independent_note")}</p>
           </div>
-          {metricCards.map((metric) => (
+          {metrics.metrics.map((metric) => (
             <OkrMetricCard
               key={metric.id}
               metric={metric}

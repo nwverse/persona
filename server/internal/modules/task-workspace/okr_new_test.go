@@ -113,8 +113,12 @@ func TestNotePagination513(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := full.(okrGetResponse)
-	if len(resp.Notes["kr1"]) != 3 {
-		t.Fatalf("embedded notes = %d, want 3", len(resp.Notes["kr1"]))
+	embedded := resp.Notes["kr1"]
+	if len(embedded.Items) != 3 {
+		t.Fatalf("embedded notes = %d, want 3", len(embedded.Items))
+	}
+	if embedded.NextCursor == "" {
+		t.Fatal("embedded notes page must expose next_cursor when more exist")
 	}
 
 	// Paginated scan collects all 513 with no duplicates and newest-first order.
@@ -254,6 +258,51 @@ func TestConcurrentFirstImport(t *testing.T) {
 	if err != nil || main == nil {
 		t.Fatalf("main record missing: %v", err)
 	}
+	if got := records.commitCount(); got != 1 {
+		t.Fatalf("same-direction first import committed %d batches, want exactly 1", got)
+	}
+}
+
+func TestImportBudgetStopsAtBatchLimit(t *testing.T) {
+	budget := &importBudget{}
+	if err := budget.charge(importMaxOps, 1); err != nil {
+		t.Fatal(err)
+	}
+	err := budget.charge(1, 0)
+	if err == nil || !strings.Contains(err.Error(), okrCodeTooLarge) {
+		t.Fatalf("op limit err = %v", err)
+	}
+	budget2 := &importBudget{}
+	if err := budget2.charge(0, importMaxBytes+1); err == nil {
+		t.Fatal("byte budget must stop")
+	}
+}
+
+func TestLegacyChangedDoesNotDecodeCorruptSnapshot(t *testing.T) {
+	records, store, _, _ := newTestStore(t)
+	seedEligibleLegacy(t, records, "dir-legacy", "tenure-legacy", "cycle-legacy")
+	if _, err := store.ensureLegacyImport(t.Context(), "dir-legacy"); err != nil {
+		t.Fatal(err)
+	}
+	// Corrupt the selected snapshot bytes after import; change detection hashes raw bytes and
+	// must not decode-block the new read path.
+	key := okrCycleKey("dir-legacy", "tenure-legacy", "cycle-legacy")
+	records.mu.Lock()
+	rec := records.collections[okrStateCollection][key]
+	rec.Data = []byte("{not-json")
+	records.collections[okrStateCollection][key] = rec
+	records.mu.Unlock()
+	receipt, err := store.readReceipt(t.Context(), "dir-legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := store.computeLegacyDigest(t.Context(), "dir-legacy", "tenure-legacy", "cycle-legacy")
+	if err != nil {
+		t.Fatalf("digest recompute must tolerate corrupt raw snapshot: %v", err)
+	}
+	if digest == receipt.SourceDigest {
+		t.Fatal("corrupt snapshot bytes should change the raw digest")
+	}
 }
 
 func TestOtherDirectionChangeDoesNotFlagLegacyChanged(t *testing.T) {
@@ -334,13 +383,13 @@ func TestMetricZeroValueAndOutOfOrderReadings(t *testing.T) {
 	older := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	newer := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
 	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-old", Value: 5, At: &older,
+		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-old", Value: okrFloatPtr(5), At: &older,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Zero is a real value and must be retained.
 	if _, err := store.recordPoint(t.Context(), metricRecordInput{
-		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-zero", Value: 0, At: &newer,
+		DirectionID: "dir-legacy", MetricID: "m1", ID: "p-zero", Value: okrFloatPtr(0), At: &newer,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -359,7 +408,7 @@ func TestMetricZeroValueAndOutOfOrderReadings(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp := full.(okrGetResponse)
-	if resp.Metrics == nil || !resp.Metrics.Enabled || len(resp.Points["m1"]) != 2 {
+	if resp.Metrics == nil || !resp.Metrics.Enabled || len(resp.Points["m1"].Items) != 2 {
 		t.Fatalf("metrics response: %+v", resp)
 	}
 }

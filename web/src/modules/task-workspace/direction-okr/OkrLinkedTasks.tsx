@@ -1,20 +1,23 @@
-// Live linked tasks for a key result. Only task ids are stored in OKR data; titles, status and the jump target
-// are resolved from the shared task cache and the workspace title hydration hook. A task that is deleted or
-// inaccessible resolves to a non-interactive short-id placeholder and never leaks a title or detail.
+// Live linked tasks for a key result. OKR data stores only task ids; titles/status/navigation come exclusively
+// from (a) the current workspace scope's taskById prop, or (b) a successful live detail read for this mount.
+// Historical detail/list caches are deliberately never read: a task removed from the current scope, deleted or
+// unauthorized resolves to a non-interactive short-id placeholder and must not reveal an old cached title.
+import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
 import {
-  getCachedTaskDetail,
+  readTaskDetail,
   taskStatusLabel,
   taskWaitWords,
+  type TaskDetailRow,
   type TaskSummary,
 } from "../../../features/tasks";
-import { useTaskTitleHydration } from "../useTaskTitleHydration";
 import { shortTaskId } from "./okr-model";
 
 export interface OkrLinkedTasksProps {
   taskIds: readonly string[];
   manager?: string;
   owner: string;
+  /** Current visible-task map from the workspace canvas; the only prop-side title source. */
   knownTasks?: ReadonlyMap<string, TaskSummary>;
   onSelectTask?: (id: string, manager?: string) => void;
 }
@@ -26,14 +29,57 @@ export function OkrLinkedTasks({
   knownTasks,
   onSelectTask,
 }: OkrLinkedTasksProps) {
-  const { hydratedById, resolveTaskTitle } = useTaskTitleHydration({
-    taskIds,
-    manager,
-    owner,
-    knownTasks,
-  });
+  const [liveById, setLiveById] = useState<Record<string, TaskDetailRow>>({});
+  const settledRef = useRef<Set<string>>(new Set());
+  const inFlightRef = useRef<Map<string, AbortController>>(new Map());
 
-  if (taskIds.length === 0) {
+  const uniqueIds = useMemo(() => {
+    const uniq: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of taskIds) {
+      const id = raw.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      uniq.push(id);
+    }
+    return uniq;
+  }, [taskIds]);
+  const idsKey = uniqueIds.join("\u0001");
+
+  useEffect(() => {
+    return () => {
+      for (const ac of inFlightRef.current.values()) ac.abort();
+      inFlightRef.current.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    const ids = idsKey ? idsKey.split("\u0001") : [];
+    for (const id of ids) {
+      // The current scope map is authoritative; no detail read is needed while it carries a title.
+      if (knownTasks?.get(id)?.title?.trim()) continue;
+      if (settledRef.current.has(id) || inFlightRef.current.has(id)) continue;
+
+      const ac = new AbortController();
+      inFlightRef.current.set(id, ac);
+      readTaskDetail(id, { manager, owner, signal: ac.signal })
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          settledRef.current.add(id);
+          setLiveById((prev) => ({ ...prev, [id]: res.task }));
+        })
+        .catch(() => {
+          // Deterministic rejection (deleted/forbidden/unknown): settle without a title so the placeholder stays.
+          if (ac.signal.aborted) return;
+          settledRef.current.add(id);
+        })
+        .finally(() => {
+          if (inFlightRef.current.get(id) === ac) inFlightRef.current.delete(id);
+        });
+    }
+  }, [idsKey, manager, owner, knownTasks]);
+
+  if (uniqueIds.length === 0) {
     return (
       <p className="text-submeta text-ink-3" data-testid="tw-okr-kr-tasks-empty">
         {t("task-workspace.okr_kr_tasks_empty")}
@@ -43,15 +89,13 @@ export function OkrLinkedTasks({
 
   return (
     <ul className="flex min-w-0 flex-col gap-1" data-testid="tw-okr-kr-tasks-list">
-      {taskIds.map((id) => {
-        const title = resolveTaskTitle(id, "");
-        const summary = knownTasks?.get(id);
-        const cached = getCachedTaskDetail(manager, id)?.detail.task;
-        const task = summary ?? cached;
-        const taskManager = summary?.manager || cached?.manager || manager;
+      {uniqueIds.map((id) => {
+        const known = knownTasks?.get(id);
+        const live = liveById[id];
+        const title = known?.title?.trim() || live?.title?.trim() || "";
 
         // Unknown, deleted or forbidden: the placeholder reveals only the short id and cannot be opened.
-        if (!title.trim()) {
+        if (!title) {
           return (
             <li key={id} className="flex min-w-0 items-center gap-2">
               <span
@@ -65,8 +109,10 @@ export function OkrLinkedTasks({
           );
         }
 
+        const task = known ?? live;
+        const taskManager = known?.manager || live?.manager || manager;
         const waitWords = task ? taskWaitWords(task.wait) : "";
-        const status = waitWords || (task ? taskStatusLabel(task) : hydratedById[id]?.waitReason || "");
+        const status = waitWords || (task ? taskStatusLabel(task) : "");
 
         const body = (
           <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-left">

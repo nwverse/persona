@@ -228,8 +228,10 @@ func metricPointKey(direction, metric, point string) string {
 }
 
 func metricPointSortKey(direction, metric string, at *time.Time, order *uint64, point string) []byte {
+	// The lowercase t/ prefix sorts above the legacy m/ mainline-order prefix in descending
+	// scans (ASCII 't' > 'm'), so a timed reading always ranks before an order-only reading.
 	if at != nil && !at.IsZero() {
-		return []byte("p/" + okrIDHash(direction) + "/" + okrIDHash(metric) + "/" + okrTimeKey(*at) + "/" + okrIDHash(point))
+		return []byte("p/" + okrIDHash(direction) + "/" + okrIDHash(metric) + "/t/" + okrTimeKey(*at) + "/" + okrIDHash(point))
 	}
 	var ord uint64
 	if order != nil {
