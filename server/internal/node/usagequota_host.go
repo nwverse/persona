@@ -49,16 +49,17 @@ func (n *Node) quotaSources() orchestrator.Sources {
 		n.beginUsageCodexScan,     // beginCodexScan
 		nil,                       // codexHomeReadable (homes are filtered by codexHomes)
 		n.usageClaudeDirs,         // claudeDirs
-		n.usageClaudeProcessDirs,  // claudeProcessDirs
-		n.claudeConfigPathForDir,  // claudeConfigPath
-		n.claudeStreamLocalPlan,   // claudeStreamPlan
-		n.usageAgyLaunchers,       // usageLaunchers
-		n.cachedLaunchers,         // cachedLaunchers
+		func() []string { return n.claudeDirsOwner().DisposableDirs() },   // claudeDisposableDirs
+		func() []string { return n.claudeDirsOwner().PIDDirs() },          // claudeProcessDirs
+		n.claudeConfigPathForDir,                                          // claudeConfigPath
+		n.claudeStreamLocalPlan,                                           // claudeStreamPlan
+		n.usageAgyLaunchers,                                               // usageLaunchers
+		n.cachedLaunchers,                                                 // cachedLaunchers
 		func() []proto.Launcher { return n.withAgyProfileLaunchers(nil) }, // profileLaunchers
-		n.runtimeLaunchers, // runtimeLaunchers
-		func() *agentexec.Registry { return n.driverRegistry }, // driverRegistry
-		n.cursorActiveSince, // cursorActiveSince
-		n.usageDirReadable,  // dirReadable
+		n.runtimeLaunchers,                                                // runtimeLaunchers
+		func() *agentexec.Registry { return n.driverRegistry },            // driverRegistry
+		n.cursorActiveSince,                                               // cursorActiveSince
+		n.usageDirReadable,                                                // dirReadable
 		func(id string) (map[string]string, error) { return enabledAgyProfileEnv(n.home, id) }, // profileEnv
 		n.builtinAgyExecutable, // builtinAgyPath
 		n.trackAgyProfileCall,  // trackProfileCall
@@ -203,10 +204,6 @@ func (n *Node) usageClaudeDirs() []string {
 		}
 	}
 	return out
-}
-
-func (n *Node) usageClaudeProcessDirs() []string {
-	return n.claudeDirsOwner().PIDDirs()
 }
 
 // claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory when enriching a

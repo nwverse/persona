@@ -8835,6 +8835,10 @@ export interface ConnectorKBEvidence {
 export interface ConnectorDocTitleParams {
   contribution: string;
   url: string;
+  /**
+   * Optional account binding resolved from the stored item's independent sources; omitted for accountless connectors.
+   */
+  account?: string;
 }
 
 /**
@@ -9148,12 +9152,37 @@ export interface ConnectorItemsPutParams {
 /**
  * connector.items.put's durable acknowledgment: counts of the single ingestion core for this batch. written is newly
  * stored, updated is an existing item changed and rewritten, skipped is an item not written (idempotent unchanged, a
- * selection or ownership gate, a stale revision or an expired document).
+ * selection or ownership gate, a stale revision, an expired document or a permanent source conflict). conflicts and
+ * rejected contain the same per-entry permanent refusals; both are omitted when there are none. Valid entries in the
+ * batch still commit.
  */
 export interface ConnectorItemsPut {
   written: number;
   updated: number;
   skipped: number;
+  /** Permanent per-entry source or account conflicts, in request batch order. */
+  conflicts?: ConnectorItemConflict[];
+  /** The same rejected entries as conflicts, for connectors that read either field name. */
+  rejected?: ConnectorItemConflict[];
+}
+
+/**
+ * One connector.items.put entry refused before any source, alias, signal or body merge.
+ */
+export interface ConnectorItemConflict {
+  /** Zero-based index in the request items array. */
+  index: number;
+  /** The incoming canonical key, or the item id when it has no canonical key. */
+  key: string;
+  /**
+   * source_conflict for a cross-channel target, or account_conflict for an account mismatch or an attempted claim of
+   * an unscoped legacy shell.
+   */
+  code: string;
+  /** cross_source_denied, account_mismatch or self_origin_cannot_claim_unscoped_shell. */
+  reason: string;
+  /** Always true; the same entry must not be retried unchanged. */
+  permanent: boolean;
 }
 
 /**
@@ -12165,8 +12194,23 @@ export const ASSISTANT_MESSAGE_VIAS = ["voice"] as const;
 export type AssistantMessageOrigin = "human_direct" | "channel_human" | "channel_bot" | "assistant_event" | "alert" | "a2a_relay" | "system_snapshot" | "cron" | (string & {});
 export const ASSISTANT_MESSAGE_ORIGINS = ["human_direct", "channel_human", "channel_bot", "assistant_event", "alert", "a2a_relay", "system_snapshot", "cron"] as const;
 
-export type AssistantMessageSenderKind = "human" | "bot" | "agent" | "system" | (string & {});
-export const ASSISTANT_MESSAGE_SENDER_KINDS = ["human", "bot", "agent", "system"] as const;
+export type AssistantMessageSenderKind = "human" | "bot" | "agent" | "system";
+export const ASSISTANT_MESSAGE_SENDER_KINDS: readonly AssistantMessageSenderKind[] = ["human", "bot", "agent", "system"];
+
+/** A AssistantMessageSenderKind this app does not know, kept as it came. */
+export interface UnknownAssistantMessageSenderKind {
+  unknown: string;
+}
+
+/** A raw AssistantMessageSenderKind: one this app knows, or UnknownAssistantMessageSenderKind with the raw value. */
+export function parseAssistantMessageSenderKind(raw: string): AssistantMessageSenderKind | UnknownAssistantMessageSenderKind {
+  const known = ASSISTANT_MESSAGE_SENDER_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantMessageSenderKind = { unknown: raw };
+  return unknown;
+}
 
 export type AssistantPastedKind = "code" | "quote" | "log" | "forward" | (string & {});
 export const ASSISTANT_PASTED_KINDS = ["code", "quote", "log", "forward"] as const;

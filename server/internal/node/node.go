@@ -1601,11 +1601,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				source = &proto.MessageSource{Kind: proto.InjectedTaskNotice}
 			}
 		}
-		input := idleCompactionInput{
-			At: time.Now(), Policy: p.IdleCompaction, Source: source,
-		}
-		ctx = context.WithValue(ctx, idleCompactionInputKey{}, input)
-		n.state.NoteIdleCompactionInput(p.SessionID, input.At, input.Policy, input.Source == nil)
+		ctx = nodeassistant.WithIdleReceipt(ctx, n.state, p.SessionID, p.IdleCompaction, source)
 	}
 	if method == proto.MethodSessionContextDetail {
 		return n.sessionContextDetail(ctx, p.SessionID)
@@ -2314,7 +2310,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
-		var h Handoff
+		var h sessionassistant.Handoff
 		var err error
 		if !p.ReferenceOnly {
 			h, err = n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
@@ -3418,7 +3414,7 @@ func (n *Node) capabilities() []string {
 	if n.announcesHotUpdate() {
 		capabilities = append(capabilities, nodeproto.SessionHost)
 	}
-	return capabilities
+	return nodeproto.WithOptionalCapability(capabilities, os.Getenv("PERSONA_SKYDIVE") == "1", nodeproto.PersonaSkydiveV1)
 }
 
 func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.NodeInfo {

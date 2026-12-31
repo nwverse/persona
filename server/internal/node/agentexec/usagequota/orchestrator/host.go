@@ -19,10 +19,12 @@ type Sources struct {
 	beginCodexScan    func() CodexScan
 	codexHomeReadable func(home string) bool
 
-	claudeDirs        func() []string
-	claudeProcessDirs func() []string
-	claudeConfigPath  func(dir string) string
-	claudeStreamPlan  func(launcher, configDir string) ClaudeLocalPlan
+	claudeDirs func() []string
+	// claudeDisposableDirs are the real paths of claudeDirs entries not worth a probe process.
+	claudeDisposableDirs func() []string
+	claudeProcessDirs    func() []string
+	claudeConfigPath     func(dir string) string
+	claudeStreamPlan     func(launcher, configDir string) ClaudeLocalPlan
 
 	usageLaunchers   func(ctx context.Context) (launchers []proto.Launcher, scripts map[string]string)
 	cachedLaunchers  func() []proto.Launcher
@@ -51,6 +53,7 @@ func NewSources(
 	beginCodexScan func() CodexScan,
 	codexHomeReadable func(home string) bool,
 	claudeDirs func() []string,
+	claudeDisposableDirs func() []string,
 	claudeProcessDirs func() []string,
 	claudeConfigPath func(dir string) string,
 	claudeStreamPlan func(launcher, configDir string) ClaudeLocalPlan,
@@ -71,7 +74,7 @@ func NewSources(
 ) Sources {
 	return Sources{
 		codexHomes: codexHomes, beginCodexScan: beginCodexScan, codexHomeReadable: codexHomeReadable,
-		claudeDirs: claudeDirs, claudeProcessDirs: claudeProcessDirs, claudeConfigPath: claudeConfigPath,
+		claudeDirs: claudeDirs, claudeDisposableDirs: claudeDisposableDirs, claudeProcessDirs: claudeProcessDirs, claudeConfigPath: claudeConfigPath,
 		claudeStreamPlan: claudeStreamPlan, usageLaunchers: usageLaunchers, cachedLaunchers: cachedLaunchers,
 		profileLaunchers: profileLaunchers, runtimeLaunchers: runtimeLaunchers, driverRegistry: driverRegistry,
 		cursorActiveSince: cursorActiveSince, dirReadable: dirReadable, profileEnv: profileEnv,

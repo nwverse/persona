@@ -277,7 +277,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, err
 		}
-		return DocTitleResult{Title: is.ItemSource().DocTitle(ctx, p.URL)}, nil
+		return DocTitleResult{Title: kbwire.DocTitle(ctx, is.ItemSource(), p.URL, p.Account)}, nil
 	case MArchiveMedia:
 		am, ok := c.(connector.ArchiveMedia)
 		if _, archive := connector.As[connector.Archive](c); !ok || !archive {
