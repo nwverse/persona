@@ -409,8 +409,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	listing.Place(out, n.home, physicalRoot)    // and in their projects (#8521)
 	n.joinFolderSpaces(out, agents)             // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
-		n.noteCheckpointEnds(out)
+		n.checkpoints.NoteEnds(checkpointPort{n: n}, n.logf, out)
 	}
+	n.saveLiveCodexPaneRows(out, agents, pass)
 	n.attachSessionRoutes(out, agents)
 	if probe := n.foregroundStall.Observe(out, now, func(s *proto.Session) bool {
 		return foregroundStallHostExcluded(s) ||
@@ -770,7 +771,9 @@ func (n *Node) pollAgents(ctx context.Context) {
 		if revs := n.publishGen(list, gen, n.sessionListIncompleteWithWriters(pass, true, decision.incomplete)); len(revs) > 0 {
 			n.ports.Kick() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
-		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
+		if n.peer != nil {
+			n.ownerLines.Feed(n.peer, list, ownerLinePoll{n, pass}) // the lines the Agents' transcripts gained, for the manager alone
+		}
 	}
 }
 

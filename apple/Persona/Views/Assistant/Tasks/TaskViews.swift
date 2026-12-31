@@ -227,7 +227,8 @@ enum TaskPlace {
 
     /// Starts `plan` with its checked permissions, with the rows the owner confirmed and `also` (one confirmed just now).
     @discardableResult
-    func startChecked(_ plan: TaskPlan, also: [Int] = [], store: TasksStore = .shared) -> Task<Void, Never>? {
+    func startChecked(_ plan: TaskPlan, also: [Int] = [], store: TasksStore = .shared,
+                      api: APIClient? = nil) -> Task<Void, Never>? {
         let overlap = resolution(for: plan, runtimeConflicts: store.planOverlapConflicts[plan.id] ?? [])
         let key = makePreviewKey(for: plan, edits: sentEdits(for: plan), resolution: overlap)
         guard overlap.startCount > 0, let preview, previewKey == key else { return nil }
@@ -244,7 +245,8 @@ enum TaskPlace {
                                            scheduleGrant: grantsSchedule(plan), permissions: preview.permissions,
                                            startReadyOnly: blocked > 0, confirmUnverified: confirm,
                                            skipIndices: overlap.skipIndices,
-                                           allowOverlapIndices: overlap.allowOverlapIndices)
+                                           allowOverlapIndices: overlap.allowOverlapIndices,
+                                           api: api)
             if result == .permissionChanged {
                 previewFailedChanged()
             } else if result == .overlap {
@@ -259,7 +261,7 @@ enum TaskPlace {
     /// reduced back to the sparse wire edits expected by the hub.
     @discardableResult
     func startDirect(_ plan: TaskPlan, requestEdits: [PlanTask]? = nil, forceSingleOverlap: Bool = false,
-                     store: TasksStore = .shared) -> Task<Void, Never>? {
+                     store: TasksStore = .shared, api: APIClient? = nil) -> Task<Void, Never>? {
         let runtime = store.planOverlapConflicts[plan.id] ?? []
         let overlap = resolution(for: plan, runtimeConflicts: runtime)
         var skip = overlap.skipIndices
@@ -282,7 +284,7 @@ enum TaskPlace {
         return Task {
             let result = await store.start(plan, edits: startEdits, remember: plan.rememberStart(remember),
                                            scheduleGrant: grantsSchedule(plan), skipIndices: skip,
-                                           allowOverlapIndices: allow)
+                                           allowOverlapIndices: allow, api: api)
             if result == .started || result == .autoCovered { resetAfterStart() }
             if result == .overlap {
                 overlapRefused(store: store, plan: plan)
@@ -948,7 +950,7 @@ private struct PlanConfirmedOverlapRow: View {
     var coveredBy: PlanTaskCoveredBy?
     var open: (String?, URL?) -> Void
 
-    private var target: (id: String?, url: URL?) {
+    private var target: (todoID: String?, url: URL?) {
         let coveredID = coveredBy?.todoId.rawValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let coveredURL = coveredBy?.todoUrl?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return PlanOverlapNotice.parseTarget(
@@ -978,8 +980,8 @@ private struct PlanConfirmedOverlapRow: View {
                 .font(Theme.Font.label)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 0)
-            if target.id != nil || target.url != nil {
-                Button(String(localized: "View original task [Plan Card]")) { open(target.id, target.url) }
+            if target.todoID != nil || target.url != nil {
+                Button(String(localized: "View original task [Plan Card]")) { open(target.todoID, target.url) }
                     .font(Theme.Font.labelStrong)
                     .foregroundStyle(Theme.accent)
                     .buttonStyle(.plain)
@@ -999,7 +1001,7 @@ private struct PlanSuspectedOverlapRow: View {
     var open: (String?, URL?) -> Void
     var toggle: () -> Void
 
-    private var target: (id: String?, url: URL?) {
+    private var target: (todoID: String?, url: URL?) {
         PlanOverlapNotice.parseTarget(todoID: overlap.todoId?.rawValue, rawURL: overlap.todoUrl ?? "")
     }
 
@@ -1024,8 +1026,8 @@ private struct PlanSuspectedOverlapRow: View {
             }
             HStack(spacing: Theme.Space.m) {
                 Spacer(minLength: 0)
-                if target.id != nil || target.url != nil {
-                    Button(String(localized: "View original task [Plan Card]")) { open(target.id, target.url) }
+                if target.todoID != nil || target.url != nil {
+                    Button(String(localized: "View original task [Plan Card]")) { open(target.todoID, target.url) }
                         .font(Theme.Font.labelStrong)
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("plan.overlap.suspected.open.\(index)")
