@@ -3,16 +3,14 @@
 import { useSyncExternalStore } from "react";
 import type { UIConversation } from "./extension-wire";
 
-let shown: UIConversation | null = null;
+/** `manager`: whose conversation it is (none: the default's), never sent. */
+type Shown = { at: UIConversation; manager?: string };
+let shown: Shown | null = null;
 const listeners = new Set<() => void>();
 
-const same = (a: UIConversation | null, b: UIConversation | null) =>
-  a === b || (!!a && !!b && a.kind === b.kind && a.id === b.id && a.machine_id === b.machine_id);
-
 /** `null`: the conversation shown is not one an extension is told about. */
-export function setShownConversation(next: UIConversation | null) {
-  if (same(shown, next)) return;
-  shown = next;
+export function setShownConversation(at: UIConversation | null, manager?: string) {
+  shown = at && { at, manager };
   for (const listener of listeners) listener();
 }
 
@@ -22,4 +20,5 @@ const subscribe = (listener: () => void) => {
 };
 const read = () => shown;
 
+/** Whoever tells an extension of it checks `manager` first: another manager's conversation is not its to know. */
 export const useShownConversation = () => useSyncExternalStore(subscribe, read, read);
