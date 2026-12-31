@@ -6015,7 +6015,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			for _, s := range enriched {
 				appendUniqueBoundedSubjectKey(&prefixSeen, &prefixSeenN, s)
 			}
-			backingSubjects, unanimousBackingProject := backingSubjectsForLedgerFiltered(st, r.CoveredIDs, &ledgerRenderCtx, blockProjectScopes, projectScopeTags, &prefixSeen, prefixSeenN)
+			backingSubjects, unanimousBackingProject := backingSubjectsForLedgerFiltered(st, r.CoveredIDs, &ledgerRenderCtx, blockProjectScopes, legacyProjectScopeReview, projectScopeTags, &prefixSeen, prefixSeenN)
 			// When a non-global runtime/object rule has no own project scope, prevent stale
 			// non-unanimous scope:project:* markers in r.Subjects from locking it to one project.
 			if !blockProjectScopes && len(projectScopeTags) == 0 && len(r.CoveredIDs) > 0 && len(ruleSubjects) > 0 {
@@ -6082,7 +6082,7 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 //   - Otherwise (unregistered runtime/object rule with no own project scope), a scope:project:*
 //     marker is inherited only when every live backing entry unanimously carries the exact same
 //     single canonical project scope.
-func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *pageRenderCtx, blockProjectScopes bool, allowedProjectScopes []string, prefixSeen *[MaxSubjects]string, prefixSeenN int) (out []string, unanimousProject string) {
+func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *pageRenderCtx, blockProjectScopes, preserveProjectNames bool, allowedProjectScopes []string, prefixSeen *[MaxSubjects]string, prefixSeenN int) (out []string, unanimousProject string) {
 	if st == nil || len(ids) == 0 {
 		return nil, ""
 	}
@@ -6110,7 +6110,7 @@ func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *
 		}
 		seen[e.ID] = true
 		liveCount++
-		entrySubjs := subjectsWithCtxOpts(st, e, true, renderCtx, includeProjectScopes, includeProjectScopes)
+		entrySubjs := subjectsWithCtxOpts(st, e, true, renderCtx, includeProjectScopes || preserveProjectNames, includeProjectScopes || preserveProjectNames)
 		var entryProjects []string
 		for _, s := range entrySubjs {
 			if !hasProjectScopePrefix(s) {
@@ -6123,6 +6123,16 @@ func backingSubjectsForLedgerFiltered(st *store.State, ids []string, renderCtx *
 				continue
 			}
 			if blockProjectScopes {
+				if !preserveProjectNames {
+					continue
+				}
+				s = stripLedgerScopePrefixes(s)
+				if s != "" && seenSubjN < MaxSubjects {
+					out = append(out, s)
+					if prefixSeen != nil {
+						appendUniqueBoundedSubjectKey(prefixSeen, &seenSubjN, s)
+					}
+				}
 				continue
 			}
 			ps := ProjectScopeSubject(s)
