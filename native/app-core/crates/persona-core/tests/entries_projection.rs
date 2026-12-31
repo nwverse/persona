@@ -67,10 +67,18 @@ fn assert_unique(actual: &Value) {
 #[test]
 fn exact_manifest_and_complete_entries() {
     let manifest: Value = serde_json::from_str(include_str!("../../../tests/entries_manifest.json")).unwrap();
-    assert_eq!(manifest.as_object().unwrap().len(), 2);
+    assert_eq!(manifest.as_object().unwrap().len(), 3);
     let mut names = HashSet::new();
-    for (file, count) in [("cases.json", 52), ("tray/cases.json", 10)] {
-        let doc = read(file);
+    for (file, count) in [
+        ("cases.json", 52),
+        ("tray/cases.json", 10),
+        ("entries_regressions.json", 10),
+    ] {
+        let doc = if file == "entries_regressions.json" {
+            serde_json::from_str(include_str!("../../../tests/entries_regressions.json")).unwrap()
+        } else {
+            read(file)
+        };
         assert_eq!(doc["version"], 1);
         let cases = doc["cases"].as_array().unwrap();
         assert_eq!(cases.len(), count);
@@ -83,15 +91,31 @@ fn exact_manifest_and_complete_entries() {
             assert!(names.insert(name.to_owned()), "duplicate case {name}");
             let actual = result(&c["input"]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_unique(&actual);
-            let got = if file == "cases.json" {
-                actual
-            } else {
+            let got = if file == "tray/cases.json" {
                 json!({ "tray": actual["tray"] })
+            } else {
+                actual
             };
             assert_eq!(got, c["expected"], "{file}/{name}");
         }
     }
-    assert_eq!(names.len(), 62);
+    assert_eq!(names.len(), 72);
+}
+
+#[test]
+fn an_unseen_turn_changes_triage_but_does_not_close_the_task() {
+    // Go tray.bucket, web todoBucket and Apple TodoTriageLogic.bucket all choose open before Finished.
+    // Removing the receipt changes Check and close to finished_unseen, not the conversation's rows.
+    let c = case("finished_lists_the_last_day_seen_or_not");
+    let mut input = c["input"].clone();
+    let t = input["todos"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|t| t["id"] == "t-read")
+        .unwrap();
+    assert!(t.as_object_mut().unwrap().remove("seen_at").is_some());
+    assert_eq!(result(&input).unwrap(), c["expected"]);
 }
 
 #[test]
@@ -170,6 +194,9 @@ fn rejects_missing_time_wrong_types_and_ambiguous_snapshots() {
         *invalid.pointer_mut(pointer).unwrap() = wrong;
         assert!(result(&invalid).is_err(), "invalid {pointer}");
     }
+    let mut progress = input.clone();
+    progress["todos"][0]["supervision"] = json!({"progress":{"at":"invalid"}});
+    assert!(result(&progress).is_err());
     let mut injected = input.clone();
     injected["expected"] = json!({});
     assert!(result(&injected).is_err());

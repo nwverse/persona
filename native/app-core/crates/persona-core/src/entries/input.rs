@@ -232,8 +232,14 @@ pub(super) struct Supervision {
     // Old hubs sometimes sent non-dates. They mean "unknown age", never updated_at.
     pub pending_since: Option<String>,
     pub updated_at: Option<Time>,
+    pub progress: Option<Progress>,
     #[serde(default)]
     pub reviews: Vec<Review>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct Progress {
+    pub at: Option<Time>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]

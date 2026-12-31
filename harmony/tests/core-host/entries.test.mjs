@@ -6,25 +6,26 @@ import { hostEntries } from '../agent-view-core.mjs';
 import { startCore } from './host.mjs';
 
 const root = new URL('../../../spec/fixtures/entries/', import.meta.url);
-const read = file => JSON.parse(readFileSync(new URL(file, root), 'utf8'));
-const manifest = JSON.parse(readFileSync(new URL('../../../native/app-core/tests/entries_manifest.json', import.meta.url), 'utf8'));
-assert.deepEqual(Object.keys(manifest).sort(), ['cases.json', 'tray/cases.json']);
+const nativeTests = new URL('../../../native/app-core/tests/', import.meta.url);
+const read = (file, directory = root) => JSON.parse(readFileSync(new URL(file, directory), 'utf8'));
+const manifest = read('entries_manifest.json', nativeTests);
+assert.deepEqual(Object.keys(manifest).sort(), ['cases.json', 'entries_regressions.json', 'tray/cases.json']);
 const cases = [];
-for (const [file, count] of [['cases.json', 52], ['tray/cases.json', 10]]) {
-  const doc = read(file);
+for (const [file, count, directory] of [['cases.json', 52, root], ['tray/cases.json', 10, root], ['entries_regressions.json', 10, nativeTests]]) {
+  const doc = read(file, directory);
   assert.equal(doc.version, 1);
   assert.equal(doc.cases.length, count);
   assert.deepEqual(doc.cases.map(c => c.name), manifest[file], `${file}: exact ordered manifest`);
   for (const c of doc.cases) cases.push({ ...c, file });
 }
-assert.equal(new Set(cases.map(c => c.name)).size, 62);
+assert.equal(new Set(cases.map(c => c.name)).size, 72);
 
 function compare(c, value) {
-  const actual = c.file === 'cases.json' ? value : { tray: value.tray };
+  const actual = c.file === 'tray/cases.json' ? { tray: value.tray } : value;
   assert.deepEqual(actual, c.expected, `${c.file}/${c.name}: complete expected object`);
 }
 
-test('ArkTS host: 52 Assistant entries snapshots and 10 complete grouped trays', async t => {
+test('ArkTS host: 52 Assistant entries snapshots, 10 complete grouped trays and 10 boundary regressions', async t => {
   const host = startCore();
   t.after(() => host.kill());
   for (const c of cases) {

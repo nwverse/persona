@@ -15,11 +15,14 @@ import org.junit.Test
 /** Host JVM -> the real debug JNI export. No Android overlay is applied by the test: compare it too. */
 class EntriesBindingFixtureTest {
     private val root = File(System.getProperty("persona.repo.root"))
-    private fun read(file: String) = Json.parseToJsonElement(root.resolve("spec/fixtures/entries/$file").readText()).jsonObject
+    private fun read(file: String): JsonObject {
+        val dir = if (file == "entries_regressions.json") "native/app-core/tests" else "spec/fixtures/entries"
+        return Json.parseToJsonElement(root.resolve("$dir/$file").readText()).jsonObject
+    }
 
     @Test fun allRowsAndCountsThroughJni() {
         val manifest = Json.parseToJsonElement(root.resolve("native/app-core/tests/entries_manifest.json").readText()).jsonObject
-        val suites = mapOf("cases.json" to 52, "tray/cases.json" to 10)
+        val suites = mapOf("cases.json" to 52, "tray/cases.json" to 10, "entries_regressions.json" to 10)
         assertEquals(suites.keys, manifest.keys)
         val seen = mutableSetOf<String>()
         for ((file, count) in suites) {
@@ -35,7 +38,7 @@ class EntriesBindingFixtureTest {
                 assertTrue("$name: missing JNI result", raw.isNotEmpty())
                 val result = Json.parseToJsonElement(raw).jsonObject
                 val tray = result.getValue("tray").jsonObject
-                val got = if (file == "cases.json") result else JsonObject(mapOf("tray" to tray))
+                val got = if (file == "tray/cases.json") JsonObject(mapOf("tray" to tray)) else result
                 val expected = case.getValue("expected").jsonObject
                 assertEquals("$file/$name: complete object", expected, got)
                 val wrong = JsonObject(tray.getValue("running").jsonObject + ("n" to JsonPrimitive(-1)))
@@ -43,7 +46,7 @@ class EntriesBindingFixtureTest {
             }
             println("JNI entries/$file: ${cases.size}/$count complete results")
         }
-        assertEquals(62, seen.size)
+        assertEquals(72, seen.size)
     }
 
     @Test fun invalidSnapshotsReturnTheFailureString() {

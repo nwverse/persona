@@ -181,15 +181,14 @@ impl Input {
     }
 
     fn waiting_plans(&self, policy: ReviewPolicy) -> Vec<String> {
-        // Apple and web also show unscoped pending plans from other conversations in Main.
-        // A space-specific plan stays in its own conversation. Android lists local plans only.
+        // Main includes other conversations' plans except those in the reserved health space.
+        // Local plans always qualify; Android never widens the scope.
         let cross_chat = matches!(policy, ReviewPolicy::Apple) && self.conversation == self.main;
         let mut plans: Vec<_> = self
             .plans
             .values()
             .filter(|plan| {
-                (plan.conversation == self.conversation
-                    || (cross_chat && plan.space.as_ref().is_none_or(String::is_empty)))
+                (plan.conversation == self.conversation || (cross_chat && plan.space.as_deref() != Some("health")))
                     && (plan.state == "open"
                         || (plan.state == "started"
                             && plan.tasks.iter().any(|task| task.permission_deferred == Some(true))))
@@ -209,7 +208,7 @@ impl Input {
                     && item
                         .body
                         .as_ref()
-                        .is_some_and(|b| b.sent_at.is_none() && b.filed_at.is_none() && b.dismissed_at.is_none())
+                        .is_none_or(|b| b.sent_at.is_none() && b.filed_at.is_none() && b.dismissed_at.is_none())
             })
             .map(|item| format!("message:{}", item.id))
             .collect()

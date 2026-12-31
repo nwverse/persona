@@ -1822,12 +1822,16 @@ static void check_needs_you(const char *fixtures) {
 
 /* ---------- Assistant entries: all platform lists, activity, and the complete grouped web tray ---------- */
 
-static void check_entries(const char *fixtures, const char *manifest_path) {
-    static const struct { const char *file; size_t count; int tray_only; } suites[] = {
-        {"cases.json", 52, 0}, {"tray/cases.json", 10, 1},
+static void check_entries(const char *fixtures, const char *native_tests) {
+    char entries[4096];
+    snprintf(entries, sizeof(entries), "%s/entries", fixtures);
+    const struct { const char *dir; const char *file; size_t count; int tray_only; } suites[] = {
+        {entries, "cases.json", 52, 0}, {entries, "tray/cases.json", 10, 1},
+        {native_tests, "entries_regressions.json", 10, 0},
     };
     char path[4096];
-    JValue *manifest = load_json(manifest_path);
+    snprintf(path, sizeof(path), "%s/entries_manifest.json", native_tests);
+    JValue *manifest = load_json(path);
     if (jcount(manifest) != sizeof(suites) / sizeof(suites[0])) {
         fail("entries", "manifest", "missing or unexpected suite set");
         jfree(manifest);
@@ -1836,7 +1840,7 @@ static void check_entries(const char *fixtures, const char *manifest_path) {
     for (size_t f = 0; f < sizeof(suites) / sizeof(suites[0]); f++) {
         const char *file = suites[f].file;
         JValue *names = jget(manifest, file);
-        snprintf(path, sizeof(path), "%s/entries/%s", fixtures, file);
+        snprintf(path, sizeof(path), "%s/%s", suites[f].dir, file);
         JValue *doc = load_json(path);
         JValue *cases = jget(doc, "cases");
         long version = -1;
@@ -2305,7 +2309,7 @@ static void check_storage(void) {
 
 int main(int argc, char **argv) {
     if (argc != 3) {
-        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <entries manifest>\n");
+        fprintf(stderr, "usage: c_abi_smoke <spec/fixtures directory> <native tests directory>\n");
         return 2;
     }
     /* Fail closed: every fixture this client replays must exist and parse before any comparison runs. */
@@ -2349,6 +2353,6 @@ int main(int argc, char **argv) {
         fprintf(stderr, "c-abi-smoke: FAIL %d check(s)\n", failures);
         return 1;
     }
-    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
+    puts("c-abi-smoke: ok independently compiled C client; sort empty+9 held, needs_you 18, entries 52+10+10, answer 15+9, stream 21, stream_repair 80 complete objects, plain_open_fence 35 complete objects plus negative controls, turns 57 (+overlay), task_index 5+receipt, transport 20 shared-scalar refusals, viewed ordinary+fold, recents 21; malformed inputs and wrong expectations rejected");
     return 0;
 }

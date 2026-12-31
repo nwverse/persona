@@ -55,6 +55,7 @@ impl Todo {
             self.done_at,
             self.delivery.as_ref().and_then(|d| d.at),
             self.supervision.as_ref().and_then(|s| s.updated_at),
+            self.supervision.as_ref().and_then(|s| s.progress.as_ref()?.at),
             self.last_review().map(|r| r.at),
             self.ask.as_ref().and_then(|a| a.asked_at),
         ]
@@ -256,11 +257,10 @@ impl Slot<'_> {
         {
             return Place::Parked;
         }
-        if work.live || matches!(work.status, Status::Working | Status::Waiting) {
+        // A resumed turn wins over a previous acceptance. A stopped session's residual background
+        // counts do not: Go tray.triageDetail and web triage both settle the accepting review first.
+        if matches!(work.status, Status::Working | Status::Waiting) {
             return Place::Running;
-        }
-        if review == ReviewState::Parked {
-            return Place::Parked;
         }
         let concern = t.kind.as_deref() == Some("concern");
         if !concern
@@ -269,7 +269,14 @@ impl Slot<'_> {
         {
             return self.finished(r.at, now);
         }
-        // A live delivery still awaiting acceptance, or a seen but unclosed turn, is not closed work.
+        if work.live {
+            return Place::Running;
+        }
+        if review == ReviewState::Parked {
+            return Place::Parked;
+        }
+        // `finished_unseen` describes a turn or delivery, not a closed task. The tray checks the
+        // open bucket before Finished, even beyond 24 hours (todo-status-sop.md, rules 7 and 8).
         if awaiting_acceptance || (!concern && t.delivery.as_ref().is_some_and(|d| d.state == "live")) {
             return Place::Running;
         }
