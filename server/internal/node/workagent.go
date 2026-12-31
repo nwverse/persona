@@ -390,7 +390,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	}
 	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
 	n.bindPaneSeen(pane, id, time.Now)
-	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
+	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 	})

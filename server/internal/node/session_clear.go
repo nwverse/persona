@@ -269,7 +269,7 @@ func (n *Node) restartClearedSession(ctx context.Context, site clearSite, owner 
 		owner.clearOldIdentity(site, p, fresh.SessionID)
 		terminal.CarryTodo(ctx)
 		if launch, ok := site.Host().(host.Launcher); ok && mark == p.id {
-			n.markPersonaTab(ctx, launch, site.Ref(), fresh.SessionID)
+			n.reclaimer().MarkTab(ctx, launch, site.Ref(), fresh.SessionID)
 		}
 	} else {
 		n.state.ClearContext(p.before)
@@ -329,7 +329,7 @@ func (c claudeCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string
 	n := c.n
 	n.mu.Lock()
 	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
-	mark := n.personaTabLocked(n.panes.View(), site.Agent())
+	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
 }
@@ -441,7 +441,7 @@ func (c codexCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string 
 	n := c.n
 	n.mu.Lock()
 	n.panes.ClearPane(n.paneGrants(), site.Agent().PaneID, p.id)
-	mark := n.personaTabLocked(n.panes.View(), site.Agent())
+	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
 }
@@ -550,7 +550,7 @@ func (c agyCLI) releaseForClear(site clearSite, p *sessionClearLaunch) string {
 	known := append(slices.Clone(p.agyCleared), p.agyConversation, panebind.ReportedConversation(site.Agent()))
 	p.agyCleared = n.panes.ClearAgyPane(n.paneGrants(), site.Agent().PaneID, p.id, known...)
 	delete(n.agyShown, p.id)
-	mark := n.personaTabLocked(n.panes.View(), site.Agent())
+	mark := n.terminals.Owner(n.state, n.panes.View(), site.Agent())
 	n.mu.Unlock()
 	return mark
 }

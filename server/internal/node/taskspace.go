@@ -99,7 +99,7 @@ func startPlaceOf(ctx context.Context, launch host.Launcher, pane, id string) re
 		at.Task = &recordwire.StartTask{ID: ts.taskID(), Label: ts.label, Adopted: ts.adopted, Workspace: ts.current}
 	}
 	if h, ok := launch.(*orcaHost); ok {
-		at.TaskHost, at.Owner, at.Backend = host.Orca, h.claimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
+		at.TaskHost, at.Owner, at.Backend = host.Orca, h.ClaimTerminalOwner(pane, id), localws.LaunchFrom(ctx) != nil
 	}
 	at.Legs, at.SwitchedFrom = switchflow.EngineHistoryOf(ctx)
 	return record.NewStartPlace(at, clearedBy(ctx), retryStartFrom(ctx))

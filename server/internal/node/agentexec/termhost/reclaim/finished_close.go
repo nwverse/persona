@@ -1,32 +1,32 @@
-package node
+package reclaim
 
 import (
 	"context"
 	"crypto/sha256"
 	"errors"
 	"log"
-	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/localpath"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A finished Agent's terminal closes on its own after a grace period (#10111, docs/integrations/engines.md "Agents run
 // in a terminal"). Since #4754 the pane an Agent leaves keeps its shell so its last output can be read and Resume can
 // run in it; nothing closed it, and the shells piled up by the dozen. The node now closes such a pane once it has sat
-// unchanged for agentTerminalGrace, checking everything again under the session's recovery lock right before:
+// unchanged for the configured grace period, checking everything again under the session's recovery lock right before:
 //
 //   - Persona opened it for an Agent: herdr's persona_tab mark, Orca's live mark or the original Orca terminal
-//     identity saved with the session (personatab.go);
+//     identity saved with the session (marks.go);
 //   - no Agent is in it: the engine lists none there, no session the node tracks is bound to it, no failed start keeps
 //     it for a retry, and no Codex is starting or waits for its thread there;
 //   - only a shell is in front (herdr: pane.process_info), or, on Orca, Orca proves the shell at rest with nothing
@@ -43,52 +43,11 @@ import (
 // a terminal later, never sooner. Resume needs nothing new: within the grace period it runs in the kept shell
 // (inKeptTerminal, under the same recovery lock), after it in a new tab, as after the user closed the terminal.
 
-// agentTerminalGraceEnv sets the grace period: a Go duration ("30m", "2h"); "0" or "off" keeps finished Agents'
-// terminals until the user closes them, as before #10111.
-const agentTerminalGraceEnv = "PERSONA_AGENT_TERMINAL_GRACE"
-
-// agentTerminalGrace is the grace period: 0 when finished terminals are kept. A var for tests.
-var agentTerminalGrace = func() time.Duration {
-	v := strings.TrimSpace(os.Getenv(agentTerminalGraceEnv))
-	d, err := nodekit.TerminalGrace(v)
-	if err != nil {
-		log.Printf("%s=%q is not a duration: using %s", agentTerminalGraceEnv, v, d)
-	}
-	return d
-}
-
-// finishedClock is when a finished Agent's terminal was first seen at rest with the screen it still shows.
-type finishedClock struct {
-	since  time.Time
-	screen [32]byte
-}
-
 // finishedPane is a terminal that may be a finished Agent's: the pane as the last snapshot showed it.
 type finishedPane struct {
 	p  host.Agent
 	h  host.Host
 	id string // the session the mark names; "" or "agent" when the start did not know it yet
-}
-
-// agentTerminalOpened records pane as a terminal Persona opened for session id's Agent ("agent" when the start does
-// not know it yet) on an engine that keeps no marks of its own (herdr's are personaTabToken): the in-memory ownership
-// finished_close.go, keptPane and Close finished terminals need there (personaTabLocked).
-func (n *Node) agentTerminalOpened(launch host.Launcher, pane host.PaneRef, id string) {
-	if pane.ID == "" {
-		return
-	}
-	if _, marks := launch.(host.MetadataReporter); marks {
-		return
-	}
-	if id == "" {
-		id = "agent"
-	}
-	n.mu.Lock()
-	if n.agentTerms == nil {
-		n.agentTerms = map[string]string{}
-	}
-	n.agentTerms[pane.String()] = id
-	n.mu.Unlock()
 }
 
 // restingShell is a host that can say a pane holds its shell at rest and nothing else: the shell in front, no job
@@ -98,20 +57,24 @@ type restingShell interface {
 	PaneShellAtRest(ctx context.Context, pane host.PaneRef) (bool, error)
 }
 
-// closeFinishedLoop closes finished Agents' terminals after the grace period until ctx ends.
-func (n *Node) closeFinishedLoop(ctx context.Context) {
-	grace := agentTerminalGrace()
-	if grace <= 0 || n.sessionScope != nil {
+// Run closes finished Agents' terminals after the grace period until ctx ends.
+func (a Automatic) Run(ctx context.Context) {
+	n := a.flow
+	grace := a.grace
+	if grace <= 0 {
 		return
 	}
-	t := time.NewTicker(nodekit.FinishedCloseTick(grace))
+	t := time.NewTicker(finishedCloseTick(grace))
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			n.closeFinishedRound(ctx, grace, time.Now())
+			if closed := a.Round(ctx, time.Now()); len(closed) > 0 {
+				_ = n.inventory.RefreshHostInventory(ctx, false)
+				n.announce.NotifySessions()
+			}
 		}
 	}
 }
@@ -126,14 +89,16 @@ var (
 	restAtRest  = finishedRestState{"at rest"}
 )
 
-// closeFinishedRound is one look: a fresh snapshot of every host, the clocks of the terminals at rest moved on, and
+// Round is one look: a fresh snapshot of every host, the clocks of the terminals at rest moved on, and
 // the ones whose grace period is over closed. It returns the panes it closed.
-func (n *Node) closeFinishedRound(ctx context.Context, grace time.Duration, now time.Time) []string {
+func (a Automatic) Round(ctx context.Context, now time.Time) []string {
+	n := a.flow
+	grace := a.grace
 	if grace <= 0 {
 		return nil
 	}
 	start := time.Now()
-	if err := n.refreshHosts(ctx); err != nil {
+	if err := n.inventory.RefreshHostInventory(ctx, false); err != nil {
 		return nil // no engine answered: nothing is closed this round
 	}
 	herdrMarks := n.reconcileHerdrTabMarks(ctx)
@@ -143,74 +108,70 @@ func (n *Node) closeFinishedRound(ctx context.Context, grace time.Duration, now 
 		seen[c.p.PaneID] = true
 		screen, state := n.finishedAtRest(ctx, c)
 		n.mu.Lock()
-		if n.finishedSince == nil {
-			n.finishedSince = map[string]finishedClock{}
+		if n.book.finishedSince == nil {
+			n.book.finishedSince = map[string]finishedClock{}
 		}
-		clock, had := n.finishedSince[c.p.PaneID]
+		clock, had := n.book.finishedSince[c.p.PaneID]
 		switch state {
 		case restBusy:
-			delete(n.finishedSince, c.p.PaneID)
+			delete(n.book.finishedSince, c.p.PaneID)
 		case restUnknown:
 			// Transient error: keep any existing clock intact; never close without a clean read.
 		case restAtRest:
 			if !had || clock.screen != screen {
-				n.finishedSince[c.p.PaneID] = finishedClock{since: now, screen: screen}
+				n.book.finishedSince[c.p.PaneID] = finishedClock{since: now, screen: screen}
 			}
 		}
 		n.mu.Unlock()
 		idle := now.Sub(clock.since)
 		minimum := grace
-		if c.h.Kind() == host.Herdr && n.peer != nil && strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) == "" {
+		if c.h.Kind() == host.Herdr && n.peer != nil && !a.override {
 			minimum = time.Minute
 		}
 		if state != restAtRest || !had || clock.screen != screen || idle < minimum {
 			continue
 		}
-		if n.closeFinishedPane(ctx, c, screen, herdrMarks, grace, idle) {
+		if a.closeFinishedPane(ctx, c, screen, herdrMarks, idle) {
 			closed = append(closed, c.p.PaneID)
 		}
 	}
 	n.mu.Lock()
 	v := n.panes.View()
-	for pane := range n.finishedSince {
+	for pane := range n.book.finishedSince {
 		if !seen[pane] && hostAnsweredSince(v, pane, start) {
-			delete(n.finishedSince, pane)
+			delete(n.book.finishedSince, pane)
 		}
 	}
 	// Closed, or its engine restarted: a record never outlives its terminal.
-	for pane := range n.agentTerms {
+	for pane := range n.book.agentTerms {
 		if !inFreshLayout(v, pane, start) {
-			delete(n.agentTerms, pane)
+			delete(n.book.agentTerms, pane)
 		}
 	}
-	for pane := range n.agentRoots {
+	for pane := range n.book.agentRoots {
 		if !inFreshLayout(v, pane, start) {
-			delete(n.agentRoots, pane)
+			delete(n.book.agentRoots, pane)
 		}
 	}
-	for pane := range n.herdrTabMarks {
+	for pane := range n.book.herdrTabMarks {
 		if !inFreshLayout(v, pane, start) {
-			delete(n.herdrTabMarks, pane)
+			delete(n.book.herdrTabMarks, pane)
 		}
 	}
 	n.mu.Unlock()
-	if len(closed) > 0 {
-		_ = n.refreshHosts(ctx)
-		n.notifySessions()
-	}
 	return closed
 }
 
-func (n *Node) finishedOrcaScreen(ctx context.Context, h *orcaHost, id, pane string, st record.View) ([32]byte, bool) {
+func (n Flow) finishedOrcaScreen(ctx context.Context, h orcaTerminal, id, pane string, st record.View) ([32]byte, bool) {
 	t, _, err := n.orcaStoppedTarget(ctx, h, id, pane, st)
 	if err != nil || t.Handle == "" {
 		return [32]byte{}, false
 	}
-	screen, err := h.c.Read(ctx, t.Target())
+	screen, err := h.CloseRuntime().ReadOriginal(ctx, t)
 	if err != nil {
 		return [32]byte{}, false
 	}
-	return sha256.Sum256([]byte(t.IncarnationID + "\x00" + screen.Text())), true
+	return sha256.Sum256([]byte(t.IncarnationID + "\x00" + screen)), true
 }
 
 // hostAnsweredSince reports whether pane's host produced a fresh snapshot at or after since.
@@ -238,10 +199,10 @@ func inFreshLayout(v panes.View, pane string, since time.Time) bool {
 
 // finishedPanes are the terminals that may be finished Agents' in the snapshots taken at or after since (only pane,
 // when given): owned by Persona, no Agent in them or bound to them, not kept for a retry, not being watched. The first
-// shell of a worktree the assistant made for an Agent (personaWorktreeToken, #10624) is one too, once every other
+// shell of a worktree the assistant made for an Agent (WorktreeToken, #10624) is one too, once every other
 // pane of its workspace is such a terminal (or another such shell): never while an Agent, or anything the user
 // opened, is still in that workspace.
-func (n *Node) finishedPanes(since time.Time, only string, herdrMarks map[string]string) []finishedPane {
+func (n Flow) finishedPanes(since time.Time, only string, herdrMarks map[string]string) []finishedPane {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	v := n.panes.View()
@@ -301,11 +262,11 @@ func (n *Node) finishedPanes(since time.Time, only string, herdrMarks map[string
 }
 
 // finishedAgentPaneLocked: p is a terminal Persona opened for an Agent that has finished (finishedPanes). n.mu held.
-func (n *Node) finishedAgentPaneLocked(v panes.View, h host.Host, p host.Agent, inUse map[string]bool, herdrMarks map[string]string) (finishedPane, bool) {
+func (n Flow) finishedAgentPaneLocked(v panes.View, h host.Host, p host.Agent, inUse map[string]bool, herdrMarks map[string]string) (finishedPane, bool) {
 	if p.Agent != "" || inUse[p.PaneID] {
 		return finishedPane{}, false
 	}
-	id := n.personaTabLocked(v, p)
+	id := n.book.Owner(n.state, v, p)
 	if id == "" && h.Kind() == host.Herdr {
 		id = herdrMarks[p.PaneID]
 	}
@@ -323,19 +284,19 @@ func (n *Node) finishedAgentPaneLocked(v panes.View, h host.Host, p host.Agent, 
 		}
 	}
 	otherLive := false
-	if validID(id) {
+	if nodeclient.ValidSessionID(id) {
 		if a, running := v.AgentOK(id); running && a.PaneID != "" && a.PaneID != p.PaneID {
 			otherLive = true // the session moved to another pane; watching or starting it there does not hold this old shell
 		}
 	}
-	if _, kept := n.keptStarts[p.PaneID]; kept || v.Wait(p.PaneID) != nil || v.Starting(p.PaneID) {
+	if n.kept.Kept(p.PaneID) || v.Wait(p.PaneID) != nil || v.Starting(p.PaneID) {
 		return finishedPane{}, false
 	}
-	if n.terms.Of(panePrefix+p.PaneID) != nil || (!otherLive && validID(id) && n.terms.Of(id) != nil) {
+	if n.terms.Of(n.prefix+p.PaneID) != nil || (!otherLive && nodeclient.ValidSessionID(id) && n.terms.Of(id) != nil) {
 		return finishedPane{}, false // someone has it open
 	}
-	if !otherLive && validID(id) {
-		if r := n.starts.get(id); r != nil && r.ended.IsZero() {
+	if !otherLive && nodeclient.ValidSessionID(id) {
+		if n.starts.Starting(id) {
 			return finishedPane{}, false
 		}
 	}
@@ -344,17 +305,17 @@ func (n *Node) finishedAgentPaneLocked(v panes.View, h host.Host, p host.Agent, 
 
 // worktreeShellLocked: p is the first shell of an Agent's worktree (markWorktreeShell), with no Agent in it, not
 // bound to a session and nobody watching it. n.mu held.
-func (n *Node) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse map[string]bool) bool {
-	if p.Agent != "" || inUse[p.PaneID] || v.Session(p.PaneID) != "" || n.terms.Of(panePrefix+p.PaneID) != nil {
+func (n Flow) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse map[string]bool) bool {
+	if p.Agent != "" || inUse[p.PaneID] || v.Session(p.PaneID) != "" || n.terms.Of(n.prefix+p.PaneID) != nil {
 		return false
 	}
-	if _, kept := n.keptStarts[p.PaneID]; kept || v.Wait(p.PaneID) != nil || v.Starting(p.PaneID) {
+	if n.kept.Kept(p.PaneID) || v.Wait(p.PaneID) != nil || v.Starting(p.PaneID) {
 		return false
 	}
 	if marks {
-		return p.Tokens[personaWorktreeToken] != "" && p.Tokens[personaTabToken] == ""
+		return p.Tokens[WorktreeToken] != "" && p.Tokens[TabToken] == ""
 	}
-	return n.agentRoots[p.PaneID]
+	return n.book.agentRoots[p.PaneID]
 }
 
 // finishedAtRest says whether c's pane holds only its shell, and hashes its screen; restBusy when a non-shell program
@@ -362,8 +323,8 @@ func (n *Node) worktreeShellLocked(v panes.View, p host.Agent, marks bool, inUse
 // existing clock intact). An engine that can prove its shell at rest (restingShell: herdr, Orca) is asked that; else
 // the programs in front must all be shells. "No agent process carries the pane" is not asked: a dev server, an editor
 // or a CLI Persona does not know is none either (#17039).
-func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]byte, state finishedRestState) {
-	if h, ok := c.h.(*orcaHost); ok && validID(c.id) {
+func (n Flow) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]byte, state finishedRestState) {
+	if h, ok := c.h.(orcaTerminal); ok && nodeclient.ValidSessionID(c.id) {
 		if st, _ := n.state.Get(c.id); st.OrcaTerminal() != nil {
 			if hash, ok := n.finishedOrcaScreen(ctx, h, c.id, c.p.PaneID, st); ok {
 				return hash, restAtRest
@@ -376,7 +337,7 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 	case restingShell:
 		rest, err := h.PaneShellAtRest(ctx, ref)
 		if err != nil {
-			if errors.Is(err, errTerminalFinished) || herdr.IsPaneNotFound(err) {
+			if errors.Is(err, termherdr.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
 				return screen, restBusy
 			}
 			return screen, restUnknown
@@ -387,18 +348,18 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 	case host.ForegroundNamer:
 		names, err := h.PaneForeground(ctx, ref)
 		if err != nil {
-			if errors.Is(err, errTerminalFinished) || herdr.IsPaneNotFound(err) {
+			if errors.Is(err, termherdr.ErrTerminalFinished) || herdr.IsPaneNotFound(err) {
 				return screen, restBusy
 			}
 			return screen, restUnknown
 		}
-		if len(names) == 0 || !allShells(names) {
+		if len(names) == 0 || !AllShells(names) {
 			return screen, restBusy
 		}
 	default:
 		return screen, restBusy
 	}
-	hash, ok := nodekit.ReadFinishedScreen(ctx, c.h, ref, herdr.ErrTruncated)
+	hash, ok := readFinishedScreen(ctx, c.h, ref, herdr.ErrTruncated)
 	if !ok {
 		return screen, restUnknown
 	}
@@ -408,17 +369,18 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 // closeFinishedPane closes c's pane when, under its session's recovery lock (a Resume holds it while it picks the kept
 // shell) and on a fresh snapshot of its host, it is still a finished Agent's terminal showing screen. A lock held now
 // or a failed close leaves it for a later round.
-func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, grace, idle time.Duration) bool {
-	if validID(c.id) {
-		release, ok := n.execution().Recovery().TryTake(c.id)
+func (a Automatic) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, idle time.Duration) bool {
+	n := a.flow
+	if nodeclient.ValidSessionID(c.id) {
+		release, ok := n.directory.Recovery().TryTake(c.id)
 		if !ok {
 			return false
 		}
 		defer release()
 	}
 	st, _ := n.state.Get(c.id)
-	if h, ok := c.h.(*orcaHost); ok && validID(c.id) && st.OrcaTerminal() != nil {
-		unlock, ok := n.execution().Writes().TryTake(c.id)
+	if h, ok := c.h.(orcaTerminal); ok && nodeclient.ValidSessionID(c.id) && st.OrcaTerminal() != nil {
+		unlock, ok := n.directory.Writes().TryTake(c.id)
 		if !ok {
 			return false
 		}
@@ -441,11 +403,11 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	// Sample before the reclaim query: it can wait on the manager for seconds, during which a retried start cache can
 	// update RanAt. The post-close identity check then keeps the binding instead of reclaiming the new run.
 	run, canReclaim := n.state.FinishedRun(c.id)
-	if c.h.Kind() == host.Herdr && !n.queryTerminalReclaim(ctx, c.id, grace, idle) {
+	if c.h.Kind() == host.Herdr && !a.queryTerminalReclaim(ctx, c.id, idle) {
 		return false
 	}
 	start := time.Now()
-	if err := n.refreshHosts(ctx, c.h); err != nil {
+	if err := n.inventory.RefreshHostInventory(ctx, false, c.h); err != nil {
 		return false
 	}
 	again := n.finishedPanes(start, c.p.PaneID, herdrMarks)
@@ -461,12 +423,12 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		if again[0].id != c.id {
 			return false
 		}
-		if err := nodekit.SaveTerminalTail(ctx, c.h, n.hosts.Ref(p.PaneID), c.id, n.dir, writeFileAtomic); err != nil {
+		if err := SaveTerminalTail(ctx, c.h, n.hosts.Ref(p.PaneID), c.id, n.dir, localpath.WriteAtomic); err != nil {
 			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)
 			return false
 		}
 		start = time.Now()
-		if err := n.refreshHosts(ctx, c.h); err != nil {
+		if err := n.inventory.RefreshHostInventory(ctx, false, c.h); err != nil {
 			return false
 		}
 		again = n.finishedPanes(start, p.PaneID, herdrMarks)
@@ -480,10 +442,10 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		}
 	}
 	if err := org.Close(ctx, n.hosts.Ref(p.PaneID), p.WorkspaceID, p.TabID); err != nil {
-		if herdr.IsPaneNotFound(err) || errors.Is(err, errTerminalFinished) {
+		if herdr.IsPaneNotFound(err) || errors.Is(err, termherdr.ErrTerminalFinished) {
 			n.mu.Lock()
-			delete(n.finishedSince, p.PaneID)
-			delete(n.herdrTabMarks, p.PaneID)
+			delete(n.book.finishedSince, p.PaneID)
+			delete(n.book.herdrTabMarks, p.PaneID)
 			n.mu.Unlock()
 			return false
 		}
@@ -491,40 +453,45 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		return false
 	}
 	// Detach a verified reclaimed pane from this run or across a personad hot restart on the same host epoch.
-	if h, ok := c.h.(*herdrHost); ok && validID(c.id) && canReclaim &&
-		run.Detachable(p.PaneID, n.boot.node, n.restartBoundaryForPane(p.PaneID)) &&
-		!n.startingSession(c.id) && h.ReclaimedPaneGone(ctx, p.PaneID) &&
-		n.confirmHerdrPaneGone(ctx, c.id, p.PaneID) == nil && !n.startingSession(c.id) {
+	if h, ok := c.h.(interface {
+		ReclaimedPaneGone(context.Context, string) bool
+	}); ok && nodeclient.ValidSessionID(c.id) && canReclaim &&
+		run.Detachable(p.PaneID, n.boot, n.inventory.RestartBoundaryForPane(p.PaneID)) &&
+		!n.inventory.StartingSession(c.id) && h.ReclaimedPaneGone(ctx, p.PaneID) &&
+		n.ConfirmHerdrPaneGone(ctx, c.id, p.PaneID) == nil && !n.inventory.StartingSession(c.id) {
 		n.state.ReclaimPane(ctx, c.id, run, func(commit func(current func() bool, book *panes.PaneBook, grants panes.GrantStore)) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			commit(func() bool { return n.hostCurrent(c.h) }, &n.panes, n.paneGrants())
+			commit(func() bool { return host.SameHost(n.hosts.Get(c.h.Kind()), c.h) }, n.panes, n.grants)
 		})
 	}
 	n.mu.Lock()
 	if owner := n.panes.View().Session(p.PaneID); owner == "" || owner == c.id {
-		delete(n.finishedSince, p.PaneID)
-		delete(n.agentTerms, p.PaneID)
-		delete(n.agentRoots, p.PaneID)
-		delete(n.herdrTabMarks, p.PaneID)
+		delete(n.book.finishedSince, p.PaneID)
+		delete(n.book.agentTerms, p.PaneID)
+		delete(n.book.agentRoots, p.PaneID)
+		delete(n.book.herdrTabMarks, p.PaneID)
 	}
 	n.mu.Unlock()
 	log.Printf("finished terminal %s (session %s): closed after its grace period", p.PaneID, c.id)
 	return true
 }
 
-func (n *Node) terminalReclaimAllowed(ctx context.Context, id string, grace time.Duration) bool {
-	return n.queryTerminalReclaim(ctx, id, grace, -1)
+// Allowed asks the manager before a task or automatic session close.
+func (a Automatic) Allowed(ctx context.Context, id string) bool {
+	return a.queryTerminalReclaim(ctx, id, -1)
 }
 
-func (n *Node) queryTerminalReclaim(ctx context.Context, id string, grace, idle time.Duration) bool {
+func (a Automatic) queryTerminalReclaim(ctx context.Context, id string, idle time.Duration) bool {
+	n := a.flow
+	grace := a.grace
 	if grace <= 0 {
 		return false
 	}
 	if n.peer == nil {
 		return true
 	}
-	if !validID(id) {
+	if !nodeclient.ValidSessionID(id) {
 		id = ""
 	}
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -532,7 +499,7 @@ func (n *Node) queryTerminalReclaim(ctx context.Context, id string, grace, idle 
 	var reply assistantwire.TerminalReclaimReply
 	q := assistantwire.TerminalReclaimQuery{
 		SessionID: wireids.SessionID(id), GraceSeconds: int64((grace-1)/time.Second) + 1,
-		GraceOverride: strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) != "",
+		GraceOverride: a.override,
 	}
 	if idle >= 0 {
 		seconds := int64(idle / time.Second)
