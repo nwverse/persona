@@ -240,8 +240,11 @@ func inputGroupsFromNavigation(rows []logwire.NavigationRow, extract func(proto.
 	groups := map[string]int{}
 	var order []inputGroup
 	for i, row := range rows {
+		if row.Role != "user" || (row.Kind != proto.KindText && row.Kind != proto.KindImage) {
+			continue
+		}
 		meta := decodeNavigationMeta(row)
-		if row.Role != "user" || (row.Kind != proto.KindText && row.Kind != proto.KindImage) || meta.ToolUseID != "" {
+		if meta.ToolUseID != "" {
 			continue
 		}
 		id := inputStem(string(row.ID))
