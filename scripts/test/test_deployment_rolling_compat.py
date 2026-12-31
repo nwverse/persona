@@ -137,6 +137,8 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
                         legacy_file = home / ".config/systemd/user" / (legacy_base + ".service")
                         canonical = home / ".config/systemd/user/persona-node.service"
                         legacy_file.parent.mkdir(parents=True)
+                        sibling = legacy_file.with_name("persona-agy8-runtime.service")
+                        sibling.write_text("[Unit]\nAfter=" + legacy_base + ".service\n[Service]\nExecStart=/usr/bin/true\n")
                         envfile = home / "service.env"
                         envfile.write_text(PREFIX + 'HOME="' + str(state) + '"\nAPI_KEY=private-fixture-value\n')
                         original = '[Service]\nEnvironmentFile=' + str(envfile) + '\n'
@@ -159,8 +161,10 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
                         if action == "install":
                             if system == "Linux":
                                 self.assertEqual(canonical.read_text(), original)
-                                self.assertTrue(legacy_file.is_symlink())
-                                self.assertTrue(os.path.samefile(legacy_file, canonical))
+                                self.assertFalse(os.path.lexists(legacy_file))
+                                self.assertFalse(os.path.lexists(legacy_file.with_name(legacy_file.name + ".d")))
+                                self.assertIn("After=persona-node.service", sibling.read_text())
+                                self.assertNotIn(legacy_base + ".service", sibling.read_text())
                                 compat_dropin = (canonical.with_name(canonical.name + '.d') / '90-persona-compat.conf').read_text()
                                 self.assertIn('ExecStart=', compat_dropin)
                                 self.assertIn(str(state / 'bin/personad'), compat_dropin)
@@ -199,6 +203,8 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
             (state / "hub.json").write_text('{"listen":":18660"}')
             unit = home / ".config/systemd/user" / (FORMER + "d.service")
             unit.parent.mkdir(parents=True)
+            sibling = unit.with_name("persona-companion.service")
+            sibling.write_text("[Unit]\nAfter=" + FORMER + "d.service\nWants=" + FORMER + "d.socket\n[Service]\nExecStart=/usr/bin/true\n")
             file = home / "root.env"
             file.write_text(PREFIX + 'HOME="' + str(state) + '"\nSECRET=private-fixture-value\n')
             original = '[Unit]\nAfter=' + FORMER + 'd.socket\n[Service]\nEnvironmentFile=' + str(file) + '\nEnvironment="' + PREFIX + 'HUB_EDGE=0"\n'
@@ -218,8 +224,12 @@ class DeploymentRollingCompatibilityTests(unittest.TestCase):
             canonical_sock = unit.with_name('personad.socket')
             self.assertTrue(canonical_svc.is_file())
             self.assertTrue(canonical_sock.is_file())
-            self.assertTrue(unit.is_symlink() and os.path.samefile(unit, canonical_svc))
-            self.assertTrue(unit.with_suffix('.socket').is_symlink() and os.path.samefile(unit.with_suffix('.socket'), canonical_sock))
+            # No legacy symlinks remain so older lexists-based tools (e.g. un-updated persona_identity.py) never report a conflict.
+            self.assertFalse(os.path.lexists(unit))
+            self.assertFalse(os.path.lexists(unit.with_suffix('.socket')))
+            self.assertFalse(os.path.lexists(dropin_dir))
+            self.assertIn('After=personad.service', sibling.read_text())
+            self.assertIn('Wants=personad.socket', sibling.read_text())
             self.assertIn('After=personad.socket', canonical_svc.read_text())
             self.assertIn('EnvironmentFile=' + str(file), canonical_svc.read_text())
             proxy_dropin = (canonical_svc.with_name(canonical_svc.name + '.d') / '80-egress-proxy.conf').read_text()

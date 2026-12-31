@@ -62,10 +62,14 @@ func TestCompatExistingLinuxInstallationMigratesSmoothly(t *testing.T) {
 	dir := filepath.Dir(f.unitPath())
 	oldUnit := filepath.Join(dir, legacyLinkUnit)
 	oldNode := filepath.Join(dir, legacyNodeUnit)
+	sibling := filepath.Join(dir, "persona-agy8-runtime.service")
 	compatSeed(t, oldUnit, "[Service]\nExecStart=old-connector\n")
 	compatSeed(t, filepath.Join(oldUnit+".d", "80-proxy.conf"), "[Service]\nEnvironment=HTTP_PROXY=http://127.0.0.1:8080\n")
-	compatSeed(t, oldNode, "[Unit]\nDescription=Old node\n[Service]\nExecStart=\""+filepath.Join(f.personaDir(), "bin", legacyNodeBinary)+"\" node --attach\nEnvironment=CUSTOM_KEY=keep-me\n")
+	compatSeed(t, oldNode, "[Unit]\nDescription=Old node\n[Service]\nEnvironmentFile=%h/node.env\nEnvironment=CUSTOM_KEY=keep-me\n")
 	compatSeed(t, filepath.Join(oldNode+".d", "90-persona-protect.conf"), "[Service]\nMemoryLow=512M\n")
+	compatSeed(t, filepath.Join(oldNode+".d", "90-persona-compat.conf"),
+		"[Service]\nExecStart=\nExecStart=\""+filepath.Join(f.personaDir(), "bin", legacyNodeBinary)+"\" node --attach\nEnvironment=PATH=%h/.local/bin:/usr/bin\n")
+	compatSeed(t, sibling, "[Unit]\nAfter="+legacyNodeUnit+"\n[Service]\nExecStart=/usr/bin/true\n")
 	compatSeed(t, filepath.Join(f.personaDir(), "bin", legacyLinkBinary), "old binary")
 	compatSeed(t, filepath.Join(f.personaDir(), "bin", legacyNodeBinary), "old daemon")
 	compatSeed(t, filepath.Join(f.personaDir(), "bin", programPersonad), "new daemon")
@@ -77,28 +81,34 @@ func TestCompatExistingLinuxInstallationMigratesSmoothly(t *testing.T) {
 	if !fileExists(newUnit) || !fileExists(newNode) {
 		t.Fatalf("canonical services not created: link=%v node=%v", fileExists(newUnit), fileExists(newNode))
 	}
-	// Legacy paths become alias symlinks pointing to canonical units (no independent duplicate).
-	for _, pair := range [][2]string{{oldUnit, newUnit}, {oldNode, newNode}} {
-		linfo, err := os.Lstat(pair[0])
-		if err != nil || linfo.Mode()&os.ModeSymlink == 0 {
-			t.Fatalf("%s is not a compatibility alias symlink: %v", pair[0], err)
+	// Legacy unit files and drop-in directories are removed cleanly (no symlinks left behind to confuse older lexists callers).
+	for _, old := range []string{oldUnit, oldNode} {
+		if _, err := os.Lstat(old); !os.IsNotExist(err) {
+			t.Fatalf("legacy unit path %s still exists after migration: %v", old, err)
 		}
-		a, _ := os.Stat(pair[0])
-		b, _ := os.Stat(pair[1])
-		if !os.SameFile(a, b) {
-			t.Fatalf("%s does not alias %s", pair[0], pair[1])
+		if _, err := os.Lstat(old + ".d"); !os.IsNotExist(err) {
+			t.Fatalf("legacy drop-in dir %s.d still exists after migration: %v", old, err)
 		}
 	}
-	// Custom drop-ins migrated and preserved.
+	// Sibling user unit dependency directive is rewritten to the canonical node unit.
+	if b, err := os.ReadFile(sibling); err != nil || !strings.Contains(string(b), "After="+nodeUnitName) || strings.Contains(string(b), legacyNodeUnit) {
+		t.Fatalf("sibling unit dependency not updated: %v\n%s", err, string(b))
+	}
+	// Custom drop-ins AND 90-persona-compat.conf migrated and preserved (with canonical ExecStart and PATH).
 	if b, err := os.ReadFile(filepath.Join(newNode+".d", "90-persona-protect.conf")); err != nil || !strings.Contains(string(b), "MemoryLow=512M") {
 		t.Fatalf("node drop-in lost: %v %q", err, string(b))
+	}
+	if b, err := os.ReadFile(filepath.Join(newNode+".d", "90-persona-compat.conf")); err != nil ||
+		!strings.Contains(string(b), filepath.Join(f.personaDir(), "bin", programPersonad)) ||
+		!strings.Contains(string(b), "Environment=PATH=%h/.local/bin:/usr/bin") {
+		t.Fatalf("node compat drop-in lost or not retargeted: %v\n%s", err, string(b))
 	}
 	if b, err := os.ReadFile(filepath.Join(newUnit+".d", "80-proxy.conf")); err != nil || !strings.Contains(string(b), "HTTP_PROXY") {
 		t.Fatalf("link drop-in lost: %v %q", err, string(b))
 	}
-	// Node ExecStart retargeted to canonical personad while keeping custom env.
+	// Node unit preserves custom env/EnvironmentFile.
 	nodeText, _ := os.ReadFile(newNode)
-	if !strings.Contains(string(nodeText), filepath.Join(f.personaDir(), "bin", programPersonad)) || !strings.Contains(string(nodeText), "CUSTOM_KEY=keep-me") {
+	if !strings.Contains(string(nodeText), "EnvironmentFile=%h/node.env") || !strings.Contains(string(nodeText), "CUSTOM_KEY=keep-me") {
 		t.Fatalf("migrated node unit unexpected:\n%s", string(nodeText))
 	}
 	// Link unit points at canonical persona-link binary.
@@ -120,12 +130,11 @@ func TestCompatExistingLinuxInstallationMigratesSmoothly(t *testing.T) {
 	if err := nodeCmd(f.env, []string{"uninstall"}); err != nil {
 		t.Fatal(err)
 	}
-	// Alias symlinks are cleaned up on uninstall.
 	if _, err := os.Lstat(oldUnit); !os.IsNotExist(err) {
-		t.Fatalf("legacy link alias remained after uninstall: %v", err)
+		t.Fatalf("legacy link remained after uninstall: %v", err)
 	}
 	if _, err := os.Lstat(oldNode); !os.IsNotExist(err) {
-		t.Fatalf("legacy node alias remained after uninstall: %v", err)
+		t.Fatalf("legacy node remained after uninstall: %v", err)
 	}
 	calls := strings.Join(f.calls, "\n")
 	for _, want := range []string{

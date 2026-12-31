@@ -136,7 +136,33 @@ UN
         systemctl --user enable --now "$CANONICAL_UNIT" || rollback_legacy_node
         rm -f "$LEGACY_FILE"
         rm -rf "$LEGACY_FILE.d"
-        ln -s "$CANONICAL_UNIT" "$LEGACY_FILE"
+        # After canonical activation succeeds, rewrite sibling user units referencing the legacy node unit
+        # (e.g. After=<legacy>.service) to the canonical unit without leaving a legacy symlink behind.
+        _REWRITE_DIR="$UNIT_DIR" _REWRITE_OLD="$LEGACY_UNIT" _REWRITE_NEW="$CANONICAL_UNIT" python3 - <<'PY'
+import os, re
+from pathlib import Path
+unit_dir = Path(os.environ['_REWRITE_DIR'])
+old_unit, new_unit = os.environ['_REWRITE_OLD'], os.environ['_REWRITE_NEW']
+dep_key = re.compile(r'^(\s*(?:After|Before|Wants|Requires|BindsTo|PartOf|Requisite|Upholds|Conflicts|Service)\s*=)(.*)$')
+def rewrite_deps(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        m = dep_key.match(line)
+        if m:
+            line = m.group(1) + m.group(2).replace(old_unit, new_unit) + line[len(m.group(0)):]
+        out.append(line)
+    return ''.join(out)
+for other in sorted(unit_dir.glob('*.service')):
+    if other.name in (old_unit, new_unit) or other.is_symlink():
+        continue
+    try:
+        text = other.read_text()
+    except OSError:
+        continue
+    updated = rewrite_deps(text)
+    if updated != text:
+        other.write_text(updated)
+PY
         systemctl --user daemon-reload >/dev/null 2>&1 || true
         # Without linger the user's services stop when the last session ends (and do not start at boot).
         loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -q yes ||

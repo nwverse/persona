@@ -448,6 +448,9 @@ func migrateExistingNodeService(e *env, oldFile string) (string, error) {
 		if err := migrateSystemdDropins(oldFile, canonicalFile, oldName, nodeUnitName); err != nil {
 			return "", err
 		}
+		if err := migrateNodeCompatDropin(e, oldFile, canonicalFile, oldName); err != nil {
+			return "", err
+		}
 		content := strings.ReplaceAll(string(raw), oldName, nodeUnitName)
 		content = rewriteLegacyNodeUnitExec(e, content)
 		if err := os.WriteFile(canonicalFile, []byte(content), 0o644); err != nil {
@@ -469,7 +472,7 @@ func migrateExistingNodeService(e *env, oldFile string) (string, error) {
 		}
 		_ = os.Remove(oldFile)
 		_ = os.RemoveAll(oldFile + ".d")
-		_ = os.Symlink(nodeUnitName, oldFile)
+		rewriteSiblingSystemdUnits(filepath.Dir(canonicalFile), oldName, nodeUnitName)
 		_, _ = e.systemctl("daemon-reload")
 		fmt.Fprintf(e.stdout, "Migrated node service %s -> %s.\n", oldName, nodeUnitName)
 		return canonicalFile, nil
@@ -511,6 +514,27 @@ func rewriteLegacyNodeUnitExec(e *env, content string) string {
 		}
 	}
 	return content
+}
+
+// migrateNodeCompatDropin preserves Persona's 90-persona-compat.conf drop-in (when present on the legacy node unit),
+// rewriting unit-name references and any legacy daemon ExecStart path to canonical personad so an operator unit whose
+// Persona [Service] block or PATH lives in 90-persona-compat.conf starts cleanly after migration.
+func migrateNodeCompatDropin(e *env, oldFile, canonicalFile, oldName string) error {
+	oldDropin := filepath.Join(oldFile+".d", "90-persona-compat.conf")
+	data, err := os.ReadFile(oldDropin)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	text := strings.ReplaceAll(string(data), oldName, nodeUnitName)
+	text = rewriteLegacyNodeUnitExec(e, text)
+	newDropin := filepath.Join(canonicalFile+".d", "90-persona-compat.conf")
+	if err := os.MkdirAll(filepath.Dir(newDropin), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(newDropin, []byte(text), 0o644)
 }
 
 func rewriteLegacyNodePlist(e *env, content, oldLabel, newLabel string) string {
