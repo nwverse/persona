@@ -90,6 +90,11 @@ func (t *previewTab) fromWeb(in *previewIn) {
 		}
 	}
 	switch in.T {
+	case "mouse", "wheel", "key", "text", "cmd", "nav", "reload", "back", "forward", "select_choose", "dialog":
+		// A real input's next frame is genuine, not a Page.captureScreenshot echo: stream it at once.
+		t.noteUserInput()
+	}
+	switch in.T {
 	case "features":
 		t.applyFeatures(in.Select, in.PNG)
 	case "select_choose":
