@@ -39,4 +39,16 @@ func TestOwnerOverrideRetainsHardGuardsAndMarksOnlyExceptions(t *testing.T) {
 	if pending.WithOwnerOverride(false).DoneDetail(long) != long {
 		t.Fatal("changed the default audit")
 	}
+
+	// An owed external reply no longer blocks closure: the guard passes and the audit carries a reminder.
+	owed := open.WithReply(true, "dm", "lark", "action", false, false, false, false, "")
+	if err := inboxreconcile.EvaluateDoneGuard(req, owed); err != nil {
+		t.Fatalf("owed reply should be a reminder, not a refusal: %v", err)
+	}
+	if !inboxreconcile.OwesExternalReply(owed) {
+		t.Fatal("OwesExternalReply = false for an unanswered human DM")
+	}
+	if detail := owed.DoneDetail("resolved"); !strings.Contains(detail, "reply_owed=true") {
+		t.Fatalf("audit detail %q missing reply reminder", detail)
+	}
 }
