@@ -1,6 +1,7 @@
 package models
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -75,6 +76,8 @@ type LauncherInput struct {
 	TimeoutMS     *int                   `json:"timeout_ms"`
 	CompactWindow *int                   `json:"compact_window"`
 	MaxContext    *int                   `json:"max_context"`
+
+	CodexProvider *proto.CodexProviderOptions `json:"codex_provider,omitempty"`
 	// DisableOneMillionSuffix opts out of the node's automatic "[1m]" marker for a relay whose catalog uses bare IDs.
 	DisableOneMillionSuffix *bool   `json:"disable_one_million_suffix"`
 	Effort                  *string `json:"effort"`
@@ -184,13 +187,17 @@ func checkHeaders(raw string) error {
 // envLimit is how many NAME=value lines a provider's env takes (checkEnv).
 const envLimit = 50
 
+func trimEnvLine(line string) string {
+	return strings.TrimFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+}
+
 // CheckEnv: one NAME=value a line ("export " before it is fine), NAME a shell variable's name; a line starting with #
 // is a comment. The rules of the node's envLine (node/launcherenv.go) and the web's envProblem. The error never quotes
 // a line: a value may be a secret.
 func CheckEnv(raw string) error {
 	lines := 0
 	for i, line := range strings.Split(raw, "\n") {
-		line = strings.TrimFunc(line, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+		line = trimEnvLine(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -380,6 +387,9 @@ func followGatewayHostChange(noProxy, nextBase, previousBase string, changed boo
 func (in LauncherInput) Check() error {
 	if proto.IsExternalLauncher(in.Name) {
 		return i18n.Err("external-adapter.purpose_unsupported")
+	}
+	if in.CodexProvider != nil && (in.Agent != "codex" || in.Kind == "api" || in.local() || !in.CodexProvider.RemoteCompaction.Valid()) {
+		return i18n.Err("assistant-models_launchers.err_codex_provider")
 	}
 	if in.local() && in.Kind != proto.KindFallback {
 		if in.Fallbacks != nil && len(*in.Fallbacks) > 0 {
@@ -665,6 +675,11 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	// Stored as the agent reaches it (the address Test connection called): a pasted ".../v1" would run as /v1/v1/messages.
 	l.BaseURL = l.LaunchBaseURL()
 	l.Args = in.Args
+	if l.AgentType() != "codex" {
+		l.CodexProvider = proto.CodexProviderOptions{}
+	} else if in.CodexProvider != nil {
+		l.CodexProvider = *in.CodexProvider
+	}
 	if in.Local != nil {
 		l.Local = *in.Local
 	}
@@ -753,6 +768,31 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	newKeys, _, err := c.withMachineKeys(keys, l.Name, in.MachineKeys, in.MachineKeyReferences, in.machineRefsSealed)
 	if err != nil {
 		return StoredLauncher{}, err
+	}
+	if l.Kind == "api" && l.KeySealed == "" {
+		// ViaMachine routes the manager's calls only. A shared default can also reach future computers.
+		if l.Share == ShareSelected {
+			for _, machine := range l.ScopeMachines {
+				d := c.deliveredBaseFor(l, machine)
+				if d.Loopback == "" && checkGatewayKey(cmp.Or(d.URL, l.BaseURL), c.keySealedFor(l, newKeys, machine)) != nil {
+					return StoredLauncher{}, errGatewayKeyRequired
+				}
+			}
+		} else if checkGatewayKey(l.BaseURL, "") != nil || l.RemoteBaseURL != "" && checkGatewayKey(l.RemoteBaseURL, "") != nil {
+			return StoredLauncher{}, errGatewayKeyRequired
+		}
+		// An empty route uses the global key even when the hub's node has its own.
+		if l.ViaMachine == "" {
+			base, err := c.directBase(ctx, l, "")
+			if err != nil || checkGatewayKey(base, "") != nil {
+				return StoredLauncher{}, errGatewayKeyRequired
+			}
+		}
+		for machine, base := range l.MachineBaseURLs {
+			if err := checkGatewayKey(base, c.keySealedFor(l, newKeys, machine)); err != nil {
+				return StoredLauncher{}, err
+			}
+		}
 	}
 	if old != nil && (in.Models != nil && !reflect.DeepEqual(old.Models, l.Models) ||
 		savedSlotChangedUnlisted(*old, l) ||
@@ -916,7 +956,7 @@ func (in LauncherInput) hasNonFallbackFields() bool {
 		in.OpusModel != nil || in.SonnetModel != nil || in.HaikuModel != nil || in.FableModel != nil ||
 		in.SubagentForce != nil || in.Headers != nil || in.Env != nil || in.Proxy != nil || in.NoProxy != nil ||
 		in.TimeoutMS != nil || in.CompactWindow != nil || in.MaxContext != nil ||
-		in.DisableOneMillionSuffix != nil || in.Effort != nil ||
+		in.CodexProvider != nil || in.DisableOneMillionSuffix != nil || in.Effort != nil ||
 		(in.ViaMachine != nil && strings.TrimSpace(*in.ViaMachine) != "") || in.Share != nil ||
 		in.ScopeMachines != nil || in.Delivery != nil || in.OwnService != nil ||
 		len(in.MachineKeys) > 0 || len(in.MachineKeyReferences) > 0 || in.Local != nil || in.Program != nil

@@ -163,6 +163,7 @@ type Todo struct {
 	DueDate               string     `json:"due_date,omitempty"`
 	RemindAt              *time.Time `json:"remind_at,omitempty"`
 	RemindedAt            *time.Time `json:"reminded_at,omitempty"`
+	Depth                 string     `json:"depth,omitempty"`
 	Priority              string     `json:"priority,omitempty"`
 	OwnerRequested        bool       `json:"owner_requested,omitempty"`
 	OwnerPriorityOverride bool       `json:"owner_priority_override,omitempty"`
@@ -332,19 +333,6 @@ type LineageStep struct {
 	Current      bool   `json:"current,omitempty"` // the to-do this lineage was asked for
 }
 
-// OpenForSchedule reports whether t is an open, supervised to-do that a schedule may attach progress or follow-ups to.
-func OpenForSchedule(t Todo) bool {
-	if t.DoneAt != nil || t.CancelledAt != nil || t.Supervision == nil {
-		return false
-	}
-	for _, step := range t.Lineage {
-		if step.TodoID == t.ID && step.SupersededBy != "" {
-			return false
-		}
-	}
-	return true
-}
-
 // DayLayout is how a due day is written (the API's due_date, the tools' due).
 const DayLayout = "2006-01-02"
 
@@ -355,6 +343,7 @@ func (t *Todo) SetPlan(row db.TodoRow) {
 	if row.DueDate != nil {
 		t.DueDate = row.DueDate.UTC().Format(DayLayout)
 	}
+	t.Depth = row.Depth
 	t.RemindAt, t.RemindedAt, t.Priority = row.RemindAt, row.RemindedAt, row.Priority
 	t.OwnerRequested, t.OwnerPriorityOverride = row.OwnerRequested, row.OwnerPriorityOverride
 	t.Project = row.Project
@@ -384,6 +373,7 @@ func (t *Todo) KeepPlan(row *db.TodoRow) {
 	if d, err := time.Parse(DayLayout, t.DueDate); err == nil {
 		row.DueDate = &d
 	}
+	row.Depth = t.Depth
 	row.RemindAt, row.RemindedAt, row.Priority = t.RemindAt, t.RemindedAt, t.Priority
 	row.OwnerRequested, row.OwnerPriorityOverride = t.OwnerRequested, t.OwnerPriorityOverride
 	row.Project = t.Project

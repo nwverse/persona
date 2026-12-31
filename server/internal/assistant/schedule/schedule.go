@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	taskquiet "github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cronrule"
@@ -838,7 +839,9 @@ func (c *Component) LoadSchedule(ctx context.Context) *Schedule {
 	sc.Runs, sc.runsRev, sc.persistedRuns, sc.persistedRunsLoaded = runs, runsRev, cloneRuns(runs), true
 	sc.BriefFallbacks, sc.FallbacksRev = briefFallbacks, fallbacksRev
 	sc.FailureNotices, sc.noticesRev, sc.persistedNotices = failureNotices, noticesRev, cloneFailureNoticeBook(failureNotices)
-	c.quietRuns.Restore(sc.Runs, c.host.QuietRowAt) // quiet runs' conversations stay out of Unread across a restart
+	c.quietRuns.Restore(sc.Runs, func(rev int64, seen time.Time) func(proto.Session) bool {
+		return taskquiet.NewRowAt(rev, seen).Holds
+	}) // quiet runs' conversations stay out of Unread across a restart
 	upgraded := slices.Clone(sc.Tasks)
 	if UpgradeDefaultRoutines(upgraded) {
 		if err := c.SaveLocked(sc, upgraded); err == nil {
@@ -1155,7 +1158,7 @@ func (c *Component) ToolScheduleFollowup(ctx context.Context, machine, sessionID
 	} else if requestrole.Visitor(ctx) != "" && (wakeOn != nil || a.Inbox != nil || a.taskInboxDestination.present() || hasDelivery) {
 		return "", errors.New("a visitor's follow-up cannot wake on, fill or post to the owner's chats or Inbox (wake_on, inbox, delivery)")
 	}
-	if err := c.host.ValidateScheduleTodo(ctx, machine, sessionID, a.TodoID); err != nil {
+	if err := c.validateScheduleTodo(ctx, machine, sessionID, a.TodoID); err != nil {
 		return "", err
 	}
 	link, err := todoLinkArg(a.TodoID, a.StallPolicy)
@@ -1840,7 +1843,7 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	if err != nil {
 		return "", err
 	}
-	if err := s.host.ValidateScheduleTodo(ctx, machine, self, a.TodoID); err != nil {
+	if err := s.validateScheduleTodo(ctx, machine, self, a.TodoID); err != nil {
 		return "", err
 	}
 	runIf, err := ParseRoutineCheck(a.RunIf)
@@ -2639,7 +2642,7 @@ func (c *Component) RunDue(ctx context.Context, now time.Time) {
 	batch := sc.planDue(now, loc, dueChecks{
 		lang: func() i18n.Lang { return c.lang(ctx) },
 		blocked: func(task Task) bool {
-			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.host.RunWaits(ctx, task.MachineID, task.SessionID, false)
+			return taskSpaceDisabled(c.host, task) || task.ContinuesSource() && c.runWaits(ctx, task.MachineID, task.SessionID, false)
 		},
 		backoff:   func(task Task) (bool, bool) { return c.emptyHoldOf(ctx, task, now) },
 		busy:      func(task *Task, held map[string]time.Time) bool { return c.runDueBusyHold(ctx, task, now, held) },
@@ -3212,7 +3215,7 @@ func (c *Component) SkipRun(run ScheduleRun, why error) error {
 // caller left it empty, so a follow-up notice can attach to exactly this skipped run.
 func (c *Component) SkipRunID(run ScheduleRun, why error) (string, error) {
 	run.Status, run.Error = RunSkipped, i18n.Localize(why, c.host.Lang(context.Background())) // the history keeps it in the user's language
-	run.NotReady = errors.Is(why, c.host.ErrNotReady())
+	run.NotReady = errors.Is(why, ErrNotReady)
 	run.BusySkipped = errors.Is(why, ErrTaskBusy)
 	return c.RecordRun(run), why
 }
