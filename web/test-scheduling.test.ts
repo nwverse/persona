@@ -62,12 +62,26 @@ it("partitions test files disjointly with LPT weighting and spreads the heaviest
   const ilpShard = shards.findIndex((s) => s.includes("src/views/settings-v2/InterfaceLayoutPage.test.tsx"));
   const sendShard = shards.findIndex((s) => s.includes("src/views/chat/ChatView.send-outcome.test.tsx"));
   expect(ilpShard).not.toBe(sendShard);
-  // WeightedShardSequencer.shard and .sort preserve determinism and run heaviest files first.
+  // WeightedShardSequencer.shard and .sort preserve determinism, stagger core-only buckets, and run heaviest files first.
   const specs = files.map((f) => ({ moduleId: `/repo/web/${f}` }));
+  const fullShards = [1, 2, 3, 4].map((index) =>
+    selectWeightedShard(items, index, 4, { reverseBuckets: false, firstShardBias: 10_000 }).map((x) => x.key),
+  );
+  const coreShards = [1, 2, 3, 4].map((index) =>
+    selectWeightedShard(items, index, 4, { reverseBuckets: true, firstShardBias: 10_000 }).map((x) => x.key),
+  );
+  expect(new Set(fullShards.flat())).toEqual(new Set(files));
+  expect(new Set(coreShards.flat())).toEqual(new Set(files));
+  const fullIlp = fullShards.findIndex((s) => s.includes("src/views/settings-v2/InterfaceLayoutPage.test.tsx"));
+  const coreIlp = coreShards.findIndex((s) => s.includes("src/views/settings-v2/InterfaceLayoutPage.test.tsx"));
+  expect(fullIlp).not.toBe(coreIlp);
   const seq = new WeightedShardSequencer({ config: { root: "/repo/web", shard: { index: 1, count: 2 } } });
   const sharded = await seq.shard(specs);
   const sorted = await seq.sort(sharded);
-  expect(sorted[0]?.moduleId).toBe("/repo/web/src/views/settings-v2/InterfaceLayoutPage.test.tsx");
+  expect(sorted.length).toBe(sharded.length);
+  expect(sorted.length).toBeGreaterThan(0);
+  const sortedWeights = sorted.map((s) => testFileWeight(s.moduleId.replace("/repo/web/", ""), 4096));
+  expect(sortedWeights).toEqual([...sortedWeights].sort((a, b) => b - a));
 });
 
 it("keeps the test workers' compile cache under node_modules/.cache unless the caller chose one", () => {

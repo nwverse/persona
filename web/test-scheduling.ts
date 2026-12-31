@@ -73,19 +73,38 @@ export interface ShardableItem {
   weight: number;
 }
 
+// Extra initial load assigned to shard 1/N so it carries fewer Vitest files in exchange for running the
+// Node regression scripts in web/scripts/run-tests.mjs (~8–10s).
+const SHARD_ONE_NODE_OVERHEAD_MS = 10_000;
+
 /**
  * Deterministic LPT (Longest Processing Time first) disjoint partition into `count` shards.
  * Every input item appears in exactly one shard index in 1..count; ties break lexicographically by key.
+ * When `reverseBuckets` is true (used in the core-only pass where `PERSONA_WEB_MODULES=none`), bucket `i` maps
+ * to shard `count - i` so the heaviest files (e.g. InterfaceLayoutPage.test.tsx ~81s full + ~62s core-only,
+ * ChatView.send-outcome.test.tsx ~63s + ~60s) never hit the same runner twice across the full and core-only passes.
+ * `firstShardBias` pre-loads shard 1's bucket so shard 1 stays balanced despite running the Node regression scripts.
  */
-export function selectWeightedShard<T extends ShardableItem>(items: readonly T[], index: number, count: number): T[] {
+export function selectWeightedShard<T extends ShardableItem>(
+  items: readonly T[],
+  index: number,
+  count: number,
+  options: { reverseBuckets?: boolean; firstShardBias?: number } = {},
+): T[] {
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(count) || index < 1 || count < 1 || index > count) {
     throw new Error(`invalid shard ${index}/${count}`);
   }
+  const reverseBuckets = Boolean(options.reverseBuckets);
+  const firstShardBias = options.firstShardBias ?? 0;
   const ordered = [...items].sort((a, b) => (b.weight - a.weight) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   const loads = new Array<number>(count).fill(0);
   const counts = new Array<number>(count).fill(0);
+  if (firstShardBias > 0) {
+    const shardOneBucket = reverseBuckets ? count - 1 : 0;
+    loads[shardOneBucket] = firstShardBias;
+  }
   const picked: T[] = [];
-  const target = index - 1;
+  const target = reverseBuckets ? count - index : index - 1;
   for (const item of ordered) {
     let best = 0;
     for (let i = 1; i < count; i++) {
@@ -112,6 +131,8 @@ interface SequencerCtxLike {
 /**
  * Vitest TestSequencer that uses deterministic LPT weighted sharding (`shard`) and longest-first execution (`sort`)
  * so the heaviest files start immediately on worker 0 instead of creating a long single-file tail at the end of a shard.
+ * In core-only runs (`PERSONA_WEB_MODULES=none`), bucket indices reverse so no runner receives the #1 heaviest suite
+ * in both the ordinary and core-only passes.
  */
 export class WeightedShardSequencer {
   private readonly ctx: SequencerCtxLike;
@@ -137,7 +158,11 @@ export class WeightedShardSequencer {
   async shard<T extends SequencerSpecLike>(files: T[]): Promise<T[]> {
     const shard = this.ctx.config.shard;
     if (!shard) return [...files];
-    return selectWeightedShard(this.annotate(files), shard.index, shard.count).map((entry) => entry.spec);
+    const coreOnly = process.env.PERSONA_WEB_MODULES === "none";
+    return selectWeightedShard(this.annotate(files), shard.index, shard.count, {
+      reverseBuckets: coreOnly,
+      firstShardBias: SHARD_ONE_NODE_OVERHEAD_MS,
+    }).map((entry) => entry.spec);
   }
 
   async sort<T extends SequencerSpecLike>(files: T[]): Promise<T[]> {
