@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -41,14 +42,6 @@ import (
 
 // InboxAgentConfig is manager.json's inbox.agent (the hub hands it over in InboxConfig).
 type InboxAgentConfig = assistantwire.InboxAgentConfig
-
-func agentConcurrency(c InboxAgentConfig) int { return c.EffectiveConcurrency() }
-
-func agentTimeout(c InboxAgentConfig) time.Duration {
-	return inboxreconcile.AgentTimeout(c.TimeoutMinutes)
-}
-
-func agentMaxAge(c InboxAgentConfig) time.Duration { return inboxreconcile.AgentMaxAge(c.MaxAgeHours) }
 
 const (
 	AgentFailed = record.AgentFailed
@@ -133,10 +126,10 @@ func (s *Service) handPass(ctx context.Context) {
 	s.sweepInboxAgents(ctx, cfg, now)
 	clearInboxDebouncesForCfg(ctx, s, cfg, now)
 	checkInboxAutoAgents(ctx, s, now, false)
-	s.gateReplyPolicyQueue(ctx, policy, now.Add(-agentMaxAge(cfg)))
+	s.gateReplyPolicyQueue(ctx, policy, now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)))
 	// The legacy queue gate runs in startInboxAgents below; filter escalated rows under b.mu while escalating so held/blocked
 	// items stay out of task judging and supervision without racing concurrent inbox writes.
-	escalated, taskWrites := b.escalateWithPolicyAndDebounce(now.Add(-agentMaxAge(cfg)), now, policy, fullCfg.ReplyPolicy, cfg)
+	escalated, taskWrites := b.escalateWithPolicyAndDebounce(now.Add(-inboxreconcile.AgentMaxAge(cfg.MaxAgeHours)), now, policy, fullCfg.ReplyPolicy, cfg)
 	linked := map[ledger.Ref]bool{}
 	if tasks := s.activeTasks(ctx); len(tasks) > 0 { // which of the user's tasks a new one is about
 		for _, w := range taskWrites {
@@ -203,7 +196,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	if len(only) > 0 {
 		among = func(id, last string) bool { return slices.Contains(only, source.NewMove(id, last)) }
 	}
-	starts, adopted := b.ReserveStarts(ctx, agentConcurrency(cfg), ledger.NewReplyRules(fullCfg.ReplyPolicy, fullCfg.Visibility),
+	starts, adopted := b.ReserveStarts(ctx, cfg.EffectiveConcurrency(), ledger.NewReplyRules(fullCfg.ReplyPolicy, fullCfg.Visibility),
 		func(id string) (SessionRef, bool) { ref, ok := byEvent[id]; return ref, ok }, among, now)
 	for _, it := range adopted {
 		s.deliverNotes(ctx, it) // nothing goes for an undone one (no conversation)
@@ -246,7 +239,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		var richSnap inboxcontext.ItemSnapshot
 		if allowKBContext {
 			promptAgent.KnowledgeDir = s.knowledge.Dir()
-			promptAgent.RecentChatMatters = recentChatMatters(first.Filed(), item, now, window, loc)
+			promptAgent.RecentChatMatters = assist.RecentChatMatters(first.Filed(), item, now, window, loc)
 			richSnap = b.richContextSnapshotLocked(item, chat)
 		}
 		render := inboxreconcile.ProcessingPrompt(r.Turn(), promptAgent, inboxProcessingSource())
@@ -316,19 +309,6 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	if len(only) == 0 {
 		syncInboxDebounceWake(s, fullCfg.Agent, time.Now())
 	}
-}
-
-// recentChatMatters are the matters of the item's chat that were filed lately, for its conversation's first message.
-func recentChatMatters(filed []record.InboxItem, it *record.InboxItem, now time.Time, window time.Duration, loc *time.Location) []prompts.InboxRecentChatMatter {
-	matters := map[string]record.InboxItem{}
-	for _, o := range filed {
-		matters[o.ID] = o
-	}
-	key := it.ChatKey()
-	return inboxautoagent.SelectRecentChatMatters(matters, it.ID, key, now, window, inboxautoagent.MaxRecentChatMatters, loc,
-		func(o record.InboxItem) (string, string, string, string, string, string, time.Time, bool) {
-			return o.ID, key, o.Title, o.Summary, o.Recap, o.DoneBy, *o.DoneAt, true
-		})
 }
 
 // startInboxAgentAuthorized receives the exact authorization tuple captured under the same lock as the prompt. Device
@@ -495,12 +475,12 @@ func (s *Service) judgeInboxTurn(ctx context.Context, t ledger.Turn, cfg InboxAg
 		}
 		// Only a session known to be unsettled waits past this bound. A link evicted by the chain cap, a session the
 		// node definitively says is gone, or an unreachable node keeps the old four-timeout fallback instead of hanging.
-		if t.Longer(4*agentTimeout(cfg), now) {
+		if t.Longer(4*inboxreconcile.AgentTimeout(cfg.TimeoutMinutes), now) {
 			end := ledger.TurnTimedOut(i18n.T(s.lang(ctx), "assistant-inbox_agent.timeout"), false)
 			return &end, nil
 		}
 	case record.HandlingLooking:
-		if t.Longer(agentTimeout(cfg), now) {
+		if t.Longer(inboxreconcile.AgentTimeout(cfg.TimeoutMinutes), now) {
 			end := ledger.TurnTimedOut(i18n.T(s.lang(ctx), "assistant-inbox_agent.timeout"), t.FromWaiting())
 			return &end, nil
 		}

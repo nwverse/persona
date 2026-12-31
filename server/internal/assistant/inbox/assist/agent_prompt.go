@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -54,4 +55,17 @@ func (s *Sorter) AgentSourceRef(it *record.InboxItem, larkDefault int) inboxcont
 		return inboxcontext.NewMailAgentSourceRef(it.Mail.AccountID, it.Mail.Mailbox, it.Mail.UIDs[len(it.Mail.UIDs)-1])
 	}
 	return inboxcontext.AgentSourceRef{}
+}
+
+// RecentChatMatters are the matters of the item's chat that were filed lately, for its conversation's first message.
+func RecentChatMatters(filed []record.InboxItem, it *record.InboxItem, now time.Time, window time.Duration, loc *time.Location) []prompts.InboxRecentChatMatter {
+	matters := map[string]record.InboxItem{}
+	for _, o := range filed {
+		matters[o.ID] = o
+	}
+	key := it.ChatKey()
+	return inboxautoagent.SelectRecentChatMatters(matters, it.ID, key, now, window, inboxautoagent.MaxRecentChatMatters, loc,
+		func(o record.InboxItem) (string, string, string, string, string, string, time.Time, bool) {
+			return o.ID, key, o.Title, o.Summary, o.Recap, o.DoneBy, *o.DoneAt, true
+		})
 }

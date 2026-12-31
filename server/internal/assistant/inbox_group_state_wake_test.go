@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -480,7 +481,7 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	h.Service.deliverPending(ctx)
 	cfg := InboxAgentConfig{Enabled: true}
-	started := time.Now().Add(-agentTimeout(cfg) - time.Minute)
+	started := time.Now().Add(-inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Minute)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	oldBack := it.Agent.Back
@@ -868,7 +869,7 @@ func TestInboxGroupStateWakeOlderAgentStopDoesNotRefreshNewerAgentTimeout(t *tes
 	}
 
 	cfg := InboxAgentConfig{Enabled: true, TimeoutMinutes: 1}
-	started := time.Now().UTC().Add(-4*agentTimeout(cfg) - time.Second)
+	started := time.Now().UTC().Add(-4*inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Second)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	h.Service.inbox.Release()
@@ -922,7 +923,7 @@ func TestInboxGroupStateWakeReplyDoesNotRefreshCurrentAgentTimeout(t *testing.T)
 	h.Service.inboxAgentStarted(ctx, "session-1", "box", "agent-session", "synthetic Agent task")
 
 	cfg := InboxAgentConfig{Enabled: true, TimeoutMinutes: 1}
-	started := time.Now().UTC().Add(-4*agentTimeout(cfg) - time.Second)
+	started := time.Now().UTC().Add(-4*inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Second)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	h.Service.inbox.Release()
