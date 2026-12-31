@@ -511,3 +511,227 @@ func TestH10_WorkflowGateUsesCompositeWindowAuthorityAndDayDedupeKey(t *testing.
 		t.Fatalf("H10 violation: withWorkflowStimulus collapsed cross-day evidence with same N/Quote: %+v", merged)
 	}
 }
+
+func TestP0_1_HistoryThenLiveSameCoordUpgradesAndSurvivesPurge(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+
+	text := "Project Cedar uses Postgres for primary state."
+	id := EntryID(entry.World, entry.Action, text, "")
+
+	// Step 1: History backfill observes (chats/p01-dm, 2025-07-01, N=1, Seq=0) first -> Count=0, Era=history.
+	histEntry := &entry.Entry{
+		ID:     id,
+		Facet:  entry.World,
+		Grain:  entry.Action,
+		Text:   text,
+		Status: entry.Candidate,
+		Count:  0,
+		First:  "2025-07-01",
+		Last:   "2025-07-01",
+		Evidence: []entry.Evidence{{
+			Source:  entry.SrcChat,
+			Ref:     "chats/p01-dm",
+			Day:     "2025-07-01",
+			N:       1,
+			Seq:     0,
+			Speaker: "Owner",
+			Who:     entry.WhoSelf,
+			Quote:   text,
+			Era:     entry.EraHistory,
+		}},
+	}
+	st.Lock()
+	if _, err := c.ObserveHistoryLocked([]*entry.Entry{histEntry}, "history-p01"); err != nil {
+		st.Unlock()
+		t.Fatalf("ObserveHistoryLocked: %v", err)
+	}
+	gotHist := st.S.Entries[id]
+	if gotHist == nil || gotHist.Count != 0 {
+		st.Unlock()
+		t.Fatalf("expected initial history entry with Count=0, got %+v", gotHist)
+	}
+
+	// Step 2: Live Daily pass re-observes the EXACT same (Ref, Day, N, Seq) with Era="".
+	liveSighting := &entry.Entry{
+		Facet:  entry.World,
+		Grain:  entry.Action,
+		Text:   text,
+		Status: entry.Candidate,
+		First:  "2025-07-01",
+		Last:   "2025-07-01",
+		Evidence: []entry.Evidence{{
+			Source:  entry.SrcChat,
+			Ref:     "chats/p01-dm",
+			Day:     "2025-07-01",
+			N:       1,
+			Seq:     0,
+			Speaker: "Owner",
+			Who:     entry.WhoSelf,
+			Quote:   text,
+			Era:     "",
+		}},
+	}
+	obsID := c.Observe(liveSighting, "daily-p01")
+	if obsID != id {
+		st.Unlock()
+		t.Fatalf("live Observe returned %q, want %q", obsID, id)
+	}
+	upgraded := st.S.Entries[id]
+	upgradedEv := st.S.EntryEvidence(upgraded)
+	if len(upgradedEv) != 1 || upgradedEv[0].Era != "" {
+		st.Unlock()
+		t.Fatalf("P0-1 violation: same-coord live sighting did not upgrade history row to live: %+v", upgradedEv)
+	}
+	if upgraded.Count < 1 {
+		st.Unlock()
+		t.Fatalf("P0-1 violation: Count = %d after live upgrade, want >= 1", upgraded.Count)
+	}
+	if upgraded.Claims == nil {
+		st.Unlock()
+		t.Fatalf("P0-1 violation: Claims nil after live upgrade")
+	}
+	if ok, reason := upgraded.Claims.ReadableFor(upgradedEv); !ok {
+		st.Unlock()
+		t.Fatalf("P0-1 violation: Claims unreadable after live upgrade: %s", reason)
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatalf("st.Save: %v", err)
+	}
+
+	// Step 3: Run history-purge -> live-upgraded entry MUST survive with Count >= 1!
+	purgeRep := history.PurgeHistoryEraEntries(st.S.Entries)
+	st.Unlock()
+	if purgeRep.PurgedEntries != 0 {
+		t.Fatalf("P0-1 violation: PurgeHistoryEraEntries deleted %d live-upgraded entry(ies), want 0", purgeRep.PurgedEntries)
+	}
+	st.Lock()
+	after := st.S.Entries[id]
+	afterEv := st.S.EntryEvidence(after)
+	st.Unlock()
+	if after == nil || after.Count < 1 || len(afterEv) != 1 || afterEv[0].Era != "" {
+		t.Fatalf("P0-1 violation: live-upgraded entry damaged after purge: ent=%+v ev=%+v", after, afterEv)
+	}
+
+	// Step 4: Verify events.jsonl v2 replay reproduces upgraded live evidence and Count >= 1!
+	replayed, err := ReplayEventsFrom(st.StreamEvents)
+	if err != nil {
+		t.Fatalf("ReplayEventsFrom: %v", err)
+	}
+	reEnt := replayed[id]
+	if reEnt == nil || reEnt.Count < 1 || len(reEnt.Evidence) != 1 || reEnt.Evidence[0].Era != "" {
+		t.Fatalf("P0-1 violation: event replay did not preserve live upgrade: ent=%+v", reEnt)
+	}
+}
+
+func TestP1_2_PreStageMatchesObserveOverlapTwinAndCrashRecovery(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	c := &Curator{St: st}
+
+	// Two overlapping candidates from the same line with high Jaccard similarity
+	// (overlapTwin threshold) so Observe merges candidate 2 into candidate 1's ID.
+	cand1 := &entry.Entry{
+		Facet:  entry.World,
+		Grain:  entry.Action,
+		Text:   "Project Cedar deploys Postgres cluster to harbor-west.",
+		Status: entry.Candidate,
+		Count:  0,
+		First:  "2025-07-10",
+		Last:   "2025-07-10",
+		Evidence: []entry.Evidence{{
+			Source:  entry.SrcChat,
+			Ref:     "chats/p12-dm",
+			Day:     "2025-07-10",
+			N:       5,
+			Speaker: "Owner",
+			Who:     entry.WhoSelf,
+			Quote:   "Project Cedar deploys Postgres cluster to harbor-west.",
+			Era:     entry.EraHistory,
+		}},
+	}
+	cand2 := &entry.Entry{
+		Facet:  entry.World,
+		Grain:  entry.Action,
+		Text:   "Project Cedar deploys Postgres cluster to harbor-west",
+		Status: entry.Candidate,
+		Count:  0,
+		First:  "2025-07-10",
+		Last:   "2025-07-10",
+		Evidence: []entry.Evidence{{
+			Source:  entry.SrcChat,
+			Ref:     "chats/p12-dm",
+			Day:     "2025-07-10",
+			N:       5,
+			Seq:     1,
+			Speaker: "Owner",
+			Who:     entry.WhoSelf,
+			Quote:   "Project Cedar deploys Postgres cluster to harbor-west.",
+			Era:     entry.EraHistory,
+		}},
+	}
+
+	var stagedSnap []*entry.Entry
+	st.Lock()
+	written, err := c.ObserveHistoryLockedWithPreStage([]*entry.Entry{cand1, cand2}, "history-p12", func(staged []*entry.Entry) error {
+		for _, s := range staged {
+			stagedSnap = append(stagedSnap, s.Clone())
+		}
+		return st.StageHistoryEntries(staged)
+	})
+	if err != nil {
+		st.Unlock()
+		t.Fatalf("ObserveHistoryLockedWithPreStage: %v", err)
+	}
+	liveCount := len(st.S.Entries)
+	var liveEntry *entry.Entry
+	for _, e := range st.S.Entries {
+		liveEntry = e.Clone()
+		liveEntry.Evidence = st.S.EntryEvidence(e)
+	}
+	st.Unlock()
+
+	if len(stagedSnap) != 1 || liveCount != 1 || len(written) != 1 {
+		t.Fatalf("P1-2 violation: overlap twins split! staged=%d live=%d written=%d", len(stagedSnap), liveCount, len(written))
+	}
+	if stagedSnap[0].ID != liveEntry.ID {
+		t.Fatalf("P1-2 violation: staged ID %q != observed ID %q", stagedSnap[0].ID, liveEntry.ID)
+	}
+	if stagedSnap[0].Claims == nil {
+		t.Fatalf("P1-2 violation: staged preview missing initialized Claims")
+	}
+	if ok, reason := stagedSnap[0].Claims.ReadableFor(stagedSnap[0].Evidence); !ok {
+		t.Fatalf("P1-2 violation: staged preview Claims unreadable: %s", reason)
+	}
+	if stagedSnap[0].Status != entry.Candidate || stagedSnap[0].Count != 0 || stagedSnap[0].First != "2025-07-10" || stagedSnap[0].Last != "2025-07-10" {
+		t.Fatalf("P1-2 violation: staged preview metadata mismatch: %+v", stagedSnap[0])
+	}
+
+	// Simulate crash before st.Save(): reopening store replays history/staged-entries.jsonl
+	// and MUST recover exactly 1 entry (matching liveEntry.ID, zero split)!
+	reopened, err := store.Open(dir)
+	if err != nil {
+		t.Fatalf("reopen store after crash: %v", err)
+	}
+	reopened.Lock()
+	defer reopened.Unlock()
+	if len(reopened.S.Entries) != 1 {
+		t.Fatalf("P1-2 violation: crash recovery from staged-entries split into %d entries, want 1", len(reopened.S.Entries))
+	}
+	recEnt := reopened.S.Entries[liveEntry.ID]
+	if recEnt == nil || recEnt.Claims == nil {
+		t.Fatalf("P1-2 violation: recovered entry missing or lacks Claims: %+v", recEnt)
+	}
+	recEv := reopened.S.EntryEvidence(recEnt)
+	if len(recEv) != 2 {
+		t.Fatalf("P1-2 violation: recovered entry evidence len = %d, want 2 (both overlap sightings)", len(recEv))
+	}
+}

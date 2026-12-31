@@ -92,7 +92,14 @@ const maxEvidence = 60
 // overlapTwin is a live action of the same facet (and person) citing one of the same lines of the same unit and day
 // with nearly the same text: what two overlapping parts of one long unit both saw (dailyOverlapTokens).
 func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
-	if e.Grain != entry.Action || s.EntryEvidenceCount(e) == 0 {
+	if s == nil {
+		return nil
+	}
+	return overlapTwinInMap(s, s.Entries, e)
+}
+
+func overlapTwinInMap(s *store.State, pool map[string]*entry.Entry, e *entry.Entry) *entry.Entry {
+	if e == nil || e.Grain != entry.Action || s.EntryEvidenceCount(e) == 0 || len(pool) == 0 {
 		return nil
 	}
 	type at struct {
@@ -112,9 +119,9 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 	if len(lines) == 0 && len(quotes) == 0 {
 		return nil
 	}
-	for _, id := range sortedKeys(s.Entries) {
-		o := s.Entries[id]
-		if o.Grain != entry.Action || o.Facet != e.Facet || o.Person != e.Person || o.Deleted || !o.Live() {
+	for _, id := range sortedKeys(pool) {
+		o := pool[id]
+		if o == nil || o.Grain != entry.Action || o.Facet != e.Facet || o.Person != e.Person || o.Deleted || !o.Live() {
 			continue
 		}
 		oEv := s.EntryEvidence(o)
@@ -441,6 +448,21 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
 	}
+	rawObs := initNewObservedEntryCore(c, s, e, id, minDay, maxDay, isHistory, now, c.applicabilityMergeMode(), opts)
+	if c.fastObsSink != nil && len(rawObs) > 0 {
+		c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
+	}
+	c.putNewEntry(e)
+	c.commitFullAt(entry.EvObserve, e, "", "", run, now)
+	c.recordObservedForClaimsReread(id, e.Evidence)
+	return id
+}
+
+// initNewObservedEntryCore initializes a brand-new observed entry (status, count,
+// date span, valid_from, scopes, Claims, observed provenance, recount, Updated).
+// Shared by Curator.Observe and ObserveHistoryLockedWithPreStage so pre-staged
+// snapshots are field-for-field equivalent to the live commit (P1-2).
+func initNewObservedEntryCore(c *Curator, s *store.State, e *entry.Entry, id, minDay, maxDay string, isHistory bool, now, mergeMode string, opts claimObserveOpts) []entry.ClaimObs {
 	e.ID = id
 	if isHistory {
 		// History invariants: newly observed all-history entries stay Candidate with Count=0.
@@ -467,18 +489,12 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if e.Facet == entry.World && e.Predicate != "" && e.ValidFrom == "" {
 		e.ValidFrom = e.First // a relation holds from when it was first seen until newer evidence says otherwise
 	}
-	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(c.applicabilityMergeMode(), ScopeParty{}, scopePartyOfInState(c.St.S, e))
+	e.Scopes, e.ScopeDefaulted = accumulateScopesForMode(mergeMode, ScopeParty{}, scopePartyOfInState(s, e))
 	rawObs := initNewEntryClaimsWithOpts(e, opts)
-	if c.fastObsSink != nil && len(rawObs) > 0 {
-		c.fastObsSink[id] = append(c.fastObsSink[id], rawObs...)
-	}
-	entry.AccumulateObservedProvenance(e, e.Evidence, c.quoteHintLookup())
+	entry.AccumulateObservedProvenance(e, s.EntryEvidence(e), c.quoteHintLookup())
 	recountOwn(e)
 	e.Updated = now
-	c.putNewEntry(e)
-	c.commitFullAt(entry.EvObserve, e, "", "", run, now)
-	c.recordObservedForClaimsReread(id, e.Evidence)
-	return id
+	return rawObs
 }
 
 // mergeSightingDelta applies mergeSighting (and optional scope union) to old and returns the minimal v2 EventPatch.
@@ -540,15 +556,17 @@ func mergeSightingDeltaCoreWithOpts(c *Curator, old, e *entry.Entry, day string,
 	prevEv := slices.Clone(old.Evidence)
 	var deltaEv []entry.Evidence
 	if opts.deltaOnly && !opts.hasExplicitObs {
-		prevLines := make(map[string]bool, len(prevEv))
+		prevEra := make(map[string]string, len(prevEv))
 		for _, row := range prevEv {
-			prevLines[fmt.Sprintf("%s@%s#%d#%d", row.Ref, row.Day, row.N, row.Seq)] = true
+			k := fmt.Sprintf("%s@%s#%d#%d", row.Ref, row.Day, row.N, row.Seq)
+			prevEra[k] = row.Era
 		}
 		deltaEv = []entry.Evidence{}
 		for _, row := range e.Evidence {
 			k := fmt.Sprintf("%s@%s#%d#%d", row.Ref, row.Day, row.N, row.Seq)
-			if !prevLines[k] {
-				prevLines[k] = true
+			oldEra, exists := prevEra[k]
+			if !exists || (oldEra == entry.EraHistory && row.Era != entry.EraHistory) {
+				prevEra[k] = row.Era
 				deltaEv = append(deltaEv, row)
 			}
 		}
@@ -657,21 +675,31 @@ func (c *Curator) quoteHintLookup() entry.SessionHintLookup {
 }
 
 // mergeSighting adds a new sighting's evidence and count (one per session and day).
+// When a live sighting arrives at the exact (Ref, Day, N, Seq) coordinate of an
+// existing EraHistory row, live identity takes precedence: the history row is
+// upgraded in-place to the live row and counts as a fresh live sighting (P0-1)
+// so history-purge can never delete a live-confirmed entry.
 func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLookup) {
-	seen := map[string]bool{}
-	lines := map[string]bool{}
-	for _, ev := range old.Evidence {
-		seen[ev.Ref+"@"+ev.Day] = true
-		lines[fmt.Sprintf("%s@%s#%d#%d", ev.Ref, ev.Day, ev.N, ev.Seq)] = true
+	liveSeen := map[string]bool{}
+	lineIdx := map[string]int{}
+	for i, ev := range old.Evidence {
+		if ev.Era != entry.EraHistory {
+			liveSeen[ev.Ref+"@"+ev.Day] = true
+		}
+		lineIdx[fmt.Sprintf("%s@%s#%d#%d", ev.Ref, ev.Day, ev.N, ev.Seq)] = i
 	}
 	fresh := false
 	for _, ev := range e.Evidence {
-		if ev.Era != entry.EraHistory && !seen[ev.Ref+"@"+ev.Day] {
+		if ev.Era != entry.EraHistory && !liveSeen[ev.Ref+"@"+ev.Day] {
 			fresh = true
+			liveSeen[ev.Ref+"@"+ev.Day] = true
 		}
-		if k := fmt.Sprintf("%s@%s#%d#%d", ev.Ref, ev.Day, ev.N, ev.Seq); !lines[k] {
-			lines[k] = true
+		k := fmt.Sprintf("%s@%s#%d#%d", ev.Ref, ev.Day, ev.N, ev.Seq)
+		if idx, exists := lineIdx[k]; !exists {
+			lineIdx[k] = len(old.Evidence)
 			old.Evidence = append(old.Evidence, ev)
+		} else if old.Evidence[idx].Era == entry.EraHistory && ev.Era != entry.EraHistory {
+			old.Evidence[idx] = ev
 		}
 	}
 	// Persist ObservedSceneTypes and ObservedUserWeeks monotonically BEFORE trimEvidence(maxEvidence=60)

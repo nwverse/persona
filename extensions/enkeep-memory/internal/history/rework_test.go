@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 )
 
@@ -170,12 +175,22 @@ func TestH08_RepackAfterFreshReadAndFingerprintVerify(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Each day is ~5000 tokens (~20000 ASCII chars); together ~10000 > 8000 DefaultPackMaxBodyTokens.
-		// Enqueue with stale small Tokens=500 so scan-time packing bundles both days into 1 work item!
+		// P1-7: scan-phase ReadDay returns a small ~100-token message so scan-time
+		// packing bundles BOTH days into ONE work item; execution-phase ReadDay
+		// returns ~5250 tokens per day (~10500 > 8000 DefaultPackMaxBodyTokens), so
+		// removing processWork's fresh-read re-pack MUST fail this test!
 		bigBody := strings.Repeat("harbor deploy status report ", 750) // ~21000 chars -> ~5250 tokens
-		kb := newFakeKB()
-		kb.addDay("c1", "2025-06-01", []string{"10:00 A: " + bigBody}, "")
-		kb.addDay("c1", "2025-06-02", []string{"10:00 A: " + bigBody}, "")
+		baseKB := newFakeKB()
+		baseKB.addDay("c1", "2025-06-01", []string{"10:00 A: " + bigBody}, "")
+		baseKB.addDay("c1", "2025-06-02", []string{"10:00 A: " + bigBody}, "")
+		kb := &growingScanKB{
+			inner: baseKB,
+			smallDays: map[string]KBDay{
+				"c1|2025-06-01": {Day: "2025-06-01", Messages: []KBMessage{{N: 1, Text: "10:00 A: short scan snapshot day one message"}}},
+				"c1|2025-06-02": {Day: "2025-06-02", Messages: []KBMessage{{N: 1, Text: "10:00 A: short scan snapshot day two message"}}},
+			},
+			reads: map[string]int{},
+		}
 		q := hs.TypedQueue()
 		for _, it := range []QueueItem{
 			{Chat: "c1", Day: "2025-06-01", Fingerprint: "fp-big-1", Era: EraHistory, Kind: QueueKindEnqueued},
@@ -467,4 +482,318 @@ func TestH13_DuplicateDayMultipleFingerprintsNeverPackTogether(t *testing.T) {
 	if len(keys) != 2 {
 		t.Fatalf("H13 violation: expected 2 distinct archived keys for same-day multi-fingerprint items, got %d (%v)", len(keys), keys)
 	}
+}
+
+// growingScanKB returns smallDays on the first ReadDay per (chat, day) (scan phase)
+// and delegates to inner (large body) on subsequent reads (execution phase).
+type growingScanKB struct {
+	inner     *fakeKB
+	smallDays map[string]KBDay
+	mu        sync.Mutex
+	reads     map[string]int
+}
+
+func (g *growingScanKB) ListChats(ctx context.Context) ([]KBChat, error) {
+	return g.inner.ListChats(ctx)
+}
+
+func (g *growingScanKB) ReadDay(ctx context.Context, chatID, day string) (KBDay, error) {
+	key := chatID + "|" + day
+	g.mu.Lock()
+	g.reads[key]++
+	n := g.reads[key]
+	g.mu.Unlock()
+	if n == 1 {
+		if small, ok := g.smallDays[key]; ok {
+			return small, nil
+		}
+	}
+	return g.inner.ReadDay(ctx, chatID, day)
+}
+
+func (g *growingScanKB) GetChatMeta(ctx context.Context, chatID string) (KBMeta, error) {
+	return g.inner.GetChatMeta(ctx, chatID)
+}
+
+func TestP1_4_MultiDayArchiveFailureOnLaterDayDoesNotAckEarlierDay(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	kb.addDay("p14-chat", "2025-10-01", []string{"09:00 " + norm.Me + ": Project Cedar uses Postgres."}, "")
+	kb.addDay("p14-chat", "2025-10-02", []string{"10:00 " + norm.Me + ": Project Cedar runs in harbor-west."}, "")
+	q := hs.TypedQueue()
+	for _, it := range []QueueItem{
+		{Chat: "p14-chat", Day: "2025-10-01", Fingerprint: "fp-p14-1", Era: EraHistory, Kind: QueueKindEnqueued},
+		{Chat: "p14-chat", Day: "2025-10-02", Fingerprint: "fp-p14-2", Era: EraHistory, Kind: QueueKindEnqueued},
+	} {
+		if _, err := q.EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var appendCalls atomic.Int32
+	arch.writeMemberHook = func(f *os.File, data []byte) error {
+		if appendCalls.Add(1) == 2 {
+			return errors.New("simulated disk failure archiving Day 2")
+		}
+		if _, werr := f.Write(data); werr != nil {
+			return werr
+		}
+		return f.Sync()
+	}
+
+	sink := &memorySink{}
+	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+		return `{"observations":[],"facts":[]}`, nil
+	})
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.Model = caller
+	cfg.Sink = sink
+	cfg.MaxUnitsPerRun = 10
+	cfg.MemorySample = func() int64 { return 10 }
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if rep.Acked != 0 {
+		t.Fatalf("P1-4 violation: Day 1 was prematurely Acked (%d) despite Day 2 archive failure", rep.Acked)
+	}
+	pending, err := q.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("P1-4 violation: pending len = %d, want 2 (both days must retry together)", len(pending))
+	}
+	outcomeCalls := 0
+	for _, oc := range rep.Outcomes {
+		outcomeCalls += oc.ModelCalls
+	}
+	if outcomeCalls != rep.ModelCalls || rep.ModelCalls != 1 {
+		t.Fatalf("P1-4/H14 violation: sum(outcome.ModelCalls)=%d rep.ModelCalls=%d, want 1/1", outcomeCalls, rep.ModelCalls)
+	}
+}
+
+func TestP1_5_CommitLoopChecksStopOnDayZeroAndGlobalYield(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := newFakeKB()
+	kb.addDay("p15-chat", "2025-10-10", []string{"09:00 " + norm.Me + ": Day one content long enough for admission."}, "")
+	kb.addDay("p15-chat", "2025-10-11", []string{"10:00 " + norm.Me + ": Day two content long enough for admission."}, "")
+	q := hs.TypedQueue()
+	for _, it := range []QueueItem{
+		{Chat: "p15-chat", Day: "2025-10-10", Fingerprint: "fp-p15-1", Era: EraHistory, Kind: QueueKindEnqueued},
+		{Chat: "p15-chat", Day: "2025-10-11", Fingerprint: "fp-p15-2", Era: EraHistory, Kind: QueueKindEnqueued},
+	} {
+		if _, err := q.EnqueueIfNew(it); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var memSpike atomic.Bool
+	caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+		// Trigger memory pressure right as the model call finishes, BEFORE Phase B Day 0 commits!
+		memSpike.Store(true)
+		return `{"observations":[],"facts":[]}`, nil
+	})
+	sink := &memorySink{}
+	cfg := DefaultExecConfig()
+	cfg.Mode = ModePilot
+	cfg.Now = fixedClock()
+	cfg.Model = caller
+	cfg.Sink = sink
+	cfg.MaxUnitsPerRun = 10
+	cfg.MemoryYieldMiB = 200
+	cfg.MemorySample = func() int64 {
+		if memSpike.Load() {
+			return 350
+		}
+		return 50
+	}
+
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if !rep.Yielded || rep.Acked != 0 {
+		t.Fatalf("P1-5 violation: expected memory yield BEFORE committing Day 0 (Yielded=%v Acked=%d rep=%+v)", rep.Yielded, rep.Acked, rep)
+	}
+	pending, err := q.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 2 {
+		t.Fatalf("P1-5 violation: pending len = %d, want 2", len(pending))
+	}
+	outcomeCalls := 0
+	for _, oc := range rep.Outcomes {
+		outcomeCalls += oc.ModelCalls
+	}
+	if outcomeCalls != rep.ModelCalls || rep.ModelCalls != 1 {
+		t.Fatalf("P1-5/H14 violation: sum(outcome.ModelCalls)=%d rep.ModelCalls=%d, want 1/1", outcomeCalls, rep.ModelCalls)
+	}
+}
+
+func TestP1_6_RawArchiveMaxSizeGuardTruncateRollbackAndTailRepair(t *testing.T) {
+	arch, err := NewMonthlyRawArchive(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Oversized record (> 16 MiB maxLogLine) is rejected before touching disk.
+	oversized := RawEntry{
+		Key:  "k-oversized",
+		Chat: "c-big",
+		Day:  "2025-11-01",
+		Text: strings.Repeat("x", maxLogLine+1024),
+	}
+	if err := arch.Append("2025-11", oversized); err == nil {
+		t.Fatalf("P1-6 violation: expected Append to reject record > 16 MiB")
+	}
+
+	// 2. Append valid record 1, then inject partial write + error on record 2 ->
+	//    Append truncates back to pre-append size and StreamMonth stays clean!
+	good1 := RawEntry{Key: "k-good-1", Chat: "c1", Day: "2025-11-01", Text: `{"observations":[],"facts":[]}`}
+	if err := arch.Append("2025-11", good1); err != nil {
+		t.Fatalf("Append good1: %v", err)
+	}
+	arch.writeMemberHook = func(f *os.File, data []byte) error {
+		// Write half a gzip member and then fail!
+		_, _ = f.Write(data[:len(data)/2])
+		return errors.New("simulated mid-write EIO")
+	}
+	bad2 := RawEntry{Key: "k-bad-2", Chat: "c1", Day: "2025-11-02", Text: `{"observations":[],"facts":[]}`}
+	if err := arch.Append("2025-11", bad2); err == nil {
+		t.Fatalf("expected Append error from writeMemberHook")
+	}
+	arch.writeMemberHook = nil
+
+	var got []RawEntry
+	if err := arch.StreamMonth("2025-11", func(e RawEntry) error {
+		got = append(got, e)
+		return nil
+	}); err != nil {
+		t.Fatalf("P1-6 violation: StreamMonth failed after rolled-back write: %v", err)
+	}
+	if len(got) != 1 || got[0].Key != "k-good-1" {
+		t.Fatalf("P1-6 violation: expected [k-good-1] after rollback, got %+v", got)
+	}
+
+	// 3. Simulate a hard power-loss torn tail appended directly to the .jsonl.gz file ->
+	//    RepairCorruptTail truncates the torn tail and recovers good1 cleanly!
+	p := filepath.Join(arch.Dir(), "2025-11.jsonl.gz")
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write([]byte{0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef})
+	_ = f.Close()
+
+	repaired, err := arch.RepairCorruptTail("2025-11")
+	if err != nil || !repaired {
+		t.Fatalf("P1-6 violation: RepairCorruptTail = (%v, %v), want (true, nil)", repaired, err)
+	}
+	got = nil
+	if err := arch.StreamMonth("2025-11", func(e RawEntry) error {
+		got = append(got, e)
+		return nil
+	}); err != nil {
+		t.Fatalf("P1-6 violation: StreamMonth failed after RepairCorruptTail: %v", err)
+	}
+	if len(got) != 1 || got[0].Key != "k-good-1" {
+		t.Fatalf("P1-6 violation: expected [k-good-1] after tail repair, got %+v", got)
+	}
+}
+
+func TestP2_1_EarlyChunkStopReconcilesModelCallsAndReplayRestoresNonReal(t *testing.T) {
+	t.Run("early_chunk_stop_reconciles_model_calls", func(t *testing.T) {
+		hs, err := Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		kb := newFakeKB()
+		kb.addDay("p21-chat", "2025-11-10", []string{
+			"09:00 " + norm.Me + ": First chunk line long enough for admission.",
+			"09:05 " + norm.Me + ": Second chunk line long enough for admission.",
+		}, "")
+		q := hs.TypedQueue()
+		if _, err := q.EnqueueIfNew(QueueItem{Chat: "p21-chat", Day: "2025-11-10", Fingerprint: "fp-p21", Era: EraHistory, Kind: QueueKindEnqueued}); err != nil {
+			t.Fatal(err)
+		}
+
+		var yieldAfterChunk1 atomic.Bool
+		fakePipe := &stubDailyPipeline{
+			chunkFn: func(lines []norm.Line) []DailyChunk {
+				return []DailyChunk{
+					{Part: "1-1", Shown: map[int]bool{1: true}},
+					{Part: "2-2", Shown: map[int]bool{2: true}},
+				}
+			},
+			verifyFn: func(req DailyVerifyRequest) (*DailyVerifyResult, error) {
+				return &DailyVerifyResult{Observations: 0, Entries: []*entry.Entry{}}, nil
+			},
+		}
+		caller := funcCaller(func(_ context.Context, _ ContractRequest) (string, error) {
+			yieldAfterChunk1.Store(true)
+			return `{"observations":[],"facts":[]}`, nil
+		})
+		cfg := DefaultExecConfig()
+		cfg.Mode = ModeShadow
+		cfg.Now = fixedClock()
+		cfg.Model = caller
+		cfg.DailyPipeline = fakePipe
+		cfg.MaxUnitsPerRun = 10
+		cfg.MemorySample = func() int64 { return 10 }
+		cfg.YieldCheck = func(context.Context) (bool, string) {
+			if yieldAfterChunk1.Load() {
+				return true, "daily_run_active"
+			}
+			return false, ""
+		}
+
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		outcomeCalls := 0
+		for _, oc := range rep.Outcomes {
+			outcomeCalls += oc.ModelCalls
+		}
+		if rep.ModelCalls != 1 || outcomeCalls != 1 {
+			t.Fatalf("P2-1 violation: early chunk stop dropped ModelCalls! rep.ModelCalls=%d sum(outcome.ModelCalls)=%d", rep.ModelCalls, outcomeCalls)
+		}
+	})
+
+	t.Run("restore_verified_projection_preserves_non_real_filtered", func(t *testing.T) {
+		raw := RawEntry{
+			Key:             "k-nr",
+			Chat:            "c-nr",
+			Day:             "2025-11-12",
+			Text:            `{"facts":[{"ctx":"hypothetical","claim":"maybe"},{"ctx":"joke","claim":"haha"}],"observations":[{"ctx":"fiction","text":"story"}]}`,
+			PipelineVersion: "daily/25@rules/5",
+			NonRealFiltered: 3,
+		}
+		p := restoreVerifiedProjection(QueueItem{Chat: "c-nr", Day: "2025-11-12", Fingerprint: "fp-nr"}, raw, "2026-12-01T00:00:00Z")
+		if p.NonRealFiltered != 3 {
+			t.Fatalf("P2-1 violation: restoreVerifiedProjection NonRealFiltered = %d, want 3", p.NonRealFiltered)
+		}
+		// Even when NonRealFiltered field is omitted (0) on an earlier archive, fallback counts raw ctx items.
+		rawFallback := raw
+		rawFallback.NonRealFiltered = 0
+		p2 := restoreVerifiedProjection(QueueItem{Chat: "c-nr", Day: "2025-11-12", Fingerprint: "fp-nr"}, rawFallback, "2026-12-01T00:00:00Z")
+		if p2.NonRealFiltered != 3 {
+			t.Fatalf("P2-1 violation: fallback NonRealFiltered = %d, want 3", p2.NonRealFiltered)
+		}
+	})
 }

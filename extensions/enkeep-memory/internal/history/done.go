@@ -60,6 +60,10 @@ type ExtractDoneRecord struct {
 	// composite pack or cross-day verified entry) so replay privacy guards check
 	// every contributing day fail-closed.
 	SourceDays []string `json:"source_days,omitempty"`
+	// SourceDayFingerprints maps each contributing calendar day in SourceDays to
+	// its extraction-time canonical SHA-256 content fingerprint so policy-change
+	// replays fail closed if any contributing day drifted after editing (P0-2).
+	SourceDayFingerprints map[string]string `json:"source_day_fingerprints,omitempty"`
 	// ViaDailyPipeline marks that this extraction was verified through the shared
 	// daily pipeline and archived its verified projection.
 	ViaDailyPipeline bool `json:"via_daily_pipeline,omitempty"`

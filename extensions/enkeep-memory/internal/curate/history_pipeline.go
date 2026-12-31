@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
@@ -591,8 +592,10 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 		}
 	}
 
-	// Phase 1: preflight every surviving candidate (lazy hydration + cold lookup)
-	// and assemble pre-stage snapshots on clones without mutating state or events.
+	// Phase 1: preflight every surviving candidate (lazy hydration + cold lookup +
+	// hot/in-batch overlap twin resolution) and assemble pre-stage snapshots on
+	// detached clones using the exact same initialization & merge helpers as
+	// Curator.Observe (P1-2), without mutating state or events.
 	type readyCandidate struct {
 		entry    *entry.Entry
 		targetID string
@@ -600,6 +603,10 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 	ready := make([]readyCandidate, 0, len(candidates))
 	stagedByID := make(map[string]*entry.Entry, len(candidates))
 	var stagedOrder []string
+	cPreview := &Curator{St: c.St}
+	mergeMode := c.applicabilityMergeMode()
+	nowStr := c.now().UTC().Format(time.RFC3339)
+
 	for i, e := range candidates {
 		if blocked[i] {
 			continue
@@ -609,7 +616,10 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 			continue
 		}
 		var base *entry.Entry
-		if ex := st.S.Entries[id]; ex != nil {
+		var inBatchPreview *entry.Entry
+		if prev := stagedByID[id]; prev != nil {
+			inBatchPreview = prev
+		} else if ex := st.S.Entries[id]; ex != nil {
 			if isProtected(ex) || c.wrongLineageBlocks(ex, id, true) {
 				continue
 			}
@@ -629,7 +639,11 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 				}
 				base = coldOld
 			}
-		} else if entry.ToolErrorKey(e) == "" {
+		}
+		// P1-2: ALWAYS check overlapTwin when exact ID was not found in staged/hot/cold
+		// (matching Curator.Observe even when a cold tier is attached), checking both
+		// hot store entries and earlier newly staged entries in this batch.
+		if inBatchPreview == nil && base == nil && entry.ToolErrorKey(e) == "" {
 			if twin := overlapTwin(st.S, e); twin != nil {
 				if isProtected(twin) || c.wrongLineageBlocks(twin, twin.ID, true) {
 					continue
@@ -640,31 +654,34 @@ func (c *Curator) ObserveHistoryLockedWithPreStage(entries []*entry.Entry, runID
 				}
 				base = fullTwin
 				id = twin.ID
+				if prev := stagedByID[id]; prev != nil {
+					inBatchPreview = prev
+				}
+			} else if batchTwin := overlapTwinInMap(st.S, stagedByID, e); batchTwin != nil {
+				inBatchPreview = batchTwin
+				id = batchTwin.ID
 			}
 		}
 
-		// Build a dry preview snapshot for durable staging before any state/event mutation.
-		preview := stagedByID[id]
+		minDay, maxDay := evidenceDaySpan(candEvs[i])
+		preview := inBatchPreview
 		if preview == nil {
 			if base != nil {
 				preview = base.Clone()
+				stagedOrder = append(stagedOrder, id)
 			} else {
 				preview = e.Clone()
-				preview.ID = id
-				preview.Status = entry.Candidate
-				preview.Count = 0
+				initNewObservedEntryCore(cPreview, st.S, preview, id, minDay, maxDay, true, nowStr, mergeMode, claimObserveOpts{})
 				stagedOrder = append(stagedOrder, id)
 				stagedByID[id] = preview
 				ready = append(ready, readyCandidate{entry: e, targetID: id})
 				continue
 			}
-			stagedOrder = append(stagedOrder, id)
 		}
-		// Merge onto the detached preview clone using the same mergeSighting/Claims rules
-		// without touching c.fastObsSink, c.claimsReread, or any store/event state.
-		_, maxDay := evidenceDaySpan(candEvs[i])
-		cPreview := &Curator{St: c.St}
-		mergeSightingDeltaCoreWithOpts(cPreview, preview, e.Clone(), maxDay, true, c.applicabilityMergeMode(), false, true, runID, claimObserveOpts{})
+		// Merge onto the detached preview clone using the exact same mergeSighting/Claims
+		// rules without touching c.fastObsSink, c.claimsReread, or any store/event state.
+		mergeSightingDeltaCoreWithOpts(cPreview, preview, e.Clone(), maxDay, true, mergeMode, false, true, runID, claimObserveOpts{})
+		preview.Updated = nowStr
 		stagedByID[id] = preview
 		ready = append(ready, readyCandidate{entry: e, targetID: id})
 	}

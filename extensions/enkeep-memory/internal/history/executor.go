@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/provenance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/schema"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 )
 
 // History-lane executor for the structured observation contract. It consumes
@@ -871,9 +872,18 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 		}
 		if !hasDoneChecked {
-			if has, lerr := done.Has(key); lerr == nil {
+			if rec, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint); lerr == nil {
 				hasDoneChecked = true
 				hasDoneRecord = has
+				if has && !archiveWithinPilotMonths(cfg, it.Day, rec.SourceDays, nil) {
+					hasDoneRecord = false
+				}
+			}
+		} else if hasDoneRecord && cfg.Mode == ModePilot && len(cfg.PilotMonths) > 0 {
+			if rec, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint); lerr == nil && has {
+				if !archiveWithinPilotMonths(cfg, it.Day, rec.SourceDays, nil) {
+					hasDoneRecord = false
+				}
 			}
 		}
 		if hasDoneRecord {
@@ -1052,7 +1062,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 	// extraction-done marker, sink commit, periodic checkpoint flush) for one
 	// projected day. Callers do not hold commitMu.
 	finalizeDay := func(r RankedQueueItem, p *UnitProjection, raw, answerPrompt, month, archiveKey string,
-		replayed, hadDone bool, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
+		replayed, hadDone bool, existingRec ExtractDoneRecord, unitModelCalls int, sourceDays []string, sourceDayFPs map[string]string, viaDailyPipeline bool, nowRFCUnit string) UnitOutcome {
 		it := r.Item
 		oc := UnitOutcome{
 			Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
@@ -1093,12 +1103,16 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			guardForMarker := guardID
 			inputHasContext := true
 			markerSourceDays := sourceDays
+			markerSourceDayFPs := sourceDayFPs
 			markerViaDaily := viaDailyPipeline
 			if replayed {
 				guardForMarker = existingRec.PrivacyGuard
 				inputHasContext = existingRec.InputHasContext
 				if len(markerSourceDays) == 0 {
 					markerSourceDays = existingRec.SourceDays
+				}
+				if len(markerSourceDayFPs) == 0 {
+					markerSourceDayFPs = existingRec.SourceDayFingerprints
 				}
 				markerViaDaily = markerViaDaily || existingRec.ViaDailyPipeline
 			}
@@ -1110,7 +1124,7 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				Entries: len(p.Entries), Slots: len(p.SlotResults),
 				ModelCalls: unitModelCalls, Replayed: replayed,
 				PrivacyGuard: guardForMarker, InputHasContext: inputHasContext,
-				SourceDays: markerSourceDays, ViaDailyPipeline: markerViaDaily,
+				SourceDays: markerSourceDays, SourceDayFingerprints: markerSourceDayFPs, ViaDailyPipeline: markerViaDaily,
 			}
 			if derr := done.Append(doneRec); derr != nil {
 				oc.Status = "error"
@@ -1255,93 +1269,45 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 
 		if replayed {
-			// H03 & H04: archives produced by the shared daily pipeline carry their
-			// exact verified entries (curate.EntryID, Era=history, cross-day & Supply
-			// evidence). Restoring VerifiedEntries directly guarantees replay never
-			// re-admits rejected raw items or switches IDs to h3-.
+			// P0-3: in pilot mode with PilotMonths configured, NEVER reuse a
+			// cross-month archive whose contributing SourceDays (or verified
+			// entry evidence days) fall outside PilotMonths; fall through to
+			// fresh in-scope extraction for it.Day instead.
+			sourceDays := archivedEntry.SourceDays
+			if len(sourceDays) == 0 {
+				sourceDays = existingRec.SourceDays
+			}
+			sourceDayFPs := archivedEntry.SourceDayFingerprints
+			if len(sourceDayFPs) == 0 {
+				sourceDayFPs = existingRec.SourceDayFingerprints
+			}
+
 			var (
 				p    *UnitProjection
 				perr error
 			)
 			if archivedEntry.PipelineVersion != "" {
+				// H03 & H04: new daily-pipeline archives carry their exact
+				// verified projection (curate.EntryID, Era=history, cross-day
+				// and Supply evidence, NonRealFiltered).
 				p = restoreVerifiedProjection(it, archivedEntry, nowRFCUnit)
-			} else if cfg.DailyPipeline != nil {
-				// Legacy archive replayed under a DailyPipeline-wired runtime: re-verify
-				// through verify.Window + curate against the live KB day so replay never
-				// loosens first-time daily verification.
-				if !dayLoaded {
-					var derr error
-					day, derr = deps.KB.ReadDay(ctx, it.Chat, it.Day)
-					if derr != nil {
-						oc.Status = "error"
-						oc.Error = "replay verify read day: " + derr.Error()
-						return packCandidate{}, &oc
-					}
-					dayLoaded = true
-					rawMessages = day.Messages
-				}
-				meta, _ := chatNames.resolveMeta(ctx, it.Chat)
-				ictx := speakerCtx.resolveUnit(ctx, meta)
-				pf := privacy
-				if len(cfg.PrivacyKeywords) > 0 {
-					pf.DisplayName = meta.Name
-				}
-				comp := buildCompositePackInput([]packCandidate{{Ranked: r, Day: day}}, ictx, cfg.Language, archivedEntry.Provenance, pf)
-				shown := make(map[int]bool, len(comp.ParsedLines))
-				for _, l := range comp.ParsedLines {
-					shown[l.N] = true
-				}
-				replaySpace := strings.TrimSpace(ictx.Space)
-				if replaySpace == "" {
-					replaySpace = strings.TrimSpace(meta.Space)
-				}
-				if replaySpace == "" && archivedEntry.Provenance != nil {
-					replaySpace = strings.TrimSpace(archivedEntry.Provenance.Space)
-				}
-				vres, verr := cfg.DailyPipeline.VerifyAndProject(DailyVerifyRequest{
-					Chat:          it.Chat,
-					ChatName:      comp.Input.ChatName,
-					Kind:          comp.Input.Kind,
-					Source:        it.Source,
-					Entity:        ictx.Entity,
-					MailSourceID:  ictx.MailSourceID,
-					Tags:          ictx.Tags,
-					Space:         replaySpace,
-					Day:           it.Day,
-					Language:      cfg.Language,
-					PromptVersion: answerPrompt,
-					NowRFC:        nowRFCUnit,
-					OwnerNames:    comp.Input.Owner,
-					Members:       ictx.Members,
-					Projects:      ictx.Projects,
-					Lines:         comp.ParsedLines,
-					Shown:         shown,
-					Who:           comp.Who,
-					WhoAuthority:  comp.WhoAuthority,
-					WhoReportedBy: comp.WhoReportedBy,
-					RawAnswer:     raw,
-				})
-				if verr != nil {
-					oc.Status = "error"
-					oc.Error = "replay verify answer: " + verr.Error()
-					return packCandidate{}, &oc
-				}
-				p = &UnitProjection{
-					Item:             it,
-					AsOf:             asOfDay(nowRFCUnit),
-					RawAnswer:        raw,
-					AnswerBytes:      len(raw),
-					Observations:     vres.Observations,
-					Facts:            vres.Facts,
-					NonRealFiltered:  vres.NonRealFiltered,
-					ViaDailyPipeline: true,
-					Entries:          vres.Entries,
-				}
 			} else {
+				// P1-1: legacy archives (PipelineVersion == "") stay unified with
+				// CLI history-replay on ProjectUnitWithOptions (h3- IDs) and NEVER
+				// force a KB read when the old KB day has been deleted.
+				var optLineBody map[int]string
+				if dayLoaded {
+					optLineBody = make(map[int]string, len(day.Messages))
+					for _, m := range day.Messages {
+						optLineBody[m.N] = norm.Parse(m.N, m.Text).Body
+					}
+				}
 				p, perr = ProjectUnitWithOptions(it, raw, nowRFCUnit, ProjectOptions{
-					PromptVersion: answerPrompt,
-					LineWho:       archivedEntry.LineWho,
-					LineSpeaker:   archivedEntry.LineSpeaker,
+					PromptVersion:           answerPrompt,
+					LineWho:                 archivedEntry.LineWho,
+					LineSpeaker:             archivedEntry.LineSpeaker,
+					LineBody:                optLineBody,
+					VerifyObservationQuotes: optLineBody != nil,
 				})
 				if perr != nil {
 					oc.Status = "error"
@@ -1349,12 +1315,30 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 					return packCandidate{}, &oc
 				}
 			}
-			sourceDays := archivedEntry.SourceDays
-			if len(sourceDays) == 0 {
-				sourceDays = existingRec.SourceDays
+			// P2-1: preserve recorded NonRealFiltered count across mode-switch replays.
+			if p != nil && p.NonRealFiltered == 0 && existingRec.NonRealFiltered > 0 {
+				p.NonRealFiltered = existingRec.NonRealFiltered
 			}
-			doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, true, hadDone, existingRec, 0, sourceDays, p.ViaDailyPipeline, nowRFCUnit)
-			return packCandidate{}, &doneOc
+			if !archiveWithinPilotMonths(cfg, it.Day, sourceDays, p) {
+				// Cross-month shadow archive exceeds PilotMonths scope: refuse
+				// to reuse it and fall through to fresh in-scope extraction.
+				replayed = false
+				archivedEntry = RawEntry{}
+				raw = ""
+			} else {
+				// P0-2: check restored projection entries/evidence directly against
+				// the active privacy policy (keywords + blocked senders) in addition
+				// to source-day fingerprint/content checks.
+				if privacy.contentActive() && projectionMatchesPrivacy(p, privacy) {
+					recordSkip(it, skipReasonUnsafeArchivedAnswer)
+					oc.Status = "skipped"
+					oc.Reason = skipReasonUnsafeArchivedAnswer
+					unsafeArchiveSkips.Add(1)
+					return packCandidate{}, &oc
+				}
+				doneOc := finalizeDay(r, p, raw, answerPrompt, month, archiveKey, true, hadDone, existingRec, 0, sourceDays, sourceDayFPs, p.ViaDailyPipeline, nowRFCUnit)
+				return packCandidate{}, &doneOc
+			}
 		}
 
 		if cfg.Model == nil {
@@ -1386,16 +1370,14 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			}
 			rawMessages = day.Messages
 		}
+		rawFP := FingerprintDay(it.Chat, it.Day, CanonicalDayLines(rawMessages), time.Time{}).Fingerprint
 		// H08: when a queue item carries a canonical SHA-256 day fingerprint, verify
 		// that the freshly read KB day still matches it before packing/extracting so
 		// stale-content answers are never archived under a drifted real fingerprint.
-		if isCanonicalSHA256Hex(it.Fingerprint) {
-			gotFP := FingerprintDay(it.Chat, it.Day, CanonicalDayLines(rawMessages), time.Time{}).Fingerprint
-			if gotFP != it.Fingerprint {
-				oc.Status = "error"
-				oc.Error = "day content changed since enqueue (fingerprint mismatch)"
-				return packCandidate{}, &oc
-			}
+		if isCanonicalSHA256Hex(it.Fingerprint) && rawFP != it.Fingerprint {
+			oc.Status = "error"
+			oc.Error = "day content changed since enqueue (fingerprint mismatch)"
+			return packCandidate{}, &oc
 		}
 		if visibleBodyRunes(day.Messages) < MinHistoryBodyRunes {
 			if removedLines > 0 {
@@ -1419,10 +1401,11 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			return packCandidate{}, &oc
 		}
 		return packCandidate{
-			Ranked:       r,
-			Day:          day,
-			RemovedLines: removedLines,
-			Tokens:       dayBodyTokens(day.Messages),
+			Ranked:         r,
+			Day:            day,
+			RemovedLines:   removedLines,
+			Tokens:         dayBodyTokens(day.Messages),
+			RawFingerprint: rawFP,
 		}, nil
 	}
 
@@ -1448,6 +1431,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		}
 		if cfg.Mode != ModeShadow && checkpointStop.Load() {
 			return makePackOutcomes(days, "yielded", historyCheckpointStopReason, "", 0), true
+		}
+		// P1-5: honor any already-triggered global yield signal immediately.
+		if ys.stopped() {
+			return makePackOutcomes(days, "yielded", ys.reasonOr("yield_signal"), "", 0), true
 		}
 		if yield, miB := guard.ShouldYield(); yield {
 			ys.trigger("memory_pressure")
@@ -1536,9 +1523,13 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		nonRealByDay := map[string]int{}
 
 		for chunkIdx, ch := range chunks {
-			// H09: check cancel / memory / yield / checkpointStop before subsequent chunks.
+			// H09/P2-1: check cancel / memory / yield / checkpointStop before subsequent
+			// chunks, preserving already-incurred packModelCalls on early stop.
 			if chunkIdx > 0 {
 				if stopped, ok := checkPackStop(days, true); ok {
+					if len(stopped) > 0 && packModelCalls > 0 {
+						stopped[0].ModelCalls += packModelCalls
+					}
 					return stopped
 				}
 			}
@@ -1777,15 +1768,23 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			return makePackOutcomes(days, "error", "", "open raw archive: "+aerr.Error(), packModelCalls)
 		}
 
-		// Build full-pack day->body and day->who maps so VerifiedQuotes and
-		// SourceLineWho cover cross-day and Supply-added evidence rows completely.
+		// Build full-pack day->body, day->who, and extraction-time source-day
+		// fingerprint maps so VerifiedQuotes, SourceLineWho, and
+		// SourceDayFingerprints cover all contributing days completely (P0-2/H05).
 		dayBodiesByDay := make(map[string]map[int]string, len(days))
 		dayWhoByDay := make(map[string]map[int]string, len(days))
 		packSourceDays := make([]string, 0, len(days))
+		packSourceDayFPs := make(map[string]string, len(days))
 		for i, d := range days {
-			dayBodiesByDay[d.Ranked.Item.Day] = comp.DayLineBody[i]
-			dayWhoByDay[d.Ranked.Item.Day] = comp.DayLineWho[i]
-			packSourceDays = append(packSourceDays, d.Ranked.Item.Day)
+			dayKey := d.Ranked.Item.Day
+			dayBodiesByDay[dayKey] = comp.DayLineBody[i]
+			dayWhoByDay[dayKey] = comp.DayLineWho[i]
+			packSourceDays = append(packSourceDays, dayKey)
+			fp := d.RawFingerprint
+			if fp == "" {
+				fp = FingerprintDay(d.Ranked.Item.Chat, dayKey, CanonicalDayLines(d.Day.Messages), time.Time{}).Fingerprint
+			}
+			packSourceDayFPs[dayKey] = fp
 		}
 		sort.Strings(packSourceDays)
 
@@ -1794,18 +1793,25 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			pipelineVer = schema.DailyPrompt + "@" + schema.Ruleset
 		}
 
-		outcomes := make([]UnitOutcome, 0, len(days))
+		// P1-4 & P1-5: two-phase archival and commit for multi-day packs.
+		// Phase A persists ALL per-day raw archives FIRST before finalizing or
+		// Acking ANY day, so a failure or stop on a later day (which owns
+		// cross-day facts referencing earlier days) can never prematurely Ack
+		// earlier days and lose cross-day context on retry.
+		type preparedArchiveDay struct {
+			month      string
+			archiveKey string
+			sourceDays []string
+			sourceFPs  map[string]string
+		}
+		preparedDays := make([]preparedArchiveDay, len(days))
+		checkYieldOnCommit := len(days) > 1 || len(chunks) > 1
 		for i, d := range days {
-			// H09: check cancel / checkpointStop before committing each subsequent day.
-			if i > 0 {
-				if ctx.Err() != nil {
-					outcomes = append(outcomes, makePackOutcomes(days[i:], "skipped", ctx.Err().Error(), "", 0)...)
-					break
+			if stopped, ok := checkPackStop(days, checkYieldOnCommit); ok {
+				if len(stopped) > 0 && packModelCalls > 0 {
+					stopped[0].ModelCalls += packModelCalls
 				}
-				if cfg.Mode != ModeShadow && checkpointStop.Load() {
-					outcomes = append(outcomes, makePackOutcomes(days[i:], "yielded", historyCheckpointStopReason, "", 0)...)
-					break
-				}
+				return stopped
 			}
 			it := d.Ranked.Item
 			month := it.Day
@@ -1813,14 +1819,14 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				month = month[:7]
 			}
 			archiveKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
-			unitMC := 0
-			if i == 0 {
-				unitMC = packModelCalls
-			}
 			verifiedQuotes, sourceLineWho := collectVerifiedQuoteDigests(dayProjs[i], it.Day, dayBodiesByDay, dayWhoByDay)
 			var rowSourceDays []string
+			var rowSourceFPs map[string]string
 			if len(packSourceDays) > 1 {
 				rowSourceDays = packSourceDays
+				rowSourceFPs = packSourceDayFPs
+			} else {
+				rowSourceFPs = map[string]string{it.Day: packSourceDayFPs[it.Day]}
 			}
 			var verifiedEntriesToArchive []*entry.Entry
 			if pipelineVer != "" && len(dayProjs[i].Entries) > 0 {
@@ -1835,21 +1841,46 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 				Key: archiveKey, Chat: it.Chat, Day: it.Day, At: nowRFCUnit,
 				Step: "daily", Prompt: schema.DailyPrompt, Text: perDayRaws[i], Provenance: dayProvs[i],
 				LineWho: comp.DayLineWho[i], LineSpeaker: comp.DayLineSpeaker[i], InputMeta: comp.DayInputMeta[i],
-				VerifiedQuotes:  verifiedQuotes,
-				PipelineVersion: pipelineVer,
-				VerifiedEntries: verifiedEntriesToArchive,
-				SourceDays:      rowSourceDays,
-				SourceLineWho:   sourceLineWho,
+				VerifiedQuotes:        verifiedQuotes,
+				PipelineVersion:       pipelineVer,
+				VerifiedEntries:       verifiedEntriesToArchive,
+				SourceDays:            rowSourceDays,
+				SourceDayFingerprints: rowSourceFPs,
+				SourceLineWho:         sourceLineWho,
+				NonRealFiltered:       dayProjs[i].NonRealFiltered,
 			}); aerr != nil {
-				outcomes = append(outcomes, UnitOutcome{
-					Chat: it.Chat, Day: it.Day, Fingerprint: it.Fingerprint,
-					Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Tier: int(d.Ranked.Tier),
-					ModelCalls: unitMC, Status: "error", Error: "archive raw answer: " + aerr.Error(),
-				})
-				continue
+				// P1-4: do NOT finalize/Ack any earlier day when a later day's
+				// archive append fails; return error outcomes with packModelCalls
+				// reconciled onto outcome 0 so the whole pack retries cleanly.
+				return makePackOutcomes(days, "error", "", "archive raw answer: "+aerr.Error(), packModelCalls)
 			}
 			archived.Add(1)
-			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, month, archiveKey, false, false, ExtractDoneRecord{}, unitMC, rowSourceDays, pipelineVer != "", nowRFCUnit)
+			preparedDays[i] = preparedArchiveDay{
+				month:      month,
+				archiveKey: archiveKey,
+				sourceDays: rowSourceDays,
+				sourceFPs:  rowSourceFPs,
+			}
+		}
+
+		// Phase B: finalize each archived day, checking stop conditions before
+		// EVERY day (including day 0) so already-triggered yield/memory/cancel
+		// stops prevent committing further state (P1-5).
+		outcomes := make([]UnitOutcome, 0, len(days))
+		for i, d := range days {
+			if stopped, ok := checkPackStop(days[i:], checkYieldOnCommit || i > 0); ok {
+				if i == 0 && len(stopped) > 0 && packModelCalls > 0 {
+					stopped[0].ModelCalls += packModelCalls
+				}
+				outcomes = append(outcomes, stopped...)
+				break
+			}
+			unitMC := 0
+			if i == 0 {
+				unitMC = packModelCalls
+			}
+			pd := preparedDays[i]
+			oc := finalizeDay(d.Ranked, dayProjs[i], perDayRaws[i], schema.DailyPrompt, pd.month, pd.archiveKey, false, false, ExtractDoneRecord{}, unitMC, pd.sourceDays, pd.sourceFPs, pipelineVer != "", nowRFCUnit)
 			outcomes = append(outcomes, oc)
 		}
 		return outcomes
@@ -2124,19 +2155,109 @@ func isCanonicalSHA256Hex(s string) bool {
 	return true
 }
 
-// archiveSourceDaysUnsafe checks every contributing day (beyond it.Day itself,
-// which was already checked) of a multi-day archived extraction against pf.
-// Fails closed if any contributing day cannot be read or loses any line under pf (H03).
+// archiveWithinPilotMonths reports whether an archived extraction's primary day,
+// contributing SourceDays, and restored entry evidence days all fall within
+// cfg.PilotMonths when running in pilot mode (P0-3).
+func archiveWithinPilotMonths(cfg ExecConfig, primaryDay string, sourceDays []string, p *UnitProjection) bool {
+	if cfg.Mode != ModePilot || len(cfg.PilotMonths) == 0 {
+		return true
+	}
+	allowed := make(map[string]bool, len(cfg.PilotMonths))
+	for _, m := range cfg.PilotMonths {
+		if m = strings.TrimSpace(m); m != "" {
+			allowed[m] = true
+		}
+	}
+	if len(allowed) == 0 {
+		return true
+	}
+	checkDay := func(d string) bool {
+		d = strings.TrimSpace(d)
+		if d == "" {
+			return true
+		}
+		return allowed[d[:min(7, len(d))]]
+	}
+	if !checkDay(primaryDay) {
+		return false
+	}
+	for _, sd := range sourceDays {
+		if !checkDay(sd) {
+			return false
+		}
+	}
+	if p != nil {
+		for _, e := range p.Entries {
+			for _, d := range e.EvidenceDays() {
+				if !checkDay(d) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// projectionMatchesPrivacy reports whether any restored entry's text or evidence
+// matches pf.Keywords or pf.BlockSenders (P0-2).
+func projectionMatchesPrivacy(p *UnitProjection, pf InputPrivacy) bool {
+	if p == nil || !pf.contentActive() {
+		return false
+	}
+	var matchText func(string) bool
+	if len(pf.Keywords) > 0 {
+		matchText = func(s string) bool { return triage.PrivateLine(s, pf.Keywords) }
+	}
+	var matchSpeaker func(string) bool
+	if len(pf.BlockSenders) > 0 {
+		matchSpeaker = func(s string) bool { return triage.BlockedSender(s, pf.BlockSenders) }
+	}
+	for _, e := range p.Entries {
+		if e.MatchesPrivacy(matchText, matchSpeaker) {
+			return true
+		}
+	}
+	return false
+}
+
+// archiveSourceDaysUnsafe checks every contributing day of an archived
+// extraction against pf AND verifies its extraction-time canonical SHA-256
+// content fingerprint so edited/drifted source days cannot bypass newly added
+// privacy rules on replay (P0-2/H03). Fails closed whenever any contributing
+// day cannot be read, lacks a fingerprint, has drifted, or loses any line.
 func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it QueueItem, rec ExtractDoneRecord, pf InputPrivacy) bool {
 	if !pf.contentActive() {
 		return false
 	}
 	sourceDays := rec.SourceDays
-	if len(sourceDays) == 0 && rec.ViaDailyPipeline && store != nil {
+	sourceDayFPs := rec.SourceDayFingerprints
+	if (len(sourceDays) == 0 || len(sourceDayFPs) == 0) && (rec.ViaDailyPipeline || len(sourceDays) > 0) && store != nil {
 		if archived, err := loadArchivedAnswer(store, rec.Month, rec.ArchiveKey); err == nil {
-			sourceDays = archived.SourceDays
+			if len(sourceDays) == 0 {
+				sourceDays = archived.SourceDays
+			}
+			if len(sourceDayFPs) == 0 {
+				sourceDayFPs = archived.SourceDayFingerprints
+			}
 		} else {
 			return true
+		}
+	}
+	// Verify primary day fingerprint drift too when a canonical fingerprint is stored.
+	if kb != nil {
+		wantPrimaryFP := strings.TrimSpace(sourceDayFPs[it.Day])
+		if wantPrimaryFP == "" && isCanonicalSHA256Hex(it.Fingerprint) {
+			wantPrimaryFP = it.Fingerprint
+		}
+		if wantPrimaryFP != "" {
+			day, err := kb.ReadDay(ctx, it.Chat, it.Day)
+			if err != nil {
+				return true
+			}
+			gotFP := FingerprintDay(it.Chat, it.Day, CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
+			if gotFP != wantPrimaryFP {
+				return true
+			}
 		}
 	}
 	for _, sd := range sourceDays {
@@ -2149,6 +2270,11 @@ func archiveSourceDaysUnsafe(ctx context.Context, kb KBReader, store *Store, it 
 		}
 		day, err := kb.ReadDay(ctx, it.Chat, sd)
 		if err != nil {
+			return true
+		}
+		wantFP := strings.TrimSpace(sourceDayFPs[sd])
+		gotFP := FingerprintDay(it.Chat, sd, CanonicalDayLines(day.Messages), time.Time{}).Fingerprint
+		if wantFP == "" || gotFP != wantFP {
 			return true
 		}
 		if _, removed := pf.filterMessages(day.Messages); removed > 0 {

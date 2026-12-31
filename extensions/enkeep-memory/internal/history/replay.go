@@ -133,12 +133,25 @@ func restoreVerifiedProjection(item QueueItem, raw RawEntry, nowRFC string) *Uni
 		AsOf:             asOfDay(nowRFC),
 		RawAnswer:        raw.Text,
 		AnswerBytes:      len(raw.Text),
+		NonRealFiltered:  raw.NonRealFiltered,
 		ViaDailyPipeline: true,
 		Entries:          make([]*entry.Entry, 0, len(raw.VerifiedEntries)),
 	}
 	if parsed, err := parseContractAnswer(raw.Text); err == nil {
 		p.Observations = parsed.TotalObservations
 		p.Facts = parsed.TotalFacts
+		if p.NonRealFiltered == 0 {
+			for _, o := range parsed.Observations {
+				if settle.IsNonRealContext(o.Ctx) {
+					p.NonRealFiltered++
+				}
+			}
+			for _, f := range parsed.Facts {
+				if settle.IsNonRealContext(f.Ctx) {
+					p.NonRealFiltered++
+				}
+			}
+		}
 	}
 	for _, ve := range raw.VerifiedEntries {
 		if ve == nil {
@@ -346,6 +359,15 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 				if hasRec && len(rec.SourceDays) > 0 {
 					allSourceDays = append(append([]string(nil), e.SourceDays...), rec.SourceDays...)
 				}
+				sourceDayFPs := make(map[string]string, len(e.SourceDayFingerprints))
+				if hasRec {
+					for k, v := range rec.SourceDayFingerprints {
+						sourceDayFPs[k] = v
+					}
+				}
+				for k, v := range e.SourceDayFingerprints {
+					sourceDayFPs[k] = v
+				}
 				if len(allSourceDays) > 0 {
 					sourceKBDays = make(map[string]*KBDay, len(allSourceDays))
 					sourceKBDays[item.Day] = kbDayPtr
@@ -357,10 +379,23 @@ func ReplayArchiveMonth(ctx context.Context, hs *Store, month string, opts Repla
 						if _, already := sourceKBDays[sd]; already {
 							continue
 						}
-						if sday, sderr := opts.KB.ReadDay(ctx, item.Chat, sd); sderr == nil {
-							sdayCopy := sday
-							sourceKBDays[sd] = &sdayCopy
+						sday, sderr := opts.KB.ReadDay(ctx, item.Chat, sd)
+						if sderr != nil {
+							// P0-2: missing/unreadable contributing day invalidates
+							// KB verification so privacy policy changes fail closed.
+							kbVerified = false
+							continue
 						}
+						// P0-2: verify extraction-time content fingerprint for every
+						// extra contributing day so edited source days cannot bypass
+						// newly added privacy rules on replay.
+						wantFP := strings.TrimSpace(sourceDayFPs[sd])
+						gotSrcFP := FingerprintDay(item.Chat, sd, CanonicalDayLines(sday.Messages), time.Time{}).Fingerprint
+						if wantFP == "" || gotSrcFP != wantFP {
+							kbVerified = false
+						}
+						sdayCopy := sday
+						sourceKBDays[sd] = &sdayCopy
 					}
 				}
 			}

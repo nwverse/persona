@@ -419,12 +419,25 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 		}
 	}
 
+	// P1-3: accumulate multiple candidates in p.Entries sharing the same canonical
+	// ID sequentially instead of planning each against the pre-unit snapshot and
+	// overwriting earlier candidates' evidence in overlay/finalWrites.
+	inPlanByID := make(map[string]*entry.Entry, len(candidates))
+	inPlanEvByID := make(map[string][]entry.Evidence, len(candidates))
+	inPlanPosByID := make(map[string]int, len(candidates))
+
 	for i, e := range candidates {
 		if blocked[i] {
 			continue
 		}
 		preBase := existingByIdx[i]
 		preEv := existingEvByIdx[i]
+		needHydrate := existingHot[i]
+		if prevInPlan, ok := inPlanByID[e.ID]; ok {
+			preBase = prevInPlan
+			preEv = inPlanEvByID[e.ID]
+			needHydrate = false
+		}
 		merged, mergedEv, action := history.PrepareEntryForCommit(e, preBase, e.Evidence, preEv, st.S.Tombstones)
 		switch action {
 		case history.CommitSkip:
@@ -434,7 +447,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			plan.SkippedUnchanged++
 			continue
 		}
-		if existingHot[i] {
+		if needHydrate {
 			// Hydrate all lazy dimensions (Evidence, MemberSummary, and serve-slimmed
 			// cold fields such as ActiveDays and Impact.Action) strictly before writing
 			// so PutNewEntry's lazy-key cleanup can never drop unloaded fields.
@@ -487,13 +500,21 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 		if merr != nil {
 			return nil, fmt.Errorf("marshal history entry for checkpoint accounting: %w", merr)
 		}
-		plan.ToWrite = append(plan.ToWrite, merged)
-		plan.Sizes = append(plan.Sizes, int64(len(b)))
-		if existingByIdx[i] == nil {
-			plan.AddedIDs = append(plan.AddedIDs, merged.ID)
+		if pos, exists := inPlanPosByID[merged.ID]; exists {
+			plan.ToWrite[pos] = merged
+			plan.Sizes[pos] = int64(len(b))
 		} else {
-			plan.MergedIDs = append(plan.MergedIDs, merged.ID)
+			inPlanPosByID[merged.ID] = len(plan.ToWrite)
+			plan.ToWrite = append(plan.ToWrite, merged)
+			plan.Sizes = append(plan.Sizes, int64(len(b)))
+			if existingByIdx[i] == nil {
+				plan.AddedIDs = append(plan.AddedIDs, merged.ID)
+			} else {
+				plan.MergedIDs = append(plan.MergedIDs, merged.ID)
+			}
 		}
+		inPlanByID[merged.ID] = merged
+		inPlanEvByID[merged.ID] = mergedEv
 	}
 	return plan, nil
 }

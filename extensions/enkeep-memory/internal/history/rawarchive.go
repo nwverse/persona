@@ -72,9 +72,16 @@ type RawEntry struct {
 	// from the composite pack and cross-day verified evidence rows so privacy policy
 	// changes re-evaluate ALL contributing days fail-closed.
 	SourceDays []string `json:"source_days,omitempty"`
+	// SourceDayFingerprints maps each contributing calendar day (YYYY-MM-DD) in
+	// SourceDays to its extraction-time canonical SHA-256 content fingerprint so
+	// policy-change replays detect edited/drifted source days fail-closed (P0-2).
+	SourceDayFingerprints map[string]string `json:"source_day_fingerprints,omitempty"`
 	// SourceLineWho stores verified per-line speaker attribution keyed by
 	// "YYYY-MM-DD#N" for cross-day evidence rows whose day differs from RawEntry.Day.
 	SourceLineWho map[string]string `json:"source_line_who,omitempty"`
+	// NonRealFiltered records how many hypothetical/quote/test/joke/fiction items
+	// were filtered for this day so zero-model replays preserve accurate counts (P2-1).
+	NonRealFiltered int `json:"non_real_filtered,omitempty"`
 }
 
 // MonthlyRawArchive appends historical raw answers to history/raw/YYYY-MM.jsonl.gz.
@@ -85,6 +92,10 @@ type RawEntry struct {
 type MonthlyRawArchive struct {
 	dir string
 	mu  sync.Mutex
+	// writeMemberHook is an optional test seam that overrides writing+syncing
+	// the compressed gzip member to f so write/sync failures and Truncate
+	// rollback can be tested deterministically.
+	writeMemberHook func(f *os.File, data []byte) error
 }
 
 // NewMonthlyRawArchive roots the archive under <historyRoot>/raw.
@@ -113,6 +124,9 @@ func (a *MonthlyRawArchive) path(month string) (string, error) {
 }
 
 // Append packs one entry into the month's gzip archive as a new member.
+// Rejects uncompressed records exceeding maxLogLine (16 MiB) before touching
+// disk, and truncates the archive back to its pre-append size on any write or
+// sync failure so a partial gzip member can never corrupt the stream (P1-6).
 func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 	p, err := a.path(month)
 	if err != nil {
@@ -126,6 +140,9 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 	if err := enc.Encode(e); err != nil {
 		return err
 	}
+	if line.Len() > maxLogLine {
+		return fmt.Errorf("history: raw archive record exceeds %d bytes (%d)", maxLogLine, line.Len())
+	}
 	var gzBuf bytes.Buffer
 	gz := gzip.NewWriter(&gzBuf)
 	if _, err := gz.Write(line.Bytes()); err != nil {
@@ -133,23 +150,114 @@ func (a *MonthlyRawArchive) Append(month string, e RawEntry) error {
 		return err
 	}
 	// Closing the member flushes its trailer into gzBuf so the file receives
-	// one complete self-contained gzip member in a single O_APPEND write.
+	// one complete self-contained gzip member in a single write.
 	if err := gz.Close(); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err := os.MkdirAll(a.dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(gzBuf.Bytes()); err != nil {
+	fi, err := f.Stat()
+	if err != nil {
 		_ = f.Close()
 		return err
 	}
-	if err := f.Sync(); err != nil {
+	origSize := fi.Size()
+
+	writeAndSync := func() error {
+		if a.writeMemberHook != nil {
+			return a.writeMemberHook(f, gzBuf.Bytes())
+		}
+		n, werr := f.Write(gzBuf.Bytes())
+		if werr != nil {
+			return werr
+		}
+		if n != gzBuf.Len() {
+			return io.ErrShortWrite
+		}
+		return f.Sync()
+	}
+	if werr := writeAndSync(); werr != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Sync()
 		_ = f.Close()
-		return err
+		return werr
 	}
 	return f.Close()
+}
+
+// RepairCorruptTail inspects a monthly gzip archive member-by-member and
+// truncates any torn/corrupt trailing member back to the exact byte offset of
+// the last intact gzip member, preserving all earlier valid members (P1-6).
+// Returns (true, nil) when a corrupt tail was removed, (false, nil) when the
+// file is absent or already clean.
+func (a *MonthlyRawArchive) RepairCorruptTail(month string) (bool, error) {
+	p, err := a.path(month)
+	if err != nil {
+		return false, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) || len(data) == 0 {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var validEnd int64
+	rd := bytes.NewReader(data)
+	br := bufio.NewReader(rd)
+	var gz *gzip.Reader
+	for {
+		consumed := int64(len(data)) - int64(rd.Len()) - int64(br.Buffered())
+		if consumed >= int64(len(data)) {
+			break
+		}
+		if gz == nil {
+			gz, err = gzip.NewReader(br)
+		} else {
+			err = gz.Reset(br)
+		}
+		if err != nil {
+			break
+		}
+		gz.Multistream(false)
+		line, rerr := readLineBounded(bufio.NewReaderSize(gz, 64*1024))
+		if rerr != nil && !errors.Is(rerr, io.EOF) {
+			break
+		}
+		// Drain member trailer / verify gzip CRC32 & ISIZE.
+		if _, derr := io.Copy(io.Discard, gz); derr != nil {
+			break
+		}
+		if cerr := gz.Close(); cerr != nil {
+			break
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var probe RawEntry
+			if uerr := json.Unmarshal(trimmed, &probe); uerr != nil {
+				break
+			}
+		}
+		validEnd = int64(len(data)) - int64(rd.Len()) - int64(br.Buffered())
+	}
+	if validEnd >= int64(len(data)) {
+		return false, nil
+	}
+	if err := os.Truncate(p, validEnd); err != nil {
+		return false, err
+	}
+	if rf, err := os.OpenFile(p, os.O_RDWR, 0o600); err == nil {
+		_ = rf.Sync()
+		_ = rf.Close()
+	}
+	return true, syncDir(a.dir)
 }
 
 // StreamMonth reads every entry of one month across all concatenated gzip members. A

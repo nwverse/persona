@@ -36,10 +36,11 @@ const (
 )
 
 type packCandidate struct {
-	Ranked       RankedQueueItem
-	Day          KBDay
-	RemovedLines int
-	Tokens       int
+	Ranked         RankedQueueItem
+	Day            KBDay
+	RemovedLines   int
+	Tokens         int
+	RawFingerprint string
 	// Provenance holds the day's derived birth-context provenance (System, Space,
 	// Workspace, SessionClass) when known. Days with different provenance keys
 	// never pack together so a scheduled/cron day cannot share classification with
