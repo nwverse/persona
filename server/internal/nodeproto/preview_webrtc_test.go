@@ -59,3 +59,38 @@ func TestPreviewRTCBindingValidation(t *testing.T) {
 		t.Fatalf("session validation = %v", err)
 	}
 }
+
+func TestPreviewRTCWireEnumsAreClosedSets(t *testing.T) {
+	for _, kind := range nodeproto.PreviewRTCSignalKinds {
+		if !kind.Valid() {
+			t.Fatalf("signal kind %q is not valid", kind)
+		}
+	}
+	if nodeproto.PreviewRTCSignalKind("bogus").Valid() {
+		t.Fatal("unknown signal kind reported valid")
+	}
+	for _, state := range nodeproto.PreviewRTCStates {
+		if !state.Valid() {
+			t.Fatalf("state %q is not valid", state)
+		}
+	}
+	if nodeproto.PreviewRTCState("bogus").Valid() {
+		t.Fatal("unknown state reported valid")
+	}
+	for _, kind := range nodeproto.PreviewInputEventKinds {
+		if !kind.Valid() {
+			t.Fatalf("input event kind %q is not valid", kind)
+		}
+	}
+	if nodeproto.PreviewInputEventKind("bogus").Valid() {
+		t.Fatal("unknown input event kind reported valid")
+	}
+	for _, typ := range nodeproto.PreviewInputEventTypes {
+		if !typ.Valid() {
+			t.Fatalf("input event type %q is not valid", typ)
+		}
+	}
+	if nodeproto.PreviewInputEventType("bogus").Valid() {
+		t.Fatal("unknown input event type reported valid")
+	}
+}

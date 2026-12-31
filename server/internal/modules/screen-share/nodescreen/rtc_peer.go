@@ -144,8 +144,8 @@ func rtcSignalPairFresher(epoch, generation, lastEpoch, lastGeneration uint64) b
 
 // rtcFSMStep is one pure state-machine transition step.
 type rtcFSMStep struct {
-	From       string
-	To         string
+	From       nodeproto.PreviewRTCState
+	To         nodeproto.PreviewRTCState
 	Accepted   bool
 	Changed    bool
 	Reason     string
@@ -155,7 +155,7 @@ type rtcFSMStep struct {
 
 // rtcFSMSnapshot is an atomic read of the pure state machine.
 type rtcFSMSnapshot struct {
-	State      string
+	State      nodeproto.PreviewRTCState
 	Reason     string
 	Epoch      uint64
 	Generation uint64
@@ -166,7 +166,7 @@ type rtcFSMSnapshot struct {
 // timeout, monotonic degradation, stale (epoch, generation) rejection and idempotent close. It has no locks,
 // timers or goroutines; the peer actor calls it sequentially and injects time.
 type rtcFSM struct {
-	state      string
+	state      nodeproto.PreviewRTCState
 	reason     string
 	epoch      uint64
 	generation uint64
@@ -218,7 +218,7 @@ func (f *rtcFSM) close() rtcFSMStep {
 	from := f.state
 	if f.state != nodeproto.PreviewRTCStateClosed {
 		f.state = nodeproto.PreviewRTCStateClosed
-		f.reason = nodeproto.PreviewRTCStateClosed
+		f.reason = string(nodeproto.PreviewRTCStateClosed)
 		f.deadline = time.Time{}
 	}
 	return rtcFSMStep{From: from, To: f.state, Accepted: true, Changed: from != f.state, Reason: f.reason, Epoch: f.epoch, Generation: f.generation}
@@ -263,7 +263,7 @@ func (f *rtcFSM) connectDeadline() (time.Time, bool) {
 	return f.deadline, true
 }
 
-func (f *rtcFSM) signal(at time.Time, epoch, generation uint64, kind, reason string) rtcFSMStep {
+func (f *rtcFSM) signal(at time.Time, epoch, generation uint64, kind nodeproto.PreviewRTCSignalKind, reason string) rtcFSMStep {
 	from := f.state
 	f.advance(at)
 	accepted := false
@@ -324,7 +324,7 @@ type rtcSessionCounters struct {
 }
 
 type rtcPeerSnapshot struct {
-	State      string
+	State      nodeproto.PreviewRTCState
 	Reason     string
 	Epoch      uint64
 	Generation uint64
@@ -1099,7 +1099,7 @@ func (p *rtcPeer) onDataMessage(label string, dc *webrtc.DataChannel, msg webrtc
 		return
 	}
 	switch ev.Kind {
-	case nodeproto.PreviewRTCSignalDegrade:
+	case nodeproto.PreviewInputEventDegrade:
 		p.postEvent(rtcPeerEvent{kind: rtcEventDataChannelDegrade, reason: ev.Reason})
 	case "heartbeat":
 		if dc != nil {

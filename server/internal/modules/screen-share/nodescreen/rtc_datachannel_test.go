@@ -131,7 +131,7 @@ func TestRTCDataChannelFixtureReplay(t *testing.T) {
 	if fixture.MaxMessageBytes != rtcMaxDataChannelMessage {
 		t.Fatalf("fixture max_message_bytes = %d, want %d", fixture.MaxMessageBytes, rtcMaxDataChannelMessage)
 	}
-	validKinds := map[string]bool{}
+	validKinds := map[nodeproto.PreviewInputEventKind]bool{}
 	for _, tc := range fixture.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
 			channel := tc.Channel
@@ -166,7 +166,7 @@ func TestRTCDataChannelFixtureReplay(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{"mouse", "wheel", "key", "text", "cmd", "nav", "reload", "back", "forward",
+	for _, kind := range []nodeproto.PreviewInputEventKind{"mouse", "wheel", "key", "text", "cmd", "nav", "reload", "back", "forward",
 		"select_choose", "select_close", "dialog", "resize", "degrade", "heartbeat"} {
 		if !validKinds[kind] {
 			t.Errorf("datachannel fixture has no valid case for %q", kind)

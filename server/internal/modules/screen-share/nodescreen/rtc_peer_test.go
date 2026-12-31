@@ -52,7 +52,7 @@ func rtcTestCandidate() *nodeproto.PreviewRTCICECandidate {
 	}
 }
 
-func rtcSignal(kind, session, tab string, epoch, generation uint64) nodeproto.PreviewRTCSignal {
+func rtcSignal(kind nodeproto.PreviewRTCSignalKind, session, tab string, epoch, generation uint64) nodeproto.PreviewRTCSignal {
 	sig := nodeproto.PreviewRTCSignal{
 		Version: nodeproto.PreviewRTCSignalVersion, Kind: kind,
 		Session: session, Tab: tab, Epoch: epoch, Generation: generation,
@@ -169,7 +169,7 @@ func TestRTCFSMFixtureReplay(t *testing.T) {
 		t.Run(tc.Name, func(t *testing.T) {
 			f := newRTCFSM(tc.Capable, time.Duration(tc.TimeoutMS)*time.Millisecond)
 			initial := f.snapshot()
-			if initial.State != tc.Initial.State || initial.Reason != tc.Initial.Reason {
+			if string(initial.State) != tc.Initial.State || initial.Reason != tc.Initial.Reason {
 				t.Fatalf("initial = %s/%q, want %s/%q", initial.State, initial.Reason, tc.Initial.State, tc.Initial.Reason)
 			}
 			lastRank := rtcTestStateRank(initial.State)
@@ -195,7 +195,7 @@ func TestRTCFSMFixtureReplay(t *testing.T) {
 					t.Fatalf("step %d: unknown op %q", i, step.Op)
 				}
 				snap := f.snapshot()
-				if snap.State != step.State {
+				if string(snap.State) != step.State {
 					t.Fatalf("step %d (%s): state = %s, want %s", i, step.Op, snap.State, step.State)
 				}
 				rank := rtcTestStateRank(snap.State)
@@ -217,7 +217,7 @@ func TestRTCFSMFixtureReplay(t *testing.T) {
 	}
 }
 
-func rtcTestStateRank(state string) int {
+func rtcTestStateRank(state nodeproto.PreviewRTCState) int {
 	switch state {
 	case nodeproto.PreviewRTCStateIdle:
 		return 0

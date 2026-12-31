@@ -340,7 +340,7 @@ func validPreviewRTCFallbackReason(reason string) bool {
 	return false
 }
 
-func rtcEventTagForKind(kind string) (byte, bool) {
+func rtcEventTagForKind(kind nodeproto.PreviewInputEventKind) (byte, bool) {
 	switch kind {
 	case "mouse":
 		return rtcFrameTagMouse, true
@@ -376,7 +376,7 @@ func rtcEventTagForKind(kind string) (byte, bool) {
 	return 0, false
 }
 
-func rtcEventKindForTag(tag byte) (string, bool) {
+func rtcEventKindForTag(tag byte) (nodeproto.PreviewInputEventKind, bool) {
 	switch tag {
 	case rtcFrameTagMouse:
 		return "mouse", true

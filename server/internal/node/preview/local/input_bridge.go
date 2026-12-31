@@ -140,7 +140,7 @@ func (b *previewInputBridge) HasPreviewTab(session, tab string) bool {
 // to the tab's size event; every other input/control event keeps its exact previewIn shape.
 func previewInFromEvent(ev nodeproto.PreviewInputEvent) (*previewIn, error) {
 	in := &previewIn{
-		T: ev.Kind, Type: ev.Type, X: ev.X, Y: ev.Y, Button: ev.Button, Buttons: ev.Buttons,
+		T: string(ev.Kind), Type: string(ev.Type), X: ev.X, Y: ev.Y, Button: ev.Button, Buttons: ev.Buttons,
 		Clicks: ev.Clicks, Mods: ev.Mods, DX: ev.DX, DY: ev.DY, Key: ev.Key, Code: ev.Code,
 		KeyCode: ev.KeyCode, Location: ev.Location, Repeat: ev.Repeat, Text: ev.Text, URL: ev.URL,
 		W: ev.W, H: ev.H, DPR: ev.DPR, Mobile: ev.Mobile, Seq: ev.Seq, ID: ev.ID, Full: ev.Full,

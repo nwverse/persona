@@ -69,12 +69,12 @@ func (r *rapidRTCFMReference) step(op string, at time.Time, epoch, generation ui
 			r.deadline = time.Time{}
 			r.hasDeadline = false
 		}
-		return rtcFSMStep{From: from, To: r.state, Accepted: true, Changed: from != r.state, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
+		return rtcFSMStep{From: nodeproto.PreviewRTCState(from), To: nodeproto.PreviewRTCState(r.state), Accepted: true, Changed: from != r.state, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
 	}
 	r.advance(at)
 	changed := from != r.state
 	if op == "tick" {
-		return rtcFSMStep{From: from, To: r.state, Accepted: true, Changed: changed, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
+		return rtcFSMStep{From: nodeproto.PreviewRTCState(from), To: nodeproto.PreviewRTCState(r.state), Accepted: true, Changed: changed, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
 	}
 	fresh := epoch > 0 && generation > 0 && (epoch > r.epoch || epoch == r.epoch && generation > r.generation)
 	accepted := r.state != "closed" && fresh
@@ -108,7 +108,7 @@ func (r *rapidRTCFMReference) step(op string, at time.Time, epoch, generation ui
 			}
 		}
 	}
-	return rtcFSMStep{From: from, To: r.state, Accepted: accepted, Changed: from != r.state, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
+	return rtcFSMStep{From: nodeproto.PreviewRTCState(from), To: nodeproto.PreviewRTCState(r.state), Accepted: accepted, Changed: from != r.state, Reason: r.reason, Epoch: r.epoch, Generation: r.generation}
 }
 
 func rapidRTCStateRank(state string) int {
@@ -155,10 +155,10 @@ func TestRapidRTCFSMMatchesIndependentOracle(t *testing.T) {
 		base := time.Unix(0, 0).UTC()
 
 		snap := fsm.snapshot()
-		if snap.State != oracle.state || snap.Reason != oracle.reason {
+		if string(snap.State) != oracle.state || snap.Reason != oracle.reason {
 			rt.Fatalf("initial snapshot = %s/%q, oracle = %s/%q", snap.State, snap.Reason, oracle.state, oracle.reason)
 		}
-		lastRank := rapidRTCStateRank(snap.State)
+		lastRank := rapidRTCStateRank(string(snap.State))
 		for i, s := range steps {
 			at := base.Add(time.Duration(s.atMS) * time.Millisecond)
 			var got rtcFSMStep
@@ -185,13 +185,13 @@ func TestRapidRTCFSMMatchesIndependentOracle(t *testing.T) {
 				rt.Fatalf("step %d %s: got %+v, oracle %+v", i, s.op, got, want)
 			}
 			snap = fsm.snapshot()
-			if snap.State != oracle.state || snap.Reason != oracle.reason {
+			if string(snap.State) != oracle.state || snap.Reason != oracle.reason {
 				rt.Fatalf("step %d %s: snapshot %+v, oracle %s/%q", i, s.op, snap, oracle.state, oracle.reason)
 			}
 			if snap.Epoch != oracle.epoch || snap.Generation != oracle.generation {
 				rt.Fatalf("step %d %s: counters %d/%d, oracle %d/%d", i, s.op, snap.Epoch, snap.Generation, oracle.epoch, oracle.generation)
 			}
-			rank := rapidRTCStateRank(snap.State)
+			rank := rapidRTCStateRank(string(snap.State))
 			if rank < lastRank {
 				rt.Fatalf("step %d %s: state rank fell from %d to %d (%s)", i, s.op, lastRank, rank, snap.State)
 			}
@@ -329,7 +329,7 @@ func (r *rapidRTCSignalReference) apply(sig nodeproto.PreviewRTCSignal) (accepte
 }
 
 func drawRapidRTCSignal(rt *rapid.T, sessions, tabs []string) nodeproto.PreviewRTCSignal {
-	kind := rapid.SampledFrom([]string{
+	kind := rapid.SampledFrom([]nodeproto.PreviewRTCSignalKind{
 		nodeproto.PreviewRTCSignalAnswer,
 		nodeproto.PreviewRTCSignalCandidate,
 		nodeproto.PreviewRTCSignalDegrade,
@@ -391,7 +391,7 @@ func TestRapidRTCServiceSignalOrderingMatchesOracle(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("step %d: signal %+v failed: %v", i, sig, err)
 			}
-			if !res.OK || res.Accepted != wantAccepted || res.State != wantState ||
+			if !res.OK || res.Accepted != wantAccepted || string(res.State) != wantState ||
 				res.Epoch != wantEpoch || res.Generation != wantGeneration {
 				rt.Fatalf("step %d: signal %+v result %+v, oracle accepted=%v state=%s reason=%q epoch=%d generation=%d",
 					i, sig, res, wantAccepted, wantState, wantReason, wantEpoch, wantGeneration)
