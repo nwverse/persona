@@ -158,16 +158,92 @@ func (originCreationHost) IsInternalScheduleCaller(context.Context, string, stri
 	return false
 }
 
-func TestToolScheduleRoutineRejectsForeignPromptEdit(t *testing.T) {
+func TestToolScheduleRoutineRejectsForeignProtectedEdit(t *testing.T) {
+	for _, field := range []struct{ name, raw string }{
+		{"title", `"title":"New title"`},
+		{"prompt", `"prompt":"new prompt"`},
+		{"run_if", `"run_if":{"command":"true"}`},
+	} {
+		t.Run(field.name, func(t *testing.T) {
+			f := newFakeHubST().withMachine()
+			h := newTestServiceSK(t, f)
+			setTasks(h, Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
+				Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "conv1"})
+			_, err := h.ToolScheduleRoutine(context.Background(), "server", "main",
+				json.RawMessage(`{"id":"rt1",`+field.raw+`}`))
+			if err == nil || !strings.Contains(err.Error(), "creating conversation") {
+				t.Fatalf("%s edit err=%v, want authorization error", field.name, err)
+			}
+		})
+	}
+}
+
+type denyTodoBook struct {
+	testPorts
+	todo ScheduledTodo
+}
+
+func (d *denyTodoBook) EnsureScheduledTodos(context.Context) error { return nil }
+func (d *denyTodoBook) ScheduledTodo(string) (ScheduledTodo, bool) { return d.todo, true }
+func (d *denyTodoBook) CanSuperviseScheduledTodo(context.Context, string, string, string) bool {
+	return false
+}
+
+func TestFollowupOnceUnauthorizedLeavesNoTask(t *testing.T) {
 	f := newFakeHubST().withMachine()
-	h := newTestServiceSK(t, f)
-	h.host = originCreationHost{Host: h.host}
-	setTasks(h, Task{ID: "rt1", Title: "Routine", Prompt: "old prompt", Repeat: RepeatDaily,
-		Time: "09:00", Enabled: true, OriginMachineID: "server", OriginSessionID: "main"})
-	_, err := h.ToolScheduleRoutine(context.Background(), "server", "other",
-		json.RawMessage(`{"id":"rt1","prompt":"new prompt"}`))
-	if err == nil || !strings.Contains(err.Error(), "creating conversation") {
-		t.Fatalf("foreign routine prompt edit err=%v, want authorization error", err)
+	c := newTestServiceSK(t, f)
+	c.todoBook = &denyTodoBook{todo: evidenceTodo{sv: evidenceSupervision{}}}
+	setTasks(c)
+	_, err := c.ToolScheduleFollowup(context.Background(), "server", "unrelated",
+		json.RawMessage(`{"prompt":"Advance","at":"30m","todo_id":"todo-1"}`))
+	if err == nil || !strings.Contains(err.Error(), "does not supervise") {
+		t.Fatalf("err=%v, want supervision rejection", err)
+	}
+	tasks, _ := scheduleState(c)
+	if len(tasks) != 0 {
+		t.Fatalf("refused follow-up left tasks: %+v", tasks)
+	}
+}
+
+func TestRoutineProtectedEditMatrix(t *testing.T) {
+	if !routineEditChangesExecution("prompt", false, false, nil, nil, nil, nil, nil) {
+		t.Fatal("prompt change must be protected")
+	}
+	if !routineEditChangesExecution("", true, false, nil, nil, nil, nil, nil) {
+		t.Fatal("title change must be protected")
+	}
+	if !routineEditChangesExecution("", false, true, nil, nil, nil, nil, nil) {
+		t.Fatal("run_if change must be protected")
+	}
+	sp := func(v string) *string { return &v }
+	for _, field := range []*string{sp("remote"), sp("claude"), sp("model"), sp("low"), sp("tier")} {
+		if !routineEditChangesExecution("", false, false, field, field, field, field, field) {
+			t.Fatalf("execution change %v must be protected", field)
+		}
+	}
+}
+
+func TestRoutineCallerOriginMatrix(t *testing.T) {
+	task := Task{OriginMachineID: "server", OriginSessionID: "main", MachineID: "server", SessionID: "source", RunMachineID: "server", RunSessionID: "run-1"}
+	if !routineCallerMatchesOrigin("server", "main", task, false) {
+		t.Fatal("creator origin should match")
+	}
+	if routineCallerMatchesOrigin("server", "source", task, false) {
+		t.Fatal("old SessionID must not override immutable origin")
+	}
+	if !routineCallerMatchesOrigin("server", "run-1", task, true) {
+		t.Fatal("ledger-verified current run should match")
+	}
+	legacy := Task{MachineID: "server", SessionID: "source"}
+	if !routineCallerMatchesOrigin("server", "source", legacy, false) {
+		t.Fatal("exact legacy source session should match")
+	}
+	if routineCallerMatchesOrigin("server", "other", legacy, false) {
+		t.Fatal("unrelated legacy session must be rejected")
+	}
+	empty := Task{}
+	if routineCallerMatchesOrigin("server", "main", empty, false) {
+		t.Fatal("task without provenance must fail closed")
 	}
 }
 

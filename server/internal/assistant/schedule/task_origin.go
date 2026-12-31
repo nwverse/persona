@@ -23,23 +23,32 @@ type persistedOriginRecord struct {
 }
 
 // TaskOriginForRun resolves the immutable conversation that created the schedule task whose run session is self.
-// It accepts only a unique task claim and a server-recorded task-start origin for the run session. Missing, conflicting,
-// visitor, backfilled, or ref-mismatched provenance fails closed.
 func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) (originMachine, originSession string, ok bool) {
+	_, originMachine, originSession, ok = c.taskOriginClaim(ctx, machine, self)
+	return originMachine, originSession, ok
+}
+
+// VerifiedRunTaskFor reports whether self is a server-verified run session of the named schedule task.
+func (c *Component) VerifiedRunTaskFor(ctx context.Context, machine, self, taskID string) bool {
+	gotID, _, _, ok := c.taskOriginClaim(ctx, machine, self)
+	return ok && gotID == taskID
+}
+
+func (c *Component) taskOriginClaim(ctx context.Context, machine, self string) (taskID, originMachine, originSession string, ok bool) {
 	if machine == "" || self == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	tasks, runs, _, err := c.PeekSchedule(ctx)
 	if err != nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	if runs == nil {
 		st := c.host.Store()
 		if st == nil {
-			return "", "", false
+			return "", "", "", false
 		}
 		if found, readErr := st.Setting(ctx, RunsKey, &runs); readErr != nil {
-			return "", "", false
+			return "", "", "", false
 		} else if !found {
 			runs = nil
 		}
@@ -67,34 +76,34 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 			continue
 		}
 		if task != nil && task.ID != candidate.ID {
-			return "", "", false
+			return "", "", "", false
 		}
 		task = candidate
 	}
 	if task == nil || task.Visitor || task.DMVisitor != "" {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	store := c.host.Store()
 	if store == nil {
-		return "", "", false
+		return "", "", "", false
 	}
 	var ledger map[string]persistedOriginRecord
 	if found, readErr := store.Setting(ctx, originsSettingsKey, &ledger); readErr != nil || !found {
-		return "", "", false
+		return "", "", "", false
 	}
 	record, ok := ledger[self]
 	if !ok || record.Origin != originTaskKind || record.By != "start" || record.Ext != "" ||
 		record.Ref != task.ID || record.Visitor || record.DM != "" || record.MachineID != machine {
-		return "", "", false
+		return "", "", "", false
 	}
 
 	originMachine, originSession = task.OriginMachineID, task.OriginSessionID
 	if originMachine != "" || originSession != "" {
 		if originMachine == "" || originSession == "" {
-			return "", "", false
+			return "", "", "", false
 		}
-		return originMachine, originSession, true
+		return task.ID, originMachine, originSession, true
 	}
 
 	switch len(runOrigins) {
@@ -103,17 +112,17 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 			originMachine, originSession = pair[0], pair[1]
 		}
 		if originMachine == "" || originSession == "" {
-			return "", "", false
+			return "", "", "", false
 		}
 	default:
 		// No run-history origin, or conflicting records: use the legacy source only when it is a different session.
 		if len(runOrigins) != 0 || task.SessionID == "" || task.SessionID == self || task.MachineID == "" {
-			return "", "", false
+			return "", "", "", false
 		}
 		originMachine, originSession = task.MachineID, task.SessionID
 	}
 	if originMachine == "" || originSession == "" {
-		return "", "", false
+		return "", "", "", false
 	}
-	return originMachine, originSession, true
+	return task.ID, originMachine, originSession, true
 }

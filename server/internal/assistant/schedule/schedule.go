@@ -1787,19 +1787,25 @@ type RoutinePage interface {
 	Edited(ctx context.Context)
 }
 
-func routineEditChangesExecution(prompt string, executionMachineID, launcher, model, effort, tier *string) bool {
-	return prompt != "" || executionMachineID != nil || launcher != nil || model != nil || effort != nil || tier != nil
+func routineEditChangesExecution(prompt string, titleChanged, runIfSet bool, executionMachineID, launcher, model, effort, tier *string) bool {
+	return titleChanged || prompt != "" || runIfSet || executionMachineID != nil || launcher != nil || model != nil || effort != nil || tier != nil
 }
 
-func routineCallerMatchesOrigin(machine, self string, task Task) bool {
-	if task.OriginSessionID != "" {
-		return task.OriginMachineID == machine && task.OriginSessionID == self
+func routineCallerMatchesOrigin(machine, self string, task Task, runVerified bool) bool {
+	machine = strings.TrimSpace(machine)
+	self = strings.TrimSpace(self)
+	if task.OriginSessionID != "" && task.OriginMachineID == machine && task.OriginSessionID == self {
+		return true
 	}
-	if task.RunSessionID != "" {
-		return task.RunMachineID == machine && task.RunSessionID == self
+	if runVerified {
+		return true
 	}
-	// Legacy tasks have no creator or run conversation provenance; they carry no origin privilege to preserve.
-	return true
+	// Legacy records predate immutable origin fields. Their exact persisted source session is the only fallback;
+	// an unrelated same-space conversation must not inherit it.
+	if task.OriginSessionID == "" && task.SessionID != "" && task.MachineID == machine && task.SessionID == self {
+		return true
+	}
+	return false
 }
 
 // ToolScheduleRoutine adds a daily task from a conversation ("give me a morning briefing at 9 every day"), or changes one by id.
@@ -2081,6 +2087,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	// Prepare and validate the candidate task before showing any confirmation card
 	// so invalid arguments, missing IDs, or owner-only restrictions fail immediately.
 	mayBeMain := s.mayBeMainNow(ctx)
+	runOriginVerified := false
+	if a.ID != "" && (a.Prompt != "" || a.Title != "" || len(a.RunIf) != 0 || a.ExecutionMachineID != nil ||
+		a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil) {
+		runOriginVerified = s.VerifiedRunTaskFor(ctx, machine, self, a.ID)
+	}
 	sc, err := s.LockedSchedule(ctx)
 	if err != nil {
 		return "", err
@@ -2109,8 +2120,9 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			sc.Mu.Unlock()
 			return "", ErrTaskSelectionsOwner
 		}
-		if routineEditChangesExecution(a.Prompt, a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier) &&
-			!routineCallerMatchesOrigin(machine, self, old) {
+		protectedEdit := routineEditChangesExecution(a.Prompt, a.Title != "" && title != old.Title, len(a.RunIf) != 0,
+			a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier)
+		if protectedEdit && !routineCallerMatchesOrigin(machine, self, old, runOriginVerified) {
 			sc.Mu.Unlock()
 			return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
 		}
@@ -2172,6 +2184,11 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 	commitRoutine := func(applyCtx context.Context) (string, error) {
 		applyNow := time.Now()
 		applyMayBeMain := s.mayBeMainNow(applyCtx)
+		commitRunOriginVerified := false
+		if a.ID != "" && (a.Prompt != "" || a.Title != "" || len(a.RunIf) != 0 || a.ExecutionMachineID != nil ||
+			a.Launcher != nil || a.Model != nil || a.Effort != nil || a.Tier != nil) {
+			commitRunOriginVerified = s.VerifiedRunTaskFor(applyCtx, machine, self, a.ID)
+		}
 		sc, lockErr := s.LockedSchedule(applyCtx)
 		if lockErr != nil {
 			return "", lockErr
@@ -2203,6 +2220,12 @@ func (s *Component) ToolScheduleRoutine(ctx context.Context, machine, self strin
 			if requiresOwner(prev) {
 				sc.Mu.Unlock()
 				return "", ErrTaskSelectionsOwner
+			}
+			commitProtectedEdit := routineEditChangesExecution(a.Prompt, a.Title != "" && title != prev.Title,
+				len(a.RunIf) != 0, a.ExecutionMachineID, a.Launcher, a.Model, a.Effort, a.Tier)
+			if commitProtectedEdit && !routineCallerMatchesOrigin(machine, self, prev, commitRunOriginVerified) {
+				sc.Mu.Unlock()
+				return "", errors.New("only the routine's creating conversation or its current run can change its prompt or execution")
 			}
 			if unchangedRunIf && !sameRoutineCheck(prev.RunIf, runIf) {
 				sc.Mu.Unlock()

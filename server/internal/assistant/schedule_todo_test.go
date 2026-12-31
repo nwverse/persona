@@ -988,7 +988,7 @@ func TestScheduleTodoAssociationAndAuthorityRegression(t *testing.T) {
 					s.originSet(t.Context(), "server", "run-1", conversationhistory.OriginTask, task.ID, "")
 				}
 			} else {
-				attestScheduleOwnerTurn(t, s, f, "server", tc.self, "每天定时帮我新建或修改这个周期任务")
+				attestScheduleOwnerTurn(t, s, f, "server", tc.self, "Synthetic owner turn for schedule validation")
 			}
 			args := map[string]any{"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": tc.todo, "push": "asked", "user_requested": true}
 			rule := map[bool]string{false: map[string]string{"schedule_followup": "every", "schedule_routine": "time"}[tc.tool], true: "at"}[tc.once]

@@ -245,7 +245,7 @@ func (h *hostST) SettingsMachineID(ctx context.Context) string { return h.effect
 // SelfSpace is the root's selfSpace for a call that names no conversation: no space, known. None of these tests calls
 // from a conversation, whose space the root reads off its session, and panics here.
 func (h *hostST) SelfSpace(_ context.Context, self string) (string, bool) {
-	if self != "" {
+	if self != "" && self != "main" {
 		panic("hostST: no answer for the space of " + self + " (the root's selfSpace)")
 	}
 	return "", true
