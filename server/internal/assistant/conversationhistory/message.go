@@ -28,10 +28,8 @@ func MessageWithReceipts(it proto.Item, receipts OwnerReceipts, allowFirstTurn b
 	return projectMessage(it, receipts, allowFirstTurn, false)
 }
 
-// ownerCardAnswerText renders the owner's choice from an ask_user card-ending notice. The notice's structured
-// state is the proof of authorship: ask_answered is rendered only for the owner (the supervisor's answer uses the
-// Internal template), and ask_todo_answered only for a manual/topic decision; defaulted and dropped endings are
-// different states. Tool results and every other item never reach this.
+// ownerCardAnswerText renders the owner's choice from an ask_answered/ask_todo_answered notice. The structured
+// state proves authorship; defaulted/dropped endings and tool results do not qualify.
 func ownerCardAnswerText(it proto.Item) (string, bool) {
 	in := prompts.ParseInjected(it.Text)
 	if in == nil || in.Kind != proto.InjectedSystem {
@@ -63,8 +61,7 @@ func ownerCardAnswerText(it proto.Item) (string, bool) {
 	return strings.Join(lines, "\n"), true
 }
 
-// projectMessage: cardAnswers is true only on the assistant.messages read path (Options.ReadMessages); every other
-// reader (memorydream, missingreply, track messages) uses the default filtering.
+// cardAnswers is true only on the assistant.messages read path (Options.ReadMessages).
 func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardAnswers bool) (assistantwire.AssistantMessage, bool) {
 	if it.Kind != proto.KindText {
 		return assistantwire.AssistantMessage{}, false
@@ -76,8 +73,7 @@ func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardA
 		if cardAnswers && it.From == "" && it.Botmux == nil {
 			if text, ok := ownerCardAnswerText(it); ok {
 				msg.Role, msg.Text = "user", text
-				// The state proves the owner's decision, not a direct send: leave Origin unknown rather than
-				// claiming human_direct (which requires a durable receipt).
+				// Owner decision, not a direct send: Origin stays empty (human_direct needs a receipt).
 				msg.Origin, msg.SenderKind = "", assistantwire.AssistantMessageSenderHuman
 				return msg, true
 			}
