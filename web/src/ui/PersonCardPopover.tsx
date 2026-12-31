@@ -135,7 +135,7 @@ export function PersonCardPopover({
         { method: "POST" },
       );
       if (opened?.conversation_id) {
-        navigate(`/messages/${enc(chatAction.messaging_source)}/${enc(opened.conversation_id)}`);
+        navigate(`/messages/source/${enc(chatAction.messaging_source)}/${enc(opened.conversation_id)}`);
       } else {
         navigate("/messages");
       }

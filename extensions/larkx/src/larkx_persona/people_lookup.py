@@ -1,4 +1,5 @@
 """Exact, unambiguous person resolution for the people_lookup extension point."""
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import re
 import threading
 import time
@@ -7,6 +8,8 @@ POSITIVE_TTL = 300.0
 NEGATIVE_TTL = 60.0
 CACHE_MAX = 512
 BATCH_MAX = 30
+MAX_CONCURRENT = 4
+BATCH_BUDGET_SECONDS = 2.4
 
 _PREFIXES = frozenset(("lark", "feishu", "larkx"))
 _SAFE_HANDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
@@ -146,9 +149,11 @@ def _candidate_keys(cand):
 class PeopleLookup:
     """Bounded TTL cache and exact-unique person resolver backed by larkx's store and backend."""
 
-    def __init__(self, connector, *, clock=time.monotonic):
+    def __init__(self, connector, *, clock=time.monotonic, batch_budget=BATCH_BUDGET_SECONDS, max_workers=MAX_CONCURRENT):
         self._connector = connector
         self._clock = clock
+        self._batch_budget = batch_budget
+        self._max_workers = max(1, int(max_workers))
         self._lock = threading.Lock()
         self._cache = {}  # (account_gen, normalized_query_lower) -> (expires, candidate_or_None)
         self._by_id = {}  # (account_gen, user_id) -> (expires, candidate)
@@ -163,8 +168,9 @@ class PeopleLookup:
         if not isinstance(raw_queries, list) or not raw_queries:
             return {"matches": []}
         ui_lang = params.get("ui_lang") if isinstance(params, dict) else ""
-        matches = []
+        items = []
         seen = set()
+        unique_tokens = {}  # lower(token) -> token
         for raw in raw_queries[:BATCH_MAX]:
             if not isinstance(raw, str) or raw in seen:
                 continue
@@ -172,10 +178,68 @@ class PeopleLookup:
             token = parse_lark_person_query(raw)
             if not token:
                 continue
+            key = token.lower()
+            items.append((raw, token, key))
+            if key not in unique_tokens:
+                unique_tokens[key] = token
+        if not items:
+            return {"matches": []}
+
+        gen = self._account_gen()
+        now = self._clock()
+        resolved = {}
+        uncached = []
+        with self._lock:
+            for key, token in unique_tokens.items():
+                hit = self._cache.get((gen, key))
+                if hit and hit[0] > now:
+                    if hit[1] is not None:
+                        resolved[key] = hit[1]
+                else:
+                    uncached.append((key, token))
+
+        if len(uncached) == 1:
+            key, token = uncached[0]
             cand = self._resolve_one(token)
+            if cand is not None:
+                resolved[key] = cand
+        elif len(uncached) > 1:
+            self._resolve_batch_parallel(uncached, resolved)
+
+        matches = []
+        for raw, _, key in items:
+            cand = resolved.get(key)
             if cand is not None:
                 matches.append(self._to_match(raw, cand, ui_lang))
         return {"matches": matches}
+
+    def _resolve_batch_parallel(self, uncached, resolved):
+        """Fetch uncached tokens concurrently with a soft wall-clock deadline so slow searches return partial results."""
+        deadline = time.monotonic() + self._batch_budget
+        workers = min(self._max_workers, len(uncached))
+        pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="larkx-people")
+        try:
+            future_to_key = {pool.submit(self._resolve_one, token): key for key, token in uncached}
+            pending = set(future_to_key.keys())
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                done, pending = wait(pending, timeout=remaining, return_when=FIRST_COMPLETED)
+                if not done:
+                    break
+                for fut in done:
+                    key = future_to_key[fut]
+                    try:
+                        cand = fut.result()
+                    except Exception:
+                        cand = None
+                    if cand is not None:
+                        resolved[key] = cand
+            for fut in pending:
+                fut.cancel()
+        finally:
+            pool.shutdown(wait=False)
 
     def card(self, params):
         raw_id = params.get("id") if isinstance(params, dict) else ""

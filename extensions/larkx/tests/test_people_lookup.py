@@ -2,6 +2,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -177,6 +178,58 @@ class PeopleLookupTest(unittest.TestCase):
             self.assertTrue(card["found"])
             self.assertEqual(card["name"], "示例联系人")
             plugin.connector.close()
+
+    def test_parallel_batch_and_partial_results_on_deadline(self):
+        lock = threading.Lock()
+        in_flight = [0]
+        max_in_flight = [0]
+        two_entered = threading.Event()
+        release_fast = threading.Event()
+        release_slow = threading.Event()
+
+        class ParallelBackend(FixtureBackend):
+            def search(self, query):
+                q = (query or "").strip().lower()
+                if q in ("alice", "bob"):
+                    with lock:
+                        in_flight[0] += 1
+                        if in_flight[0] > max_in_flight[0]:
+                            max_in_flight[0] = in_flight[0]
+                        if in_flight[0] >= 2:
+                            two_entered.set()
+                    release_fast.wait(timeout=2.0)
+                    with lock:
+                        in_flight[0] -= 1
+                    return [{"type": "user", "id": "u_" + q, "title": q.capitalize(), "handle": q}]
+                if q == "slow":
+                    release_slow.wait(timeout=2.0)
+                    return [{"type": "user", "id": "u_slow", "title": "Slow", "handle": "slow"}]
+                return []
+
+        def releaser():
+            if two_entered.wait(timeout=1.0):
+                release_fast.set()
+
+        t = threading.Thread(target=releaser, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                store = Store(os.path.join(tmp, "larkx.db"))
+                conn = Connector(ParallelBackend(), store, FakeHub())
+                conn._signed_in = True
+                lookup = PeopleLookup(conn, batch_budget=0.25, max_workers=4)
+                res = lookup.resolve({
+                    "contribution": "larkx",
+                    "queries": ["alice", "bob", "slow"],
+                })
+                self.assertGreaterEqual(max_in_flight[0], 2)
+                self.assertEqual([m["query"] for m in res["matches"]], ["alice", "bob"])
+                release_slow.set()
+                store.close()
+        finally:
+            release_fast.set()
+            release_slow.set()
+            t.join(timeout=1.0)
 
 
 if __name__ == "__main__":

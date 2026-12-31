@@ -193,3 +193,75 @@ func TestParseGitHubPersonQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestResolvePeopleParallelAndPartialOnDeadline(t *testing.T) {
+	var inFlight, maxInFlight atomic.Int32
+	gate := make(chan struct{})
+	twoEntered := make(chan struct{})
+	var enteredCount atomic.Int32
+	slowDone := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/users/alice", "/users/bob":
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			if enteredCount.Add(1) == 2 {
+				close(twoEntered)
+			}
+			select {
+			case <-gate:
+			case <-r.Context().Done():
+			}
+			inFlight.Add(-1)
+			login := r.URL.Path[len("/users/"):]
+			_, _ = w.Write([]byte(`{"login":"` + login + `","type":"User","name":"` + login + `"}`))
+		case "/users/slow":
+			select {
+			case <-slowDone:
+			case <-r.Context().Done():
+			}
+			http.Error(w, "timeout", http.StatusGatewayTimeout)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer func() {
+		close(slowDone)
+		srv.Close()
+	}()
+
+	c := New(Config{}, "laptop", func(context.Context, string) (string, error) { return "tok", nil })
+	c.api = srv.URL
+	c.client = srv.Client()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 450*time.Millisecond)
+	defer cancel()
+
+	go func() {
+		select {
+		case <-twoEntered:
+			close(gate)
+		case <-ctx.Done():
+		}
+	}()
+
+	res, err := c.ResolvePeople(ctx, wire.PeopleLookupResolveParams{
+		Contribution: wire.PeopleLookupContributionID("github"),
+		Queries:      []string{"alice", "bob", "slow"},
+	})
+	if err != nil {
+		t.Fatalf("ResolvePeople returned error on partial deadline: %v", err)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected concurrent fetches, maxInFlight = %d", maxInFlight.Load())
+	}
+	if len(res.Matches) != 2 || res.Matches[0].Query != "alice" || res.Matches[1].Query != "bob" {
+		t.Fatalf("expected partial matches [alice, bob] preserving order, got %+v", res.Matches)
+	}
+}

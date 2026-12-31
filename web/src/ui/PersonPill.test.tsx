@@ -8,6 +8,7 @@ import { forgetMarkdown } from "./markdown-cache";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const apiMock = vi.fn();
+const navigateMock = vi.fn();
 let hubFeatures = new Set<string>(["people_lookup"]);
 
 vi.mock("../lib/api", async () => {
@@ -16,6 +17,14 @@ vi.mock("../lib/api", async () => {
     ...real,
     api: (...args: unknown[]) => apiMock(...args),
     onCredentialChange: () => () => {},
+  };
+});
+
+vi.mock("../lib/router", async () => {
+  const real = await vi.importActual<typeof import("../lib/router")>("../lib/router");
+  return {
+    ...real,
+    navigate: (...args: unknown[]) => navigateMock(...args),
   };
 });
 
@@ -49,6 +58,7 @@ describe("Markdown inline person pills and profile card popover", () => {
     document.body.appendChild(host);
     root = createRoot(host);
     apiMock.mockReset();
+    navigateMock.mockReset();
     hubFeatures = new Set(["people_lookup"]);
     resetPeopleLookup();
     forgetMarkdown();
@@ -195,6 +205,63 @@ describe("Markdown inline person pills and profile card popover", () => {
 
     await act(async () => {
       document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    });
+    expect(document.body.querySelector("[data-testid='person-card-popover']")).toBeNull();
+  });
+
+  it("navigates to /messages/source/<source>/<conversation_id> when clicking open_chat", async () => {
+    const match: ResolvedPerson = {
+      query: "alice_chen",
+      extension: "larkx",
+      contribution: "larkx",
+      id: "u_alice",
+      name: "Alice Chen",
+      handle: "alice_chen",
+      source_label: "Lark",
+      has_card: false,
+      actions: [
+        { kind: "open_chat", label: "Message", messaging_source: "larkx", user_id: "u_alice" },
+      ],
+    };
+    apiMock.mockImplementation((path: string, opts?: { method?: string }) => {
+      if (path === "/people-lookup/state") {
+        return Promise.resolve({
+          available: true,
+          providers: [{ extension: "larkx", contribution: "larkx", name: "Lark" }],
+        });
+      }
+      if (path === "/people-lookup/resolve") {
+        return Promise.resolve({ matches: [match] });
+      }
+      if (path === "/messaging/larkx/users/u_alice/chat" && opts?.method === "POST") {
+        return Promise.resolve({ conversation_id: "c_dm_42" });
+      }
+      return Promise.resolve({});
+    });
+
+    act(() => {
+      root.render(<Markdown text="Ping `alice_chen`" />);
+    });
+    await flush(150);
+
+    const pill = host.querySelector<HTMLButtonElement>("[data-person-pill]");
+    expect(pill).not.toBeNull();
+    await act(async () => {
+      pill!.click();
+      await vi.dynamicImportSettled();
+    });
+    await vi.waitFor(() => {
+      expect(document.body.querySelector("[data-testid='person-card-popover']")).not.toBeNull();
+    });
+    const popover = document.body.querySelector<HTMLElement>("[data-testid='person-card-popover']")!;
+    const msgButton = [...popover.querySelectorAll("button")].find((b) => b.textContent?.includes("Message"));
+    expect(msgButton).toBeDefined();
+
+    await act(async () => {
+      msgButton!.click();
+    });
+    await vi.waitFor(() => {
+      expect(navigateMock).toHaveBeenCalledWith("/messages/source/larkx/c_dm_42");
     });
     expect(document.body.querySelector("[data-testid='person-card-popover']")).toBeNull();
   });

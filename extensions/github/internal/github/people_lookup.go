@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	peoplePositiveTTL = 10 * time.Minute
-	peopleNegativeTTL = 2 * time.Minute
-	peopleCacheMax    = 512
-	peopleBatchMax    = 30
+	peoplePositiveTTL   = 10 * time.Minute
+	peopleNegativeTTL   = 2 * time.Minute
+	peopleCacheMax      = 512
+	peopleBatchMax      = 30
+	peopleMaxConcurrent = 5
+	peopleBatchBudget   = 2500 * time.Millisecond
 )
 
 // githubLoginRE matches GitHub's login syntax: 1–39 ASCII alphanumerics or single internal hyphens.
@@ -90,13 +92,21 @@ func ParseGitHubPersonQuery(raw string) (string, bool) {
 
 // ResolvePeople implements the people_lookup.resolve RPC contract for GitHub logins.
 // Only exact, unambiguous GitHub users (not organizations or bots) are returned.
+// Uncached logins are fetched with bounded concurrency inside a soft deadline so a cold multi-person
+// batch returns completed matches instead of exceeding the manager timeout and losing everything.
 func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupResolveParams) (wire.PeopleLookupResolveResult, error) {
 	if len(params.Queries) == 0 {
 		return wire.PeopleLookupResolveResult{Matches: []wire.PeopleLookupMatch{}}, nil
 	}
+	type queryItem struct {
+		raw   string
+		login string
+		key   string
+	}
 	limit := min(len(params.Queries), peopleBatchMax)
-	matches := make([]wire.PeopleLookupMatch, 0, limit)
+	items := make([]queryItem, 0, limit)
 	seen := make(map[string]bool, limit)
+	uniqueLogins := make(map[string]string, limit) // lower(login) -> login
 	for _, raw := range params.Queries[:limit] {
 		if seen[raw] {
 			continue
@@ -106,11 +116,79 @@ func (c *Connector) ResolvePeople(ctx context.Context, params wire.PeopleLookupR
 		if !ok {
 			continue
 		}
-		profile, found := c.lookupGitHubUser(ctx, login)
-		if !found || profile == nil {
+		key := strings.ToLower(login)
+		items = append(items, queryItem{raw: raw, login: login, key: key})
+		if _, exists := uniqueLogins[key]; !exists {
+			uniqueLogins[key] = login
+		}
+	}
+	if len(items) == 0 {
+		return wire.PeopleLookupResolveResult{Matches: []wire.PeopleLookupMatch{}}, nil
+	}
+
+	profiles := make(map[string]*githubUserProfile, len(uniqueLogins))
+	var uncached []string
+	now := c.clockNow()
+	c.people.mu.Lock()
+	c.syncPeopleCacheGenLocked()
+	for key, login := range uniqueLogins {
+		if entry, ok := c.people.entries[key]; ok && now.Before(entry.expires) {
+			if entry.profile != nil {
+				profiles[key] = entry.profile
+			}
 			continue
 		}
-		matches = append(matches, c.githubUserToMatch(raw, profile, params.UILang))
+		uncached = append(uncached, login)
+	}
+	c.people.mu.Unlock()
+
+	if len(uncached) > 0 {
+		budget := peopleBatchBudget
+		if dl, ok := ctx.Deadline(); ok {
+			if remain := time.Until(dl) - 250*time.Millisecond; remain > 0 && remain < budget {
+				budget = remain
+			}
+		}
+		batchCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+
+		var (
+			mu  sync.Mutex
+			wg  sync.WaitGroup
+			sem = make(chan struct{}, peopleMaxConcurrent)
+		)
+		for _, login := range uncached {
+			if batchCtx.Err() != nil {
+				break
+			}
+			select {
+			case sem <- struct{}{}:
+			case <-batchCtx.Done():
+				break
+			}
+			if batchCtx.Err() != nil {
+				<-sem
+				break
+			}
+			wg.Add(1)
+			go func(login string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if profile, found := c.lookupGitHubUser(batchCtx, login); found && profile != nil {
+					mu.Lock()
+					profiles[strings.ToLower(login)] = profile
+					mu.Unlock()
+				}
+			}(login)
+		}
+		wg.Wait()
+	}
+
+	matches := make([]wire.PeopleLookupMatch, 0, len(items))
+	for _, it := range items {
+		if profile := profiles[it.key]; profile != nil {
+			matches = append(matches, c.githubUserToMatch(it.raw, profile, params.UILang))
+		}
 	}
 	return wire.PeopleLookupResolveResult{Matches: matches}, nil
 }
