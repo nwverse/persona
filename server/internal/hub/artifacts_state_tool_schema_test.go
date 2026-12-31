@@ -4,6 +4,7 @@ package hub
 
 import (
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,14 +21,19 @@ func TestWebPublishToolSchemaPortableForGemini(t *testing.T) {
 	h.cfg.Artifacts = &artifactowner.ArtifactsConfig{PublicOrigin: "https://pages.example.com"}
 	connectAssistant(t, h)
 	var found, reviews []proto.Tool
-	for _, tl := range h.mcpTools(true) {
-		switch tl.Name {
-		case "review_shares_list", "review_comments_get":
-			reviews = append(reviews, tl)
-		case assistantwire.ArtifactToolName:
-			found = append(found, tl)
+	eventually(t, 10*time.Second, "the web_publish tool registration", func() bool {
+		found = nil
+		reviews = nil
+		for _, tl := range h.mcpTools(true) {
+			switch tl.Name {
+			case "review_shares_list", "review_comments_get":
+				reviews = append(reviews, tl)
+			case assistantwire.ArtifactToolName:
+				found = append(found, tl)
+			}
 		}
-	}
+		return len(found) == 1
+	})
 	if update.ThisEdition.Marker() == "" {
 		mcptoolgolden.CheckList(t, mcptoolgolden.Dir, "publishing-reviews", reviews)
 	} else {
