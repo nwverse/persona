@@ -46,7 +46,7 @@ func (s *fakeTurnMemoryStore) ListTurnMemoryInjections(_ context.Context, conver
 	return out, nil
 }
 
-func TestClassifyAndSanitizeTurnMemoryInjections(t *testing.T) {
+func TestClassifyAndEscapeTurnMemoryInjections(t *testing.T) {
 	local, ok, _ := FromWire(wire.MemoryEntry{ID: "kb-1", Text: "Use pnpm for web builds", SourceRef: "chats/c1/summary.md", Layer: "fact", Status: "active"})
 	if !ok {
 		t.Fatal("FromWire local failed")
@@ -87,12 +87,18 @@ func TestClassifyAndSanitizeTurnMemoryInjections(t *testing.T) {
 	if injected[2].Source != proto.MemoryInjectionSourceExtension || injected[2].Summary != "" {
 		t.Fatalf("injected[2] leaked summary or wrong source = %+v", injected[2])
 	}
-	_, _, secretInjected := MainFactsWithInjections([]Entry{secret}, "en", memrecall.NewTurnDedup(), strings.ToLower)
-	if len(secretInjected) != 0 {
-		t.Fatalf("secret entry leaked into injected UI summaries: %+v", secretInjected)
+	tag, ok, _ := FromWire(wire.MemoryEntry{ID: "tag-1", Text: "<example>", SourceRef: "chats/c1/summary.md", Layer: "fact", Status: "active"})
+	if !ok {
+		t.Fatal("FromWire tag failed")
 	}
-	if got := SanitizeTurnMemorySummary("prefix <persona-context>hidden</persona-context> visible " + strings.Repeat("字", 240)); strings.Contains(got, "hidden") || len([]rune(got)) > turnMemorySummaryMaxRunes {
-		t.Fatalf("SanitizeTurnMemorySummary failed strip/clip: len=%d text=%q", len([]rune(got)), got)
+	section, sent, injected = MainFactsWithInjections([]Entry{secret, tag.AtSource("archive", true, true)}, "en", memrecall.NewTurnDedup(), strings.ToLower)
+	if len(sent) != 2 || len(injected) != 2 || !strings.Contains(section, "supersecretvalue123456") || !strings.Contains(section, "&lt;example>") || strings.Contains(section, "<example>") {
+		t.Fatal("expected both facts with markup escaped")
+	}
+	for _, item := range injected {
+		if item.Summary != "" {
+			t.Fatal("unexpected memory summary")
+		}
 	}
 }
 

@@ -7,32 +7,20 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
-	turnMemorySummaryMaxRunes = 220
-	sessionMethodItems        = "session.items"
-	sessionMethodItem         = "session.item"
+	sessionMethodItems = "session.items"
+	sessionMethodItem  = "session.item"
 )
 
-// Defense-in-depth patterns for user-visible memory summaries. Entries reaching
-// MainFacts have already passed kbtools and sensitivity screening; these guards
-// ensure raw credentials, tokens, or internal IDs never leak to the chat UI.
-var (
-	turnMemoryTagRe      = lazyre.New(`(?s)<persona-[a-z0-9_-]+\b[^>]*>.*?</persona-[a-z0-9_-]+>|<[^>]+>`)
-	turnMemorySecretRe   = lazyre.New(`(?i)\b(?:bearer\s+[a-z0-9._\-]{8,}|sk-[a-z0-9]{16,}|gh[pousr]_[a-z0-9]{16,}|xox[baprs]-[a-z0-9\-]{10,}|akia[0-9a-z]{16}|[a-z][a-z0-9+.\-]*://[^/\s:@]+:[^/\s@]+@|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|app[_-]?secret|password|passwd|dbpwd|private[_-]?key|authorization)\s*[:=]\s*\S+)`)
-	turnMemoryInternalRe = lazyre.New(`(?i)\b(?:machine_id|session_id|conversation_id|entry_id|ext_id|node_id)\s*[:=]\s*[a-z0-9._:/-]+`)
-	turnMemoryLeadingXML = lazyre.New(`(?s)^\s*(?:<persona-context\b[^>]*>.*?</persona-context>\s*)+`)
-)
+var turnMemoryLeadingXML = lazyre.New(`(?s)^\s*(?:<persona-context\b[^>]*>.*?</persona-context>\s*)+`)
 
 // TurnMemoryStore persists and lists per-turn injected reference memories.
 type TurnMemoryStore interface {
@@ -52,39 +40,6 @@ func ClassifyInjectionSource(e Entry) proto.MemoryInjectionSource {
 	return proto.MemoryInjectionSourceLocalKB
 }
 
-// SanitizeTurnMemorySummary strips control markup, blocks raw credentials, removes
-// internal machine/session key-value fragments, and bounds the summary length for UI display.
-func SanitizeTurnMemorySummary(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	// Restore escaped angle brackets only to strip markup cleanly.
-	s = strings.ReplaceAll(s, "&lt;", "<")
-	s = strings.ReplaceAll(s, "&gt;", ">")
-	s = turnMemoryTagRe.ReplaceAllString(s, " ")
-	s = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) || (unicode.IsControl(r) && r != '\n' && r != '\t') {
-			return -1
-		}
-		return r
-	}, s)
-	s = textfmt.OneLine(s)
-	if s == "" || turnMemorySecretRe.MatchString(s) {
-		return ""
-	}
-	s = strings.TrimSpace(turnMemoryInternalRe.ReplaceAllString(s, ""))
-	s = strings.Join(strings.Fields(s), " ")
-	if s == "" {
-		return ""
-	}
-	if utf8.RuneCountInString(s) > turnMemorySummaryMaxRunes {
-		runes := []rune(s)
-		s = strings.TrimSpace(string(runes[:turnMemorySummaryMaxRunes-1])) + "…"
-	}
-	return s
-}
-
 // MainFactsWithInjections renders policy-selected facts for the model prompt and
 // returns matching summary-free TurnMemoryInjection records carrying only closed
 // source labels (never content summaries, raw text, match terms, scores, or paths).
@@ -95,15 +50,9 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 	d := prompts.StandingMemory{Language: lang}
 	var sent []proto.AssistantEntry
 	var injected []proto.TurnMemoryInjection
-	skippedDedup, skippedContent := 0, 0
 	for _, e := range entries {
 		id, key := ExtensionEntryIDPrefix+e.ID(), norm(e.record.Text)
 		if key == "" || dedup.Has(id, key) {
-			skippedDedup++
-			continue
-		}
-		if SanitizeTurnMemorySummary(e.Guarded(lang)) == "" { // a secret or bare markup: neither the model nor the owner sees it
-			skippedContent++
 			continue
 		}
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: FactLine(e.PromptText(lang))})
@@ -116,14 +65,7 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 		section = prompts.RenderReferenceFacts(d)
 	}
 	if len(injected) == 0 && len(entries) > 0 && len(note) > 0 {
-		reason := "candidates_filtered"
-		switch {
-		case skippedContent > 0 && skippedDedup == 0:
-			reason = "content_rejected"
-		case skippedDedup > 0:
-			reason = "already_injected"
-		}
-		note[0](reason)
+		note[0]("already_injected")
 	}
 	return section, sent, injected
 }
@@ -218,8 +160,9 @@ func IsSessionReadMethod(method string) bool {
 
 // ProjectSessionReadTurnMemory strips any upstream-attached turn memory capsules
 // from session.items, session.items_window, and session.item responses (including
-// archived-item and direct-node fallbacks) before deciding whether to project
-// persisted records. Disabling memory_turn_display never bypasses stripping.
+// archived-item and direct-node fallbacks). Disabling memory_turn_display never
+// bypasses stripping. store and resolveConversation stay in the exported signature
+// for its callers; the historical persisted-record lookup they supported was removed.
 func ProjectSessionReadTurnMemory(ctx context.Context, store any, enabled func(context.Context) bool, resolveConversation func(context.Context, string) string, method string, reqRaw, respRaw json.RawMessage) json.RawMessage {
 	if len(respRaw) == 0 || !IsSessionReadMethod(method) {
 		return respRaw
@@ -228,14 +171,10 @@ func ProjectSessionReadTurnMemory(ctx context.Context, store any, enabled func(c
 	var req sessionItemsReq
 	_ = json.Unmarshal(reqRaw, &req)
 	strict := req.Strict || req.StrictRead
-	convID := ""
-	if on && !req.UserInputs && !strict && req.SessionID != "" && resolveConversation != nil {
-		convID = resolveConversation(ctx, req.SessionID)
-	}
 	if method == sessionMethodItem {
-		return overlaySingleTurnMemoryItem(ctx, store, on && !strict, convID, respRaw)
+		return overlaySingleTurnMemoryItem(on && !strict, respRaw)
 	}
-	return overlayTurnMemoryList(ctx, store, on && !req.UserInputs && !strict, convID, respRaw)
+	return overlayTurnMemoryList(on && !req.UserInputs && !strict, respRaw)
 }
 
 func stripItemsListMemoryInjections(respRaw json.RawMessage) (map[string]json.RawMessage, []json.RawMessage, bool, bool) {
@@ -268,16 +207,16 @@ func stripItemsListMemoryInjections(respRaw json.RawMessage) (map[string]json.Ra
 	return doc, rawList, itemsStripped, turnOriginStripped
 }
 
-func overlaySingleTurnMemoryItem(_ context.Context, _ any, canProject bool, _ string, respRaw json.RawMessage) json.RawMessage {
-	if !canProject && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
+func overlaySingleTurnMemoryItem(stripUnconditionally bool, respRaw json.RawMessage) json.RawMessage {
+	if !stripUnconditionally && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
 		return respRaw
 	}
 	strippedRaw, _ := proto.StripItemMemoryInjectionsJSON(respRaw)
 	return strippedRaw
 }
 
-func overlayTurnMemoryList(_ context.Context, _ any, canProject bool, _ string, respRaw json.RawMessage) json.RawMessage {
-	if !canProject && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
+func overlayTurnMemoryList(stripUnconditionally bool, respRaw json.RawMessage) json.RawMessage {
+	if !stripUnconditionally && !proto.HasEncodedMemoryInjectionsKey(respRaw) {
 		return respRaw
 	}
 	doc, rawList, itemsStripped, turnOriginStripped := stripItemsListMemoryInjections(respRaw)
