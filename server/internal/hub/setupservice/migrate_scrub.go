@@ -208,7 +208,7 @@ func scrubLegacySystemdText(text, oldService, oldSocket string) string {
 }
 
 func fileModeOrDefault(path string, fallback os.FileMode) os.FileMode {
-	if info, err := os.Lstat(path); err == nil {
+	if info, err := os.Stat(path); err == nil {
 		return info.Mode().Perm()
 	}
 	return fallback
@@ -319,24 +319,27 @@ func healCanonicalSystemdHub(dir, servicePath, socketPath string) bool {
 	if removedAlias {
 		rewriteSiblingUnits(dir, []string{compat.HubService + ".service", "personad.service"}, rewrite)
 	}
-	if entries, err := os.ReadDir(servicePath + ".d"); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") || entry.Name() == CompatDropin {
-				continue
-			}
-			p := filepath.Join(servicePath+".d", entry.Name())
-			linfo, err := os.Lstat(p)
-			if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				continue
-			}
-			scrubbed := scrubLegacySystemdText(string(data), compat.HubService, compat.HubSocket)
-			if scrubbed != string(data) {
-				if os.WriteFile(p, []byte(scrubbed), linfo.Mode().Perm()) == nil {
-					changed = true
+	dropinDir := servicePath + ".d"
+	if dinfo, err := os.Lstat(dropinDir); err == nil && dinfo.IsDir() && dinfo.Mode()&os.ModeSymlink == 0 {
+		if entries, err := os.ReadDir(dropinDir); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") {
+					continue
+				}
+				p := filepath.Join(dropinDir, entry.Name())
+				linfo, err := os.Lstat(p)
+				if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				data, err := os.ReadFile(p)
+				if err != nil {
+					continue
+				}
+				scrubbed := scrubLegacySystemdText(string(data), compat.HubService, compat.HubSocket)
+				if scrubbed != string(data) {
+					if os.WriteFile(p, []byte(scrubbed), linfo.Mode().Perm()) == nil {
+						changed = true
+					}
 				}
 			}
 		}
