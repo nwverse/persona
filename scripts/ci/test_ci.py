@@ -537,6 +537,45 @@ class PullRequestBaseTests(unittest.TestCase):
             ).splitlines()
             self.assertEqual(diff, ["docs/f0.md", "docs/f1.md", "docs/f2.md"])
 
+            # 3) Depth=20 PR merge where origin/main == merge's first parent: fetching origin/main must not graft
+            # base_oid into .git/shallow or trigger extra deepen fetches.
+            extra_commits = [m0, m1]
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "main"], check=True)
+            for idx in range(22):
+                extra_commits.append(commit_in(seed, f"docs/m{idx}.md", f"{idx}\n", f"main-{idx}"))
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "-b", "recent", extra_commits[-3]], check=True)
+            r0 = commit_in(seed, "docs/r0.md", "r0\n", "r0")
+            subprocess.run(["git", "-C", str(seed), "checkout", "-q", "--detach", extra_commits[-1]], check=True)
+            subprocess.run(["git", "-C", str(seed), "merge", "-q", "--no-ff", "-m", "merge recent", r0], check=True)
+            recent_merge = subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True).strip()
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "main",
+                            f"{recent_merge}:refs/pull/2/merge"], check=True)
+            d20_clone = base_dir / "d20_clone"
+            subprocess.run(["git", "init", "-q", str(d20_clone)], check=True)
+            subprocess.run(["git", "-C", str(d20_clone), "remote", "add", "origin", origin.as_uri()], check=True)
+            subprocess.run(["git", "-C", str(d20_clone), "fetch", "-q", "--no-tags", "--depth=20",
+                            "origin", f"+{recent_merge}:refs/remotes/pull/2/merge"], check=True)
+            subprocess.run(["git", "-C", str(d20_clone), "checkout", "-q", "refs/remotes/pull/2/merge"], check=True)
+            d20_event = base_dir / "d20_event.json"
+            d20_event.write_text(json.dumps({"pull_request": {"base": {"sha": extra_commits[-3]}, "head": {"sha": r0}}}))
+            d20_env = {k: v for k, v in os.environ.items() if not k.startswith("GITHUB_")}
+            d20_env.update(GITHUB_EVENT_PATH=str(d20_event))
+            res = subprocess.run(
+                [sys.executable, str(Path(__file__).with_name("paths.py")),
+                 "--print-base", "--fetch-base", "--fetch-full-range", "--base", extra_commits[-1]],
+                cwd=d20_clone, env=d20_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), extra_commits[-1])
+            # Only the single origin/main fetch should have run; no fallback deepen of recent_merge.
+            self.assertEqual(res.stderr.count("From "), 1, res.stderr)
+            self.assertEqual(
+                set(subprocess.check_output(
+                    ["git", "-C", str(d20_clone), "rev-list", f"{extra_commits[-1]}..HEAD"], text=True
+                ).split()),
+                {recent_merge, r0},
+            )
+
 
 class ManualWorkflowTests(unittest.TestCase):
     def test_dispatch_defaults_to_every_platform(self):
@@ -724,7 +763,7 @@ class ManualWorkflowTests(unittest.TestCase):
 
         scripts_checkout = next(step for step in scripts['scripts']['steps'] if step.get('uses') == 'actions/checkout@v4')
         self.assertEqual(scripts_checkout['with'],
-                         {'fetch-depth': '20', 'filter': 'blob:none', 'persist-credentials': 'false'})
+                         {'fetch-depth': '20', 'persist-credentials': 'false'})
         scripts_fetch_step = next(
             step for step in scripts['scripts']['steps'] if step.get('name') == 'Fetch origin/main merge-base'
         )
@@ -973,8 +1012,8 @@ class ManualWorkflowTests(unittest.TestCase):
         steps = workflow['jobs']['scripts']['steps']
         checkout = next(step for step in steps if step.get('uses') == 'actions/checkout@v4')
         self.assertEqual(checkout.get('with', {}),
-                         {'fetch-depth': '20', 'filter': 'blob:none', 'persist-credentials': 'false'},
-                         'scripts shards use bounded shallow blobless checkout instead of fetching every branch/tag')
+                         {'fetch-depth': '20', 'persist-credentials': 'false'},
+                         'scripts shards use bounded shallow checkout instead of fetching every branch/tag')
         fetch_step = next((step for step in steps if step.get('name') == 'Fetch origin/main merge-base'), None)
         self.assertIsNotNone(fetch_step, 'standalone non-main dispatches must fetch origin/main and shared merge-base')
         self.assertIn('scripts/ci/paths.py --print-base --fetch-base --base origin/main', fetch_step['run'])

@@ -27,12 +27,12 @@ jobs:
     steps:
       # Bounded shallow checkout (depth=20, never all remote branches or tags) plus a targeted
       # origin/main merge-base fetch via paths.py --fetch-base so standalone branch dispatches still
-      # resolve git merge-base HEAD origin/main (#11489) without paying full-history fetch overhead.
+      # resolve git merge-base HEAD origin/main (#11489) without paying full-history or server-side
+      # blobless filter pack overhead (~20s extra on shallow fetches).
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 20
-          filter: blob:none
       - name: Fetch origin/main merge-base
         run: python3 scripts/ci/paths.py --print-base --fetch-base --base origin/main >/dev/null
       - uses: actions/setup-go@v5

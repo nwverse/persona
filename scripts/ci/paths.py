@@ -572,7 +572,10 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
 
     if fetch_origin_main and _commit_oid("origin/main") is None:
         try:
-            _git_fetch("--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main", git_filter="tree:0")
+            # Use depth=20 rather than depth=1 so when origin/main equals base_oid (the common PR merge
+            # case), git does not graft base_oid into .git/shallow and falsely trigger --fetch-full-range
+            # deepening on already-fetched history.
+            _git_fetch("--depth=20", "origin", "+refs/heads/main:refs/remotes/origin/main", git_filter="tree:0")
         except subprocess.CalledProcessError:
             pass
 

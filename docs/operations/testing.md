@@ -156,7 +156,7 @@ every screenshot branch). `changes` (**Manual path selection**) uses a shallow `
 non-cone sparse checkout of `/scripts/ci/` and `/scripts/mock/mock_domains.py` and fetches only the comparison base on demand
 via `scripts/ci/paths.py --fetch-base` (expanding sparse-checkout to `/web/` and `/schema/` only when auto-selection needs
 `web_inputs()`). `guards` (**Manual repository guards**) uses a shallow `fetch-depth: 20` checkout plus
-`paths.py --fetch-base --fetch-full-range`, while the scripts shards use `fetch-depth: 20` with `filter: blob:none` plus a
+`paths.py --fetch-base --fetch-full-range`, while the scripts shards use `fetch-depth: 20` plus a
 targeted `paths.py --print-base --fetch-base --base origin/main` step so standalone branch dispatches still resolve
 `git merge-base HEAD origin/main` (#11489, #12753, #50730, #51342). Orchestration-only jobs (`CI required` and
 `android / Android exact-source result`) use single-file treeless shallow sparse checkouts (`fetch-depth: 1`, `filter: tree:0`)
