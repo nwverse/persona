@@ -713,10 +713,11 @@ func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, 
 	newDropinDir := newServicePath + ".d"
 
 	rewrite := func(text string) string {
-		return strings.NewReplacer(
-			legacy.socket, "personad.socket",
-			legacy.service+".service", "personad.service",
-		).Replace(text)
+		text = replaceUnitToken(text, legacy.socket, "personad.socket")
+		return replaceUnitToken(text, legacy.service+".service", "personad.service")
+	}
+	scrub := func(text string) string {
+		return scrubLegacySystemdText(text, legacy.service, legacy.socket)
 	}
 
 	sdVer := 0
@@ -735,18 +736,19 @@ func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, 
 			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") || entry.Name() == CompatDropin {
 				continue
 			}
-			data, rerr := os.ReadFile(filepath.Join(oldDropinDir, entry.Name()))
+			srcDropin := filepath.Join(oldDropinDir, entry.Name())
+			data, rerr := os.ReadFile(srcDropin)
 			if rerr != nil {
 				return s.Fail("service", s.WriteFailed(filepath.Join(newDropinDir, entry.Name()), rerr), i18n.T(s.Lang, "hub-setup.check_permissions"))
 			}
-			if werr := os.WriteFile(filepath.Join(newDropinDir, entry.Name()), []byte(rewrite(string(data))), 0o644); werr != nil {
+			if werr := os.WriteFile(filepath.Join(newDropinDir, entry.Name()), []byte(scrub(string(data))), fileModeOrDefault(srcDropin, 0o644)); werr != nil {
 				return s.Fail("service", s.WriteFailed(filepath.Join(newDropinDir, entry.Name()), werr), i18n.T(s.Lang, "hub-setup.check_permissions"))
 			}
 		}
 	}
 
 	if oldServiceErr == nil && len(oldServiceBytes) > 0 {
-		if err := os.WriteFile(newServicePath, []byte(rewrite(string(oldServiceBytes))), 0o644); err != nil {
+		if err := os.WriteFile(newServicePath, []byte(scrub(string(oldServiceBytes))), fileModeOrDefault(oldServicePath, 0o644)); err != nil {
 			return s.Fail("service", s.WriteFailed(newServicePath, err), i18n.T(s.Lang, "hub-setup.check_permissions"))
 		}
 		if err := os.MkdirAll(newDropinDir, 0o755); err != nil {
@@ -832,65 +834,6 @@ func (s *setupService) migrateLegacySystemdHub(ctx context.Context, dir string, 
 	}
 	s.Report("service", true, detail, next)
 	return nil
-}
-
-// rewriteSiblingUnits updates systemd dependency directives in non-symlink sibling *.service files in dir.
-func rewriteSiblingUnits(dir string, skip []string, rewrite func(string) string) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".service") {
-			continue
-		}
-		ignored := false
-		for _, s := range skip {
-			if name == s {
-				ignored = true
-				break
-			}
-		}
-		if ignored {
-			continue
-		}
-		path := filepath.Join(dir, name)
-		linfo, err := os.Lstat(path)
-		if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		updated := rewriteDependencyLines(string(data), rewrite)
-		if updated != string(data) {
-			_ = os.WriteFile(path, []byte(updated), 0o644)
-		}
-	}
-}
-
-func rewriteDependencyLines(text string, rewrite func(string) string) string {
-	lines := strings.Split(text, "\n")
-	changed := false
-	for i, line := range lines {
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(key) {
-		case "After", "Before", "Wants", "Requires", "BindsTo", "PartOf", "Requisite", "Upholds", "Conflicts", "Service":
-			if next := rewrite(val); next != val {
-				lines[i] = key + "=" + next
-				changed = true
-			}
-		}
-	}
-	if !changed {
-		return text
-	}
-	return strings.Join(lines, "\n")
 }
 
 // linger keeps the user's services running after they log out (and starts them at boot): systemd user services stop
@@ -1198,7 +1141,7 @@ func (s *setupService) migrateLegacyLaunchdHub(ctx context.Context, domain, lega
 	if err := os.MkdirAll(filepath.Dir(newFile), 0o755); err != nil {
 		return s.Fail("service", i18n.T(s.Lang, "hub-setup.mkdir_failed", i18n.Args{"path": filepath.Dir(newFile), "error": err.Error()}), i18n.T(s.Lang, "hub-setup.check_permissions"))
 	}
-	if err := os.WriteFile(newFile, []byte(migrated), 0o644); err != nil {
+	if err := os.WriteFile(newFile, []byte(migrated), fileModeOrDefault(oldFile, 0o644)); err != nil {
 		return s.Fail("service", s.WriteFailed(newFile, err), i18n.T(s.Lang, "hub-setup.check_permissions"))
 	}
 	_, _ = s.Run(ctx, nil, "launchctl", "bootout", domain+"/"+legacyLabel)
@@ -1219,19 +1162,6 @@ func (s *setupService) migrateLegacyLaunchdHub(ctx context.Context, domain, lega
 		s.Sep() + fmt.Sprintf("migrated %s -> %s", legacyLabel, hubLaunchdLabel)
 	s.Report("service", true, detail, "")
 	return nil
-}
-
-func rewriteLegacyHubPlist(text, oldLabel, newLabel, root string) string {
-	text = strings.Replace(text, "<string>"+oldLabel+"</string>", "<string>"+newLabel+"</string>", 1)
-	_, legacyHome := compat.EnvNames("PERSONA_HOME")
-	if !strings.Contains(text, "<key>PERSONA_HOME</key>") {
-		if strings.Contains(text, "<key>"+legacyHome+"</key>") {
-			text = strings.Replace(text, "<key>"+legacyHome+"</key>", "<key>PERSONA_HOME</key>", 1)
-		} else if strings.Contains(text, "<key>EnvironmentVariables</key>") {
-			text = strings.Replace(text, "<key>EnvironmentVariables</key>\n  <dict>", "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PERSONA_HOME</key><string>"+html.EscapeString(root)+"</string>", 1)
-		}
-	}
-	return text
 }
 
 // --- legacy unit and binary names ---------------------------------------------------------------------------------

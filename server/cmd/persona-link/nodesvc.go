@@ -451,9 +451,9 @@ func migrateExistingNodeService(e *env, oldFile string) (string, error) {
 		if err := migrateNodeCompatDropin(e, oldFile, canonicalFile, oldName); err != nil {
 			return "", err
 		}
-		content := strings.ReplaceAll(string(raw), oldName, nodeUnitName)
+		content := scrubLegacySystemdUnit(string(raw), oldName, nodeUnitName)
 		content = rewriteLegacyNodeUnitExec(e, content)
-		if err := os.WriteFile(canonicalFile, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(canonicalFile, []byte(content), fileModeOrDefault(oldFile, 0o644)); err != nil {
 			return "", err
 		}
 		rollback := func(step []string, out string, cause error) error {
@@ -487,7 +487,7 @@ func migrateExistingNodeService(e *env, oldFile string) (string, error) {
 			return "", err
 		}
 		content := rewriteLegacyNodePlist(e, string(raw), oldLabel, nodeLabel)
-		if err := os.WriteFile(canonicalFile, []byte(content), 0o644); err != nil {
+		if err := os.WriteFile(canonicalFile, []byte(content), fileModeOrDefault(oldFile, 0o644)); err != nil {
 			return "", err
 		}
 		domain := "gui/" + strconv.Itoa(e.uid)
@@ -528,17 +528,18 @@ func migrateNodeCompatDropin(e *env, oldFile, canonicalFile, oldName string) err
 		}
 		return err
 	}
-	text := strings.ReplaceAll(string(data), oldName, nodeUnitName)
+	text := scrubLegacySystemdUnit(string(data), oldName, nodeUnitName)
 	text = rewriteLegacyNodeUnitExec(e, text)
 	newDropin := filepath.Join(canonicalFile+".d", "90-persona-compat.conf")
 	if err := os.MkdirAll(filepath.Dir(newDropin), 0o755); err != nil {
 		return err
 	}
-	return os.WriteFile(newDropin, []byte(text), 0o644)
+	return os.WriteFile(newDropin, []byte(text), fileModeOrDefault(oldDropin, 0o644))
 }
 
 func rewriteLegacyNodePlist(e *env, content, oldLabel, newLabel string) string {
 	content = strings.Replace(content, "<string>"+oldLabel+"</string>", "<string>"+newLabel+"</string>", 1)
+	content = scrubLegacyPlistEnv(content)
 	legacyBin := filepath.Join(e.personaDir(), "bin", e.exeName(legacyNodeBinary))
 	canonicalBin := e.canonicalPersonadBin()
 	if fileExists(canonicalBin) {
