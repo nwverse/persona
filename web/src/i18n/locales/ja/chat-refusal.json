@@ -29,6 +29,8 @@
   "updates_paused": "拒否後に自動更新を一時停止中",
   "updates_waiting": "{count} 件待機中",
   "resume_updates": "更新を再開",
+  "resume_updates_confirm_title": "自動更新を再開しますか？",
+  "resume_updates_confirm_body": "再開すると、待機中または今後の自動更新によって、この会話で新しいモデル呼び出しが開始される場合があります。",
   "updates_resumed": "一時停止中の更新を再開しています",
   "updates_resume_failed": "更新を再開できませんでした"
 }
