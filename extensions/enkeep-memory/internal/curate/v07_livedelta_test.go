@@ -304,8 +304,18 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		t.Fatalf("RestoreLiveDelta: %v", err)
 	}
 	effRestored, _, _ := c.EffectiveState(c.Live.Snapshot().State)
-	if !effRestored.Entries[targetID].Live() {
-		t.Fatalf("RestoreLiveDelta did not restore entry immediately in overlay")
+	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
+	effOriginal := effRestored.Entries[targetID]
+	effSuccessor := effRestored.Entries[successorID]
+	successorLive := effSuccessor != nil && effSuccessor.Live()
+	originalMerged := effOriginal != nil && effOriginal.MergedInto == successorID
+	t.Logf("restore overlay: successor_live=%t original_merged=%t", successorLive, originalMerged)
+	if successorLive {
+		if effOriginal == nil || effOriginal.Live() || !originalMerged {
+			t.Fatalf("restore overlay did not merge original into live successor: original=%+v successor=%+v", effOriginal, effSuccessor)
+		}
+	} else if effOriginal == nil || !effOriginal.Live() {
+		t.Fatalf("RestoreLiveDelta did not restore entry immediately in overlay: %+v", effOriginal)
 	}
 	if _, err := c.ReplayLiveDelta(context.Background()); err != nil {
 		t.Fatalf("ReplayLiveDelta after restore: %v", err)
@@ -313,7 +323,6 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	st.Lock()
 	restoredPrimary := st.S.Entries[targetID]
 	restoredApplied := st.S.AppliedLiveDelta[restEv.EventID]
-	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
 	successor := st.S.Entries[successorID]
 	st.Unlock()
 	if restoredApplied == "" {
