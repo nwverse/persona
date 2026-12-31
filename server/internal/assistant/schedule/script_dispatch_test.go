@@ -28,7 +28,7 @@ import (
 
 // scriptZeroModelHost panics if any model, knowledge, or Agent conversation path is touched.
 type scriptZeroModelHost struct {
-	hostDefaults
+	Host
 	t    *testing.T
 	base *platformtest.FakeBase
 
@@ -69,7 +69,7 @@ func newScriptScheduleHarness(t *testing.T, machine string) (*Component, *script
 	}
 	c := NewWithFeatures(h, nil, nil, func(context.Context, string, assistantwire.Notification, string, string, string, assistantwire.NotificationRunStatus, string, bool) error {
 		return nil
-	})
+	}, WithTestPorts())
 	c.sched.Loaded = true
 	c.SetScriptManagerID("mgr-test")
 	c.SetScriptNodeCapable(func(id string) bool { return id == machine })

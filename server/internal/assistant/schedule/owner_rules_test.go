@@ -13,7 +13,7 @@ import (
 
 // launcherHost scripts the device/session lookups readyFor needs.
 type launcherHost struct {
-	hostDefaults
+	Host
 	sessions map[[2]string]proto.Session
 }
 
@@ -40,7 +40,7 @@ func TestReadyForJudgesTheRunLauncher(t *testing.T) {
 		{"server", "main"}:  {MachineID: "server", SessionID: "main", Launcher: "claude"},
 		{"server", "gwjob"}: {MachineID: "server", SessionID: "gwjob", Launcher: "gw"},
 	}}
-	c := New(h)
+	c := New(h, WithTestPorts())
 	claudeTask := Task{ID: "morning", Repeat: RepeatDaily, SessionID: "main", MachineID: "server"}
 	gwTask := Task{ID: "gwjob", Repeat: RepeatDaily, SessionID: "gwjob", MachineID: "server"}
 
@@ -53,7 +53,8 @@ func TestReadyForJudgesTheRunLauncher(t *testing.T) {
 }
 
 type evidenceHost struct {
-	hostDefaults
+	Host
+	testPorts
 	todo     ScheduledTodo
 	origins  map[string]TaskOrigin
 	items    map[[2]string][]proto.Item
@@ -161,7 +162,7 @@ func TestScheduledTodoSnapshotMapsEvidence(t *testing.T) {
 		},
 	}
 	h.todo = todo
-	c := New(h)
+	c := New(h, WithTestPorts(), WithTodoBook(h))
 	task := Task{ID: "todo-1", MachineID: "server", SessionID: "check", RunMachineID: "server", RunSessionID: "check"}
 	snap, ok := c.scheduledTodoSnapshot(context.Background(), task, ScheduleRun{
 		MachineID: "server", SessionID: "check",
@@ -193,7 +194,7 @@ func TestScheduledTodoSnapshotMarksUnreadableAgents(t *testing.T) {
 		items:   map[[2]string][]proto.Item{},
 	}
 	h.todo = evidenceTodo{agents: []ScheduledTodoAgent{evidenceAgent{machine: "box", sid: "worker"}}, sv: evidenceSupervision{}}
-	c := New(h)
+	c := New(h, WithTestPorts(), WithTodoBook(h))
 	snap, _ := c.scheduledTodoSnapshot(context.Background(), Task{ID: "todo-1"}, ScheduleRun{})
 	key := EvidenceHash([2]string{"box", "worker"})
 	if !snap.Unknown || !snap.Unreadable[key] {
@@ -209,7 +210,7 @@ func TestScheduledTodoSnapshotHashesNULAnswer(t *testing.T) {
 			{"box", "worker"}: {{Kind: proto.KindText, Role: "assistant", Text: "a\x00b"}},
 		}}
 	h.todo = evidenceTodo{agents: []ScheduledTodoAgent{evidenceAgent{machine: "box", sid: "worker"}}, sv: evidenceSupervision{}}
-	c := New(h)
+	c := New(h, WithTestPorts(), WithTodoBook(h))
 	snap, _ := c.scheduledTodoSnapshot(context.Background(), Task{ID: "todo-1"}, ScheduleRun{})
 	for key := range snap.Answers {
 		if key == "" || stringsContainsNUL(key) {
@@ -240,7 +241,7 @@ func stringsContainsNUL(s string) bool {
 func TestAskAfterUsesExpectMinutesFloorAndOverride(t *testing.T) {
 	h := &evidenceHost{}
 	h.todo = evidenceTodo{sv: evidenceSupervision{}}
-	c := New(h)
+	c := New(h, WithTestPorts(), WithTodoBook(h))
 	if got := c.askAfter(h.todo); got != supervisepure.SpinAfter(90) || got != 135*time.Minute {
 		t.Fatalf("expect-minutes floor = %v, want %v", got, 135*time.Minute)
 	}

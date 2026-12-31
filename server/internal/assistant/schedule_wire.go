@@ -32,8 +32,15 @@ func (s *Service) schedule() *schedule.Component {
 	if c := s.backgroundComponents.schedule.Load(); c != nil {
 		return c
 	}
-	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine, schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
+	host := scheduleHost{s, s, s, s, s}
+	c := schedule.NewWithFeatures(host, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine,
+		schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)),
 		schedule.WithWaits(cardWaits{s}, &s.questions, s.fleetOn),
+		schedule.WithConversationWaits(host),
+		schedule.WithDirectionSource(host),
+		schedule.WithMachineFallback(host),
+		schedule.WithReadyGate(host),
+		schedule.WithTodoBook(host),
 		askround.ScheduleChecks(s, &s.askTodos, &s.live.asked, s.routineChecks, s.privateSeats, s.outwardReader, s.toolVisibilityRefusal))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })

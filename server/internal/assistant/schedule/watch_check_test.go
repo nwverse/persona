@@ -12,7 +12,7 @@ import (
 )
 
 type watchCheckHost struct {
-	hostDefaults
+	Host
 	defaultMachine string
 	nodeLayer      bool
 	calls          int

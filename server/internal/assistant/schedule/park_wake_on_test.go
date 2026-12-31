@@ -18,7 +18,7 @@ import (
 )
 
 type wakeOnFakeHost struct {
-	hostDefaults
+	Host
 	mu      sync.Mutex
 	standby bool
 	loc     *time.Location

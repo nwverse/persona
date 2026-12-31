@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
-	taskquiet "github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskquiet "github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )

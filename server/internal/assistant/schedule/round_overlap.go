@@ -12,7 +12,7 @@ import (
 // why, as a run skipped for a busy conversation does (errTaskBusy). Any other refusal, and a round of another
 // schedule, leaves the run as it is.
 func (c *Component) NoteRoundOverlap(ctx context.Context, machine, session string, err error) {
-	todoID, overlap := c.host.DispatchOverlapTodo(err)
+	todoID, overlap := c.conversationWaits.DispatchOverlapTodo(err)
 	if !overlap || todoID == "" {
 		return
 	}
@@ -20,7 +20,7 @@ func (c *Component) NoteRoundOverlap(ctx context.Context, machine, session strin
 	if !ok {
 		return
 	}
-	todo, ok := c.host.ScheduledTodo(todoID)
+	todo, ok := c.todoBook.ScheduledTodo(todoID)
 	if !ok || todo.Origin() == "" || todo.Origin() == session {
 		return
 	}

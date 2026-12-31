@@ -95,7 +95,8 @@ func TestScheduleTodoProgressQuiet(t *testing.T) {
 // read time are the test's. It records the supervisor signal and the owner decision separately, matching the two
 // TodoBook operations the schedule now owns.
 type stallTestHost struct {
-	hostDefaults
+	Host
+	testPorts
 	mu        sync.Mutex
 	waiting   string
 	at        time.Time
@@ -187,7 +188,7 @@ func stallRun(t *testing.T, c *Component, h *stallTestHost, waiting string, base
 
 func newStallComponent(policy string) (*Component, *stallTestHost) {
 	h := &stallTestHost{}
-	c := New(h)
+	c := New(h, WithTestPorts(), WithTodoBook(h))
 	c.sched.Loaded = true
 	c.sched.Tasks = []Task{{ID: "fu_stall", Title: "Quota queue", Prompt: "Check the queue.", Repeat: RepeatInterval,
 		EveryMinutes: 60, Enabled: true, MachineID: "server", SessionID: "supervisor", TodoID: "todo_quota", StallPolicy: policy}}

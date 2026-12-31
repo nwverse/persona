@@ -16,7 +16,7 @@ import (
 // pictures), a new conversation's first message, and what makes a call unattended. afterRead runs once the node
 // answered, for a round or a handover that begins while the check reads the turn.
 type ownerTurnHost struct {
-	hostDefaults
+	Host
 	items                                     []proto.Item
 	turnOrigin                                *proto.TurnOrigin
 	partial, fallback                         bool
@@ -198,7 +198,7 @@ func TestVerifiedOwnerTurnRefusals(t *testing.T) {
 					if tc.edit != nil {
 						tc.edit(h)
 					}
-					c := NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil)
+					c := NewWithFeatures(h, nil, ownerTurnPages{owner: h}, nil, WithTestPorts())
 					if tc.prepare != nil {
 						tc.prepare(c)
 					}

@@ -64,7 +64,7 @@ func (m *memSettingsCAS) CompareSetting(_ context.Context, key string, revision 
 
 // deferredWakeHost is a schedule.Host fake recording the fanout-wake arming and returning a fixed cap slot.
 type deferredWakeHost struct {
-	hostDefaults
+	Host
 	store  *memSettingsCAS
 	mu     sync.Mutex
 	armed  []DelayedWait

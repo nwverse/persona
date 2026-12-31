@@ -35,7 +35,8 @@ type busyCallRecord struct {
 // rest of the 126-method interface; every method the exercised paths reach is overridden below.
 type busyScheduleHost struct {
 	refused atomic.Bool
-	hostDefaults
+	Host
+	testPorts
 	t      *testing.T
 	base   *platformtest.FakeBase
 	models *models.Component
@@ -88,7 +89,7 @@ func newBusyScheduleHarness(t *testing.T, taskID string, sessions ...proto.Sessi
 	mh := &busyModelsHost{store: base.MemStore(), taskID: taskID}
 	mc := models.New(mh)
 	h := &busyScheduleHost{t: t, base: base, models: mc}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts(), WithConversationWaits(h))
 	c.sched.Loaded = true
 	// Fast backoff ladder for the in-process retry tests; production uses scheduledrun.BusyRetryDelay.
 	c.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
@@ -565,7 +566,7 @@ func TestOneOffSourceFollowupTOCTOUBusyDefersDurablyAcrossRestart(t *testing.T) 
 		}
 		mh := &busyModelsHost{store: mem, taskID: task.ID}
 		h2 := &busyScheduleHost{t: t, base: baseStore, models: models.New(mh)}
-		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired())
+		c2 := NewWithFeatures(h2, nil, nil, h2.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
 		c2.busyRetryDelay = func(int) time.Duration { return 15 * time.Millisecond }
 		c2.busyBudget = func(string, int) time.Duration { return 30 * time.Minute }
 		if !c2.RestoreDelayedWaits(t.Context()) {

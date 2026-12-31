@@ -15,7 +15,7 @@ import (
 )
 
 type turnOriginTestHost struct {
-	hostDefaults
+	Host
 	page proto.TurnOriginPage
 	err  error
 	sent map[string]string

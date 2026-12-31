@@ -181,13 +181,6 @@ type Host interface {
 	WithTaskViewMemo(ctx context.Context) context.Context
 	// SettingCardWait is how long a settings card waits for the owner (settings_tool.go).
 	SettingCardWait() time.Duration
-
-	// Narrow collaborator ports for the judgments the scheduler owns; each is a separate owner's small interface.
-	ConversationWaits
-	DirectionSource
-	MachineFallback
-	ReadyGate
-	TodoBook
 }
 
 // ConversationWaits are the facts and operations of the conversation/relay/dispatch owners that decide whether a
@@ -274,14 +267,19 @@ type RoutinePush func(ctx context.Context, source string, notice assistantwire.N
 
 // Component is the assistant's scheduler, with the state that was the Service's.
 type Component struct {
-	host         Host
-	briefing     Briefing
-	pages        PageRoutines
-	pushRoutine  RoutinePush
-	cards        CardWaits
-	questions    OwnQuestions
-	sourceChecks questionChecks
-	fleetLocal   func() bool // this manager publishes the session states itself, so it can read one before that
+	host              Host
+	conversationWaits ConversationWaits
+	direction         DirectionSource
+	machineFallback   MachineFallback
+	readyGate         ReadyGate
+	todoBook          TodoBook
+	briefing          Briefing
+	pages             PageRoutines
+	pushRoutine       RoutinePush
+	cards             CardWaits
+	questions         OwnQuestions
+	sourceChecks      questionChecks
+	fleetLocal        func() bool // this manager publishes the session states itself, so it can read one before that
 
 	sched                    Schedule   // schedule.go
 	delayedMu                sync.Mutex // delayed_waits.go: one local writer to the durable wait backlog
@@ -361,7 +359,13 @@ func (c *Component) RegisterScriptConsumer(name string, fn func(ctx context.Cont
 }
 
 // New is the schedule component on h, its books empty as the Service's were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...Option) *Component {
+	c := &Component{host: h}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
 
 func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push RoutinePush, opts ...Option) *Component {
 	c := &Component{host: host, briefing: briefing, pages: pages, pushRoutine: push}
@@ -384,6 +388,31 @@ func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Optio
 // fleet itself.
 func WithWaits(cards CardWaits, questions OwnQuestions, fleetLocal func() bool) Option {
 	return func(c *Component) { c.cards, c.questions, c.fleetLocal = cards, questions, fleetLocal }
+}
+
+// WithConversationWaits wires the conversation/relay/dispatch facts the wait and round-overlap rules use.
+func WithConversationWaits(p ConversationWaits) Option {
+	return func(c *Component) { c.conversationWaits = p }
+}
+
+// WithDirectionSource wires the direction owner's leader and unassigned-to-do facts.
+func WithDirectionSource(p DirectionSource) Option {
+	return func(c *Component) { c.direction = p }
+}
+
+// WithMachineFallback wires the machine owner's fallback policy and physical link state.
+func WithMachineFallback(p MachineFallback) Option {
+	return func(c *Component) { c.machineFallback = p }
+}
+
+// WithReadyGate wires the readiness owner's assessment and the schedule-run waiting mark.
+func WithReadyGate(p ReadyGate) Option {
+	return func(c *Component) { c.readyGate = p }
+}
+
+// WithTodoBook wires the to-do row/ledger seam until the book owner exposes named operations.
+func WithTodoBook(p TodoBook) Option {
+	return func(c *Component) { c.todoBook = p }
 }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which

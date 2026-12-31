@@ -170,9 +170,9 @@ func (c *Component) refusalStops(ctx context.Context, t Task) bool {
 // switch's direction clear is in progress), or, asked last for a due run, while its latest turn is a safety refusal.
 func (c *Component) runWaits(ctx context.Context, machine, id string, due bool) bool {
 	if !due {
-		return c.host.DirectionClearInProgress(ctx, machine, id)
+		return c.conversationWaits.DirectionClearInProgress(ctx, machine, id)
 	}
-	return c.host.RefusalStops(ctx, machine, id)
+	return c.conversationWaits.RefusalStops(ctx, machine, id)
 }
 
 func (c *Component) addBusyHold(key [2]string, taskID string) {

@@ -160,7 +160,7 @@ func TestTransientBackoffDelayAndPolicyClamping(t *testing.T) {
 }
 
 type transientTestHost struct {
-	hostDefaults
+	Host
 	t      *testing.T
 	base   *platformtest.FakeBase
 	models *models.Component
@@ -198,7 +198,7 @@ func newTransientHarness(t *testing.T, taskID string, runCtx context.Context, se
 		models: models.New(mh),
 		runCtx: watchCtx,
 	}
-	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired())
+	c := NewWithFeatures(h, nil, nil, h.PushRoutine, fakeWaits{}.wired(), WithTestPorts())
 	c.sched.Loaded = true
 	// Cleanup is outside the bubble, so it can only cancel as a backstop. Each test also waits inside its bubble.
 	t.Cleanup(stopWatchers)

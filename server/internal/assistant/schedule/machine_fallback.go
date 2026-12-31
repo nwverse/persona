@@ -9,14 +9,14 @@ import (
 // been physically offline past the configured threshold. The machine owner supplies the fallback list, threshold and
 // physical link state; the choice and the threshold comparison are the scheduler's own.
 func (c *Component) fallbackScheduleMachine(ctx context.Context, defMachine string, now time.Time) string {
-	fallbacks, threshold := c.host.MachineFallbackConfig(ctx)
+	fallbacks, threshold := c.machineFallback.MachineFallbackConfig(ctx)
 	if len(fallbacks) == 0 || defMachine == "" {
 		return defMachine
 	}
-	if !c.host.MachinePhysicallyOffline(ctx, defMachine) {
+	if !c.machineFallback.MachinePhysicallyOffline(ctx, defMachine) {
 		return defMachine
 	}
-	offlineAt, tracked := c.host.MachineOfflineSince(defMachine)
+	offlineAt, tracked := c.machineFallback.MachineOfflineSince(defMachine)
 	if !tracked || now.Sub(offlineAt) < threshold {
 		return defMachine
 	}
@@ -24,7 +24,7 @@ func (c *Component) fallbackScheduleMachine(ctx context.Context, defMachine stri
 		if cand == "" || cand == defMachine {
 			continue
 		}
-		if c.host.MachinePhysicallyOnline(ctx, cand) {
+		if c.machineFallback.MachinePhysicallyOnline(ctx, cand) {
 			return cand
 		}
 	}

@@ -79,14 +79,14 @@ func transientStep(st readiness.ReadinessStep) bool {
 // gateRun is what a scheduled (not manual) run checks before it is sent: an error (ErrNotReady) when it is to be
 // skipped. Ready again after a skip, it writes the one-line notice into the main conversation first.
 func (c *Component) gateRun(ctx context.Context, t Task) error {
-	r := c.host.ReadinessAssess(ctx, false, readiness.WaitGet)
+	r := c.readyGate.ReadinessAssess(ctx, false, readiness.WaitGet)
 	if ok, st := c.readyFor(ctx, t, r); !ok {
 		if !transientStep(st) {
-			c.host.RoutinesWaiting(ctx, true)
+			c.readyGate.RoutinesWaiting(ctx, true)
 		}
 		return ErrNotReady
 	}
-	if r.Mode == readiness.ReadinessFull && c.host.RoutinesWaiting(ctx, false) {
+	if r.Mode == readiness.ReadinessFull && c.readyGate.RoutinesWaiting(ctx, false) {
 		c.noteReady(ctx, t)
 	}
 	return nil
@@ -94,16 +94,16 @@ func (c *Component) gateRun(ctx context.Context, t Task) error {
 
 // noteReady writes the notice that the scheduled tasks run again into the main conversation (none: nothing).
 func (c *Component) noteReady(ctx context.Context, t Task) {
-	main := c.host.MainConversationID(ctx)
+	main := c.readyGate.MainConversationID(ctx)
 	if main == "" {
 		return
 	}
 	l := c.lang(ctx)
 	text := i18n.T(l, "assistant-schedule.ready_again", i18n.Args{"name": t.LabelIn(l)})
-	if c.host.SpaceRedacts(ctx, t.Space) { // the main conversation does not name a task of a space that redacts either (redactedNotice)
+	if c.readyGate.SpaceRedacts(ctx, t.Space) { // the main conversation does not name a task of a space that redacts either (redactedNotice)
 		text = i18n.T(l, "assistant-schedule.ready_again_unnamed")
 	}
-	if err := c.host.AppendFeedNotice(ctx, main, text); err != nil {
+	if err := c.readyGate.AppendFeedNotice(ctx, main, text); err != nil {
 		c.host.Logf("assistant: ready notice: %v", err)
 	}
 }

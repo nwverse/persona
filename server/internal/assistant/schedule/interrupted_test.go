@@ -10,7 +10,7 @@ import (
 )
 
 type interruptedHost struct {
-	hostDefaults
+	Host
 	row, raw     proto.Session
 	missing, own bool
 }

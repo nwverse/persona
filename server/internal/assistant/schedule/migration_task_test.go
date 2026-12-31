@@ -277,7 +277,7 @@ func assertMigrationModelFieldsPreserved(t *testing.T, got, want models.ModelRec
 }
 
 type migrationScheduleEventHost struct {
-	hostDefaults
+	Host
 	onSchedule func()
 }
 
@@ -287,7 +287,7 @@ func (h *migrationScheduleEventHost) Event(ctx context.Context, event map[string
 		h.onSchedule = nil
 		fn()
 	}
-	h.hostDefaults.Host.Event(ctx, event)
+	h.Host.Event(ctx, event)
 }
 
 func TestMigrationAfterImageAndRestorePreserveConcurrentTaskEdits(t *testing.T) {
@@ -304,7 +304,7 @@ func TestMigrationAfterImageAndRestorePreserveConcurrentTaskEdits(t *testing.T) 
 
 	// Broadcast runs after the commit lock is released. A later user/runtime edit here must neither rewrite the
 	// persisted after-image nor be rolled back as part of restoring the source machine.
-	eventHost := &migrationScheduleEventHost{hostDefaults: hostDefaults{Host: c.host}}
+	eventHost := &migrationScheduleEventHost{Host: c.host}
 	c.host = eventHost
 	eventHost.onSchedule = func() {
 		sc := c.LoadSchedule(ctx)

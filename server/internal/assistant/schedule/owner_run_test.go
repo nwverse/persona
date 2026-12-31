@@ -8,7 +8,7 @@ import (
 )
 
 type ownerRunHost struct {
-	hostDefaults
+	Host
 	store *memSettingsCAS
 }
 
