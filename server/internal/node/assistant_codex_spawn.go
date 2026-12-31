@@ -216,7 +216,7 @@ func (s assistantCodexStart) ThreadOpened(p *nodeassistant.Process) {
 // are writable roots, and its macOS sandbox refuses one with a symlink in it (~/.persona → .persona, a ~/.claude kept in
 // dotfiles), turning every command down before it runs. Only Codex sees the real paths; the session keeps its cwd.
 func (n *Node) codexDirs(cwd string) (root, memDir string) {
-	memDir = n.memoryForUse(cwd)
+	memDir = n.memoryOwner().ForUse(cwd)
 	if err := os.MkdirAll(memDir, 0o700); err != nil {
 		n.logger.Printf("assistant codex: memory dir: %v", err)
 	}
@@ -267,11 +267,8 @@ func (d w123bCodexCommandDeps) CodexCatalog(l proto.ManagedLauncher) string {
 	return catalog
 }
 func (d w123bCodexCommandDeps) ManagedEnv(l proto.ManagedLauncher) []string { return managedEnv(l) }
-func (d w123bCodexCommandDeps) LaunchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, catalog string) []string {
-	return launchArgv(agent, args, respArgs, respEffort, respModel, respEnv, catalog)
-}
-func (d w123bCodexCommandDeps) LauncherDefaultEffort(l proto.ManagedLauncher) string {
-	return launcherDefaultEffort(l)
+func (d w123bCodexCommandDeps) LaunchArgv(provider proto.ManagedLauncher, args []string, model string, env []string, catalog string) []string {
+	return managedLaunchArgv("codex", args, provider.Args, provider.CodexProvider, model, env, catalog)
 }
 func (d w123bCodexCommandDeps) EnvClearFor(l proto.ManagedLauncher) []string { return envClearFor(l) }
 func (d w123bCodexCommandDeps) OtherSpelling(key string) []string            { return otherSpelling(key) }

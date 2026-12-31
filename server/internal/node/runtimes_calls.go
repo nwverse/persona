@@ -554,7 +554,7 @@ func (n *Node) verifyRuntimeEnforcedReadonlyCall(h *runtimeConn, ids []string, s
 	}
 	generationStale := (expectGen != 0 && h.currentProfileGen() != expectGen) || (expectCapGen != 0 && h.currentCapGen() != expectCapGen)
 	launcher := cmp.Or(st.Launcher(), n.readonlyLauncherForIDs(ids))
-	if !runtimeextras.VerifyReadonlyCallDecision(n.runtimes.isPendingReadonly(h, ids...), generationStale, enforcedRuntime != "", enforcedRuntime == h.id(), persistedSandbox, h.traits().readonlySandbox, h.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher)) {
+	if !runtimeextras.VerifyReadonlyCallDecision(n.runtimes.isPendingReadonly(ids...), generationStale, enforcedRuntime != "", enforcedRuntime == h.id(), persistedSandbox, h.traits().readonlySandbox, h.agySandboxSentLocked(), n.runtimeSupportsEnforcedReadonlyForLauncher(h, launcher)) {
 		return readonlyStartUnsupported()
 	}
 	return nil
@@ -1163,13 +1163,18 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		var workers any
 		var summary *proto.SwarmSummary
 		var hasWorkers bool
+		var agyConv, agyRoot string
 		if conv, _, ok := n.agyRuntimeConversation(h, p.SessionID); ok {
-			w, sum := n.agySwarmInfoFor(n.agyRootForRuntime(h, conv), conv)
+			agyConv = conv
+			agyRoot = n.agyRootForRuntime(h, conv)
+			w, sum := n.agySwarmInfoFor(agyRoot, conv)
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
 		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, workers, hasWorkers, summary)
 		if row != nil {
 			h.runs().describe(n, row, info)
+		} else {
+			h.runs().describeUnlisted(n, h, p.SessionID, agyConv, agyRoot, summary, info)
 		}
 		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":

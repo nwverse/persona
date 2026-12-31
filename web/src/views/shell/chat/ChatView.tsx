@@ -29,7 +29,7 @@ import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { escapeHint, runShortcut, useEscapeMode } from "../../../lib/shortcuts";
 import { useEscapeInterrupt } from "../../../lib/escape-interrupt";
 import { openLink } from "../../../lib/links";
-import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../../lib/panel";
+import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useReportSessionLoading, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, hasBackgroundWork, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, toggleBackgroundPanel, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
@@ -4367,7 +4367,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // The hub refused the first page because the chat's computer is being updated (node_updating, #35788).
   const itemsUpdating = tr.pageErrorKind === "updating";
   // Keep empty-transcript "Loading chat" and inline "Processing…" mutually exclusive so at most one loader shows.
-  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && !showItemsLoadError;
+  // In embedded side panels (where ItemsLoadErrorHint is omitted), keep the skeleton visible beneath the slow-load
+  // retry banner while the initial page is still in flight.
+  const loadingChat = tr.loading && !tr.items.length && !opening && !hasFeedback && (!showItemsLoadError || Boolean(embedded && slowFeedLoad && !itemsLoadError));
+  useReportSessionLoading(mid, sid, loadingChat || Boolean(slowFeedLoad && !itemsLoadError && !tr.items.length));
   // While the first transcript page is not anchored, restored failed bubbles wait for the transcript; in-flight sends
   // and failures from this page stay visible for immediate feedback.
   const unanchored = loadingChat || holdUnanchoredFeed || unanchoredTranscript;
@@ -5899,8 +5902,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // A card belongs to the visible child pane, To Decide, or the stack. A task request must not appear in two places.
   const turnSplit = useMemo(() => (assistant ? splitTurnAsks(docked, mid, sid) : { turn: [], rest: docked }), [assistant, docked, mid, sid]);
   const taskDecisions = useMemo(() => allTaskDecisions.filter(({ interaction }) => !elsewhere(interaction)), [allTaskDecisions, elsewhere]);
-  // Use the capsule row's existing height so Jump to Bottom cannot cover the last line or resize the viewport.
-  const jumpByDecision = !jumpInDock && !takeover && !picker && !composerLockedByHistory && (turnSplit.turn.length > 0 || taskDecisions.length > 0);
+  const [actionBarCapsuleRow, setActionBarCapsuleRow] = useState(false);
+  // Use the capsule row's existing height whenever AssistantActionBar renders capsules or decisions so Jump to Bottom
+  // cannot cover the last line or resize the viewport.
+  const jumpByDecision = Boolean(assistant) && !jumpInDock && !takeover && !picker && !composerLockedByHistory
+    && (turnSplit.turn.length > 0 || taskDecisions.length > 0 || actionBarCapsuleRow);
   const taskDecisionKeys = useMemo(() => new Set(taskDecisions.map(({ interaction }) => decisionKey(interaction))), [taskDecisions]);
   const stacked = useMemo(() => turnSplit.rest.filter((ix) => !taskDecisionKeys.has(decisionKey(ix))), [turnSplit.rest, taskDecisionKeys]);
   const trayAsks = useMemo(() => (assistant ? splitTurnAsks(interactions, mid, sid).rest : interactions), [assistant, interactions, mid, sid]);
@@ -6533,8 +6539,15 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               </p>
             )}
             {loadingChat && (
-              <div className="flex justify-center py-16">
-                <Loading label={starting ? t("chat-chatview.preparing") : t("chat-chatview.loading_chat")} />
+              <div role="status" aria-live="polite" data-testid="chat-loading-skeleton" className="flex flex-col gap-3 px-4 py-6">
+                <div data-skeleton-row="" className="flex items-center gap-2">
+                  <span aria-hidden data-connecting-dot="" className="busy-motion size-2 shrink-0 rounded-full bg-status-needs animate-pulse" />
+                  <span aria-hidden className="busy-motion h-3 w-44 max-w-[60%] rounded-chip bg-field animate-pulse" />
+                </div>
+                <div data-skeleton-row="" className="flex items-center gap-2">
+                  <span aria-hidden className="busy-motion h-3 w-64 max-w-full rounded-chip bg-field animate-pulse" />
+                </div>
+                <span className="sr-only">{starting ? t("chat-chatview.preparing") : t("chat-chatview.loading_chat")}</span>
               </div>
             )}
             {((renderUndelivered: (m: UndeliveredMessage) => ReactNode) => (
@@ -6850,7 +6863,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               inCall={takeover} turnItems={turnSplit.turn.length ? tr.items : undefined} openDecisionSource={openDecisionSource} sourceOpen={decisionDrill !== null}
               decisionScroll={decisionScroll} jump={jumpByDecision ? inlineJump : undefined}
               replying={foregroundWorking || (streaming && foreground)} onDecisionCardShownChange={setAssistantDecisionCardShown} onTrayOpenChange={setTrayOpen}
-              plain={plain} />
+              onCapsuleRowChange={setActionBarCapsuleRow} plain={plain} />
             {!takeover && <RouteChip conversation={sid} />}
             {/* items handed to this conversation that are still open ("Wrap up", #5932) are an entry in the capsule
                 row above, not a second row of chips of their own (#24989) */}
@@ -7287,6 +7300,26 @@ function LazyChatEmptyState(props: { assistant?: boolean; personaName: string; c
 // right end the side panels' buttons (Background tasks, Team, Files), the terminal view, and ⋯. The state is said above the
 // composer (the running status bar) and in the sidebar, the git branch in the composer footer, the model is the composer's
 // pill, the permission mode the composer's picker; the rest is in ⋯ and Session info.
+function useSpatialReady(enabled: boolean): boolean {
+  const [spatialReady, setSpatialReady] = useState(
+    () => enabled && typeof document !== "undefined" && document.documentElement.dataset.spatialReady === "true",
+  );
+  useEffect(() => {
+    if (!enabled || typeof document === "undefined") {
+      setSpatialReady(false);
+      return;
+    }
+    const rootEl = document.documentElement;
+    const sync = () => setSpatialReady(rootEl.dataset.spatialReady === "true");
+    sync();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(rootEl, { attributes: true });
+    return () => observer.disconnect();
+  }, [enabled]);
+  return spatialReady;
+}
+
 export const Header = memo(function Header({
   session,
   locateTarget,
@@ -7446,8 +7479,9 @@ export const Header = memo(function Header({
   const compactHeaderWidth = logicalWidth > 0 && logicalWidth < 640;
   const headerForm = phone ? "compact" : "regular";
   const projected = projectedPlacements?.[headerForm];
+  // until the session is read its manager is not known, unless the page knows it
   const conversationPanel = useConversationPanel(
-    !chrome && swarmSid && !session?.unlisted && session?.space !== "health"
+    !chrome && swarmSid && (session || swarmManager) && !session?.unlisted && session?.space !== "health"
       ? assistant ? { kind: "assistant", sid: swarmSid } : { kind: "agent", sid: swarmSid, mid: swarmMid }
       : null,
     swarmManager,
@@ -7531,6 +7565,7 @@ export const Header = memo(function Header({
   const mainId = useStore((s) => s.assistant?.main);
   const assistantPick = useMemo(() => ({ background_supervisor: bgSupervisor, main: mainId }), [bgSupervisor, mainId]);
   const showSpatialWindow = fixed.controls.has("open-spatial") && Boolean(isAgentMenu && session && isSpatialUi());
+  const spatialReady = useSpatialReady(showSpatialWindow);
   const panelVisible = ownPanel && (!layout.maximized || narrow);
   const terminalVisible = showTerminal && view === "term";
   const backToChat = () => {
@@ -7932,13 +7967,6 @@ export const Header = memo(function Header({
           const { setConversationPinned } = await import("../../../lib/assistant-conversation-pin-actions");
           if (!current()) return;
           await setConversationPinned(session, !wasPinned);
-          const title = sessionTitle(session);
-          toast(
-            wasPinned
-              ? t("conversation-menu.unpinned", { title })
-              : t("conversation-menu.pinned", { title }),
-            "ok",
-          );
         } catch (e) {
           toast(t("conversation-menu.pin_failed", { error: errorText(e) }), "error");
         }
@@ -8257,7 +8285,7 @@ export const Header = memo(function Header({
   const assistantMachine = useStore((s) => (assistant ? s.assistant?.machine_id : undefined));
   const switchedMachine = Boolean(assistant && session && isSwitchedMachine(session, assistantMachine) && machineName);
   const switchedMachineOffline = useStore((s) => Boolean(switchedMachine && session && s.machines.find((m) => m.id === executionMachineId(session))?.online === false));
-  const titleClass = "min-w-0 text-[14px] font-medium text-ink";
+  const titleClass = "min-w-0 text-card-title font-semibold text-ink";
   const sideLabel = sides ? [t("chat-chatview.side_sessions_count", { count: sides.count }), sides.needs ? t("chat-chatview.side_sessions_needs_you") : ""].filter(Boolean).join(" · ") : "";
 
   return (
@@ -8279,6 +8307,7 @@ export const Header = memo(function Header({
       )}
       <header ref={headerRef} data-chat-header className={cx(
         "@container relative z-20 flex h-14 shrink-0 items-center gap-2 border-b border-line bg-page/85 px-3 backdrop-blur-md sm:px-4",
+        spatialReady && showSpatialWindow && "h-auto min-h-16 py-1",
         Boolean(topCenter) && "max-sm:h-auto max-sm:flex-wrap max-sm:gap-y-3 max-sm:py-3",
       )}>
       <div className={headerSlot(Boolean(topCenter), "start")}>
@@ -8423,9 +8452,9 @@ export const Header = memo(function Header({
         <IconButton
           icon="external"
           label={t("agentmenus.open_spatial_window")}
-          size={60}
-          iconSize={20}
-          className="sp-spatial-action"
+          size={spatialReady ? 60 : undefined}
+          iconSize={spatialReady ? 20 : undefined}
+          className={spatialReady ? "sp-spatial-action" : undefined}
           onClick={() => void openAgentSpatial(session.machine_id, session.session_id)}
         />
       )}
@@ -8532,7 +8561,7 @@ function TitleEditor({ session, title, onDone }: { session: Session; title: stri
       onChange={(e) => setValue(e.target.value)}
       onBlur={field.commit}
       onKeyDown={field.keys}
-      className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-[14px] font-medium text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
+      className="h-7 w-72 max-w-[40vw] min-w-0 rounded-control bg-surface px-2 text-card-title font-semibold text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)]"
     />
   );
 }

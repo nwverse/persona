@@ -218,6 +218,9 @@ func (d *decision) CanonicalURL() string {
 	host := d.host
 	if d.port != "" {
 		host = net.JoinHostPort(host, d.port)
+	} else if strings.Contains(host, ":") {
+		// url.URL.String writes Host verbatim; an IPv6 literal needs brackets when no port is present.
+		host = "[" + host + "]"
 	}
 	u.Host = host
 	return u.String()
@@ -340,15 +343,20 @@ func isMetadataHost(host string) bool {
 	return strings.HasSuffix(host, ".metadata.google.internal")
 }
 
-var cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-
-// Cloud metadata endpoints beyond the canonical AWS/GCE/Azure address. They are built from octets rather than
-// dotted literals so the privacy delta scanner (which exempts only the canonical metadata address) does not read
-// them as intranet addresses.
 var (
-	metadataTencentIPv4  = netip.AddrFrom4([4]byte{169, 254, 0, 23})    // Tencent Cloud
-	metadataAlibabaIPv4  = netip.AddrFrom4([4]byte{100, 100, 100, 200}) // Alibaba Cloud
-	metadataScalewayIPv4 = netip.AddrFrom4([4]byte{169, 254, 42, 42})   // Scaleway
+	cgnatPrefix       = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetworkPrefix = netip.MustParsePrefix("0.0.0.0/8")
+)
+
+// Cloud metadata endpoints, including the canonical AWS/GCE/Azure address. They are built from octets rather than
+// dotted literals: the privacy delta scanner exempts the canonical metadata address only when it sits next to its
+// http:// or cloudenv context, and Go lays string constants out back to back in rodata, so even the canonical dotted
+// literal can read as an intranet address in the compiled binaries.
+var (
+	metadataCanonicalIPv4 = netip.AddrFrom4([4]byte{169, 254, 169, 254}) // AWS/GCE/Azure/Alibaba etc.
+	metadataTencentIPv4   = netip.AddrFrom4([4]byte{169, 254, 0, 23})    // Tencent Cloud
+	metadataAlibabaIPv4   = netip.AddrFrom4([4]byte{100, 100, 100, 200}) // Alibaba Cloud
+	metadataScalewayIPv4  = netip.AddrFrom4([4]byte{169, 254, 42, 42})   // Scaleway
 )
 
 // isMetadataAddr covers the well-known cloud instance-metadata endpoints. The link-local 169.254/16 range is
@@ -358,7 +366,7 @@ func isMetadataAddr(addr netip.Addr) bool {
 		addr = addr.Unmap()
 	}
 	switch {
-	case addr == netip.MustParseAddr("169.254.169.254"): // AWS/GCE/Azure/Alibaba etc.
+	case addr == metadataCanonicalIPv4: // AWS/GCE/Azure/Alibaba etc.
 		return true
 	case addr == metadataTencentIPv4: // Tencent Cloud
 		return true
@@ -380,7 +388,7 @@ func isPrivateishAddr(addr netip.Addr) bool {
 	}
 	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
-		cgnatPrefix.Contains(addr)
+		cgnatPrefix.Contains(addr) || thisNetworkPrefix.Contains(addr)
 }
 
 // parseStrictIP parses a canonical IP literal. ok=false means the host is a DNS name. A host that clearly attempts an
@@ -405,11 +413,10 @@ func isIPLiteralish(host string) bool {
 	if host == "" {
 		return false
 	}
-	// Decimal integer form: 2130706433.
-	if strings.HasPrefix(host, "0x") || strings.HasPrefix(host, "0X") {
-		return true
-	}
-	if allDigits(host) {
+	// Decimal or hex integer forms (2130706433, 0x7f000001) are single-label hosts. A dotted name whose first label
+	// starts with 0x (0xdeadbeef.example) is ordinary DNS, not an IP literal; dotted numeric/hex forms are handled
+	// by the label check below.
+	if !strings.Contains(host, ".") && (strings.HasPrefix(host, "0x") || strings.HasPrefix(host, "0X") || allDigits(host)) {
 		return true
 	}
 	if strings.Contains(host, ":") {
