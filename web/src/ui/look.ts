@@ -364,6 +364,14 @@ export function setTextSize(s: TextSize) {
 export const useAccentChoice = () => useSyncExternalStore(subscribe, accentChoice);
 export const useReplyHighlight = () => useSyncExternalStore(subscribe, replyHighlight);
 export const useTextSize = () => useSyncExternalStore(subscribe, textSize);
+/** Each text size's factor, the value styles.css gives --text-scale (`calc(12 / 13)`, unset, `calc(14 / 13)`), for text
+ *  measured in script (SVG labels, canvas widths). Read from the saved choice, not the computed property: that reads
+ *  back as the `calc()` string, which is not a number. */
+export const TEXT_SCALES: Readonly<Record<TextSize, number>> = { small: 12 / 13, standard: 1, large: 14 / 13 };
+/** The text size's factor (TEXT_SCALES); re-renders when the user changes the text size. A server render (a shared or
+ *  exported picture) draws at Standard, where --text-scale is 1. */
+export const useTextScale = (): number => TEXT_SCALES[useSyncExternalStore(subscribe, textSize, standardTextSize)];
+const standardTextSize = (): TextSize => DEFAULT_TEXT_SIZE;
 export const useTrayHeight = () => useSyncExternalStore(subscribe, trayHeight);
 
 export function setTrayHeight(height: TrayHeight) {
