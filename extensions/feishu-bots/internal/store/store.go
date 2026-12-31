@@ -501,9 +501,14 @@ type MeetingRecord struct {
 	CalendarMatched bool      `json:"calendar_matched,omitempty"`
 	CalendarEventID string    `json:"calendar_event_id,omitempty"`
 	CalendarStartAt time.Time `json:"calendar_start_at,omitzero"`
-	Topic           string    `json:"topic,omitempty"`
-	Status          string    `json:"status"` // joining | active | ended | failed
-	EndReason       string    `json:"end_reason,omitempty"`
+	// CalendarAttemptSeq is the monotonic join-attempt order assigned by the
+	// manager for calendar-triggered attempts. A late failure result with a
+	// smaller sequence must not overwrite a newer failed row. Rows written by
+	// older versions leave it at zero.
+	CalendarAttemptSeq uint64 `json:"calendar_attempt_seq,omitempty"`
+	Topic              string `json:"topic,omitempty"`
+	Status             string `json:"status"` // joining | active | ended | failed
+	EndReason          string `json:"end_reason,omitempty"`
 	// EndConfirmed is set only when polling confirmed that the meeting ended, not
 	// when the bot left by itself. EndReason keeps the first signal, which may be
 	// a push that old versions never verified.
@@ -1857,46 +1862,119 @@ func meetingHasCalendarIdentity(rec MeetingRecord) bool {
 	return strings.TrimSpace(rec.CalendarEventID) != "" || !rec.CalendarStartAt.IsZero()
 }
 
-// sameCalendarInstance identifies one calendar occurrence for failed-attempt
-// merging: same bot, same start time, and the same event id when both rows
-// carry one. When an event id is missing on either side, the meeting number is
-// the fallback, mirroring the calendar dedup ledger identity.
-func sameCalendarInstance(a, b MeetingRecord) bool {
-	if !a.CalendarStartAt.Equal(b.CalendarStartAt) {
+// failedCandidate is one existing failed row that may merge with a new attempt.
+type failedCandidate struct {
+	index      int
+	exactEvent bool
+	seq        uint64
+	endedAt    time.Time
+}
+
+// calendarAttemptMatches reports whether an existing failed row belongs to the
+// same calendar occurrence as a new attempt. Two rows that both carry a
+// non-empty event id must name the same event; a row missing the event id may
+// only match by meeting number and start time (the legacy fallback). A new
+// attempt without an event id never matches a row that has a different known
+// event id.
+func calendarAttemptMatches(existing, rec MeetingRecord) bool {
+	if existing.BotID != rec.BotID || existing.Status != "failed" || !meetingHasCalendarIdentity(existing) {
 		return false
 	}
-	eventA := strings.TrimSpace(a.CalendarEventID)
-	eventB := strings.TrimSpace(b.CalendarEventID)
+	if !existing.CalendarStartAt.Equal(rec.CalendarStartAt) {
+		return false
+	}
+	eventA := strings.TrimSpace(existing.CalendarEventID)
+	eventB := strings.TrimSpace(rec.CalendarEventID)
 	if eventA != "" && eventB != "" {
 		return eventA == eventB
 	}
-	return digitsOnly(a.MeetingNo) != "" && digitsOnly(a.MeetingNo) == digitsOnly(b.MeetingNo)
+	return digitsOnly(existing.MeetingNo) != "" && digitsOnly(existing.MeetingNo) == digitsOnly(rec.MeetingNo)
+}
+
+// chooseFailedCandidate selects the row to update. Rows with an exact event-id
+// match are preferred; among ties (or when neither side has an event id) the
+// newest attempt wins. A row written by an older version has sequence zero and
+// is compared by its end time as a fallback.
+func chooseFailedCandidate(candidates []failedCandidate) int {
+	best := 0
+	for i := 1; i < len(candidates); i++ {
+		cur, prev := candidates[i], candidates[best]
+		switch {
+		case cur.exactEvent != prev.exactEvent:
+			if cur.exactEvent {
+				best = i
+			}
+		case cur.seq != prev.seq:
+			if cur.seq > prev.seq {
+				best = i
+			}
+		case cur.endedAt.After(prev.endedAt):
+			best = i
+		}
+	}
+	return candidates[best].index
 }
 
 // SaveFailedMeetingAttempt records a failed calendar-triggered join attempt.
 // Repeated failures for the same bot + calendar instance + start time update a
 // single failed row in place (reusing its ID and refreshing the error and
 // timestamps) instead of appending one row per scan. The lookup and write run
-// under the same store lock so concurrent scans cannot fork rows. Rows without
-// a calendar identity (manual number joins and invites) keep the original
-// append behavior of SaveMeeting. The stored record (with its resolved ID) is
-// returned.
+// under the same store lock so concurrent scans cannot fork rows. A late
+// result with an older attempt sequence never overwrites a newer row. Rows
+// without a calendar identity (manual number joins and invites) keep the
+// original append behavior of SaveMeeting. Persistence failures are returned
+// to the caller; the store never appends a second row as a fallback. The stored
+// record (with its resolved ID) is returned.
 func (s *Store) SaveFailedMeetingAttempt(rec MeetingRecord) (MeetingRecord, error) {
 	s.mu.Lock()
 	if meetingHasCalendarIdentity(rec) {
-		prevMeetings := append([]MeetingRecord(nil), s.data.Meetings...)
+		var candidates []failedCandidate
 		for i := range s.data.Meetings {
 			existing := s.data.Meetings[i]
-			if existing.Status != "failed" || existing.BotID != rec.BotID || !meetingHasCalendarIdentity(existing) {
+			if !calendarAttemptMatches(existing, rec) {
 				continue
 			}
-			if !sameCalendarInstance(existing, rec) {
-				continue
+			exact := strings.TrimSpace(existing.CalendarEventID) != "" &&
+				strings.TrimSpace(rec.CalendarEventID) != "" &&
+				existing.CalendarEventID == rec.CalendarEventID
+			candidates = append(candidates, failedCandidate{
+				index:      i,
+				exactEvent: exact,
+				seq:        existing.CalendarAttemptSeq,
+				endedAt:    existing.EndedAt,
+			})
+		}
+		if len(candidates) > 0 {
+			idx := chooseFailedCandidate(candidates)
+			existing := s.data.Meetings[idx]
+			// Out-of-order results must not overwrite a newer failure. Manager
+			// attempts carry monotonic sequences; rows written by older versions
+			// (or direct store callers) fall back to the recorded end time.
+			older := false
+			switch {
+			case rec.CalendarAttemptSeq != 0 && existing.CalendarAttemptSeq != 0:
+				older = rec.CalendarAttemptSeq < existing.CalendarAttemptSeq
+			case rec.CalendarAttemptSeq != 0:
+				// The existing row predates sequence tracking; its wall-clock
+				// time is the only order available.
+				older = !rec.EndedAt.IsZero() && rec.EndedAt.Before(existing.EndedAt)
+			default:
+				older = !rec.EndedAt.IsZero() && !existing.EndedAt.IsZero() &&
+					rec.EndedAt.Before(existing.EndedAt)
+			}
+			if older {
+				s.mu.Unlock()
+				return existing, nil
 			}
 			rec.ID = existing.ID
-			s.data.Meetings[i] = rec
+			// A weak retry without an event id must not erase the strong
+			// identity stored by an earlier attempt for the same occurrence.
+			if strings.TrimSpace(rec.CalendarEventID) == "" && strings.TrimSpace(existing.CalendarEventID) != "" {
+				rec.CalendarEventID = existing.CalendarEventID
+			}
+			s.data.Meetings[idx] = rec
 			if err := s.saveLocked(); err != nil {
-				s.data.Meetings = prevMeetings
+				s.data.Meetings[idx] = existing
 				s.mu.Unlock()
 				return rec, err
 			}
