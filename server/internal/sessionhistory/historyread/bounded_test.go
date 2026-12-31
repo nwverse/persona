@@ -199,24 +199,19 @@ func TestCollectBoundedStopsDispatchingOnCancel(t *testing.T) {
 	}
 }
 
-func TestCollectBoundedPropagatesPanic(t *testing.T) {
-	items := make([]int, 16)
-	for i := range items {
-		items[i] = i
-	}
-	defer func() {
-		r := recover()
-		if r != "boom" {
-			t.Fatalf("recover = %v, want %q", r, "boom")
-		}
-	}()
-	_, _ = CollectBounded(t.Context(), items, 4, func(v int) (int, bool) {
-		if v == 3 {
-			panic("boom")
-		}
-		return v, true
+func TestCollectBoundedSmallBatchCapsWorkersToItemCount(t *testing.T) {
+	items := []int{10, 20, 30}
+	var started atomic.Int64
+	got, err := CollectBounded(t.Context(), items, 16, func(v int) (int, bool) {
+		started.Add(1)
+		return v / 10, true
 	})
-	t.Fatal("expected panic to propagate")
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if started.Load() != int64(len(items)) || len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+		t.Fatalf("got=%v started=%d, want [1 2 3] started=3", got, started.Load())
+	}
 }
 
 func TestCollectBoundedDefaultWorkersWhenNonPositive(t *testing.T) {

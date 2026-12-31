@@ -26,8 +26,7 @@ func DefaultWorkers() int {
 // Cancellation: if ctx is already canceled or cancels mid-scan, no further items are dispatched and
 // the function waits for in-flight workers to finish before returning (collected, ctx.Err()).
 // Results collected before cancellation are returned in deterministic input order so callers that
-// inspect partial output see stable ordering. Panics inside fn are re-panicked on the caller's
-// goroutine after all workers finish.
+// inspect partial output see stable ordering.
 func CollectBounded[T, R any](ctx context.Context, items []T, maxWorkers int, fn func(T) (R, bool)) ([]R, error) {
 	if len(items) == 0 {
 		return nil, ctx.Err()
@@ -58,24 +57,15 @@ func CollectBounded[T, R any](ctx context.Context, items []T, maxWorkers int, fn
 	}
 	slots := make([]slot, len(items))
 	var (
-		next      atomic.Int64
-		panicOnce sync.Once
-		panicVal  any
-		panicked  atomic.Bool
-		wg        sync.WaitGroup
+		next atomic.Int64
+		wg   sync.WaitGroup
 	)
 	wg.Add(workers)
 	for range workers {
 		go func() {
 			defer wg.Done()
-			defer func() {
-				if r := recover(); r != nil {
-					panicked.Store(true)
-					panicOnce.Do(func() { panicVal = r })
-				}
-			}()
 			for {
-				if ctx.Err() != nil || panicked.Load() {
+				if ctx.Err() != nil {
 					return
 				}
 				i := int(next.Add(1) - 1)
@@ -89,9 +79,6 @@ func CollectBounded[T, R any](ctx context.Context, items []T, maxWorkers int, fn
 		}()
 	}
 	wg.Wait()
-	if panicked.Load() {
-		panic(panicVal)
-	}
 	var out []R
 	for i := range slots {
 		if slots[i].keep {
