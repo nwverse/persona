@@ -73,7 +73,7 @@ func TestIngestRejectsExistingCrossSourceCanonicalTarget(t *testing.T) {
 
 	conflicting := canonicalIncoming("doc-work", key, "Replacement title", 9,
 		kbwire.SourceRef{Channel: "lark", Account: "account-work", Entry: larkLiveKBEntry})
-	res, err := e.IngestItems(ctx, "lark", []kbwire.Item{
+	res, err := e.IngestPushedItems(ctx, "lark", []kbwire.Item{
 		conflicting,
 		{Kind: KindDoc, ID: "doc-valid", Title: "Valid new document"},
 	})
@@ -119,7 +119,7 @@ func TestIngestResolvesAliasForRequestWithoutCanonicalKey(t *testing.T) {
 		Kind: KindDoc, ID: "wiki-alias", Title: "Alias overwrite", Content: "must not merge", Revision: 8,
 		Sources: []kbwire.SourceRef{{Channel: "lark", Account: "account-work", Entry: larkLiveKBEntry}},
 	}
-	res, err := e.IngestItems(ctx, "lark", []kbwire.Item{incoming})
+	res, err := e.IngestPushedItems(ctx, "lark", []kbwire.Item{incoming})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +184,7 @@ func TestConcurrentSameKeyCreation(t *testing.T) {
 			if i == 1 {
 				source = larksyncwire.ConnectorID
 			}
-			results[i], errs[i] = e.IngestItems(context.Background(), source, []kbwire.Item{batches[i]})
+			results[i], errs[i] = e.IngestPushedItems(context.Background(), source, []kbwire.Item{batches[i]})
 		}(i)
 	}
 	close(start)
@@ -226,7 +226,7 @@ func TestLegacyShellCompletionAndAccountLock(t *testing.T) {
 	}
 	first := canonicalIncoming("doc-independent", key, "Independent title", 8,
 		kbwire.SourceRef{Channel: "lark", Account: "account-a", Entry: "live_sync"})
-	res, err := e.IngestItems(ctx, "connector-lark", []kbwire.Item{first})
+	res, err := e.IngestPushedItems(ctx, "connector-lark", []kbwire.Item{first})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +245,7 @@ func TestLegacyShellCompletionAndAccountLock(t *testing.T) {
 	beforeB := snapshotItem(bound)
 	second := canonicalIncoming("doc-other-account", key, "Other account title", 9,
 		kbwire.SourceRef{Channel: "lark", Account: "account-b", Entry: "search"})
-	res, err = e.IngestItems(ctx, "connector-lark", []kbwire.Item{second})
+	res, err = e.IngestPushedItems(ctx, "connector-lark", []kbwire.Item{second})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +273,7 @@ func TestLegacyShellRejectsSelfOriginClaimAndForeignMix(t *testing.T) {
 		beforeSnap := snapshotItem(before)
 		incoming := canonicalIncoming("doc-self-write", key, "Self write", 8,
 			kbwire.SourceRef{Channel: "lark", Account: "account-a", Entry: larkLiveKBEntry})
-		res, err := e.IngestItems(ctx, "lark", []kbwire.Item{incoming})
+		res, err := e.IngestPushedItems(ctx, "lark", []kbwire.Item{incoming})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -298,7 +298,7 @@ func TestLegacyShellRejectsSelfOriginClaimAndForeignMix(t *testing.T) {
 		}
 		incoming := canonicalIncoming("doc-independent-lark", key, "Independent write", 9,
 			kbwire.SourceRef{Channel: "lark", Account: "account-a", Entry: "search"})
-		res, err := e.IngestItems(ctx, "lark", []kbwire.Item{incoming})
+		res, err := e.IngestPushedItems(ctx, "lark", []kbwire.Item{incoming})
 		if err != nil {
 			t.Fatal(err)
 		}

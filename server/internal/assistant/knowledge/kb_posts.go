@@ -88,7 +88,7 @@ func (s *Component) PutItems(ctx context.Context, p assistantwire.KBItemsPutPara
 	if err != nil {
 		return assistantwire.KBItemsPutResult{}, err
 	}
-	res, err := e.IngestItems(ctx, p.Connector, p.Items)
+	res, err := e.IngestPushedItems(ctx, p.Connector, p.Items)
 	if err != nil {
 		return assistantwire.KBItemsPutResult{}, kbError(err)
 	}

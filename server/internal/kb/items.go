@@ -33,18 +33,28 @@ type ingestItemsResult = kbwire.ItemsWriteAck
 // this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
 // atomic writes have one implementation and cannot diverge between push and pull.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	return e.ingestItemsLocked(ctx, source, items, false)
+}
+
+// IngestPushedItems is the connector.items.put entry point. Unlike the pull lane it enforces source/account
+// admission on every request, including requests without a canonical key, before any canonical merge.
+func (e *Engine) IngestPushedItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	return e.ingestItemsLocked(ctx, source, items, true)
+}
+
+func (e *Engine) ingestItemsLocked(ctx context.Context, source string, items []kbwire.Item, pushed bool) (ingestItemsResult, error) {
 	e.ingestWrites.Lock()
 	defer e.ingestWrites.Unlock()
 	var result ingestItemsResult
 	err := memorypurge.CommitWork(ctx, func() error {
 		var err error
-		result, err = e.ingestItems(ctx, source, items)
+		result, err = e.ingestItems(ctx, source, items, pushed)
 		return err
 	})
 	return result, err
 }
 
-func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item, pushed bool) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
 		return ingestItemsResult{}, ErrReadOnly
 	}
@@ -62,13 +72,13 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// Canonical sightings also match non-canonical stubs by ID, alias or link token.
 			old, ok = aligned.find(e.Store, &it)
 		}
-		if !ok {
+		if pushed && !ok {
 			// Without kid, the request's own ID may still be an alias of a canonical record.
 			old, ok = e.canonicalTargetByNames(&it)
 			aliasTarget = ok
 		}
 		completion := ""
-		if ok {
+		if pushed && ok {
 			var conflict *kbwire.ItemConflict
 			old, completion, conflict = e.admitItemWrite(old, &it, source)
 			if conflict != nil {
@@ -140,7 +150,7 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 			// An ID alone cannot identify an owner: legacy or colliding items stay
 			// with their original source unless a stored chat proves ownership.
 			owner := e.itemSource(old)
-			if owner != source && !larkLikeSource(source) {
+			if owner != source && !(pushed && larkLikeSource(source)) {
 				res.Skipped++
 				continue
 			}
