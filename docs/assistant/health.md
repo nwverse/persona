@@ -75,8 +75,9 @@ See [App Intents](../apple/intents.md) for the action and receipt behavior.
 
 ## Ongoing Health conversation
 
-In Web Settings › Labs, **Ongoing Health conversation** is off until you turn it on. It is
-for people who want Tell Health and automatic workout reports in one place over time.
+Open Health and use **Ongoing health conversation** in its **Settings** section to keep Tell Health
+and automatic workout reports in one place over time. The first visit imports the former choice
+for existing users. The default on the Stable channel is off.
 The setting applies to the default assistant, so Tell Health and workout reports from any
 device go to the same Health conversation. Web also opens that conversation when you enter
 Health. A conversation link, the history picker, and **New Chat** still open the chat or
@@ -283,15 +284,17 @@ the strength workout report and its plan stay in that chat. Saying that strength
 to review the last session and prepare a plan draft for confirmation. Only these two entry points select the
 training chat; an ordinary Health conversation does not become it. The target is always Health, even if extra
 request fields name a different space or chat. A gone, deleted or invalid chat is replaced. An offline computer waits
-in receipt order; the original sentence stays in storage until delivery is confirmed. Each sentence's failed attempts
-are at least 30 seconds apart, even when a new receipt wakes the worker; later sentences wait behind it.
+in receipt order without using an attempt. Each sentence's failed attempts are at least 30 seconds apart, even when a
+new receipt wakes the worker; later sentences wait behind it.
 
-Before continuing a chat, the sentence's destination is saved. An uncertain continuation retries only that original
-computer and chat with the same once-only key, even if the training-chat pointer changes, a lookup fails or the
-manager restarts. Only a definite refusal before delivery, including a deleted chat, permits a new Health chat.
-The hub's lookup does not expose whether the current connection's session list is complete. A transient lookup
-failure before a sentence is bound to a chat can therefore replace the pointer and split one day's training across
-chats; it does not redirect a sentence already bound for continuation.
+The Health extension keeps the sentences and their order; the manager chooses the chat and sends. Before anything goes
+out the manager records the sentence's key and its chat in its send ledger, so a lost answer, a changed training chat or
+a restart never sends a sentence twice. When it cannot tell whether a sentence went out, it is only looked up again.
+Only a definite refusal, including a deleted chat, permits a new Health chat.
+
+Delivery is not execution. When the node reports the turn that ran the sentence ended, the manager sends the extension
+its execution receipt (the turn and conversation); a sentence that was only accepted stays delivered. Repeated receipts
+are idempotent and never move a received sentence to executed.
 
 The day uses the owner's time zone. Sentences use receipt time; reports use workout start time. A workout begun
 at 23:30 and reported at 00:40 continues the previous day's chat unless a sentence after midnight has already opened
@@ -301,13 +304,11 @@ Only the latest day's chat pointer is retained; late older reports cannot take i
 sentences and reports can start separate chats. Shortcuts actions and automation setup are client features.
 
 Replies use the Health space's fixed notification text, even when answered quickly. After 24 hours or five failed
-attempts, a fixed notification says delivery could not be confirmed; at most one notice is sent per worker round for
-newly failed sentences. It includes no sentence content and the stored originals are retained. Claude Code starts
-can reuse a reserved conversation ID after a restart. Other launchers may choose their own IDs: a reported uncertain
-start is abandoned, but a manager restart after the chat starts and before delivery is recorded can repeat the sentence
-once. Tell Health and the `health_tell` capability are available only while the Health data module is present and
-enabled; without it the route is absent, but stored receipts and conversations stay readable. The strength report and
-plan guidance require the module and an added strength item.
+attempts a sentence is marked failed on the extension's Tell page with its original words; there is no notification for
+it, so it is seen only there. When the words may have arrived after all, the page says that delivery is not confirmed
+instead of that they were not delivered. Sentences an older extension version left waiting are not sent by themselves: the owner can send them one by one from
+that page during the first 24 hours. Tell Health and the `health_tell` capability are available only while a claimed
+Health extension is enabled; without it the route is absent, but stored conversations stay readable.
 
 For the exact protocol, see the "Assistant" table in `docs/protocol/protocol.md`.
 
@@ -782,7 +783,7 @@ The legacy built-in Web Health module (`modules/health/Health.tsx`) and its brow
   - When `module.health` is advertised, `Space` opens the writable Health home with a composer, recent Health conversations, and default categories. Sending the first message calls `POST /assistant/conversations?space=health` with `space: "health"` and navigates to `/tracks/health/<id>`. `/health/<id>` and `/tracks/health/<id>` open the writable `ChatView`; both aliases preserve a message link's `?at=`, and history and **New chat** return to `/tracks/health/new`.
   - When `module.health` is not advertised, the same `/health…` and `/tracks/health…` addresses open the permanent Core read-only archive in `Space` (`HealthReadOnlyData` / `web/src/pages/HealthReadOnlyPanel.tsx` for stored checkup reports and Health memory, and `ReadOnlyChatView` for stored transcripts).
 - **Live flag and stale switch**: the entry, space and route subscribe to the hub hello and the selected manager's module list, so changing `module.health` switches the UI without a reload. The retired Web module's browser switch `persona.modules.off` is not read for Health; a leftover value cannot lock the space read-only.
-- **Labs**: in Web Settings › Labs, **Ongoing Health conversation** (`web/src/lib/labs-health-main-chat.ts`) is gated on `module.health` (see "Ongoing Health conversation" above). Health chats stay out of the main chat's history list.
+- **Chat history**: Health chats stay out of the main chat's history list.
 
 
 Verification image removed; see the associated PR.
@@ -992,11 +993,18 @@ The device atomically stores its HealthKit cursor with a bounded upload outbox.
 Failed uploads are retried on the next foreground visit, except a report the hub
 rejects as invalid (HTTP 400, 413 or 422): the same data gets the same answer, so
 the device drops it and keeps going, and Settings → Health says some workouts were
-skipped. Without that, one bad report would hold back every later workout. The hub
+skipped. Without that, one bad report would hold back every later workout. Only a report
+that arrived whole and is wrong, or is too large, is rejected; a broken-off upload or
+trouble of the server's own is 503. The hub
 accepts end times up to a day past its own clock, so ordinary clock drift between
-the phone and the hub is never a rejection. The assistant stores a
-workout UUID receipt in PostgreSQL so retries, restarts, and deletion of an old task
-do not recreate it. Turning the switch off clears the local pending uploads; already
+the phone and the hub is never a rejection. The Health
+extension keeps a receipt for each workout UUID, and the manager records the workout
+before its report task may be deleted or cleaned up, so retries, restarts and deletion
+do not recreate it even when the extension's receipt was lost. While that record cannot
+be written, or Health is being handed over, the task stays. A task the owner moved out of
+Health or switched off still counts as the workout's and is left as it is. A manager from this version
+on needs an extension that asks for the task itself; an older one answers 503 without
+keeping anything, and the phone sends the report again after the extension is updated. Turning the switch off clears the local pending uploads; already
 accepted reports may still complete. Re-enabling starts a new consent window.
 
 ## Offline daily summary cache

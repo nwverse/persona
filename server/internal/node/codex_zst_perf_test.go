@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"io"
 	"os"
 	"path/filepath"
@@ -266,7 +267,7 @@ func TestAuditedCodexZstReaders(t *testing.T) {
 	writeFile(t, zstPath, string(encodeZst(t, rolloutBody)))
 
 	// 1. codexDesktopTurn on .jsonl.zst (working -> done).
-	n := &Node{home: home, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{home: home}
 	if got := n.codexDesktopTurn(zstPath); got != proto.StatusWorking {
 		t.Fatalf("codexDesktopTurn working zst = %q, want %q", got, proto.StatusWorking)
 	}
@@ -277,7 +278,7 @@ func TestAuditedCodexZstReaders(t *testing.T) {
 	}
 
 	// 2. readSessionMarks / agentfilters on .jsonl.zst.
-	marks := sessionMarks(zstPath)
+	marks := transcriptindex.SessionMarks(zstPath)
 	if marks.Originator != "Codex Desktop" || marks.First != "Fix compressed rollouts" {
 		t.Fatalf("sessionMarks(.zst) = %+v", marks)
 	}
@@ -658,7 +659,7 @@ func TestCodexZstHeadBoundedStepsAndStrictExt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: home, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{home: home}
 	qm := n.meta(zstPath, st)
 	if !qm.codex || qm.cwd != workDir || qm.first != "Step-bounded zst prompt" {
 		t.Fatalf("step-bounded quickMeta = %+v", qm)

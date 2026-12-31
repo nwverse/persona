@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
@@ -43,7 +44,7 @@ func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
 
 func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compaction.CompactionProfile {
 	_ = s.ensureTodosLoaded(ctx)
-	_, worker := s.openTodoOfAgent(p.MachineID, p.SessionID)
+	_, worker := s.todos.activeTodo([2]string{p.MachineID, p.SessionID})
 	seat, ok := s.activeSupervisor(ctx, p.SessionID)
 	return compaction.Select(worker || (ok && seat.IsSpace()) || s.settings(ctx).Lists.Has(p.SessionID) || s.isMain(ctx, p.SessionID) || s.isLeader(ctx, p.SessionID) || s.isBackgroundSession(ctx, p.SessionID) || s.ordinarySideEligible(ctx, p.SessionID))
 }
@@ -653,7 +654,7 @@ func (s *Service) planViewOf(p *TaskPlan, withLive bool) livesnapshot.PlanView {
 		if withLive && !t.Skipped && t.TodoID != "" {
 			inFlight = s.taskStartInFlight(t.TodoID)
 			if todo, ok := s.todoNow(t.TodoID); ok {
-				failedStart, done, hasAgent = todo.failedStart(), todo.DoneAt != nil, todoHasStartedAgent(todo)
+				failedStart, done, hasAgent = todo.FailedStart(), todo.DoneAt != nil, todobook.HasStartedAgent(todo)
 			}
 		}
 		tasks[i] = livesnapshot.NewPlanTaskView(t.Title, t.Supervisor, agyMode, t.OwnerStarted, t.Skipped, t.TodoID, t.Queue != nil, t.Error, inFlight, failedStart, done, hasAgent)

@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -360,7 +359,7 @@ func (s *Service) recheckReconnectedTaskTurns(machine string, unsure []proto.Ses
 	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision != nil }) {
 		hasOnMachine, hasHandled := false, false
 		for _, a := range t.Agents {
-			if a.active() && a.MachineID == machine {
+			if a.Active() && a.MachineID == machine {
 				hasOnMachine = true
 				if handled[a.SessionID] {
 					hasHandled = true
@@ -463,7 +462,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	// A deleted conversation's row is the assistant's, never an archived one: it goes with the rows the apps see.
 	list = s.deletionRows(context.Background(), machine, list, true)
 	hide, reviewWorktrees := s.fleetVisibility(pubCtx, pubCfg, machine, list, archived.Rows)
-	list = fleetinventory.FilterVisibleSessions(machine, list, hide, reviewWorktrees)
+	list = fleetinventory.FilterVisibleSessions(machine, fleetinventory.WithoutBlockedBots(machine, list, fleetinventory.BlockedChats(s.agentDirs)), hide, reviewWorktrees)
 	// Decoration can overlap a replacement of the device connection.
 	if !segments.Current(s.devs) || !delivery.Begin(logicalhistory.PublicationGeneration(s.devs, machine)) {
 		return nil, false, false
@@ -474,6 +473,9 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
 	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
 	s.noteFinishedDue(machine, due)
+	if len(f.cards.Renamed(machine, s.followRow)) > 0 {
+		defer func() { go s.refreshPendingCards(machine) }() // after the rows
+	}
 	f.shownMu.Lock()
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
@@ -501,10 +503,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		}
 		return list, true, !tagsKnownBefore && f.rep.tagsKnown()
 	}
-	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
+	if !todoRunsChangedForSessions(s, "fleet", machine, list, true) &&
+		s.directionTreeMachine(machine) &&
+		fleetinventory.TreeSessionsChanged(&f.shownMu, machine, list) {
 		s.refreshDirectionTree(false)
 	}
-	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	delivered := s.hub.Tell(event, payload) == nil && archivedOK
 	delivery.Finish(delivered)
 	if delivered && tagsKnownBefore {
@@ -944,53 +947,12 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 	r.mu.RUnlock()
 }
 
-// todoWorkSource yields the todo fields the conversation-work projection reads. The caller holds s.todos.mu.
-func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time)) convworkapply.TodoSource {
-	return func(yield convworkapply.TodoYield) {
-		for _, t := range todos {
-			if t == nil {
-				continue
-			}
-			h, until := held(t.ID)
-			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.state(*t), h, until)
-		}
-	}
-}
-
-func (s *Service) withTodoWorkSource(fn func(uint64, convworkapply.TodoSource)) {
-	held := s.briefingHolds()
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	fn(s.todos.gen.Load(), todoWorkSource(s.todos.todos, held))
-}
-
-func (s *Service) buildTodoIndexSnapshotLocked() fleetinventory.TodoIndexSnapshot {
-	var b fleetinventory.TodoIndexBuilder
-	for _, t := range s.todos.todos {
-		if t == nil {
-			continue
-		}
-		openOrFailed := t.DoneAt == nil || t.StartError != ""
-		b.AddTodo(t.ID, t.Origin, openOrFailed)
-		for _, a := range t.Agents {
-			b.AddAgent(t.ID, a.MachineID, a.SessionID, a.Source == sourceReview, a.Source == sourceLeader, !openOrFailed)
-		}
-	}
-	return b.Build()
-}
-
-func (s *Service) withTodoIndexSnapshot(fn func(uint64, func() fleetinventory.TodoIndexSnapshot)) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	fn(s.todos.gen.Load(), s.buildTodoIndexSnapshotLocked)
-}
-
 // decorateConversationWork runs after folding, so Hierarchy.Children and Fold.TodoLinked are the single source for child sessions (cross-machine, multi-level and archive/hide filtered).
 func (s *Service) decorateConversationWork(mid string, list []proto.Session) {
 	s.fleet.foldMu.Lock()
 	fold := s.fleet.folds[mid]
 	s.fleet.foldMu.Unlock()
-	s.todos.workCache.DecorateCached(list, time.Now(), s.todos.gen.Load(), s.withTodoWorkSource, fold.TodoLinked())
+	s.todos.decorateWork(list, time.Now(), s.briefingHolds, fold.TodoLinked())
 }
 
 func (s *Service) supervisedQuietUnreadEnabled() bool {

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -332,7 +333,7 @@ func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *rolloutRo
 		// the Codex registry. The normal transcript lookup revalidates that
 		// path; it needs no inferred home or new public identity here.
 		n.mu.Lock()
-		path := n.paths[id]
+		path := n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 		return path != ""
 	}
@@ -588,9 +589,9 @@ type codexCLI struct{ plainCLI }
 func (c codexCLI) owner(m paneSend) paneOwner {
 	return codexSend{paneSend: m, waitsForPaste: c.n.codexPaste.Waits}
 }
-func (codexCLI) live(r *listedPane) liveRow                 { return &codexPaneRow{listedPane: r} }
-func (codexCLI) resumable() bool                            { return true }
-func (codexCLI) restored(s *proto.Session, st sessionState) { showReadonlyAsPlan(s, st) }
+func (codexCLI) live(r *listedPane) liveRow                { return &codexPaneRow{listedPane: r} }
+func (codexCLI) resumable() bool                           { return true }
+func (codexCLI) restored(s *proto.Session, st record.View) { showReadonlyAsPlan(s, st) }
 func (c codexCLI) toolLoop(s *proto.Session, pass *listRound) {
 	s.ToolLoop = c.n.toolLoopOfIn(s.SessionID, pass)
 }
@@ -691,7 +692,7 @@ func (r *codexPaneRow) dialog(string) string {
 // settled shows what the thread's app-server suggests to send next.
 func (r *codexPaneRow) settled() {
 	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexdaemon.RouteAppServer, s.Status) {
-		if s.Suggestion = r.n.suggests.Text(r.id); s.Suggestion == "" && r.n.suggests.Pending(r.id) {
+		if s.Suggestion = r.n.listPolicy.Suggestions().Text(r.id); s.Suggestion == "" && r.n.listPolicy.Suggestions().Pending(r.id) {
 			s.SetNativeSuggestionPending(true)
 		}
 	}
@@ -724,7 +725,7 @@ func (r *codexPaneRow) decorated() {
 	// terminal's rollout can supersede its launch choice, never a reply's model.
 	if s, at := &r.s, r.meta.codexModelSwitchAt; s.CodexRoute == codexdaemon.RouteTerminal && s.RequestedModel != nil &&
 		!at.IsZero() && s.Model == r.meta.model && s.Model != *s.RequestedModel {
-		if st, ok := r.n.state.personaStart(r.id); ok && !at.Before(st.StartedAt) {
+		if st, ok := r.n.state.PersonaStart(r.id); ok && !at.Before(st.StartedAt()) {
 			model := r.meta.model
 			s.RequestedModel = &model
 		}

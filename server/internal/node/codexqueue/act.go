@@ -2,6 +2,8 @@ package codexqueue
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -51,40 +53,79 @@ func (t Thread) List(ctx context.Context) ([]Entry, error) {
 	return entries, said(err)
 }
 
-// Steer puts the one queued entry reading want (the first, when want is "") into the running turn and takes it off the
-// queue, so Codex does not run it again when the turn ends. took is told the entry's client message id once the turn
-// has it, before the entry is deleted. It answers the texts still queued.
-func (t Thread) Steer(ctx context.Context, want, turn string, took func(clientID string)) ([]string, error) {
-	entry, _, err := t.pick(ctx, want, planSteer)
+// read is List under a single timeout.
+func (t Thread) read(ctx context.Context) ([]Entry, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(ctx, ListTimeout)
+	defer cancel()
+	entries, err := t.List(ctx)
 	if err != nil {
 		return nil, err
+	}
+	return entries, ctx.Err()
+}
+
+// Snapshot reads all the texts and client IDs.
+func (t Thread) Snapshot(ctx context.Context) ([]string, []string, string, error) {
+	entries, err := t.read(ctx)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	texts, ids := ExtractSnapshot(entries)
+	return texts, ids, Revision(t.id, entries), nil
+}
+
+// Revision covers the ordered persistent IDs. A hidden first item, missing
+// ID or repeated ID cannot grant a Send now target.
+func Revision(thread string, entries []Entry) string {
+	if len(entries) == 0 || !Listed(entries[0].Text()) {
+		return ""
+	}
+	ids := []string{thread}
+	seen := make(map[string]bool)
+	for _, e := range entries {
+		if !e.HasID() || seen[e.ID()] {
+			return ""
+		}
+		seen[e.ID()] = true
+		ids = append(ids, e.ID())
+	}
+	raw, _ := json.Marshal(ids)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// Steer acts only on the first submission of the clicked revision. When the entry was already consumed
+// into the running turn but its queue deletion is unconfirmed (the send-now call was retried), it only
+// removes the entry: it is never steered twice. Record consumption before deletion, then return the
+// verified remaining entries.
+func (t Thread) Steer(ctx context.Context, revision, turn string, consumed func(Entry) bool, took func(Entry)) ([]Entry, error) {
+	entry, _, err := t.pick(ctx, revision, planSteer)
+	if err != nil {
+		return nil, err
+	}
+	if consumed != nil && consumed(entry) {
+		return t.removeSent(ctx, entry)
 	}
 	input := []steerTextInput{{text: entry.Text()}}
 	if err := t.call(ctx, "turn/steer", codexSendNowSteerParams{ThreadID: t.id, ExpectedTurnID: turn, Input: input}, nil); err != nil {
 		return nil, said(err)
 	}
-	took(entry.ClientMsgID())
-	if err := t.call(ctx, "thread/queue/delete", codexQueueSubmissionParams{t.id, entry.ID()}, nil); err != nil {
-		return nil, notRemoved(said(err))
-	}
-	after, err := t.List(ctx)
-	if err != nil {
-		return nil, notRemoved(err)
-	}
-	if slices.ContainsFunc(after, func(e Entry) bool { return e.ID() == entry.ID() }) {
-		return nil, notRemoved(nil)
-	}
-	texts, _ := ExtractSnapshot(after)
-	return texts, nil
+	took(entry)
+	return t.removeSent(ctx, entry)
 }
 
-// Start runs the one queued entry reading want (the first, when want is "") on a thread whose queue waits after an
-// interrupted turn. took is told the entry's client message id and the turn it started. It answers the texts still
-// queued.
-func (t Thread) Start(ctx context.Context, want string, took func(clientID, turn string)) ([]string, error) {
-	entry, before, err := t.pick(ctx, want, PlanCodexQueuedStart[Entry])
+// Start resumes the displayed head by persistent ID after an interruption. A consumed head whose start
+// is unconfirmed is only removed, so a retry never starts the same submission twice.
+func (t Thread) Start(ctx context.Context, revision string, consumed func(Entry) bool, took func(Entry, string)) ([]Entry, error) {
+	entry, before, err := t.pick(ctx, revision, PlanCodexQueuedStart[Entry])
 	if err != nil {
 		return nil, err
+	}
+	if consumed != nil && consumed(entry) {
+		return t.removeSent(ctx, entry)
 	}
 	var started struct {
 		Turn struct {
@@ -98,13 +139,28 @@ func (t Thread) Start(ctx context.Context, want string, took func(clientID, turn
 		}
 		return nil, err
 	}
-	took(entry.ClientMsgID(), started.Turn.ID)
+	took(entry, started.Turn.ID)
 	after, err := t.List(ctx)
 	if err != nil {
 		after = slices.DeleteFunc(before, func(e Entry) bool { return e.ID() == entry.ID() })
 	}
-	texts, _ := ExtractSnapshot(after)
-	return texts, nil
+	return after, nil
+}
+
+// removeSent deletes an entry already delivered into a turn and verifies its disappearance, keeping the
+// send-now-in-doubt answer when deletion cannot be confirmed. It never reports success on uncertainty.
+func (t Thread) removeSent(ctx context.Context, entry Entry) ([]Entry, error) {
+	if err := t.call(ctx, "thread/queue/delete", codexQueueSubmissionParams{t.id, entry.ID()}, nil); err != nil {
+		return nil, notRemoved(said(err))
+	}
+	after, err := t.List(ctx)
+	if err != nil {
+		return nil, notRemoved(err)
+	}
+	if slices.ContainsFunc(after, func(e Entry) bool { return e.ID() == entry.ID() }) {
+		return nil, notRemoved(nil)
+	}
+	return after, nil
 }
 
 // planSteer is PlanCodexQueuedNow for a steer that carries the entry's words alone: one that also has a picture is
@@ -118,15 +174,18 @@ func planSteer(want string, entries []Entry) (Entry, *rpc.Error) {
 	return PlanCodexQueuedNow(want, entries)
 }
 
-func (t Thread) pick(ctx context.Context, want string, plan func(string, []Entry) (Entry, *rpc.Error)) (Entry, []Entry, error) {
+func (t Thread) pick(ctx context.Context, revision string, plan func(string, []Entry) (Entry, *rpc.Error)) (Entry, []Entry, error) {
 	entries, err := t.List(ctx)
 	if err != nil {
 		return Entry{}, nil, refusal("codex_read_only", "Persona could not read Codex's queue: "+err.Error())
 	}
-	if want == "" && len(entries) > 0 {
-		want = entries[0].Text()
+	if len(entries) == 0 {
+		return Entry{}, nil, refusal("nothing_queued", "Nothing is queued for the Codex conversation any more.")
 	}
-	entry, no := plan(want, entries)
+	if revision == "" || revision != Revision(t.id, entries) {
+		return Entry{}, nil, refusal("send_now_unrecognized", "The displayed Codex queue changed. Refresh it and try again.")
+	}
+	entry, no := plan(entries[0].Text(), entries)
 	if no != nil {
 		return Entry{}, nil, refusal(no.Code, no.Message)
 	}

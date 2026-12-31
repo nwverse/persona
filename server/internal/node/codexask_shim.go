@@ -13,11 +13,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -173,7 +176,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	snapshot := proto.CodexInteractions{NativeEvidence: true, Facts: n.nativeQuestionFacts(ctx)}
 	if r := n.codices; r != nil {
 		r.mu.Lock()
-		snapshot.ArchivedSessions = r.archivedQuestions
+		snapshot.ArchivedSessions, snapshot.ArchivedThrough = r.archivedQuestions, r.archivedThrough
 		r.mu.Unlock()
 	}
 	now := time.Now()
@@ -181,7 +184,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	if l.added {
 		// Flush sessions.changed (Approve = true) onto the wire before codex.interactions so clients never see a new
 		// clq_ card before Approve = true has actually been written, even if pollAgents already updated lastList.
-		n.outsideListGen.Add(1)
+		n.inventory.BumpGeneration(&n.outsideListGen)
 		n.flushOutsideSessions(ctx)
 	}
 	if l.changed && n.peer != nil && ctx.Err() == nil {
@@ -203,7 +206,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	} else if !l.outsideChange || l.added {
 		return
 	}
-	n.outsideListGen.Add(1)
+	n.inventory.BumpGeneration(&n.outsideListGen)
 	n.flushOutsideSessions(ctx)
 }
 
@@ -712,7 +715,14 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 			if waiting || c.Process().CompactionInProgress() || n.steerBlocked(session) && c.Turn() != "" {
 				return codexask.AnswerWaiting("The conversation is busy.", "native_unavailable")
 			}
-			return n.deliverCodex(ctx, c, "", msg, nil)
+			target, _, err := n.resolveAssistant(ctx, session, n.assistantInput(time.Time{}))
+			if err != nil {
+				return err
+			}
+			target.WentOnWith(session, c.Process())
+			target.AnswersCodex(assistantCodexSend{n}, sessionexec.SendTrace(ctx), sessionassistant.QueuesExplicitly(ctx))
+			_, err = target.Send(ctx, target.Binding(), agentexec.SendRequest{Delivery: agentexec.Delivery{Text: msg}})
+			return err
 		})
 	}
 	var err error

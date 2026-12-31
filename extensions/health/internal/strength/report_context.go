@@ -84,26 +84,14 @@ func (s *Strength) DeviceWorkoutReportContext(ctx context.Context, start, end ti
 		return nil, ErrUnavailable
 	}
 	out := &WorkoutReportContext{Start: start}
-	workouts, err := s.store.WorkoutsBetween(ctx, time.Time{}, end, 0)
+	matched, ambiguous, err := s.phoneMatch(ctx, start, end)
 	if err != nil {
 		return nil, err
 	}
-
-	var matched *Workout
-	for _, workout := range workouts {
-		// WorkoutsBetween already excludes starts at or after the device end.
-		// A draft without individual set times can have a point interval.
-		if workout.Start.IsZero() || workout.End.Before(workout.Start) ||
-			!(workout.End.After(start) || workout.Start.Equal(start)) {
-			continue
-		}
-		if matched != nil {
-			out.Ambiguous = true
-			return s.assembleWorkoutReport(ctx, out, nil, nil)
-		}
-		matched = &workout
+	if ambiguous {
+		out.Ambiguous = true
+		return s.assembleWorkoutReport(ctx, out, nil, nil)
 	}
-
 	loc := s.Location()
 	localStart := start.In(loc)
 	day := localStart.Format("2006-01-02")
@@ -165,6 +153,7 @@ func (s *Strength) assembleWorkoutReport(ctx context.Context, out *WorkoutReport
 		}
 		history := historyByExercise[exercise.ID]
 		bestWeight, bestE1RM, hasBaseline := strengthBestHistory(history)
+		best := performance{weight: bestWeight, oneRM: bestE1RM}
 		item := StrengthReportExercise{
 			Exercise: exercise.Name,
 			Sets:     []StrengthReportSet{},
@@ -172,13 +161,7 @@ func (s *Strength) assembleWorkoutReport(ctx context.Context, out *WorkoutReport
 			Best:     map[string]float64{"weight": bestWeight, "e1rm": bestE1RM},
 		}
 		for _, set := range rows {
-			record := false
-			if !set.Warmup {
-				e1rm := estimateOneRM(set.WeightKg, set.Reps)
-				record = hasBaseline && (set.WeightKg > bestWeight || e1rm > bestE1RM)
-				bestWeight = max(bestWeight, set.WeightKg)
-				bestE1RM = max(bestE1RM, e1rm)
-			}
+			record := best.record(&set, hasBaseline)
 			row := StrengthReportSet{
 				Weight: set.WeightKg, Reps: set.Reps, Warmup: set.Warmup, Record: record,
 			}
@@ -281,4 +264,13 @@ func (s *Strength) matchingPlanDraft(ctx context.Context, day time.Time, names m
 		return draft, plan, true
 	}
 	return Draft{}, nil, false
+}
+
+func (best *performance) record(set *Set, baseline bool) bool {
+	if set.Warmup {
+		return false
+	}
+	previous := *best
+	best.add(set)
+	return baseline && (best.weight > previous.weight || best.oneRM > previous.oneRM)
 }

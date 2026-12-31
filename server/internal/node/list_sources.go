@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ type cliSource interface {
 	// owesTranscript says a live session with this host status took a message, so it has a transcript somewhere.
 	owesTranscript(status string) bool
 	// restored puts on s what the record of its start, st, says only to this CLI.
-	restored(s *proto.Session, st sessionState)
+	restored(s *proto.Session, st record.View)
 	// canBypass says s can go to bypass permissions now.
 	canBypass(s *proto.Session, pass *listRound) bool
 	// runtimeMode and runtimeRow complete s, a row a runtime lists among rows: its permission mode, then the rest.
@@ -39,6 +40,16 @@ type cliSource interface {
 	contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string)
 	// fillWindow completes a row's context window from what this CLI's managed launcher or usage source knows.
 	fillWindow(s *proto.Session, pass *agyRound)
+	// paneReady checks pane is ready for this CLI's typed input before a send; the CLI owns its box and dialog rules.
+	paneReady(ctx context.Context, pane string, opts sendOpts) error
+	// steerGate reports whether a steer may press Escape into this CLI's pane now.
+	steerGate(id string) bool
+	// readsClaudeFile says its fixed instructions are those written for CLAUDE.md, not for AGENTS.md.
+	readsClaudeFile() bool
+	spareRules
+	coldCompaction
+	// steerBeforeEscape runs this CLI's check immediately before the steer Escape; nil when it has none.
+	steerBeforeEscape(ctx context.Context, id, pane string, opts sendOpts) error
 }
 
 // rolloutReader is a CLI whose conversation file is a rollout rather than a <id>.jsonl Claude transcript. Only
@@ -91,8 +102,8 @@ func (plainCLI) live(r *listedPane) liveRow { return r }
 func (plainCLI) status(_ string, a host.Agent, _ time.Time, _ *listRound) string {
 	return a.AgentStatus
 }
-func (plainCLI) owesTranscript(string) bool            { return false }
-func (plainCLI) restored(*proto.Session, sessionState) {}
+func (plainCLI) owesTranscript(string) bool           { return false }
+func (plainCLI) restored(*proto.Session, record.View) {}
 func (c plainCLI) canBypass(s *proto.Session, _ *listRound) bool {
 	return c.n.hooks.CanBypass(s.SessionID)
 }
@@ -100,6 +111,7 @@ func (plainCLI) runtimeMode(*proto.Session)                                     
 func (plainCLI) runtimeRow(*proto.Session, []proto.Session, bool, bool, time.Time, *listRound) {}
 func (plainCLI) toolLoop(*proto.Session, *listRound)                                           {}
 func (plainCLI) desktopArchived(string) bool                                                   { return false }
+func (plainCLI) readsClaudeFile() bool                                                         { return false }
 func (plainCLI) resumable() bool                                                               { return false }
 func (plainCLI) contextSources(*proto.Session, bool) (profile, path string, tools, deferred []string) {
 	return
@@ -110,7 +122,7 @@ func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
 	if s.ContextWindow != 0 && s.ContextWindow != claudeWindow {
 		return
 	}
-	l, ok := c.n.managedLauncher(s.Launcher)
+	l, ok := c.n.managed.Launcher(s.Launcher)
 	if !ok {
 		return
 	}
@@ -232,8 +244,8 @@ func (r *listedPane) introducedAs(own string) {
 }
 
 // showReadonlyAsPlan shows the start's read-only binding as plan mode, for a CLI whose guard enforces it.
-func showReadonlyAsPlan(s *proto.Session, st sessionState) {
-	if st.DispatchReadonly {
+func showReadonlyAsPlan(s *proto.Session, st record.View) {
+	if st.DispatchReadonly() {
 		s.PermissionMode = proto.ModePlan
 	}
 }

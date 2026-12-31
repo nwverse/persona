@@ -1,5 +1,10 @@
 # Lessons: extension settings lifecycle
 
+- An extension can write data or create a managed key on its first run
+  (#50017). Ask which saved copy to reconnect before committing the install.
+  Exercise the first render and a real write. A later restore test alone
+  can miss a first-run write that blocks recovery.
+
 - Two checks of the same requirement must read the same list (#49966). The
   Health takeover checked what the package declares (`p.Full`), the write
   gate what is switched on (`p.Manifest`). With one shortcut off, the
@@ -348,6 +353,10 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- The busiest model on a peak day may have used exactly as much the day
+  before (#50794). Compare adjacent periods ending on the selected date.
+  Test a flat leader and a smaller model that accounts for the entire increase.
 
 - The busiest day can have a different leading model from the whole week
   (#50314). Pass the ranked date back in the reporting time zone. Check

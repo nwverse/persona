@@ -23,6 +23,7 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -32,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
@@ -325,7 +327,7 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
-	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	// memory tracks active reads and per-source backoff (memory_sources.go).
 	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
@@ -704,7 +706,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -742,12 +744,13 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
-	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
-	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
-	// kb_search.
-	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
-	// what it is declared for. The composition supplies the declarations and source rule.
+	// Reserve the claimed host catalog even when an offer has no prompt file.
+	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
+		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
+			reg.Reserve(mcpToolsPoint, string(tool.ID))
+		}
+	}
 	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.RemovalGate(h.store)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)
@@ -1932,6 +1935,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
 			return extension.InitializeParams{}, storeError(ctx, err)
+		}
+		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
+			channelID, _ := ps.h.successorRule().IDFor("channel")
+			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
+				return extension.InitializeParams{}, storeError(ctx, err)
+			}
 		}
 		return params, nil
 	}

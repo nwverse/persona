@@ -188,14 +188,13 @@ func TestGateProxyHealthTakesOnlyItsOwnConversationsCard(t *testing.T) {
 	}
 }
 
-// A resident node keeps a conversation's address from one connection to the next (assistantKeeper): the next
+// A resident node keeps a conversation's address from one connection to the next (residentShare): the next
 // connection's Node still holds a health conversation's writes to the phone, and lets through the one a card confirmed.
 func TestKeptHealthConversationStillNeedsTheCardThroughTheNextConnection(t *testing.T) {
 	r := newSpaceRig(t, sendAllowed)
-	keeper := newAssistantKeeper()
-	r.n.keeperState = keeper // before the first use of the proxy, which is the keeper's then
+	keeper := residentOf(r.n)
 	base := r.processIn(filepath.Join(r.state, identity.SpaceHealth), "h1")
-	next := &Node{dir: t.TempDir(), keeperState: keeper, logger: log.New(io.Discard, "", 0)}
+	next := &Node{dir: t.TempDir(), handsOn: keeper.kept, sharedGates: &keeper.gates, logger: log.New(io.Discard, "", 0)}
 	next.setPolicy(proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate(r.api.URL, sendAllowed)}}, time.Now())
 	next.gates() // the proxy goes by the next connection's config from now on
 	url := base + "/api/v1/conversations/7123/messages"
@@ -269,7 +268,8 @@ func TestGateProxyHealthAddressesStandForTheThreadOnceItStarts(t *testing.T) {
 	if code, _ := send(t, "POST", url, `{"text":"hi"}`); code != http.StatusForbidden {
 		t.Fatalf("a write before the thread exists: %d", code)
 	}
-	r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
+	resetSettingsBook(r.n)
+	r.n.transcriptMetaCache.ClearMetaAndScans()
 	p, c, f := newFakeCodexNaming(t, r.n, cwd, agentexec.CodexLink{}, name)
 	f.results["thread/start"] = map[string]any{"thread": map[string]any{"id": testThread, "path": ""}}
 	if err := r.n.openAssistantCodex(context.Background(), c, "", cwd, false); err != nil {
@@ -382,9 +382,10 @@ func TestGateProxyHealthNewCodexConversationGoesOnceAfterTheCard(t *testing.T) {
 			cwd := filepath.Join(r.state, identity.SpaceHealth)
 			r.skillIn(cwd)
 			r.n.mu.Lock()
-			r.n.modes, r.n.metas, r.n.bgScans = map[string]sessionModes{}, map[string]quickMeta{}, map[string]*bgScan{}
+			resetSettingsBook(r.n)
+			r.n.transcriptMetaCache.ClearMetaAndScans()
 			r.n.mu.Unlock()
-			p, err := r.n.spawnCodex("", cwd, "codex", false, tc.spare)
+			p, err := r.n.spawnCodex(cwd, "codex", tc.spare, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -393,7 +394,7 @@ func TestGateProxyHealthNewCodexConversationGoesOnceAfterTheCard(t *testing.T) {
 				r.n.mu.Lock()
 				r.n.processes.KeepSpare(p)
 				r.n.mu.Unlock()
-				if p = r.n.adoptSpare(cwd, "codex"); p == nil {
+				if p = r.n.adoptSpareFor(cwd, "codex", ""); p == nil {
 					t.Fatal("the spare was not handed out")
 				}
 			}

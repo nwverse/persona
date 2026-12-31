@@ -30,6 +30,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -68,7 +69,7 @@ type runtimeAgent interface {
 	// the start names or continues).
 	startOptions(ctx context.Context, n *Node, h *runtimeConn, p runtimeStartParams, session string, readonly bool, params map[string]any) (startAccount, error)
 	// recordStart keeps what the agent itself forgets of a session it started.
-	recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start acceptedStart)
+	recordStart(n *Node, h *runtimeConn, s *proto.Session, p runtimeStartParams, start recordwire.AcceptedStart)
 	// limitTurn adds to req the account a session runs on and what keeps it from writing.
 	limitTurn(ctx context.Context, n *Node, h *runtimeConn, session, launcher string, req *agentexec.SendRequest, forceRO, setChannel bool) error
 	// compose adds to a message what the agent has to be told of the session with each one. model: the one picked for it.
@@ -93,6 +94,7 @@ type runtimeTraits struct {
 	autoMayBypass    bool          // a start in auto mode may run in bypass instead, and says so
 	localStore       bool          // it starts in this computer's directories and lists the conversations its CLI keeps here
 	companionHost    string        // the start host it serves beside its own runtime id
+	companionSteer   bool          // the companion owns the active prompt: a follow-up steers natively without an interrupt
 	orchestrator     bool          // it takes an Orchestrator model
 	idleCompacts     bool          // the node has it compact an idle session before the next message
 	confirmsModes    bool          // it answers a mode change with the mode the session is in, which the node keeps
@@ -164,7 +166,7 @@ func (plainRuntime) compose(*Node, *runtimeConn, string, string, *agentexec.Send
 func (plainRuntime) describe(*Node, *proto.Session, map[string]any)                      {}
 func (plainRuntime) refusedAuto(error) bool                                              { return false }
 func (plainRuntime) keepsText(*Node, *runtimeConn, string) bool                          { return false }
-func (plainRuntime) recordStart(*Node, *runtimeConn, *proto.Session, runtimeStartParams, acceptedStart) {
+func (plainRuntime) recordStart(*Node, *runtimeConn, *proto.Session, runtimeStartParams, recordwire.AcceptedStart) {
 }
 
 func (plainRuntime) startOptions(_ context.Context, _ *Node, h *runtimeConn, p runtimeStartParams, _ string, _ bool, _ map[string]any) (startAccount, error) {
@@ -327,17 +329,10 @@ type runtimeConn struct {
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
 	// Before that arrives (for example while a freshly started runtime scans disk), absence from
 	// runtimeRegistry.owner/known cannot prove a runtime session is gone.
-	sessionsListed bool
-	watched        map[string]bool // sessions this connection was asked to watch, including an attempt still pending
-	// watchTokens identifies the current attempt for each watched session. The counter is per connection and is never
-	// reset while it can have an RPC outstanding, so a late error cannot clear a newer attempt or a later hub watch.
-	watchTokens      map[string]uint64
-	nextWatchToken   uint64
+	sessionsListed   bool
 	assistantPIDs    map[string]int
 	assistantProcIDs map[string]osproc.ProcIdentity
 	attestedPIDs     map[string]attestedWorker
-	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
-	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
 	drivenTold map[string]bool
 	// What its list said beyond the rows the apps see: the terminal pane a session runs in (pane_id: the extension of a
@@ -355,7 +350,7 @@ type runtimeConn struct {
 	// (background_held: a T3 Code thread after Stop, #31310; runtimetranscript.go).
 	held map[string][]string
 	// stopCauses are stop causes observed for runtime-owned sessions Persona did not start. They stay on this
-	// connection: such sessions have no node session record (see stateFile), and a reconnect loses this observation.
+	// connection: such sessions have no node session record (see record.Store), and a reconnect loses this observation.
 	stopCauses map[string]proto.StopCause
 	// closed tracks sessions whose session.close RPC already succeeded on this connection until a post-close
 	// runtime.sessions snapshot removes or marks them offline/archived (bridging debounced or in-flight pre-close lists).
@@ -602,12 +597,12 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	}
 	if n.state != nil {
 		for _, candidate := range []string{id, session} {
-			if st, ok := n.state.get(candidate); ok {
-				if st.RemoteAgent {
+			if st, ok := n.state.Get(candidate); ok {
+				if st.RemoteAgent() {
 					return true
 				}
-				if st.Launcher != "" {
-					if h := n.assistantRuntime(st.Launcher); h != nil && h.remoteAgent() {
+				if st.Launcher() != "" {
+					if h := n.assistantRuntime(st.Launcher()); h != nil && h.remoteAgent() {
 						return true
 					}
 				}
@@ -620,7 +615,7 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	if n.runtimes != nil && n.runtimes.isRemoteSession(session) {
 		return true
 	}
-	if n.state != nil && n.state.isLoading() && runtimeSessionID(id) {
+	if n.state != nil && n.state.IsLoading() && runtimeSessionID(id) {
 		return true
 	}
 	return false

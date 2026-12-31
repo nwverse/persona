@@ -13,7 +13,7 @@ Persona obtains quota windows through local agent output, without making authent
 | --- | --- | --- |
 | Codex app-server | In a bounded background poll, the node asks the official local Codex app-server for `account/rateLimits/read`. Codex makes the authenticated usage read and can return `accountId` with the same snapshot. Persona sends only a digest of a personal account ID to the usage manager | Preferred |
 | Codex rollout | `token_count` events in `~/.codex/sessions/…/rollout-*.jsonl` carry `rate_limits`: `primary` / `secondary` with `used_percent`, `window_minutes`, `resets_at` (seconds), plus `plan_type`, `limit_id`. The node reads the tail (512 KB) of the most recent few rollouts and takes the last event whose `limit_id` is `codex` (or unset). This sample identifies its reporting source only | Fallback |
-| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`readAssistant`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
+| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`AssistantLine`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
 | Claude Code CLI (`get_usage` / `/usage`, #12412) | In a bounded background poll (`usagewindows_claude.go`), the node invokes each local Claude Code config directory through the computer's built-in `claude` launcher in the login shell (matching shell functions, aliases, and PATH wrappers), reading subscription windows via the stream-json `get_usage` control request (falling back to `claude -p /usage --output-format json --verbose` when `get_usage` is unsupported or returns no windows). No login credentials are read and no model request is started; the probe ends its claude by closing its input, so Claude Code removes its own `sessions/<pid>.json`, and kills it only when it has not exited within 5 seconds (an immediate kill left one behind per probe, #19447). That claude is started with a private 0600 `--settings` file carrying the sign-in keys of that directory's own `settings.json` (`env`, the login keys and the model, never the file's hooks, plugins, permissions or status line) and hooks off, so a launcher that keeps its gateway, proxy, certificates or credential there is probed with them instead of falling back to the default credential store (#25907). After the first poll, each directory is re-read only after Claude Code activity since the last probe finished (the probe's own writes are not activity) or a window reset (at most once every 5 minutes); a directory that answered no windows is re-read at most every 30 minutes even while it is active, since activity there cannot make a probe that cannot sign in succeed (#25907). Complements the stream source for computers without active Persona conversations and also supplies plan names (enriched from the directory's non-secret `.claude.json` `oauthAccount` tier metadata when available, #26051) and per-model windows | Preferred (complements stream) |
 | Claude Code status line | Claude Code puts `rate_limits` (`five_hour` / `seven_day`, each with `used_percentage`, `resets_at`) in the **JSON input of the status line command** (see its changelog), and writes it to neither the transcript nor any other file. A wrapper dropping it into `~/.persona/usage/claude*.json` still works and wins over the CLI probe when fresh (within 15 minutes) | Optional override |
 | Local usage snapshot | A local collector writes one account per file under the node's `usage/sources/` directory. The node reads quota windows or a prepaid balance from the file. See [Local usage snapshots](#local-usage-snapshots) | Optional |
@@ -382,6 +382,51 @@ The same read round (above) keeps a list on the side, stored in the manager's me
 - `listed` is the number of distinct account ids read this round (an account appearing on two pages counts once), matching the number of this source's entries in `accounts`.
 - At most 2000 accounts; when the limit is hit, the gateway returns a page cursor already used, or a page after the first fails, `complete` is `false` (a failure on the first page fails the whole round).
 - The sidebar samples (`GET /api/v1/usage/windows`) are as before: disabled accounts and those with no drawable window are still not listed, and length-less kinds like `kiro_bonus` are still not drawn.
+
+### Seats of an account pool
+
+A client that shows one session's quota has to know whose quota it is and what its gateway can still use. The manager
+says both, so no client works them out from launcher names, addresses or percentages (#50088). All of it comes from
+what was last read: no request asks a gateway, and nothing is stored. Every field is optional and absent from an older
+manager.
+
+- **Whose quota**: each launcher of `GET /api/v1/machines/{mid}/launchers`, and an `unavailable` one that is unhealthy, carries
+  `quota_route`, resolved by the binding dispatch reads headroom with (`GatewayPoolFor`). `source` is the token of
+  the usage source that reads its gateway, `provider` whose accounts serve it (`auto`: the launcher's own), and
+  `model_pools` the models counted under another name there (`""`: under a name that is not sent out). `local: true` means the accounts the computer is signed in
+  to. `{}` means neither: a provider's paid API, or a gateway that no source reads, or that several could be.
+- **Which seats**: a gateway account in `GET /api/v1/usage/windows` carries `seats` `[{source, state?, recovers_at?, models?}]`, one for
+  each source it was read from (a merged account can have several). `state` projects the gateway's account list above
+  with dispatch's rules: `available`, `cooling` (back on its own, at `recovers_at` when known), `paused` (it does not
+  schedule it, whatever is left), `disabled` (taken out of the pool) or `unknown` (the list or the account's numbers
+  are out of date). `models` `[{names, state, recovers_at?}]` is the answer per model, by its ID and its
+  public aliases; a model that is under none of the names is not known to be offered. A source without an account list sends no `state`: its windows are quota readings only.
+- **Seats without a reading**: `unread_seats` `[{provider, source, state, …}]` next to `accounts` lists the Claude, Codex and
+  Antigravity seats that have no row there, so that a pool's total is right. They carry neither a name nor an account
+  ID. Disabled seats and hidden providers are left out.
+- **What stays inside**: `source` is `proto.PublicUsageSource`, one stable token for a source on both answers. The ID
+  behind it never leaves, because that of a source an extension contributes is made of the extension's and the
+  contribution's IDs. The names of models and model pools go through `proto.PublicModelName`: a host in front of a
+  model is cut off, and an address (a URL, an IP, a host with a port), a path, an email or an internal ID is not sent.
+- **Which models**: an Antigravity window carries `model_scope`, `gemini` or `claude/gpt`, also where the source names
+  the group only in the window's group or in the account's name.
+
+The web's quota ring in the message box draws from these (`web/src/lib/composer-quota-target.ts`):
+
+- **Whose first, then how old.** The account is settled over all of them, old readings included: one the hub bound to
+  the launcher on this computer is never replaced by another that happens to be fresher, and one read only on another
+  computer is never taken. Then the windows of the session's model are picked, and only what is left is judged by age.
+- **Available** takes both the gateway's yes and quota above the protection reserve. With a roster, the model must be in
+  it under its ID or a public alias, whatever else the seat has.
+- **The total** counts every seat but the disabled ones. An out-of-date one is not available. One without a reading is
+  when the gateway says so, but the average leaves it out. Where a source sends no `state`, the average is of what is
+  left and is called that, because nothing says what can be scheduled.
+- **A resting seat is back** at the latest known end of its holds: its cooldown, the model's own and each window that is
+  used up. If any of them gives no time, that is only the earliest it can be. If none does, the time is unknown.
+- **`hide_stale_windows`** holds in a pool as it does for one account: an out-of-date seat keeps its name, its age and the
+  gateway's word on it (a cooling or paused one shows both), but its windows and the resets they gave are gone.
+
+Without a certain match it draws nothing.
 
 ### Generic format (`type: "generic"`)
 

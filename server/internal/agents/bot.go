@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -35,13 +36,15 @@ type BotRegistration struct {
 }
 
 // BotHistoryRequest and BotSendRequest are internal manager → node calls, never public HTTP chat endpoints. A request
-// names an exact session, or a bot (BotID) whose open Home Chat the node resolves. A send that names a bot names the
+// names an exact session, or a bot (BotID) whose open Home Chat the node resolves. Row: it is read for a list, which shows
+// neither the chat's words nor its session. A send that names a bot names the
 // session too: the chat the manager resolved and fixed the operation for, which must still be the bot's Home Chat.
 type BotHistoryRequest struct {
 	SessionID string `json:"session_id,omitempty"`
 	BotID     string `json:"bot_id,omitempty"`
 	Cursor    string `json:"cursor,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
+	Row       bool   `json:"row,omitempty"`
 }
 
 type BotSendRequest struct {
@@ -52,7 +55,9 @@ type BotSendRequest struct {
 }
 
 // BotPage is the node-projected directory/history page. Messages come only from Orca history, never a send receipt.
-// SessionID is the Orca session the page was read from (a bot's Home Chat when the request named a bot).
+// SessionID is the Orca session the page was read from (a bot's Home Chat when the request named a bot). Blocked: the chat's
+// folder is blocked, and the page says neither its words nor its session (proto.CodeBotBlocked). BotID: the bot whose
+// chat it is, when that is blocked with all its chats.
 type BotPage struct {
 	CanSend    bool      `json:"can_send"`
 	RankTimeMs int64     `json:"rank_time_ms"`
@@ -61,6 +66,9 @@ type BotPage struct {
 	HasMore    bool      `json:"has_more"`
 	NextCursor string    `json:"next_cursor,omitempty"`
 	SessionID  string    `json:"session_id,omitempty"`
+	Blocked    bool      `json:"blocked,omitempty"`
+
+	BotID proto.OrcaRef `json:"bot_id,omitempty"`
 }
 
 // BotCaller reaches the exact machine through extmgr.Machine.call; the manager never opens an Orca socket.
@@ -79,6 +87,9 @@ type BotRegistry struct {
 	caller BotCaller
 	ops    *botOperationBook
 	last   BotLookup // the bots as last read (bot_row.go); nil: every row asks the computer
+	blocks BlocksSession
+	// refuses: the bot is blocked (bot_blocked.go); nil refuses none.
+	refuses func(BotRegistration) (proto.OrcaRef, bool)
 }
 
 func NewBotRegistry(kv KV, caller BotCaller) *BotRegistry {
@@ -99,7 +110,7 @@ func (r *BotRegistry) Source(reg BotRegistration) (*BotSource, error) {
 		len(reg.SessionID) > 512 || len(reg.BotID) > 200 {
 		return nil, fail(http.StatusBadRequest, "agents: incomplete bot registration")
 	}
-	return &BotSource{reg: reg, caller: r.caller, ops: r.ops, last: r.last}, nil
+	return &BotSource{reg: reg, caller: r.caller, ops: r.ops, last: r.last, blocks: r.blocks, refuses: r.refuses}, nil
 }
 
 // DiscoveredBot is the registration of an Orca bot the manager found on a computer (agentbot.roster, #16891): bound
@@ -124,6 +135,11 @@ type BotSource struct {
 	caller BotCaller
 	ops    *botOperationBook
 	last   BotLookup
+	blocks BlocksSession // nil: nothing is blocked
+
+	refuses func(BotRegistration) (proto.OrcaRef, bool)
+	said    atomic.Pointer[blockedTold] // what its computer said when it was asked last (session)
+	told    atomic.Pointer[blockedTold] // what the apps had word of last (RetoldBots)
 }
 
 func (s *BotSource) Name() string { return "bot_" + s.reg.ID }
@@ -138,9 +154,9 @@ func (s *BotSource) call(ctx context.Context, method string, params, out any) er
 	return nil
 }
 
-func (s *BotSource) page(ctx context.Context, method, cursor string, limit int) (*BotPage, error) {
+func (s *BotSource) page(ctx context.Context, method string, req BotHistoryRequest) (*BotPage, error) {
 	var page BotPage
-	req := BotHistoryRequest{SessionID: s.reg.SessionID, BotID: s.reg.BotID, Cursor: cursor, Limit: limit}
+	req.SessionID, req.BotID = s.reg.SessionID, s.reg.BotID
 	if err := s.call(ctx, method, req, &page); err != nil {
 		return nil, err
 	}
@@ -154,9 +170,12 @@ func (s *BotSource) binding(ctx context.Context) (BotRegistration, error) {
 	if s.reg.BotID == "" {
 		return s.reg, nil
 	}
-	page, err := s.page(ctx, "agentbot.describe", "", 1)
+	page, err := s.page(ctx, "agentbot.describe", BotHistoryRequest{Limit: 1})
 	if err != nil {
 		return BotRegistration{}, err
+	}
+	if page.Blocked {
+		return BotRegistration{}, errBotBlocked
 	}
 	if page.SessionID == "" {
 		return BotRegistration{}, fail(http.StatusBadGateway, "agents: bot is unavailable")
@@ -169,11 +188,15 @@ func (s *BotSource) binding(ctx context.Context) (BotRegistration, error) {
 // session is the row beside a page the computer has just answered with.
 func (s *BotSource) session(page *BotPage) Session {
 	if row, ok := s.row(); ok {
-		row.CanSend = page.CanSend
+		row.CanSend = page.CanSend && !row.Bot.Blocked // an older computer says it can
 		return row
 	}
-	return Wrap(s.Name(), AgentSession{SessionKey: BotSessionKey, AccountID: s.reg.ID, Provider: "bot", Title: s.reg.Title,
-		Kind: "bot", CanSend: page.CanSend, RankTimeMs: page.RankTimeMs}, "")
+	s.said.Store(&blockedTold{page.BotID, page.Blocked})
+	blocked := s.blockedRow(page)
+	row := Wrap(s.Name(), AgentSession{SessionKey: BotSessionKey, AccountID: s.reg.ID, Provider: "bot", Title: s.reg.Title,
+		Kind: "bot", CanSend: page.CanSend && blocked == nil, RankTimeMs: page.RankTimeMs}, "")
+	row.Bot = blocked
+	return row
 }
 
 func (s *BotSource) Status(ctx context.Context) (Status, error) {
@@ -205,7 +228,7 @@ func (s *BotSource) Sessions(ctx context.Context) ([]Session, error) {
 	if row, ok := s.row(); ok {
 		return []Session{row}, nil
 	}
-	page, err := s.page(ctx, "agentbot.describe", "", 1)
+	page, err := s.page(ctx, "agentbot.describe", BotHistoryRequest{Limit: 1, Row: true})
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +248,7 @@ func (s *BotSource) Messages(ctx context.Context, key, cursor string, limit int)
 	if limit < 1 || limit > 200 {
 		return nil, fail(http.StatusBadRequest, "agents: invalid history limit")
 	}
-	page, err := s.page(ctx, "agentbot.history", cursor, limit)
+	page, err := s.page(ctx, "agentbot.history", BotHistoryRequest{Cursor: cursor, Limit: limit})
 	if err != nil {
 		return nil, err
 	}
@@ -305,6 +328,8 @@ func botCallError(err error) error {
 		code = re.Code
 	}
 	switch code {
+	case proto.CodeBotBlocked:
+		return errBotBlocked
 	case "not_found":
 		return fail(http.StatusNotFound, "agents: bot endpoint is not linked to an active session")
 	case "invalid":

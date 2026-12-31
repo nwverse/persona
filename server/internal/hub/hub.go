@@ -178,6 +178,7 @@ type Hub struct {
 	// deltas: the live text of each session's message being generated, as last relayed (machine, session -> text): a
 	// client subscribing in the middle of it gets it after the backlog instead of waiting for the next token.
 	deltas              map[[2]string]string
+	deltaItems          map[[2]string]string
 	ttft                hubttft.Tracker
 	sessionCache        sessioncache.Cache
 	phoneTools          map[string]db.PhoneToolRegistration
@@ -227,7 +228,6 @@ type Hub struct {
 	devtok         devTokens                           // device token lookups (devicetokens.go)
 	readonlyMu     sync.Mutex                          // serializes active-cap checks on read-only session issuance (readonly_sessions.go)
 	viewLinks      viewLinkStore                       // short-lived read-only view link tokens (view_links.go)
-	shareIngress   shareIngress                        // anonymous admission limits; no sharing business state
 	sharingService atomic.Pointer[publicshare.Sharing] // SHARE-1 stateful sharing/site/delegation takeover (lazy; see sharing_host.go)
 	review         reviewRuntimeState                  // isolated external snapshot review rate limits & IP salt (review_shares.go)
 	artifacts      artifactsRuntimeState               // published static pages runtime state (artifacts_*.go)

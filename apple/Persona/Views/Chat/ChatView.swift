@@ -178,6 +178,8 @@ struct ChatView: View {
     /// Bookkeeping written while scrolling (visible rows, finger down) and the cached lines: kept out of SwiftUI's
     /// state so writing it never re-renders the page.
     @State var scratch = ChatScratch()
+    /// Builds the rest of a long chat opened with only its newest blocks (`ChatTailFirst`).
+    @State var linesHydration = ChatTailFirst.Hydration()
     /// Keeps a tapped header in place while what it opens settles (`ChatPin`).
     @State var pin = ChatPin()
     /// ↓'s jump to the newest end, run on the list itself (#3027).
@@ -315,7 +317,7 @@ struct ChatView: View {
     /// that session directly without redirecting to its parent. `initialSubagent`: an embedded `parent@agent` subagent to
     /// show immediately when hosted by `SubagentDetailPage`.
     init(key: SessionKey, style: ChatStyle = .dev, itemManager: String? = nil, sidePage: Bool = false,
-         backgroundActivity: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
+         backgroundActivity: Bool = false, readOnlyTranscript: Bool = false, initialSubagent: Subagent? = nil, readingOwner: String? = nil) {
         self.readingOwner = readingOwner
         // Built again for the same path (a tree swap): the agent its header switched to, not the one it opened with.
         #if os(iOS)
@@ -334,12 +336,15 @@ struct ChatView: View {
         opened = key
         self.style = style
         self.itemManager = itemManager
-        self.backgroundActivity = backgroundActivity
+        self.readOnlyTranscript = readOnlyTranscript
+        self.backgroundActivity = backgroundActivity || readOnlyTranscript
     }
 
     /// Read-only Background activity of the main conversation. It shares the transcript store and every line renderer,
     /// but never becomes the visible chat and never acknowledges anything as seen.
     let backgroundActivity: Bool
+    /// Keep the read-only interaction policy but render the conversation's own timeline.
+    let readOnlyTranscript: Bool
 
     /// The session this page was opened with (the path's), which `switchTo` records its switches under.
     let opened: SessionKey
@@ -616,7 +621,7 @@ struct ChatView: View {
         let replyModelAgent = liveModelState ? session?.agent : nil
         let activeModelFallback = liveModelState ? session?.modelFallback : nil
         let reportedModels = liveModelState ? session?.reportedModels : nil
-        let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut)
+        let transcript = ChatScratch.Transcript(store, frozenCut: frozenCut, usesPublishedBlocks: usesPublishedBlocks)
         let phoneProcess = phoneProcessActive
         #if os(iOS)
         // All three presentations of Background activity can be outside the chat's environment.
@@ -751,11 +756,24 @@ struct ChatView: View {
             scratch.liveReplyBefore = nil
             scratch.cardReplyPlaces = [:]
             scratch.linesKey = key
+            scratch.tailWindow = nil
             #if DEBUG
             ChatScratch.debugLinesCacheObserver?(shownKey, false, 0)
             #endif
             return []
         }
+        // A long Agent chat just opened: its newest blocks first, the rest once they are on screen (`ChatTailFirst`).
+        let tailWindow = ChatTailFirst.window(blocks: blocks.count, firstProjection: !scratch.projectedOnce, conditions: .init(
+            agentChat: style == .dev,
+            landing: entry != nil,
+            plainTranscript: usesPublishedBlocks && frozen == nil && !historyActive,
+            aside: viewing != nil || backgroundActivity || readOnlyTranscript,
+            earlierEngines: !engineHistoryKey.isEmpty,
+            childSessions: !kids.isEmpty,
+            unsent: !store.pending.isEmpty || !store.arriving.isEmpty || !(session?.undelivered ?? []).isEmpty
+        ))
+        scratch.projectedOnce = true
+        if let tailWindow { blocks = Array(blocks.suffix(tailWindow.drawn)) }
         let u7Timeline: U7.LiveTimeline? = style == .assistant && branchView == nil
             ? ChatTimelineU7Store.shared.timeline(for: u7Conversation) : nil
         let u7ClearFloorSeq = store.clearFloorSeq ?? (style == .assistant ? TasksStore.shared.feedClearFloorSeq(for: u7Conversation) : nil)
@@ -786,11 +804,11 @@ struct ChatView: View {
         model.childIndex.seen = seen
         builder.childSessions = Dictionary(kids.map { ($0.key, $0) }, uniquingKeysWith: { _, newer in newer })
         builder.historyComplete = store.loadedOnce && !store.hasMore
-        let presentation: ChatLines.Presentation = backgroundActivity ? .backgroundActivity : .timeline
+        let presentation: ChatLines.Presentation = backgroundActivity && !readOnlyTranscript ? .backgroundActivity : .timeline
         let projection = builder.projection(Self.debugTrim(blocks), live: key.live, streaming: key.streaming,
                                             presentation: presentation, activityPolicy: splitPolicy)
         let feed = projection.feed(allFeed, for: presentation, evidence: evidence)
-        var lines = backgroundActivity ? projection.activity : projection.timeline
+        var lines = backgroundActivity && !readOnlyTranscript ? projection.activity : projection.timeline
         if plainMainChat {
             // Questions, replies and work needing the owner. Finished patrols and briefings stay in Background activity;
             // a live supervision round, plans, tasks, live cards and errors remain in the main timeline (#17129).
@@ -848,7 +866,7 @@ struct ChatView: View {
             lines = ChatLines.mergeModeChanges(lines, modes, earliest: store.hasMore ? items.lazy.compactMap(\.ts).first ?? .distantFuture : nil)
         }
         if style == .assistant { // docs/assistant/unified-entry.md: the hub's items, quick results, a line for each day
-            if backgroundActivity {
+            if backgroundActivity && !readOnlyTranscript {
                 lines = ChatLines.quickResults(ChatLines.mergeActivityFeed(lines, feed, earliest: feedEarliest))
             } else {
                 // Dispatch links have no instruction list. Keep Persona's hand-offs as their own folded lines instead
@@ -868,7 +886,9 @@ struct ChatView: View {
             scratch.revealingReply = (answer.id, .now.addingTimeInterval(Theme.Motion.revealTime))
         }
         scratch.lines = lines
-        if !lines.isEmpty, scratch.presentationActive { SDKOperations.chatLinesReady(shownKey, lines.count) } // #40918
+        if !lines.isEmpty, scratch.presentationActive { // #40918
+            SDKOperations.chatLinesReady(shownKey, tailWindow?.estimatedLines(drawnLines: lines.count) ?? lines.count)
+        }
         scratch.processParents = phoneProcess ? Dictionary(lines.compactMap { line in
             line.processParentID.map { (line.id, $0) }
         }, uniquingKeysWith: { first, _ in first }) : [:]
@@ -877,7 +897,10 @@ struct ChatView: View {
                                         uniquingKeysWith: { _, newer in newer })
         scratch.liveReplyBefore = key.processLayout == nil ? nil : lines.last(where: { $0.liveReplyBefore })?.id
         scratch.cardReplyPlaces = CardReplyPlacement.places(in: lines)
-        scratch.linesKey = key
+        // Only the newest blocks: their key is not kept, so the next pass builds them all.
+        scratch.linesKey = tailWindow == nil ? key : nil
+        scratch.tailWindow = tailWindow
+        if tailWindow != nil { hydrateTailLater() }
         #if DEBUG
         ChatScratch.debugLinesCacheObserver?(shownKey, false, lines.count)
         #endif
@@ -885,6 +908,22 @@ struct ChatView: View {
                                                          streaming: key.streaming, running: key.live != nil,
                                                          frozen: frozen != nil, withheld: items.count - cut))
         return lines
+    }
+
+    /// The list shows only the newest blocks of a chat just opened (`ChatTailFirst`) and they are on screen: the rest
+    /// of the chat is built on the next pass. Only the transcript's part of the page reads `linesHydration`.
+    func hydrateTail() {
+        guard scratch.showsTail else { return }
+        linesHydration.round &+= 1
+    }
+
+    /// The rest of the chat even if its first rows never report being drawn (the page went to the background first).
+    func hydrateTailLater() {
+        let scratch = scratch, hydration = linesHydration
+        Task { @MainActor in
+            try? await Task.sleep(for: ChatTailFirst.fallbackDelay)
+            if scratch.showsTail { hydration.round &+= 1 }
+        }
     }
 
     /// This chat's mode changes (`loadModeChanges`); frozen (the user reading back), only those up to `until`, the time
@@ -1162,7 +1201,8 @@ struct ChatView: View {
 
     /// The Model Not Connected card for the line, when it is the turn's error: the last line, an answer or an API error.
     func turnErrorCard(_ line: ChatLine, lastLineID: String?, raw: String?, status: Int? = nil) -> ReadinessCard? {
-        guard let fix = turnFix(raw: raw, status: status), lastLineID == line.id else { return nil }
+        // The last line first: the fix reads the whole text (a memo keyed by all of it) for every reply drawn.
+        guard lastLineID == line.id, let fix = turnFix(raw: raw, status: status) else { return nil }
         let retry = fix.action == "retry" && !self.status.isActive && session?.canSend == true
         let canDrop = fix.action == "pick_model" && model.keepsConversationModelPick(key.group) && session?.modelPick != nil
         let followsDefault = AssistantModelChoice.followsDefault(isMain: key == model.assistantMain,

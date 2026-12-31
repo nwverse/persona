@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -205,11 +206,7 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 			s.logf("task %s: hand over to the main conversation: origin: %v", t.ID, err)
 			return false
 		}
-		s.todos.mu.Lock() // the stored row moved; memory follows (setTodoRow leaves the origin alone for every other writer)
-		if m := s.todos.todos[t.ID]; m != nil {
-			m.Origin = to
-		}
-		s.todos.unlockMutated(t.ID)
+		s.todos.setOrigin(t.ID, to) // the stored row moved; memory follows
 		s.todosChanged(ctx)
 		moved = true
 	}
@@ -220,7 +217,7 @@ func (s *Service) handOverTask(ctx context.Context, t Todo, from, to string, at 
 				return false // a leader's, or moved meanwhile
 			}
 			v.Supervisor = to
-			pending = v.state(t) == reviewPending
+			pending = v.StateOf(t) == todobook.ReviewPending
 			return true
 		})
 		switch {

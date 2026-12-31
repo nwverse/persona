@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // hubEnd wires n.peer to a fake hub that records transcript and live-text events.
@@ -147,8 +146,8 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
@@ -159,7 +158,7 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	n.claudeTiming = claude.DefaultPaneTiming()
 	n.claudeTiming.Window = 0
 	n.initFileEngines()
-	t.Cleanup(n.listPush.drain)
+	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.cursor.hooksWait.Wait)
 	t.Cleanup(n.starts.close)
@@ -169,14 +168,6 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 		n.stopHostedAssistants()
 	})
 	return n, home
-}
-
-// Close admission under the scheduler lock before waiting, including for late runtime callbacks.
-func (b *listPush) drain() {
-	b.mu.Lock()
-	b.stopped = true
-	b.mu.Unlock()
-	b.wg.Wait()
 }
 
 // Stop active, spare and retired conversations through their runners. A fake PID may belong to the test itself.
@@ -367,10 +358,10 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.files) != maxFiles {
-		t.Fatalf("%d parsed transcripts kept, want %d", len(n.files), maxFiles)
+	if n.localTranscripts.Files().Count() != maxFiles {
+		t.Fatalf("%d parsed transcripts kept, want %d", n.localTranscripts.Files().Count(), maxFiles)
 	}
-	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(total-1)] == nil || n.files[id(2)] != nil {
+	if n.localTranscripts.Files().Get(id(0)) == nil || n.localTranscripts.Files().Get(id(1)) == nil || n.localTranscripts.Files().Get(id(total-1)) == nil || n.localTranscripts.Files().Get(id(2)) != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
 	}
 }

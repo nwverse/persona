@@ -70,7 +70,7 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
+import { HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 import { useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
@@ -88,6 +88,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { RootOverlay } from "../shell/root-overlays";
 const AssistantPlanCard = lazyPage(() => import("./AssistantPlanCard").then((m) => m.PlanCardView));
 const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanHandoffs));
+const AgentHandoff = lazyPage(() => import("./HandoffGroup").then((m) => m.HandoffCard));
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
 import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
@@ -103,11 +104,11 @@ import { useCloseOnBack } from "../../lib/back-close";
 import { rowLoading } from "../../ui/row-loading";
 import { NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { projectConversationTaskTray } from "./conversation-task-tray-placements";
-import { deferredTodo } from "../../lib/conversation-subtask-status";
+import { conversationCanWaitTodos } from "../../lib/conversation-subtask-status";
 
 /** A card chunk that cannot load gets its own Retry instead of reaching the route's PageBoundary. The stateful card
  *  wrappers stay outside this boundary, so retrying keeps their local choices. */
-export class AssistantCardBoundary extends Component<{ kind: "plan" | "today"; id?: string; children: ReactNode }, { error: unknown }> {
+export class AssistantCardBoundary extends Component<{ kind: "plan" | "today" | "handoff"; id?: string; children: ReactNode }, { error: unknown }> {
   state = { error: null as unknown };
   failures = 0;
   static getDerivedStateFromError(error: unknown) { return { error }; }
@@ -128,14 +129,15 @@ export class AssistantCardBoundary extends Component<{ kind: "plan" | "today"; i
 // ── what a task is now ──
 
 export function useTaskLookup() {
+  const deferred = useFeed((s) => s.later);
   const sessions = useStore((s) => s.sessions);
   const sessionSummaries = useStore((s) => s.sessionSummaries);
   const agentSummaries = useStore((s) => s.agentSummaries);
   const taskRows = useStore((s) => s.taskRows);
   const interactions = useStore((s) => s.interactions);
   const answered = useStore((s) => s.answered);
-  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, agentSummaries, taskRows }), interactions, answered),
-    [sessions, sessionSummaries, agentSummaries, taskRows, interactions, answered]);
+  return useMemo(() => answeredLookup(taskSessionLookup({ sessions, sessionSummaries, agentSummaries, taskRows }), interactions, answered, deferred),
+    [sessions, sessionSummaries, agentSummaries, taskRows, interactions, answered, deferred]);
 }
 
 // The cards in the conversation do not take the whole session list, the pending cards or the machines: their store
@@ -144,8 +146,8 @@ export function useTaskLookup() {
 // shallow compare skips the render. A push about its own agent, card or machine still draws it again.
 
 /** What a task is now, from the store: its status and its lead agent. */
-function taskNowIn(s: State, todo: Todo, plans: Record<string, TaskPlan>): TaskNow {
-  const lookup = answeredLookup(taskSessionLookup(s), s.interactions, s.answered);
+function taskNowIn(s: State, todo: Todo, plans: Record<string, TaskPlan>, deferred: Record<string, boolean>): TaskNow {
+  const lookup = answeredLookup(taskSessionLookup(s), s.interactions, s.answered, deferred);
   let status = statusOf(todo, lookup, plans);
   if (status === "not_started" && !todo.done_at) {
     const rolled = activeSubtaskStatus(todo.id, s.todos, lookup);
@@ -160,7 +162,8 @@ export type TaskNow = { status: TodoStatus; lead?: Session; wait?: WaitReason; a
 /** A task's status and lead agent (undefined without the task). */
 export function useTaskNow(todo: Todo | undefined): TaskNow | undefined {
   const plans = useFeed((s) => s.plans);
-  return useStore((s) => (todo ? taskNowIn(s, todo, plans) : undefined));
+  const deferred = useFeed((s) => s.later);
+  return useStore((s) => (todo ? taskNowIn(s, todo, plans, deferred) : undefined));
 }
 
 export function useTodo(id: string | undefined, manager?: string): Todo | undefined {
@@ -491,7 +494,9 @@ function SummaryLine({ conversation, card }: { conversation: string; card: Assis
 /** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
  *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
 function NewAgentHandoff({ sid, mid, title, todo }: { sid: string; mid?: string; title: string; todo?: string }) {
-  return <HandoffCard handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />;
+  return <AssistantCardBoundary kind="handoff" id={sid}><Suspense fallback={rowLoading}>
+    <AgentHandoff handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />
+  </Suspense></AssistantCardBoundary>;
 }
 
 /** A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
@@ -797,10 +802,10 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
     items.reduce((n, item) => n + (item.kind === "task" ? (item.countsOpen ? 1 : 0) : 1), 0);
   const parkedCount = useMemo(() => new Set(parkedTaskRoots(entries.parked, todos).values()).size, [entries.parked, todos]);
   // Open owner decisions held for the briefing (Can wait): listed low-emphasis, counted separately and never in Needs you (U8).
-  const canWaitCount = todos.filter((td) =>
-    (directWaiting || td.origin === conversation || td.supervision?.supervisor === conversation) &&
-    deferredTodo(td, conversation, deferred),
-  ).length;
+  // Uses the tray's manager scope and effective conversation membership, excluding steps an open parent carries.
+  const canWaitCount = useMemo(() => conversationCanWaitTodos({
+    conversation, main, manager, todos, deferred, cards: metadata, feed, plans,
+  }).length, [conversation, main, manager, todos, deferred, metadata, feed, plans]);
   // the Inbox items handed to this conversation that still want a write-back (#24989): the same list the Wrap up
   // chips drew over the composer, now the Wrap up entry's own, so the capsule row is the one row of entries
   const scope = useScope("installed");

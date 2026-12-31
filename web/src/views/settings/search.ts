@@ -376,7 +376,9 @@ function buildSharedIndex(): SearchGroup[] {
   { tab: "persona", group: t("settings-repositories.mirror_defaults_interval"), hint: t("settings-repositories.mirror_defaults_interval_hint"), anchor: "repository-mirror-defaults" },
   // Each skill row carries its pin state as a pill: manually pinned, or the default folded state (#28673).
   { tab: "persona", group: t("settings-skills.title"), hint: words(t("settings-v2.cap_manual_pinned"), t("settings-v2.cap_default_folded")), anchor: "skills" },
-  { tab: "persona", group: path(t("settings-v2.cat_skills"), t("settings-v2.cli_write_boundary_title")), hint: t("settings-v2.cli_write_boundary_title"), anchor: "cli-write-boundary" },
+  // Write-boundary row inside Active CLI Capabilities only mounts when the hub reports cliCaps.write_boundary;
+  // point to the always-rendered #cli-skills card that hosts it.
+  { tab: "persona", group: path(t("settings-v2.cat_skills"), t("settings-v2.cli_write_boundary_title")), hint: t("settings-v2.cli_write_boundary_title"), anchor: "cli-skills" },
   { tab: "persona", group: t("settings-assistantsettings.machine"), hint: t("settings-assistantsettings.runs_on_title"), anchor: "runs-on-machine" },
   { tab: "persona", group: t("settings-assistantsettings.migration_entry"), hint: t("settings-assistantsettings.migration_entry_hint"), anchor: "runs-on" },
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
@@ -443,13 +445,13 @@ function buildSharedIndex(): SearchGroup[] {
   { tab: "notifications", group: t("settings-manualread.group"), hint: words(t("settings-manualread.label"), t("settings-manualread.hint")), anchor: "read-group" },
   // Shortcuts: each command by its name (evaluated dynamically via commandLabel / t so language switches refresh)
   { tab: "shortcuts", group: t("settings-shortcutsettings.enable_all"), anchor: "shortcuts-all" },
+  { tab: "shortcuts", group: t("settings-shortcutsettings.escape"), hint: words("Escape", t("settings-shortcutsettings.escape_hint")), anchor: "shortcuts-escape" },
   ...STRUCTURAL_SHORTCUTS.map((s): SearchGroup => ({ tab: "shortcuts", group: commandLabel(s.id), anchor: `shortcut-${s.id}` })),
   { tab: "shortcuts", group: t("settings-shortcutsettings.terminal_title"), anchor: "shortcuts-terminal" },
   ...STRUCTURAL_LOCAL_SHORTCUTS.map((s): SearchGroup => ({ tab: "shortcuts", group: t(`lib-shortcuts.local_${s.id.replaceAll("-", "_")}`), anchor: `shortcut-${s.id}` })),
   // Labs: each module's settings by their names and choices (Labs.tsx; the form marks a field's row
   // configuration-<document>-<field>)
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
-  { tab: "labs", group: path(t("settings-labs.health_workspace_area"), t("settings-labs.health_main_chat_title")), hint: t("settings-labs.health_main_chat_hint"), anchor: "health-main-chat-lab" },
   { tab: "labs", group: path(t("tasks-core.title"), t("settings-labs.task_tabs_title")), hint: t("settings-labs.task_tabs_hint"), anchor: "task-detail-tabs-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
   { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },

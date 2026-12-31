@@ -45,6 +45,7 @@ func webSidebarAgentsReleasedOrder() []assistantwire.UIPlacementID {
 		"core/navigation.sidebar-agents-mark-all-seen",
 		"core/navigation.sidebar-agents-archives",
 		"core/navigation.sidebar-agents-snoozed",
+		"core/navigation.sidebar-agents-hidden",
 	}
 }
 
@@ -110,6 +111,7 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/navigation.conversation-row-secondary-hints", pinned),
 				hostedEntry("core/navigation.conversation-row-direction-badge", hidden, "web", "android", "harmony", "ios", "macos"),
 				webEntry("core/navigation.conversation-create-direction", hidden),
+				webEntry("core/navigation.conversation-direction-todo-tree", hidden),
 			},
 		},
 		{
@@ -183,6 +185,7 @@ func navigationRegionDecls() []regionDecl {
 				webEntry("core/navigation.sidebar-agents-archives", hidden).webPreAdoptionMount(pinned),
 				webEntry("core/navigation.sidebar-agents-mark-all-seen", hidden).webPreAdoptionMount(pinned),
 				webEntry("core/navigation.sidebar-agents-snoozed", hidden),
+				webEntry("core/navigation.sidebar-agents-hidden", hidden),
 			},
 		},
 		{

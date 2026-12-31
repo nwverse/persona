@@ -8,6 +8,7 @@ import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
+import { useFirstScreenStall } from "./lib/use-first-screen-stall";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { SplitDropZones } from "./views/after-paint";
@@ -63,6 +64,7 @@ import { CloseSpaceHost } from "./views/shell/overlays/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
 import { stagedNewAgentRouteNode } from "./pages/staged-new-agent/StagedNewAgentEntry";
+import { annualReviewRouteNode } from "./pages/annual-review/AnnualReviewEntry";
 import { selectWorkspace } from "./lib/workspace-selection";
 import { locateInSidebar, onSidebarLocate, setWorkspaceTree, sidebarLocateTarget } from "./lib/sidebar-api";
 import type { WorkspaceTarget } from "./lib/workspace-target";
@@ -70,7 +72,8 @@ import { ForwardHost } from "./views/shell/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent-open";
 import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette-state";
-import { revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { getLayout, revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { handleDesktopCloseRequest, registerDesktopCloseHandler } from "./lib/desktop-close";
 import { useShellChromeMode } from "./lib/mac-chrome";
 import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
@@ -500,6 +503,9 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   // Cold start: a full-UUID link settles "exact" below and would mount the writer chat
   // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
   if (!row && !s.loaded && healthModuleOff()) return go("");
+  // a bot's chat is a page of its own, also where the hub folds it under the bot's Home Chat (#50239): a closed one and a
+  // former Home Chat keep their question and what was typed there, and a new Home Chat may be folded for a moment
+  if (row?.bot && row.folded_under) return exact();
   // a Persona conversation's side chat (lib/side-chat.ts): the conversation it was asked from, the side in its Side
   // sessions panel (landed at a message link's message), as an Agent's side session opens (sideTarget)
   const asideParent = row && isAside(row) && !route.standalone ? row.folded_under || row.origin_ref : undefined;
@@ -563,6 +569,22 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // the conversation on the page: a session's (`/s/…`), or the pane a tab (`/t/…`) opens on
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);
+  const routeKey = href(route);
+  const [committedRoute, setCommittedRoute] = useState<string | null>(null);
+  const [failedRoute, setFailedRoute] = useState<string | null>(null);
+  const routeReady = committedRoute === routeKey;
+  const routeError = failedRoute === routeKey;
+  const markRouteReady = useCallback((key: string) => {
+    setCommittedRoute(key);
+    // A successful commit clears an earlier failure for this route; otherwise coming back to it would keep the
+    // watchdog disabled forever.
+    setFailedRoute((prev) => (prev === key ? null : prev));
+  }, []);
+  const markRouteError = useCallback(() => setFailedRoute(routeKey), [routeKey]);
+  useEffect(() => {
+    // The failure belongs to one visit: dropping a stale key when the address changes lets a later visit start fair.
+    setFailedRoute((prev) => (prev === routeKey ? prev : null));
+  }, [routeKey]);
   const tabLinkPath = target?.to ?? "";
   const linkAt = route.name === "session" || route.name === "tab" ? route.at : undefined;
   const linkParent = target?.parent;
@@ -832,6 +854,12 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const reportWorkPane = useCallback((available?: { mid: string; sid: string }) => { workPane.current = available; }, []);
   const workPaneAvailable = (at: { mid: string; sid: string }) => workPane.current?.mid === at.mid && workPane.current?.sid === at.sid;
   const offline = useHubUnreachable();
+  const firstScreenStall = useFirstScreenStall({
+    enabled: !offline && !routeError,
+    routeKey,
+    routeReady,
+    criticalDataReady: loaded,
+  });
   const personaMain = useStore((s) => s.assistant?.main ?? "");
   const personaShown = route.name === "persona" ? (route.sid || personaMain) : "";
   const shownListed = useStore((s) => routeSessionStatus(s, pane ?? (route.name === "persona" ? { mid: route.mid, sid: route.sid, persona: true, manager: route.manager } : {})));
@@ -844,6 +872,21 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     if (locateTarget) locateInSidebar(locateTarget);
   });
   useEffect(() => window.personaDesktop?.onLocateInSidebar?.(() => locateFromMenu()), []);
+  const fallbackClosePanel = useEffectEvent(() => {
+    if (getPanel() && !(getLayout().maximized && !narrow)) {
+      closePanel();
+      return true;
+    }
+    return false;
+  });
+  useEffect(() => {
+    const offFallback = registerDesktopCloseHandler(() => fallbackClosePanel(), 5);
+    const offDesktop = window.personaDesktop?.onCloseRequest?.(handleDesktopCloseRequest);
+    return () => {
+      offDesktop?.();
+      offFallback();
+    };
+  }, []);
 
   // Mod+Shift+M opens or exits Split Stage without colliding with reserved browser shortcuts.
   useEffect(() => {
@@ -900,7 +943,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   }, [extensionPicked, switchedExtension]);
   const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
-    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
+    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" || route.name === "annual-review" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
       : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" ? t("app.title_machines") : route.name === "machine" ? titleMachine || t("app.title_machines") : route.name === "space" ? onMachineTitle(homeSpace ? t("lib-terminals.my_terminals") : route.space, titleMachine) : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-new" ? t("sidebar.new_agent") : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "split" ? t("app.title_split") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "ext-terminal" ? route.target : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "review-center" ? t("app.title_reviews") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
   // The in-app Back / Forward tooltips name the page each entry goes to: the sidebar's name for the main chat and a
@@ -1010,6 +1053,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       break;
     case "agent-new":
       main = stagedNewAgentRouteNode({ onToggleSidebar: toggle, preset, presetRev: stagedRev, onClose: closeNewAgent });
+      break;
+    case "annual-review":
+      main = annualReviewRouteNode({ year: route.year, onToggleSidebar: toggle });
       break;
     case "agent-archives":
       main = <AgentArchives onToggleSidebar={toggle} />;
@@ -1177,8 +1223,8 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             <ConnectionPill />
           </div>
         </Collapse>
-        <div className="relative min-h-0 flex-1">
-          <PageBoundary page={href(route)}><Suspense fallback={<PageLoading />}><PerAssistant route={route}>{main}</PerAssistant></Suspense></PageBoundary>
+        <div className="relative flex min-h-0 flex-1 flex-col">
+          <PageBoundary page={routeKey} onError={markRouteError} stalledPhase={firstScreenStall}><Suspense fallback={<PageLoading />}><PerAssistant route={route} commitRouteKey={routeKey} onRouteCommit={markRouteReady}>{main}</PerAssistant></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}

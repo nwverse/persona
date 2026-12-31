@@ -70,6 +70,7 @@ type codexRegistry struct {
 	rolloutSnaps       map[string]*rolloutSnapshot      // home → last rolloutSnapshot registered into threads
 	archiveWatch       *codexask.ArchiveWatch
 	archivedQuestions  []proto.CodexSessionID
+	archivedThrough    map[proto.CodexSessionID]time.Time
 	desktopAsks        map[string]codexSource
 	unknownDesktopAsks map[string]bool
 	remotes            map[string]*codexRemote
@@ -508,7 +509,7 @@ func (n *Node) discoverCodex() {
 				if thread := rolloutThreadID(home, path); thread != "" {
 					if n.herdrSessionBlocked(p.herdrSession) {
 						id := n.codexPublicID(home, thread)
-						if !n.isAssistantSession(id) && !n.keptSessions()[id] {
+						if !n.isAssistantSession(id) && !n.listPolicy.KeepHas(id) {
 							n.noteHerdrSessionID(id, p.herdrSession)
 							continue
 						}
@@ -905,6 +906,10 @@ func (p *codexRound) keepLiveRow(row proto.Session) {
 	if p == nil || p.unavailable[row.SessionID] {
 		return
 	}
+	// A pane's app-server overlay belongs to the current connection only.
+	if caps := row.Capabilities; caps != nil && caps.QueueSendNow != nil && *caps.QueueSendNow {
+		row.Queued = nil
+	}
 	p.liveRows[row.SessionID] = row
 }
 
@@ -1147,7 +1152,7 @@ func (p *codexRound) appState(home string) *codexAppState {
 
 func (p *rolloutRound) appThreads(home string) map[string]codexAppThread {
 	if p.refreshingRollouts(home) {
-		return cachedCodexAppThreads(home)
+		return cachedCodexApp(home).byID
 	}
 	return codexAppThreads(home)
 }
@@ -1228,17 +1233,19 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 	seq := n.codices.listSeq
 	n.codices.mu.Unlock()
 	cfg := n.codexInventory()
+	cdx.questionArchives = n.codices.archiveWatch.Begin(time.Now(), n.pendingIxSessions.Load())
 	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
 		if n.codexDirBlockedIn(home, pass.files()) {
 			continue
 		}
-		if ok, _, failure := n.codexListHomeStatus(home, deadline, cdx.rolloutFacts()); !ok {
+		if ok, absent, failure := n.codexListHomeStatus(home, deadline, cdx.rolloutFacts()); !ok {
 			cdx.rolloutFacts().markHomeUnavailable(home, failure)
+		} else if !absent && cdx.questionArchives.Watching() && !cdx.rolloutFacts().refreshingRollouts(home) {
+			cdx.questionArchives.Database(seen, cachedCodexApp(home).questionArchives.Current(home == cfg.LegacyHome))
 		}
 	}
 	n.codices.mu.Lock()
-	cdx.questionArchives = n.codices.archiveWatch.Begin(time.Now())
 	previous := n.codices.lastRows
 	sources := make(map[string]codexSource, len(n.codices.threads))
 	writers := n.codices.writers
@@ -1278,7 +1285,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			// (#26964): an archived thread does not come back from the last listing, and one with no rollout yet,
 			// which needs nothing from disk, is listed from its owner (unavailableCodexRow) even with no last row.
 			if t.archived {
-				cdx.questionArchives.Confirm(id)
+				cdx.questionArchives.Confirm(id, t.archivedAt)
 				return
 			}
 			if !ok && src.path == "" && !n.isAssistantSessionIn(id, pass) && !n.ownedAssistantSource(src.thread) {
@@ -1286,7 +1293,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			}
 		}
 		if ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
-			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
+			(!n.listPolicy.Filtered(n.home, "codex", src.path) || n.listPolicy.KeepHas(id)) {
 			seen[id] = true
 			if last.Status == proto.StatusOffline && cdx.coverage.Carries(src.home, cdx.rollouts.unavailableHomes[src.home]) {
 				out = append(out, last) // nothing runs in the home: its last row still holds
@@ -1367,7 +1374,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		// count its work; unrelated assistant-directory threads stay hidden (#29846).
 		allowAssistantChild := origin.Sub() && (n.assistantCodexParent(src.home, origin.Parent(), pass) ||
 			origin.Root() != "" && origin.Root() != origin.Parent() && n.assistantCodexParent(src.home, origin.Root(), pass))
-		if n.agentFiltered("codex", src.path) && !n.keptSessions()[id] { // another platform's runs (agentfilters.go)
+		if n.listPolicy.Filtered(n.home, "codex", src.path) && !n.listPolicy.KeepHas(id) { // another platform's runs (agentfilters.go)
 			continue
 		}
 		s := proto.Session{SessionID: id, Agent: "codex", SourceKind: "codex_history", SourceThreadID: src.thread, Status: proto.StatusOffline,
@@ -1387,7 +1394,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			}
 			if err == nil {
 				m = n.meta(readPath, st)
-				if !n.codexAgentEligible(id, src.path, m.cwd, n.keptSessions(), allowAssistantChild) {
+				if !n.codexAgentEligible(id, src.path, m.cwd, n.listPolicy.KeepSnapshot(), allowAssistantChild) {
 					continue
 				}
 				s.Cwd, s.Model, s.LastText, s.UpdatedAt, s.Rev = m.cwd, m.model, snippet(m.lastText), lastUsed(m, st), st.Size()
@@ -1420,7 +1427,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			}
 		} else if t, ok := codexAppThreadOfIn(src, cdx.rolloutFacts()); ok {
 			// A Codex App chat whose rollout is gone: its row in the App's database (codex_appdb.go).
-			if !n.codexAgentEligible(id, src.path, t.Cwd, n.keptSessions(), allowAssistantChild) {
+			if !n.codexAgentEligible(id, src.path, t.Cwd, n.listPolicy.KeepSnapshot(), allowAssistantChild) {
 				continue
 			}
 			s.Cwd, s.Title, s.UpdatedAt, s.Rev = t.Cwd, t.Title, t.updated(), t.UpdatedAtMs
@@ -1503,8 +1510,8 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 			n.codexSpeedRow(&s)
 			n.codexRewindRow(id, &s)
 			if s.Suggestion == "" && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) && t.failure == "" && !t.interrupted && t.parent == "" {
-				s.Suggestion = n.suggests.Text(id)
-				if s.Suggestion == "" && n.suggests.Pending(id) {
+				s.Suggestion = n.listPolicy.Suggestions().Text(id)
+				if s.Suggestion == "" && n.listPolicy.Suggestions().Pending(id) {
 					s.SetNativeSuggestionPending(true)
 				}
 			}
@@ -1710,6 +1717,13 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *listRound) []proto.Se
 		if !cdx.rowUnavailable(id) {
 			saved[id] = out[i]
 		}
+		// Keep only native observations in lastRows. Read the current owner's
+		// projection even on passes which could not access the home.
+		if out[i].SourceKind == "codex_app_server" {
+			if owner, t, err := n.codexOwner(id); err == nil && owner.spec.ID == out[i].SourceInstanceID {
+				owner.projectQueue(&out[i], t)
+			}
+		}
 	}
 	n.codices.publishQuestionSources(seq, cdx, saved, desktopAsks)
 	return out
@@ -1734,6 +1748,6 @@ func (r *codexRegistry) publishQuestionSources(seq uint64, pass *codexRound, row
 			return pass.rolloutFacts().homeUnavailable(h) || pass.rolloutFacts().refreshingRollouts(h)
 		})
 	}
-	r.archivedQuestions = pass.questionArchives.Confirmed()
+	r.archivedQuestions, r.archivedThrough = pass.questionArchives.Confirmed()
 	r.lastRows, r.desktopAsks, r.unknownDesktopAsks, r.savedSeq = rows, sources, unknown, seq
 }

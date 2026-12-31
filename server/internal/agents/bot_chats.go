@@ -64,6 +64,9 @@ func (s *Service) botOf(id string) (*BotSource, error) {
 	if !ok || key != BotSessionKey {
 		return nil, botChatFail(http.StatusNotFound, BotChatUnsupported, "the session has no chats of its own")
 	}
+	if err := bot.refused(); err != nil {
+		return nil, err
+	}
 	if row, known := bot.row(); !known || !row.Bot.ChatsAvailable {
 		return nil, botChatFail(http.StatusNotFound, BotChatUnsupported, "the bot's chats cannot be read now")
 	}
@@ -78,10 +81,11 @@ func (s *Service) BotChats(ctx context.Context, id string, mayStart bool) (*prot
 	}
 	ctx, cancel := context.WithTimeout(ctx, botChatsTimeout)
 	defer cancel()
-	chats, err := bot.chats(ctx)
+	chats, err := bot.chats(ctx, "")
 	if err != nil {
 		return nil, err
 	}
+	chats.Chats = slices.DeleteFunc(chats.Chats, func(c proto.OrcaBotChat) bool { return bot.keepsOut(c.SessionID) })
 	shown := chats.Chats[:min(len(chats.Chats), proto.SessionBotChatsMax)]
 	out := &proto.SessionBotChats{MachineID: wireids.MachineID(bot.reg.MachineID), BotID: proto.OrcaRef(bot.reg.BotID),
 		CanCreate: chats.CanCreate && mayStart, Chats: make([]proto.SessionBotChat, 0, len(shown))}
@@ -122,6 +126,9 @@ func (s *Service) StartBotChat(ctx context.Context, id string, req proto.Session
 	if req.MachineID == "" || req.BotID == "" {
 		return nil, fail(http.StatusBadRequest, "agents: machineId and botId are required")
 	}
+	if src, _, err := s.source(id); err == nil && refusedSource(src) != nil {
+		return nil, errBotBlocked // whatever an earlier try led to
+	}
 	return s.starts.start(ctx, botChatTarget{row: id, machine: req.MachineID, bot: req.BotID}, proto.ClientOpID(clientID), func() (*BotSource, error) {
 		bot, err := s.botOf(id)
 		if err != nil {
@@ -156,9 +163,10 @@ func (t botChatTarget) receipt(chat proto.OrcaRef, session wireids.SessionID) (*
 	return &proto.SessionBotChatReceipt{MachineID: t.machine, BotID: t.bot, ChatID: chat, SessionID: session}, nil
 }
 
-func (s *BotSource) chats(ctx context.Context) (*proto.OrcaBotChats, error) {
+// chats are the bot's chats, for the list or for start, the request that starts another ("": none).
+func (s *BotSource) chats(ctx context.Context, start proto.ClientOpID) (*proto.OrcaBotChats, error) {
 	var out proto.OrcaBotChats
-	if err := s.chatCall(ctx, "agentbot.chats", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(s.reg.BotID)}, &out); err != nil {
+	if err := s.chatCall(ctx, "agentbot.chats", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(s.reg.BotID), OperationID: start}, &out); err != nil {
 		return nil, botChatCallError(err)
 	}
 	return &out, nil
@@ -190,6 +198,8 @@ func botChatCallError(err error) error {
 		code = re.Code
 	}
 	switch code {
+	case proto.CodeBotBlocked:
+		return errBotBlocked
 	case "not_found", "unsupported":
 		return botChatFail(http.StatusNotFound, BotChatUnsupported, "the bot's computer does not have it")
 	case "invalid":
@@ -209,7 +219,7 @@ var errBotChatUndecided = botChatFail(http.StatusBadGateway, BotChatUnavailable,
 // the connection gone) that is not known.
 func madeNothing(err error) bool {
 	var re *rpc.Error
-	return errors.As(err, &re) && slices.Contains([]string{"not_found", "unsupported", "invalid", "refused", "unavailable"}, re.Code)
+	return errors.As(err, &re) && slices.Contains([]string{"not_found", "unsupported", "invalid", "refused", "unavailable", proto.CodeBotBlocked}, re.Code)
 }
 
 // botChatStart is one new chat asked for: by which request, of which bot, and the chat and session it led to once that
@@ -273,12 +283,12 @@ func (b *botChatStartBook) start(ctx context.Context, target botChatTarget, clie
 	if flight.target != target {
 		return nil, botChatFail(http.StatusConflict, BotChatConflict, "clientId was already used for another bot")
 	}
-	ctx, cancel := context.WithTimeout(ctx, botChatAnswer)
+	waits, cancel := context.WithTimeout(ctx, botChatAnswer) // not ctx again: the start reads that one meanwhile (#50659)
 	defer cancel()
 	select {
 	case <-flight.done:
 		return flight.receipt, flight.err
-	case <-ctx.Done():
+	case <-waits.Done():
 		return nil, botChatFail(http.StatusBadGateway, BotChatUnavailable, "the new chat is not there yet; try again with the same clientId")
 	}
 }
@@ -297,12 +307,14 @@ func (b *botChatStartBook) run(ctx context.Context, target botChatTarget, client
 	}
 	bot, err := reach()
 	switch {
+	case errors.Is(err, errBotBlocked):
+		return nil, err // blocked meanwhile, which says nothing of an earlier try
 	case err != nil && tried:
 		return nil, errBotChatUndecided
 	case err != nil:
 		return nil, err
 	case !tried:
-		chats, err := bot.chats(ctx)
+		chats, err := bot.chats(ctx, clientID)
 		if err != nil {
 			return nil, err
 		}
@@ -324,6 +336,8 @@ func (b *botChatStartBook) run(ctx context.Context, target botChatTarget, client
 		Known: append(slices.Clone(row.Known), b.madeFor(target, clientID)...), Retry: tried}, &opened)
 	if err != nil {
 		switch nothing := madeNothing(err); {
+		case nothing && tried && botChatCallError(err) == errBotBlocked:
+			return nil, errBotBlocked
 		case nothing && tried: // now; of the try before that says nothing
 			return nil, errBotChatUndecided
 		case nothing:

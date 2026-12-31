@@ -57,7 +57,8 @@ func (s *Service) startBotRun(ctx context.Context, rt resolvedTarget, t botTarge
 		if owner {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", text)
 		}
-		run.MachineID, run.SessionID, run.TargetKind, run.Probe = s.turnResumeComponent().AdoptFeishuStart(sess.MachineID, sess.SessionID, messageID, text, targetPersona, owner)
+		run.MachineID, run.SessionID, run.Probe, _ = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, messageID, text, owner)
+		run.TargetKind = targetPersona
 		if t.Task {
 			run.MsgIDs, run.Probe = []string{taskapp.ConversationMessageID(sess)}, ""
 		}
@@ -122,18 +123,6 @@ func (s *Service) decidingTopicRun(ctx context.Context, machine, session, messag
 		return channel.Run{}, false
 	}
 	return s.channels().DecidingTopic(ctx, machine, session, message)
-}
-
-// todoOfThread is the todo th is bound to (open or done), from memory (the todos are loaded).
-func (s *Service) todoOfThread(th TodoThread) (Todo, bool) {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.Thread != nil && sameThread(*t.Thread, th) {
-			return copyTodoLocked(t), true
-		}
-	}
-	return Todo{}, false
 }
 
 // ThreadRouteCandidates reads the best available agent and opening conversation of an open to-do.

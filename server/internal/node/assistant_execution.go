@@ -22,8 +22,8 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 		return out
 	}
 	n.mu.Lock()
-	status, recovery := n.processes.Status(id), n.recoveryReg().Lookup(id)
-	recovering := recovery != nil && recovery.running
+	status := n.processes.Status(id)
+	_, recovering := n.recoveries().Sending(id)
 	n.mu.Unlock()
 	if status.Alive {
 		out.Source, out.Harness = "native", status.Agent
@@ -52,7 +52,7 @@ func (n *Node) assistantExecution(ctx context.Context, id string) proto.Assistan
 				out.State = proto.ExecutionOffline
 			}
 		} else {
-			if n.state.isLoading() {
+			if n.state.IsLoading() {
 				return out
 			}
 			out.State, out.Source, out.StopCause = proto.ExecutionStopped, "native", n.stopCause(id)

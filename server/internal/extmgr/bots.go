@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
+	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/botlink"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -207,6 +208,8 @@ const (
 )
 
 type botHub struct {
+	wakes     botguard.WakeState
+	wakeWait  func(context.Context, time.Duration) bool
 	mu        sync.Mutex
 	loaded    bool
 	loading   bool
@@ -349,7 +352,22 @@ func (h *Manager) loadBotSettings(ctx context.Context) error {
 }
 
 func (h *Manager) saveBotSettingsLocked() error {
-	return h.putBotSettingsLocked(func(ctx context.Context) error { return h.store.PutSetting(ctx, botSettingsKey, h.bots.set) })
+	return h.putBotSettingsLocked(func(ctx context.Context) error {
+		if err := h.store.PutSetting(ctx, botSettingsKey, h.bots.set); err != nil {
+			return err
+		}
+		if owner := h.bots.owner; owner.Owner == capabilitywire.OwnerExtension && h.extensions != nil {
+			id := string(owner.Extension)
+			if hp := h.extensions.runtimeAt(id); hp != nil && hp.proc != nil {
+				if run := hp.proc.Run(); run != "" {
+					if err := botguard.Publish(ctx, h.store, botSettingsKey, botport.ChannelHold(channel.Feishu, owner.Generation), hp.started.Record, run); err != nil {
+						h.logf("bots: update policy: %v", err)
+					}
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (h *Manager) putBotSettingsLocked(put func(context.Context) error) error {
@@ -439,7 +457,7 @@ func (h *Manager) publishTargetLocked() {
 // botTargetLocked is the target that the settings, the saved owner, the role and the credentials give; b.mu is held.
 func (h *Manager) botTargetLocked() botlink.Target {
 	b := &h.bots
-	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() || b.owner.Owner == capabilitywire.OwnerExtension {
+	if !b.loaded || !b.set.Enabled || b.base == nil || b.base.Err() != nil || h.isMember() || b.owner.Owner != capabilitywire.OwnerBuiltin {
 		return botlink.TargetOf(nil, false)
 	}
 	appID, secret, domain, _, err := h.botCredentialsLocked()
@@ -459,10 +477,14 @@ func (h *Manager) botTargetLocked() botlink.Target {
 		}
 		return botlink.TargetOf(nil, false)
 	}
+	return botlink.TargetOf(h.botClientLocked(appID, secret, domain), true)
+}
+
+func (h *Manager) botClientLocked(appID, secret, domain string) botport.Client {
 	if provider, ok := h.botTokenProviderLocked(); ok {
-		return botlink.TargetOf(botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil), true)
+		return botport.NewWithTokens(appID, h.botTokenSource(provider, appID, domain), domain, nil)
 	}
-	return botlink.TargetOf(botport.New(appID, secret, domain), true)
+	return botport.New(appID, secret, domain)
 }
 
 // botTarget re-reads the target under bots.mu after the old connection exits.
@@ -568,6 +590,9 @@ func (s FeishuBotSettings) sourceReportDelayMinutes() int {
 func (s FeishuBotSettings) copy() FeishuBotSettings {
 	s.TopicChats = slices.Clone(s.TopicChats)
 	s.AISources = slices.Clone(s.AISources)
+	for i := range s.AISources {
+		s.AISources[i].ReadReplies = botguard.CloneReadReplies(s.AISources[i].ReadReplies)
+	}
 	if s.NudgeAfter != nil {
 		n := *s.NudgeAfter
 		s.NudgeAfter = &n

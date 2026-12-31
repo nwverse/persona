@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,9 +34,7 @@ func TestInferLauncherFromWrapperSettings(t *testing.T) {
 
 	setCache := func(list []proto.Launcher, settings map[string]string) {
 		shellLaunchersOf(t, list...)
-		launcherCache.Lock()
-		launcherCache.settings = settings
-		launcherCache.Unlock()
+		tkSetDiscoverySettings(settings)
 	}
 
 	setCache(
@@ -65,7 +64,7 @@ func TestInferLauncherFromWrapperSettings(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(sessDir, "4242.json"), b, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		n := &Node{home: home, state: &stateFile{}}
+		n := &Node{home: home, state: &record.Store{}}
 		n.claudeDirs = newTestClaudeDirs(n)
 		testSetScan(n, func() map[int]claude.ProcEnv { return map[int]claude.ProcEnv{pid: pe} })
 		return n

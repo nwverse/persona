@@ -6,15 +6,58 @@ import SwiftUI
 import UIKit
 #endif
 
+#if DEBUG
+@MainActor enum ChatFooterDebugHooks {
+    static var onMainFooterBody: ((SessionKey) -> Void)?
+}
+#endif
+
 /// Flat child `struct View` hierarchy for the `ChatView` footer stack.
 /// Separating each footer branch and slot into small concrete `View` structs keeps SwiftUI's Debug stack frames
-/// shallow (`MainPagesStackTests`) without boxing branches in `AnyView`.
-struct ChatFooterStack<SourceReason: View>: View {
+/// shallow (`MainPagesStackTests`) without boxing branches in `AnyView`, while deferring active-footer evaluation
+/// until after read-only/hidden early returns (`backgroundActivity`, `viewedAgent`, `viewingHistory`, `unlisted`,
+/// `isArchivedAgent`) so those paths never observe active-footer state (P5).
+struct ChatFooterStack<ActiveFooter: View>: View {
     let backgroundActivity: Bool
-    let viewedAgent: Subagent?
-    let viewingHistory: Bool
+    let viewedAgent: () -> Subagent?
+    let viewingHistory: () -> Bool
+    let session: () -> Session?
+    let floatsComposer: Bool
+    let leaveSubagent: () -> Void
+    let returnToCurrentHistory: () -> Void
+    let activeFooter: (Session?) -> ActiveFooter
+
+    var body: some View {
+        if backgroundActivity {
+            EmptyView()
+        } else if let a = viewedAgent() {
+            SubagentFooter(agent: a) { leaveSubagent() }
+                .padding(.horizontal, Theme.Space.m)
+                .padding(.vertical, Theme.Space.s)
+        } else if viewingHistory() {
+            HistoryReadOnlyComposer { returnToCurrentHistory() }
+        } else {
+            let currentSession = session()
+            if currentSession?.unlisted == true {
+                ChatFooterMissingReasonView(
+                    reason: String(localized: "This session is view-only"),
+                    floatsComposer: floatsComposer
+                )
+            } else if currentSession?.isArchivedAgent == true {
+                if let currentSession {
+                    ArchivedAgentNotice(session: currentSession)
+                        .padding(.horizontal, Theme.Space.m)
+                        .padding(.bottom, Theme.Space.s)
+                }
+            } else {
+                activeFooter(currentSession)
+            }
+        }
+    }
+}
+
+struct ChatActiveFooterStack<SourceReason: View>: View {
     let session: Session?
-    let showsArchivedNotice: Bool
     let isRegularWidth: Bool
     let key: SessionKey
     let style: ChatStyle
@@ -39,9 +82,7 @@ struct ChatFooterStack<SourceReason: View>: View {
     let footerPlan: ChatPlan?
     let showsFooterModeBar: Bool
     let canAutoResumeStopped: Bool
-    let storeItemCount: Int
-    let storeLastItemID: String?
-    let pendingRecap: Item?
+    let store: ChatStore
     let missingSessionReason: String?
     let composer: () -> Composer
     @Binding var mentionOpen: Bool
@@ -50,58 +91,35 @@ struct ChatFooterStack<SourceReason: View>: View {
     #if os(iOS)
     let takeoverCoordinator: CodexTakeoverCoordinator
     #endif
-    let leaveSubagent: () -> Void
-    let returnToCurrentHistory: () -> Void
     let findCardSources: () -> Void
     let openNext: (Session) -> Void
     let requestMode: (String) -> Void
     let openTerminal: () -> Void
     let resumeHere: (() -> Void)?
     let adoptSession: (Session) -> Void
-    let dismissRecap: (Item) -> Void
+    let dismissPendingRecap: () -> Void
     @ViewBuilder let sourceReason: (Session, String) -> SourceReason
 
     var body: some View {
-        if backgroundActivity {
-            EmptyView()
-        } else if let a = viewedAgent {
-            SubagentFooter(agent: a) { leaveSubagent() }
-                .padding(.horizontal, Theme.Space.m)
-                .padding(.vertical, Theme.Space.s)
-        } else if viewingHistory {
-            HistoryReadOnlyComposer { returnToCurrentHistory() }
-        } else if session?.unlisted == true {
-            ChatFooterMissingReasonView(
-                reason: String(localized: "This session is view-only"),
-                floatsComposer: floatsComposer
-            )
-        } else if showsArchivedNotice {
-            if let session {
-                ArchivedAgentNotice(session: session)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.bottom, Theme.Space.s)
-            }
-        } else {
-            // No room of its own above: the list's margin at its newest end is the room over its first row (`newestGap`).
-            #if os(iOS)
-            if isRegularWidth {
-                VStack(spacing: 0) {
-                    ChatDuoStatusBarView(
-                        key: key,
-                        style: style,
-                        pane: pane,
-                        status: status,
-                        session: session
-                    )
-                    mainFooterView
-                }
-            } else {
+        // No room of its own above: the list's margin at its newest end is the room over its first row (`newestGap`).
+        #if os(iOS)
+        if isRegularWidth {
+            VStack(spacing: 0) {
+                ChatDuoStatusBarView(
+                    key: key,
+                    style: style,
+                    pane: pane,
+                    status: status,
+                    session: session
+                )
                 mainFooterView
             }
-            #else
+        } else {
             mainFooterView
-            #endif
         }
+        #else
+        mainFooterView
+        #endif
     }
 
     private var mainFooterView: some View {
@@ -130,9 +148,7 @@ struct ChatFooterStack<SourceReason: View>: View {
             footerPlan: footerPlan,
             showsFooterModeBar: showsFooterModeBar,
             canAutoResumeStopped: canAutoResumeStopped,
-            storeItemCount: storeItemCount,
-            storeLastItemID: storeLastItemID,
-            pendingRecap: pendingRecap,
+            store: store,
             missingSessionReason: missingSessionReason,
             composer: composer,
             mentionOpen: $mentionOpen,
@@ -145,7 +161,7 @@ struct ChatFooterStack<SourceReason: View>: View {
             openTerminal: openTerminal,
             resumeHere: resumeHere,
             adoptSession: adoptSession,
-            dismissRecap: dismissRecap,
+            dismissPendingRecap: dismissPendingRecap,
             sourceReason: sourceReason
         )
         #else
@@ -173,9 +189,7 @@ struct ChatFooterStack<SourceReason: View>: View {
             footerPlan: footerPlan,
             showsFooterModeBar: showsFooterModeBar,
             canAutoResumeStopped: canAutoResumeStopped,
-            storeItemCount: storeItemCount,
-            storeLastItemID: storeLastItemID,
-            pendingRecap: pendingRecap,
+            store: store,
             missingSessionReason: missingSessionReason,
             composer: composer,
             mentionOpen: $mentionOpen,
@@ -187,7 +201,7 @@ struct ChatFooterStack<SourceReason: View>: View {
             openTerminal: openTerminal,
             resumeHere: resumeHere,
             adoptSession: adoptSession,
-            dismissRecap: dismissRecap,
+            dismissPendingRecap: dismissPendingRecap,
             sourceReason: sourceReason
         )
         #endif
@@ -241,7 +255,6 @@ private struct ChatFooterMissingReasonView: View {
 }
 
 private struct ChatMainFooterView<SourceReason: View>: View {
-    @Environment(AppModel.self) private var model
     let key: SessionKey
     let style: ChatStyle
     let status: SessionStatus
@@ -265,9 +278,7 @@ private struct ChatMainFooterView<SourceReason: View>: View {
     let footerPlan: ChatPlan?
     let showsFooterModeBar: Bool
     let canAutoResumeStopped: Bool
-    let storeItemCount: Int
-    let storeLastItemID: String?
-    let pendingRecap: Item?
+    let store: ChatStore
     let missingSessionReason: String?
     let composer: () -> Composer
     @Binding var mentionOpen: Bool
@@ -282,7 +293,185 @@ private struct ChatMainFooterView<SourceReason: View>: View {
     let openTerminal: () -> Void
     let resumeHere: (() -> Void)?
     let adoptSession: (Session) -> Void
-    let dismissRecap: (Item) -> Void
+    let dismissPendingRecap: () -> Void
+    @ViewBuilder let sourceReason: (Session, String) -> SourceReason
+
+    var body: some View {
+        #if DEBUG
+        let _ = ChatFooterDebugHooks.onMainFooterBody?(key)
+        #endif
+        #if os(iOS)
+        ChatMainFooterContentView(
+            key: key,
+            style: style,
+            status: status,
+            session: session,
+            viewing: viewing,
+            usesShellComposer: usesShellComposer,
+            layout: layout,
+            floatsComposer: floatsComposer,
+            composerTyping: composerTyping,
+            footerRoom: footerRoom,
+            cardSources: cardSources,
+            dock: dock,
+            itemManager: itemManager,
+            computerActivity: computerActivity,
+            cardsDocked: cardsDocked,
+            pendingCards: pendingCards,
+            dockCards: dockCards,
+            nextNeedsYouSession: nextNeedsYouSession,
+            pendingStrip: pendingStrip,
+            footerPlan: footerPlan,
+            showsFooterModeBar: showsFooterModeBar,
+            canAutoResumeStopped: canAutoResumeStopped,
+            store: store,
+            missingSessionReason: missingSessionReason,
+            composer: composer,
+            mentionOpen: $mentionOpen,
+            planOpen: planOpen,
+            takeoverCoordinator: takeoverCoordinator,
+            findCardSources: findCardSources,
+            openNext: openNext,
+            requestMode: requestMode,
+            openTerminal: openTerminal,
+            resumeHere: resumeHere,
+            adoptSession: adoptSession,
+            sourceReason: sourceReason
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, layout.reading ? Theme.PhoneChats.inset : Theme.Space.m)
+        .padding(.bottom, DuoExpandedBottomLayout.chatFooterBottomPadding(
+            duoLandscapeClearance: duoLandscapeBottomClearance,
+            composerTyping: composerTyping && !layout.reading
+        ))
+        .modifier(ChatMainFooterObserversModifier(
+            key: key,
+            status: status,
+            offeredNext: $offeredNext,
+            dismissPendingRecap: dismissPendingRecap
+        ))
+        #else
+        ChatMainFooterContentView(
+            key: key,
+            style: style,
+            status: status,
+            session: session,
+            viewing: viewing,
+            usesShellComposer: usesShellComposer,
+            layout: layout,
+            floatsComposer: floatsComposer,
+            composerTyping: composerTyping,
+            footerRoom: footerRoom,
+            cardSources: cardSources,
+            dock: dock,
+            itemManager: itemManager,
+            computerActivity: computerActivity,
+            cardsDocked: cardsDocked,
+            pendingCards: pendingCards,
+            dockCards: dockCards,
+            nextNeedsYouSession: nextNeedsYouSession,
+            pendingStrip: pendingStrip,
+            footerPlan: footerPlan,
+            showsFooterModeBar: showsFooterModeBar,
+            canAutoResumeStopped: canAutoResumeStopped,
+            store: store,
+            missingSessionReason: missingSessionReason,
+            composer: composer,
+            mentionOpen: $mentionOpen,
+            planOpen: planOpen,
+            findCardSources: findCardSources,
+            openNext: openNext,
+            requestMode: requestMode,
+            openTerminal: openTerminal,
+            resumeHere: resumeHere,
+            adoptSession: adoptSession,
+            sourceReason: sourceReason
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, layout.reading ? Theme.PhoneChats.inset : Theme.Space.m)
+        .padding(.bottom, DuoExpandedBottomLayout.chatFooterBottomPadding(
+            duoLandscapeClearance: duoLandscapeBottomClearance,
+            composerTyping: composerTyping && !layout.reading
+        ))
+        .modifier(ChatMainFooterObserversModifier(
+            key: key,
+            status: status,
+            offeredNext: $offeredNext,
+            dismissPendingRecap: dismissPendingRecap
+        ))
+        #endif
+    }
+}
+
+private struct ChatMainFooterObserversModifier: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let key: SessionKey
+    let status: SessionStatus
+    @Binding var offeredNext: SessionKey?
+    let dismissPendingRecap: () -> Void
+
+    func body(content: Content) -> some View {
+        let interactionIDs = model.interactions(for: key).map(\.id)
+        content
+            .animation(Theme.Motion.standard, value: status)
+            .animation(Theme.Motion.standard, value: interactionIDs)
+            // The last card answered: offer the next conversation that needs you; a new card takes the entry back (#4348).
+            // Key and ids are one observed value: on an in-place chat switch the ids flip for a different conversation,
+            // and SwiftUI does not order this against onChange(of: key), so a cross-key change is ignored here on purpose.
+            .onChange(of: NextNeedsYouTrigger(key: key, ids: interactionIDs)) { old, new in
+                guard new.key == old.key else { return } // a different chat shown in place: onChange(of: key) clears it
+                if new.ids.isEmpty, !old.ids.isEmpty {
+                    offeredNext = NextNeedsYou.next(after: key, in: model.sessionsNow,
+                                                    muted: { model.isMuted($0) || model.isQuiet($0) })
+                } else if !new.ids.isEmpty {
+                    offeredNext = nil
+                }
+            }
+            .background {
+                DraftEmptyWatcher(key: key) { empty in
+                    if !empty { dismissPendingRecap() } // typing closes it
+                }
+            }
+    }
+}
+
+private struct ChatMainFooterContentView<SourceReason: View>: View {
+    let key: SessionKey
+    let style: ChatStyle
+    let status: SessionStatus
+    let session: Session?
+    let viewing: Subagent?
+    let usesShellComposer: Bool
+    let layout: ChatLayout
+    let floatsComposer: Bool
+    let composerTyping: Bool
+    let footerRoom: FooterRoom
+    let cardSources: CardSources
+    let dock: QuestionDockState
+    let itemManager: String?
+    let computerActivity: ComputerActivity?
+    let cardsDocked: Bool
+    let pendingCards: [PendingCards.Card]
+    let dockCards: [DockCard]
+    let nextNeedsYouSession: Session?
+    let pendingStrip: [PendingMessage]
+    let footerPlan: ChatPlan?
+    let showsFooterModeBar: Bool
+    let canAutoResumeStopped: Bool
+    let store: ChatStore
+    let missingSessionReason: String?
+    let composer: () -> Composer
+    @Binding var mentionOpen: Bool
+    let planOpen: Binding<Bool>
+    #if os(iOS)
+    let takeoverCoordinator: CodexTakeoverCoordinator
+    #endif
+    let findCardSources: () -> Void
+    let openNext: (Session) -> Void
+    let requestMode: (String) -> Void
+    let openTerminal: () -> Void
+    let resumeHere: (() -> Void)?
+    let adoptSession: (Session) -> Void
     @ViewBuilder let sourceReason: (Session, String) -> SourceReason
 
     var body: some View {
@@ -304,134 +493,350 @@ private struct ChatMainFooterView<SourceReason: View>: View {
                     dockCards: dockCards,
                     itemManager: itemManager,
                     computerActivity: computerActivity,
-                    storeItemCount: storeItemCount,
-                    storeLastItemID: storeLastItemID,
+                    store: store,
                     findCardSources: findCardSources
                 )
             }
-            VStack(alignment: .leading, spacing: composerTyping ? Theme.Space.xs : Theme.Space.s) {
-                // An agent operating a Mac (its own Cua Driver): with its running work, over the box (#1343).
-                if style == .dev, viewing == nil, ModuleViews.any(.chatFooter, .init(from: key, activity: computerActivity)) {
-                    ModuleViews(place: .chatFooter, context: .init(from: key, activity: computerActivity))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if !cardsDocked, !pendingCards.isEmpty, !mentionOpen {
-                    ChatFooterPendingCardsView(
-                        pendingCards: pendingCards,
-                        footerRoom: footerRoom,
-                        cardSources: cardSources,
-                        storeItemCount: storeItemCount,
-                        storeLastItemID: storeLastItemID,
-                        findCardSources: findCardSources
-                    )
-                }
-                // The latest question the assistant answered here (#544), until put away; Session Info lists them all.
-                if let answered = model.delegated(for: key).last {
-                    DelegatedCard(answer: answered)
-                }
-                // The last card was answered: one low-key entry to the next conversation that needs you (#4348).
-                if let next = nextNeedsYouSession {
-                    NextNeedsYouStrip(title: next.assistant ? (next.title.isEmpty ? model.assistantShownName : next.title) : next.displayTitle(preferTab: model.prefersHerdrTabName(for: next))) {
-                        openNext(next)
-                    }
-                }
-                let assistantTopSlot = style == .assistant && viewing == nil && usesShellComposer && session?.isStopped != true
-                if !assistantTopSlot {
-                    let queued = session?.queued ?? []
-                    if !queued.isEmpty || !pendingStrip.isEmpty, style == .dev || session?.assistant == true {
-                        ChatFooterQueueStripView(
-                            key: key,
-                            session: session,
-                            queued: queued,
-                            sending: pendingStrip,
-                            viewing: viewing
-                        )
-                    }
-                }
-                // The newest plan while its line is out of view (#5602): which step of how many; tap, the whole plan.
-                // Folded while a card asks something (#2970): it sat over the card's buttons.
-                if let plan = footerPlan {
-                    PlanPill(plan: plan) { planOpen.wrappedValue = true }
-                }
-                // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
-                // on its app-server takes its effort alone (setsEffortOnly).
-                // In the shell the modes are in the composer's model menu (ShellComposerBar, #1091).
-                if showsFooterModeBar {
-                    SessionModeBar(key: key, session: session, pick: requestMode)
-                        .padding(.leading, Theme.Space.xs)
-                }
-                let autoResumeStopped = session?.isStopped == true && canAutoResumeStopped
-                if let s = session, s.isStopped, !autoResumeStopped {
-                    #if os(iOS)
-                    ChatFooterStoppedBarView(
-                        session: s,
-                        takeoverCoordinator: takeoverCoordinator,
-                        openTerminal: openTerminal,
-                        resumeHere: resumeHere,
-                        adoptSession: adoptSession
-                    )
-                    #else
-                    ChatFooterStoppedBarView(
-                        session: s,
-                        openTerminal: openTerminal,
-                        resumeHere: resumeHere,
-                        adoptSession: adoptSession
-                    )
-                    #endif
-                } else if session?.isTerminalOnly == true {
-                    // No reader for its conversation here: the terminal is the view, one tap instead of title › ⋯ › Terminal (#6170).
-                    TerminalOnlyBar(openTerminal: openTerminal)
-                } else if let s = session, !s.canSend, !autoResumeStopped, let reason = s.sourceSubtitle {
-                    sourceReason(s, reason)
-                } else if session == nil, let reason = missingSessionReason {
-                    // Opened outside the current manager's filtered list and the hub could not supply the row (#8748).
-                    ChatFooterMissingReasonView(reason: reason, floatsComposer: floatsComposer)
-                }
-                if session?.isStopped != true || autoResumeStopped { // a stopped Agent that cannot auto-resume takes no messages (#4754)
-                    if autoResumeStopped {
-                        StoppedAgentResumeStatusNote(key: key)
-                    }
-                    if viewing == nil, let stalledSince = session?.backgroundCommandStallSince {
-                        BackgroundStallLine(since: stalledSince)
-                            .background(floatsComposer ? Theme.pageBackground : .clear)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    ChatFooterComposerView(
-                        usesShellComposer: usesShellComposer,
-                        layout: layout,
-                        viewing: viewing,
-                        session: session,
-                        footerRoom: footerRoom,
-                        mentionOpen: $mentionOpen,
-                        composer: composer
-                    )
-                }
+            #if os(iOS)
+            ChatMainFooterInnerStack(
+                key: key,
+                style: style,
+                session: session,
+                viewing: viewing,
+                usesShellComposer: usesShellComposer,
+                layout: layout,
+                floatsComposer: floatsComposer,
+                composerTyping: composerTyping,
+                footerRoom: footerRoom,
+                cardSources: cardSources,
+                computerActivity: computerActivity,
+                cardsDocked: cardsDocked,
+                pendingCards: pendingCards,
+                nextNeedsYouSession: nextNeedsYouSession,
+                pendingStrip: pendingStrip,
+                footerPlan: footerPlan,
+                showsFooterModeBar: showsFooterModeBar,
+                canAutoResumeStopped: canAutoResumeStopped,
+                store: store,
+                missingSessionReason: missingSessionReason,
+                composer: composer,
+                mentionOpen: $mentionOpen,
+                planOpen: planOpen,
+                takeoverCoordinator: takeoverCoordinator,
+                findCardSources: findCardSources,
+                openNext: openNext,
+                requestMode: requestMode,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession,
+                sourceReason: sourceReason
+            )
+            #else
+            ChatMainFooterInnerStack(
+                key: key,
+                style: style,
+                session: session,
+                viewing: viewing,
+                usesShellComposer: usesShellComposer,
+                layout: layout,
+                floatsComposer: floatsComposer,
+                composerTyping: composerTyping,
+                footerRoom: footerRoom,
+                cardSources: cardSources,
+                computerActivity: computerActivity,
+                cardsDocked: cardsDocked,
+                pendingCards: pendingCards,
+                nextNeedsYouSession: nextNeedsYouSession,
+                pendingStrip: pendingStrip,
+                footerPlan: footerPlan,
+                showsFooterModeBar: showsFooterModeBar,
+                canAutoResumeStopped: canAutoResumeStopped,
+                store: store,
+                missingSessionReason: missingSessionReason,
+                composer: composer,
+                mentionOpen: $mentionOpen,
+                planOpen: planOpen,
+                findCardSources: findCardSources,
+                openNext: openNext,
+                requestMode: requestMode,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession,
+                sourceReason: sourceReason
+            )
+            #endif
+        }
+    }
+}
+
+private struct ChatMainFooterInnerStack<SourceReason: View>: View {
+    let key: SessionKey
+    let style: ChatStyle
+    let session: Session?
+    let viewing: Subagent?
+    let usesShellComposer: Bool
+    let layout: ChatLayout
+    let floatsComposer: Bool
+    let composerTyping: Bool
+    let footerRoom: FooterRoom
+    let cardSources: CardSources
+    let computerActivity: ComputerActivity?
+    let cardsDocked: Bool
+    let pendingCards: [PendingCards.Card]
+    let nextNeedsYouSession: Session?
+    let pendingStrip: [PendingMessage]
+    let footerPlan: ChatPlan?
+    let showsFooterModeBar: Bool
+    let canAutoResumeStopped: Bool
+    let store: ChatStore
+    let missingSessionReason: String?
+    let composer: () -> Composer
+    @Binding var mentionOpen: Bool
+    let planOpen: Binding<Bool>
+    #if os(iOS)
+    let takeoverCoordinator: CodexTakeoverCoordinator
+    #endif
+    let findCardSources: () -> Void
+    let openNext: (Session) -> Void
+    let requestMode: (String) -> Void
+    let openTerminal: () -> Void
+    let resumeHere: (() -> Void)?
+    let adoptSession: (Session) -> Void
+    @ViewBuilder let sourceReason: (Session, String) -> SourceReason
+
+    var body: some View {
+        let autoResumeStopped = session?.isStopped == true && canAutoResumeStopped
+        VStack(alignment: .leading, spacing: composerTyping ? Theme.Space.xs : Theme.Space.s) {
+            ChatFooterCardsSectionView(
+                key: key,
+                style: style,
+                viewing: viewing,
+                computerActivity: computerActivity,
+                cardsDocked: cardsDocked,
+                pendingCards: pendingCards,
+                mentionOpen: mentionOpen,
+                footerRoom: footerRoom,
+                cardSources: cardSources,
+                store: store,
+                nextNeedsYouSession: nextNeedsYouSession,
+                findCardSources: findCardSources,
+                openNext: openNext
+            )
+            ChatFooterControlsSectionView(
+                key: key,
+                style: style,
+                session: session,
+                viewing: viewing,
+                usesShellComposer: usesShellComposer,
+                pendingStrip: pendingStrip,
+                footerPlan: footerPlan,
+                showsFooterModeBar: showsFooterModeBar,
+                planOpen: planOpen,
+                requestMode: requestMode
+            )
+            #if os(iOS)
+            ChatFooterStatusBannerView(
+                session: session,
+                autoResumeStopped: autoResumeStopped,
+                missingSessionReason: missingSessionReason,
+                floatsComposer: floatsComposer,
+                takeoverCoordinator: takeoverCoordinator,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession,
+                sourceReason: sourceReason
+            )
+            #else
+            ChatFooterStatusBannerView(
+                session: session,
+                autoResumeStopped: autoResumeStopped,
+                missingSessionReason: missingSessionReason,
+                floatsComposer: floatsComposer,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession,
+                sourceReason: sourceReason
+            )
+            #endif
+            ChatFooterComposerSectionView(
+                key: key,
+                canShowComposer: session?.isStopped != true || autoResumeStopped,
+                autoResumeStopped: autoResumeStopped,
+                stalledSince: viewing == nil ? session?.backgroundCommandStallSince : nil,
+                floatsComposer: floatsComposer,
+                usesShellComposer: usesShellComposer,
+                layout: layout,
+                viewing: viewing,
+                inSpace: session?.inSpace == true,
+                footerRoom: footerRoom,
+                mentionOpen: $mentionOpen,
+                composer: composer
+            )
+        }
+    }
+}
+
+private struct ChatFooterCardsSectionView: View {
+    @Environment(AppModel.self) private var model
+    let key: SessionKey
+    let style: ChatStyle
+    let viewing: Subagent?
+    let computerActivity: ComputerActivity?
+    let cardsDocked: Bool
+    let pendingCards: [PendingCards.Card]
+    let mentionOpen: Bool
+    let footerRoom: FooterRoom
+    let cardSources: CardSources
+    let store: ChatStore
+    let nextNeedsYouSession: Session?
+    let findCardSources: () -> Void
+    let openNext: (Session) -> Void
+
+    var body: some View {
+        // An agent operating a Mac (its own Cua Driver): with its running work, over the box (#1343).
+        if style == .dev, viewing == nil, ModuleViews.any(.chatFooter, .init(from: key, activity: computerActivity)) {
+            ModuleViews(place: .chatFooter, context: .init(from: key, activity: computerActivity))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        if !cardsDocked, !pendingCards.isEmpty, !mentionOpen {
+            ChatFooterPendingCardsView(
+                pendingCards: pendingCards,
+                footerRoom: footerRoom,
+                cardSources: cardSources,
+                store: store,
+                findCardSources: findCardSources
+            )
+        }
+        // The latest question the assistant answered here (#544), until put away; Session Info lists them all.
+        if let answered = model.delegated(for: key).last {
+            DelegatedCard(answer: answered)
+        }
+        // The last card was answered: one low-key entry to the next conversation that needs you (#4348).
+        if let next = nextNeedsYouSession {
+            NextNeedsYouStrip(title: next.assistant ? (next.title.isEmpty ? model.assistantShownName : next.title) : next.displayTitle(preferTab: model.prefersHerdrTabName(for: next))) {
+                openNext(next)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, layout.reading ? Theme.PhoneChats.inset : Theme.Space.m)
-        .padding(.bottom, DuoExpandedBottomLayout.chatFooterBottomPadding(
-            duoLandscapeClearance: duoLandscapeBottomClearance,
-            composerTyping: composerTyping && !layout.reading
-        ))
-        .animation(Theme.Motion.standard, value: status)
-        .animation(Theme.Motion.standard, value: model.interactions(for: key).map(\.id))
-        // The last card answered: offer the next conversation that needs you; a new card takes the entry back (#4348).
-        // Key and ids are one observed value: on an in-place chat switch the ids flip for a different conversation,
-        // and SwiftUI does not order this against onChange(of: key), so a cross-key change is ignored here on purpose.
-        .onChange(of: NextNeedsYouTrigger(key: key, ids: model.interactions(for: key).map(\.id))) { old, new in
-            guard new.key == old.key else { return } // a different chat shown in place: onChange(of: key) clears it
-            if new.ids.isEmpty, !old.ids.isEmpty {
-                offeredNext = NextNeedsYou.next(after: key, in: model.sessionsNow,
-                                                muted: { model.isMuted($0) || model.isQuiet($0) })
-            } else if !new.ids.isEmpty {
-                offeredNext = nil
+    }
+}
+
+private struct ChatFooterControlsSectionView: View {
+    let key: SessionKey
+    let style: ChatStyle
+    let session: Session?
+    let viewing: Subagent?
+    let usesShellComposer: Bool
+    let pendingStrip: [PendingMessage]
+    let footerPlan: ChatPlan?
+    let showsFooterModeBar: Bool
+    let planOpen: Binding<Bool>
+    let requestMode: (String) -> Void
+
+    var body: some View {
+        let assistantTopSlot = style == .assistant && viewing == nil && usesShellComposer && session?.isStopped != true
+        if !assistantTopSlot {
+            let queued = session?.queued ?? []
+            if !queued.isEmpty || !pendingStrip.isEmpty, style == .dev || session?.assistant == true {
+                ChatFooterQueueStripView(
+                    key: key,
+                    session: session,
+                    queued: queued,
+                    sending: pendingStrip,
+                    viewing: viewing
+                )
             }
         }
-        .background {
-            DraftEmptyWatcher(key: key) { empty in
-                if !empty, let recap = pendingRecap { dismissRecap(recap) } // typing closes it
+        // The newest plan while its line is out of view (#5602): which step of how many; tap, the whole plan.
+        // Folded while a card asks something (#2970): it sat over the card's buttons.
+        if let plan = footerPlan {
+            PlanPill(plan: plan) { planOpen.wrappedValue = true }
+        }
+        // The assistant takes modes on Codex too (the node maps them to Codex's sandbox / approvals); a Codex thread
+        // on its app-server takes its effort alone (setsEffortOnly).
+        // In the shell the modes are in the composer's model menu (ShellComposerBar, #1091).
+        if showsFooterModeBar {
+            SessionModeBar(key: key, session: session, pick: requestMode)
+                .padding(.leading, Theme.Space.xs)
+        }
+    }
+}
+
+private struct ChatFooterStatusBannerView<SourceReason: View>: View {
+    let session: Session?
+    let autoResumeStopped: Bool
+    let missingSessionReason: String?
+    let floatsComposer: Bool
+    #if os(iOS)
+    let takeoverCoordinator: CodexTakeoverCoordinator
+    #endif
+    let openTerminal: () -> Void
+    let resumeHere: (() -> Void)?
+    let adoptSession: (Session) -> Void
+    @ViewBuilder let sourceReason: (Session, String) -> SourceReason
+
+    var body: some View {
+        if let s = session, s.isStopped, !autoResumeStopped {
+            #if os(iOS)
+            ChatFooterStoppedBarView(
+                session: s,
+                takeoverCoordinator: takeoverCoordinator,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession
+            )
+            #else
+            ChatFooterStoppedBarView(
+                session: s,
+                openTerminal: openTerminal,
+                resumeHere: resumeHere,
+                adoptSession: adoptSession
+            )
+            #endif
+        } else if session?.isTerminalOnly == true {
+            // No reader for its conversation here: the terminal is the view, one tap instead of title › ⋯ › Terminal (#6170).
+            TerminalOnlyBar(openTerminal: openTerminal)
+        } else if let s = session, !s.canSend, !autoResumeStopped, let reason = s.sourceSubtitle {
+            sourceReason(s, reason)
+        } else if session == nil, let reason = missingSessionReason {
+            // Opened outside the current manager's filtered list and the hub could not supply the row (#8748).
+            ChatFooterMissingReasonView(reason: reason, floatsComposer: floatsComposer)
+        }
+    }
+}
+
+private struct ChatFooterComposerSectionView: View {
+    let key: SessionKey
+    let canShowComposer: Bool
+    let autoResumeStopped: Bool
+    let stalledSince: Date?
+    let floatsComposer: Bool
+    let usesShellComposer: Bool
+    let layout: ChatLayout
+    let viewing: Subagent?
+    let inSpace: Bool
+    let footerRoom: FooterRoom
+    @Binding var mentionOpen: Bool
+    let composer: () -> Composer
+
+    var body: some View {
+        if canShowComposer { // a stopped Agent that cannot auto-resume takes no messages (#4754)
+            if autoResumeStopped {
+                StoppedAgentResumeStatusNote(key: key)
             }
+            if let stalledSince {
+                BackgroundStallLine(since: stalledSince)
+                    .background(floatsComposer ? Theme.pageBackground : .clear)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ChatFooterComposerView(
+                usesShellComposer: usesShellComposer,
+                layout: layout,
+                viewing: viewing,
+                inSpace: inSpace,
+                footerRoom: footerRoom,
+                mentionOpen: $mentionOpen,
+                composer: composer
+            )
         }
     }
 }
@@ -453,8 +858,7 @@ private struct ChatAssistantTaskFooterView: View {
     let dockCards: [DockCard]
     let itemManager: String?
     let computerActivity: ComputerActivity?
-    let storeItemCount: Int
-    let storeLastItemID: String?
+    let store: ChatStore
     let findCardSources: () -> Void
 
     var body: some View {
@@ -464,8 +868,14 @@ private struct ChatAssistantTaskFooterView: View {
         if !mentionOpen {
             QuestionDock(own: dockCards, conversation: conversation, key: key, itemManager: itemManager, room: footerRoom, state: dock, inCall: model.voice?.isLive(on: key) ?? false)
                 .environment(\.cardSources, cardSources)
-                .task(id: CardSourceInputs(cards: dockCards.map(\.id), count: storeItemCount, last: storeLastItemID)) {
-                    if !dockCards.isEmpty { findCardSources() }
+                .background {
+                    if !dockCards.isEmpty {
+                        ChatCardSourcesTaskView(
+                            store: store,
+                            cardIDs: dockCards.map(\.id),
+                            findCardSources: findCardSources
+                        )
+                    }
                 }
                 .transition(.opacity)
         }
@@ -521,19 +931,37 @@ private struct ChatAssistantTaskFooterView: View {
     }
 }
 
+/// Leaf task observer that isolates `store.items` tracking to active card-source resolution so streaming item
+/// mutations do not invalidate `ChatFooter`, `ChatFooterStack`, `ChatMainFooterView`, or sibling chrome (P5).
+private struct ChatCardSourcesTaskView: View {
+    let store: ChatStore
+    let cardIDs: [String]
+    let findCardSources: () -> Void
+
+    var body: some View {
+        Color.clear
+            .task(id: CardSourceInputs(cards: cardIDs, count: store.items.count, last: store.items.last?.id)) {
+                findCardSources()
+            }
+    }
+}
+
 private struct ChatFooterPendingCardsView: View {
     let pendingCards: [PendingCards.Card]
     let footerRoom: FooterRoom
     let cardSources: CardSources
-    let storeItemCount: Int
-    let storeLastItemID: String?
+    let store: ChatStore
     let findCardSources: () -> Void
 
     var body: some View {
         PendingCards(cards: pendingCards, room: footerRoom)
             .environment(\.cardSources, cardSources)
-            .task(id: CardSourceInputs(cards: pendingCards.map(\.id), count: storeItemCount, last: storeLastItemID)) {
-                findCardSources()
+            .background {
+                ChatCardSourcesTaskView(
+                    store: store,
+                    cardIDs: pendingCards.map(\.id),
+                    findCardSources: findCardSources
+                )
             }
     }
 }
@@ -583,7 +1011,7 @@ private struct ChatFooterComposerView: View {
     let usesShellComposer: Bool
     let layout: ChatLayout
     let viewing: Subagent?
-    let session: Session?
+    let inSpace: Bool
     let footerRoom: FooterRoom
     @Binding var mentionOpen: Bool
     let composer: () -> Composer
@@ -593,7 +1021,7 @@ private struct ChatFooterComposerView: View {
             // The shell's expanding field stays in the page's layout graph; so does BeautifulUI's prompt bar,
             // whose menus hang above it: an island's hosting view takes no touches outside its bounds.
             .layoutIsland(enabled: !usesShellComposer && StyleSpec.current.components != .beautiful)
-            .environment(\.phoneChatComposer, layout.reading && shellChat && viewing == nil && session?.inSpace != true)
+            .environment(\.phoneChatComposer, layout.reading && shellChat && viewing == nil && !inSpace)
             // The page's height for the @ list, which takes at most 40% of it (the object, read only by the open list).
             .environment(\.mentionRoom, footerRoom)
             .onPreferenceChange(MentionMenuOpen.self) { open in
@@ -606,19 +1034,34 @@ private struct ChatFooterComposerView: View {
 extension ChatView {
     /// A released choice may not be in the two-turn tail yet. Load contiguous, folded pages only on that choice.
     func buildFooter() -> some View {
-        let currentSession = session
+        ChatFooterStack(
+            backgroundActivity: backgroundActivity,
+            viewedAgent: { viewedAgent },
+            viewingHistory: { editBranches.viewingHistory },
+            session: { session },
+            floatsComposer: floatsComposer,
+            leaveSubagent: {
+                if let host { host.leave() } else { view(nil) }
+            },
+            returnToCurrentHistory: {
+                invalidateScrollWork()
+                editBranches.returnToCurrent()
+            },
+            activeFooter: { currentSession in
+                buildActiveFooter(currentSession: currentSession)
+            }
+        )
+    }
+
+    @inline(never) private func buildActiveFooter(currentSession: Session?) -> some View {
         let currentPending = pendingCards
-        let currentDockCards = currentPending.map {
+        let currentDockCards: [DockCard] = (style == .assistant && viewing == nil) ? currentPending.map {
             DockCard(interaction: $0.interaction, enabled: $0.enabled, localOnly: $0.localOnly, blocked: $0.blocked, from: $0.from)
-        }
+        } : []
         let openModel = openAssistantModel
         #if os(iOS)
-        return ChatFooterStack(
-            backgroundActivity: backgroundActivity,
-            viewedAgent: viewedAgent,
-            viewingHistory: editBranches.viewingHistory,
+        return ChatActiveFooterStack(
             session: currentSession,
-            showsArchivedNotice: showsArchivedNotice,
             isRegularWidth: horizontalSizeClass == .regular,
             key: key,
             style: style,
@@ -643,22 +1086,13 @@ extension ChatView {
             footerPlan: footerPlan,
             showsFooterModeBar: showsFooterModeBar(),
             canAutoResumeStopped: canAutoResumeStopped(),
-            storeItemCount: store.items.count,
-            storeLastItemID: store.items.last?.id,
-            pendingRecap: pendingRecap,
+            store: store,
             missingSessionReason: currentSession == nil ? model.missingSessionReason(key) : nil,
             composer: { composerField(openAssistantModel: openModel) },
             mentionOpen: $mentionOpen,
             offeredNext: $offeredNext,
             planOpen: $planOpen,
             takeoverCoordinator: takeoverCoordinator,
-            leaveSubagent: {
-                if let host { host.leave() } else { view(nil) }
-            },
-            returnToCurrentHistory: {
-                invalidateScrollWork()
-                editBranches.returnToCurrent()
-            },
             findCardSources: findCardSources,
             openNext: openNext,
             requestMode: requestMode,
@@ -668,16 +1102,14 @@ extension ChatView {
                 model.adopt(adopted)
                 switchTo(adopted.key)
             },
-            dismissRecap: { recap in dismissRecap(recap) },
+            dismissPendingRecap: {
+                if let recap = pendingRecap { dismissRecap(recap) }
+            },
             sourceReason: { s, reason in footerSourceReason(s, reason) }
         )
         #else
-        return ChatFooterStack(
-            backgroundActivity: backgroundActivity,
-            viewedAgent: viewedAgent,
-            viewingHistory: editBranches.viewingHistory,
+        return ChatActiveFooterStack(
             session: currentSession,
-            showsArchivedNotice: showsArchivedNotice,
             isRegularWidth: false,
             key: key,
             style: style,
@@ -702,21 +1134,12 @@ extension ChatView {
             footerPlan: footerPlan,
             showsFooterModeBar: showsFooterModeBar(),
             canAutoResumeStopped: canAutoResumeStopped(),
-            storeItemCount: store.items.count,
-            storeLastItemID: store.items.last?.id,
-            pendingRecap: pendingRecap,
+            store: store,
             missingSessionReason: currentSession == nil ? model.missingSessionReason(key) : nil,
             composer: { composerField(openAssistantModel: openModel) },
             mentionOpen: $mentionOpen,
             offeredNext: $offeredNext,
             planOpen: $planOpen,
-            leaveSubagent: {
-                if let host { host.leave() } else { view(nil) }
-            },
-            returnToCurrentHistory: {
-                invalidateScrollWork()
-                editBranches.returnToCurrent()
-            },
             findCardSources: findCardSources,
             openNext: openNext,
             requestMode: requestMode,
@@ -726,7 +1149,9 @@ extension ChatView {
                 model.adopt(adopted)
                 switchTo(adopted.key)
             },
-            dismissRecap: { recap in dismissRecap(recap) },
+            dismissPendingRecap: {
+                if let recap = pendingRecap { dismissRecap(recap) }
+            },
             sourceReason: { s, reason in footerSourceReason(s, reason) }
         )
         #endif

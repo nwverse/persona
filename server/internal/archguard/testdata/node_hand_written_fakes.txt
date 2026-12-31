@@ -7,7 +7,7 @@ agy_desktop_mcp_test.go 2
 agy_launcher_runtime_test.go 9
 agy_profiles_test.go 2
 agy_remote_cli_test.go 3
-agybridge_test.go 4
+agybridge_test.go 2
 agydesktopbridge_test.go 1
 agyhooks_test.go 1
 archive_test.go 1
@@ -20,10 +20,9 @@ assistant_runtime_env_test.go 4
 assistant_runtime_test.go 2
 assistant_supervision_test.go 2
 assistant_tool_search_test.go 1
-assistant_tui_test.go 8
+assistant_tui_test.go 6
 awake_test.go 3
 categories_env_test.go 1
-checkpoint_test.go 1
 cindybridge_test.go 1
 claudeauth_test.go 2
 claudedesktop_models_test.go 1
@@ -63,7 +62,6 @@ kirobridge_test.go 2
 lark_false_positive_test.go 1
 larkcli_runtime_test.go 1
 larkcligate_test.go 3
-larkgate_card_context_test.go 3
 larkgate_custom_policy_test.go 1
 larkgate_test.go 4
 launcher_gateway_models_test.go 1

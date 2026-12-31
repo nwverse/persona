@@ -21,6 +21,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -101,7 +103,7 @@ func TestAssistantSessionRouteMemoizedPerPass(t *testing.T) {
 	}
 
 	// State changes are observed by a fresh pass (nothing leaks across passes).
-	n.state.put(parentID, sessionState{RuntimeAssistant: true})
+	recordtest.Put(n.state, parentID, recordtest.Row{RuntimeAssistant: true})
 	if n.isAssistantSessionIn(parentID, pass) {
 		t.Fatal("same pass should return its memoized answer")
 	}
@@ -209,7 +211,7 @@ func TestToolLoopOfInUsesPass(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.setPath(id, path)
+	n.localTranscripts.Paths().SetNow(id, path)
 
 	pass := newListRound()
 	statCalls := map[string]int{}
@@ -310,7 +312,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	n := remoteTestNode(t)
 	const offlineID = "11111111-1111-4111-8111-111111111111"
 	const storedID = "22222222-2222-4222-8222-222222222222"
-	n.state.Sessions[storedID] = sessionState{StartedAt: time.Now().UTC(), Ultracode: &ultracodeRecord{Since: time.Now().UTC(), Value: ultraBool(true)}}
+	recordtest.Set(n.state, storedID, recordtest.Row{StartedAt: time.Now().UTC(), Ultracode: &recordwire.Ultracode{Since: time.Now().UTC(), Value: new(recordwire.UltracodeSwitch(true))}})
 
 	pass := newListRound()
 	s1 := proto.Session{SessionID: offlineID, Agent: "claude", Status: proto.StatusOffline}
@@ -605,8 +607,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	n.codices = newCodexRegistry()
 	n.codices.scan = func() []codexProcess { return nil }
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = filepath.Join(base, ".persona")
 	n.configureCodex(proto.CodexConfig{})
 	home := canonicalCodexHome(n.codexHome(), n.home)

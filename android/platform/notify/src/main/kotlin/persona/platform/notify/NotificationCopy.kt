@@ -8,6 +8,7 @@ import persona.core.designsystem.resolve
 import persona.core.domain.answer.answerInDisplayName
 import persona.core.domain.answer.firstQuestionPrompt
 import persona.core.domain.answer.parseReadOnlyQuestions
+import persona.core.domain.plainMarkdown
 
 @StringRes
 internal fun ongoingTitle(state: ConnectionState): Int = when (state) {
@@ -30,6 +31,8 @@ internal fun actionResultCopy(result: NotificationActionResult): Pair<Int, Int>?
     NotificationActionResult.Invalid -> R.string.notify_result_invalid_title to R.string.notify_result_invalid_detail
     NotificationActionResult.Duplicate -> R.string.notify_result_unconfirmed_title to R.string.notify_result_duplicate_detail
     NotificationActionResult.ReadOnly -> R.string.notify_result_readonly_title to R.string.notify_result_readonly_detail
+    // InOrca: the request itself comes back, to read only (Notifier.inOrca).
+    NotificationActionResult.InOrca -> R.string.notify_result_in_orca_title to R.string.notify_result_in_orca_detail
     // Submitted, AnsweredHere: this phone's own answer, nothing to say. NotSent: handled by Notifier.notSent, the request comes
     // back with its buttons.
     NotificationActionResult.Submitted, NotificationActionResult.AnsweredHere, NotificationActionResult.NotSent -> null
@@ -55,7 +58,7 @@ internal fun requestCopy(context: Context, ix: Interaction): Pair<String, String
     }
     val line = when {
         ix.kind == "elicitation" -> detail.lineSequence().first()
-        ix.kind == "question" && ix.answerInApp != null -> ix.firstQuestionPrompt() ?: headline
+        ix.kind == "question" && ix.answerInApp != null -> ix.firstQuestionPrompt()?.let(ix::asked) ?: headline
         else -> headline
     }
     if (!ix.isTerminalOnly) return line to detail
@@ -81,12 +84,15 @@ private const val QUESTION_OPTION_MAX = 20
 // Android rejects the Unicode character class flag; plain \\s differs on the desktop JVM.
 private val UNICODE_SPACE = Regex("[\\p{Z}\\u0009-\\u000D\\u0085]+")
 
+/** A question's words without the marks of one sent as Markdown (a bot's always is): a notification shows them as they are. */
+private fun Interaction.asked(words: String): String = if (format == "markdown") plainMarkdown(words) else words
+
 private fun questionBody(context: Context, ix: Interaction): String {
     val parsed = parseReadOnlyQuestions(ix)
     if (parsed.isEmpty()) return ""
     val first = parsed.first()
     val lines = mutableListOf<String>()
-    first.question.trim().takeIf(String::isNotEmpty)?.let(lines::add)
+    ix.asked(first.question.trim()).takeIf(String::isNotEmpty)?.let(lines::add)
     // A label's line break would break the notification's lines.
     val labels = first.options.map { it.label.split(UNICODE_SPACE).filter(String::isNotEmpty).joinToString(" ") }
         .filter(String::isNotEmpty)
