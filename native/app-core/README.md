@@ -679,14 +679,14 @@ The entries, session search and Inbox hooks have no production consumers.
 
 ## Release hot paths on a Linux host
 
-From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs two ignored tests serially with
+From the repository root, run `native/app-core/scripts/bench-hotpaths.sh`. It runs three ignored tests serially with
 `cargo test --locked --offline --release`. Populate the pinned toolchain and Cargo cache first (on a fresh connected
 host, run `cargo fetch --locked` in `native/app-core`). No new crate, runtime instrumentation or CI time limit is
 required. Set `PERSONA_BENCH_RAW=1` for the per-iteration nanoseconds as well as the summary. Compare builds on the
 same machine with the same CPU affinity and without other builds running. Run the Android checks **separately**:
 Gradle's `buildHostCore` also writes to Cargo's debug target directory and can replace libraries during doctests.
 
-Each row has 100 warm-ups, 1,000 timed iterations (5,152 for each stream) and a separate allocation pass over the
+Each row has 100 warm-ups, 1,000 timed iterations (5,152 for each prefix sweep) and a separate allocation pass over the
 same inputs. The test binaries wrap `System`; the counter is off while timing. Calls count allocations, zeroed
 allocations and reallocations **on the measured thread**; bytes count requested sizes, including the full new size
 on realloc, not live heap, RSS or bytes copied. Input preparation, checks and the final returned value's destruction
@@ -700,6 +700,15 @@ are outside the clock. Corpus rows time the entire loop, including dropping each
 - Stream rows visit **every Unicode scalar prefix** of prose, math, code fences and tables. They time splitting,
   repairing the entire prefix, and splitting then repairing just the tail, respectively. `answer.corpus15` projects
   all question operations. `transport` decodes a 384-item WebSocket frame, not a pre-parsed JSON value.
+- `needs_you.128+32` projects a parsed snapshot of 128 sessions and 32 cards on folded children. Terminal waits,
+  mutes, a space exception and a quiet key give 64 rows, 55 badge rows and one counted bot home.
+- `cache.window800` takes the same parsed transcript as turns through the committed watermark, dependency-aware
+  tail, persistence check and JSON assembly (ten retained items, zero extra size overhead, below the image cap).
+  The codec rows use a different 128-item snapshot with two long exchanges. `cache.crc32` builds just the header
+  over the 738,586-byte payload. Encode includes bincode and the separate header; decode verifies the contiguous
+  file and reads the bincode snapshot. They exclude filesystem IO, item parsing and worker dispatch.
+- `markdown.full` projects the complete mixed reply; `markdown.prefix` reparses each growing prefix, including
+  incomplete fences. This uses the existing HarmonyOS binding's Markdown feature, without NAPI, rendering or IO.
 - A 512-item chat receives successive full replacements of the last item, growing by 48 bytes per push in 100-push
   cycles. `continuity.apply` starts with parsed items. `patch.publish` times the real worker's diff, patch construction
   and no-op host wake synchronously. `runtime.dispatch` queues pre-encoded bytes on a real worker; `runtime.drain`
@@ -742,6 +751,71 @@ medians overlapped (347–555 vs 304–482 µs). Turn grouping borrows ordered i
 in the visible prefix. Viewed images also skip a JSON round trip. Repair and end classification share one scan of
 the original prefix. Publication keeps the shared item prefix; drain borrows pending operations until encoding
 succeeds. Bincode already allocated once, so no speculative sizing or codec change was needed.
+
+### Paired host results after adding storage and Markdown (#52063)
+
+Both builds include session search (#52031). A is `086033745b` (only the extended harness on `e2bba3a321`);
+B is `117dad9967` with the same harness, lockfile and features. This Linux x86_64 host (Xeon Platinum 8457C,
+Rust 1.98.0, release, fat LTO, one codegen unit) differs from the first host. Compare within a table only.
+
+After the initial baseline, the prebuilt binaries ran serially on the same two logical CPUs (14 and 56 on separate
+cores) in order **A/B, B/A, A/B**, with no concurrent build or profiler in the experiment. To reproduce with two
+prepared trees, warm each build with the script above, then run
+`PERSONA_BENCH_RAW=1 taskset -c 14,56 native/app-core/scripts/bench-hotpaths.sh` in that order, substituting a fixed
+pair available on the host. Pool each case's raw nanoseconds across the three runs per build (3,000 or 15,456
+observations). Use rank `ceil(n * p / 100)` for percentile `p`, not the mean of three percentiles. Allocation columns
+average the three separate count passes. No samples were removed.
+
+Values are **A → B** per iteration. Positive p50 reductions mean faster. `task_index` shares timestamp formatting;
+all rows below it are unchanged controls, not claimed improvements.
+
+| Case | Mean (µs) | p50 (µs) | p99 (µs) | Alloc calls | Requested bytes | p50 reduction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `cache.crc32.738586B` | 1,934.719 → 483.115 | 1,924.282 → 483.253 | 1,993.204 → 502.328 | 0 → 0 | 0 → 0 | +74.9% |
+| `cache.encode128` | 1,987.746 → 521.242 | 2,000.231 → 519.570 | 2,076.772 → 549.776 | 1 → 1 | 738,586 → 738,586 | +74.0% |
+| `cache.decode128` | 2,101.421 → 626.758 | 2,109.131 → 621.515 | 2,229.427 → 708.906 | 2 → 2 | 738,558 → 738,558 | +70.5% |
+| `cache.window800` | 262.633 → 214.774 | 220.764 → 183.211 | 426.342 → 343.553 | 1,294 → 14 | 33,779 → 22,579 | +17.0% |
+| `transport.123524B` | 240.726 → 210.760 | 239.032 → 199.109 | 294.175 → 378.334 | 1,556 → 1,547 | 466,229 → 326,476 | +16.7% |
+| `turns.full800` | 619.903 → 367.831 | 612.777 → 359.164 | 857.051 → 580.654 | 13,304 → 5,776 | 1,139,218 → 562,074 | +41.4% |
+| `turns.append` | 603.122 → 356.130 | 593.984 → 340.185 | 950.732 → 625.902 | 12,503.50 → 5,429.80 | 1,090,348.30 → 530,324.50 | +42.7% |
+| `viewed_images` | 636.680 → 191.098 | 622.676 → 187.577 | 1,001.955 → 279.564 | 14,428 → 3,229 | 1,474,314 → 492,623 | +69.9% |
+| `needs_you.128+32` | 36.598 → 19.219 | 30.920 → 19.004 | 60.964 → 28.209 | 382 → 267 | 47,168 → 46,553 | +38.5% |
+| `stream.split` | 6.834 → 5.786 | 6.758 → 5.604 | 13.667 → 13.485 | 76.61 → 69.77 | 16,532.64 → 6,498.23 | +17.1% |
+| `stream.split+tail` | 7.517 → 6.469 | 7.430 → 6.415 | 14.900 → 15.209 | 83.85 → 77 | 16,909.49 → 6,875.08 | +13.7% |
+| `markdown.full` | 245.682 → 229.656 | 239.016 → 221.973 | 366.047 → 388.825 | 3,463 → 3,015 | 619,405 → 606,285 | +7.1% |
+| `markdown.prefix` | 121.452 → 113.484 | 124.846 → 118.483 | 239.797 → 215.280 | 1,743.88 → 1,520.68 | 281,735.32 → 275,219.98 | +5.1% |
+| `task_index` | 55.208 → 57.393 | 54.434 → 54.971 | 68.805 → 96.173 | 1,081 → 1,081 | 59,314 → 59,314 | -1.0% |
+| `sort.corpus67` | 195.746 → 201.986 | 185.974 → 187.687 | 346.773 → 364.590 | 3,900 → 3,900 | 405,017 → 405,017 | -0.9% |
+| `sort.search400` | 480.226 → 465.870 | 466.286 → 454.888 | 783.898 → 738.525 | 7,742 → 7,742 | 663,174 → 663,174 | +2.4% |
+| `ffi.sort400` | 924.006 → 910.725 | 902.466 → 895.917 | 1,447.824 → 1,462.130 | 12,569 → 12,569 | 2,324,900 → 2,324,900 | +0.7% |
+| `stream.repair` | 7.836 → 7.456 | 6.689 → 6.722 | 27.263 → 20.315 | 13.37 → 13.37 | 24,955.30 → 24,955.30 | -0.5% |
+| `answer.corpus15` | 5.508 → 4.359 | 4.413 → 4.273 | 8.378 → 7.099 | 196 → 196 | 23,218 → 23,218 | +3.2% |
+| `continuity.apply` | 36.337 → 32.447 | 31.459 → 31.432 | 58.019 → 51.205 | 8 → 8 | 17,886 → 17,886 | +0.1% |
+| `patch.encode512` | 6.014 → 6.059 | 5.907 → 5.820 | 8.039 → 8.126 | 1 → 1 | 54,489 → 54,489 | +1.5% |
+| `patch.publish` | 0.768 → 0.867 | 0.766 → 0.792 | 1.044 → 1.510 | 7 → 7 | 3,478 → 3,478 | -3.4% |
+| `runtime.dispatch` | 1.714 → 1.865 | 1.411 → 1.748 | 3.030 → 3.281 | 1.03 → 1.03 | 2,583 → 2,583 | -23.9% |
+| `runtime.drain` | 1.832 → 2.023 | 1.774 → 1.985 | 4.015 → 3.736 | 1 → 1 | 2,553 → 2,553 | -11.9% |
+| `runtime.drain512` | 44.067 → 47.255 | 44.731 → 49.111 | 75.704 → 75.227 | 1 → 1 | 54,489 → 54,489 | -9.8% |
+
+The cache already used a compile-time byte table. Eight slices add 7 KiB of read-only tables and no heap requests.
+The header and payload stay separate. The window saves 1,280 requests by checking borrowed context prefixes rather
+than formatting tags. Frame validation borrows the raw array and checks its shape after the JSON reader has consumed
+it in the original document. That removes the array copy and a list of raw references. Each decoded item still owns
+its ID, kind, role and raw bytes: 1,536 requests for those fields alone. No change to error precedence or routing.
+
+Turn lists borrow rows, take timestamps before removing the final answer, and move arrays into the output. Viewed
+images stop visiting turns after the first tool group, without materializing the transcript JSON. The list indexes
+are lookup-only: stable input order and sorts still determine badge rows. Stream cuts use original byte offsets;
+plain Markdown cells avoid gap buffers and unquoted blocks avoid temporary line lists.
+
+**Regressions and limits.** All 13 targeted rows improved at p50 in all three pairs. No row requested more bytes
+or allocations. Pooled p99 **increased** for transport (+28.6%), split plus tail (+2.1%) and full Markdown (+6.2%).
+Transport p99 by pair was 308.958 → 222.069, 277.193 → 383.474 and 263.325 → 309.330 µs. Keep the 139,753-byte
+saving per frame and the consistent median gains, but do not claim a tail improvement. `task_index` rose 4.0% at the
+mean, 1.0% at p50 and 39.8% at p99 with unchanged allocations. The shared host also showed increases in unchanged
+controls: sort corpus, publication and dispatch (all three timings), FFI sort (p99), repair (p50), patch encoding
+(mean and p99), drain and drain512 (mean and p50). Control p50 drift ranged from 3.2% faster to 23.9% slower;
+these runs do not isolate the cause of the tail changes or establish device latency.
 
 ## Host-only boundary diagnostics
 

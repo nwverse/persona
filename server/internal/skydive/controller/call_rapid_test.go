@@ -10,9 +10,11 @@ import (
 )
 
 // TestRapidReconcileLatchesAndLeaseMonotonicity drives random authoritative state snapshots through Reconcile and
-// checks the safety invariants after every step: an emergency stop or human preemption latch clears queued video,
-// revokes an active lease and fires the matching interruption hook exactly on the transition; a latched state keeps
-// its queue empty; and a non-zero lease epoch never goes backwards, with no re-grant of an old epoch after reset.
+// checks safety invariants against an independent oracle after every step: an emergency stop or human preemption
+// latch clears queued video, revokes an active lease and fires the matching interruption hook exactly on the
+// transition; a latched call stays latched until a strictly newer generation with a non-decreasing human epoch
+// arrives; stale snapshots never regress generation, human epoch, lease epoch or approval revision; and an unchanged
+// autopilot adopts newer lease bindings without regressing on stale lower values.
 func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		var hooks []skydive.InterruptKind
@@ -24,7 +26,12 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 		})
 		base := time.Unix(1000, 0)
 		maxLeaseSeen := call.Snapshot().LeaseEpoch
+		maxApprovalByLease := map[int64]int64{call.Snapshot().LeaseEpoch: call.Snapshot().ApprovalRevision}
 		lastGeneration := call.Snapshot().Generation
+		lastHumanEpoch := call.Snapshot().HumanEpoch
+		latched := func(st skydive.State) bool {
+			return st.Mode == skydive.ModeEmergencyStop || st.Phase != skydive.PhaseRunning || st.HumanPreempted
+		}
 		steps := rapid.IntRange(1, 40).Draw(rt, "steps")
 		for i := 0; i < steps; i++ {
 			// Queue a few frames at one-second spacing so valid submissions are accepted before each reconcile.
@@ -39,9 +46,15 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 				LeaseEpoch:       rapid.Int64Range(0, 7).Draw(rt, "lease"),
 				ApprovalRevision: rapid.Int64Range(0, 3).Draw(rt, "approval"),
 				HumanEpoch:       rapid.Int64Range(0, 9).Draw(rt, "humanEpoch"),
+				Generation:       rapid.Int64Range(0, 5).Draw(rt, "generation"),
 				HumanPreempted:   rapid.Bool().Draw(rt, "humanPreempted"),
 				Reason:           rapid.SampledFrom([]string{"", "owner", "hub stop"}).Draw(rt, "reason"),
 			}
+			stoppedIn := in.Mode.Valid() && (in.Mode == skydive.ModeEmergencyStop || in.Phase == skydive.PhaseStopped)
+			preemptIn := in.Mode.Valid() && !stoppedIn && (in.HumanPreempted || in.Phase == skydive.PhasePaused)
+			runningIn := in.Mode.Valid() && !stoppedIn && !preemptIn
+			stale := in.Generation < prev.Generation || in.HumanEpoch < prev.HumanEpoch
+			prevLatched := latched(prev)
 			beforeHooks := len(hooks)
 			call.Reconcile(in)
 			after := call.Snapshot()
@@ -64,6 +77,37 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 					rt.Fatalf("unexpected hook %v on in=%+v before=%+v after=%+v", newHooks, in, prev, after)
 				}
 			}
+			// Safety oracle: a latched call stays latched unless this snapshot is a strictly newer authoritative
+			// owner reset with a non-decreasing human epoch, and stale snapshots never change local state.
+			if runningIn && (stale || prevLatched && in.Generation <= prev.Generation) {
+				if after != prev {
+					rt.Fatalf("stale or non-reset snapshot changed latched state: in=%+v before=%+v after=%+v", in, prev, after)
+				}
+			}
+			if !in.Mode.Valid() && after != prev {
+				rt.Fatalf("invalid mode snapshot changed state: in=%+v before=%+v after=%+v", in, prev, after)
+			}
+			if preemptIn && in.HumanEpoch < prev.HumanEpoch && after != prev {
+				rt.Fatalf("stale preemption snapshot changed state: in=%+v before=%+v after=%+v", in, prev, after)
+			}
+			if runningIn && !stale && in.Generation > prev.Generation {
+				if after.Generation != in.Generation || after.HumanEpoch != in.HumanEpoch || after.Phase != skydive.PhaseRunning ||
+					after.HumanPreempted || after.Mode == skydive.ModeEmergencyStop {
+					rt.Fatalf("authoritative reset did not clear latch and raise floors: in=%+v before=%+v after=%+v", in, prev, after)
+				}
+			}
+			// Unchanged autopilot must adopt newer lease/approval values and ignore stale lower ones.
+			if runningIn && !stale && !prevLatched && in.Generation <= prev.Generation && in.Mode == skydive.ModeAutopilot &&
+				prev.Mode == skydive.ModeAutopilot && prev.Phase == skydive.PhaseRunning && !prev.Revoked && in.LeaseEpoch > 0 && in.ApprovalRevision > 0 {
+				newer := in.LeaseEpoch > prev.LeaseEpoch || in.LeaseEpoch == prev.LeaseEpoch && in.ApprovalRevision > prev.ApprovalRevision
+				if newer {
+					if after.Mode != skydive.ModeAutopilot || after.LeaseEpoch != in.LeaseEpoch || after.ApprovalRevision != in.ApprovalRevision {
+						rt.Fatalf("newer lease binding was not applied: in=%+v before=%+v after=%+v", in, prev, after)
+					}
+				} else if after.LeaseEpoch != prev.LeaseEpoch || after.ApprovalRevision != prev.ApprovalRevision {
+					rt.Fatalf("stale lease binding regressed state: in=%+v before=%+v after=%+v", in, prev, after)
+				}
+			}
 			if isStopped {
 				if after.Mode != skydive.ModeEmergencyStop || after.Phase != skydive.PhaseStopped {
 					rt.Fatalf("stopped state split: %+v", after)
@@ -80,10 +124,8 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 					rt.Fatalf("preempted state kept an unrevoked lease: %+v", after)
 				}
 			}
-			if isStopped || isPaused {
-				if q := call.VideoStats().Queued; q != 0 {
-					rt.Fatalf("latched state kept %d queued frames: %+v", q, after)
-				}
+			if (isStopped || isPaused) && call.VideoStats().Queued != 0 {
+				rt.Fatalf("latched state kept %d queued frames: %+v", call.VideoStats().Queued, after)
 			}
 			if after.Generation < lastGeneration {
 				rt.Fatalf("generation went backwards: %d < %d", after.Generation, lastGeneration)
@@ -91,12 +133,24 @@ func TestRapidReconcileLatchesAndLeaseMonotonicity(t *testing.T) {
 			if after.Generation > lastGeneration {
 				lastGeneration = after.Generation
 			}
+			if after.HumanEpoch < lastHumanEpoch {
+				rt.Fatalf("human epoch went backwards: %d < %d", after.HumanEpoch, lastHumanEpoch)
+			}
+			if after.HumanEpoch > lastHumanEpoch {
+				lastHumanEpoch = after.HumanEpoch
+			}
 			if after.LeaseEpoch > 0 {
 				if after.LeaseEpoch != prev.LeaseEpoch && after.LeaseEpoch <= maxLeaseSeen {
 					rt.Fatalf("old lease epoch %d re-granted (max %d, prev=%+v after=%+v)", after.LeaseEpoch, maxLeaseSeen, prev, after)
 				}
 				if after.LeaseEpoch > maxLeaseSeen {
 					maxLeaseSeen = after.LeaseEpoch
+				}
+				if after.ApprovalRevision > maxApprovalByLease[after.LeaseEpoch] {
+					maxApprovalByLease[after.LeaseEpoch] = after.ApprovalRevision
+				} else if after.ApprovalRevision < maxApprovalByLease[after.LeaseEpoch] {
+					rt.Fatalf("approval revision went backwards for lease %d: %d < %d (prev=%+v after=%+v)",
+						after.LeaseEpoch, after.ApprovalRevision, maxApprovalByLease[after.LeaseEpoch], prev, after)
 				}
 			}
 		}

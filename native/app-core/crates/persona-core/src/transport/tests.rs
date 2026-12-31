@@ -876,6 +876,50 @@ fn deep_nesting_does_not_overflow_the_stack() {
 }
 
 #[test]
+fn frame_array_gate_checks_shape_before_routing_without_changing_faults() {
+    for event in ["items", "hello"] {
+        for (key, later) in [("items", "null"), (r"it\u0065ms", "[]")] {
+            let frame = |first: &str, extra: &str| {
+                format!(
+                    "{{\n  \"type\":\"{event}\",\"machine_id\":\"m\",\"session_id\":\"s\",\n  \"{key}\": \t{first},\"items\":{later}{extra}}}"
+                )
+            };
+            // A raw array, not a generic JSON tree: numbers in a skipped slot need not fit a double.
+            for value in ["1e999", "{}", "true", r#""\ud800""#, r#""[]""#] {
+                assert_eq!(refused(decode_frame(frame(value, "").as_bytes())), "wrong_type: items");
+                assert_eq!(
+                    refused(decode_frame(frame(value, ",\"rows\":false").as_bytes())),
+                    "wrong_type: rows"
+                );
+            }
+            for n in 0..8 {
+                let mut entries = vec![ITEM; n];
+                entries.extend(["1e999", "{}"]);
+                let array = format!("[ {} ]", entries.join(", \n"));
+                let result = decode_frame(frame(&array, "").as_bytes());
+                if event == "items" {
+                    assert_eq!(refused(result), format!("bad_item: items[{n}] not_object"));
+                } else {
+                    assert!(matches!(result, Ok(Frame::Other)));
+                }
+            }
+            for broken in ["[1,]", "[01]", "[null,{\"x\":}]", "[[true]]x"] {
+                let json = frame(broken, "");
+                let at = serde_json::from_str::<IgnoredAny>(&json).unwrap_err();
+                assert_eq!(
+                    decode_frame(json.as_bytes()).unwrap_err(),
+                    DecodeError::Malformed {
+                        truncated: at.is_eof(),
+                        line: at.line(),
+                        column: at.column()
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_large_page_keeps_every_item() {
     let items: Vec<String> = (0..5000)
         .map(|n| format!(r#"{{"id":"l{n}#0","seq":{n},"role":"assistant","kind":"text","text":"line \"{n}\" é\n"}}"#))

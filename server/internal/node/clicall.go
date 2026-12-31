@@ -1347,7 +1347,7 @@ func (n *Node) fillSkillBranch(ctx context.Context, in localext.SkillRequest, f 
 		f.ManagedPaths = localext.NewManagedSettingsPaths(
 			claudeManagedSettings, claudeManagedSettingsDirs,
 			claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs)
-		f.UserOverrides = n.userSkillsOff(f.ProfileDir, in.Cwd)
+		f.UserOverrides = n.profiles().UserSkillsOff(f.ProfileDir, in.Cwd)
 	} else if f.AgentError == nil && plan.Codex {
 		n.fillCodexSkillFacts(in.SessionID, in.Cwd, target.Launcher, &f)
 	}

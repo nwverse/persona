@@ -61,7 +61,7 @@ func newUnreadableRig(t *testing.T, failures int32) *unreadableRig {
 			r.mu.Unlock()
 			return ApplyReceipt(r.store.load, r.store.save, in, expected, now)
 		},
-		StartWorkerFn: func(context.Context, string, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
+		StartWorkerFn: func(context.Context, string, assistantwire.RolePipelineStage, assistantwire.ResolvedLaunchWire, any, any, string, string, proto.StartIdempotencyKey) (proto.Session, error) {
 			r.starts.Add(1)
 			return proto.Session{SessionID: "new", MachineID: "box", Agent: "codex"}, nil
 		},

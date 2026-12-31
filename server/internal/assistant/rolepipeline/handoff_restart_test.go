@@ -327,7 +327,7 @@ func (r *restartHandoffRig) managerHost() ManagerHost {
 	h.NewWorktreeFn = func(_ context.Context, _ string, stageIndex int, _, cwd string, _ WorkspacePermit) (string, error) {
 		return fmt.Sprintf("%s-wt-%d", cwd, stageIndex), nil
 	}
-	h.StartWorkerFn = func(_ context.Context, _ string, resolved assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
+	h.StartWorkerFn = func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, resolved assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, key proto.StartIdempotencyKey) (proto.Session, error) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.startErr != nil {

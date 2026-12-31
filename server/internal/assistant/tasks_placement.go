@@ -15,12 +15,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
@@ -722,43 +722,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	// Project, direction and decision context follows the assignment unless skipped.
-	direction := s.taskDirectionOf(ctx, t)
-	includeMemory, slimMemory := knowledge.ProjectMemoryDispatchBehavior(knowledge.ResolveProjectMemoryMode(t.ProjectMemoryMode, t.SkipProjectMemory, slim))
-	background := ""
-	if includeMemory {
-		background = s.projectHandoffContextForTodoMode(ctx, m.ID, t.Cwd, direction, s.todoForPlanContext(t), slimMemory)
-	}
-	var repoPaths []string
-	if t.usesPreparedWorkspace() {
-		for _, repo := range t.WorkspaceResolved.Repositories {
-			if repo.AbsolutePath == t.Cwd {
-				continue
-			}
-			repoPaths = append(repoPaths, repo.AbsolutePath)
-			if includeMemory {
-				if info := s.projectHandoffContextForTodoMode(ctx, m.ID, repo.AbsolutePath, direction, Todo{}, slimMemory); info != "" {
-					background = strings.TrimSpace(background + "\n\n" + repo.AbsolutePath + "\n" + info)
-				}
-			}
-		}
-	}
-	if !freshRerun {
-		if decisions := s.todoHandoffDecisionsContext(ctx, t.TodoID); decisions != "" {
-			background = strings.TrimSpace(background + "\n\n" + decisions)
-		}
-	}
 	handoffTask := *t
 	handoffTask.Goal = contract.Goal
-	carried := s.handOffMemory(ctx, handoffTask, m.ID)
-	if memory := carried.dispatch.Slot(); memory != "" {
-		background = strings.TrimSpace(background + "\n\n" + memory)
-		noteCtx, todoID := context.WithoutCancel(ctx), t.TodoID
-		defer func() {
-			if err == nil && sid != "" && t.deferredStart == nil {
-				s.noteHandOffMemory(noteCtx, t.Supervisor, todoID, carried)
-			}
-		}()
-	}
+	carryBg := t.roleStage == nil || rolepipeline.StageCarriesTaskContext(*t.roleStage, resolved, tierPickRes != nil && tierPickRes.Tier.Readonly) && s.todoAllowsOwnerContext(ctx, current, t)
+	background, repoPaths, carried, noteMem := s.taskHandoffBackground(ctx, m.ID, t.Cwd, &handoffTask, slim || t.roleStage != nil, carryBg, !freshRerun)
+	defer func() { rolepipeline.RunOnStarted(sid, err, t.deferredStart == nil, noteMem) }()
 	if background != "" {
 		prompt += "\n\n" + background
 	}
@@ -770,11 +738,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			prompt += "\n\n" + framework // old nodes must receive every required rule
 		}
 	}
-	if s.settings(ctx).NotesEnabled() && !facts.Guest {
-		if todo, ok := s.todoNow(t.TodoID); ok && todo.Origin != "" && todo.DoneAt == nil {
-			prompt = s.withAgentNotes(ctx, m, t.Cwd, t.TodoID, t.AgentNotes, prompt)
-		}
-	}
+	prompt = s.withTodoAgentNotes(ctx, m, t.Cwd, t.TodoID, t, prompt)
 	basePrompt := prompt
 	var handed handedAttachments
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
