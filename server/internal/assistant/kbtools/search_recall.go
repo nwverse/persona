@@ -112,7 +112,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	}
 	var entries []memoryapp.Entry
 	if reuse {
-		entries = semanticMainFacts(readCtx, c.sessionPlaces, e, reader, query, personal).entries
+		entries = semanticMainFacts(readCtx, c.sessionPlaces, e, reader, query, personal, extwire.MemoryTimeoutScopeSearch).entries
 	} else {
 		bounds := extmgr.DefaultMemoryReadBounds()
 		bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch

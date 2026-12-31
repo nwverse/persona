@@ -142,7 +142,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 	semanticCtx = context.WithValue(semanticCtx, injectTraceKey{}, provider)
 	trace.branchesStarted()
 	result := readMainBranch(semanticCtx, func() semanticFacts {
-		return semanticMainFacts(semanticCtx, c.sessionPlaces, e, reader, query, personal)
+		return semanticMainFacts(semanticCtx, c.sessionPlaces, e, reader, query, personal, extwire.MemoryTimeoutScopeMain)
 	})
 	reason := provider.reasonOr("")
 	state := result.state()
@@ -188,7 +188,7 @@ func readMainBranch[T any](ctx context.Context, read func() T) T {
 	return zero
 }
 
-func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
+func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Engine, reader memorySearchReader, query string, personal bool, scope extwire.MemoryTimeoutScope) semanticFacts {
 	if reader == nil {
 		return semanticFacts{}
 	}
@@ -206,7 +206,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
-	bounds.TimeoutScope = extwire.MemoryTimeoutScopeMain
+	bounds.TimeoutScope = scope
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, personal)
 	classifyPrimaryReads(ctx, reads)
 	if main {

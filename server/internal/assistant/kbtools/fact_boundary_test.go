@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -23,7 +24,7 @@ func TestRecallResultBoundaries(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
-	main := semanticMainFacts(t.Context(), nil, h.e, c.memorySource.(memorySearchReader), "warehouse delivery", true)
+	main := semanticMainFacts(t.Context(), nil, h.e, c.memorySource.(memorySearchReader), "warehouse delivery", true, extwire.MemoryTimeoutScopeMain)
 	scope := workerScope{project: "atlas"}
 	candidates, _ := c.readSharedFacts(t.Context(), "warehouse delivery", scope)
 	worker := memoryEntries(scope.visible(t.Context(), nil, h.e, candidates, &workerRecallCounts{}))
