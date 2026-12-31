@@ -165,7 +165,7 @@ export function notePageState(page?: OkrPage<OkrProgressNote>): OkrNotePageState
 }
 
 export function pointPageState(page?: OkrPage<OkrMetricPoint>): OkrPointPageState {
-  const items = Array.isArray(page?.items) ? [...page.items] : [];
+  const items = page?.items ?? [];
   const cursor = page?.next_cursor;
   return {
     items,
