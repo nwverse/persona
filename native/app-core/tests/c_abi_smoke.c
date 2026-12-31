@@ -1785,11 +1785,32 @@ static void check_needs_you(const char *fixtures) {
                 fail("needs_you", name, "wrong header not detected");
             }
         }
+        if (strcmp(name, "rows_go_oldest_first") == 0) {
+            /* The last card is one nanosecond after the dialog, despite its earlier local date. */
+            JValue *input = jclone(jget(c, "input"));
+            JValue *dialog = jat(jget(input, "sessions"), 1);
+            JValue *cards = jget(input, "interactions");
+            if (!jset(dialog, "state_since", jstring("2024-03-01T08:00:00.123456+08:00")) ||
+                !jset(dialog, "updated_at", jstring("2024-02-29T18:30:01-05:30")) ||
+                !jset(jat(cards, 0), "created_at", jstring("2024-02-29T18:30:00.123456001-05:30")) ||
+                !jset(jat(cards, 1), "created_at", jstring("2024-03-01T00:00:00.123Z"))) {
+                fail("needs_you", name, "cannot construct offset snapshot");
+            }
+            JValue *offsets = project_case(persona_core_project_needs_you, input);
+            if (!offsets || !jequal(offsets, jget(c, "expected"))) {
+                fail("needs_you", name, "offset timestamps changed the row order or counts");
+            }
+            jfree(offsets);
+            jfree(input);
+        }
         jfree(expected);
         jfree(actual);
     }
     jfree(doc);
     if (matched != count) fail("needs_you", "manifest", "not every case matched");
+    expect_empty(persona_core_project_needs_you, "needs_you", "invalid_offset",
+        "{\"sessions\":[{\"machine_id\":\"m\",\"session_id\":\"s\",\"updated_at\":\"2024-03-01T00:00:00+24:00\"}],"
+        "\"interactions\":[],\"mutes\":{\"sessions\":[],\"spaces\":[],\"allowed\":[]},\"quiet\":[]}");
     expect_empty(persona_core_project_needs_you, "needs_you", "missing_fields", "{}");
     expect_empty(persona_core_project_needs_you, "needs_you", "invalid_json", "not JSON");
     expect_empty(persona_core_project_needs_you, "needs_you", "blank_session",

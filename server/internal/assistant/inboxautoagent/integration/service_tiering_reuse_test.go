@@ -210,14 +210,22 @@ func TestServiceL1ForbidsAgentAndL2AdmissionBoundaries(t *testing.T) {
 		t.Fatalf("L1 item must NEVER schedule auto_start_at, got %v", sugL1["auto_start_at"])
 	}
 
-	// 4. L2 rejects unmistakably shallow lookup-only agent instructions.
+	// 4. L2 shallow lookup-only instructions start with a non-blocking hint instead of a rejection.
 	res = callInboxSuggestAs(t, s, "twin-l2", map[string]any{
 		"kind":            "agent",
 		"text":            "Search the knowledge base and draft a reply to Bob",
 		"processing_turn": "turn-l2",
 	})
-	if !res.IsError || !strings.Contains(toolResultText(res), "simple knowledge-base") {
-		t.Fatalf("expected shallow lookup rejection on L2, got isError=%v text=%q", res.IsError, toolResultText(res))
+	if res.IsError {
+		t.Fatalf("shallow lookup agent should be allowed with a hint, got error: %q", toolResultText(res))
+	}
+	if !strings.Contains(toolResultText(res), "single knowledge-base") {
+		t.Fatalf("expected shallow-lookup hint in tool result, got %q", toolResultText(res))
+	}
+	l2Shallow := getItemState(t, s, "item-l2")
+	shallowSug, _ := l2Shallow["suggestion"].(map[string]any)
+	if shallowSug == nil || shallowSug["kind"] != "agent" {
+		t.Fatalf("expected agent suggestion stored for shallow lookup, got %+v", shallowSug)
 	}
 
 	// 5. L2 accepts genuine multi-step investigation and schedules auto_start_at.

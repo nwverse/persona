@@ -125,6 +125,9 @@ the same row. `rows` keeps muted, quiet and held-question rows. `badge_rows` is 
 order; its length is both `badge` and `header` (also the filter).
 [The counts sample](../../spec/fixtures/counts/view_samples.json) supplies `bot_homes`, a subset of `badge` omitted
 when zero. The Rust, C11, host JNI and ArkTS replays compare complete results without applying `known_differences`.
+Rows and cards use the UTC instant, not the local date or the spelling of the offset. The shared timestamp parser
+accepts `Z`/`z` or `±HH:MM` and keeps nanoseconds. A malformed timestamp still rejects the snapshot; a missing one
+sorts first. The host bindings also replay `rows_go_oldest_first` with mixed offsets against its original result.
 
 `persona_core_project_needs_you` returns an owned JSON buffer (empty on failure). `NativeBridge.projectNeedsYou`
 returns an empty string on failure and is excluded by `release-android` and the packaged symbol check. Neither

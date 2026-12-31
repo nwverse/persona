@@ -58,12 +58,17 @@ fn component(s: &str) -> String {
     encoded
 }
 
+/// Membership outlives disk eligibility. Keep this split identical for opening and retiring a stored chat.
+fn scoped_pair(chat: &str) -> (&str, &str) {
+    chat.rsplit_once('|').unwrap_or(("", chat))
+}
+
 impl Storage {
     pub fn pin(&mut self, chat: &str) -> Option<Key> {
         if self.scopes.is_empty() {
             return None;
         }
-        let (scope, pair) = chat.rsplit_once('|').unwrap_or(("", chat));
+        let (scope, pair) = scoped_pair(chat);
         let (machine, session) = pair.split_once('/')?;
         if machine.is_empty() || session.is_empty() || chat.starts_with('|') && scope.is_empty() {
             return None;
@@ -234,7 +239,7 @@ impl Worker {
         let retired: Vec<_> = self
             .chats
             .iter()
-            .filter(|(_, c)| c.key.as_ref().is_some_and(|k| k.scope == id))
+            .filter(|(chat, c)| (c.stored_open || c.key.is_some()) && scoped_pair(chat).0 == id)
             .map(|(chat, _)| chat.clone())
             .collect();
         for chat in retired {
