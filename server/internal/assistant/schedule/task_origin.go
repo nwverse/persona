@@ -4,10 +4,13 @@ import (
 	"context"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
-	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// originTaskKind is conversationhistory.OriginTask's persisted origin value. The schedule package must not import
+// conversationhistory because its tests import schedule, which would create a test import cycle.
+const originTaskKind = "task"
 
 // scheduleOriginStore is the small read-only host the origin book needs to read the persisted ledger. The schedule
 // component does not own conversation starts, so the other origin-book callbacks are unused by Of.
@@ -89,7 +92,7 @@ func (c *Component) TaskOriginForRun(ctx context.Context, machine, self string) 
 	}
 	book := origins.NewBook(scheduleOriginStore{store: store})
 	record, read := book.Of(ctx, self)
-	if !read || !record.Is(conversationhistory.OriginTask) || !record.ByStart() ||
+	if !read || !record.Is(originTaskKind) || !record.ByStart() ||
 		record.Ref() != task.ID || record.Visitor() || record.VisitorTree() != "" ||
 		!record.Names(machine) {
 		return "", "", false
