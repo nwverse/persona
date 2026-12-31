@@ -13,6 +13,7 @@ import (
 
 var ErrStorageChoiceRequired = i18n.Err("extension-storage.choice_required")
 var ErrStorageChoiceChanged = i18n.Err("extension-storage.restore_changed")
+var ErrRetainedDataVersion = i18n.Err("extension-storage.reinstall_incompatible")
 
 type reconnectStore interface {
 	StorageRetentionStore
@@ -51,10 +52,10 @@ func (r *Registry) offerReinstall(ctx context.Context, pv *Preview, cur *Extensi
 		return nil
 	}
 	row := Record{ID: m.ID, Version: m.Version, Origin: pv.source.String(), MarketKey: pv.verifiedMarketKey, PackageDigest: pv.fingerprint, Granted: m.Permissions}
-	// Never offer a different provider's data. The existing explicit purge
-	// path still needs a preview when ordinary reinstall is incompatible.
+	// The preview must remain available for the explicit purge path even
+	// when the candidate cannot reconnect the retained data.
 	if err := store.PrepareExtensionReinstall(ctx, &row); err != nil {
-		if errors.Is(err, ErrIdentity) {
+		if errors.Is(err, ErrIdentity) || errors.Is(err, ErrRetainedDataVersion) {
 			return nil
 		}
 		return err

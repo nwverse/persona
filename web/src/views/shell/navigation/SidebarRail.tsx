@@ -1,7 +1,7 @@
 // ── the rail: the sidebar folded to its icons on a wide screen (#2524) ──
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../../i18n";
-import { conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
+import { directionExecuting, conversationDirections, hasConversationHomes, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { sidebarConversations } from "../../../lib/direction-conversations";
 import { useFolded } from "../../../lib/use-folded";
@@ -134,7 +134,7 @@ export function SidebarRail({ route, onSearch: rawOnSearch, onNewAgent: rawOnNew
   const order = useMemo(() => personaChatOrder({
     assistant, conversations: chats, taskChats, derivedKey: derived ? activeKey : undefined,
     preview, mutes, recentCount: convPlacement.recentLimit, sections: convPlacement,
-    treeRunningIds: new Set(conversations.filter((c) => c.running).map((c) => c.id)),
+    treeRunningIds: new Set(conversations.filter(directionExecuting).map((c) => c.id)),
     treeNeedsYouIds: new Set(tree?.directions.filter((d) => d.counts.needs_you).map((d) => d.id)),
   }), [assistant, chats, taskChats, derived, activeKey, preview, mutes, convPlacement, conversations, tree]);
   const { isFolded } = useTagGroupFolds(order.tagGroups, activeKey);

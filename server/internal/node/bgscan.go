@@ -181,3 +181,19 @@ func (n *Node) scanBackgroundLater(path string, sc *bgScan, off int64, m transcr
 	sc.off, sc.meta, sc.seen, sc.pending = off, m, seen, false
 	sc.mu.Unlock()
 }
+
+// bgUltracode is what path's background scan saw last of the ultracode switch, nothing while its first read runs.
+func (n *Node) bgUltracode(path string) (*bool, time.Time) {
+	n.mu.Lock()
+	sc := n.transcriptMetaCache.Scans().Value(path)
+	n.mu.Unlock()
+	if sc == nil {
+		return nil, time.Time{}
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.pending {
+		return nil, time.Time{}
+	}
+	return sc.meta.Ultracode, sc.meta.UltracodeAt
+}

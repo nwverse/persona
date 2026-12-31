@@ -160,7 +160,7 @@ export function RulesPanel({
 
       <section className="rounded-card bg-surface p-3.5 shadow-card">
         <div className="mb-2.5 flex flex-wrap items-center gap-2">
-          <h3 className="text-card-title font-semibold text-ink">{t("settings-inbox-automation.verdict_section_title")}</h3>
+          <h3 className="text-meta font-semibold text-ink">{t("settings-inbox-automation.verdict_section_title")}</h3>
           <Pill>{t("settings-inbox-automation.verdict_contract_badge")}</Pill>
         </div>
         <div className="grid gap-2 sm:grid-cols-3">

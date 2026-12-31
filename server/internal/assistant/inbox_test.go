@@ -1390,7 +1390,7 @@ func TestInboxMailClippedFollowsTheBodyRead(t *testing.T) {
 			// An earlier read's answer must not outlive a read that stored no text.
 			stale := true
 			it.MailBodyTruncated = &stale
-			if !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
+			if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) {
 				t.Fatal("the body was not read")
 			}
 			out := mailClippedDetail(t, h.routes(), it.ID)

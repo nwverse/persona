@@ -149,17 +149,19 @@ func browserArgs(profile string) []string {
 
 // previewBrowser is a running browser.
 type previewBrowser struct {
-	name    string // "Google Chrome 131"
-	cdp     *cdpConn
-	stop    func() // ends the process and its children
-	exited  chan struct{}
-	stderr  *osproc.TailBuffer
-	mu      sync.Mutex
-	pages   map[string]*previewTab // by CDP session
-	targets map[string]*previewTab // by target id
+	name      string // "Google Chrome 131"
+	cdp       *cdpConn
+	stop      func() // ends the process and its children
+	exited    chan struct{}
+	stderr    *osproc.TailBuffer
+	proxyAuth remoteProxyAuth // the loopback policy proxy's per-instance credential for remote URL tabs
+	mu        sync.Mutex
+	pages     map[string]*previewTab // by CDP session
+	targets   map[string]*previewTab // by target id
 }
 
-// Host is the node's browser and its tabs.
+// Host is the node's browser and its tabs. A Host with remote set runs a Persona-managed remote URL browser instead
+// of the local dev-server preview browser (docs/web/preview.md "Remote URL browser").
 type Host struct {
 	mu       sync.Mutex
 	b        *previewBrowser
@@ -167,6 +169,40 @@ type Host struct {
 	tabs     int
 	idle     *time.Timer
 	closed   bool
+	remote   *remoteHostSettings
+}
+
+// remoteHostSettings fixes what a remote URL browser Host differs in: its own profile folder, idle timeout, tab
+// ceiling and private-network policy (one browser instance per policy, so an allowed tab can never lend its
+// allowance to a stricter one).
+type remoteHostSettings struct {
+	allowPrivate bool
+}
+
+// NewRemoteHost returns a Host for the Persona-managed remote URL browser with the given private-network policy.
+func NewRemoteHost(allowPrivate bool) Host {
+	return Host{remote: &remoteHostSettings{allowPrivate: allowPrivate}}
+}
+
+func (h *Host) tabsMax() int {
+	if h.remote != nil {
+		return remoteTabsMax
+	}
+	return previewTabsMax
+}
+
+func (h *Host) idleAfter() time.Duration {
+	if h.remote != nil {
+		return remoteIdle
+	}
+	return previewIdle
+}
+
+func (h *Host) startBrowser(ctx context.Context) (*previewBrowser, error) {
+	if h.remote != nil {
+		return startRemoteBrowserFn(ctx, h.remote.allowPrivate)
+	}
+	return startPreviewBrowserFn(ctx)
 }
 
 func (b *previewBrowser) alive() bool {
@@ -193,9 +229,9 @@ func (h *Host) acquire(ctx context.Context, logf func(string, ...any)) (*preview
 			h.mu.Unlock()
 			return nil, context.Canceled
 		}
-		if h.tabs >= previewTabsMax {
+		if h.tabs >= h.tabsMax() {
 			h.mu.Unlock()
-			return nil, fmt.Errorf("%d previews are open on this computer already", previewTabsMax)
+			return nil, fmt.Errorf("%d previews are open on this computer already", h.tabsMax())
 		}
 		if b := h.b; b != nil && b.alive() {
 			h.tabs++
@@ -235,7 +271,7 @@ func (h *Host) acquire(ctx context.Context, logf func(string, ...any)) (*preview
 			return nil, context.Canceled
 		}
 		h.mu.Unlock()
-		b, err := startPreviewBrowserFn(ctx)
+		b, err := h.startBrowser(ctx)
 		h.mu.Lock()
 		h.starting = nil
 		close(done)
@@ -267,7 +303,8 @@ func (h *Host) release(logf func(string, ...any)) {
 	if h.idle != nil {
 		h.idle.Stop()
 	}
-	h.idle = time.AfterFunc(previewIdle, func() {
+	idleAfter := h.idleAfter()
+	h.idle = time.AfterFunc(idleAfter, func() {
 		h.mu.Lock()
 		if h.tabs > 0 || h.b != b {
 			h.mu.Unlock()
@@ -276,7 +313,7 @@ func (h *Host) release(logf func(string, ...any)) {
 		h.b, h.idle = nil, nil
 		h.mu.Unlock()
 		b.stop()
-		logf("preview: browser closed after %s without previews", previewIdle)
+		logf("preview: browser closed after %s without previews", idleAfter)
 	})
 }
 
@@ -306,7 +343,12 @@ func startPreviewBrowser(ctx context.Context) (*previewBrowser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("the preview browser's profile folder: %w", err)
 	}
-	args := browserArgs(profile)
+	return startBrowserProcess(ctx, bin, browserArgs(profile), nil)
+}
+
+// startBrowserProcess launches the browser with args (retrying without the sandbox where Linux needs that), runs
+// extraStop when it ends (closing a proxy) and connects to its targets.
+func startBrowserProcess(ctx context.Context, bin browserBin, args []string, extraStop func()) (*previewBrowser, error) {
 	b, v, err := connectBrowser(ctx, bin, args)
 	if noUsableSandbox(err) && !slices.Contains(args, "--no-sandbox") {
 		// Linux without unprivileged user namespaces for this build (Ubuntu's AppArmor rule lets only the packaged
@@ -314,7 +356,20 @@ func startPreviewBrowser(ctx context.Context) (*previewBrowser, error) {
 		b, v, err = connectBrowser(ctx, bin, append([]string{"--no-sandbox"}, args...))
 	}
 	if err != nil {
+		if extraStop != nil {
+			extraStop()
+		}
 		return nil, err
+	}
+	if extraStop != nil {
+		base := b.stop
+		var once sync.Once
+		b.stop = func() {
+			once.Do(func() {
+				base()
+				extraStop()
+			})
+		}
 	}
 	sctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()

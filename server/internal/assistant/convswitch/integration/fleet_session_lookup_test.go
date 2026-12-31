@@ -32,6 +32,7 @@ type fleetLookupBus struct {
 	ctx  context.Context
 	peer *rpc.Peer
 	told *fleetTold
+	svc  *assistant.Service
 }
 
 func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices, deleted ...assistantwire.DeletedSession) fleetLookupBus {
@@ -39,6 +40,8 @@ func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	up := make(chan *rpc.Peer, 1)
 	hub, told := &lookupTestHub{}, &fleetTold{changed: make(chan struct{}, 1)}
+	ruled, _ := devs.(*ruledDevices)
+	oneList := ruled != nil && ruled.oneList // an older hub
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, nil)
 		if err != nil {
@@ -55,7 +58,7 @@ func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices
 				default:
 				}
 				return assistant.Hello{
-					Owner: "owner", Locale: "en", ArchivedApart: true, IncompleteSessions: true,
+					Owner: "owner", Locale: "en", ArchivedApart: !oneList, IncompleteSessions: true,
 					Assistant:       assistant.Placement{MachineID: "box", Machines: []string{"box", "remote"}},
 					DeletedSessions: &assistantwire.DeletedSessions{Sessions: deleted},
 				}, nil
@@ -86,7 +89,7 @@ func fleetLookupPeer(t *testing.T, store assistant.Store, devs assistant.Devices
 	if err := link.WaitConnected(ctx); err != nil {
 		t.Fatal(err)
 	}
-	return fleetLookupBus{ctx, <-up, told}
+	return fleetLookupBus{ctx, <-up, told, svc}
 }
 
 func (b fleetLookupBus) lookup(t *testing.T, machine wireids.MachineID, id wireids.SessionID) *proto.Session {

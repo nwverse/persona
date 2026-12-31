@@ -166,7 +166,7 @@ type wireRow struct {
 	// RevokedGuestRoomID is a restart-persistent tombstone for a revoked/deleted/aborted guest meeting room's
 	// pre-registered GuestRoomID (while GuestRoomID itself is cleared to "" so byGuestRoom stays clear).
 	RevokedGuestRoomID string `json:"revoked_guest_room_id,omitempty"`
-	// Ultracode: what was last seen of ultracode in the process Persona runs this session in (ultracode.go). Written
+	// Ultracode: what was last seen of ultracode in the process Persona runs this session in (agentexec/claude/ultracode). Written
 	// by SetUltracode only, which never makes a record for a session that has none.
 	Ultracode *recordwire.Ultracode `json:"ultracode_process,omitempty"`
 	// PendingSwitch: a switch to another launcher waiting for the next message (launcher_switch.go), kept with the

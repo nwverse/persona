@@ -91,7 +91,7 @@ func (n *Node) verifySwitchIdle(ctx context.Context) bool {
 		if c == nil || c.spec != spec || ctx.Err() != nil {
 			return false
 		}
-		facts, err := c.observeUpdateThreads(ctx)
+		facts, err := c.ObserveUpdateThreads(ctx)
 		if err != nil {
 			return false
 		}

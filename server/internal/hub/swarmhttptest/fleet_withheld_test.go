@@ -141,3 +141,37 @@ func TestFleetRecentStartOfAWithheldChat(t *testing.T) {
 	f.start(t, fleetRow("of-nobody", false))
 	f.page(t, fleetOwner, "session_id=of-nobody", 1)
 }
+
+// The hub answers for a computer that is away with the pages it has of a chat. It does not once the chat is withheld, archived or listed,
+// nor when that is told by a patch, and goes on to for every other chat.
+func TestFleetPagesOfAWithheldChatAreNotKept(t *testing.T) {
+	f := newWithheldFixture(t, false)
+	f.items.Store(&[]proto.Item{{ID: "i1", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "SECRET"}})
+	read := func(id string, status int) string {
+		t.Helper()
+		return string(f.request(t.Context(), t, fleetOwner, http.MethodGet, "/api/v1/sessions/box/"+id+"/items?turns=1", status))
+	}
+	all := []string{"old-chat", "old-one", "chat", "one"}
+	for _, id := range all {
+		if !strings.Contains(read(id, http.StatusOK), "SECRET") {
+			t.Fatalf("%s is not read: %s", id, read(id, http.StatusOK))
+		}
+	}
+	f.items.Store(nil)
+	f.online(t, false)
+	for _, id := range all {
+		if !strings.Contains(read(id, http.StatusOK), "SECRET") {
+			t.Fatalf("%s is not kept", id)
+		}
+	}
+	f.tell(false, []string{"old-chat"}, "chat", "one")
+	read("old-chat", http.StatusNotFound)
+	f.send(t, assistantwire.EventFleetArchivedPatch, map[string]any{"machine_id": "box", "base": 0, "withheld": []string{"old-chat", "chat"}})
+	f.wantResyncs(t, 0)
+	read("chat", http.StatusNotFound)
+	for _, id := range []string{"old-one", "one"} {
+		if !strings.Contains(read(id, http.StatusOK), "SECRET") {
+			t.Errorf("%s is not kept any more", id)
+		}
+	}
+}

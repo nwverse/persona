@@ -3,9 +3,7 @@ package node
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"runtime"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -16,8 +14,8 @@ import (
 
 // DefaultDoctorOptions is this machine's: the same places the node itself uses,
 // without creating or moving any. The pure diagnostic core is
-// machineops/doctor; this root builder binds the node-owned generators, probes
-// and LaunchAgent machinery through narrow ports.
+// machineops/doctor; this root builder binds the node-owned generators and
+// probes through narrow ports.
 func DefaultDoctorOptions() (doctor.Options, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -47,7 +45,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 	if an := (&Node{home: home, dir: dir, bin: bin}); an.agyInstalled() {
 		opts.AgyHooksFile = an.agyHooksFile()
 	}
-	withLaunchd(&opts, home)
+	doctor.UseLaunchd(&opts, home)
 	// Under the node's agent (a claude the node started runs the doctor) a reload would stop the doctor too: under
 	// either label, today's or the one a Mac set up before the rename keeps.
 	opts.InsideNode = doctor.IsNodeLaunchdLabel(os.Getenv("XPC_SERVICE_NAME"))
@@ -62,7 +60,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 }
 
 // ensureDoctorPorts fills any ports a caller or test left nil so a bare
-// DoctorOptions runs against the node's real generator, sandbox and launchd wiring.
+// DoctorOptions runs against the node's real generator and sandbox wiring.
 func ensureDoctorPorts(opts *doctor.Options) {
 	if opts.GenerateFiles == nil {
 		opts.GenerateFiles = func(bin, dir string) ([]doctor.GeneratedFile, error) {
@@ -101,59 +99,12 @@ func ensureDoctorPorts(opts *doctor.Options) {
 	if opts.FixAgyHooks == nil {
 		opts.FixAgyHooks = fixAgyHooks
 	}
-	if opts.LaunchdDomain == nil {
-		opts.LaunchdDomain = launchdDomain
-	}
-	if opts.LaunchAgentCheck == nil {
-		opts.LaunchAgentCheck = func(ctx context.Context, o doctor.Options) doctor.Check {
-			return checkLaunchAgent(inspectLaunchAgent(ctx, o), o)
-		}
-	}
-	if opts.FixLaunchAgent == nil {
-		opts.FixLaunchAgent = func(ctx context.Context, o doctor.Options) (bool, bool, string, error) {
-			a := inspectLaunchAgent(ctx, o)
-			wrote, reloaded, err := fixLaunchAgent(ctx, o, a)
-			return wrote, reloaded, a.logPath, err
-		}
-	}
-	if opts.WaitForRestart == nil {
-		opts.WaitForRestart = func(ctx context.Context, o doctor.Options, before doctor.Report) []string {
-			return waitForRestart(ctx, o, before)
-		}
-	}
 }
 
 // doctorOrca is what this machine has of Orca, for the doctor: node.info's row (orcaEngine).
 func doctorOrca(ctx context.Context) proto.Engine { return orcaEngine(ctx, orcaClient()) }
 
-func splitProgramsDisabled() bool              { return doctor.SplitProgramsDisabled() }
-func execName(program string) string           { return doctor.ExecName(program) }
-func isExecutableFileInfo(st os.FileInfo) bool { return doctor.IsExecutableFileInfo(st) }
-func isDaemonProgram(bin string) bool          { return doctor.IsDaemonProgram(bin) }
+func execName(program string) string { return doctor.ExecName(program) }
 func nodeProgramForDir(ctx context.Context, nodeSock, home, dir, selfBin string) string {
 	return doctor.ResolveNodeProgram(ctx, nodeSock, home, dir, selfBin)
-}
-
-// withLaunchd configures the resident node and legacy Antigravity LaunchAgent checks on a Mac only.
-func withLaunchd(o *DoctorOptions, home string) {
-	if runtime.GOOS != "darwin" {
-		return
-	}
-	o.LegacyAgyLaunchAgentsDir = filepath.Join(home, "Library", "LaunchAgents")
-	// launchctl is asked only when both labels have a plist; bounded, as everything else here.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	withLaunchAgent(o, ctx, home, launchdDomain(), os.Getenv("XPC_SERVICE_NAME"), runLaunchctl)
-}
-
-// withLaunchAgent points the check at the agent pickNodeLaunchdLabel picks in domain, asking launchctl.
-func withLaunchAgent(o *DoctorOptions, ctx context.Context, home, domain, self string,
-	launchctl func(context.Context, ...string) (string, error)) {
-	label := pickNodeLaunchdLabel(ctx, home, domain, self, launchctl)
-	o.LaunchdTarget, o.Launchctl = domain+"/"+label, launchctl
-	if doctor.IsSMAppServiceNodeLabel(label) {
-		o.LaunchAgent = label
-		return
-	}
-	o.LaunchAgent = NodeLaunchAgentPath(home, label)
 }

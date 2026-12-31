@@ -35,13 +35,15 @@ type RecentStarts struct {
 	withheld map[string]map[string]bool
 }
 
-// Withhold has ids be all of mid's sessions that nobody is given a row of: what is kept of one goes, and nothing more is kept.
-func (r *RecentStarts) Withhold(mid string, ids []wireids.SessionID) {
+// Withhold has ids be all of mid's sessions that nobody is given a row of: what is kept of one goes, and nothing more is kept. It returns
+// those that were not among them before.
+func (r *RecentStarts) Withhold(mid string, ids []wireids.SessionID) (news []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	was := r.withheld[mid]
 	delete(r.withheld, mid)
 	if len(ids) == 0 {
-		return
+		return nil
 	}
 	if r.withheld == nil {
 		r.withheld = map[string]map[string]bool{}
@@ -50,7 +52,11 @@ func (r *RecentStarts) Withhold(mid string, ids []wireids.SessionID) {
 	for _, id := range ids {
 		r.withheld[mid][id.String()] = true
 		delete(r.by, NewKey(mid, id.String()))
+		if !was[id.String()] {
+			news = append(news, id.String())
+		}
 	}
+	return news
 }
 
 // Record stores a newly started session for exact-lookup fallback until ttl elapses

@@ -550,3 +550,54 @@ func TestReportHookReturnsAtOnceWithoutAPaneOrASocket(t *testing.T) {
 		t.Fatal("ReportHook waited")
 	}
 }
+
+// A Claude the user started has a SessionStart with a source (startup or resume) first. Taking its process boundary
+// must not make it Persona's: its prompts and Stops are still reported and counted, and nothing goes to the hub's
+// node_sessions for it.
+func TestReportOnlyAfterSessionStartWithSourceKeepsReporting(t *testing.T) {
+	for _, source := range []string{"startup", "resume"} {
+		t.Run(source, func(t *testing.T) {
+			n, _ := testNode(t)
+			n.hooks = newHookTurns()
+			rec := hookHub(t, n)
+			puts := recordtest.Saves(n.state, reportSession)
+			report := func(event, reply string) {
+				in := hookInput{HookEventName: event, SessionID: reportSession, Cwd: "/work/project", TranscriptPath: "/work/t.jsonl"}
+				if event == "SessionStart" {
+					in.Source = source
+				}
+				if reply != "" {
+					in.LastAssistantMessage = reply
+				}
+				b, _ := json.Marshal(in)
+				if out, _ := n.handleHook(context.Background(), sockRequest{Kind: "hook", Pane: "p_1", ReportOnly: true, Input: b}); out != nil {
+					t.Fatalf("%s: output %v", event, out)
+				}
+			}
+			report("SessionStart", "")
+			report("UserPromptSubmit", "")
+			if tr, _ := n.hooks.Get(reportSession); !tr.Open() {
+				t.Fatalf("the prompt after SessionStart(%s) did not open a turn: %+v", source, tr)
+			}
+			report("Stop", "all done")
+			if tr, _ := n.hooks.Get(reportSession); tr.Open() || !tr.Stopped() {
+				t.Fatalf("the Stop did not close the turn: %+v", tr)
+			}
+			waitFor(t, "three reports", func() bool { return len(rec.all()) == 3 })
+			for i, want := range []string{"SessionStart", "UserPromptSubmit", "Stop"} {
+				if got := rec.all()[i]; got["event"] != want || got["report_only"] != true || got["session_id"] != reportSession {
+					t.Errorf("report %d = %v, want %s", i, got, want)
+				}
+			}
+			if _, ours := recordtest.Get(n.state, reportSession); ours {
+				t.Fatal("the user's session got a record of Persona's")
+			}
+			if got := puts(); len(got) != 0 {
+				t.Fatalf("written to the hub: %+v", got)
+			}
+			if n.ultraSwitches().Since(reportSession).IsZero() {
+				t.Fatal("the process boundary was not kept in memory")
+			}
+		})
+	}
+}

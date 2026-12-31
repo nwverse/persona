@@ -1227,6 +1227,41 @@ describe("collapsible multi-task hand-off groups (#17766)", () => {
     expect(cards()[0]!.getAttribute("data-handoff-card")).toBe(`example-computer/${agent.session_id}`);
   });
 
+  it("keeps consecutive started plans and the task rows they wrote in one collapsed group", async () => {
+    const sessions = ["c1", "c2", "c3", "c4", "c5"].map((id, i) => mkSession(id, `Agent ${i + 1}`, "working"));
+    const planOf = (id: string, todos: string[]): TaskPlan => ({
+      id, conversation, state: "started", created_at: at,
+      tasks: todos.map((todo, i) => ({ title: `Task ${todo}`, prompt: `p${i}`, cwd: "/example", machine: "example-computer", todo_id: todo })),
+    });
+    const plans = [planOf("plan-a", ["c1", "c2"]), planOf("plan-b", ["c3", "c4"]), planOf("plan-c", ["c5"])];
+    // a new plans object, as the feed store writes one: plannedTaskItem caches its answer per plans object
+    Object.assign(getFeedState(), { plans: { ...getFeedState().plans, ...Object.fromEntries(plans.map((plan) => [plan.id, plan])) } });
+    served = sessions.map((s) => linked(s.session_id, `Task ${s.session_id}`, [s]));
+    await act(async () => {
+      applyCompleteSessions(sessions);
+      await refreshTodos();
+    });
+    // each plan line is followed by the task lines its dispatch wrote; those own no card of their own
+    const runItems: FeedItem[] = plans.flatMap((plan) => [
+      { id: `${plan.id}-ev`, conversation, at, kind: "plan", ref: plan.id } as FeedItem,
+      ...plan.tasks.map((task) => ({ id: `${task.todo_id}-ev`, conversation, at, kind: "task", ref: task.todo_id } as FeedItem)),
+    ]);
+    const others: string[] = [];
+    act(() => {
+      root.render(
+        <StrictMode>
+          <HandoffFeedRun items={runItems} renderOther={(it) => { others.push(it.id); return <FeedLineView item={it} simplified />; }} />
+        </StrictMode>,
+      );
+    });
+    await settle();
+    expect(host.querySelectorAll("[data-handoff-group]")).toHaveLength(1);
+    expect(summaryEl()!.querySelector('[data-handoff-summary-state="working"]')?.textContent).toBe(stateCount("working", 5));
+    expect(others).toEqual([]);
+    act(() => toggleBtn()!.click());
+    expect(cards()).toHaveLength(5);
+  });
+
   it("reads off-page running sessions from store.taskRows in both HandoffCard and HandoffGroup, and falls back to todo timestamps when updated_at is absent", async () => {
     const offPageWithTime: Session = { ...agent, session_id: "task-row-1", title: "Off-page Agent 1", state: "working", status: "working", updated_at: at } as Session;
     const offPageNoTime: Session = { machine_id: "example-computer", session_id: "task-row-2", title: "Off-page Agent 2", cwd: "/example", state: "working", status: "working" } as Session;

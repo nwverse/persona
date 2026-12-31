@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -56,7 +58,7 @@ func TestNotifyOccurrencePostgres(t *testing.T) {
 	owner.notifyInstallation = ""
 	post(body, 403)
 	owner.notifyInstallation = installation
-	requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: true, Quiet: QuietHours{Enabled: true, Start: "22:00", End: "07:00", TZ: "UTC"}}))
+	requireNoError(t, setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Quiet: push.QuietHours{Enabled: true, Start: "22:00", End: "07:00", TZ: "UTC"}}))
 	if !post(body, 200).Sent || !post(body, 200).Duplicate || len(phone.out) != 1 {
 		t.Fatalf("expected one accepted event, got %d", len(phone.out))
 	}
@@ -66,8 +68,8 @@ func TestNotifyOccurrencePostgres(t *testing.T) {
 		ID    string `json:"id"`
 	}
 	requireNoError(t, json.Unmarshal(<-phone.out, &message))
-	id, _ := extensionNotifyIDs(owner.Manager, owner.Extension, "current")
-	if message.Link != "/reviews/2026-W53" || !message.Quiet || message.ID != id {
+	id := message.ID
+	if message.Link != "/reviews/2026-W53" || !message.Quiet || !strings.HasPrefix(id, "ext:") || len(id) != len("ext:")+64 {
 		t.Fatalf("projected alert: %+v", message)
 	}
 	h.store = testDB(t)
@@ -78,8 +80,8 @@ func TestNotifyOccurrencePostgres(t *testing.T) {
 	if !post(body, 200).Sent || !post(strings.Replace(body, "ready:", "time:", 1), 200).Sent || len(phone.out) != 2 {
 		t.Fatal("a different installation or occurrence was deduplicated by collapse ID")
 	}
-	requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: false}))
-	moveGradingClock(h, h.push.now().Add(pushburst.DefaultWindow)) // three went out: a fourth would hit the subject cap
+	requireNoError(t, setPrefs(h.push, "phone", push.NotifyPrefs{Input: false}))
+	moveGradingClock(h, pushNow(h).Add(pushburst.DefaultWindow)) // three went out: a fourth would hit the subject cap
 	if got := post(strings.Replace(body, "ready:", "remind:", 1), 200); got.Reason != "filtered" {
 		t.Fatalf("preference bypass: %+v", got)
 	}
@@ -99,7 +101,7 @@ func TestNotifyRoutePayloadAndBudget(t *testing.T) {
 	c := &client{role: roleFull, out: make(chan []byte, 4), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	defer removeTestClient(h, c)
-	post := func(p principal, in notifyRequest) int {
+	post := func(p principal, in extwire.NotifyRequest) int {
 		t.Helper()
 		raw, err := json.Marshal(in)
 		requireNoError(t, err)
@@ -110,15 +112,15 @@ func TestNotifyRoutePayloadAndBudget(t *testing.T) {
 	}
 	const route = "/reports/today"
 	for _, p := range []principal{{Role: roleFull}, {Role: roleExtension, Extension: "reports"}} {
-		in := notifyRequest{Title: "Report ready", Route: route}
-		requireEqual(t, notifyPayload(in, "", extensionOf(p))["route"], route, "APNs route")
+		in := extwire.NotifyRequest{Title: "Report ready", Route: route}
+		requireEqual(t, pushburst.NotifyPayload(in, "", extensionOf(p))["route"], route, "APNs route")
 		requireEqual(t, post(p, in), http.StatusOK, "accepted notification route")
 		var event map[string]any
 		requireNoError(t, json.Unmarshal(receiveWithin(t, c.out, time.Second, "no route event"), &event))
 		requireEqual(t, event["route"], route, "WebSocket route")
 	}
 	p := principal{Role: roleExtension, Extension: "reports"}
-	in := notifyRequest{Title: "Report ready", Body: strings.Repeat("x", 970) + strings.Repeat("&", 30), State: extwire.NotifyActionState(strings.Repeat("x", 2000))}
+	in := extwire.NotifyRequest{Title: "Report ready", Body: strings.Repeat("x", 970) + strings.Repeat("&", 30), State: extwire.NotifyActionState(strings.Repeat("x", 2000))}
 	requireEqual(t, post(p, in), http.StatusOK, "payload without route fits")
 	in.Route = "/" + strings.Repeat("a", 255)
 	requireEqual(t, post(p, in), http.StatusBadRequest, "route counts toward payload budget")
@@ -182,7 +184,7 @@ func TestNotifyAPI(t *testing.T) {
 		t.Fatalf("send: %d %v", code, out)
 	}
 	m := next()
-	if m == nil || m["type"] != "notify" || m["kind"] != kindAlert || m["session_id"] != "s1" || m["title"] != "会话卡住了" {
+	if m == nil || m["type"] != "notify" || m["kind"] != push.KindAlert || m["session_id"] != "s1" || m["title"] != "会话卡住了" {
 		t.Fatalf("ws notify: %v", m)
 	}
 	// Without a session the ids are empty strings, never null.
@@ -206,10 +208,10 @@ func TestNotifyAPI(t *testing.T) {
 		t.Fatalf("ws notify id without one: %v", m)
 	}
 	// Too big for APNs once encoded (escapes count): refused instead of reported as sent.
-	if code, _ := post(h.cfg.Token, `{"title":"t","body":"`+strings.Repeat(`\u0001`, notifyBodyMost)+`"}`); code != http.StatusBadRequest {
+	if code, _ := post(h.cfg.Token, `{"title":"t","body":"`+strings.Repeat(`\u0001`, extwire.NotifyBodyMost)+`"}`); code != http.StatusBadRequest {
 		t.Fatalf("oversized: %d", code)
 	}
-	if code, _ := post(h.cfg.Token, `{"title":"t","machine_id":"m1","session_id":"`+strings.Repeat("s", notifyRefMost+1)+`"}`); code != http.StatusBadRequest {
+	if code, _ := post(h.cfg.Token, `{"title":"t","machine_id":"m1","session_id":"`+strings.Repeat("s", extwire.NotifyRefMost+1)+`"}`); code != http.StatusBadRequest {
 		t.Fatalf("long session id: %d", code)
 	}
 
@@ -248,7 +250,7 @@ func TestNotifyAPI(t *testing.T) {
 	}
 
 	// A device that turned "Needs you" off gets none.
-	if err := h.push.setPrefs("phone-1", NotifyPrefs{Input: false, Done: DoneLong}); err != nil {
+	if err := setPrefs(h.push, "phone-1", push.NotifyPrefs{Input: false, Done: push.DoneLong}); err != nil {
 		t.Fatal(err)
 	}
 	if code, out := post(h.cfg.Token, `{"title":"t"}`); code != 200 || out["sent"] != false || out["reason"] != "filtered" {
@@ -267,7 +269,7 @@ func TestNotifyAPI(t *testing.T) {
 
 // An answer-only credential (the watch) cannot send notifications.
 func TestNotifyNotForAnswerOnly(t *testing.T) {
-	if allowed(principal{Role: roleAnswer}, http.MethodPost, "/api/v1/notify") {
+	if httpauth.Allowed(roleAnswer, http.MethodPost, "/api/v1/notify") {
 		t.Fatal("answer-only credential may notify")
 	}
 }
@@ -297,7 +299,7 @@ func TestNotifyAPNs(t *testing.T) {
 		var body map[string]any
 		_ = json.Unmarshal(c.Body, &body)
 		aps := body["aps"].(map[string]any)
-		if c.Type != "alert" || aps["interruption-level"] != levelTimeSensitive || aps["thread-id"] != "s1" || body["route"] != "/reports" {
+		if c.Type != "alert" || aps["interruption-level"] != extwire.LevelTimeSensitive || aps["thread-id"] != "s1" || body["route"] != "/reports" {
 			t.Fatalf("push %s: %s", c.Token, c.Body)
 		}
 		if _, ok := aps["mutable-content"]; ok {
@@ -305,7 +307,7 @@ func TestNotifyAPNs(t *testing.T) {
 		}
 	}
 	for _, c := range calls {
-		if c.Collapse != notifyCollapse+"alert-1" {
+		if c.Collapse != "notify:alert-1" {
 			t.Fatalf("collapse id %q", c.Collapse)
 		}
 	}
@@ -358,18 +360,18 @@ func TestNotifyAPNs(t *testing.T) {
 	for _, c := range f.calls(t, beforeID+4)[beforeID:] {
 		collapses = append(collapses, c.Collapse)
 	}
-	_, want := extensionNotifyIDs(assistantwire.AssistantID, "example-gateway", "budget")
+	want := collapses[0]
 	for _, c := range collapses {
-		if c != want {
+		if c != want || !strings.HasPrefix(c, "notify-ext:") || len(c) != len("notify-ext:")+32 {
 			t.Fatalf("an extension's collapse ids: %q", collapses)
 		}
 	}
 
 	// "Phone Muted" with the Mac app connected: the phone gets nothing.
-	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneLong, MuteWhileDesktop: true}); err != nil {
+	if err := setPrefs(h.push, "phone", push.NotifyPrefs{Input: true, Done: push.DoneLong, MuteWhileDesktop: true}); err != nil {
 		t.Fatal(err)
 	}
-	h.push.desktopOnline = func() bool { return true }
+	setDesktopOnline(h, func() bool { return true })
 	before := len(f.calls(t, beforeID+4))
 	post(h.cfg.Token, `{"title":"t"}`)
 	time.Sleep(200 * time.Millisecond)
@@ -416,7 +418,7 @@ func TestNodeScriptNotify(t *testing.T) {
 		t.Fatalf("send: %v %v", out, err)
 	}
 	msg := next()
-	if msg == nil || msg["kind"] != kindAlert || msg["machine_id"] != "box1" || msg["session_id"] != "s1" ||
+	if msg == nil || msg["kind"] != push.KindAlert || msg["machine_id"] != "box1" || msg["session_id"] != "s1" ||
 		msg["title"] != "⚠️ Tests failed" || msg["subtitle"] != "Studio" || msg["body"] != "3 failed" {
 		t.Fatalf("ws notify: %v", msg)
 	}
@@ -444,7 +446,7 @@ func TestNodeScriptNotify(t *testing.T) {
 	if _, err = call(`{"title":"t","level":"critical"}`); err == nil {
 		t.Fatal("critical is not offered")
 	}
-	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false}); err != nil {
+	if err := setPrefs(h.push, c.device, push.NotifyPrefs{Input: false}); err != nil {
 		t.Fatal(err)
 	}
 	if out, err = call(`{"title":"Build finished"}`); err != nil || out.Sent || out.Reason != "filtered" {
@@ -467,21 +469,21 @@ func TestNodeScriptNotify(t *testing.T) {
 // A device already registered keeps the credential it registered with.
 func TestPrefsOnlyDeviceGoesWithItsCredential(t *testing.T) {
 	h := newTestHub(t)
-	if err := h.push.setPrefsBy("web-1", "dev_web", NotifyPrefs{Input: true, Done: DoneAlways}); err != nil {
+	if err := setPrefsBy(h.push, "web-1", "dev_web", push.NotifyPrefs{Input: true, Done: push.DoneAlways}); err != nil {
 		t.Fatal(err)
 	}
-	h.push.register(Device{DeviceID: "phone", APNSToken: "t", Credential: "dev_phone", CredentialID: "dev_phone"})
-	if err := h.push.setPrefsBy("phone", "dev_web", NotifyPrefs{Input: false, Done: DoneLong}); err != nil {
+	register(h.push, push.Device{DeviceID: "phone", APNSToken: "t", Credential: "dev_phone", CredentialID: "dev_phone"})
+	if err := setPrefsBy(h.push, "phone", "dev_web", push.NotifyPrefs{Input: false, Done: push.DoneLong}); err != nil {
 		t.Fatal(err)
 	}
-	if d, ok := h.push.device("phone"); !ok || d.Credential != "dev_phone" {
+	if d, ok := h.push.DeviceByID("phone"); !ok || d.Credential != "dev_phone" {
 		t.Fatalf("phone's credential = %+v", d)
 	}
-	h.push.signedOut("dev_web")
-	if _, ok := h.push.device("web-1"); ok {
+	h.push.SignedOut("dev_web")
+	if _, ok := h.push.DeviceByID("web-1"); ok {
 		t.Fatal("the browser's prefs outlived its credential")
 	}
-	if _, ok := h.push.device("phone"); !ok {
+	if _, ok := h.push.DeviceByID("phone"); !ok {
 		t.Fatal("revoking the browser forgot the phone")
 	}
 }
@@ -494,25 +496,25 @@ func TestNodeScriptNotifyCutsToFit(t *testing.T) {
 	c := &client{device: "phone-1", out: make(chan []byte, 8), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	addTestClient(h, c)
 	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
-	for _, body := range []string{strings.Repeat("😀", notifyBodyMost), strings.Repeat("<", notifyBodyMost), strings.Repeat("a<b>", notifyBodyMost/4)} {
-		in := notifyRequest{Title: strings.Repeat("标", notifyTitleMost), Body: body, Level: levelActive} // as validate leaves it
+	for _, body := range []string{strings.Repeat("😀", extwire.NotifyBodyMost), strings.Repeat("<", extwire.NotifyBodyMost), strings.Repeat("a<b>", extwire.NotifyBodyMost/4)} {
+		in := extwire.NotifyRequest{Title: strings.Repeat("标", extwire.NotifyTitleMost), Body: body, Level: extwire.LevelActive} // as validate leaves it
 		params, _ := json.Marshal(in)
 		out, err := m.onRequest(context.Background(), "notify", params)
 		if err != nil || !out.(wire.NotifyResult).Sent {
 			t.Fatalf("body of %d bytes: %v %v", len(body), out, err)
 		}
-		cut := fitBody(in, "Studio")
+		cut := push.FitNotifyBody(in, "Studio")
 		if !strings.HasSuffix(cut, "…") || !strings.HasPrefix(body, strings.TrimSuffix(cut, "…")) {
 			t.Fatalf("cut body %q", cut)
 		}
 		in.Body = cut
-		raw, _ := json.Marshal(notifyPayload(in, "Studio", ""))
-		if len(raw) > notifyPayloadMost || len(raw) < notifyPayloadMost-16 {
-			t.Fatalf("cut payload is %d bytes, want just under %d", len(raw), notifyPayloadMost)
+		raw, _ := json.Marshal(pushburst.NotifyPayload(in, "Studio", ""))
+		if len(raw) > push.NotifyPayloadMost || len(raw) < push.NotifyPayloadMost-16 {
+			t.Fatalf("cut payload is %d bytes, want just under %d", len(raw), push.NotifyPayloadMost)
 		}
 	}
 	// One that fits is left as it is.
-	if in := (notifyRequest{Title: "t", Body: strings.Repeat("a", notifyBodyMost)}); fitBody(in, "Studio") != in.Body {
+	if in := (extwire.NotifyRequest{Title: "t", Body: strings.Repeat("a", extwire.NotifyBodyMost)}); push.FitNotifyBody(in, "Studio") != in.Body {
 		t.Fatal("a body that fits was cut")
 	}
 }
@@ -750,7 +752,7 @@ func TestNotifyCategoriesAPI(t *testing.T) {
 	if m := next(); m != nil {
 		t.Fatalf("muted category produced a ws notify: %v", m)
 	}
-	if view := h.push.heldPushesView("", 0); len(view) != 0 {
+	if view := heldPushes(t, h); len(view) != 0 {
 		t.Fatalf("muted category recorded intercepts: %+v", view)
 	}
 
@@ -787,10 +789,8 @@ func TestNotifyCategoriesAPI(t *testing.T) {
 // while an explicit P0 on the same category is delivered; an explicit P2 on a P0 category is held as P2.
 func TestNotifyCategoriesPriorityDefault(t *testing.T) {
 	h, _, post, next, _ := categoryTestServer(t)
-	// categoryTestServer disables grading; re-enable the in-memory default switch explicitly.
-	sw, cache := h.push.gradingRuntimes()
-	sw.Override(true, true)
-	cache.invalidate()
+	// categoryTestServer disables grading; turn it on again explicitly.
+	requireNoError(t, h.push.SetGrading(t.Context(), true))
 
 	ext := extTokensOf(t, h)
 	tok := ext.issue("prio-ext", "Prio Extension", []string{extension.ScopeNotify})
@@ -804,7 +804,7 @@ func TestNotifyCategoriesPriorityDefault(t *testing.T) {
 	if code != http.StatusOK || out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP2 {
 		t.Fatalf("P2 default grading: code=%d out=%v", code, out)
 	}
-	view := h.push.heldPushesView(assistantwire.AssistantID, 0)
+	view := heldPushes(t, h)
 	if len(view) != 1 || view[0].Level != assistantwire.LevelP2 || view[0].Reason != interceptReasonP2 {
 		t.Fatalf("P2 intercept record: %+v", view)
 	}

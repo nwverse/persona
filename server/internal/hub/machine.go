@@ -264,6 +264,7 @@ func (m *Machine) snapshot() proto.Machine {
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
+	s.PreviewURL = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.PreviewURL)
 	if m.lastSeen.After(s.LastSeen) { // the session lists the hub got since the manager's last report
 		s.LastSeen = m.lastSeen
 	}
@@ -927,6 +928,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		if p.ToSeq != nil {
 			last = max(last, *p.ToSeq)
+		}
+		if p.CommittedToSeq != nil && *p.CommittedToSeq < last {
+			last = max(0, *p.CommittedToSeq)
 		}
 		m.mu.Lock()
 		reset := (p.FromSeq != nil && *p.FromSeq == 0) || (p.History != "" && p.History != m.lastHistory[p.SessionID])

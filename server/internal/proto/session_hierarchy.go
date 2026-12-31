@@ -1316,6 +1316,11 @@ func (s *Session) Bot() *BotRef {
 // IsBot reports whether s belongs to a bot (Session.Bot() != nil).
 func (s *Session) IsBot() bool { return s.Bot() != nil }
 
+// FromOrca reports whether the row is of a session that ran in Orca.
+func (s *Session) FromOrca() bool {
+	return s.SourceKind == SourceRuntime && s.SourceInstanceID == EngineOrca
+}
+
 // IsBotHome reports whether s is a bot's open Home Chat (Session.Bot() != nil && Session.Bot().Home).
 func (s *Session) IsBotHome() bool {
 	b := s.Bot()

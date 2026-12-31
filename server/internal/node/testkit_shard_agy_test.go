@@ -435,8 +435,7 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 	writeFile(t, filepath.Join(realAgy, "antigravity-oauth-token"), "tok-v1")
 	writeFile(t, filepath.Join(realAgy, "settings.json"), `{"modelProvider":"oauth"}`)
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
-	n.agyRuns().keychain = func(context.Context) string { return "keychain:none" }
-	t.Cleanup(n.agyRuns().close)
+	t.Cleanup(n.adapters.agy.Close)
 	return &fakeAgyWarmFixture{
 		home:      home,
 		realAgy:   realAgy,
@@ -452,17 +451,6 @@ type fakeAgyWarmFixture struct {
 	tracePath string
 	node      *Node
 	exePath   string
-}
-
-// workerPIDs is the PID of each process key's worker, by launcher key.
-func (p *agyModelRunPool) workerPIDs() map[string]int {
-	out := map[string]int{}
-	for launcherKey, w := range p.WorkersByLauncher() {
-		if aw := agyWarmWorkerFromMP(w); aw != nil {
-			out[launcherKey] = aw.PID()
-		}
-	}
-	return out
 }
 
 func mustAgyWarmRun(t *testing.T, n *Node, p proto.ModelRunParams) proto.ModelRunAnswer {

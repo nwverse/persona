@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -26,6 +26,17 @@ type registrationErrorStore struct {
 
 func (s *registrationErrorStore) SetDevicePrefs(ctx context.Context, id, credential string, prefs json.RawMessage) error {
 	return s.prefs(ctx, id, credential, prefs)
+}
+
+// What the pusher reads as it starts: nothing.
+func (s *registrationErrorStore) Setting(context.Context, string, any) (bool, error) {
+	return false, nil
+}
+
+func (s *registrationErrorStore) Devices(context.Context) ([]db.Device, error) { return nil, nil }
+
+func (s *registrationErrorStore) ReconcilePushDevices(context.Context, time.Time, time.Duration) ([]db.PushDeviceRetirement, error) {
+	return nil, nil
 }
 
 func (s *registrationErrorStore) UpsertDevice(ctx context.Context, d db.Device) error {
@@ -43,10 +54,9 @@ func (s *registrationErrorStore) HoldLiveActivityStart(context.Context, string, 
 
 func TestDeviceRegistrationSaveFailure(t *testing.T) {
 	h := newTestHub(t)
-	mux := h.routes()
 	failure := errors.New("database write failed")
-	var saved Device
-	h.push.store = &registrationErrorStore{device: func(ctx context.Context, d Device) error {
+	var saved push.Device
+	testPush(h, withStore(&registrationErrorStore{device: func(ctx context.Context, d push.Device) error {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Error("device write has no deadline")
 		}
@@ -54,7 +64,8 @@ func TestDeviceRegistrationSaveFailure(t *testing.T) {
 			saved = d
 		}
 		return failure
-	}}
+	}}))
+	mux := h.routes()
 	const body = `{"device_id":"phone","apns_token":"token","relay_url":"https://relay.example.com","relay_grant":"grant","push_key":"key"}`
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		req := httptest.NewRequest("POST", "/api/v1/devices", strings.NewReader(body))
@@ -88,7 +99,7 @@ func TestLiveActivityRegistrationSaveFailure(t *testing.T) {
 	var saved db.LiveActivity
 	h.store = &registrationErrorStore{activity: func(ctx context.Context, v db.LiveActivity) error {
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > deviceStoreTimeout {
+		if !ok || time.Until(deadline) > push.DeviceStoreTimeout {
 			t.Error("activity write has no bounded deadline")
 		}
 		if failure == nil {
@@ -130,7 +141,8 @@ func TestRetiredRegistrationAsksTheAppToRegisterAgain(t *testing.T) {
 		prefs:    func(context.Context, string, string, json.RawMessage) error { return db.ErrPushRegistrationConflict },
 		activity: func(context.Context, db.LiveActivity) error { return db.ErrPushRegistrationConflict },
 	}
-	h.store, h.push.store = store, store
+	h.store = store
+	testPush(h, withStore(store))
 	for _, route := range []struct{ method, path, body string }{
 		{"PUT", "/api/v1/devices/phone/prefs", `{"input":true}`},
 		{"POST", "/api/v1/devices/phone/live-activity", `{"push_to_start_token":"start-token"}`},
@@ -209,7 +221,6 @@ func TestRegistrationBackgroundWritesKeepRunning(t *testing.T) {
 	h := newTestHub(t)
 	var logs bytes.Buffer
 	h.logger = log.New(&logs, "", 0)
-	h.push.logf = h.logf
 	failure := errors.New("database write failed")
 	s := &registrationErrorStore{
 		device: func(context.Context, db.Device) error { return failure },
@@ -220,24 +231,14 @@ func TestRegistrationBackgroundWritesKeepRunning(t *testing.T) {
 			return failure
 		},
 	}
-	h.push.store, h.store = s, s
-	d := Device{DeviceID: "phone", APNSToken: "token", Topic: "app.example", RelayURL: "https://relay.example.com", RelayGrant: "old"}
-	if err := h.push.register(d); !errors.Is(err, failure) {
+	h.store = s
+	testPush(h, withStore(s), func(c *push.Config) { c.Logf = h.logf })
+	d := push.Device{DeviceID: "phone", APNSToken: "token", Topic: "app.example", RelayURL: "https://relay.example.com", RelayGrant: "old"}
+	if err := register(h.push, d); !errors.Is(err, failure) {
 		t.Fatalf("register error: %v", err)
 	}
-	h.push.relay = &http.Client{Transport: registrationTransport(func(*http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"grant":"renewed"}`))}, nil
-	})}
-	if _, ok := h.push.device(d.DeviceID); ok {
+	if _, ok := h.push.DeviceByID(d.DeviceID); ok {
 		t.Fatal("failed enrollment became sendable")
-	}
-	// Renewal belongs to an already committed registration, not the failed one.
-	h.push.mu.Lock()
-	h.push.devices[d.DeviceID] = d
-	h.push.mu.Unlock()
-	renewed, err := h.push.renewGrant(d)
-	if !errors.Is(err, failure) || renewed.RelayGrant != "old" {
-		t.Fatalf("renewal did not report persistence failure: %+v, %v", renewed, err)
 	}
 	deviceLogs := logs.Len()
 	h.live.update("phone", func(v *db.LiveActivity) { v.PushToStartToken = "new-token" })

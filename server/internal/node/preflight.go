@@ -453,7 +453,7 @@ func shebangInterpreter(path string) (interpreter string, ok bool) {
 }
 
 // fullDiskAccessProgram is the program TCC holds this node's reads to when it was started under launchd (via): the
-// program of the agent it runs under (label, its XPC_SERVICE_NAME; launchdProgram), which is the node itself under
+// program of the agent it runs under (label, its XPC_SERVICE_NAME; doctor.LaunchdProgram), which is the node itself under
 // the node's own agent and the built-in manager's program under the manager's agent; exe otherwise, or when the agent's
 // plist says none. If the LaunchAgent points at a `#!` wrapper script, macOS TCC cannot attribute Full Disk Access to
 // the script itself: prefer the Mach-O daemon binary exe when available, or fall back to the script's interpreter.
@@ -464,7 +464,7 @@ func fullDiskAccessProgram(via, home, label, exe string) string {
 
 func fullDiskAccessInfo(via, home, label, exe string) (program, wrapper, interpreter string) {
 	if via == "launchd" {
-		if p := launchdProgram(home, label); p != "" {
+		if p := doctor.LaunchdProgram(home, label); p != "" {
 			if interp, script := shebangInterpreter(p); script {
 				wrapper, interpreter = p, interp
 				if exe != "" {

@@ -194,7 +194,7 @@ func TestPasswordLoginRegistrationAndDevice(t *testing.T) {
 	if !strings.HasPrefix(token, "jd_") {
 		t.Fatal("not a device token")
 	}
-	principal, ok := h.authenticate(context.Background(), token)
+	principal, ok := h.devtok.devices.Authenticate[principal](context.Background(), token, h.credentialLookupDeps())
 	if !ok || principal.Role != roleFull || principal.ID != result["id"] {
 		t.Fatal("issued token cannot authenticate")
 	}
@@ -331,7 +331,7 @@ func TestPasswordLoginProxyTLS(t *testing.T) {
 	session, proof, err := passwordProof(t, client, "client password", "")
 	requireNoError(t, err)
 	result := passwordCall(t, client, "POST", "/api/v1/auth/password/finish", map[string]any{"session": session, "message": proof}, 200)
-	principal, ok := h.authenticate(context.Background(), result["token"].(string))
+	principal, ok := h.devtok.devices.Authenticate[principal](context.Background(), result["token"].(string), h.credentialLookupDeps())
 	if !ok || principal.Role != roleFull {
 		t.Fatal("proxy login did not issue a usable device token")
 	}
@@ -369,10 +369,10 @@ func TestPasswordLoginReplacesSameKindToken(t *testing.T) {
 	if secondWeb["replaced"] != firstWeb["id"] {
 		t.Fatalf("expected replaced=%v, got %v", firstWeb["id"], secondWeb)
 	}
-	if _, ok := h.authenticate(context.Background(), firstWeb["token"].(string)); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstWeb["token"].(string), h.credentialLookupDeps()); ok {
 		t.Fatal("replaced web token still authenticates")
 	}
-	if _, ok := h.authenticate(context.Background(), secondWeb["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), secondWeb["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("new web token should authenticate")
 	}
 
@@ -381,7 +381,7 @@ func TestPasswordLoginReplacesSameKindToken(t *testing.T) {
 	if thirdWeb["replaced"] != nil {
 		t.Fatalf("cross-kind replace should be ignored: %v", thirdWeb)
 	}
-	if _, ok := h.authenticate(context.Background(), firstPhone["token"].(string)); !ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), firstPhone["token"].(string), h.credentialLookupDeps()); !ok {
 		t.Fatal("phone token should remain valid")
 	}
 

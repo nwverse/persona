@@ -2965,7 +2965,7 @@ func replyPolicyRefreshedMailSurvivor(t *testing.T, readBody bool) *record.Inbox
 	if survivor.Last != "9" {
 		t.Fatalf("mail fixture did not refresh the survivor: last=%q", survivor.Last)
 	}
-	if readBody && !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, survivor)) {
+	if readBody && !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, survivor)) {
 		t.Fatal("mail fixture could not read the refreshed survivor body")
 	}
 	return survivor
@@ -3145,7 +3145,7 @@ func TestInboxReplyPolicyCompleteMailBodyWithHeadersIsNotTruncated(t *testing.T)
 		t.Fatalf("mail fixture produced %d items, want one", len(items))
 	}
 	it := h.Service.inbox.liveItem(items[0])
-	if !h.Service.readMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
+	if !h.Service.inbox.sources.ReadMailBody(t.Context(), account, mailBodyOf(&h.Service.inbox, it)) || it.BodyOf != it.Last || utf8.RuneCountInString(it.Context) <= 3000 {
 		t.Fatalf("test setup did not create a complete body whose formatted context exceeds the limit: body_of=%q last=%q context_runes=%d",
 			it.BodyOf, it.Last, utf8.RuneCountInString(it.Context))
 	}

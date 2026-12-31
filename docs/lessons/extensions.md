@@ -4,6 +4,10 @@
   at initialization (#51114). Exercise the published package selected by the released Hub.
   A source build with an overlaid manifest only tests the code being built today.
 
+- A signed package that took over a built-in keeps its installation on an in-place update (#51145). Check
+  for the same market provider and a strictly newer version. Use the data compatibility check when reconnecting
+  data kept after uninstall, where the previous version still limits what can attach it.
+
 - An extension can write data or create a managed key on its first run
   (#50017). Ask which saved copy to reconnect before committing the install.
   Exercise the first render and a real write. A later restore test alone
@@ -357,6 +361,10 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- The largest daily total can belong to a different model than the leader
+  over several dates (#51338). Aggregate all matching records before ranking.
+  Test both endpoints with larger counts just outside the requested dates.
 
 - The busiest model on a peak day may have used exactly as much the day
   before (#50794). Compare adjacent periods ending on the selected date.

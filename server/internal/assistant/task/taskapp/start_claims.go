@@ -19,12 +19,26 @@ type StartClaims struct {
 	active            map[string]*startResult
 	reserved          map[string]*startResult
 	plans, admissions map[string]int
+	changed           func()
 }
 
 func NewStartClaims() StartClaims {
 	return StartClaims{
 		active: make(map[string]*startResult), reserved: make(map[string]*startResult),
 		plans: make(map[string]int), admissions: make(map[string]int),
+	}
+}
+
+// OnInFlightChange sets the cache invalidation callback. It runs under the leaf lock and must not take other locks.
+func (b *StartClaims) OnInFlightChange(changed func()) {
+	b.mu.Lock()
+	b.changed = changed
+	b.mu.Unlock()
+}
+
+func (b *StartClaims) notifyIfChanged(id string, wasInFlight bool) {
+	if b.changed != nil && wasInFlight != b.inFlight(id) {
+		b.changed()
 	}
 }
 
@@ -56,8 +70,10 @@ func (b *StartClaims) Claim(id string) (StartClaim, bool) {
 }
 
 func (b *StartClaims) begin(id string) *startResult {
+	wasInFlight := b.inFlight(id)
 	r := &startResult{done: make(chan struct{})}
 	b.active[id] = r
+	b.notifyIfChanged(id, wasInFlight)
 	return r
 }
 
@@ -108,6 +124,7 @@ func (b *StartClaims) DropDuplicate(c StartClaim, otherAgent bool) bool {
 }
 
 func (b *StartClaims) drop(c StartClaim) {
+	wasInFlight := b.inFlight(c.id)
 	// A takeover keeps its routed messages waiting through plan settlement.
 	if b.active[c.id] == c.result && b.reserved[c.id] != c.result {
 		delete(b.active, c.id)
@@ -120,6 +137,7 @@ func (b *StartClaims) drop(c StartClaim) {
 		releaseSlot(b.admissions, c.id)
 		c.result.admission = false
 	}
+	b.notifyIfChanged(c.id, wasInFlight)
 }
 
 func releaseSlot(slots map[string]int, id string) {
@@ -216,8 +234,10 @@ func (b *StartClaims) TrackPlan(id string, c StartClaim, retryOrReuse, gated boo
 	if c.result == nil {
 		c = StartClaim{id, &startResult{}}
 	}
+	wasInFlight := b.inFlight(id)
 	b.plans[id]++
 	c.result.plan, c.result.retryOrReuse, c.result.gated = true, retryOrReuse, gated
+	b.notifyIfChanged(id, wasInFlight)
 	return c
 }
 
@@ -225,6 +245,8 @@ func (b *StartClaims) TrackPlan(id string, c StartClaim, retryOrReuse, gated boo
 func (b *StartClaims) TrackAdmission(id string) StartClaim {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	wasInFlight := b.inFlight(id)
 	b.admissions[id]++
+	b.notifyIfChanged(id, wasInFlight)
 	return StartClaim{id, &startResult{admission: true}}
 }

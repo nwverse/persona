@@ -283,8 +283,11 @@ func TestExternalWatchWakeDeliversToOriginatingOrNewConversation(t *testing.T) {
 		t.Fatalf("expected wake delivery into a new conversation, got sends: %+v", sends)
 	}
 	started, _ := f.Service.origins().Of(t.Context(), newWakeSession) // the conversation the wake started is the watch's
-	if mark, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || mark.watchID != gotNew.ID || mark.machine != "server" || started.Ref() != string(gotNew.ID) {
-		t.Fatalf("new conversation %s (origin %+v) wake = %+v/live=%v, want %q/live=true on server", newWakeSession, started, mark, live, gotNew.ID)
+	if watchID, live := f.Service.activeExternalWatchWake("server", newWakeSession, now); !live || watchID != gotNew.ID || started.Ref() != string(gotNew.ID) {
+		t.Fatalf("new conversation was not marked as the watch wake: watch=%q live=%v started=%s", watchID, live, started.Ref())
+	}
+	if _, live := f.Service.activeExternalWatchWake("another-machine", newWakeSession, now); live {
+		t.Fatal("the wake mark was accepted on another machine")
 	}
 
 	// When the originating conversation is gone, wake falls back to starting a new conversation.

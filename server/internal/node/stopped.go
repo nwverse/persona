@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -173,7 +174,7 @@ func keptShellIn(launch host.Launcher, dir, cwd string) bool {
 		return false
 	}
 	if _, cds := launch.(*orcaHost); cds {
-		return isInsideOrEqual(orcaLaunchPath(cwd), orcaLaunchPath(dir))
+		return orcahost.IsInsideOrEqual(orcahost.LaunchPath(cwd), orcahost.LaunchPath(dir))
 	}
 	return filepath.Clean(dir) == filepath.Clean(cwd)
 }

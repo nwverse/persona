@@ -26,8 +26,9 @@ export function parseLinkRoutingDefaultChoice(raw: string): LinkRoutingDefaultCh
 }
 
 /**
- * The action one rule takes. open_machine requires target_machine_id; open_local opens on the current device; ask
- * prompts the owner.
+ * The action one rule takes. open_machine opens the URL on the target machine (its own browser, or Persona's in-app
+ * remote browser when open_mode is in_app) and requires target_machine_id. open_local opens on the current device;
+ * ask prompts the owner.
  */
 export type LinkRoutingRuleKind = "open_machine" | "open_local" | "ask";
 export const LINK_ROUTING_RULE_KINDS: readonly LinkRoutingRuleKind[] = ["open_machine", "open_local", "ask"];
@@ -44,6 +45,29 @@ export function parseLinkRoutingRuleKind(raw: string): LinkRoutingRuleKind | Unk
     return known;
   }
   const unknown: UnknownLinkRoutingRuleKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * How an open_machine rule opens the link on the target machine. browser uses the computer's own browser; in_app uses
+ * Persona's in-app remote browser there. Omitted means browser. Only allowed with action open_machine and a
+ * target_machine_id.
+ */
+export type LinkRoutingOpenMode = "browser" | "in_app";
+export const LINK_ROUTING_OPEN_MODES: readonly LinkRoutingOpenMode[] = ["browser", "in_app"];
+
+/** A LinkRoutingOpenMode this app does not know, kept as it came. */
+export interface UnknownLinkRoutingOpenMode {
+  unknown: string;
+}
+
+/** A raw LinkRoutingOpenMode: one this app knows, or UnknownLinkRoutingOpenMode with the raw value. */
+export function parseLinkRoutingOpenMode(raw: string): LinkRoutingOpenMode | UnknownLinkRoutingOpenMode {
+  const known = LINK_ROUTING_OPEN_MODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownLinkRoutingOpenMode = { unknown: raw };
   return unknown;
 }
 
@@ -102,6 +126,8 @@ export interface LinkRoutingRule {
   action: LinkRoutingRuleKind;
   /** The machine that opens the URL for open_machine rules. */
   target_machine_id?: MachineID;
+  /** Optional mode for open_machine rules; omitted means browser. */
+  open_mode?: LinkRoutingOpenMode;
   browser_id?: LinkRoutingBrowserID;
   profile_id?: LinkRoutingProfileID;
   /**
@@ -151,6 +177,8 @@ export interface LinkRoutingRuleInput {
   action: LinkRoutingRuleKind;
   /** The machine that opens the URL for open_machine rules. */
   target_machine_id?: MachineID;
+  /** Optional mode for open_machine rules; omitted means browser. */
+  open_mode?: LinkRoutingOpenMode;
   browser_id?: LinkRoutingBrowserID;
   profile_id?: LinkRoutingProfileID;
   /**

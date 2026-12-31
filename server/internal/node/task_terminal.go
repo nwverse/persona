@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/portscan"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -262,7 +263,7 @@ func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent hos
 // taskTerminalProcessesIdle treats unidentified processes sharing the terminal
 // or descending from the agent as live work. Its launcher and shell are ancestors.
 func taskTerminalProcessesIdle(ctx context.Context, pid int) bool {
-	procs, err := portscan.ListProcs(ctx, updateProcessArgv)
+	procs, err := portscan.ListProcs(ctx, doctor.ProcessArgv)
 	if err != nil {
 		return false
 	}

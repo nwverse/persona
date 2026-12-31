@@ -20,11 +20,20 @@
     "LinkRoutingRuleKind": {
       "type": "string",
       "x-enum": "closed",
-      "description": "The action one rule takes. open_machine requires target_machine_id; open_local opens on the current device; ask prompts the owner.",
+      "description": "The action one rule takes. open_machine opens the URL on the target machine (its own browser, or Persona's in-app remote browser when open_mode is in_app) and requires target_machine_id. open_local opens on the current device; ask prompts the owner.",
       "enum": [
         "open_machine",
         "open_local",
         "ask"
+      ]
+    },
+    "LinkRoutingOpenMode": {
+      "type": "string",
+      "x-enum": "closed",
+      "description": "How an open_machine rule opens the link on the target machine. browser uses the computer's own browser; in_app uses Persona's in-app remote browser there. Omitted means browser. Only allowed with action open_machine and a target_machine_id.",
+      "enum": [
+        "browser",
+        "in_app"
       ]
     },
     "LinkRoutingRuleID": {
@@ -93,6 +102,10 @@
         "target_machine_id": {
           "$ref": "ids.schema.json#/$defs/MachineID",
           "description": "The machine that opens the URL for open_machine rules."
+        },
+        "open_mode": {
+          "$ref": "#/$defs/LinkRoutingOpenMode",
+          "description": "Optional mode for open_machine rules; omitted means browser."
         },
         "browser_id": {
           "$ref": "#/$defs/LinkRoutingBrowserID"
@@ -204,6 +217,10 @@
         "target_machine_id": {
           "$ref": "ids.schema.json#/$defs/MachineID",
           "description": "The machine that opens the URL for open_machine rules."
+        },
+        "open_mode": {
+          "$ref": "#/$defs/LinkRoutingOpenMode",
+          "description": "Optional mode for open_machine rules; omitted means browser."
         },
         "browser_id": {
           "$ref": "#/$defs/LinkRoutingBrowserID"

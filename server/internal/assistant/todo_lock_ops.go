@@ -472,24 +472,23 @@ func (b *todoBook) supersededCutoffs(now time.Time) map[[2]string]time.Time {
 	})
 }
 
-// briefingHolds reads which decisions are held for a briefing, and answers by to-do id from what it read. It is asked
-// before mu is taken, never under it (#39237), and only when a cached answer is out of date.
+// briefingHolds snapshots the briefing holds before the todo lock on a cache miss (#39237).
 type briefingHolds func() func(todo string) (held bool, until time.Time)
 
-func (b *todoBook) originWork(now time.Time, holds briefingHolds) map[string]proto.WorkState {
-	return b.workCache.TodoWorkCached(now, b.gen.Load(), b.workSource(holds))
+func (b *todoBook) originWork(now time.Time, holds briefingHolds, starting func(string) bool) map[string]proto.WorkState {
+	return b.workCache.TodoWorkCached(now, b.gen.Load(), b.workSource(holds, starting))
 }
 
 // decorateWork writes the to-do work each listed conversation opened; linked are the children the fold already counts.
-func (b *todoBook) decorateWork(list []proto.Session, now time.Time, holds briefingHolds, linked map[string]proto.SessionChildren) {
-	b.workCache.DecorateCached(list, now, b.gen.Load(), b.workSource(holds), linked)
+func (b *todoBook) decorateWork(list []proto.Session, now time.Time, holds briefingHolds, starting func(string) bool, linked map[string]proto.SessionChildren) {
+	b.workCache.DecorateCached(list, now, b.gen.Load(), b.workSource(holds, starting), linked)
 }
 
-func (b *todoBook) supervises(session string, holds briefingHolds) bool {
-	return b.workCache.Supervising(session, b.gen.Load(), b.workSource(holds))
+func (b *todoBook) supervises(session string, holds briefingHolds, starting func(string) bool) bool {
+	return b.workCache.Supervising(session, b.gen.Load(), b.workSource(holds, starting))
 }
 
-func (b *todoBook) workSource(holds briefingHolds) func(func(uint64, convworkapply.TodoSource)) {
+func (b *todoBook) workSource(holds briefingHolds, starting func(string) bool) func(func(uint64, convworkapply.TodoSource)) {
 	return func(fill func(uint64, convworkapply.TodoSource)) {
 		held := holds()
 		b.mu.RLock()
@@ -500,7 +499,8 @@ func (b *todoBook) workSource(holds briefingHolds) func(func(uint64, convworkapp
 					continue
 				}
 				h, until := held(t.ID)
-				yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.StateOf(*t), h, until)
+				phase, wait := t.EffectiveRuntime()
+				yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, wait, t.DoneBy, t.CancelledAt, phase, t.Supervision.WorkStateOf(*t), t.HasWorkWithoutPhase(starting), h, until)
 			}
 		})
 	}

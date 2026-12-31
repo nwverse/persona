@@ -384,7 +384,7 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 	if h == nil || h.push == nil {
 		return false, nil, nil
 	}
-	cfg, baseCfg := h.push.effectiveGradingFor(ctx, id)
+	cfg, baseCfg := h.push.EffectiveGradingFor(ctx, id)
 	if !cfg.Enabled {
 		return false, nil, nil
 	}
@@ -401,8 +401,8 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 		ReportLevel:     cfg.Cards.ReportLevel,
 	}
 	return true, cards, &assistantwire.PushGradingSnapshot{
-		Effective: wirePushGradingEffective(cfg),
-		Base:      wirePushGradingEffective(baseCfg),
+		Effective: pushburst.WireGradingEffective(cfg),
+		Base:      pushburst.WireGradingEffective(baseCfg),
 	}
 }
 
@@ -741,7 +741,7 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		res := notifyAnswer(out)
+		res := pushburst.NotifyAnswer(out)
 		if id != "" {
 			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
 		}
@@ -752,17 +752,6 @@ func init() {
 		return res, busCodedError(err)
 	})
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
-}
-
-// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
-func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	if out == nil {
-		return pushburst.NotifyAnswer(nil)
-	}
-	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
-		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
-		GradingBasis: out.gradingBasis,
-	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does

@@ -374,7 +374,7 @@ func checkAgyHandoffUserText(t *testing.T, engine string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary, partial := segmentrotate.SummaryTurns(page.Items, 120000); partial || !slices.Equal(summary, turns) {
+	if summary, truncated, incomplete := segmentrotate.SummaryTurns(page.Items, 120000); truncated || incomplete || !slices.Equal(summary, turns) {
 		t.Fatalf("summary input differs from recent turns: %+v", summary)
 	}
 }

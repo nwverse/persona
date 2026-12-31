@@ -5,6 +5,7 @@ import postcss, { parse, type ChildNode, type Container, type Rule } from "postc
 import { describe, expect, it } from "vitest";
 import { textScale } from "../lib/text-scale";
 import { FONT_FALLBACKS, SERIF_LATIN_RANGE, SERIF_PROSE_CSS } from "./font-preference";
+import { TEXT_SCALES } from "./text-scale-factor";
 
 const initial = readFileSync("src/styles.css", "utf8");
 const deferred = readFileSync("src/ui/font-assets/faces.css", "utf8");
@@ -79,7 +80,7 @@ it("keeps non-test web sources free of phantom Tailwind utility classes", () => 
     }
     return out;
   };
-  const globalPhantom = /(?<![\w-])(text-body-sm|text-body|text-micro|text-title|text-muted|text-ok)(?![\w-])/;
+  const globalPhantom = /(?<![\w-])(text-body-sm|text-micro|text-title|text-muted|text-ok)(?![\w-])/;
   const globalHits: string[] = [];
   for (const file of walk("src")) {
     const match = readFileSync(file, "utf8").match(globalPhantom);
@@ -159,6 +160,9 @@ it("uses integer @theme font-size tokens with paired integer line heights and tu
     expect(tokens[`${prop}--letter-spacing`], `${prop}--letter-spacing`).toBeDefined();
   }
   expect(tokens).toMatchObject({
+    "--text-body": "14px",
+    "--text-body--line-height": "calc(20 / 14)",
+    "--text-body--letter-spacing": "-.006em",
     "--text-card-title": "15px",
     "--text-card-title--line-height": "calc(22 / 15)",
     "--text-card-title--letter-spacing": "-.01em",
@@ -416,4 +420,80 @@ describe("font loading", () => {
     }
     expect(propertiesIn(serifCss, ":root")["--font-literary"]).toContain('"Source Serif 4 Variable"');
   });
+});
+
+describe("text scale and CJK fallbacks (#51348)", () => {
+  const read = (path: string) => readFileSync(path, "utf8");
+
+  it("keeps a CJK face in the monospace and sans stacks, before the generic family", () => {
+    for (const cjk of ['"PingFang SC"', '"Microsoft YaHei"', '"Noto Sans CJK SC"']) {
+      expect(FONT_FALLBACKS.mono).toContain(cjk);
+      expect(FONT_FALLBACKS.mono.indexOf(cjk)).toBeLessThan(FONT_FALLBACKS.mono.lastIndexOf(", monospace"));
+    }
+    expect(FONT_FALLBACKS.sans).toContain('"Noto Sans CJK SC"');
+    expect(FONT_FALLBACKS.sans.indexOf('"Noto Sans CJK SC"')).toBeLessThan(FONT_FALLBACKS.sans.lastIndexOf(", sans-serif"));
+    // A monospace preset points inline code at --font-mono, whose fallbacks above keep the CJK face.
+    const early = read("index.html");
+    expect(early).toContain("mono: '" + FONT_FALLBACKS.mono + "'");
+    expect(early).toContain('declarations.push("--font-inline-code: var(--font-mono);")');
+  });
+
+  it("sizes prose headings and code blocks in the text scale, headings never lighter than h4", async () => {
+    expect(properties(".prose-j pre")["font-size"]).toBe("var(--text-label)");
+    expect(propertiesIn(streamCss, ".prose-j.prose-j:not(.prose-compact) :is(h1, h2, h3)")["font-weight"]).toBe("600");
+    // The top-level rules only: the narrow file column's container query steps them down in em.
+    const topLevel = (selector: string) => streamCss.nodes.find((node): node is Rule => node.type === "rule" && node.selector === selector);
+    const sizes = [" h1", " h2", " h3"].map(h => {
+      let value: string | undefined;
+      topLevel(`.prose-j.prose-j:not(.prose-compact)${h}`)?.walkDecls("font-size", decl => { value = decl.value; });
+      return value;
+    });
+    expect(sizes).toEqual(["calc(20px * var(--text-scale, 1))", "calc(18px * var(--text-scale, 1))", "calc(16px * var(--text-scale, 1))"]);
+    const scaled = await postcss([textScale()]).process(initial, { from: "src/styles.css" });
+    expect(propertiesIn(scaled.root, ".prose-j pre")["font-size"]).toBe("calc(var(--text-label) * var(--text-scale, 1))");
+  });
+
+  it("scales the turn capsule's line height with its height", () => {
+    const capsule = parse(read("src/views/chat/turn-capsule.css"));
+    expect(propertiesIn(capsule, ".turn-capsule-line")["line-height"]).toBe("calc(22px * var(--text-scale, 1))");
+    expect(propertiesIn(capsule, ".turn-verb-box")["height"]).toBe("calc(22px * var(--text-scale, 1))");
+    expect(propertiesIn(capsule, '.turn-capsule[data-surface="plain"]')["min-height"]).toBe("calc(26px * var(--text-scale, 1))");
+  });
+
+  it("lets the admin page follow the stored text size", () => {
+    expect(read("admin/index.html")).toContain('localStorage.getItem("persona.text-size")');
+    expect(read("admin/index.html")).toContain("document.documentElement.dataset.textSize = size");
+  });
+
+  it("scales the sizes the build's rewrite cannot see", () => {
+    const blind = /font-size:\s*(?:clamp\(|var\(--[\w-]+,)/;
+    for (const file of ["src/pages/annual-review/annual-review.css", "src/views/chat/share-image-studio.css"]) {
+      parse(read(file)).walkDecls("font-size", decl => {
+        if (blind.test(`font-size: ${decl.value}`)) expect(decl.value, file).toContain("var(--text-scale, 1)");
+      });
+    }
+    const editor = read("src/views/session/files/CodeEditor.tsx");
+    expect(editor).toContain('"calc(var(--text-xs) * var(--text-scale, 1))"');
+    expect(editor).toContain("lineHeight: scaledPx(19)");
+    expect(editor).not.toMatch(/lineHeight: "\d+px"/);
+    for (const file of [
+      "src/views/knowledge/KnowledgeMap.tsx", "src/views/extensions/ExtensionChart.tsx", "src/views/extensions/ExtensionChartV17.tsx",
+      "src/views/machines/MetricChart.tsx", "src/views/machines/UsageSection.tsx",
+    ]) {
+      // An SVG fontSize attribute takes no calc(), so a label in the text scale goes through style.
+      expect(read(file), file).not.toMatch(/fontSize=\{/);
+    }
+    expect(read("src/views/extensions/CodeViews.tsx")).toContain("fontSize: scaledPx(");
+    expect(read("src/views/machines/UsageSection.tsx")).not.toMatch(/text-\[(?:[0-9]|10)(?:\.\d+)?px\]/);
+  });
+});
+
+it("gives script the same text-size factors styles.css gives --text-scale", () => {
+  // Script reads TEXT_SCALES (ui/look.ts): a computed --text-scale is the calc() string, which parseFloat reads as NaN.
+  for (const size of ["small", "large"] as const) {
+    const value = properties(`:root[data-text-size="${size}"]`)["--text-scale"];
+    const [, num, den] = value!.match(/^calc\((\d+) \/ (\d+)\)$/)!;
+    expect(TEXT_SCALES[size]).toBe(Number(num) / Number(den));
+  }
+  expect(TEXT_SCALES.standard).toBe(1);
 });

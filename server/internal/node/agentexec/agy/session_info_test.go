@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func writeRegularAgyTranscript(t *testing.T, rootDir, conv, rel string, modTime time.Time) string {
@@ -243,5 +245,73 @@ func TestApplyUnlistedSubagentSessionInfo(t *testing.T) {
 	}
 	if infoLive["model"] != "gemini-3-flash" || infoLive["turns"] != 2 {
 		t.Fatalf("live parent subagent should still keep usage/model: %v", infoLive)
+	}
+}
+
+func TestUsageMetaResolveContextInLiveDeltaAndRewind(t *testing.T) {
+	const conv = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+	raw := "" +
+		`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"Rules."}` + "\n" +
+		`{"step_index":1,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Investigate breakdown."}` + "\n" +
+		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Inspecting.","input_tokens":100000,"output_tokens":500}` + "\n"
+	steps, _ := agytranscript.ParseSteps([]byte(raw), conv)
+	diskUsage := agytranscript.ExtractUsage(steps)
+
+	compactedSteps, _ := agytranscript.ParseSteps([]byte(raw+`{"step_index":3,"type":"CHECKPOINT","content":"Summary"}`+"\n"), conv)
+	compactedUsage := agytranscript.ExtractUsage(compactedSteps)
+
+	makeDeps := func(u agytranscript.AgyTranscriptUsage) UsageMetaDeps {
+		return UsageMetaDeps{
+			MetaForList: func(gotConv string) (agytranscript.AgyTranscriptUsage, bool) {
+				if gotConv != conv {
+					return agytranscript.AgyTranscriptUsage{}, false
+				}
+				return u, true
+			},
+			SetBreakdown: func(s *proto.Session, stats transcript.ContextStats) {
+				s.SetContextBreakdown(transcript.BuildContextBreakdown(stats, int(s.ContextTokens), int(s.ContextWindow), 0, false))
+			},
+			FillDerived: func(*proto.Session, *proto.ContextBreakdown) {},
+		}
+	}
+
+	cases := []struct {
+		name      string
+		usage     agytranscript.AgyTranscriptUsage
+		ctx       int32
+		out       int
+		wantKeep  bool
+		wantTotal int
+	}{
+		{name: "exact match", usage: diskUsage, ctx: 100_000, out: 500, wantKeep: true, wantTotal: 100_000},
+		{name: "live streaming leads context and output", usage: diskUsage, ctx: 120_000, out: 650, wantKeep: true, wantTotal: 120_000},
+		{name: "live ACP usage_update without output count", usage: diskUsage, ctx: 120_000, out: 0, wantKeep: true, wantTotal: 120_000},
+		{name: "rewound context below disk rejected", usage: diskUsage, ctx: 60_000, out: 500, wantKeep: false},
+		{name: "rewound output below disk rejected", usage: diskUsage, ctx: 120_000, out: 200, wantKeep: false},
+		{name: "cleared session rejected", usage: diskUsage, ctx: 0, out: 0, wantKeep: false},
+		{name: "compacted disk transcript rejected", usage: compactedUsage, ctx: 120_000, out: 650, wantKeep: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := proto.Session{SessionID: "agy-" + conv, ContextTokens: tc.ctx, ContextWindow: 200_000}
+			if tc.out > 0 {
+				s.SetOutputTokens(tc.out)
+			}
+			UsageMetaResolveContextIn(makeDeps(tc.usage), &s, conv)
+			bd := s.ContextBreakdown()
+			if !tc.wantKeep {
+				if bd != nil {
+					t.Fatalf("breakdown = %+v, want nil", bd)
+				}
+				return
+			}
+			if bd == nil || bd.SystemAndRules == nil || bd.Conversation == nil {
+				t.Fatalf("breakdown = %+v, want populated estimated breakdown", bd)
+			}
+			if got := *bd.SystemAndRules + *bd.Conversation; got != tc.wantTotal {
+				t.Fatalf("breakdown total = %d, want %d", got, tc.wantTotal)
+			}
+		})
 	}
 }

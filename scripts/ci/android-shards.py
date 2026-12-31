@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
-"""Map literal Gradle project includes to eighteen balanced CI lanes with disjoint, exhaustive lint and unit tests."""
+"""Map literal Gradle project includes to twenty-three balanced CI lanes with disjoint, exhaustive lint and unit tests."""
 import argparse
 from pathlib import Path
 import re
 import sys
 
 # Each lane is one Gradle invocation, so the upstream tasks its parts share run once per lane. The parts are
-# balanced by measured task time across eighteen concurrent lanes to keep the warm critical path <=5 minutes:
-# five disjoint Android lint lanes, debug APK plus module guard and parallel Python checkers, eight disjoint
-# unit-test lanes isolating the heaviest Robolectric modules and splitting :app Debug/Release unit tests, split
-# empty-module-list test and lint lanes, and two parallel disposable real-hub client lanes (core-only and full).
+# balanced by measured task time across twenty-three concurrent lanes to keep the critical path <=3m20s even on
+# partial/cold PR cache misses: five disjoint Android lint lanes, split APK assembly (`build-apk`) and
+# Python/build-logic guard checks (`build-guards`), twelve disjoint unit-test lanes splitting `:feature:chat` into
+# complementary Shots/Core shards (`testDebugUnitTestShots` / `testDebugUnitTestCore`), isolating `:feature:assistant`,
+# `:feature:agents`, `:feature:settings`, `:core:hub`, the remaining `:core:*` modules, `:module:*`, and `:app`
+# Debug/Release unit tests, split empty-module-list test and lint lanes, and two parallel disposable real-hub client
+# lanes (core-only and full).
 PARTS = {
     "lint-core-module": ("lint-core", "lint-module"),
     "lint-feature-heavy": ("lint-feature-heavy",),
     "lint-feature-other": ("lint-feature-other",),
     "lint-app": ("lint-app",),
     "lint-platform-spacepro": ("lint-platform-other",),
-    "build-checks": ("build",),
-    "test-feature-chat": ("feature-chat",),
+    "build-apk": ("build",),
+    "build-guards": (),
+    "test-feature-chat-shots": ("feature-chat-shots",),
+    "test-feature-chat-core": ("feature-chat-core",),
     "test-feature-settings": ("feature-settings",),
-    "test-feature-assistant-agents": ("feature-assistant-agents",),
+    "test-feature-assistant": ("feature-assistant",),
+    "test-feature-agents": ("feature-agents",),
     "test-feature-other": ("feature-other",),
-    "test-core-module": ("core", "module"),
+    "test-core-hub": ("core-hub",),
+    "test-core-other": ("core-other",),
+    "test-modules": ("module",),
     "test-app-debug": ("app-debug",),
     "test-app-release": ("app-release",),
     "test-platform-spacepro": ("platform-other",),
@@ -32,10 +40,17 @@ PARTS = {
 }
 LANES = ("full", *PARTS)
 HEAVY_LINT_FEATURES = (":feature:chat", ":feature:settings")
+SHARDED_TEST_FEATURES = {
+    "feature-chat-shots": (":feature:chat", ":feature:chat:testDebugUnitTestShots"),
+    "feature-chat-core": (":feature:chat", ":feature:chat:testDebugUnitTestCore"),
+}
 DEDICATED_TEST_FEATURES = {
-    "feature-chat": (":feature:chat",),
     "feature-settings": (":feature:settings",),
-    "feature-assistant-agents": (":feature:agents", ":feature:assistant"),
+    "feature-assistant": (":feature:assistant",),
+    "feature-agents": (":feature:agents",),
+}
+DEDICATED_TEST_CORES = {
+    "core-hub": (":core:hub",),
 }
 ANDROID_LINT_PLUGIN = re.compile(
     r'id\(\s*"(?:persona\.android\.(?:application|library)|com\.android\.(?:application|library|lint))"\s*\)'
@@ -175,15 +190,30 @@ def part_tasks(projects, part, *, lint_projects=None):
         # The debug APK proves the app still assembles; the module guard keeps core projects off :module:*
         # (docs/android/android.md "Modules").
         return [":app:assembleDebug", GUARD]
+    if part in SHARDED_TEST_FEATURES:
+        project, task = SHARDED_TEST_FEATURES[part]
+        return [task] if project in projects else []
     if part in DEDICATED_TEST_FEATURES:
         wanted = set(DEDICATED_TEST_FEATURES[part])
         return [project + ":test" for project in projects if project in wanted]
     if part == "feature-other":
-        dedicated = {project for group in DEDICATED_TEST_FEATURES.values() for project in group}
+        dedicated = {project for group in DEDICATED_TEST_FEATURES.values() for project in group} | {
+            project for project, _ in SHARDED_TEST_FEATURES.values()
+        }
         return [
             project + ":test"
             for project in projects
             if test_part(project) == "feature" and project not in dedicated
+        ]
+    if part in DEDICATED_TEST_CORES:
+        wanted = set(DEDICATED_TEST_CORES[part])
+        return [project + ":test" for project in projects if project in wanted]
+    if part == "core-other":
+        dedicated = {project for group in DEDICATED_TEST_CORES.values() for project in group}
+        return [
+            project + ":test"
+            for project in projects
+            if test_part(project) == "core" and project not in dedicated
         ]
     if part == "app-debug":
         return [":app:testDebugUnitTest"] if ":app" in projects else []

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -50,6 +51,8 @@ type cliSource interface {
 	coldCompaction
 	// steerBeforeEscape runs this CLI's check immediately before the steer Escape; nil when it has none.
 	steerBeforeEscape(ctx context.Context, id, pane string, opts sendOpts) error
+	// checkUltracodeStart refuses a new session of this CLI that asks for ultracode where it cannot be had.
+	checkUltracodeStart(ctx context.Context) error
 }
 
 // rolloutReader is a CLI whose conversation file is a rollout rather than a <id>.jsonl Claude transcript. Only
@@ -102,8 +105,9 @@ func (plainCLI) live(r *listedPane) liveRow { return r }
 func (plainCLI) status(_ string, a host.Agent, _ time.Time, _ *listRound) string {
 	return a.AgentStatus
 }
-func (plainCLI) owesTranscript(string) bool           { return false }
-func (plainCLI) restored(*proto.Session, record.View) {}
+func (plainCLI) checkUltracodeStart(context.Context) error { return ultracode.OtherAgent() }
+func (plainCLI) owesTranscript(string) bool                { return false }
+func (plainCLI) restored(*proto.Session, record.View)      {}
 func (c plainCLI) canBypass(s *proto.Session, _ *listRound) bool {
 	return c.n.hooks.CanBypass(s.SessionID)
 }

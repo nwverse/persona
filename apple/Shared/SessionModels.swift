@@ -1290,6 +1290,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         hiddenInAgents = try c.decodeIfPresent(Bool.self, forKey: .hiddenInAgents)
         // A bot's identity (#42034): missing, null or unreadable values read as none and never drop the session.
         bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
+        // A bot's Home Chat is nobody's side session. For a second or two after the bot got a new one, the hub still files it
+        // under the one before (#50238), where a tap on the new Home Chat would open it over the old.
+        if bot?.home == true { (foldedUnder, foldedUnderMachineID, foldedAs, foldedSide) = (nil, nil, nil, nil) }
         assistantSpace = try c.decodeIfPresent(String.self, forKey: .assistantSpace).flatMap { $0.isEmpty ? nil : $0 }
         spaceKind = try c.decodeIfPresent(String.self, forKey: .spaceKind)
         host = try c.decodeIfPresent(String.self, forKey: .host)
@@ -1370,6 +1373,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         compaction = c.decodeLossyIfPresent(CompactionRun.self, forKey: .compaction) // an odd one never drops the session
         work = c.decodeLossyIfPresent(WorkState.self, forKey: .work) // an odd one never drops the session
         hubGroup = try c.decodeIfPresent(String.self, forKey: .hubGroup)
+        if isWithheld { withhold() }
     }
 
     /// A text key a newer hub added: another type reads as none, and so does an empty one.
@@ -1379,19 +1383,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
 }
 
 /// What Orca bot an Agent session belongs to (`Session.bot`, #42034): Orca's bot id, its name, and whether this
-/// session is the bot's open Home Chat (`home`). Absent on every other session and from older hubs.
+/// session is the bot's open Home Chat (`home`). Absent on every other session and from older hubs. `untitled` (#50238):
+/// nobody has named this chat, and its `title` is only the word Orca shows for one ("Home", "Grok Chat"). The hub alone
+/// tells: a chat its owner called "Home" is not untitled. `blocked` (#50237): its folder is blocked on its computer, and only
+/// Orca reads and answers it (`BotBlocked`); absent says nothing.
 /// A reference, so `Session` stays lean on Debug stacks (`MainPagesStackTests`).
 nonisolated final class SessionBot: Codable, Hashable, Sendable {
     let id: String
     let name: String
     let home: Bool
+    let untitled: Bool
+    let blocked: Bool
 
-    enum CodingKeys: String, CodingKey { case id, name, home }
+    enum CodingKeys: String, CodingKey { case id, name, home, untitled, blocked }
 
-    init(id: String = "", name: String = "", home: Bool = false) {
+    init(id: String = "", name: String = "", home: Bool = false, untitled: Bool = false, blocked: Bool = false) {
         self.id = id
         self.name = name
         self.home = home
+        self.untitled = untitled
+        self.blocked = blocked
     }
 
     convenience init(from decoder: Decoder) throws {
@@ -1399,10 +1410,11 @@ nonisolated final class SessionBot: Codable, Hashable, Sendable {
         let id = (try c.decodeIfPresent(String.self, forKey: .id))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = (try c.decodeIfPresent(String.self, forKey: .name))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let home = try c.decodeIfPresent(Bool.self, forKey: .home) ?? false
-        guard !id.isEmpty || !name.isEmpty || home else {
+        let blocked = c.decodeLossyIfPresent(Bool.self, forKey: .blocked) ?? false
+        guard !id.isEmpty || !name.isEmpty || home || blocked else {
             throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "empty session bot"))
         }
-        self.init(id: id, name: name, home: home)
+        self.init(id: id, name: name, home: home, untitled: c.decodeLossyIfPresent(Bool.self, forKey: .untitled) ?? false, blocked: blocked)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -1410,16 +1422,21 @@ nonisolated final class SessionBot: Codable, Hashable, Sendable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encode(home, forKey: .home)
+        if untitled { try c.encode(untitled, forKey: .untitled) }
+        if blocked { try c.encode(blocked, forKey: .blocked) }
     }
 
     static func == (lhs: SessionBot, rhs: SessionBot) -> Bool {
-        lhs === rhs || (lhs.id == rhs.id && lhs.name == rhs.name && lhs.home == rhs.home)
+        lhs === rhs || (lhs.id == rhs.id && lhs.name == rhs.name && lhs.home == rhs.home && lhs.untitled == rhs.untitled
+            && lhs.blocked == rhs.blocked)
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(id)
         hasher.combine(name)
         hasher.combine(home)
+        hasher.combine(untitled)
+        hasher.combine(blocked)
     }
 }
 
@@ -2175,7 +2192,7 @@ extension Session {
         return name
     }
 
-    nonisolated var displayTitle: String { title.isEmpty || title == "Claude Code" ? folderName : title }
+    nonisolated var displayTitle: String { untitledBotChat ?? (title.isEmpty || title == "Claude Code" ? folderName : title) }
     /// The line a list row shows under the title: why it waits for you when its host says so, what it concluded or
     /// waits for once the hub triaged its turn (`workLine`), else the last words; Awaiting Reply's question first unless
     /// it is muted (`replyLine`).

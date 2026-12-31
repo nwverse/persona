@@ -1601,6 +1601,8 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		return // the manager's alone
 	case "claude.dirs":
 		m.rememberClaudeDirs(params)
+	case proto.EventOrcaBotsChanged:
+		m.askBotChats(true) // it may know now whose chat one is
 	case proto.EventEnginesChanged: // what the node found of its engines changed since node.info (node/orcaengine.go)
 		m.onEnginesChanged(params)
 		return
