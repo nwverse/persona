@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,11 +36,11 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			updated := time.Now().UTC()
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-				Supervisor: "side1", SupervisorSource: "plan", State: reviewPending, UpdatedAt: updated,
+				Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending, UpdatedAt: updated,
 			}})
-			for _, kind := range []string{sigReview, sigAllStopped, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, sigAllStopped, sigOwnerPresent} {
 				key := "pending-" + kind
-				if kind == sigReview {
+				if kind == supervisequeue.SigReview {
 					key = reviewKey(todoNow(s, "todo_side").Supervision)
 				}
 				s.signal(superviseSignal{Todo: "todo_side", Kind: kind, Key: key, At: updated})
@@ -73,7 +75,7 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 				t.Fatalf("the old supervisor still has %d queued message(s)", got)
 			}
 			pending := storedSupervisePending(t, s)
-			for _, kind := range []string{sigReview, sigAllStopped, sigOverdue, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, sigAllStopped, sigOverdue, sigOwnerPresent} {
 				if _, ok := pending["todo_side|"+kind]; !ok {
 					t.Errorf("handover lost pending %s: %+v", kind, pending)
 				}
@@ -150,7 +152,7 @@ func TestInboxSupervisionHandoverRecoversAfterOriginStoreReturns(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-		Supervisor: "side1", SupervisorSource: "plan", State: reviewPending,
+		Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending,
 		UpdatedAt: time.Now().UTC().Add(-sideReviewAfter - time.Minute),
 	}})
 

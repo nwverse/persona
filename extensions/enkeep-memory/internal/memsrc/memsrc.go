@@ -1196,6 +1196,7 @@ type item struct {
 	rank        int
 	last        string
 	text        string   // a curated standing entry's pre-formatted line; empty for non-standing entries (formatted lazily in entryOf)
+	sourceRef   string   // precomputed Contract 2 source reference for curated entries
 	backingIDs  []string // live store entry IDs backing a synthetic item (nil for pure summaries)
 	poolStatus  string   // wire status before a standing winner is normalized to active (ledger items only)
 }
@@ -1212,13 +1213,15 @@ const (
 	compactBackfilled uint8 = 1 << 1
 )
 
-// compactItem is a 24-byte non-standing pool record shared across 4K and 16K resident budgets.
-// Curated entries reference *entry.Entry directly without caching formatted line strings (computed lazily in entryOf).
+// compactItem is a 40-byte non-standing pool record shared across 4K and 16K resident budgets.
+// Curated entries reference *entry.Entry directly without caching formatted line strings (computed lazily in entryOf),
+// while caching the precomputed Contract 2 sourceRef so reads never re-scan hot evidence.
 type compactItem struct {
-	e     *entry.Entry
-	cx    *compactExtra
-	rank  int32
-	flags uint8
+	e         *entry.Entry
+	cx        *compactExtra
+	sourceRef string
+	rank      int32
+	flags     uint8
 }
 
 func (ci compactItem) id() string {
@@ -1495,7 +1498,7 @@ func recentExplicitCorrectionRecallResolved(st *store.State, e *entry.Entry, asO
 	}
 	fastDay := entry.FastHotDay(e)
 	isCorrection := strings.EqualFold(strings.TrimSpace(e.Type), "correction")
-	if fastDay == "" && !isCorrection {
+	if !st.EntryIsCorrectionForCount(e) {
 		return 0, false
 	}
 	if slices.ContainsFunc(e.Flags, func(f string) bool {
@@ -2996,12 +2999,12 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 	out := make([]Entry, 0, len(standingItems))
 	for _, it := range standingItems {
 		ent := entryOfWithCtx(st, it, &renderCtx)
+		var keep bool
+		ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
+		if !keep {
+			continue
+		}
 		if wireState != nil {
-			var keep bool
-			ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
-			if !keep {
-				continue
-			}
 			ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 		}
 		if profileName == StandingProfileCore15 {
@@ -3202,18 +3205,16 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 		} else {
 			ent = entryOfCompactWithCtx(st, ci, &renderCtx)
 		}
-		if wireState != nil {
-			var keep bool
-			ent, keep = applyWirePoolStateAt(ent, wireState, i, effectiveUnified)
-			if !keep {
-				return Entry{}, false
-			}
-			if !effectiveUnified {
-				ent = stripInferredProjectScopesIfUniversalWhere(st, item{e: ci.e, forceActive: ci.flags&compactActive != 0}, ent, &renderCtx)
-			}
+		var keep bool
+		ent, keep = applyWirePoolStateAt(ent, wireState, i, effectiveUnified)
+		if !keep {
+			return Entry{}, false
+		}
+		if wireState != nil && !effectiveUnified {
+			ent = stripInferredProjectScopesIfUniversalWhere(st, item{e: ci.e, forceActive: ci.flags&compactActive != 0}, ent, &renderCtx)
 		}
 		if emitContract2Meta {
-			ent = enrichContract2WireEntry(st, ent, ci.e, ci.last())
+			ent = enrichContract2WireEntry(st, ent, ci.e, ci.last(), ci.sourceRef)
 		}
 		if p.HasSceneParams() && !matchesSceneParams(ent, p) {
 			return Entry{}, false
@@ -3291,16 +3292,16 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 			it := view.standing[i]
 			ent := entryOfWithCtx(st, it, &renderCtx)
+			var keep bool
+			ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
+			if !keep {
+				continue
+			}
 			if wireState != nil {
-				var keep bool
-				ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
-				if !keep {
-					continue
-				}
 				ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 			}
 			if emitContract2Meta {
-				ent = enrichContract2WireEntry(st, ent, it.e, it.last)
+				ent = enrichContract2WireEntry(st, ent, it.e, it.last, it.sourceRef)
 			}
 			if hasScene && !matchesSceneParams(ent, p) {
 				continue
@@ -4404,6 +4405,27 @@ func buildPoolBase(st *store.State, sum *profile.Summary, extras []Extra, hub bo
 			flags: flags,
 		})
 	}
+	if len(items) > 0 {
+		idxByID := make(map[string]int, len(items))
+		for i, ci := range items {
+			idxByID[ci.e.ID] = i
+		}
+		intern := make(map[string]string, 1024)
+		st.ForEachEntryEvidence(
+			func(e *entry.Entry) bool { _, ok := idxByID[e.ID]; return ok },
+			func(e *entry.Entry, evs []entry.Evidence) {
+				sr := formatSourceRefFromEvidence(evs)
+				if sr != "" {
+					if cached, ok := intern[sr]; ok {
+						sr = cached
+					} else {
+						intern[sr] = sr
+					}
+				}
+				items[idxByID[e.ID]].sourceRef = sr
+			},
+		)
+	}
 	var profileIDs []string
 	for _, pit := range profileItems(st, sum, extras, tombstones, asOfDay, effSrc, nil) {
 		if id := pit.id(); id != "" {
@@ -4583,11 +4605,12 @@ func buildStandingItems(
 				promotedIDs[id] = true
 			}
 			standingItems = append(standingItems, item{
-				e:        e,
-				standing: true,
-				rank:     c.rank,
-				last:     e.Last,
-				text:     c.text,
+				e:         e,
+				standing:  true,
+				rank:      c.rank,
+				last:      e.Last,
+				text:      c.text,
+				sourceRef: formatSourceRefFromEvidence(st.EntryEvidence(e)),
 			})
 		}
 
@@ -5058,6 +5081,7 @@ func smallStateFingerprint(st *store.State) uint64 {
 				hashString(h, ev.Day)
 				hashString(h, ev.Source)
 				hashString(h, ev.Ref)
+				hashInt(h, ev.N)
 				hashString(h, ev.Who)
 				hashString(h, ev.Role)
 				hashString(h, string(ev.Authority))
@@ -6010,6 +6034,9 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			e.Standing = true
 			e.Rank = standingCand.rank
 			e.Text = clip(standingCand.text, MaxText)
+			if standingCand.who != nil {
+				e.ruleExecutors = slices.Clone(standingCand.who)
+			}
 			e.Categories = nil
 			e.OriginSpace = ""
 			// Band 0 and permanent standing winners keep the exact legacy
@@ -7611,6 +7638,7 @@ type standing struct {
 	// Delivery must not reapply recall-tier disqualification to this entry;
 	// tombstone, privacy, scope and visibility gates still apply.
 	prequalified bool
+	who          []string
 }
 
 type standingCacheEntry struct {
@@ -7860,7 +7888,7 @@ func workStandingSet(st *store.State, extras []Extra, room int, asOfDay, profile
 	}
 	if profile == StandingProfileNucleus4K {
 		for i, c := range chosen {
-			out[c.ID] = standing{rank: max(1, Nucleus4KRankBase-i), text: c.Text, prequalified: true}
+			out[c.ID] = standing{rank: max(1, Nucleus4KRankBase-i), text: c.Text, prequalified: true, who: slices.Clone(c.ruleExecutors)}
 		}
 		return out, preAudit
 	}

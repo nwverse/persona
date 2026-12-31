@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 const modelSourceEnv = sourceproxy.ModelSourceEnv
@@ -25,18 +26,15 @@ func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 	if n == nil {
 		return nil
 	}
-	return &n.gates().sp
+	return n.gates().Sources()
 }
 func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
-	if gp := n.existingGates(); gp != nil {
-		return &gp.sp
-	}
-	return nil
+	return n.gateOwner().Existing().Sources()
 }
 func (n *Node) withSessionAgySource(ctx context.Context, id string) context.Context {
 	if sourceproxy.SourceFrom(ctx).Role == "" && id != "" && n.state != nil {
-		if st, ok := n.state.get(id); ok && st.ModelSource.Role != "" {
-			return sourceproxy.WithSource(ctx, modelswitch.SourceSession(st.ModelSource, id))
+		if st, ok := n.state.Get(id); ok && st.ModelSource().Role != "" {
+			return sourceproxy.WithSource(ctx, modelswitch.SourceSession(st.ModelSource(), id))
 		}
 	}
 	return ctx
@@ -60,12 +58,12 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 	if os.Getenv(modelhttp.SourceHostsEnv) == "" {
 		return settings, nil
 	}
-	var probe Probe
-	if managed, ok := n.managedLauncher(launcher); ok {
+	var probe mprobe.Probe
+	if managed, ok := n.managed.Launcher(launcher); ok {
 		if managed.Local {
 			return settings, nil // its program reaches its own gateway with its own sign-in
 		}
-		probe = Probe{Env: modelswitch.ProviderEnv(managed, "", "", false), Args: managed.Args}
+		probe = mprobe.Probe{Env: modelswitch.ProviderEnv(managed, "", "", false), Args: managed.Args}
 	} else {
 		if nativeHerdrCoreHost(n.startKind(ctx)) {
 			return settings, nil // no verified profile endpoint; never probe a POSIX rc file for this launch
@@ -80,7 +78,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 		profile = dir
 	}
 	if profile == "" {
-		profile = n.primaryClaudeDir()
+		profile = n.claudeDirsOwner().PrimaryDir()
 	}
 	var own map[string]any
 	if arg := settingsArg(probe.Args); arg != "" {

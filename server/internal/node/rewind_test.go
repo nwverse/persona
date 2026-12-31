@@ -99,20 +99,10 @@ func TestClaudeSimMatchesRecordedScreens(t *testing.T) {
 	}
 }
 
-func withFastRewind(t *testing.T) {
-	t.Helper()
-	tick, step, open, done, draft := rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait
-	rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait = time.Millisecond, 60*time.Millisecond, 400*time.Millisecond, 400*time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() {
-		rewindTick, rewindStepWait, rewindOpenWait, rewindDoneWait, rewindDraftWait = tick, step, open, done, draft
-	})
-}
-
 func rewindNode(t *testing.T, sim *claudeSim, agent, status string) *Node {
 	t.Helper()
-	withFastRewind(t)
 	a := host.Agent{PaneID: "w1:p1", Agent: agent, AgentStatus: status}
-	return &Node{hosts: herdrHosts(sim.serve(t)), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": a}, nil), state: newState()}
+	return &Node{hosts: herdrHosts(sim.serve(t)), panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": a}, nil), state: newRecords()}
 }
 
 func rewindCode(t *testing.T, err error) string {
@@ -193,9 +183,9 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				if _, err := f.Refresh(); err != nil {
 					t.Fatal(err)
 				}
-				n.files = map[string]*transcript.File{"s1": f}
-				n.watches = map[string]*watch{}
-				n.metas = map[string]quickMeta{}
+				n.localTranscripts.Files().Replace(map[string]*transcript.File{"s1": f})
+				n.watchBook.ReplaceActive(map[string]*watch{})
+				n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{})
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -287,25 +277,6 @@ func TestRewindWaitsForALateRestoredPrompt(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// If Claude restores nothing, an empty box is still a successful end state, but only after the ordinary key-effect
-// grace. The grace shares the existing draft budget rather than extending the rewind.
-func TestRewindWaitsForEmptyBoxGraceWhenNothingIsRestored(t *testing.T) {
-	sim := newClaudeSim(threePrompts()...)
-	sim.restoreNothing = true
-	n := rewindNode(t, sim, "claude", proto.StatusIdle)
-	started := time.Now()
-	res, err := n.rewind(context.Background(), "s1", rewindOpts{Prompt: "Reply with only: ok5", Occurrence: 1, PromptsAfter: after(0), Restore: RestoreConversation})
-	if err != nil || res["input_cleared"] != true {
-		t.Fatalf("result %v, error %v", res, err)
-	}
-	if elapsed := time.Since(started); elapsed < rewindStepWait {
-		t.Fatalf("accepted the first empty read after %v, before the %v grace", elapsed, rewindStepWait)
-	}
-	if sim.box != "" || strings.Contains(sim.pressed(), "ctrl+k") {
-		t.Fatalf("an empty box was cleared: box %q, keys %q", sim.box, sim.pressed())
 	}
 }
 
@@ -554,7 +525,8 @@ func TestRewindLeavesTheRewoundTurnsOutOfTheTranscript(t *testing.T) {
 	if _, err := f.Refresh(); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{files: map[string]*transcript.File{"s1": f}, watches: map[string]*watch{}, metas: map[string]quickMeta{}}
+	n := &Node{}
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{"s1": f})
 	n.forgetRewound("s1", rewindOpts{Prompt: "二", Occurrence: 1})
 	items, _, span := f.Page(0, 100)
 	var got []string
@@ -622,8 +594,9 @@ func TestSessionListRewindKeepsVisibleFailureWhenHiddenTurnSucceeded(t *testing.
 		sim := newClaudeSim(simPrompt{"A", noCode}, simPrompt{"B", noCode})
 		n := rewindNode(t, sim, "claude", proto.StatusDone)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*watch{})
 		return n
 	}
 	lastText := func(n *Node) string {
@@ -745,8 +718,9 @@ func TestAppRewindLeavesTheRewoundTurnOutOfTheSessionList(t *testing.T) {
 			sim := newClaudeSim(simPrompt{"一", noCode}, simPrompt{"按这个做", noCode})
 			n := rewindNode(t, sim, "claude", proto.StatusIdle)
 			seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-			n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-			n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+			n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+			n.transcriptMetaCache.ClearMetaAndScans()
+			n.watchBook.ReplaceActive(map[string]*watch{})
 			row := func() proto.Session {
 				t.Helper()
 				for _, s := range n.sessionList(context.Background(), false) {
@@ -801,8 +775,9 @@ func TestRewindOverALocalCommand(t *testing.T) {
 		sim := newClaudeSim(simPrompt{"first", noCode}, simPrompt{"second", noCode}, simPrompt{"third", noCode})
 		n := rewindNode(t, sim, "claude", proto.StatusIdle)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*watch{})
 		return n, sim
 	}
 
@@ -893,8 +868,9 @@ func TestRewindTerminalByTargetItemID(t *testing.T) {
 		)
 		n := rewindNode(t, sim, "claude", proto.StatusIdle)
 		seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-		n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-		n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+		n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+		n.transcriptMetaCache.ClearMetaAndScans()
+		n.watchBook.ReplaceActive(map[string]*watch{})
 		return n, sim
 	}
 

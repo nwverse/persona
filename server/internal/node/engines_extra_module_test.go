@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -284,7 +285,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 		termContexts[id] = ctx
-		n.setTermStream(id, newTestStream(cancel, nil))
+		n.terms.Set(id, newTestStream(cancel, nil))
 	}
 	n.eng.mu.Lock()
 	n.resetSignals()
@@ -306,7 +307,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	}
 	n.mu.Lock()
 	for id, pane := range corePanes {
-		if n.panes.View().Agent(id).PaneID != pane || n.terms[id] == nil || termContexts[id].Err() != nil {
+		if n.panes.View().Agent(id).PaneID != pane || n.terms.Of(id) == nil || termContexts[id].Err() != nil {
 			t.Errorf("off: lost %s session or stream", id)
 		}
 	}
@@ -315,7 +316,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	}
 	n.mu.Unlock()
 	for _, id := range []string{"tern", panePrefix + "rex:block:old"} {
-		if n.termStreamOf(id) != nil || termContexts[id].Err() != context.Canceled {
+		if n.terms.Of(id) != nil || termContexts[id].Err() != context.Canceled {
 			t.Errorf("off: %s terminal stream survived", id)
 		}
 	}
@@ -331,7 +332,7 @@ func TestEnginesExtraRuntimeSwitch(t *testing.T) {
 	if n.hosts.Get(host.HerdrCore) != core || core.starts.Load() != 1 || core.open.Load() != 1 {
 		t.Error("core host or its watcher changed")
 	}
-	if n.termStreamOf("core") == nil || termContexts["core"].Err() != nil {
+	if n.terms.Of("core") == nil || termContexts["core"].Err() != nil {
 		t.Error("the core terminal stream was stopped")
 	}
 }
@@ -447,7 +448,7 @@ func TestEnginesExtraSavedChoiceSurvivesReconnect(t *testing.T) {
 	cwd := t.TempDir()
 	sessions := []struct{ id, kind, pane string }{{sidA, host.Tern, "tern:11"}, {sidB, host.Rex, "rex:block:old"}}
 	for _, s := range sessions {
-		n.state.put(s.id, sessionState{Pane: s.pane, Cwd: cwd, Launcher: "claude"})
+		recordtest.Put(n.state, s.id, recordtest.Row{Pane: s.pane, Cwd: cwd, Launcher: "claude"})
 		// Even before the saved engine choice arrives, its missing driver must not redirect a resume.
 		_, err := request(t, n, "session.start", map[string]any{"resume_session_id": s.id})
 		code, data := refusalOf(t, err)
@@ -486,7 +487,7 @@ func TestEnginesExtraSavedChoiceSurvivesReconnect(t *testing.T) {
 				t.Fatalf("%v on %s: %v, %v", args, s.kind, err, data)
 			}
 		}
-		if got, _ := n.state.get(s.id); !reflect.DeepEqual(got, sessionState{Pane: s.pane, Cwd: cwd, Launcher: "claude"}) {
+		if got, _ := recordtest.Get(n.state, s.id); !reflect.DeepEqual(got, recordtest.Row{Pane: s.pane, Cwd: cwd, Launcher: "claude"}) {
 			t.Fatalf("resume changed the saved %s session: %+v", s.kind, got)
 		}
 	}
@@ -540,7 +541,7 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 	n.sessionListingPending.Store(true)
 	n.eng.name = proto.EngineTern
 	n.hosts = host.NewRegistry(&bareHost{kind: host.Tern})
-	n.setTermStream(panePrefix+"tern:11", newTestStream(func() {}, nil))
+	n.terms.Set(panePrefix+"tern:11", newTestStream(func() {}, nil))
 	seedHostAnswer(n, host.Herdr, 1, nil, nil)
 	seedHostAnswer(n, host.Tern, 1, nil, nil)
 	token := bindReadonlyReport(t, n, "tern:11", sidA)
@@ -575,7 +576,7 @@ func TestEnginesExtraTerminalEndReleasesEngineLocks(t *testing.T) {
 			return false
 		}
 		defer n.mu.Unlock()
-		return n.terms[panePrefix+"tern:11"] == nil
+		return n.terms.Of(panePrefix+"tern:11") == nil
 	})
 	if n.readonlyReports.Get().Has(token) {
 		t.Fatal("the removed host's pane kept its grant")

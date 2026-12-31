@@ -5,11 +5,14 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,7 +39,7 @@ func TestLeaderConversationTaskIsSupervisedByItsLead(t *testing.T) {
 	}
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "补了测试", 0)
-	waitFor(t, "second review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "second review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	reportCleanFindings(t, s, todo)
 	out, err = runJSON(t, s, "lead1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "PR merged", "checks": completeReviewChecks(todoNow(s, todo.ID))})
 	failSupervisionIf(t, err != nil || !strings.Contains(out, "accepted and closed"), "lead acceptance: %s %v", out, err)
@@ -50,7 +53,7 @@ func TestMainReviewKeepsSupervisorWithLead(t *testing.T) {
 	s, f, todo := newLeaderService(t)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了", 0)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+	waitFor(t, "the review", func() bool { return todoNow(s, todo.ID).Supervision.State == todobook.ReviewPending })
 	if _, err := runJSON(t, s, "conv1", "task_review", map[string]any{"todo_id": todo.ID, "verdict": "rework", "note": "补截图"}); err == nil {
 		t.Fatal("main chat was allowed to review a lead-supervised task")
 	}
@@ -72,8 +75,8 @@ func TestDigestGoesToMainWithoutAnExplicitLeader(t *testing.T) {
 	todo, err := s.createTodo(ctx, "甲", "做甲", "lead1", "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, todo.ID, "lead1", []string{"PR 合并"}, 0)
-	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })))
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "1", Detail: "做完了"})
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })))
+	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "1", Detail: "做完了"})
 	waitFor(t, "the main message", func() bool { return len(f.noticesTo("conv1")) == 1 })
 	requireSupervisionText(t, f.noticesTo("conv1")[0], "📋 督办", true, "main's supervision message:\n%s")
 	s.supervise.dedupMu.Lock()
@@ -116,24 +119,24 @@ func TestDigestTo(t *testing.T) {
 	}
 	leaders := Settings{Main: "conv1", Leaders: []string{"lead1"}}
 	none := Settings{Main: "conv1"}
-	mains, leads, waits := mk("conv1", ""), mk("lead1", ""), mk("lead1", reviewNeedsUser)
+	mains, leads, waits := mk("conv1", ""), mk("lead1", ""), mk("lead1", todobook.ReviewNeedsUser)
 	for _, c := range []struct {
 		name string
 		cfg  Settings
 		g    superviseSignal
 		want string
 	}{
-		{"main's task", leaders, superviseSignal{Todo: mains, Kind: sigReview}, "conv1"},
-		{"leader's task", leaders, superviseSignal{Todo: leads, Kind: sigReview}, "lead1"},
+		{"main's task", leaders, superviseSignal{Todo: mains, Kind: supervisequeue.SigReview}, "conv1"},
+		{"leader's task", leaders, superviseSignal{Todo: leads, Kind: supervisequeue.SigReview}, "lead1"},
 		{"leader's report", leaders, superviseSignal{Todo: leads, Kind: sigReport, Report: upReportQuestion}, "lead1"},
-		{"no leaders: main", none, superviseSignal{Todo: leads, Kind: sigReview}, "conv1"},
+		{"no leaders: main", none, superviseSignal{Todo: leads, Kind: supervisequeue.SigReview}, "conv1"},
 		{"leader's task waits for the user", leaders, superviseSignal{Todo: waits, Kind: sigIdle}, "conv1"},
 		{"leader's escalation", leaders, superviseSignal{Todo: waits, Kind: sigEscalated}, "conv1"},
 		{"leader's failed start", leaders, superviseSignal{Todo: leads, Kind: sigFailed}, "lead1"},
 		{"failed start while needs_user", leaders, superviseSignal{Todo: waits, Kind: sigFailed}, "conv1"},
 		{"main's failed start", leaders, superviseSignal{Todo: mains, Kind: sigFailed}, "conv1"},
 		{"a removed leader's failed start", none, superviseSignal{Todo: leads, Kind: sigFailed}, "conv1"},
-		{"gone", leaders, superviseSignal{Todo: "nope", Kind: sigReview}, "conv1"},
+		{"gone", leaders, superviseSignal{Todo: "nope", Kind: supervisequeue.SigReview}, "conv1"},
 	} {
 		setSettings(t, s, func(v *Settings) { v.Leaders = c.cfg.Leaders })
 		if got := s.digestTo(ctx, c.cfg, c.g); got != c.want {
@@ -303,5 +306,21 @@ func TestClosedTaskRetirementRefusalKeepsAgent(t *testing.T) {
 			s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{{"mac", row.SessionID}: {done: at, running: at}})
 			failSupervisionIf(t, archivedIDs(t, s)[row.SessionID], "a refused retirement was archived")
 		})
+	}
+}
+
+// The confirmation callback logs once, with the short session id; the finish a direct send shares with it logs nothing.
+func TestLeaderConfirmationLogsOnceWithShortSession(t *testing.T) {
+	s, _, todo := pendingService(t)
+	logs := &logBuffer{}
+	s.logf = logs.logf
+	list := []superviseSignal{{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "leader-log-key", To: "conv1"}}
+	s.finishLeaderDelivery(t.Context(), list, list, list)
+	if got := logs.String(); strings.Contains(got, "after confirmation") {
+		t.Fatalf("a direct send logged a confirmation:\n%s", got)
+	}
+	s.leaderDelivered(t.Context(), TodoAgent{MachineID: "box", SessionID: "0123456789abcdef"}, []prompts.SuperviseEntry{{ID: todo.ID, Kind: supervisequeue.SigReview}}, list, list, list)
+	if got := logs.String(); strings.Count(got, "after confirmation") != 1 || !strings.Contains(got, short("0123456789abcdef")) || strings.Contains(got, "0123456789abcdef") {
+		t.Fatalf("want one confirmation line with the short session id:\n%s", got)
 	}
 }

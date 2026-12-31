@@ -244,7 +244,7 @@ type Settings struct {
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
-	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
+	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical supervisequeue.SigUnjudged stop.
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int  `json:"sentinel_recovery_max_nudges,omitempty"`
@@ -380,6 +380,8 @@ type Settings struct {
 	// InboxSignals: new Inbox messages the judge links to a supervised task reach its supervisor as the signal inbox
 	// (#4293, supervise_inbox.go). nil is off (the default): each one is a supervisor turn.
 	InboxSignals *bool `json:"inbox_signals,omitempty"`
+	// Only the owner-confirmed settings tool writes this grant. Keep it out of profile PATCH.
+	InboxReconcileOverride *bool `json:"inbox_reconcile_override,omitempty"`
 	// InboxTodoForward: deterministically forward PR/Issue Inbox items to the bound open to-do's Agent without LLM
 	// calls (#12492, inbox_forward.go). nil is off (the default): zero automatic forwards until opted in.
 	InboxTodoForward *bool `json:"inbox_todo_forward,omitempty"`
@@ -1464,7 +1466,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	policy := supervisionDigestPolicyOf(v)
 	retention, reclaimOnPRMerged, reclaimOnArchive := s.managedWorkspace().ReclaimPolicy(ctx)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), settingsFields: settingsFields(v), Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: v.TaskQuiet.Main(), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: v.Features.Channels(),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1808,7 +1810,7 @@ func (s *Service) profileRoutes() {
 				out.BackgroundSeen = s.notifyLog().BackgroundSeen(ctx)
 			}
 			out.ConversationPinCapabilities = caps
-			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() && out.settingsFields.Features.On(featurechannel.FeatureHealthMainChat()) {
+			if !isExt && fullRole(r) && space == SpaceHealth && s.healthOn() {
 				out.Conversations, out.MainSessionID = s.healthTell().ProjectMainChat(ctx, out.Conversations, s.Session)
 			}
 			membership.Apply(out.Conversations, out.Manager, s.sameMachine)

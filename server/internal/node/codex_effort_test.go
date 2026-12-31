@@ -13,7 +13,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,7 +25,7 @@ import (
 func joinPane(t *testing.T, n *Node) {
 	t.Helper()
 	n.joinCodexPanes(context.Background())
-	waitFor(t, "joined", func() bool { route, _ := n.codexRoute(remoteRaw); return route == codexRouteAppServer })
+	waitFor(t, "joined", func() bool { route, _ := n.codexRoute(remoteRaw); return route == codexdaemon.RouteAppServer })
 }
 
 func threadOf(c *codexRemote, id string) remoteThread {
@@ -36,7 +38,7 @@ func threadOf(c *codexRemote, id string) remoteThread {
 func pendingOf(n *Node, id string) string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.modes[id].Codex; p != nil {
+	if p := n.settings.CodexPending(id); p != nil {
 		_, effort := p.Values()
 		return effort
 	}
@@ -58,7 +60,7 @@ func paneSettings(t *testing.T) codexapptest.RemoteSettings {
 
 func externalSettings(t *testing.T, threads ...string) codexapptest.RemoteSettings {
 	n := remoteTestNode(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	f, c := connectRemoteFixture(t, n, t.TempDir(), "one", threads...)
 	return settingsFixture(n, f, c)
 }
@@ -109,7 +111,7 @@ func settingsFixture(n *Node, f *remoteFixture, c *codexRemote) codexapptest.Rem
 		HasAsk: c.hasThreadAsk,
 		Guard: func(name string) {
 			if name == "readonly" {
-				n.state.put(remoteRaw, sessionState{DispatchReadonly: true})
+				recordtest.Put(n.state, remoteRaw, recordtest.Row{DispatchReadonly: true})
 				return
 			}
 			c.mu.Lock()
@@ -184,7 +186,7 @@ func settingsFixture(n *Node, f *remoteFixture, c *codexRemote) codexapptest.Rem
 // to type (codex_terminal_modes.go) and says so; a compatible CLI keeps the old refusal. Neither offers efforts.
 func TestCodexEffortRefusedOffTheAppServer(t *testing.T) {
 	n := remoteTestNode(t)
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	codexID, traexID := "11111111-2222-3333-4444-555555555555", "66666666-7777-8888-9999-000000000000"
 	writeRollout(t, n.home, codexID, n.home, time.Now(), time.Now())
 	dir := filepath.Join(n.traexHome(), "sessions", "2026", "01", "01")
@@ -295,9 +297,9 @@ func TestCodexDefaultConfirmationKeepsNewMode(t *testing.T) {
 	// Put the native thread in bypass first so the later default change is a real transition.
 	_, err := n.setCodexSettings(t.Context(), remoteRaw, c, threadOf(c, remoteRaw), "", proto.ModeBypass, "")
 	mustNoErr(t, err)
-	n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, Pane: "w1:p1", AppMode: proto.ModeBypass, AppModeExplicit: true})
+	recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, Pane: "w1:p1", AppMode: proto.ModeBypass, AppModeExplicit: true})
 	writes := 0
-	n.state.persist = func(string, sessionState) { writes++ }
+	recordtest.OnSave(n.state, func(string, recordtest.Row) { writes++ })
 	done := make(chan error, 1)
 	go func() {
 		_, err := n.setCodexSettings(t.Context(), remoteRaw, c, threadOf(c, remoteRaw), "", proto.ModeDefault, "")
@@ -315,15 +317,15 @@ func TestCodexDefaultConfirmationKeepsNewMode(t *testing.T) {
 			"approvalPolicy": params["approvalPolicy"], "approvalsReviewer": "user", "sandboxPolicy": params["sandboxPolicy"]}}})
 	close(release)
 	mustNoErr(t, <-done) // confirmed, so it is the record that keeps the newer mode
-	if st, _ := n.state.get(remoteRaw); st.AppMode != "acceptEdits" || writes != 1 {
+	if st, _ := recordtest.Get(n.state, remoteRaw); st.AppMode != "acceptEdits" || writes != 1 {
 		t.Fatalf("want the newer mode and its one write, got %q after %d", st.AppMode, writes)
 	}
 	for _, mode := range []string{proto.ModeBypass, proto.ModeDefault} { // with no newer mode the confirmed default is recorded
-		n.state.put(remoteRaw, sessionState{Launcher: "codex", Cwd: n.home, Pane: "w1:p1", AppMode: proto.ModeBypass, AppModeExplicit: true})
+		recordtest.Put(n.state, remoteRaw, recordtest.Row{Launcher: "codex", Cwd: n.home, Pane: "w1:p1", AppMode: proto.ModeBypass, AppModeExplicit: true})
 		_, err := n.setCodexSettings(t.Context(), remoteRaw, c, threadOf(c, remoteRaw), "", mode, "")
 		mustNoErr(t, err)
 	}
-	if st, _ := n.state.get(remoteRaw); st.AppMode != proto.ModeDefault {
+	if st, _ := recordtest.Get(n.state, remoteRaw); st.AppMode != proto.ModeDefault {
 		t.Fatalf("confirmed default not recorded: %q", st.AppMode)
 	}
 }

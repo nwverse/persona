@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/capabilitywire"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 
@@ -40,8 +41,8 @@ type Client interface {
 	Send(ctx context.Context, idType, id, msgType, content, uuid string) (string, error)
 	SendUser(ctx context.Context, openID, msgType, content, uuid string) (messageID, chatID string, err error)
 	Reply(ctx context.Context, messageID, msgType, content, uuid string, inThread bool) (string, error)
-	ReadDocumentComment(ctx context.Context, target larkcommentwire.Target, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
-	ReplyDocumentComment(ctx context.Context, target larkcommentwire.Target, text string) (string, error)
+	ReadDocumentComment(ctx context.Context, target assistantwire.FeishuCommentTarget, replyID larkcommentwire.ReplyID) (larkcommentwire.Comment, error)
+	ReplyDocumentComment(ctx context.Context, target assistantwire.FeishuCommentTarget, text string) (string, error)
 	AnswerContent(ctx context.Context, text string) (msgType, content string, err error)
 	UploadImage(ctx context.Context, filename string, data []byte) (string, error)
 	React(ctx context.Context, messageID, emoji string) (string, error)
@@ -245,6 +246,8 @@ type Provider struct {
 	SyncSuccessor capabilitywire.SuccessorDecl
 	// BotSuccessor names the verified extension that may take the bot capability and its reserved channel.
 	BotSuccessor capabilitywire.SuccessorDecl
+	// WakeConnectorID authorizes one installed extension and its own channel to hand off a paired-bot mention.
+	WakeConnectorID string
 	// NewMeetingService constructs the manager's meeting session service (nil falls back to NopMeetingService).
 	NewMeetingService func(host MeetingHost) MeetingService
 }
@@ -270,6 +273,11 @@ func InBuild() bool { return provided != nil }
 // manager asks before it makes anything of the port (the constructors below are called only after it). A switched-off
 // module is absent exactly as one built out.
 func Available(s moduleswitch.Set) bool { return provided != nil && switched.On(s) }
+
+// AllowsWakeConnector checks both identities against the composition registry's connector declaration.
+func AllowsWakeConnector(extensionID, channelID string) bool {
+	return provided != nil && extensionID != "" && extensionID == provided.WakeConnectorID && channelID == extensionID
+}
 
 // SyncSuccessorDeclaration reports the verified extension that may take the sync over, when the build declares one.
 func SyncSuccessorDeclaration() (capabilitywire.SuccessorDecl, bool) {
@@ -396,4 +404,16 @@ func NewMeetingService(host MeetingHost) MeetingService {
 		return svc
 	}
 	return NopMeetingService()
+}
+
+// ChannelHold is whom a call of channel id has to come from: the declared successor's extension, as the owner of generation.
+// A call that names no generation matches no owner. nil: the channel has no declared successor, and asks nothing.
+func ChannelHold(id string, generation int64) *capabilitywire.Hold {
+	for _, d := range SuccessorDeclarations() {
+		if d.Point == "channel" && string(d.ContributionID) == id {
+			return &capabilitywire.Hold{Capability: d.Capability,
+				Tenure: capabilitywire.Tenure{Owner: capabilitywire.OwnerExtension, Generation: generation, Extension: d.ExtensionID}}
+		}
+	}
+	return nil
 }

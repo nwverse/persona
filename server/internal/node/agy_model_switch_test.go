@@ -486,7 +486,7 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 			t.Fatalf("prompts = %v, want [/model claude-opus-4-6-thinking /effort high]", prompts)
 		}
 
-		// 2. Unsuffixed model with no DefaultEffort whose prior n.modes[id].Effort matches requested effort ("high") must still send /effort high.
+		// 2. Unsuffixed model with no DefaultEffort whose prior recorded effort matches requested effort ("high") must still send /effort high.
 		prompts = nil
 		if _, err := request(t, n, "session.modes", map[string]any{"session_id": agyTestRow, "model": "claude-sonnet-4-6", "effort": "high"}); err != nil {
 			t.Fatalf("switch unsuffixed prev-effort model: %v", err)
@@ -507,7 +507,7 @@ func TestAgyPaneUnsuffixedModelEffortSwitchAndRetention(t *testing.T) {
 		n.runtimes = newRuntimeRegistry()
 		h := n.runtimes.add(nil)
 		h.mu.Lock()
-		h.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}
+		h.acceptHello(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent})
 		h.ready = true
 		h.mu.Unlock()
 		setTranscriptModel := func(model string) {

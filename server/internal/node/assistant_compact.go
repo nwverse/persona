@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -33,7 +33,7 @@ import (
 // in-place compaction path, so a message already delivered to the process is never lost to a strong kill (#24951
 // review).
 func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken *nodeassistant.Process, claimed bool) {
-	if p != nil && p.StartedWith().Agent == "claude" && n.hasRunningSubagent(id) {
+	if p != nil && n.subagentUnder(p) {
 		return nil, false
 	}
 	n.mu.Lock()
@@ -41,8 +41,8 @@ func (n *Node) takeWarmOverflowHeal(id string, p *nodeassistant.Process) (taken 
 	if !n.processes.TakeWarmOverflowHeal(id, p) {
 		return nil, false
 	}
-	keepLaunch(&n.policy, p)
-	n.retireAuthority(true, p, false) // n->k (#33387)
+	p.KeepLaunch(&n.policy)
+	n.seat().Forget(p, false) // n->k (#33387)
 	return p, true
 }
 
@@ -59,13 +59,13 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	if !validID(id) {
 		return errors.New("invalid session id")
 	}
-	if saved, ok := n.state.get(id); ok && proto.IsExternalLauncher(saved.Launcher) {
+	if saved, ok := n.state.Get(id); ok && proto.IsExternalLauncher(saved.Launcher()) {
 		var finish func()
 		ctx, finish = n.beginExternalStartup(ctx, id)
 		defer finish()
 	}
 	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
-	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
+	// As in admitAssistant, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {
 		if compactErr != nil {
@@ -90,7 +90,6 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	warmOverflowHealed := false
 	if p != nil && p.Alive() {
 		busy, compacting, _, taskCount := p.Activity()
-		agentKind := p.StartedWith().Agent
 		switch {
 		case compacting:
 			return refusal(assistantwire.CodeConversationCompacting, "\u6b63\u5728\u538b\u7f29", nil)
@@ -105,7 +104,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// in a genuinely external Claude client and clean/other-error transcripts keep the ordinary in-place
 		// compaction. The open-elsewhere check excludes this node's own warm process tree, whose sessions/<pid>.json
 		// lock would otherwise self-match and silently skip the heal.
-		if agentKind == "claude" && taskCount == 0 {
+		if p.KeepsRefusedTurn() && taskCount == 0 {
 			ownedPIDs := []int{}
 			if idn, ok := n.Assistants().Read(nodeassistant.RefTo(p)); ok && idn.PID > 0 {
 				ownedPIDs = append(ownedPIDs, idn.PID)
@@ -150,15 +149,15 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return err
 		}
-		st, _ := n.state.get(id)
-		isGuest, isRoom, guestKind, guestTools, infoCwd := n.guestSessionInfo(id, st.Cwd)
+		st, _ := n.state.Get(id)
+		isGuest, isRoom, guestKind, guestTools, infoCwd := n.guestSessionInfo(id, st.Cwd())
 		if isGuest && assistant.CheckGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return errRoomRecord
 			}
 			return errGuestAgent
 		}
-		launcher, cwd := st.Launcher, st.Cwd
+		launcher, cwd := st.Launcher(), st.Cwd()
 		if isGuest {
 			cwd = cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(infoCwd))
 			if err := n.checkGuestCwd(isRoom, cwd); err != nil {
@@ -187,18 +186,18 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// A guest (a meeting's room too) starts as on any resume: spawnClaude reads its tools and kind from its record
 		// (no built-in tools, strict MCP config, project setting sources, its own settings and profile), and
 		// spawnAssistant refuses one whose launcher runs another agent by now.
-		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: st.Origin, OriginKnown: st.OriginKnown, Visitor: st.Visitor, FollowsSetting: st.FollowsSetting, PersistedModel: st.Model != "" && !isGuest && !st.Visitor}
+		execution := modelExecution{Source: st.ModelSource(), Model: st.Model(), Effort: st.ModelEffort(), UseEffort: st.ModelFingerprint() != "", Fingerprint: st.ModelFingerprint(), IsMain: st.IsMain(), MainCompactWindow: st.MainCompactWindow(), ConfigDir: st.ConfigDir(), SupervisionInstructions: st.SupervisionInstructions(), SupervisionRole: st.SupervisionRole(), StyleInstructions: st.StyleInstructions(), Origin: st.Origin(), OriginKnown: st.OriginKnown(), Visitor: st.Visitor(), FollowsSetting: st.FollowsSetting(), PersistedModel: st.Model() != "" && !isGuest && !st.Visitor()}
 		resolved, current, answered := n.assistantModelDecision(ctx, id)
-		if !isGuest && current.Visitor && !st.Visitor && !n.isVisitorSession(id) {
+		if !isGuest && current.Visitor && !st.Visitor() && !n.isVisitorSession(id) {
 			return nodekit.ErrVisitorMismatch
 		}
-		execution.Visitor = !isGuest && (st.Visitor || n.isVisitorSession(id))
+		execution.Visitor = !isGuest && (st.Visitor() || n.isVisitorSession(id))
 		execution.IsMain = n.startsAsMain(id, execution.IsMain, current, answered) && !execution.Visitor
 		if current.OriginKnown {
 			execution.Origin, execution.OriginKnown = current.Origin, true
 		}
 		if !isGuest && !execution.Visitor && !execution.OriginKnown {
-			// Cold compaction spawns directly rather than passing through assistantSend. Apply the same fail-closed
+			// Cold compaction spawns directly rather than passing through admitAssistant. Apply the same fail-closed
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
 		}
@@ -207,7 +206,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			// default general categories when this node has no recorded session categories yet.
 			n.failClosedUnattestedSessionCategories(id)
 		}
-		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
+		if execution.Visitor && (proto.IsExternalLauncher(launcher) || !n.cli(agentKind).isolatesVisitors()) {
 			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
 		if proto.IsExternalLauncher(launcher) {
@@ -232,28 +231,21 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			}
 		} else {
 			if execution.PersistedModel && execution.Model != "" {
-				n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
+				n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain() || st.FollowsSetting(), "")
 			}
 			if execution.Effort != "" && validModesFor(agentKind, "", execution.Effort) != nil {
 				execution.Effort = ""
 			}
-			if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
+			if !isGuest && current.MainCompactWindow > 0 {
 				// An older or unavailable hub leaves the saved window in effect.
-				execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+				execution.MainCompactWindow = n.cli(agentKind).compactWindow(launcher, execution.MainCompactWindow, current.MainCompactWindow)
 			}
 		}
-		if agentKind == "codex" {
-			if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
-				return err
-			}
-		} else if isGuest {
-			if err := n.checkGuestCwd(isRoom, cwd); err != nil {
-				return err
-			}
-		} else if cwd == "" {
-			cwd = n.assistantFallbackDir()
+		cli := n.cli(agentKind)
+		if cwd, err = cli.compactDir(id, cwd, st, isGuest, isRoom); err != nil {
+			return err
 		}
-		nodeassistant.ApplyColdCompactOpening(st.Opening, isGuest || execution.Visitor, cwd, agentKind != "claude",
+		nodeassistant.ApplyColdCompactOpening(st.Opening(), isGuest || execution.Visitor, cwd, !cli.readsClaudeFile(),
 			current.SupervisionResolved, current.SupervisionInstructions, current.SupervisionRoleResolved, current.SupervisionRole,
 			current.StyleResolved, current.StyleInstructions,
 			&execution.FixedInstructions, &execution.SupervisionInstructions, &execution.SupervisionRole,
@@ -271,33 +263,30 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if proto.IsExternalLauncher(launcher) {
 			execution.StartupContext = ctx
 		}
-		if st.Origin != execution.Origin || st.OriginKnown != execution.OriginKnown || (!st.Visitor && execution.Visitor) {
+		if st.Origin() != execution.Origin || st.OriginKnown() != execution.OriginKnown || (!st.Visitor() && execution.Visitor) {
 			// Tool selection reads session state during spawn, so record the explicit decision before the process
 			// can start. The comparison uses the pre-spawn sample; the operation itself writes the resolved values once.
-			n.state.attestCompactOrigin(id, launcher, cwd, execution.Origin, execution.OriginKnown, execution.Visitor)
+			n.state.AttestCompactOrigin(id, launcher, cwd, execution.Origin, execution.OriginKnown, execution.Visitor)
 		}
 		// A trailing refused turn is no context the compaction would summarize: it is cut, and a session left with no
 		// file by that starts under the id rather than resuming nothing.
-		if agentKind == "claude" {
-			if pruned, clean := n.healClaudeRefusalTranscript(id); pruned && !clean {
-				drop = n.startsBegun.begin(id, n.startWait()) // started again right below: an empty chat meanwhile
-			}
-			// A trailing context-overflow turn (the synthetic overflow entry plus the failed local /compact tail) is
-			// cut next; the two signatures are distinct. With a clean turn left the cold start below runs /compact on
-			// the repaired history. If the very first turn overflowed there is no clean history to summarize: settle
-			// the compaction as done through the normal completion path and start no Claude process that would only
-			// fail with "conversation too short" (#24951). The .overflow.bak backup stays on disk.
-			if overflowPruned, overflowClean := n.healClaudeContextOverflowTranscript(id); overflowPruned && !overflowClean {
-				n.completeHealedOverflowCompact(id, origin)
-				return nil
-			}
+		emptied, nothingLeft := cli.mendForCompact(id)
+		if emptied {
+			drop = n.startsBegun.begin(id, n.startWait()) // started again right below: an empty chat meanwhile
 		}
-		if p, err = n.spawnAssistant(id, cwd, launcher, agentKind == "codex" || n.transcriptPath(id) != "", false, execution); err != nil {
+		if nothingLeft {
+			// If the very first turn overflowed there is no clean history to summarize: settle the compaction as done
+			// through the normal completion path and start no process that would only fail with "conversation too short"
+			// (#24951). The .overflow.bak backup stays on disk.
+			n.completeHealedOverflowCompact(id, origin)
+			return nil
+		}
+		if p, err = n.spawnAssistant(id, cwd, launcher, cli.goesOn(id), false, execution); err != nil {
 			return err
 		}
-		if st.SupervisionInstructions != execution.SupervisionInstructions || st.SupervisionRole != execution.SupervisionRole ||
-			st.StyleInstructions != execution.StyleInstructions {
-			n.state.saveCompactPolicy(id, launcher, cwd, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions)
+		if st.SupervisionInstructions() != execution.SupervisionInstructions || st.SupervisionRole() != execution.SupervisionRole ||
+			st.StyleInstructions() != execution.StyleInstructions {
+			n.state.SaveCompactPolicy(id, launcher, cwd, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions)
 		}
 	}
 	if proto.IsExternalLauncher(p.StartedWith().Launcher) && ctx.Err() != nil {
@@ -311,6 +300,55 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 	}
 	return finishExternalStartup(ctx)
 }
+
+// coldCompaction is what a CLI needs of a conversation without a process that is started only to be compacted.
+type coldCompaction interface {
+	// isolatesVisitors says a visitor's process is kept from the owner's files and settings.
+	isolatesVisitors() bool
+	// compactWindow is the main conversation's window: saved, or the one the manager names now.
+	compactWindow(launcher string, saved, now int) int
+	// compactDir is where conversation id starts, cwd by its record st.
+	compactDir(id, cwd string, st record.View, isGuest, isRoom bool) (string, error)
+	// mendForCompact cuts what no compaction can summarize from the end of the transcript. emptied: a refused turn was all
+	// it had. nothingLeft: a turn that overflowed was, so there is nothing to compact.
+	mendForCompact(id string) (emptied, nothingLeft bool)
+	// goesOn says the CLI has a conversation id to resume.
+	goesOn(id string) bool
+}
+
+func (plainCLI) isolatesVisitors() bool                   { return false }
+func (plainCLI) compactWindow(_ string, saved, _ int) int { return saved }
+func (c plainCLI) compactDir(_, cwd string, _ record.View, isGuest, isRoom bool) (string, error) {
+	if isGuest {
+		return cwd, c.n.checkGuestCwd(isRoom, cwd)
+	}
+	if cwd == "" {
+		cwd = c.n.assistantFallbackDir()
+	}
+	return cwd, nil
+}
+func (plainCLI) mendForCompact(string) (emptied, nothingLeft bool) { return false, false }
+func (c plainCLI) goesOn(id string) bool                           { return c.n.transcriptPath(id) != "" }
+
+func (claudeCLI) isolatesVisitors() bool { return true }
+func (c claudeCLI) compactWindow(launcher string, _, now int) int {
+	return c.n.mainWindowOn(launcher, now)
+}
+
+// The signatures of a refused turn and of a context overflow (the synthetic entry plus the failed local /compact tail) are
+// distinct. With a clean turn left the start runs /compact on the repaired history.
+func (c claudeCLI) mendForCompact(id string) (emptied, nothingLeft bool) {
+	if pruned, clean := c.n.healClaudeRefusalTranscript(id); pruned && !clean {
+		return true, false // no file is left to look for the other in
+	}
+	pruned, clean := c.n.healClaudeContextOverflowTranscript(id)
+	return false, pruned && !clean
+}
+
+func (c codexCLI) compactDir(id, _ string, st record.View, _, _ bool) (string, error) {
+	return c.n.codexAssistantResumeDir(id, st)
+}
+func (codexCLI) goesOn(string) bool { return true } // its app-server finds the thread, or refuses
 
 // startsAsMain is the thin root seam for the extracted W122CompactStartsAsMain rule.
 func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
@@ -326,16 +364,9 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *nodeassistant.Proces
 	}
 	n.forgetCacheWarm(id)
 	p.CompactionAsked(i18n.From(ctx), startedAt)
-	n.state.startCompaction(id, p.StartedWith().Cwd, startedAt)
+	n.state.StartCompaction(id, p.StartedWith().Cwd, startedAt)
 	n.notifySessions()
-	var err error
-	if p.Codex() != nil {
-		err = p.Codex().Compact(ctx)
-	} else {
-		line, _ := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": n.assistantCompactCommand(id)}})
-		err = p.Write(line)
-	}
-	if err != nil {
+	if err := p.Compact(ctx, func() string { return n.assistantCompactCommand(id) }); err != nil {
 		p.CompactionNotSent()
 		n.compactionEnded(id, "\u6ca1\u80fd\u5f00\u59cb\u538b\u7f29\uff1a"+err.Error())
 		return err
@@ -380,35 +411,8 @@ func (g *compactGate) Refusal(code, message string, data map[string]any) error {
 	return refusal(code, message, data)
 }
 func (g *compactGate) CompactionOf(id string) *proto.Compaction {
-	st, _ := g.n.state.get(id)
-	return st.Compaction
-}
-
-// compactDoneSnapshot is a recently settled compaction for an assistant conversation that currently has neither
-// a live process nor a transcript file (the first-turn context-overflow heal removed the only JSONL). It carries
-// the row identity the list needs; the Compaction=Done record itself is attached from n.state by decorateIn.
-type compactDoneSnapshot struct {
-	at  time.Time
-	cwd string
-}
-
-// rememberCompactDoneSnapshot records the fileless done state for id so the next session list publishes a row
-// carrying Compaction=Done even though no process or JSONL exists for the conversation.
-func (n *Node) rememberCompactDoneSnapshot(id, cwd string) {
-	if id == "" {
-		return
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.assistantState.compactDoneSnapshots == nil {
-		n.assistantState.compactDoneSnapshots = map[string]compactDoneSnapshot{}
-	}
-	n.assistantState.compactDoneSnapshots[id] = compactDoneSnapshot{at: time.Now().UTC(), cwd: cwd}
-}
-
-// compactDoneSnapshotRows forwards the retained snapshot-row projection.
-func (n *Node) compactDoneSnapshotRows(now time.Time) []proto.Session {
-	return nodeassistant.W122CompactDoneSnapshotRows(w122CompactDeps{n: n}, now)
+	st, _ := g.n.state.Get(id)
+	return st.Compaction()
 }
 
 // completeHealedOverflowCompact settles a compaction whose trailing context-overflow turn was the conversation's
@@ -426,8 +430,8 @@ func (n *Node) completeHealedOverflowCompact(id string, origin []string) {
 		n.finishAutomaticCompact(id, true)
 	}
 	now := time.Now().UTC()
-	cwd := n.state.healOnlyOverflow(id, now)
-	n.rememberCompactDoneSnapshot(id, cwd)
+	cwd := n.state.HealOnlyOverflow(id, now)
+	n.assistantState.settledCompactions.Settled(id, cwd, time.Now().UTC())
 	n.notifySessions()
 	n.logger.Printf("assistant %s: the only turn overflowed context; transcript healed and compaction settled as done", short(id))
 }
@@ -435,7 +439,7 @@ func (n *Node) completeHealedOverflowCompact(id string, origin []string) {
 // compactionEnded ends a running compaction: done with no failure, else failed with it.
 func (n *Node) compactionEnded(id, failure string) {
 	n.finishAutomaticCompact(id, failure == "")
-	if !n.state.finishCompaction(id, failure) {
+	if !n.state.FinishCompaction(id, failure) {
 		return
 	}
 	if failure != "" {
@@ -446,7 +450,7 @@ func (n *Node) compactionEnded(id, failure string) {
 
 // sweepCompactions forwards the orphaned/lost-compaction sweep core.
 func (n *Node) sweepCompactions() {
-	nodeassistant.W122CompactSweepCompactions(w122CompactDeps{n: n})
+	n.processes.SweepCompactions(w122CompactDeps{n: n}, n.state.CompactingIDs())
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
@@ -490,8 +494,8 @@ func (n *Node) assistantCompactInstructions(id string) string {
 			return *p
 		}
 	}
-	st, _ := n.state.get(id)
-	return st.CompactInstructions
+	st, _ := n.state.Get(id)
+	return st.CompactInstructions()
 }
 
 // ---- Wave 12-2 compact node adapters ----
@@ -548,40 +552,16 @@ func (d w122CompactDeps) RuntimeForItems(ctx context.Context, id string) (nodeas
 	}
 	return w122CompactRuntimeConn{h: h}, nil
 }
-func (d w122CompactDeps) RunningCompactionIDs() []string {
-	return d.n.state.compactingIDs()
-}
 func (d w122CompactDeps) RunningCompactionStart(id string) (time.Time, bool) {
-	st, ok := d.n.state.get(id)
-	if !ok || st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+	st, ok := d.n.state.Get(id)
+	if !ok || st.Compaction() == nil || st.Compaction().State != proto.CompactionRunning {
 		return time.Time{}, false
 	}
-	return st.Compaction.StartedAt, true
+	return st.Compaction().StartedAt, true
 }
-func (d w122CompactDeps) SweepProc(id string) *nodeassistant.Process {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	return d.n.processes.Session(id)
-}
-func (d w122CompactDeps) EndCompaction(id, failure string) { d.n.compactionEnded(id, failure) }
-func (d w122CompactDeps) Lock()                            { d.n.mu.Lock() }
-func (d w122CompactDeps) Unlock()                          { d.n.mu.Unlock() }
-func (d w122CompactDeps) SnapshotIDs() []string {
-	ids := make([]string, 0, len(d.n.assistantState.compactDoneSnapshots))
-	for id := range d.n.assistantState.compactDoneSnapshots {
-		ids = append(ids, id)
-	}
-	return ids
-}
-func (d w122CompactDeps) Snapshot(id string) (time.Time, string) {
-	snap := d.n.assistantState.compactDoneSnapshots[id]
-	return snap.at, snap.cwd
-}
-func (d w122CompactDeps) DeleteSnapshot(id string) {
-	delete(d.n.assistantState.compactDoneSnapshots, id)
-}
+func (d w122CompactDeps) EndCompaction(id, failure string)  { d.n.compactionEnded(id, failure) }
 func (d w122CompactDeps) ForgetWriteLaunchKept(id string)   { d.n.forgetWriteLaunchKept(id) }
-func (d w122CompactDeps) HasWriteLaunchKept(id string) bool { return d.n.hasWriteLaunchKept(id) }
+func (d w122CompactDeps) HasWriteLaunchKept(id string) bool { return d.n.policy.HasLaunch(id) }
 
 type w122CompactRuntimeConn struct{ h *runtimeConn }
 

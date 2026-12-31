@@ -79,11 +79,7 @@ func (n *Node) syncHerdrHostBlocked() {
 func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 	n.mu.Lock()
 	v := n.panes.View()
-	var toEnd []struct {
-		id string
-		s  *termStream
-	}
-	for id, s := range n.terms {
+	ended := n.terms.Take(func(id string) bool {
 		sess := ""
 		if pane, ok := strings.CutPrefix(id, "pane:"); ok {
 			sess = n.paneHerdrSession(pane)
@@ -92,26 +88,10 @@ func (n *Node) endBlockedHerdrStreams(blocked map[string]bool) {
 		} else if mapped := n.herdrBlocked.ID(id); mapped != "" {
 			sess = mapped
 		}
-		if blocked[sess] {
-			toEnd = append(toEnd, struct {
-				id string
-				s  *termStream
-			}{id, s})
-			delete(n.terms, id)
-		}
-	}
+		return blocked[sess]
+	})
 	n.mu.Unlock()
-	for _, item := range toEnd {
-		control := item.s.Driver() != nil
-		n.stopTermStream(item.s)
-		if n.peer != nil {
-			_ = n.peer.Notify("terminal.end", map[string]any{
-				"session_id": item.id,
-				"error":      "this herdr session is blocked in Persona settings",
-				"control":    control,
-			})
-		}
-	}
+	n.terms.End(n.peer, ended, "this herdr session is blocked in Persona settings")
 }
 
 // herdrSessionBlocked reports whether named herdr session name is blocked.
@@ -148,12 +128,11 @@ func (n *Node) noteHerdrSessionID(sid, sess string) {
 		return
 	}
 	n.mu.Lock()
-	if !n.herdrBlocked.Has(sess) {
-		n.mu.Unlock()
+	changed := n.herdrBlocked.Has(sess) && n.herdrBlocked.NoteID(sid, sess)
+	n.mu.Unlock()
+	if !changed { // every list names the sessions again: nothing to write, and the offline list stays
 		return
 	}
-	n.herdrBlocked.NoteID(sid, sess)
-	n.mu.Unlock()
 	n.saveBlockedHerdrSessions()
 	forgetOfflineScan()
 }
@@ -172,14 +151,14 @@ func (n *Node) herdrSessionIDBlocked(sid string) bool {
 	blocked := sess != "" && n.herdrBlocked.Has(sess)
 	n.mu.Unlock()
 	if !blocked && n.state != nil {
-		if st, ok := n.state.get(sid); ok && st.Pane != "" {
-			blocked = n.paneHerdrSessionBlocked(st.Pane)
+		if st, ok := n.state.Get(sid); ok && st.Pane() != "" {
+			blocked = n.paneHerdrSessionBlocked(st.Pane())
 		}
 	}
 	if !blocked {
 		return false
 	}
-	return !n.isAssistantSession(sid) && !n.keptSessions()[sid]
+	return !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid)
 }
 
 // claudeProcHerdrSession reads the named herdr session of a running claude process from its environment ("" if none).

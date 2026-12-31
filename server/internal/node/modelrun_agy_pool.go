@@ -103,7 +103,7 @@ func (r *agyModelRuns) Invoke(ctx context.Context, req agentexec.ModelInvokeRequ
 		var done func()
 		ctx, done = n.trackAgyProfileCall(ctx, id)
 		defer done()
-		defer n.noteAgyProfileUse(p.Launcher) // its quota is read again shortly (usagewindows_agy_afteruse.go)
+		defer n.quotaWindows().NoteProfileUse(p.Launcher) // its quota is read again shortly
 	} else if n.launcherRemoteAgent(p.Launcher) {
 		// Its agy runs on remote agents, in a terminal pane only; a one-shot request has no pane, and `agy -p` and
 		// `agy acp` refuse --remote-agent (proto.Launcher.RemoteAgent).
@@ -201,7 +201,7 @@ func (r *agyModelRuns) agyWarmKeyFor(ctx context.Context, p proto.ModelRunParams
 		if req.Model == "" {
 			req.Model = l.Model
 		}
-	} else if _, isManaged := n.managedLauncher(p.Launcher); isManaged {
+	} else if _, isManaged := n.managed.Launcher(p.Launcher); isManaged {
 		return modelpool.WarmKey{}, modelpool.Launch{}, p, false, nil
 	} else if builtinAgyBacked {
 		bin := n.builtinAgyExecutable()
@@ -753,7 +753,7 @@ func agyIsolatedHomeNotFoundError(launcher string, runErr error, output string) 
 // positive from an unisolated interactive probe.
 func (r *agyModelRuns) CheckRun(ctx context.Context, name, model, prompt string) proto.LauncherCheck {
 	n := r.n
-	_, managed := n.managedLauncher(name)
+	_, managed := n.managed.Launcher(name)
 	rt := n.runtimeOf(name)
 	builtinAgyBacked := false
 	quotaScope := ""

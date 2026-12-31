@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -324,7 +326,7 @@ func TestNonHubLeaderSupervisionDigestAskRoutePlanAndFallback(t *testing.T) {
 		)
 	}
 	boxSessions(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, "box", agentRef.SessionID, startRow{})
+	s.taskWorking(ctx, "box", agentRef.SessionID, turns.StartRow{})
 	boxSessions(proto.StatusDone, proto.StateUnread, "Done, all tests pass")
 	s.taskTurnEnded(ctx, "box", agentRef.SessionID)
 	waitFor(t, "non-hub lead supervision", func() bool { return len(f.noticesTo("lead-box")) == 1 })
@@ -605,7 +607,7 @@ func TestSideHandoverLivenessOnNonHubComputer(t *testing.T) {
 		Supervision: &Supervision{
 			Supervisor:       "side-box",
 			SupervisorSource: "explicit",
-			State:            reviewPending,
+			State:            todobook.ReviewPending,
 			UpdatedAt:        reviewStart,
 		},
 	}

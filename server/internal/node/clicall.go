@@ -639,8 +639,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		}
 	}
 	if !registered {
-		if st, ok := n.state.get(session); ok && st.Cwd != "" {
-			cwd = st.Cwd
+		if st, ok := n.state.Get(session); ok && st.Cwd() != "" {
+			cwd = st.Cwd()
 		} else if s, _, ok := n.runtimes.rowOf(session); ok && s.Cwd != "" {
 			cwd = s.Cwd
 		} else if n.runtimeAssistant(session) {
@@ -753,7 +753,7 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 		if id := n.verifiedPaneAncestor(ancestor, req.Pane, claimed); id != "" {
 			return id
 		}
-		if id := readClaudeSessionID(n.claudeSessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
+		if id := readClaudeSessionID(n.claudeDirsOwner().SessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
 			return id
 		}
 	}
@@ -947,7 +947,7 @@ func (n *Node) panesForKnownPID(pid int) []string {
 			}
 		}
 	}
-	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeSessionFile(pid)) != "" {
+	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)) != "" {
 		for _, pane := range claudePanes {
 			add(pane)
 		}

@@ -147,7 +147,7 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 	bin := writeFakeMentionCLI(t, logPath, sentPath)
 
 	newConn := func() *Connector {
-		return NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+		return connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
 	}
 	readLastSentRecord := func(t *testing.T) (cmd, ident, msgType, content string) {
 		t.Helper()
@@ -197,9 +197,14 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 		if err != nil || len(prepOK.Options) != 2 {
 			t.Fatalf("prepOK = %+v, err=%v", prepOK, err)
 		}
+		wantUserBadgeHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range prepOK.Options {
-			if opt.Disabled || opt.Hint != "" {
-				t.Fatalf("all-resolved option %s should be enabled with empty hint: %+v", opt.OptionKey, opt)
+			wantHint := ""
+			if opt.OptionKey == "user" {
+				wantHint = wantUserBadgeHint
+			}
+			if opt.Disabled || opt.Hint != wantHint {
+				t.Fatalf("all-resolved option %s = %+v, want enabled with hint %q", opt.OptionKey, opt, wantHint)
 			}
 		}
 
@@ -758,7 +763,7 @@ exit 9
 		b, _ := os.ReadFile(logPath)
 		return string(b)
 	}
-	c := NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+	c := connectorWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
 	enCtx := i18n.With(context.Background(), i18n.En)
 
 	// 1. PrepareOutbound with native ou_/all mentions: zero +chat-members-list calls, zero false mention hints on bot_invite.

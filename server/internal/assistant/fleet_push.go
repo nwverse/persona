@@ -4,16 +4,17 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
-	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnrecovery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -379,7 +380,9 @@ func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine 
 		if covered && s.devs != nil {
 			n.LinkCovered = s.devs.LinkRang(s.runCtx(), ix.ID, linkRangWait)
 		}
-		s.sendCard(src, n, nil)
+		if !fleetinventory.InOrcaOnly(s.outgoing(ix)) { // looked at last: a reminder, an escalation, a rule set meanwhile
+			s.sendCard(src, n, nil)
+		}
 	})
 }
 
@@ -472,24 +475,7 @@ func (s *Service) supervisedTurn(machine, session string, start time.Time) bool 
 	if s.ensureTodosLoaded(context.Background()) != nil {
 		return false // the to-dos cannot be read: pushed as ever
 	}
-	key := [2]string{s.canonical(machine), session}
-	supervised := func(t *Todo) bool { return t.Supervision != nil && t.Supervision.Supervisor != "" }
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	if t := s.todos.todos[s.todos.activeBySession[key]]; t != nil && t.DoneAt == nil {
-		return supervised(t)
-	}
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil || start.IsZero() || t.DoneAt.Before(start) || !supervised(t) {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.MachineID == key[0] && a.SessionID == key[1] && a.ReleasedAt == nil && a.DismissedAt == nil {
-				return true
-			}
-		}
-	}
-	return false
+	return s.todos.turnSupervised([2]string{s.canonical(machine), session}, start)
 }
 
 // chatBridgeFinish: sess runs in a Lark chat bridge (sessionorigin.ChatBridge: its own pane, the Agents rows' "Lark

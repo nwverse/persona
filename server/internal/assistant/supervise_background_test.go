@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -152,7 +153,7 @@ func TestIndependentSupervisorDispatchAndReview(t *testing.T) {
 	s, f := independentFixture(t)
 	task := dispatchReviewTask(t, s, f)
 	completeBackgroundWork(s, f, "Completed the repair and verified the tests.")
-	cfg := independentDelivery(t, s, f, task, sigReview)
+	cfg := independentDelivery(t, s, f, task, supervisequeue.SigReview)
 	bg := cfg.BackgroundSupervisor
 	for _, kind := range []string{sigFailed, sigEscalated, sigAsk, sigDecisionReply, sigStuckEscalated} {
 		failSupervisionIf(t, s.digestTarget(ctx, cfg, superviseSignal{Todo: task.ID, Kind: kind}) != cfg.Main, "stole %s", kind)
@@ -160,7 +161,7 @@ func TestIndependentSupervisorDispatchAndReview(t *testing.T) {
 	for _, kind := range []string{sigStarted, sigInterrupted, sigStalled, sigTimedOut, sigStuck, sigOrphaned, sigNoProgress, sigRecovered, sigReport, sigReviewNudge, sigOutageRecovery} {
 		failSupervisionIf(t, s.digestTarget(ctx, cfg, superviseSignal{Todo: task.ID, Kind: kind}) != bg, "Main took %s", kind)
 	}
-	g := superviseSignal{Todo: task.ID, Kind: sigReview}
+	g := superviseSignal{Todo: task.ID, Kind: supervisequeue.SigReview}
 	failSupervisionIf(t, s.recheckDigestTarget(ctx, cfg, g) != bg, "queue recheck moved review to Main")
 	now := time.Now()
 	s.background.Denied(func() time.Time { return now }, "task_review", "", nil)
@@ -225,7 +226,7 @@ func TestMainSupervisesWithoutStartingBackground(t *testing.T) {
 	failSupervisionIf(t, created.Origin != "conv1" || created.Supervision.Supervisor != "conv1", "the task moved: origin %q, supervisor %q", created.Origin, created.Supervision.Supervisor)
 	review := func(self, verdict, note string) (string, error) {
 		args := map[string]any{"todo_id": todo.ID, "verdict": verdict, "note": note}
-		if verdict == reviewAccepted {
+		if verdict == todobook.ReviewAccepted {
 			args["checks"] = completeReviewChecks(todoNow(s, todo.ID))
 		}
 		return runJSON(t, s, self, "task_review", args)
@@ -241,7 +242,7 @@ func TestMainSupervisesWithoutStartingBackground(t *testing.T) {
 	res, err := review("conv1", "accepted", "已合并，测试补了")
 	failSupervisionIf(t, err != nil || !strings.Contains(res, "accepted and closed"), "main's accept: %s %v", res, err)
 	done := todoNow(s, todo.ID)
-	failSupervisionIf(t, done.DoneAt == nil || done.Supervision.State != reviewAccepted || done.Supervision.Supervisor != "conv1" || done.Origin != "conv1", "accepted: %+v %+v", done, done.Supervision)
+	failSupervisionIf(t, done.DoneAt == nil || done.Supervision.State != todobook.ReviewAccepted || done.Supervision.Supervisor != "conv1" || done.Origin != "conv1", "accepted: %+v %+v", done, done.Supervision)
 	items, _, err := s.feed(ctx, "conv1", time.Time{})
 	requireSupervisionOK(t, err)
 	var accepted bool
@@ -252,7 +253,7 @@ func TestMainSupervisesWithoutStartingBackground(t *testing.T) {
 			continue
 		}
 		by[body.Note] = body.By
-		accepted = accepted || body.Verdict == reviewAccepted
+		accepted = accepted || body.Verdict == todobook.ReviewAccepted
 	}
 	failSupervisionIf(t, !accepted, "the main conversation's feed has no accepted review: %+v", items)
 	failSupervisionIf(t, by["补测试"] != "" || by["已合并，测试补了"] != "" || by["再补深色截图"] != "", "main wrote each review: %+v", by)
@@ -277,7 +278,7 @@ func TestBackgroundReviewIsLimitedToLegacyNotices(t *testing.T) {
 	accepted, reviewErr := review()
 	failSupervisionIf(t, reviewErr != nil || !strings.Contains(accepted, "accepted and closed"), "the old background supervisor could not finish its notified task: %s %v", accepted, reviewErr)
 	after := todoNow(s, todo.ID)
-	failSupervisionIf(t, after.DoneAt == nil || after.Supervision.State != reviewAccepted, "the legacy task did not close: %+v", after)
+	failSupervisionIf(t, after.DoneAt == nil || after.Supervision.State != todobook.ReviewAccepted, "the legacy task did not close: %+v", after)
 	settleService(t, s)
 }
 
@@ -306,7 +307,7 @@ func originReviewFixture(t *testing.T, busy bool) (*Service, *fakeHub, Todo) {
 	requireSupervisionOK(t, err)
 	todo := onlyTodo(s)
 	failSupervisionIf(t, todo.Origin != "bg1" || todo.Supervision == nil || todo.Supervision.Supervisor != "", "changed provenance: %+v", todo)
-	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })
+	_, _, err = s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
 	requireSupervisionOK(t, err)
 	return s, f, todo
 }
@@ -325,7 +326,7 @@ func checkQueuedOrigin(t *testing.T, s *Service) {
 	t.Helper()
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	queued, ok := decodeDigestSignals(s.relays.st.Queue["bg1"][0].Signals)
+	queued, ok := decodeDigestSignals(queueIn(s.relays.st.Queue, "bg1")[0].Signals)
 	failSupervisionIf(t, !ok || len(queued) != 1 || !queued[0].OriginOnly, "missing Origin route: %+v", queued)
 }
 
@@ -334,7 +335,7 @@ func TestNoMainBackgroundOriginNoticeDoesNotGrantCloseout(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			queued := name != "direct"
 			s, f, todo := originReviewFixture(t, queued)
-			s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "no-main-origin-review", At: time.Now()})
+			s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "no-main-origin-review", At: time.Now()})
 			if queued {
 				waitFor(t, "the no-main Origin queue", func() bool { return s.queuedFor("bg1") == 1 })
 				checkQueuedOrigin(t, s)
@@ -360,7 +361,7 @@ func TestNoMainPendingReviewAfterRehomeDoesNotGrantCloseout(t *testing.T) {
 	s, _, todo := originReviewFixture(t, false)
 	ctx := t.Context()
 	setSuperviseTimingsForTest(s, superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
-	s.signal(superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "pending-through-rehome", At: time.Now()})
+	s.signal(superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "pending-through-rehome", At: time.Now()})
 	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.Supervisor = "conv1"; return true })
 	requireSupervisionOK(t, updateErr)
@@ -376,7 +377,7 @@ func TestPreUpgradeNoMainQueueDoesNotGainGrantAfterRehome(t *testing.T) {
 			handover := name == "origin_handover"
 			s, _, todo := originReviewFixture(t, true)
 			ctx := t.Context()
-			g := superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "pre-origin-only-queue", At: time.Now()}
+			g := superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "pre-origin-only-queue", At: time.Now()}
 			depth := s.queueRelay("bg1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "old no-main Origin review", Signals: encodeDigestSignals([]superviseSignal{g}), At: g.At})
 			failSupervisionIf(t, depth != 1, "queue the pre-upgrade Origin notice: %d", depth)
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -448,7 +449,7 @@ func TestNoMainAskFallbackDoesNotGrantCloseout(t *testing.T) {
 	e.listed("server", proto.Session{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle})
 	setSuperviseTimingsForTest(s, superviseTimings{gather: 1, every: 1, urgent: time.Hour})
 	s.sendDigest(ctx) // conv1 is gone: the actual delivery falls back to Origin=bg1 while To stays conv1
-	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true })
+	_, _, updateErr := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewPending; return true })
 	requireSupervisionOK(t, updateErr)
 	checkOriginReviewDenied(t, s, todo.ID)
 	e.settle()
@@ -470,7 +471,7 @@ func TestNoMainFailedStartNoticeDoesNotGrantCloseout(t *testing.T) {
 			}
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 			_, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-				v.Supervisor, v.State = "conv1", reviewPending
+				v.Supervisor, v.State = "conv1", todobook.ReviewPending
 				v.DoneWhen = []string{"the start is recovered"}
 				return true
 			})
@@ -550,7 +551,7 @@ func TestLegacyBackgroundReviewWaitsForVisibleNoticeGrant(t *testing.T) {
 	}
 	failSupervisionIf(t, err != nil, "the visible legacy notice could not be accepted: %v", err)
 	accepted := todoNow(s, todo.ID)
-	failSupervisionIf(t, accepted.DoneAt == nil || accepted.Supervision.State != reviewAccepted, "the legacy task did not close: %+v", accepted)
+	failSupervisionIf(t, accepted.DoneAt == nil || accepted.Supervision.State != todobook.ReviewAccepted, "the legacy task did not close: %+v", accepted)
 	settleService(t, s)
 }
 func TestRehomeKeepsLegacyBackgroundCloseout(t *testing.T) {
@@ -812,14 +813,14 @@ func TestDigestToWithBackgroundSupervisor(t *testing.T) {
 	waits, err := s.createTodo(ctx, "别的对话等用户的任务", "", "side1", "")
 	requireSupervisionOK(t, err)
 	s.superviseTodo(ctx, waits.ID, "side1", []string{"做完"}, 30)
-	_, _, updateErr := s.updateSupervision(ctx, waits.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true })
+	_, _, updateErr := s.updateSupervision(ctx, waits.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })
 	requireSupervisionOK(t, updateErr)
 	for conv, want := range map[string]string{"side1": "side1", "bg1": "conv1", "gone": "conv1"} {
 		got, ok := s.defaultPlanSupervisor(ctx, conv, "")
 		checkSupervisionIf(t, !ok || got != want, "a task %s plans is supervised by %q %v, want %q", conv, got, ok, want)
 	}
 	cfg := s.settings(ctx)
-	for _, kind := range []string{sigReview, sigReport, sigStalled, sigIdle, sigUnjudged, sigNeedsYou, sigInterrupted, sigOrphaned, sigOverdue, sigParkedDue, sigInbox, sigRecheck, sigUndecidable, sigOwnerCannot, sigFailed, sigStarted, sigEscalated} {
+	for _, kind := range []string{supervisequeue.SigReview, sigReport, sigStalled, sigIdle, supervisequeue.SigUnjudged, sigNeedsYou, sigInterrupted, sigOrphaned, sigOverdue, sigParkedDue, sigInbox, sigRecheck, sigUndecidable, sigOwnerCannot, sigFailed, sigStarted, sigEscalated} {
 		failSupervisionIf(t, s.digestTo(ctx, cfg, superviseSignal{Todo: todo.ID, Kind: kind}) != "conv1", "default %s bypassed Main", kind)
 	}
 	for _, c := range []struct {
@@ -828,14 +829,14 @@ func TestDigestToWithBackgroundSupervisor(t *testing.T) {
 		want string
 	}{
 		{"a leader stuck", superviseSignal{Todo: led.ID, Kind: sigLeaderStuck}, "conv1"},
-		{"a leader's review", superviseSignal{Todo: led.ID, Kind: sigReview}, "lead1"},
-		{"a side conversation's review", superviseSignal{Todo: sided.ID, Kind: sigReview}, "conv1"},
+		{"a leader's review", superviseSignal{Todo: led.ID, Kind: supervisequeue.SigReview}, "lead1"},
+		{"a side conversation's review", superviseSignal{Todo: sided.ID, Kind: supervisequeue.SigReview}, "conv1"},
 		{"a side conversation's task waiting for the user", superviseSignal{Todo: waits.ID, Kind: sigIdle}, "conv1"},
 		{"a card's rung", superviseSignal{Todo: led.ID, Kind: sigAsk, To: "lead1"}, "lead1"},
 		{"a card raised to the main conversation", superviseSignal{Todo: led.ID, Kind: sigAsk, To: "conv1"}, "conv1"},
 		{"a task leader's decision for the main conversation", superviseSignal{Todo: todo.ID, Kind: sigDecide, To: "conv1"}, "conv1"},
 		{"a task leader's decision for a leader", superviseSignal{Todo: led.ID, Kind: sigDecide, To: "lead1"}, "lead1"},
-		{"a task that is gone", superviseSignal{Todo: "none", Kind: sigReview}, "conv1"},
+		{"a task that is gone", superviseSignal{Todo: "none", Kind: supervisequeue.SigReview}, "conv1"},
 	} {
 		got := s.digestTo(ctx, cfg, c.g)
 		checkSupervisionIf(t, got != c.want, "%s goes to %q, want %q", c.name, got, c.want)
@@ -846,7 +847,7 @@ func TestDigestToWithBackgroundSupervisor(t *testing.T) {
 	moved := cfg
 	moved.BackgroundSupervisorMachineID = "laptop"
 	for name, c := range map[string]Settings{"off": off, "moved": moved} {
-		got := s.digestTo(ctx, c, superviseSignal{Todo: todo.ID, Kind: sigReview})
+		got := s.digestTo(ctx, c, superviseSignal{Todo: todo.ID, Kind: supervisequeue.SigReview})
 		checkSupervisionIf(t, got != "conv1", "%s: a review goes to %q", name, got)
 		got = s.digestTo(ctx, c, superviseSignal{Todo: todo.ID, Kind: sigAsk, To: "bg1"})
 		checkSupervisionIf(t, got != "conv1", "%s: a card held by the background supervisor goes to %q", name, got)
@@ -987,7 +988,7 @@ func TestOwnerPresenceAndMainSupervisionQueue(t *testing.T) {
 	waitFor(t, "the first held message once the owner is quiet", func() bool { return f.sentTo("conv1") == 2 && s.queuedFor("conv1") == 1 })
 	b := &s.relays
 	b.mu.Lock()
-	left := slices.Clone(b.st.Queue["conv1"])
+	left := slices.Clone(queueIn(b.st.Queue, "conv1"))
 	b.mu.Unlock()
 	failSupervisionIf(t, len(left) != 1 || left[0].Tool != "conversation_send", "the message that waits on a decision did not go first; still queued: %+v", left)
 }

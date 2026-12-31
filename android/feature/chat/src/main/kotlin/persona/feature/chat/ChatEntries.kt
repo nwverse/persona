@@ -31,6 +31,7 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.snapshots.SnapshotApplyConflictException
 import persona.core.contracts.api.*
+import persona.core.domain.sort.AgentPreferences
 import persona.core.navigation.SettingsPageRoute
 import persona.core.navigation.SettingsPage
 import persona.core.navigation.ChatRoute
@@ -53,6 +54,8 @@ interface ChatServices {
     fun inboxTrays(): AssistantInboxTrays
     /** The current assistant's snapshot, whose `leaders` drive the leader-conversation background fold (#6595). */
     fun assistantRepository(): AssistantRepository
+    /** The owner's mutes, over every paired hub. */
+    fun hubPreferences(): HubPreferences
 }
 
 /** Every service in a binding belongs to the same pairing generation. */
@@ -102,6 +105,9 @@ data class ChatAppBindings(
     val artifacts: ArtifactsApi? = null,
     /** Normalized Hub origins (primary + alternates) belonging to this hub group for preview origin isolation. */
     val artifactsHubOrigins: () -> Set<String> = { emptySet() },
+    /** This hub's bots and their chats, for the chats that are a bot's; null when unavailable. */
+    val bots: AgentBots? = null,
+    val botChats: BotChats? = null,
 )
 
 interface ChatWiringSource {
@@ -238,7 +244,7 @@ fun ChatDestination(
     val routingState = wiring?.connection?.state?.collectAsStateWithLifecycle()?.value
     val features = wiring?.connection?.lastHello?.features.orEmpty()
     val home = rememberChildSessionHome(requested, metadata, wiring?.actions, features,
-        routingState == ConnectionState.Online, side = route.side, archives = archives)
+        routingState == ConnectionState.Online, side = route.side || rememberStaysOnBotChat(requested, metadata), archives = archives)
     // A link to a side session (#7944) opens its parent, then the side's own chat over it, once.
     val landedSide = remember(home, metadata, features) { home.shownSide(metadata, features)?.takeUnless { historyReadOnly } }
     var sideShown by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf(false) }
@@ -264,6 +270,8 @@ fun ChatDestination(
     // The hub's leader conversations fold their background rounds in the Assistant tab too (#6595): the repository's
     // snapshot follows the selected manager, the same one this assistant surface belongs to.
     val assistantSnapshot by services.assistantRepository().assistant.collectAsStateWithLifecycle()
+    val hubPreferences by services.hubPreferences().preferences.collectAsStateWithLifecycle()
+    val mutes = remember(hubPreferences.mutes) { hubPreferences.mutes.run { AgentPreferences(spaces, sessions, allowed) } }
     val selectedWiring by source.current.collectAsStateWithLifecycle()
     val machines by services.sessions().machines.collectAsStateWithLifecycle()
     val roleSession = shownSession ?: historySession?.takeIf { it.key == session }
@@ -305,6 +313,11 @@ fun ChatDestination(
     val error by (editor?.error ?: remember { MutableStateFlow<Int?>(null) }).collectAsStateWithLifecycle()
     ComposerFocusAskEffect(session, composer)
     if (editor != null && composer == null) return
+    rememberBotInOrca(session, roleSession, wiring?.bots)?.let { bot ->
+        val outbox by services.messages().outbox.collectAsStateWithLifecycle()
+        BotInOrcaPage(bot, composer, outbox.unsentTo(session), (onHistoryBack ?: navigator::back).takeIf { showTopBar })
+        return
+    }
     val focus = LocalFocusManager.current
     var openedPath by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf<String?>(null) }
     var openedLine by androidx.compose.runtime.saveable.rememberSaveable(route.machineId, route.sessionId) { mutableStateOf<Int?>(null) }
@@ -388,6 +401,9 @@ fun ChatDestination(
                         if (historyReadOnly) onHistoryBack?.invoke()
                         navigator.navigate(ChatRoute(it.machineId, it.sessionId))
                     },
+                    bots = wiring?.bots?.let { ChatBotBindings(it, wiring?.botChats) { chat ->
+                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent, side = true))
+                    } },
                     decisionSource = route.decisionSource,
                     onOpenDecisionSource = if (historyOnly) null else ({ chat, toolUseId ->
                         navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent,
@@ -422,6 +438,7 @@ fun ChatDestination(
                     execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
                     leaderConversations = assistantSnapshot.leaders.toSet(),
+                    mutes = mutes,
                     agentShares = sharing.takeUnless { historyOnly },
                     inboxTrays = services.inboxTrays(), inboxScope = wiring?.scope?.path,
                     waiting = elsewhere?.waiting.orEmpty(), onOpenRequest = elsewhere?.open,

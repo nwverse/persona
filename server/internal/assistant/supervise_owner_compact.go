@@ -4,6 +4,8 @@ import (
 	"context"
 	"strings"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -28,8 +30,8 @@ import (
 // (settled rows, raw session state, agent turn end, history reply or live
 // supervision round with a substantive result).
 func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
-	turn, ok := s.turnOf(ctx, t.ID)
-	if !ok || turn.State != turnDone || turn.Key == "" {
+	turn, ok, _ := s.tasks.turns.Lookup(ctx, t.ID)
+	if !ok || turn.State != turns.Done || turn.Key == "" {
 		return false
 	}
 	// The poisoned ledger signature is that the re-settlement of the compact
@@ -41,10 +43,10 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 		return false
 	}
 	agents, gone, _, ok := s.ownerResultAgents(ctx, t, turn)
-	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, currentTaskAgents(agents, gone)), gone) {
+	if !ok || !s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, todobook.CurrentTaskAgents(agents, gone)), gone) {
 		return false
 	}
-	for _, agent := range currentTaskAgents(agents, gone) {
+	for _, agent := range todobook.CurrentTaskAgents(agents, gone) {
 		if agent.MachineID != turn.Machine || agent.SessionID != turn.Session {
 			continue
 		}
@@ -61,7 +63,7 @@ func (s *Service) ownerResultCompactTail(ctx context.Context, t Todo) bool {
 		// closing duration names the ledger turn key. A real resume appends a
 		// newer open or closed turn and this match fails.
 		end, closed := turnEndForSession(agent, last)
-		if !closed || !turn.of(agent, end) {
+		if !closed || !turn.Of(agent, end) {
 			return false
 		}
 		// Everything after the result turn's closing item must be compaction

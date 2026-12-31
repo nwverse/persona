@@ -349,6 +349,46 @@ type LiveDeltaLog struct {
 	overlayCache overlayCacheEntry
 }
 
+// StrictCheckLiveDeltaFile inspects live-delta.jsonl directly on disk without
+// truncating, repairing, or falling back to an empty in-memory log. It returns
+// an error if the file cannot be read or contains any malformed/corrupt record,
+// and otherwise returns the number of distinct events in the file.
+func StrictCheckLiveDeltaFile(dir string) (int, error) {
+	path := filepath.Join(strings.TrimSpace(dir), LiveDeltaFile)
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("read live-delta.jsonl: %w", err)
+	}
+	defer f.Close()
+	br := bufio.NewReaderSize(f, 256*1024)
+	seen := make(map[string]bool)
+	for {
+		line, rerr := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var ev LiveDeltaEvent
+			if uerr := json.Unmarshal(trimmed, &ev); uerr != nil {
+				return 0, fmt.Errorf("corrupt record in live-delta.jsonl: %w", uerr)
+			}
+			id := ev.EventID
+			if id == "" {
+				id = LiveDeltaEventID(ev)
+			}
+			seen[id] = true
+		}
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return 0, fmt.Errorf("read live-delta.jsonl: %w", rerr)
+		}
+	}
+	return len(seen), nil
+}
+
 // OpenLiveDelta opens (or initializes) live-delta.jsonl inside dir, repairing any torn trailing line
 // left by a mid-write crash. When dir is empty, an in-memory-only LiveDeltaLog is returned.
 // Returns (log, repairedTornTail, err).
@@ -987,7 +1027,7 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 				mergeOverlayEntry(old, cand, ev.Day, ev.FastHot, authFilteredObs, origObsLen > 0, base.AuthoritativeReadEpochs, ev.BaseForgetEpoch, base.QuoteHintLookup())
 			} else {
 				applyOverlayNewEntryClaims(cand, authFilteredObs, origObsLen > 0, base.ForgottenSources, base.AuthoritativeReadEpochs, ev.BaseForgetEpoch)
-				if ev.FastHot && entry.PassesBand0SecondaryGate(cand) && ev.Day != "" {
+				if ev.FastHot && ev.Day != "" {
 					entry.SetFastHot(cand, ev.Day)
 				}
 				out.Entries[cand.ID] = cand
@@ -1259,7 +1299,7 @@ func mergeOverlayEntry(old, e *entry.Entry, day string, fastHot bool, filteredOb
 	}
 	old.MergeCategories(e)
 	old.MergeLeverage(e.Leverage)
-	if fastHot && entry.PassesBand0SecondaryGate(old) && day != "" {
+	if fastHot && day != "" {
 		entry.SetFastHot(old, day)
 	}
 	if e.Claims != nil && e.Claims.Rejected() {

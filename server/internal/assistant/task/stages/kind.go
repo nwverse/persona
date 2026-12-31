@@ -54,7 +54,8 @@ func (b *Book) Restage(ctx context.Context, id string, mark Mark, evidence func(
 		cur.Kind = "general"
 	}
 	if cur.Kind == was.Kind && cur.Readonly == was.Readonly && cur.ReadonlyOrigin == was.ReadonlyOrigin &&
-		cur.ReadonlyAt.Equal(was.ReadonlyAt) && slices.Equal(cur.NoReportChannelSessions, was.NoReportChannelSessions) && cur.Change == was.Change {
+		cur.ReadonlyAt.Equal(was.ReadonlyAt) && slices.Equal(cur.NoReportChannelSessions, was.NoReportChannelSessions) &&
+		slices.Equal(cur.VerifiedReportChannelSessions, was.VerifiedReportChannelSessions) && cur.Change == was.Change {
 		b.mu.Unlock()
 		return
 	}
@@ -66,7 +67,7 @@ func (b *Book) Restage(ctx context.Context, id string, mark Mark, evidence func(
 	if cur.Kind == was.Kind {
 		return
 	}
-	told(cur.clone())
+	told(cur.Clone())
 }
 
 // StripDone: the task's work ended where its strip stands, with nothing left to deploy (#11590): it was closed as done

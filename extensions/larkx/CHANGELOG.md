@@ -1,5 +1,47 @@
 # larkx changelog
 
+## 0.32.1 - 2026-12-30
+
+- Update existing cached Feishu messages in place when bots or users edit them (including `POST` rich text, `markdown`, `parts`, `media`, `mentions`, and `type`) across live pushes and history sync, marking `_dirty` so Persona refreshes views without re-triggering new-message hooks, `/agent`, unread increments, or archive duplicates.
+
+## 0.32.0 - 2026-12-30
+
+- Add opt-in group wake for structured mentions of the paired Feishu bot. `bot_mention_wake` defaults to `false`. When enabled, the connector can invite the bot or request approval under the group's rules.
+- Recover the original mention even when Feishu does not return an open chat ID. The hub correlates official events and authorized group history, then uses the existing direct reply path.
+- Add signed external mention hooks through `mention_hook_targets`, independently of paired-bot wake.
+
+## 0.31.1 - 2026-12-30
+
+- Restore Feishu's standard `Typing` emoji key across reaction counts, owner reactions, `my_reactions`, `guest_pace` owner-reaction checks, and `reaction_triggers` instead of dropping it as a pseudo-reaction. Bot or other-user `Typing` reactions remain excluded from owner-scoped paths (`user == me`), pull-path membership checks now reuse strict wire ID/user validation (`_wire_id` / `_wire_users`), and `guest_pace` excludes auto-react/progress markers case-insensitively while preserving original reaction keys.
+- Isolate the local SQLite `reactions` cache by `(account, id)` with an automatic migration that drops unowned legacy rows, clear cached owner reactions on logout, and fence in-flight reaction refreshes by session generation and account so account switches never leak another account's reactions.
+- Degrade gracefully at startup when `reaction_triggers` contains invalid rule entries (including falsy non-string `scope`/`reply_target` values), exceeds 20 rules, is not a list, or is explicitly `null`: skip invalid/excess items while keeping remaining valid rules active, log only rule indices and fixed error categories (never echoing raw input), and surface a localized (`zh-Hans`, `en`, `ja`) connector status guide that distinguishes invalid and excess counts instead of failing `initialize` with `invalid_params`.
+
+## 0.31.0 - 2026-12-30
+
+- Unify Feishu reaction triggers (`reaction_triggers`) with the `/agent` trigger, chat filters (`routes.json` `group_chat_filters.agent` / `dm_chat_filters.agent`), `agent_defaults.suffix`, and reply pipeline on the main `larkx` channel once a rule explicitly sets `reply_target` to `source_chat`: putting on a configured reaction replaces typing a command prefix, sends the rule's `prompt` (or a default context-based instruction when left blank), re-verifies target liveness, chat-kind consistency, exclusions, and chat filters under the session lock before claiming and adding `OnIt` (rolling back `OnIt` on hand-over failure, including ordinary `/agent` hand-over failures), and reuses `_channel_routing`, thread routing, `chat_members`, target/parent/topic-root images, Owner Perspective guidance, and `/agent`-aligned chat context (`open_chat_id`, `topic_id`, cached group members and bots for real `@` mentions). Top-level group reply overrides (`--direct`) remain disabled for reaction triggers.
+- Remove the separate `larkx_reaction` channel while keeping `reply_target` in the rule schema with `source_chat` (active) plus legacy `private` and `self_chat` choices so Hub `CheckSaved` upgrades succeed for every saved `0.28.0–0.30.0` config. Legacy rules (omitted `reply_target`, `private`, or `self_chat`) are automatically paused on startup with a log and localized (`zh-Hans`, `en`, `ja`) connector status guide rather than silently replying into original chats.
+- Persist the verified `chat_id` on `reaction_triggers` (with an idempotent SQLite `ALTER TABLE` migration) and share chat-kind consistency validation between hand-over and pre-send checks; re-verify signed-in account, bound `chat_id`, recall/delete state, chat-kind consistency, exclusions, and `/agent` chat filters before `channel.send`, right before registering an `outbound_sender` offer (after `_external_body_blocked()`), and right before uploading media in `larkx_send` (releasing the claim and returning the confirmation card with zero upload on failure). Legacy rows without a bound `chat_id` fail closed.
+- Persist active progress reactions (`active_reactions`) alongside per-request `pending_reactions` (`target` column migration) so progress survives restarts, intermediate `note`/`ask` messages keep `OnIt`, hub-folded same-thread reactions settle cleanly on the final anchor without clearing independent `work_receipt` rows, and `OnIt` swaps to `DONE` only once every active and deferred request on that message has finished. All existing safety guards remain intact.
+
+## 0.30.2 - 2026-12-30
+
+- Keep explicit top-level delivery instructions effective when the following task text contains explanatory words or a question, while still treating questions about the delivery setting itself as informational.
+- Preserve `agent_command_threads` session-reset behavior when a command rule configures `reset_flag: "--direct"`; the token is consumed by that command route instead of also changing the reply placement.
+- Require interrogative context before treating post-separator configuration or rule text as a delivery-setting question, preserve terminal question marks when no task separator follows the instruction, and recognize postposed enablement questions.
+
+## 0.30.1 - 2026-12-30
+
+- Never take an older message with the same words for the echo of an externally delivered reply. Reading history while an extension was still sending could confirm the delivery with a message from before the request, so the reply was neither sent by larkx nor accepted as reported. A message now counts only when Feishu dates it no earlier than the request, and it confirms at most one delivery.
+
+## 0.30.0 - 2026-12-30
+
+- Open the `outbound_sender` extension point: an installed, enabled extension that registers at it can claim `/agent` answers through the extension HTTP API and deliver them externally without the AI-answer suffix. With zero or more than one registrant, no live claim, an `outbound_hook` route, or a body that would trigger `/agent`, a route, a command hook or a self-mention, larkx sends the reply itself with the existing suffix.
+- Persist an echo fingerprint before handing a reply over, recognize the unsuffixed text or rich-text read-back at every outgoing-message entry (cards are confirmed only by the sender's report), and remember the received message id durably. Each reply is handed over at most once, across retries and restarts; an explicit failure or a missed deadline falls back to one regular suffix send, and a second call for a reply still in flight sends nothing.
+
+## 0.29.1 - 2026-12-30
+
+- Accept a draft-less `connector.outbound.prepare` lookup (empty text, no mentions) for any verified numeric chat destination, so the owner sender is offered again in the Messages page and Inbox Feishu thread composers. `connector.outbound.send` still requires non-empty text; mentions, invalid text and unverified destinations still return a disabled option.
+
 ## 0.29.0 - 2026-12-30
 
 - Add opt-in progress reactions for accepted visitor DM commands. A hold notice does not mark a reply as done.

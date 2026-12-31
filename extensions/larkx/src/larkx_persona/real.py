@@ -38,10 +38,6 @@ EMOJI_LABEL_MOST = 80
 QUICK_REACTIONS_MOST = 12
 EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
 
-# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
-TYPING_REACTION = "Typing"
-
-
 # The long connection's frames that say who reacted to what: reactions.PushReactions (a message's reactions as they are
 # now) and reactions.PushReactionStatus (one user's reaction put on or taken off).
 PUSH_REACTIONS = 27
@@ -49,8 +45,8 @@ PUSH_REACTION_STATUS = 137
 
 
 def owner_reaction_keys(types):
-    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
-    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
+    """The signed-in user's own reaction keys."""
+    return [str(t) for t in types or [] if t]
 
 
 def reaction_seconds(value):
@@ -85,7 +81,7 @@ def _wire_users(value):
 
 def _reaction_event(message, key, at, user):
     message = _wire_id(message)
-    if not message or not isinstance(key, str) or not EMOJI_KEY.fullmatch(key) or key == TYPING_REACTION:
+    if not message or not isinstance(key, str) or not EMOJI_KEY.fullmatch(key):
         return None
     return {"message": message, "key": key, "at": reaction_seconds(at), "user": user}
 
@@ -1436,6 +1432,7 @@ def normalize(msg, extract_key):
         "recalled": bool(msg.get("is_removed") or msg.get("recalled")),
         "deleted": bool(msg.get("is_deleted") or msg.get("deleted") or msg.get("is_no_trace_removed")),
         "media": media, "mentions": mentions, "markdown": markdown or "", "parts": parts,
+        "history_only": bool(msg.get("history_only")),
     }
     if chat_type not in (1, 2, 3):
         out["chat_kind_unknown"] = True
@@ -1781,6 +1778,37 @@ def _i18n_text(value):
     return ""
 
 
+def _install_deps(requirements, building):
+    """Return only a fixed diagnostic on failure. Both pip output and process exceptions can contain private URLs."""
+    timeout = "[PIP_TIMEOUT] pip 安装依赖超时，请检查 PyPI 连接和代理设置后重试。"
+    # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
+    # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
+    # hashes in requirements.txt, the dependencies' dependencies too.
+    try:
+        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return timeout
+    except (OSError, subprocess.SubprocessError):
+        return "[PIP_START] 无法启动 pip，请检查 Python 的执行权限和 pip 是否已安装后重试。"
+    if done.returncode == 0:
+        return None
+
+    stderr = (done.stderr or b"").lower()
+    if re.search(rb"no module named ['\"]?pip\b", stderr):
+        return "[PIP_MISSING] 当前 Python 缺少 pip，请用 ensurepip 或系统包管理器为该解释器安装 pip 后重试。"
+    if any(word in stderr for word in (b"do not match the hashes", b"hash mismatch", b"hashmismatch",
+                                       b"hash verification failed", b"require-hashes mode")):
+        return "[PIP_HASH] 依赖哈希校验失败，请核对扩展包和下载来源，清理 pip 缓存后重试。"
+    if b"timed out" in stderr or b"timeout" in stderr:
+        return timeout
+    if any(word in stderr for word in (b"proxy", b"connection", b"network", b"could not fetch url", b"ssl",
+                                       b"certificate verify failed", b"name resolution", b"getaddrinfo", b"name or service not known")):
+        return "[PIP_NETWORK] pip 无法访问 PyPI，请检查网络、代理和证书设置后重试。"
+    return "[PIP_INSTALL] pip 安装依赖失败，请检查 pip 版本、Python 兼容性和数据目录写权限后重试。"
+
+
 class RealBackend:
     Expired = Expired
 
@@ -1837,25 +1865,25 @@ class RealBackend:
 
     def _deps(self):
         requirements = os.path.join(self._root, "requirements.txt")
-        with open(requirements, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:12]
-        deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
-        if os.path.isdir(deps):
-            return deps
-        building = deps + ".new"
-        shutil.rmtree(building, ignore_errors=True)
-        # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
-        # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
-        # hashes in requirements.txt, the dependencies' dependencies too.
-        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
-        if done.returncode != 0:
-            tail = done.stderr.decode(errors="replace").strip().splitlines()[-1:]
-            raise RuntimeError("pip 没装上依赖：" + (tail[0][:160] if tail else "没有输出"))
-        os.rename(building, deps)
-        drop_others(self._data_dir, "deps-", deps)
-        return deps
+        try:
+            with open(requirements, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+            deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
+            if os.path.isdir(deps):
+                return deps
+            building = deps + ".new"
+            if os.path.exists(building):
+                shutil.rmtree(building)
+            error = _install_deps(requirements, building)
+            if not error:
+                os.rename(building, deps)
+                drop_others(self._data_dir, "deps-", deps)
+                return deps
+            shutil.rmtree(building, ignore_errors=True)
+        except OSError:
+            error = "[DEPS_IO] 无法读写依赖文件，请检查扩展包完整性、数据目录权限和磁盘空间后重试。"
+        # Raise outside the handler so the original exception (including local paths) is not chained.
+        raise RuntimeError(error)
 
     def _hub_auth(self, saved):
         backend = self
@@ -2508,39 +2536,56 @@ class RealBackend:
         """Takes the user's reaction key off a message (DELETE_REACTION)."""
         self._reaction(26, "DeleteReactionRequest", msg_id, key)
 
+    def _me_wire_id(self):
+        raw = getattr(self._auth, "user_id", None)
+        if type(raw) is int:
+            raw = str(raw)
+        return _wire_id(raw)
+
     def reaction_counts(self, msg_ids, mine=None):
         """Only request membership when the caller wants the signed-in user's own keys."""
-        me = str(self._auth.user_id) if mine is not None else None
+        me = self._me_wire_id() if mine is not None else ""
         ids = set(msg_ids)
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(msg_ids), "fetchUsers": mine is not None})
         out = {}
         for item in (resp or {}).get("messageReactions") or []:
-            mid = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            mid = _wire_id(item.get("messageId"))
             if mid not in ids:
                 continue
-            for reaction in item.get("reactions") or []:
-                key = str(reaction.get("type") or "")
+            for reaction in _wire_items(item.get("reactions")):
+                if not isinstance(reaction, Mapping):
+                    continue
+                key = reaction.get("type")
                 count = reaction.get("count")
-                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                if (isinstance(key, str) and EMOJI_KEY.fullmatch(key)
                         and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
-                    if me and me in (str(uid) for uid in reaction.get("userIds") or []):
+                    if me and me in _wire_users(reaction.get("userIds")):
                         mine.setdefault(mid, []).append(key)
         return out
 
     def owner_reactions(self, msg_ids):
         """The user's own reactions on messages (PULL_REACTIONS): {message id: [reaction types]}, every asked id present.
         Only reactions the user has on now count: Feishu lists a reaction's current users, a cancelled one is gone."""
-        me = str(self._auth.user_id)
+        me = self._me_wire_id()
         out = {str(i): [] for i in msg_ids}
+        if not me:
+            return out
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(out), "fetchUsers": True})
         for item in (resp or {}).get("messageReactions") or []:
-            msg_id = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            msg_id = _wire_id(item.get("messageId"))
             if msg_id not in out:
                 continue
-            for r in item.get("reactions") or []:
-                kind = str(r.get("type") or "")
-                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+            for r in _wire_items(item.get("reactions")):
+                if not isinstance(r, Mapping):
+                    continue
+                kind = r.get("type")
+                if (isinstance(kind, str) and EMOJI_KEY.fullmatch(kind)
+                        and me in _wire_users(r.get("userIds"))
                         and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
@@ -3480,6 +3525,83 @@ class RealBackend:
                 if cid:
                     by_id.setdefault(cid, info)
         return {cid: _chat_info(by_id.get(cid)) for cid in ids}
+
+    def bot_identities(self, chatter_ids):
+        ids = list(dict.fromkeys(chatter_ids))
+        if not ids:
+            return {}
+        result = self._api_call("chatters.PullChattersByIdsRequest", {"chatterIds": ids, "needBotInfo": True}) or {}
+        chatters = {str(key): value for key, value in (result.get("chatters") or {}).items()}
+        bots = {str(key): value for key, value in (result.get("botInfo") or {}).items()}
+        out = {}
+        for uid in ids:
+            if (chatters.get(uid) or {}).get("type") not in (2, "BOT"):
+                continue
+            app = ((bots.get(uid) or {}).get("appStatus") or {}).get("cliId")
+            out[uid] = app if isinstance(app, str) and re.fullmatch(r"cli_[A-Za-z0-9_-]+", app) else ""
+        return out
+
+    def bot_chat(self, chat):
+        chat = str(chat)
+        resp = self._api_call("chats.PullChatsByIdsRequest", {"chatIds": [chat]}) or {}
+        chats = {str(key): value for key, value in (resp.get("chats") or {}).items()}
+        info = chats.get(chat) or next((row for row in chats.values()
+                                       if isinstance(row, dict) and str(row.get("id")) == chat), {})
+        normalized = _chat_info(info)
+        if normalized.get("kind") != "group":
+            return {}
+        settings = info.get("chatEntitySetting") or {}
+        return {"kind": "group", "name": normalized.get("name", ""),
+                "open_chat_id": normalized.get("open_chat_id", ""), "owner_id": _clean_id(info.get("ownerId")),
+                "is_admin": bool(info.get("isAdmin")),
+                "approval": settings.get("addMemberApplySetting"),
+                "permission": settings.get("addMemberPermissionSetting")}
+
+    def bot_in_chat(self, chat, bot):
+        resp = self._api_call("chats.CheckChattersInChatRequest", {"chatId": chat, "chatterIds": [bot]}) or {}
+        members = {str(key): value for key, value in (resp.get("chatters") or {}).items()}
+        value = members.get(bot)
+        if type(value) is not bool:
+            raise ValueError("membership response did not name the bot")
+        return value
+
+    def invite_bot(self, chat, bot, me, *, approval, with_pick=False):
+        params = {"chatId": str(chat), "chatterIds": [str(bot)]}
+        if approval:
+            params.update(ways=2, inviterId=str(me))
+            return self._membership_write("chats.PutAddChatChatterApplyRequest", params)
+
+        method = "chats.PutChatChatterRequest"
+        params["isInviteAtChatters"] = True
+        if not with_pick:
+            try:
+                result = self._membership_write(method, params)
+            except SendRejectedError:
+                with_pick = True
+        if with_pick:
+            result = self._membership_write(method, {
+                **params, "pickEntities": [{"pickType": 1, "pickIds": [str(bot)]}],
+            })
+        info = (result or {}).get("chat")
+        return _chat_info(info) if info else {}
+
+    def _membership_write(self, method, params):
+        from larkx.proto import gateway, proto_pb2
+        from larkx.proto.ids import generate_long_request_id
+
+        cmd, request, resp_cls = gateway.resolve_cmd(method)
+        body = gateway.request_from_dict(request, params)
+        packet = gateway.build_packet(cmd, generate_long_request_id(), req_msg=body)
+        raw = self._client._gateway_post(packet)
+        if not raw:
+            raise ValueError("missing bot invitation receipt")
+        response = proto_pb2.Packet()
+        response.ParseFromString(raw)
+        if response.status:
+            raise SendRejectedError(status=response.status)
+        if resp_cls is not None and response.payload:
+            return gateway.response_to_dict(resp_cls, response.payload)
+        return {}
 
     def user_name(self, user, chat):
         return self._client.get_user_name(user, chat)

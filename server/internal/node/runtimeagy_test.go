@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -280,7 +281,8 @@ func TestAgyConversationNamedTwice(t *testing.T) {
 	daemon.setAgyConversations(map[string]string{"remote.s1": conv})
 
 	agyConn := reg.add(nil)
-	agyConn.hello, agyConn.ready = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}, true
+	agyConn.ready = true
+	agyConn.acceptHello(runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent})
 	reg.setSessions(agyConn, []proto.Session{{SessionID: "agy-self", Status: proto.StatusWorking, UpdatedAt: at.Add(3 * time.Hour)}})
 	agyConn.setAgyConversations(map[string]string{"agy-self": conv})
 
@@ -326,7 +328,7 @@ func TestAgyConversationRespectsAssistantAndDaemonBoundaries(t *testing.T) {
 	d := startFakeDaemon(t, "tok-agy", map[string]any{"runtime": "remote", "caps": map[string]any{"send": true}})
 	rh, _ := daemonHost(t, map[string]any{"id": "remote", "url": d.url(), "token": "tok-agy"})
 	n, _ := runtimeNodeOn(t, rh)
-	n.state.put(asstAgyID, sessionState{Cwd: "/w/app", Launcher: agyAgent, RuntimeAssistant: true})
+	recordtest.Put(n.state, asstAgyID, recordtest.Row{Cwd: "/w/app", Launcher: agyAgent, RuntimeAssistant: true})
 
 	res, _, _ := d.hellod()
 	if f, _ := res["features"].([]any); slices.Contains(f, any("agy_conversation")) {

@@ -65,6 +65,8 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/conversation.background-activity", visibility: "more" },
         { id: "core/conversation.direction-handoff", visibility: "hidden" },
         { id: "core/conversation.rewind-list", visibility: "hidden" },
+        { id: "core/conversation.extension-panels", visibility: "hidden" },
+        { id: "core/conversation.bot-chats", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -101,7 +103,9 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/conversation.background-activity", visibility: "more" },
         { id: "core/conversation.direction-handoff", visibility: "hidden" },
         { id: "core/conversation.rewind-list", visibility: "hidden" },
+        { id: "core/conversation.extension-panels", visibility: "hidden" },
         { id: "core/conversation.chat-width", visibility: "hidden" },
+        { id: "core/conversation.bot-chats", visibility: "hidden" },
       ],
     },
   },
@@ -559,6 +563,26 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/link-routing": {
+    "web:compact": {
+      region_id: "core/link-routing",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/link-routing.choose-machine", visibility: "hidden" },
+        { id: "core/link-routing.remember-rule", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/link-routing",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/link-routing.choose-machine", visibility: "hidden" },
+        { id: "core/link-routing.remember-rule", visibility: "hidden" },
+      ],
+    },
+  },
   "core/composer.actions": {
     "web:compact": {
       region_id: "core/composer.actions",
@@ -765,6 +789,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/navigation.conversation-row-secondary-hints", visibility: "pinned" },
         { id: "core/navigation.conversation-row-direction-badge", visibility: "hidden" },
         { id: "core/navigation.conversation-create-direction", visibility: "hidden" },
+        { id: "core/navigation.conversation-direction-todo-tree", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -792,6 +817,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/navigation.conversation-row-secondary-hints", visibility: "pinned" },
         { id: "core/navigation.conversation-row-direction-badge", visibility: "hidden" },
         { id: "core/navigation.conversation-create-direction", visibility: "hidden" },
+        { id: "core/navigation.conversation-direction-todo-tree", visibility: "hidden" },
       ],
     },
   },
@@ -879,6 +905,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/navigation.sidebar-agents-mark-all-seen", visibility: "pinned" },
         { id: "core/navigation.sidebar-agents-archives", visibility: "pinned" },
         { id: "core/navigation.sidebar-agents-snoozed", visibility: "hidden" },
+        { id: "core/navigation.sidebar-agents-hidden", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -896,6 +923,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/navigation.sidebar-agents-mark-all-seen", visibility: "pinned" },
         { id: "core/navigation.sidebar-agents-archives", visibility: "pinned" },
         { id: "core/navigation.sidebar-agents-snoozed", visibility: "hidden" },
+        { id: "core/navigation.sidebar-agents-hidden", visibility: "hidden" },
       ],
     },
   },

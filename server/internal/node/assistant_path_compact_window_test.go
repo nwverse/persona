@@ -14,6 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
@@ -40,44 +42,22 @@ done
 
 func resetPathCompactCaches(t *testing.T, names ...string) {
 	t.Helper()
-	launcherCache.Lock()
-	oldAt, oldList, oldScripts, oldSettings, oldCodex := launcherCache.at, launcherCache.list, launcherCache.scripts, launcherCache.settings, launcherCache.codex
-	launcherCache.at = time.Time{}
-	launcherCache.list = nil
-	launcherCache.scripts = nil
-	launcherCache.settings = nil
-	launcherCache.codex = nil
-	launcherCache.Unlock()
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList(nil)
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoverySettings(nil)
+	tkSetDiscoveryCodex(nil)
 
-	probeCache.Lock()
-	oldProbeAt := make(map[string]time.Time, len(names))
-	oldProbeGot := make(map[string]proto.LauncherDetail, len(names))
-	hadProbe := make(map[string]bool, len(names))
+	restoreProbe := map[string]func(){}
 	for _, name := range names {
-		if at, ok := probeCache.at[name]; ok {
-			oldProbeAt[name], oldProbeGot[name], hadProbe[name] = at, probeCache.got[name], true
-		}
-		delete(probeCache.at, name)
-		delete(probeCache.got, name)
+		restoreProbe[name] = mprobe.DefaultLauncherCache.ForTestSet(name, time.Time{}, nil)
 	}
-	probeCache.Unlock()
 
 	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.scripts, launcherCache.settings, launcherCache.codex = oldAt, oldList, oldScripts, oldSettings, oldCodex
-		launcherCache.Unlock()
-
-		probeCache.Lock()
-		for _, name := range names {
-			if hadProbe[name] {
-				probeCache.at[name] = oldProbeAt[name]
-				probeCache.got[name] = oldProbeGot[name]
-			} else {
-				delete(probeCache.at, name)
-				delete(probeCache.got, name)
-			}
+		for _, restore := range restoreProbe {
+			restore()
 		}
-		probeCache.Unlock()
 	})
 }
 
@@ -230,7 +210,7 @@ func TestAssistantPathLauncherCompactWindowRPC(t *testing.T) {
 	if leadDeclared != 400_000 || leadIdle != 300_000 || !leadCompactable {
 		t.Fatalf("leader after 1M turn (310k tokens): declared=%d idle=%d compactable=%v, want 400000 300000 true", leadDeclared, leadIdle, leadCompactable)
 	}
-	if st, _ := f.n.state.get(leadID); st.IsMain || st.MainCompactWindow != 400_000 {
+	if st, _ := recordtest.Get(f.n.state, leadID); st.IsMain || st.MainCompactWindow != 400_000 {
 		t.Fatalf("leader state: IsMain=%v MainCompactWindow=%d, want false 400000", st.IsMain, st.MainCompactWindow)
 	}
 	if got := f.n.sessionAutoCompactThreshold(leadID, "customcc", 1_000_000); got != 400_000 {
@@ -255,7 +235,7 @@ func TestAssistantPathLauncherCompactWindowRPC(t *testing.T) {
 	if envValue(nowOf(afterLead).Cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW") != "" || afterIdle != 750_000 {
 		t.Fatalf("after removing window: AUTO=%q idle=%d, want empty and 750000", envValue(nowOf(afterLead).Cmd.Env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), afterIdle)
 	}
-	if st, _ := f.n.state.get(leadID); st.MainCompactWindow != 0 {
+	if st, _ := recordtest.Get(f.n.state, leadID); st.MainCompactWindow != 0 {
 		t.Fatalf("state MainCompactWindow = %d after removing window, want 0", st.MainCompactWindow)
 	}
 
@@ -313,7 +293,7 @@ func TestAssistantPathLauncherCompactWindowRPC(t *testing.T) {
 		t.Fatalf("warm spare on PATH launcher = %+v, want IsMain=true MainCompactWindow=400000", spare)
 	}
 	start := modelExecution{IsMain: true, MainCompactWindow: f.n.mainWindowOn("customcc", 400_000), ConfigDir: nowOf(spare).Model.ConfigDir}
-	if f.n.adoptSpare(warmCwd, "customcc", start) != spare {
+	if f.n.adoptSpareFor(warmCwd, "customcc", "", start) != spare {
 		t.Fatal("main conversation start did not adopt warm spare on PATH launcher")
 	}
 	spare.Stop()
@@ -325,8 +305,8 @@ func TestAssistantPathLauncherCompactWindowRPC(t *testing.T) {
 	coldID, coldCwd := newUUID(), t.TempDir()
 	coldPath := filepath.Join(coldCwd, coldID+".jsonl")
 	writeFile(t, coldPath, `{"type":"user","message":{"role":"user","content":"previous turn"}}`+"\n")
-	f.n.setPath(coldID, coldPath)
-	f.n.state.put(coldID, sessionState{Launcher: "customcc", Cwd: coldCwd, ConfigDir: "default", OriginKnown: true})
+	f.n.localTranscripts.Paths().SetNow(coldID, coldPath)
+	recordtest.Put(f.n.state, coldID, recordtest.Row{Launcher: "customcc", Cwd: coldCwd, ConfigDir: "default", OriginKnown: true})
 	if err := f.n.assistantCompact(context.Background(), coldID, false); err != nil {
 		t.Fatalf("cold assistantCompact on PATH launcher: %v", err)
 	}

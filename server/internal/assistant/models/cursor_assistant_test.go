@@ -20,6 +20,10 @@ type cursorAssistantTestHost struct {
 	launchers []proto.Launcher
 }
 
+func (h *cursorAssistantTestHost) GatewayPool(context.Context, string) (GatewayQuotaPool, bool) {
+	return GatewayQuotaPool{}, false
+}
+
 func (h *cursorAssistantTestHost) Call(ctx context.Context, device, method string, params, out any) error {
 	if device == h.device.ID && method == assistantwire.DeviceLaunchersList {
 		if rawOut, ok := out.(*json.RawMessage); ok {
@@ -341,6 +345,22 @@ func TestAssistantLauncherCursorCapabilityGated(t *testing.T) {
 	}
 	if got := purposeOf(cOn, "assistant").Effective.Provider; got != "launcher.cursor" {
 		t.Fatalf("effective assistant provider after apply = %q, want launcher.cursor", got)
+	}
+	ctx := t.Context()
+	picker, err := cOn.PickerLaunchers(ctx, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eligible, err := cOn.ScheduledLaunchersOf(ctx, "server", picker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.ContainsFunc(eligible, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == "cursor" }) ||
+		!slices.ContainsFunc(eligible, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == "claude" }) {
+		t.Fatalf("scheduled picker = %+v, want Claude eligible and Cursor excluded", eligible)
+	}
+	if prep, err := cOn.PrepareModelGroupPatch(ctx, PurposeScheduleDefault, ModelPatch{Provider: json.RawMessage(`"launcher.cursor"`)}, false, false); err == nil {
+		t.Fatalf("scheduled default accepted the Main Chat launcher: %+v", prep)
 	}
 }
 

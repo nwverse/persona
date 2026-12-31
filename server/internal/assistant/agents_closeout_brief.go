@@ -73,16 +73,16 @@ func (s *Service) skipSupervisedCloseoutStart(ctx context.Context, machine, sid 
 		return s.stages().HasSlimCloseoutSkip(canon, sid)
 	}
 	if t.Supervision == nil || t.Supervision.Supervisor == "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-		return s.canonical(a.MachineID) == canon && a.SessionID == sid && a.active() && a.Source == sourceLeader
+		return s.canonical(a.MachineID) == canon && a.SessionID == sid && a.Active() && a.Source == sourceLeader
 	}) {
 		return false
 	}
 	st, read := s.stages().Of(ctx, t.ID)
-	if !read || slices.Contains(st.NoReportChannelSessions, canon+"/"+sid) {
+	if !read {
 		return false
 	}
 	contract, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
-	return closeout.SkipBriefForSupervisedTask(true, true, true, !st.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive)
+	return closeout.SkipBriefForSupervisedTask(true, true, st.HasVerifiedReportChannel(canon, sid), !st.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive)
 }
 
 // reviewWorktree: cwd on machine is the copy a running review's reviewer works in (supervise_autoreview.go).
@@ -90,15 +90,8 @@ func (s *Service) reviewWorktree(machine, cwd string) bool {
 	if cwd == "" {
 		return false
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.Supervision == nil {
-			continue
-		}
-		if a := t.Supervision.AutoReview; a != nil && a.State == autoRunning && a.MachineID == machine && a.Worktree == cwd {
-			return true
-		}
+	if s.todos.reviewsIn(machine, cwd) {
+		return true
 	}
 	for _, e := range mustSessionReviews(s) {
 		if e.MachineID == machine && e.Worktree != "" && e.Worktree == cwd {
