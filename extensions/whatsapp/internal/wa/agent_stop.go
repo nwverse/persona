@@ -206,40 +206,67 @@ func (a *agentRunner) stopOthersLocked(run *AgentRun, cut time.Time) []*AgentRun
 		}
 		ended := cut
 		r.State, r.EndedAt = "stopped", &ended
-		r.StopPending = false
+		// A local stop suppresses every reply now. Only a confirmed stop
+		// (including one reported by the app) can settle the shared retry.
+		r.StopPending = run.StopPending
 		r.PendingFallbackBody, r.PendingFallbackError = "", ""
 		stopped = append(stopped, r)
 	}
 	return stopped
 }
 
+var errStopUnconfirmed = errors.New("hub did not confirm the stop")
+
 func (a *agentRunner) stopAtHub(ctx context.Context, machine, session string) (stopResult, error) {
 	cctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	var res stopResult
 	err := a.hub.call(cctx, http.MethodPost, "/api/v1/assistant/conversations/"+url.PathEscape(session)+"/stop", map[string]any{}, &res)
-	var he *hubError
-	notReporter := errors.As(err, &he) && he.status == http.StatusNotFound
-	if err == nil || (!notReporter && !strings.Contains(err.Error(), "not a reporting conversation") && !strings.Contains(err.Error(), "404")) {
+	if err == nil {
+		if !res.Already && !res.Conversation && len(res.Tasks) == 0 {
+			return res, errStopUnconfirmed
+		}
+		return res, nil
+	}
+	he := hubErrorOf(err)
+	if he == nil || he.status != http.StatusNotFound || (he.code != "" && he.code != "not_found") || machine == "" || session == "" {
 		return res, err
 	}
+	// A missing or idle snapshot cannot prove the turn ended. Only use
+	// the exact lookup to select a single active target for an interrupt.
 	var list struct {
-		Sessions []hubSession `json:"sessions"`
+		Sessions []struct {
+			hubSession
+			SessionHidden     bool `json:"session_hidden"`
+			HiddenByDirectory bool `json:"hidden_by_directory"`
+		} `json:"sessions"`
+		HasMore bool `json:"has_more"`
+		Total   int  `json:"total"`
 	}
 	q := url.Values{"machine_id": {machine}, "session_id": {session}}
 	if err := a.hub.call(cctx, http.MethodGet, "/api/v1/sessions", q, &list); err != nil {
 		return res, err
 	}
-	for _, s := range list.Sessions {
-		if s.MachineID == machine && s.SessionID == session && (s.Status == "working" || s.Starting) {
-			if err := a.hub.call(cctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(machine)+"/"+url.PathEscape(session)+"/interrupt", map[string]any{}, nil); err != nil {
-				return res, err
-			}
-			res.Conversation = true
-		}
+	if len(list.Sessions) != 1 || list.HasMore || list.Total > 1 {
+		return res, errStopUnconfirmed
 	}
-	res.Already = !res.Conversation
-	return res, nil
+	s := list.Sessions[0]
+	if s.MachineID != machine || s.SessionID != session || s.SessionHidden || s.HiddenByDirectory || (s.Status != "working" && !s.Starting) {
+		return res, errStopUnconfirmed
+	}
+	// An owner may acknowledge the interrupt while cancellation is still in progress.
+	var reply struct {
+		OK         bool `json:"ok"`
+		Settled    bool `json:"settled"`
+		NotRunning bool `json:"not_running"`
+	}
+	if err := a.hub.call(cctx, http.MethodPost, "/api/v1/sessions/"+url.PathEscape(machine)+"/"+url.PathEscape(session)+"/interrupt", map[string]any{}, &reply); err != nil {
+		return res, err
+	}
+	if !reply.OK || !reply.Settled {
+		return res, errStopUnconfirmed
+	}
+	return stopResult{Conversation: !reply.NotRunning, Already: reply.NotRunning}, nil
 }
 
 func stoppedText(head string, res stopResult) string {
@@ -309,6 +336,7 @@ func (a *agentRunner) stoppedInApp(ctx context.Context) {
 	}
 	var list struct {
 		Reporters []struct {
+			MachineID string     `json:"machine_id"`
 			SessionID string     `json:"session_id"`
 			StoppedAt *time.Time `json:"stopped_at"`
 			StoppedBy string     `json:"stopped_by"`
@@ -323,13 +351,20 @@ func (a *agentRunner) stoppedInApp(ctx context.Context) {
 	var stopped, others []*AgentRun
 	a.mu.Lock()
 	for _, rep := range list.Reporters {
-		if rep.StoppedAt == nil || rep.StoppedBy != "app" {
+		if rep.StoppedAt == nil || rep.StoppedBy != "app" || rep.SessionID == "" {
 			continue
 		}
 		r := a.findLocked(func(r *AgentRun) bool {
-			return r != nil && r.SessionID == rep.SessionID && r.StartedAt.Before(*rep.StoppedAt)
+			return r.SessionID == rep.SessionID && (rep.MachineID == "" || r.MachineID == rep.MachineID) && r.StartedAt.Before(*rep.StoppedAt)
 		})
 		if r == nil || (!r.takesReplies() && !r.StopPending) {
+			continue
+		}
+		// Legacy app notices can still stop an unambiguous open run, but
+		// cannot resolve a pending stop or distinguish two machines.
+		if rep.MachineID == "" && a.findLocked(func(other *AgentRun) bool {
+			return other.SessionID == rep.SessionID && (other.StopPending || other.MachineID != r.MachineID)
+		}) != nil {
 			continue
 		}
 		now := a.now().UTC()
