@@ -7,16 +7,16 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type segmentTitleKey = nodeassistant.SegmentTitleKey
 type workspaceRuntimeKey struct{}
 
 func (n *Node) workspaceRuntime(h *runtimeConn, launcher string) bool {
-	return launcher == agyAgent && h != nil && h.agent() == agyAgent && h.id() == agyRuntimeID && h.assistant() && !h.isDaemon() && !h.remoteAgent() && (n.isBuiltinAgyRuntime(h) || h.localAgyRuntime())
+	return h != nil && agy.IsBuiltinRuntimeLauncher(h.id(), launcher) && h.agent() == launcher && h.assistant() && !h.isDaemon() && !h.remoteAgent() && (n.isBuiltinAgyRuntime(h) || h.localAgyRuntime())
 }
 
 // recordSegmentInput records a positively accepted logical client_msg_id on
@@ -117,7 +117,7 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 			return nil, refusal("unknown_engine", i18n.T(i18n.From(ctx), "assistant-conversation_segments.unknown_engine"), nil)
 		}
 		result := map[string]any{"engine": engine, "registered": registered, "supervision_policy": policy, "prepare": true}
-		if n.workspaceRuntime(runtime, launcher) && agent == agyAgent {
+		if n.workspaceRuntime(runtime, launcher) && agent == launcher {
 			result["empty_prepare"] = proto.WorkspaceEmptyPrepare
 		}
 		if id, _ := p["resume_session"].(string); id != "" {

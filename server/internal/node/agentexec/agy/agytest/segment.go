@@ -36,7 +36,17 @@ func CheckResumed(t *testing.T, got func(string) []json.RawMessage, id string, r
 
 func CheckWorkspace(t *testing.T, home string, got func(string) []json.RawMessage, call func(string, any) (json.RawMessage, error), trust func(), answer func(func(string, json.RawMessage) (any, error))) {
 	t.Helper()
-	args := map[string]any{"launcher": "agy"}
+	args := struct {
+		Launcher  string `json:"launcher"`
+		Operation string `json:"operation_id,omitempty"`
+		Mode      string `json:"empty_prepare,omitempty"`
+		Cwd       string `json:"cwd,omitempty"`
+		Text      string `json:"text,omitempty"`
+		Client    string `json:"client_msg_id,omitempty"`
+		Session   string `json:"session_id,omitempty"`
+		Epoch     int    `json:"segment_epoch,omitempty"`
+		Resume    bool   `json:"resume_only,omitempty"`
+	}{Launcher: "agy"}
 	check, err := call("assistant.segment.check", args)
 	if err != nil || strings.Contains(string(check), "empty_prepare") {
 		t.Fatalf("unverified runtime: %s %v", check, err)
@@ -52,8 +62,8 @@ func CheckWorkspace(t *testing.T, home string, got func(string) []json.RawMessag
 	}
 	const id = "agy-01a19300-7e92-7073-9bb8-d2ad3126f328"
 	answer(AnswerSession(proto.Session{SessionID: id, Cwd: cwd, Status: proto.StatusIdle}))
-	args["operation_id"], args["empty_prepare"], args["cwd"] = "workspace:root", proto.WorkspaceEmptyPrepare, cwd
-	args["text"], args["client_msg_id"] = "must not leak", "client"
+	args.Operation, args.Mode, args.Cwd = "workspace:root", proto.WorkspaceEmptyPrepare, cwd
+	args.Text, args.Client = "must not leak", "client"
 	raw, err := call("assistant.segment.prepare", args)
 	starts := got("session.start")
 	if err != nil || !strings.Contains(string(raw), id) || len(starts) != 1 || len(got("session.send")) != 0 || strings.Contains(string(starts[0]), "must not leak") {
@@ -63,12 +73,12 @@ func CheckWorkspace(t *testing.T, home string, got func(string) []json.RawMessag
 	if err != nil || !strings.Contains(string(raw), id) {
 		t.Fatalf("receipt: %s %v", raw, err)
 	}
-	args["cwd"] = t.TempDir()
+	args.Cwd = t.TempDir()
 	if _, err := call("assistant.segment.prepare", args); err == nil {
 		t.Fatal("accepted foreign directory")
 	}
-	args["cwd"] = cwd
-	args["text"], args["session_id"], args["segment_epoch"], args["resume_only"] = "actual message", id, 1, true
+	args.Cwd = cwd
+	args.Text, args.Session, args.Epoch, args.Resume = "actual message", id, 1, true
 	for range 2 {
 		raw, err = call("assistant.segment.input", args)
 		if err != nil || !strings.Contains(string(raw), `"accepted":true`) {
@@ -83,7 +93,9 @@ func CheckWorkspace(t *testing.T, home string, got func(string) []json.RawMessag
 func AnswerSession(row proto.Session) func(string, json.RawMessage) (any, error) {
 	return func(method string, _ json.RawMessage) (any, error) {
 		if method == "session.start" {
-			return map[string]any{"session": row}, nil
+			return struct {
+				Session proto.Session `json:"session"`
+			}{row}, nil
 		}
 		return map[string]bool{"ok": true}, nil
 	}

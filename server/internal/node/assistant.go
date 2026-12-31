@@ -1620,7 +1620,7 @@ func (n *Node) admitAssistant(ctx context.Context, m assistantMessage, options .
 			return "", assistantStartupRefusal(err)
 		}
 	}
-	if title, preparing := ctx.Value(segmentTitleKey{}).(string); preparing && p.Codex() != nil {
+	if title, preparing := ctx.Value(nodeassistant.SegmentTitleKey{}).(string); preparing && p.Codex() != nil {
 		// Codex writes the empty rollout when named. The receipt must remain resumable after idle release.
 		rawID, _ := p.Codex().Thread()
 		if err := p.Codex().Call(ctx, "thread/name/set", map[string]any{"threadId": rawID, "name": title}, nil); err != nil {
