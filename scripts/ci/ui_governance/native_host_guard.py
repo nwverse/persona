@@ -318,6 +318,71 @@ def _is_coordinate_tap(words, fields, target):
                for k in range(len(body) - 2))
 
 
+def _when_has_callback(source, body, end):
+    """Whether any branch value in a Kotlin `when { ... }` expression can execute a callback."""
+    words = source.words
+    pos = body + 1
+    while pos < end:
+        if words[pos] == ';':
+            pos += 1
+            continue
+        arrow = pos
+        while arrow < end and words[arrow:arrow + 2] != ['-', '>']:
+            arrow = source.ends.get(arrow, arrow) + 1
+        if arrow + 2 > end:
+            return _has_runnable_callback(source, pos, end)
+        pos = arrow + 2
+        val_start = pos
+        while pos < end and words[pos] != ';':
+            if words[pos] == 'if':
+                pos = source.after(pos + 1, '(')
+            elif words[pos] == 'when':
+                wbody = source.after(pos + 1, '(')
+                if wbody < end and words[wbody] == '{':
+                    if _when_has_callback(source, wbody, min(source.ends[wbody], end)):
+                        return True
+                    pos = source.ends[wbody] + 1
+                else:
+                    pos = wbody
+            elif words[pos] in ('{', '('):
+                nxt = source.ends[pos] + 1
+                if words[nxt:nxt + 2] == ['-', '>'] and pos > val_start:
+                    break
+                if _has_runnable_callback(source, pos + 1, min(source.ends[pos], end)):
+                    return True
+                pos = nxt
+            elif pos > val_start and words[pos + 1:pos + 3] == ['-', '>']:
+                break
+            elif words[pos] in ('else', 'null', 'Unit', ')', '}'):
+                pos += 1
+            else:
+                return True
+    return False
+
+
+def _has_runnable_callback(source, start, end):
+    """Whether a Kotlin `onClick` token range can execute something beyond null, Unit or empty blocks."""
+    words = source.words
+    index = start
+    while index < end:
+        word = words[index]
+        if word == 'if':
+            index = source.after(index + 1, '(')
+        elif word == 'when':
+            body = source.after(index + 1, '(')
+            if body < end and words[body] == '{':
+                if _when_has_callback(source, body, min(source.ends[body], end)):
+                    return True
+                index = source.ends[body] + 1
+            else:
+                index = body
+        elif word in {'else', 'null', 'Unit', ';', '(', ')', '{', '}'}:
+            index += 1
+        else:
+            return True
+    return False
+
+
 def control(source, index, strict=False):
     words = source.words
     atomic = discovery.shell_atomic if strict else discovery.atomic
@@ -352,6 +417,13 @@ def control(source, index, strict=False):
         if words[after + 1] == 'onClick':
             target = words[after + 3:end]
         after = end + 1
+    # JSectionHeader and JRow are display containers unless given a runnable named onClick callback (#48819).
+    if words[index] in ('JSectionHeader', 'JRow'):
+        clicks = ([(first + 2, last) for first, last in source.arguments(start)
+                   if words[first:first + 2] == ['onClick', '=']]
+                  if source.language == 'kt' and words[start:start + 1] == ['('] else [])
+        if not any(_has_runnable_callback(source, first, last) for first, last in clicks):
+            return after, None
     # Coordinate picking is a canvas/chart/calendar gesture, not an optional page
     # control. Registered core shell hosts stay strict: never exempt them here.
     if (not strict and words[index] == 'onTapGesture'

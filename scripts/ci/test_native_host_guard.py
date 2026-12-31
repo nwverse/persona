@@ -192,7 +192,7 @@ class NativeHosts(unittest.TestCase):
     def callbacks_that_can_run(self, path, text, scope, control):
         """For each `control` in the registered `scope`, whether its named onClick holds more than null.
 
-        The guard's own snapshot must record every one of them, under this scope."""
+        The guard's own snapshot must record only the runnable ones, under this scope."""
         source = guard.Source(text, Path(path).suffix[1:])
         found = []
         for start, end, name in guard.regions(path, source, CATALOG.builders[path]):
@@ -207,23 +207,16 @@ class NativeHosts(unittest.TestCase):
         recorded = sum(count for (_, surface, kind, *_), count in
                        guard.snapshot({path: text}, CATALOG, guard.Source, set()).items()
                        if kind == control and surface == host)
-        self.assertEqual(recorded, len(found), f'{path}: {scope}: {control} controls the guard records')
+        self.assertEqual(recorded, sum(found), f'{path}: {scope}: {control} runnable controls the guard records')
         return found
 
     @staticmethod
     def holds_a_callback(source, index, end):
-        """Set conditions, branches and brackets aside. Nothing but null left means the control never acts."""
-        while index < end:
-            if source.words[index] == 'if':
-                index = source.after(index + 1, '(')
-            elif source.words[index] in {'else', 'null', 'Unit', '(', ')', '{', '}'}:
-                index += 1
-            else:
-                return True
-        return False
+        """Delegate to the live guard predicate so tests verify the real implementation."""
+        return guard._has_runnable_callback(source, index, end)
 
     def test_android_fold_and_agenda_controls_have_a_callback_that_can_run(self):
-        # The guard counts these controls whatever their onClick is, so the coverage test above accepts a dead one.
+        # The guard only records JSectionHeader and JRow when a named onClick callback can run (#48819).
         feature = 'android/feature/'
         for path, scope, control, value in (
             (feature + 'agents/src/main/kotlin/persona/feature/agents/AgentHighlights.kt', 'HighlightHeading',
@@ -236,21 +229,45 @@ class NativeHosts(unittest.TestCase):
                              f'{path}: {scope}: {control} needs an onClick that can run')
             click = f'onClick = {value}'
             self.assertEqual(source.count(click), 1)
-            for dead in ('null', '(null)', '{}', '({ })', 'if (enabled) null else null', 'if (enabled) ({}) else null',
-                         'if (enabled) null else if (open()) null else null'):
+            for dead in (
+                'null', '(null)', '{}', '({ })', '{ Unit }',
+                'if (enabled) null else null', 'if (enabled) ({}) else null',
+                'if (enabled) null else if (open()) null else null',
+                'when (enabled) { true -> null; else -> null }',
+                'when (enabled) { true -> ({})\n else -> null }',
+            ):
                 with self.subTest(control=control, dead=dead):
                     text = source.replace(click, f'onClick = {dead}')
                     self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [False])
-            for live in ('onToggle', '({ onToggle() })', '{ folded = !folded }', 'if (enabled) onToggle else null',
-                         'if (enabled) null else ({ folded = !folded })',
-                         'if (enabled) null else if (open()) { onToggle } else { null }'):
+                    snap = guard.snapshot({path: text}, CATALOG, guard.Source, set())
+                    self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
+                    lost = guard.compare({path: source}, {path: text}, CATALOG, set(), moved=(path,))
+                    self.assertIn(f'migration loses {control}', '\n'.join(lost))
+                    added = guard.compare({path: text}, {path: source}, CATALOG, set())
+                    self.assertIn(f'1 new {control}', '\n'.join(added))
+            for live in (
+                'onToggle', '({ onToggle() })', '{ folded = !folded }', 'if (enabled) onToggle else null',
+                'if (enabled) null else ({ folded = !folded })',
+                'if (enabled) null else if (open()) { onToggle } else { null }',
+                'when (enabled) { true -> null; else -> onToggle }',
+                'when (enabled) { true -> ({ folded = !folded })\n else -> null }',
+                '/* comment */ { folded = !folded }',
+            ):
                 with self.subTest(control=control, live=live):
                     text = source.replace(click, f'onClick = {live}')
                     self.assertEqual(self.callbacks_that_can_run(path, text, scope, control), [True])
+                    snap = guard.snapshot({path: text}, CATALOG, guard.Source, set())
+                    self.assertIn(path, {p for p, s, *_ in snap if s != 'display'})
             with self.subTest(control=control, dead='missing'):
                 missing = source.replace(click, 'enabled = true')
                 self.assertEqual(self.callbacks_that_can_run(path, missing, scope, control), [False])
-                # A live control beside it, or elsewhere in the file, does not stand in for it.
+                snap = guard.snapshot({path: missing}, CATALOG, guard.Source, set())
+                self.assertNotIn(path, {p for p, s, *_ in snap if s != 'display'})
+                lost = guard.compare({path: source}, {path: missing}, CATALOG, set(), moved=(path,))
+                self.assertIn(f'migration loses {control}', '\n'.join(lost))
+                added = guard.compare({path: missing}, {path: source}, CATALOG, set())
+                self.assertIn(f'1 new {control}', '\n'.join(added))
+                # A live control beside it, or elsewhere in the file, is counted separately; only the live one is recorded.
                 other = f'{control}(title, onClick = onExtra)\n'
                 beside = missing.replace(f'    {control}(', f'    {other}    {control}(', 1)
                 self.assertEqual(self.callbacks_that_can_run(path, beside, scope, control), [True, False])
