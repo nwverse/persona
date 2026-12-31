@@ -95,9 +95,9 @@ type Process struct {
 	interruptedAt   time.Time // latest result proving a turn was interrupted; matches the steer issued time (#33624)
 	// finalMessage: message_delta reported end_turn. The process may still be busy until result, but a message
 	// arriving in that gap is after the answer, not an interjection.
-	finalMessage bool
-	lastActive   time.Time
-	parentTextAt time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
+	finalMessage        bool
+	lastActive          time.Time
+	parentTextAt        time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
 	partial             strings.Builder // text of the assistant message being generated
 	codexLiveItemID     string          // Codex agentMessage item id for live delta handoff
 	codexLivePhase      string          // Codex agentMessage phase ("commentary", "final_answer", or "")
