@@ -51,6 +51,81 @@ func TestLegacyProjectionPrivacyPreservesPublicFieldsAndPrunesNestedAgents(t *te
 	}
 }
 
+func TestLegacyProjectionPrivacyKeepsBackgroundWaiting(t *testing.T) {
+	type session struct {
+		ID                string    `json:"session_id"`
+		State             string    `json:"state"`
+		BackgroundWaiting bool      `json:"background_waiting,omitempty"`
+		Hint              string    `json:"hint,omitempty"`
+		Children          []session `json:"children,omitempty"`
+	}
+	type task struct {
+		ID     string    `json:"id"`
+		State  string    `json:"state"`
+		Agents []session `json:"agents"`
+	}
+	type group struct {
+		ID       string    `json:"id"`
+		Running  bool      `json:"running"`
+		Tasks    []task    `json:"tasks"`
+		Sessions []session `json:"sessions"`
+	}
+	for _, tc := range []struct {
+		name                         string
+		workingChild, workingSession bool
+	}{
+		{name: "only scheduled waits"},
+		{name: "working child", workingChild: true},
+		{name: "working direct session", workingSession: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wait := session{ID: "wait-agent", State: "working", BackgroundWaiting: true, Hint: "parent hint"}
+			wait.Children = []session{
+				{ID: "private-child", State: "working"},
+				{ID: "wait-child", State: "working", BackgroundWaiting: true, Hint: "child hint"},
+			}
+			sessions := []session{
+				{ID: "private-session", State: "working"},
+				{ID: "wait-session", State: "working", BackgroundWaiting: true},
+			}
+			if tc.workingChild {
+				wait.Children = append(wait.Children, session{ID: "working-child", State: "working"})
+			}
+			if tc.workingSession {
+				sessions = append(sessions, session{ID: "working-session", State: "working"})
+			}
+			wantRunning := tc.workingChild || tc.workingSession
+			in := []group{{
+				ID: "main", Running: !wantRunning,
+				Tasks: []task{{ID: "task", State: "working", Agents: []session{wait}}}, Sessions: sessions,
+			}}
+			got, err := a.RedactLegacyGroups(in, nil, func(id string) bool { return strings.HasPrefix(id, "private-") }, func(string) bool { return false })
+			if err != nil || len(got) != 1 {
+				t.Fatal(got, err)
+			}
+			raw, _ := json.Marshal(got)
+			if got[0].Running != wantRunning || strings.Contains(string(raw), "private-") {
+				t.Fatalf("running want %v with no private rows, got %s", wantRunning, raw)
+			}
+			if len(got[0].Tasks) != 1 || len(got[0].Tasks[0].Agents) != 1 || len(got[0].Sessions) == 0 || !got[0].Sessions[0].BackgroundWaiting {
+				t.Fatalf("scheduled wait rows after redaction = %s", raw)
+			}
+			agent := got[0].Tasks[0].Agents[0]
+			if !agent.BackgroundWaiting || agent.Hint != "parent hint" || len(agent.Children) == 0 ||
+				!agent.Children[0].BackgroundWaiting || agent.Children[0].Hint != "child hint" {
+				t.Fatalf("scheduled agent and child after redaction = %s", raw)
+			}
+		})
+	}
+}
+
+func TestLegacyProjectionPrivacyRejectsMalformedAgentID(t *testing.T) {
+	in := []json.RawMessage{json.RawMessage(`{"id":"main","tasks":[{"id":"task","agents":[{"session_id":42}]}]}`)}
+	if _, err := a.RedactLegacyGroups(in, nil, func(string) bool { return false }, func(string) bool { return false }); err == nil {
+		t.Fatal("redaction accepted an agent with a malformed session ID")
+	}
+}
+
 func TestLegacyProjectionPrivacyRedactsDeferredTasksAndRecomputesCanWait(t *testing.T) {
 	type deferred struct {
 		ID    string `json:"id"`

@@ -1359,7 +1359,8 @@ func (tb *treeBuild) sessionNode(machine, id, title, agent string) treeAgent {
 		if st == proto.StateNeedsYou && tb.heldOnly[[2]string{tb.s.canonical(machine), id}] {
 			st = proto.StateWorking
 		}
-		n.Title, n.Agent, n.State, n.BackgroundWaiting = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st, st == proto.StateWorking && c.BackgroundWaiting
+		n.Title, n.Agent, n.State = cmp.Or(c.Title, title), cmp.Or(agent, c.Agent), st
+		n.BackgroundWaiting = directionSessionBackgroundWaiting(st, &c)
 	}
 	return n
 }
