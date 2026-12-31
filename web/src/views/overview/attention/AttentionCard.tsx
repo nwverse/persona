@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
-import { cx, IconButton } from "../../../ui/atoms";
+import { IconButton } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
+import { Segmented } from "../../../ui/Segmented";
 import { OverviewChart } from "../charts/OverviewChart";
 import { Quiet, Rule } from "../MorningParts";
 import { fetchAttentionPanel } from "./api";
@@ -73,19 +74,13 @@ export function AttentionMetricsCard() {
       <div className="mb-4 flex flex-wrap items-center gap-3">
         <h2 id="attention-metrics-title" className="sr-only">{t("overview-attention.title")}</h2>
         <p className="min-w-0 flex-1 text-meta text-ink-3">{t("overview-attention.subtitle")}</p>
-        <div className="flex rounded-control bg-field p-0.5" role="group" aria-label={t("overview-attention.window")}>
-          {([7, 30] as const).map((n) => (
-            <button
-              key={n}
-              type="button"
-              aria-pressed={days === n}
-              onClick={() => setDays(n)}
-              className={cx("rounded-control px-2.5 py-1 text-label font-medium", days === n ? "bg-surface text-ink shadow-card" : "text-ink-3 hover:text-ink-2")}
-            >
-              {t(n === 7 ? "overview-attention.window_7" : "overview-attention.window_30")}
-            </button>
-          ))}
-        </div>
+        {/* the shared concentric segments (8 px track, 2 px padding, 6 px thumb), not an 8 px thumb in an 8 px track */}
+        <Segmented
+          label={t("overview-attention.window")}
+          value={days}
+          onChange={setDays}
+          options={[{ value: 7, label: t("overview-attention.window_7") }, { value: 30, label: t("overview-attention.window_30") }]}
+        />
       </div>
 
       {unavailable ? (

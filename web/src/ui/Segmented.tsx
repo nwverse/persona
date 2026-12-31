@@ -2,6 +2,14 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { edge, enabled, step } from "./menu-model";
 import { cx } from "./atoms";
 
+/** One geometry for every segmented control (docs/design/DESIGN_SYSTEM.md 3.7.1.1), concentric by construction: the
+ *  track's 8 px corner (`rounded-control`) minus its 2 px padding (`p-0.5`) is the thumb's and the segments' 6 px
+ *  (`rounded-chip`). A thumb as round as its track (8 px in 8 px) pinches at the corners. Segment words are 12 px
+ *  (`text-label`). A pill-shaped row (`rounded-full` track and thumb) is concentric as it is and keeps its own. */
+export const SEGMENT_TRACK = "rounded-control p-0.5";
+export const SEGMENT_THUMB = "rounded-chip";
+export const SEGMENT = "relative z-[1] whitespace-nowrap rounded-chip text-label transition-colors duration-150";
+
 /** Where the chosen segment sits inside the track, in the track's own pixels. */
 export type ThumbBox = { x: number; y: number; w: number; h: number };
 
@@ -93,5 +101,38 @@ export function SegmentedTrack({ role, label, className, thumbClassName, childre
       {box && <span aria-hidden data-testid="seg-thumb" data-ready={ready} className={cx("seg-thumb", thumbClassName)} style={{ width: box.w, height: box.h, transform: `translate(${box.x}px, ${box.y}px)` }} />}
       {children}
     </div>
+  );
+}
+
+/** A row of short mutually exclusive choices on the shared geometry: a radio group with one keyboard stop (Arrow keys,
+ *  Home and End choose). Callers with more (icons, swatches, a row that scrolls sideways) build on SegmentedTrack and
+ *  the same SEGMENT_* classes. */
+export function Segmented<T extends string | number>({ value, options, onChange, label, className, testId }: {
+  value: T;
+  options: readonly { value: T; label: string }[];
+  onChange: (v: T) => void;
+  label: string;
+  className?: string;
+  testId?: string;
+}) {
+  const chosen = options.findIndex((o) => o.value === value);
+  return (
+    <SegmentedTrack role="radiogroup" label={label} data-testid={testId} className={cx("inline-flex shrink-0 gap-0.5", SEGMENT_TRACK, className)} thumbClassName={SEGMENT_THUMB}>
+      {options.map((o, i) => (
+        <button
+          key={String(o.value)}
+          type="button"
+          role="radio"
+          aria-checked={o.value === value}
+          tabIndex={i === chosen || (chosen < 0 && i === 0) ? 0 : -1}
+          data-selected={o.value === value}
+          onClick={() => onChange(o.value)}
+          onKeyDown={(e) => onSegmentKey(e, i, options.length, (j) => onChange(options[j]!.value))}
+          className={cx(SEGMENT, "min-h-7 px-2.5 py-1 font-medium", o.value === value ? "text-ink" : "text-ink-3 hover:text-ink-2")}
+        >
+          {o.label}
+        </button>
+      ))}
+    </SegmentedTrack>
   );
 }
