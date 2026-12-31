@@ -272,11 +272,6 @@ func bankIDFor(cfg config, client *hindsightClient, p partition) (string, error)
 	return cfg.BankPrefix + "-" + digest(p)[:32], nil
 }
 
-func (e *engine) bankID(p partition) (string, error) {
-	cfg, client, _, _ := e.snapshot()
-	return bankIDFor(cfg, client, p)
-}
-
 func (e *engine) openBank(ctx context.Context, p partition, write bool) (*bank, error) {
 	cfg, client, dir, changed := e.snapshot()
 	if write && !cfg.AllowWrites {

@@ -304,10 +304,6 @@ func (e *engine) forgetRPC(ctx context.Context, p forgetEnvelope) (ext.MemoryFor
 	return e.forgetScoped(ctx, p.MemoryForgetParams, p.Project, p.Topic)
 }
 
-func (e *engine) forget(ctx context.Context, p ext.MemoryForgetParams) (ext.MemoryForgetResult, error) {
-	return e.forgetScoped(ctx, p, "", "")
-}
-
 // forget translates a portable source coordinate into provider-specific
 // lineage checks. Never report a missing count as zero.
 func (e *engine) forgetScoped(ctx context.Context, p ext.MemoryForgetParams, project, topic string) (ext.MemoryForgetResult, error) {
