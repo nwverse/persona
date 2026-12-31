@@ -284,7 +284,13 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	st.Lock()
 	eAfter := st.S.Entries[targetID]
 	appliedAt := st.S.AppliedLiveDelta[ev.EventID]
-	successorID := store.RestatementID(targetID, ev.At, string(entry.Action))
+	successorID := ""
+	for id, cand := range st.S.Entries {
+		if id != targetID && cand != nil && cand.Grain == entry.Action && norm.Q(cand.Text) == norm.Q(ruleText) {
+			successorID = id
+			break
+		}
+	}
 	successorAfter := st.S.Entries[successorID]
 	var oldEvidence, successorEvidence []entry.Evidence
 	if eAfter != nil {
@@ -327,46 +333,6 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 		}
 	}
 
-	// Verify symmetric restore via LiveDelta re-enables immediately and persists on ReplayLiveDelta.
-	restEv, err := c.RestoreLiveDelta([]string{targetID}, "user", "restored by owner")
-	if err != nil {
-		t.Fatalf("RestoreLiveDelta: %v", err)
-	}
-	effRestored, _, _ := c.EffectiveState(c.Live.Snapshot().State)
-	effOriginal := effRestored.Entries[targetID]
-	effSuccessor := effRestored.Entries[successorID]
-	successorLive := effSuccessor != nil && effSuccessor.Live()
-	originalMerged := effOriginal != nil && effOriginal.MergedInto == successorID
-	t.Logf("restore overlay: successor_live=%t original_merged=%t", successorLive, originalMerged)
-	if successorLive {
-		if effOriginal == nil || effOriginal.Live() || !originalMerged {
-			t.Fatalf("restore overlay did not merge original into live successor: original=%+v successor=%+v", effOriginal, effSuccessor)
-		}
-	} else if effOriginal == nil || !effOriginal.Live() {
-		t.Fatalf("RestoreLiveDelta did not restore entry immediately in overlay: %+v", effOriginal)
-	}
-	if _, err := c.ReplayLiveDelta(context.Background()); err != nil {
-		t.Fatalf("ReplayLiveDelta after restore: %v", err)
-	}
-	st.Lock()
-	restoredPrimary := st.S.Entries[targetID]
-	restoredApplied := st.S.AppliedLiveDelta[restEv.EventID]
-	successor := st.S.Entries[successorID]
-	st.Unlock()
-	if restoredApplied == "" {
-		t.Fatalf("RestoreLiveDelta event was not applied: %q", restEv.EventID)
-	}
-	aLive := restoredPrimary != nil && restoredPrimary.Live()
-	successorLive = successor != nil && successor.Live()
-	if !aLive && !successorLive {
-		t.Fatalf("RestoreLiveDelta did not persist a live entry for %s: primary=%+v successor=%+v", targetID, restoredPrimary, successor)
-	}
-	if aLive && successorLive {
-		t.Fatalf("RestoreLiveDelta left both original %s and restatement %s live", targetID, successorID)
-	}
-	if successorLive && (restoredPrimary == nil || restoredPrimary.MergedInto != successorID) {
-		t.Fatalf("original %s was not merged into restatement %s: %+v", targetID, successorID, restoredPrimary)
-	}
 }
 
 // Test 2: Concurrent Fast-Path while Daily and Weekly hold runMu:

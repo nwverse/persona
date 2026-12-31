@@ -124,23 +124,38 @@ func (c *Curator) EffectiveState(base *store.State) (*store.State, []entry.Linea
 	return c.St.LiveDelta().OverlayState(base)
 }
 
-func (c *Curator) wrongLineageTombstones(includePending bool) []entry.LineageTombstone {
-	tombstones := slices.Clone(c.St.S.WrongLineages)
-	if includePending {
-		if snap := c.St.LiveDelta().Snapshot(); snap != nil {
-			tombstones = append(tombstones, snap.ActiveTombstones...)
+func (c *Curator) wrongLineageState(includePending bool) *store.State {
+	st := c.St.S
+	snap := c.St.LiveDelta().Snapshot()
+	if !includePending || snap == nil || len(snap.Events) == 0 {
+		return st
+	}
+	cp := *st
+	cp.WrongLineages = slices.Clone(st.WrongLineages)
+	for _, ev := range snap.Events {
+		if st.AppliedLiveDelta[ev.EventID] != "" {
+			continue
+		}
+		switch ev.Kind {
+		case store.LiveDeltaMarkWrong:
+			for _, spec := range cp.EventWrongLineages(ev) {
+				cp.RememberWrongLineage(spec)
+			}
+		case store.LiveDeltaRestore:
+			for _, spec := range cp.EventWrongLineages(ev) {
+				cp.ClearWrongLineages(spec)
+			}
 		}
 	}
-	return tombstones
+	return &cp
 }
 
 func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending bool) bool {
-	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageTombstones(includePending))
+	return store.IsCurrentLineageBlocked(e, id, c.wrongLineageState(includePending).WrongLineages)
 }
 
-// wrongLineageDecision checks persisted and pending corrections for writes.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {
-	return store.CheckOwnerRestatement(c.St.S, e, id, c.wrongLineageTombstones(includePending), c.loc())
+	return store.CheckOwnerRestatement(c.wrongLineageState(includePending), e, id, c.now(), c.loc())
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {
@@ -796,7 +811,7 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 			})
 			changed = true
 		}
-		if markedWrong(e) && e.MergedInto == "" && !store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
+		if markedWrong(e) && !store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
 			e = c.mutateEntry(id)
 			changed = e.RestoreWrong(verdict) || changed
 		}
@@ -879,13 +894,17 @@ func (c *Curator) applyLiveDeltaFastObserveLocked(ev store.LiveDeltaEvent, activ
 	}
 	// Temporarily call observePrimaryWithClaimsLocked bypassing live-delta tombstone re-check ONLY for events
 	// already ordered ahead of a later mark_wrong in this drain; any active tombstone from earlier events was checked above.
-	obsID := c.observePrimaryWithClaimsLocked(cand, ev.RunID, false, claimObserveOpts{
+	observeOpts := claimObserveOpts{
 		explicitObs:     authFilteredObs,
 		hasExplicitObs:  origObsLen > 0,
 		deltaOnly:       true,
 		authEpochs:      authEpochs,
 		baseForgetEpoch: ev.BaseForgetEpoch,
-	})
+	}
+	if entry.HasOwnerRelease(cand) {
+		observeOpts.pinnedTargetID = id
+	}
+	obsID := c.observePrimaryWithClaimsLocked(cand, ev.RunID, false, observeOpts)
 	if obsID == "" {
 		return false
 	}

@@ -55,8 +55,6 @@ func (c *Curator) retireWrongLineages(specs []entry.LineageTombstone, v entry.Ve
 	return nil
 }
 
-// Older builds persisted the wrong verdict without retiring its entry. Marked
-// entries stay hot, so their lineages can be recovered during a normal pass.
 func (c *Curator) retireLegacyWrongLineages() error {
 	var specs []entry.LineageTombstone
 	for _, id := range sortedKeys(c.St.S.Entries) {
@@ -91,13 +89,7 @@ func (c *Curator) restoreWrongLineages(specs []entry.LineageTombstone, v entry.V
 	for _, id := range sortedKeys(s.Entries) {
 		e := s.Entries[id]
 		if e == nil || !store.IsEntrySuppressedByTombstones(e, id, removed) ||
-			store.IsCurrentLineageBlocked(e, id, s.WrongLineages) {
-			continue
-		}
-		if want, live := s.LiveRestatement(e, id, removed); live {
-			if err := c.Merge(id, want, "restored wrong lineage merged into restatement", "restore"); err != nil {
-				return err
-			}
+			store.IsEntrySuppressedByTombstones(e, id, s.WrongLineages) {
 			continue
 		}
 		e = c.mutateEntry(id)

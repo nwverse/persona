@@ -579,16 +579,17 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 			touchedIDs = append(touchedIDs, id)
 		}
 		slices.Sort(touchedIDs)
+		fullState := c.snapshotForFast()
 		for _, id := range touchedIDs {
 			e := stageSt.S.Entries[id].Clone()
-			lineage := store.CheckOwnerRestatement(stageSt.S, e, id, c.wrongLineageTombstones(true), c.loc())
+			lineage := store.CheckOwnerRestatement(fullState, e, id, c.now(), c.loc())
 			if lineage.Blocked {
 				c.logf("fast_wrong_lineage_blocked")
 				continue
 			}
-			if lineage.NewID != "" {
-				e.Evidence = lineage.Evidence
-				e.ID = lineage.NewID
+			newID, fresh := lineage.Apply(e)
+			if newID != "" && !fresh {
+				entry.CopyOwnerRelease(e, fullState.Entries[newID])
 			}
 			isPending := fastEntryIsVerifiedRequirement(stageSt.S, u.Ref, day, e)
 			if isPending {
@@ -596,7 +597,7 @@ func (c *Curator) runFastDay(ctx context.Context, now time.Time, day, today stri
 				run.Counts["fast_pending_marked"]++
 			}
 			claimObs := stageC.fastObsSink[id]
-			if lineage.NewID != "" {
+			if newID != "" {
 				claimObs = nil
 			}
 			deltaBatch = append(deltaBatch, store.LiveDeltaEvent{

@@ -2275,11 +2275,7 @@ func entryTombstoned(st *store.State, e *entry.Entry, excluded excludedContactSe
 	if len(tombstones) == 0 || e == nil {
 		return false
 	}
-	entryTombstones := st.WrongLineages
-	if store.IsCurrentLineageBlocked(e, e.ID, entryTombstones) {
-		return true
-	}
-	return store.ExternalTombstoneBlocks(e, evidenceIDs(st, e, excluded), entryTexts(e), entryTombstones, tombstones, time.Local)
+	return store.ExternalTombstoneBlocks(e, evidenceIDs(st, e, excluded), entryTexts(e), tombstones)
 }
 
 func appendSidecarTombstoneIDs(base []string, extra ...string) []string {

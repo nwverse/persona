@@ -1444,6 +1444,8 @@ func (s *State) ColdHotReason(e *entry.Entry, asOf string) string {
 		return "origin"
 	case !e.Live():
 		return ""
+	case entry.HasOwnerRelease(e):
+		return "owner_release"
 	}
 	switch e.Status {
 	case entry.Dormant:

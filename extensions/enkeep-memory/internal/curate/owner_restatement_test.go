@@ -19,6 +19,7 @@ type ownerRestatementHarness struct {
 	logs   []string
 	oldID  string
 	markAt time.Time
+	now    time.Time
 	oldDay string
 	newDay string
 	quote  string
@@ -32,13 +33,13 @@ func newOwnerRestatementHarness(t *testing.T, loc *time.Location) *ownerRestatem
 		t.Fatalf("store.Open: %v", err)
 	}
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	h := &ownerRestatementHarness{t: t, st: st, markAt: now, oldDay: "2026-12-01", newDay: "2026-12-02", quote: "Keep the release notes short and factual"}
+	h := &ownerRestatementHarness{t: t, st: st, markAt: now, now: now, oldDay: "2026-12-01", newDay: "2026-12-02", quote: "Keep the release notes short and factual"}
 	h.oldID = EntryID(entry.Interaction, entry.Action, h.quote, "")
 	h.c = &Curator{
 		St:   st,
 		Cfg:  Defaults(),
 		Loc:  loc,
-		Now:  func() time.Time { return now },
+		Now:  func() time.Time { return h.now },
 		Live: &Live{},
 		Logf: func(format string, args ...any) { h.logs = append(h.logs, fmt.Sprintf(format, args...)) },
 	}
@@ -98,6 +99,7 @@ func (h *ownerRestatementHarness) markWrong(drain bool) string {
 
 func (h *ownerRestatementHarness) observe(day string, n int, quote string, ref string) string {
 	h.t.Helper()
+	h.now = h.now.Add(time.Minute)
 	in := &entry.Entry{
 		Facet: entry.Interaction, Grain: entry.Action, Text: h.quote,
 		Status: entry.Candidate, Origin: entry.Behavior,
@@ -225,14 +227,15 @@ func TestOwnerRestatementRequiresEveryMatchingTombstone(t *testing.T) {
 func TestOwnerRestatementOverlayAndDrainUseSameID(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
-	markedAt := h.markWrong(true)
-	newID := store.RestatementID(h.oldID, markedAt, string(entry.Action))
+	h.markWrong(true)
+	newID := "i-overlay-released"
 	in := &entry.Entry{
 		ID: newID, Facet: entry.Interaction, Grain: entry.Action, Text: h.quote,
 		Status: entry.Candidate, Evidence: []entry.Evidence{
 			ownerEvidence("chats/persona-main", "2026-12-02", 2, h.quote+" latest", entry.WhoSelf),
 		},
 	}
+	entry.SetOwnerRelease(in, h.markAt.Add(time.Hour).Format(time.RFC3339Nano), "2026-12-02")
 	if _, _, err := h.st.LiveDelta().Append(store.LiveDeltaEvent{
 		Kind: store.LiveDeltaFastObserve, At: h.markAt.Add(time.Hour).Format(time.RFC3339),
 		Day: "2026-12-02", Entry: in,
@@ -377,11 +380,10 @@ func TestOwnerRestatementRemarkSameDayUsesNewID(t *testing.T) {
 func TestOwnerRestatementPendingMarkVisibleBeforeAndAfterDrain(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
-	markedAt := h.markWrong(false)
-	newID := store.RestatementID(h.oldID, markedAt, string(entry.Action))
+	h.markWrong(false)
 	id := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
-	if id != newID {
-		t.Fatalf("pending-mark ID %q != %q", id, newID)
+	if id == "" || id == h.oldID {
+		t.Fatalf("pending-mark restatement ID=%q old=%q", id, h.oldID)
 	}
 	eff, _, _ := h.c.EffectiveState(h.st.S)
 	if eff.Entries[id] == nil || !eff.Entries[id].Live() {
@@ -395,47 +397,6 @@ func TestOwnerRestatementPendingMarkVisibleBeforeAndAfterDrain(t *testing.T) {
 	}
 }
 
-func TestOwnerRestatementNewClassParentIsCreatedWithStableID(t *testing.T) {
-	h := newOwnerRestatementHarness(t, time.UTC)
-	parentText := "Build the release checklist before shipping"
-	parentID := EntryID(entry.Interaction, entry.Class, parentText, "")
-	parent := &entry.Entry{ID: parentID, Facet: entry.Interaction, Grain: entry.Class, Text: parentText,
-		Status: entry.Stable, Origin: entry.Behavior, First: "2026-11-20", Last: "2026-11-20",
-		Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-11-20", 1, parentText, entry.WhoSelf)}}
-	h.st.Lock()
-	h.st.S.Entries[parentID] = parent
-	if err := h.st.Save(); err != nil {
-		h.st.Unlock()
-		t.Fatal(err)
-	}
-	h.st.Unlock()
-	if _, err := h.c.MarkWrongLiveDelta([]string{parentID}, "user", "parent wrong"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("drain parent mark ok=%v err=%v", ok, err)
-	}
-	act := &entry.Entry{ID: "new-action", Facet: entry.Interaction, Grain: entry.Action, Text: "Ship the release",
-		Status: entry.Candidate, Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-12-03", 2, parentText, entry.WhoSelf)}}
-	run := &store.Run{ID: "run-parent", Counts: map[string]int{}}
-	byKey := map[string]string{}
-	h.st.Lock()
-	h.st.S.Entries[act.ID] = act
-	h.c.newClass(act, &consNew{Key: "parent", Text: parentText}, byKey, run)
-	h.st.Unlock()
-	newParent := byKey["parent"]
-	if newParent == "" || newParent == parentID {
-		t.Fatalf("new parent ID=%q old=%q", newParent, parentID)
-	}
-	got := h.entry(newParent)
-	if got == nil || !got.Live() || got.Grain != entry.Class {
-		t.Fatalf("new parent missing or wrong grain: %+v", got)
-	}
-	if !slicesContainsString(got.Members, act.ID) {
-		t.Fatalf("action %s not filed under new parent %s: %v", act.ID, newParent, got.Members)
-	}
-}
-
 func slicesContainsString(xs []string, want string) bool {
 	for _, x := range xs {
 		if x == want {
@@ -445,103 +406,86 @@ func slicesContainsString(xs []string, want string) bool {
 	return false
 }
 
-func TestRestoreRemarkKeepsOriginalRetiredAndMergesOriginalOnRestore(t *testing.T) {
+func TestReleasedRUnchangedByOldEvidenceOrRelay(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
 	h.markWrong(true)
 	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
-	if r == "" {
-		t.Fatal("restatement blocked")
-	}
-	h.c.Now = func() time.Time { return time.Date(2026, 12, 3, 11, 0, 0, 0, time.UTC) }
-	if _, err := h.c.MarkWrongLiveDelta([]string{r}, "user", "remark wrong"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("drain remark ok=%v err=%v", ok, err)
-	}
-	if _, err := h.c.RestoreLiveDelta([]string{r}, "user", "restore remark"); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("drain restore ok=%v err=%v", ok, err)
-	}
-	if got := h.entry(r); got == nil || !got.Live() {
-		t.Fatalf("restatement not restored: %+v", got)
-	}
-	if got := h.entry(h.oldID); got == nil || got.Live() {
-		t.Fatalf("original revived after remark restore: %+v", got)
-	}
+	before := h.entry(r)
+	evCount, evLen := before.Count, len(before.Evidence)
 
-	if _, err := h.c.RestoreLiveDelta([]string{h.oldID}, "user", "restore original"); err != nil {
-		t.Fatal(err)
+	incoming := func(ev entry.Evidence) *entry.Entry {
+		return &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate, Evidence: []entry.Evidence{ev}}
 	}
-	eff, _, _ := h.c.EffectiveState(h.st.S)
-	if got := eff.Entries[h.oldID]; got == nil || got.Live() {
-		t.Fatalf("pending restore revived original alongside live successor before drain: %+v", got)
+	oldEv := ownerEvidence("chats/persona-main", h.oldDay, 1, h.quote, entry.WhoSelf)
+	relayEv := ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote, "person:other")
+	h.st.Lock()
+	oldID := h.c.Observe(incoming(oldEv), "test-run")
+	relayID := h.c.Observe(incoming(relayEv), "test-run")
+	h.st.Unlock()
+	if oldID != "" || relayID != "" {
+		t.Fatalf("old evidence id=%q relay id=%q was admitted", oldID, relayID)
 	}
-	if got := eff.Entries[r]; got == nil || !got.Live() {
-		t.Fatalf("successor missing in pending restore overlay: %+v", got)
-	}
-	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
-		t.Fatalf("drain original restore ok=%v err=%v", ok, err)
-	}
-	if got := h.entry(h.oldID); got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
-		t.Fatalf("original was not retired and merged into successor: %+v", got)
-	}
-	if got := h.entry(r); got == nil || !got.Live() {
-		t.Fatalf("successor missing after original restore: %+v", got)
+	after := h.entry(r)
+	if after.Count != evCount || len(after.Evidence) != evLen {
+		t.Fatalf("R changed count %d->%d evidence %d->%d", evCount, after.Count, evLen, len(after.Evidence))
 	}
 }
 
-func TestRestoreWrongLineagesMergesOriginalAndDoesNotRestoreIt(t *testing.T) {
+func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
-	h.markWrong(true)
-	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
-	if r == "" || r == h.oldID {
-		t.Fatalf("restatement ID=%q", r)
+	h.markWrong(false)
+	_, _, _ = h.c.EffectiveState(h.st.S) // Prime the overlay cache before in-place writes.
+	first := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if first == "" || first == h.oldID {
+		t.Fatalf("first restatement=%q old=%q", first, h.oldID)
 	}
-
+	h.now = h.now.Add(time.Minute)
+	probe := &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate,
+		Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote+" another", entry.WhoSelf)}}
+	decision := h.c.wrongLineageDecision(probe, EntryID(probe.Facet, probe.Grain, probe.Text, ""), true)
+	if decision.Blocked || decision.NewID != first || decision.ReleaseAt != "" {
+		t.Fatalf("same-pass landing decision=%+v want existing R=%s without a new release", decision, first)
+	}
+	second := h.observe("2026-12-03", 3, h.quote, "chats/persona-main")
+	if second != first {
+		t.Fatalf("second=%q first=%q; want same R", second, first)
+	}
+	if ok, err := h.c.TryDrainLiveDelta(); err != nil || !ok {
+		t.Fatalf("drain pending mark ok=%v err=%v", ok, err)
+	}
 	h.st.Lock()
 	defer h.st.Unlock()
-	a := h.st.S.Entries[h.oldID]
-	spec := store.WrongLineageForEntry(a)
-	if err := h.c.restoreWrongLineages([]entry.LineageTombstone{spec}, entry.Verdict{
-		Mark: "right", At: "2026-12-03T11:00:00Z", By: "user",
-	}); err != nil {
-		t.Fatal(err)
+	live := 0
+	for id, e := range h.st.S.Entries {
+		if e != nil && e.Text == h.quote && e.Live() {
+			live++
+			if id != first {
+				t.Fatalf("unexpected live restatement %s", id)
+			}
+		}
 	}
-	got := h.st.S.Entries[h.oldID]
-	if got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
-		t.Fatalf("original was restored instead of remaining merged: %+v", got)
-	}
-	if len(got.Verdicts) != 1 || got.Verdicts[0].Mark != "wrong" {
-		t.Fatalf("restore verdict was appended after the merge: %+v", got.Verdicts)
+	if live != 1 {
+		t.Fatalf("live same-text entries=%d, want 1", live)
 	}
 }
 
-func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing.T) {
+func TestBlockedNewClassStandaloneForReleasedAction(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
-	h.seedOld(1)
-	h.markWrong(true)
-	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
-	if r == "" || r == h.oldID {
-		t.Fatalf("restatement ID=%q", r)
-	}
-
+	const parentText = "Keep release checks complete"
+	parent := &entry.Entry{ID: "old-blocked-parent", Facet: entry.Interaction, Grain: entry.Class, Text: parentText, Object: "release"}
+	ts := store.WrongLineageForEntry(parent)
+	a := &entry.Entry{ID: "released-action", Facet: entry.Interaction, Grain: entry.Action, Text: "Ship the release", Status: entry.Candidate}
+	entry.SetOwnerRelease(a, "2026-12-03T10:00:00Z", "2026-12-03")
 	h.st.Lock()
-	defer h.st.Unlock()
-	a := h.st.S.Entries[h.oldID]
-	a.Origin = entry.Seed // user-touched entries refuse automatic merges.
-	spec := store.WrongLineageForEntry(a)
-	err := h.c.restoreWrongLineages([]entry.LineageTombstone{spec}, entry.Verdict{Mark: "right", At: "2026-12-03T11:00:00Z", By: "user"})
-	if err == nil {
-		t.Fatal("expected merge failure")
-	}
-	got := h.st.S.Entries[h.oldID]
-	if got == nil || got.Status != entry.Retired || got.MergedInto != "" || got.Live() {
-		t.Fatalf("original changed after failed merge: %+v", got)
+	h.st.S.Entries[a.ID] = a
+	h.st.S.WrongLineages = []entry.LineageTombstone{ts}
+	run := &store.Run{ID: "run-standalone", Counts: map[string]int{}}
+	h.c.newClass(a, &consNew{Text: parentText}, map[string]string{}, run)
+	h.st.Unlock()
+	if got := h.entry(a.ID); got == nil || !slicesContainsString(got.Flags, flagStandalone) {
+		t.Fatalf("released action was not kept standalone: %+v", got)
 	}
 }
 

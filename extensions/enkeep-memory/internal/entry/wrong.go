@@ -2,7 +2,31 @@ package entry
 
 import "strings"
 
-const beforeWrongStatus = "wrong_status:"
+const beforeWrongStatus, ownerReleasePrefix = "wrong_status:", "owner_release:"
+
+func SetOwnerRelease(e *Entry, at, localDay string) {
+	e.Flags = append(e.Flags, ownerReleasePrefix+at+"|"+localDay)
+}
+
+func OwnerReleaseValue(e *Entry) (string, bool) {
+	if e == nil {
+		return "", false
+	}
+	for i := len(e.Flags) - 1; i >= 0; i-- {
+		if value, ok := strings.CutPrefix(e.Flags[i], ownerReleasePrefix); ok {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+func CopyOwnerRelease(dst, src *Entry) {
+	if value, ok := OwnerReleaseValue(src); ok {
+		dst.Flags = append(dst.Flags, ownerReleasePrefix+value)
+	}
+}
+
+func HasOwnerRelease(e *Entry) bool { _, ok := OwnerReleaseValue(e); return ok }
 
 // MarkWrong retires the entry and remembers the status that a right verdict
 // should restore. An already retired entry keeps its original retirement.

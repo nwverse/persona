@@ -404,15 +404,22 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	}
 	// Check un-drained LiveDelta tombstones BEFORE creating or incrementing an entry so
 	// concurrent mark_wrong events arriving while Daily/Weekly runs never get resurrected.
-	lineageDecision := c.wrongLineageDecision(e, id, checkLiveDelta)
-	if lineageDecision.Blocked {
-		return ""
-	}
-	restatement := lineageDecision.NewID != ""
-	if restatement {
-		e.Evidence = lineageDecision.Evidence
-		id = lineageDecision.NewID
-		e.ID = id
+	bypass := entry.HasOwnerRelease(e)
+	fresh := false
+	if bypass {
+		if store.IsCurrentLineageBlocked(e, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
+			return ""
+		}
+	} else {
+		lineageDecision := c.wrongLineageDecision(e, id, checkLiveDelta)
+		if lineageDecision.Blocked {
+			return ""
+		}
+		newID, decisionFresh := lineageDecision.Apply(e)
+		fresh = decisionFresh
+		if newID != "" {
+			id = newID
+		}
 	}
 	now := opts.stampOverride
 	if now == "" {
@@ -422,7 +429,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	day := maxDay
 	if opts.pinnedTargetID != "" && opts.pinnedViaOverlapTwin {
 		old := s.Entries[opts.pinnedTargetID]
-		if old != nil && (!restatement || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
+		if old != nil && (!fresh || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
 			if isHistory && isProtectedHistoryTarget(old) {
 				return ""
 			}
@@ -446,7 +453,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			if coldOld.Deleted || (!coldOld.Live() && !isExpiredRetired(coldOld)) {
 				return ""
 			}
-			if store.IsCurrentLineageBlocked(coldOld, id, c.wrongLineageTombstones(checkLiveDelta)) {
+			if store.IsCurrentLineageBlocked(coldOld, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 				return ""
 			}
 			store.InternEntry(coldOld)
@@ -459,13 +466,13 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 			return ""
 		}
 		if old.Deleted || !old.Live() {
-			if isExpiredRetired(old) && !store.IsCurrentLineageBlocked(old, id, c.wrongLineageTombstones(checkLiveDelta)) {
+			if isExpiredRetired(old) && !store.IsCurrentLineageBlocked(old, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 				old = c.mutateEntry(id)
 				c.recordExpiredRetiredSightingWithOpts(old, e, now, run, opts)
 			}
 			return ""
 		}
-		if store.IsCurrentLineageBlocked(old, id, c.wrongLineageTombstones(checkLiveDelta)) {
+		if store.IsCurrentLineageBlocked(old, id, c.wrongLineageState(checkLiveDelta).WrongLineages) {
 			return ""
 		}
 		old = c.mutateEntry(id)
@@ -479,7 +486,7 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 	if diagnosticKey == "" && opts.pinnedTargetID == "" {
 		twin = overlapTwin(s, e)
 	}
-	if old := twin; old != nil && (!restatement || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
+	if old := twin; old != nil && (!fresh || !c.wrongLineageBlocks(old, old.ID, checkLiveDelta)) {
 		if isHistory && isProtectedHistoryTarget(old) {
 			return ""
 		}
@@ -494,7 +501,10 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
 	}
-	if restatement {
+	if bypass {
+		fresh = s.Entries[id] == nil
+	}
+	if fresh {
 		e.First, e.Last, e.Count = "", "", 0
 		if day != "" && entry.KindOf(e) == entry.KindRules {
 			entry.SetFastHot(e, day)
@@ -2246,7 +2256,7 @@ func (c *Curator) create(e *entry.Entry, run string) *entry.Entry {
 	if e.Origin == "" {
 		e.Origin = entry.Behavior
 	}
-	if e.ID == "" {
+	if !entry.HasOwnerRelease(e) {
 		e.ID = EntryID(e.Facet, e.Grain, e.Text, e.Person)
 	}
 	if old := s.Entries[e.ID]; old != nil {
