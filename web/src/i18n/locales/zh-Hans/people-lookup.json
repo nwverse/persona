@@ -1,0 +1,11 @@
+{
+  "close": "关闭",
+  "loading": "正在加载名片…",
+  "copy_id": "复制 ID",
+  "copy_handle": "复制账号",
+  "open_profile": "打开主页",
+  "message": "发消息",
+  "open_chat_failed": "没能打开私聊。",
+  "source": "来源：{name}",
+  "id_label": "ID"
+}
