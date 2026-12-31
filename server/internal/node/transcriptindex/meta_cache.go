@@ -96,6 +96,84 @@ func (b *MetaBook[M]) Snapshot() map[string]M {
 	return maps.Clone(b.metas)
 }
 
+// MergeMissing copies src entries absent from the book, optionally rewriting each adopted value via prepare.
+// Existing entries win.
+func (b *MetaBook[M]) MergeMissing(src map[string]M, prepare func(M) M) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.metas == nil {
+		b.metas = map[string]M{}
+	}
+	for path, meta := range src {
+		if _, ok := b.metas[path]; !ok {
+			if prepare != nil {
+				meta = prepare(meta)
+			}
+			b.metas[path] = meta
+		}
+	}
+}
+
+// Drain removes and returns a copy of all metas.
+func (b *MetaBook[M]) Drain() map[string]M {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	metas := maps.Clone(b.metas)
+	b.metas = map[string]M{}
+	return metas
+}
+
+// Carry holds a resident node's quick metas and background scans between two connections' Nodes.
+type Carry[M any, S comparable] struct {
+	mu    sync.Mutex
+	metas map[string]M
+	scans map[string]S
+}
+
+// HandOver drains metas and scans from cache and stores them for the next connection's Node.
+func (c *Carry[M, S]) HandOver(cache *MetaCache[M, S]) {
+	if c == nil || cache == nil {
+		return
+	}
+	metas := cache.Metas().Drain()
+	scans := cache.Scans().Drain()
+	c.mu.Lock()
+	c.metas, c.scans = metas, scans
+	c.mu.Unlock()
+}
+
+// Take removes and returns the carried metas and scans so each carried scan belongs to at most one Node.
+func (c *Carry[M, S]) Take() (map[string]M, map[string]S) {
+	if c == nil {
+		return nil, nil
+	}
+	c.mu.Lock()
+	metas, scans := c.metas, c.scans
+	c.metas, c.scans = nil, nil
+	c.mu.Unlock()
+	return metas, scans
+}
+
+// Adopt installs carried metas and scans into cache without overwriting entries already present in cache.
+// prepareMeta and prepareScan run before merging (without holding the carry lock) when non-nil.
+func (c *Carry[M, S]) Adopt(cache *MetaCache[M, S], prepareMeta func(M) M, prepareScan func(S)) {
+	if c == nil || cache == nil {
+		return
+	}
+	metas, scans := c.Take()
+	if prepareScan != nil {
+		for _, sc := range scans {
+			prepareScan(sc)
+		}
+	}
+	if len(metas) > 0 {
+		cache.Metas().MergeMissing(metas, prepareMeta)
+	}
+	if len(scans) > 0 {
+		cache.Scans().MergeMissing(scans)
+	}
+}
+
 // GoneDirBook remembers the newest pruned transcript mtime for each working directory.
 type GoneDirBook struct {
 	mu   sync.Mutex
