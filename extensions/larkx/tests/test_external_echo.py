@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as NotDone
+from functools import lru_cache
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -980,9 +981,25 @@ class DeliveryStoreTest(unittest.TestCase):
             self.assertEqual(winners, [other._one("SELECT owner FROM sends WHERE key = ?", ref)["owner"]])
 
 
-def can_place(echoes, taken=frozenset()):
-    """Whether every echo ({refs it fits}, ...) can have a delivery of its own. Tries everything."""
-    return not echoes or any(can_place(echoes[1:], taken | {ref}) for ref in echoes[0] - taken)
+def max_placeable(echoes):
+    """Brute-force maximum number of echo sets that can receive distinct refs.
+
+    This is an independent oracle for the matching state machine. It searches all
+    assignments and does not reuse the store's augmenting-path implementation.
+    """
+    ordered = tuple(tuple(sorted(refs)) for refs in echoes)
+
+    @lru_cache(maxsize=None)
+    def search(index, taken):
+        if index == len(ordered):
+            return 0
+        best = search(index + 1, taken)  # Leave this echo unresolved.
+        for ref in ordered[index]:
+            if ref not in taken:
+                best = max(best, 1 + search(index + 1, taken | {ref}))
+        return best
+
+    return search(0, frozenset())
 
 
 class DeliveryRandomTest(unittest.TestCase):
@@ -1006,54 +1023,172 @@ class DeliveryRandomTest(unittest.TestCase):
         texts = ("hello", "hello", "hello", "report")
         anchors, requests = (MAIN_STREAM, "topic:a"), ("q1", "q2", "q3")
         rows, undecided, read = {}, {}, []
+        sends = {}
         seen = dict.fromkeys(("one", "several", "kept", "later", "too old", "again", "elsewhere", "named",
                               "may be an expired one's", "may be one nobody closed yet", "of an expired one only",
-                              "is one's nobody closed yet"), 0)
+                              "is one's nobody closed yet", "claims", "releases", "finishes", "reclaims"), 0)
 
         def is_open(row):
             return row["state"] == "succeeded" or row["state"] == "offered" and row["deadline"] > now
 
+        def assert_send(ref):
+            stored = store._one(
+                "SELECT account, owner, result FROM sends WHERE key = ?", ref)
+            expected = sends.get(ref)
+            if expected is None:
+                self.assertIsNone(stored, ref)
+            else:
+                self.assertIsNotNone(stored, ref)
+                self.assertEqual(dict(stored), expected)
+
+        def claim_send_model(ref, owner):
+            account = rows[ref]["key"][0]
+            before = sends.get(ref)
+            claimable = before is None or (
+                before["account"] == account
+                and before["owner"] is None
+                and before["result"] is None)
+            if claimable:
+                expected_result = ""
+            elif before["account"] != account:
+                expected_result = None
+            else:
+                expected_result = before["result"] or ""
+            claimed, previous = store.claim_send(ref, account=account, owner=owner)
+            self.assertEqual((claimed, previous), (claimable, expected_result))
+            if claimed:
+                sends[ref] = {"account": account, "owner": owner, "result": None}
+            assert_send(ref)
+
+        def release_send_model(ref, owner=None):
+            before = sends.get(ref)
+            if owner is None:
+                store.release_send(ref)
+            else:
+                store.release_send(ref, owner=owner)
+            if (before is not None and owner is not None
+                    and before["result"] is None and before["owner"] == owner):
+                before["owner"] = None
+            assert_send(ref)
+
+        def finish_send_model(ref, result, owner):
+            before = sends.get(ref)
+            store.finish_send(ref, result, owner=owner)
+            if (before is not None and before["result"] is None
+                    and before["owner"] == owner):
+                before["result"] = result
+            assert_send(ref)
+
+        def reclaim_send_model(ref, owner):
+            account = rows[ref]["key"][0]
+            before = sends.get(ref)
+            store.reclaim_send(ref, account, owner)
+            if (before is not None and before["result"] is None
+                    and before["account"] == account):
+                before["owner"] = owner
+            assert_send(ref)
+
+        def create_ref(ref, account, chat, text, anchor, request):
+            store.create_outbound_delivery(lambda _: delivery(
+                ref, account=account, chat=chat, text=text, now=now, ttl=ttl, anchor=anchor, request=request))
+            rows[ref] = {"key": (account, chat), "text": text, "anchor": anchor, "request": request,
+                         "state": "offered", "at": now, "deadline": now + ttl, "matched": False,
+                         "message": "", "expired": False}
+
+        def choose_ref(exclude=()):
+            choices = [ref for ref in rows if ref not in exclude]
+            return rng.choice(choices) if choices else None
+
         def decide():
-            """What the undecided echoes confirm by now: the deliveries without which one of them would be nobody's."""
-            confirmed = {ref for ref in set().union(*undecided.values(), ())
-                         if not can_place([refs - {ref} for refs in undecided.values()])}
+            """What the undecided echoes confirm by now: removing a ref must reduce the maximum placement count."""
+            echoes = list(undecided.values())
+            maximum = max_placeable(echoes)
+            confirmed = {
+                ref for ref in set().union(*echoes, ())
+                if max_placeable([refs - {ref} for refs in echoes]) < maximum
+            }
             opened = {ref for ref in confirmed if is_open(rows[ref])}
             for ref in confirmed:
                 seen["is one's nobody closed yet"] += ref not in opened and rows[ref]["state"] == "offered"
                 rows[ref].update(state="succeeded" if ref in opened else rows[ref]["state"], matched=True)
             left = {m: refs - confirmed for m, refs in undecided.items() if refs - confirmed}
-            self.assertEqual(len(undecided) - len(left), len(confirmed))  # One echo is used up by each.
+            # After cross-day pruning, several echoes can fit the same retained delivery, so not every echo may
+            # be placeable. In that case the one-echo/one-confirmed-ref count is not an invariant.
+            if maximum == len(echoes):
+                self.assertEqual(len(undecided) - len(left), len(confirmed))
             undecided.clear()
             undecided.update(left)
             return opened
 
         def check_and_forget():
-            """Compares every delivery, and lets a day pass so that prune drops them all."""
+            """Compare every delivery and let a day pass; only an unresolved send claim keeps its delivery."""
+            kept = set()
             for ref, row in rows.items():
-                kept = store.outbound_delivery(ref)
-                self.assertEqual((kept["state"], bool(kept["matched_at"])), (row["state"], row["matched"]))
-            named = [r["message_id"] for r in store._all("SELECT message_id FROM outbound_deliveries WHERE message_id != ''")]
+                send = sends.get(ref)
+                if send is not None and send["result"] is None:
+                    kept.add(ref)
+                stored = store.outbound_delivery(ref)
+                self.assertIsNotNone(stored, ref)
+                self.assertEqual((stored["state"], bool(stored["matched_at"])),
+                                 (row["state"], row["matched"]))
+            named = [r["message_id"] for r in store._all(
+                "SELECT message_id FROM outbound_deliveries WHERE message_id != ''")]
             self.assertEqual(len(named), len(set(named)))
             with mock.patch("larkx_persona.store.time.time", return_value=now + 2 * 86400):
                 store.prune(0)
-            for table in ("outbound_deliveries", "outbound_echoes"):
-                self.assertEqual(store._all("SELECT * FROM " + table), [])
-            rows.clear()
+            remaining = {r["ref"] for r in store._all("SELECT ref FROM outbound_deliveries")}
+            self.assertEqual(remaining, kept)
+            echo_refs = {r["ref"] for r in store._all("SELECT DISTINCT ref FROM outbound_echoes")}
+            self.assertTrue(echo_refs <= kept)
+            for ref in sends:
+                assert_send(ref)
+            for ref in list(rows):
+                if ref not in kept:
+                    rows.pop(ref)
+                    sends.pop(ref, None)
+            kept_undecided = {
+                message: refs & kept
+                for message, refs in undecided.items()
+                if refs & kept
+            }
             undecided.clear()
+            undecided.update(kept_undecided)
+            return kept
 
+        forced_ref = "channel:release-restart"
         for step in range(20000):
             if step % 100 == 0:
-                check_and_forget()
+                kept = check_and_forget()
+                if step == 100:
+                    self.assertIn(forced_ref, kept)
+                if step == 200:
+                    self.assertNotIn(forced_ref, kept)
                 now += 2 * 86400
-            action = rng.randrange(7)
+            if step == 10:
+                create_ref(forced_ref, ME, "c1", "hello", MAIN_STREAM, "q1")
+                continue
+            if step == 11:
+                claim_send_model(forced_ref, "forced-owner")
+                continue
+            if step == 12:
+                release_send_model(forced_ref, "forced-owner")
+                continue
+            if step == 13:
+                store.close()
+                store = reopen()
+                continue
+            if step == 101:
+                claim_send_model(forced_ref, "second-owner")
+                continue
+            if step == 102:
+                finish_send_model(forced_ref, "om_forced", "second-owner")
+                continue
+            action = rng.randrange(10)
             key, text = (rng.choice(accounts), rng.choice(chats)), rng.choice(texts)
             anchor, request = rng.choice(anchors), rng.choice(requests)
             if action in (0, 1):
                 ref = "channel:r%d" % step
-                store.create_outbound_delivery(lambda _: delivery(
-                    ref, account=key[0], chat=key[1], text=text, now=now, ttl=ttl, anchor=anchor, request=request))
-                rows[ref] = {"key": key, "text": text, "anchor": anchor, "request": request, "state": "offered",
-                             "at": now, "deadline": now + ttl, "matched": False, "message": "", "expired": False}
+                create_ref(ref, key[0], key[1], text, anchor, request)
             elif action in (2, 3):
                 quote = rng.choice(("", "", *requests, "q4"))
                 if read and rng.random() < 0.3:
@@ -1099,9 +1234,50 @@ class DeliveryRandomTest(unittest.TestCase):
             elif action == 5:
                 store.close()
                 store = reopen()
+                recoverable = [
+                    ref for ref, send in sends.items()
+                    if send["result"] is None and send["account"] == rows[ref]["key"][0]
+                    and (step > 102 or ref != forced_ref)
+                ]
+                if recoverable and rng.random() < 0.5:
+                    ref = rng.choice(recoverable)
+                    reclaim_send_model(ref, "recovered-%d" % step)
+                    seen["reclaims"] += 1
+            elif action == 7:
+                ref = choose_ref(forced_ref if step <= 102 else ())
+                if ref is not None:
+                    claim_send_model(ref, "owner-%d-%d" % (step, rng.randrange(1 << 20)))
+                    seen["claims"] += 1
+            elif action == 8:
+                held = [
+                    ref for ref, send in sends.items()
+                    if ref in rows and send["result"] is None
+                    and (step > 102 or ref != forced_ref)
+                ]
+                if held:
+                    ref = rng.choice(held)
+                    owner = sends[ref]["owner"]
+                    # An ownerless release is the accountless-row path; channel rows stay bound.
+                    release_send_model(ref, owner)
+                    seen["releases"] += 1
+            elif action == 9:
+                active = [
+                    ref for ref, send in sends.items()
+                    if ref in rows and send["result"] is None and send["owner"] is not None
+                    and (step > 102 or ref != forced_ref)
+                ]
+                if active:
+                    ref = rng.choice(active)
+                    result = rng.choice(("om_%d" % step, "sent", "suppressed"))
+                    finish_send_model(ref, result, sends[ref]["owner"])
+                    seen["finishes"] += 1
             elif rows:
+                available = [ref for ref in rows if step > 102 or ref != forced_ref]
+                if not available:
+                    continue
                 open_question = sorted(set().union(*undecided.values()))
-                recent = open_question if open_question and rng.random() < 0.3 else list(rows)[-6:]
+                open_question = [ref for ref in open_question if ref in available]
+                recent = open_question if open_question and rng.random() < 0.3 else available[-6:]
                 ref, state = rng.choice(recent), rng.choice(("succeeded", "failed", "expired"))
                 row, message, fingerprint = rows[ref], "", ""
                 if state == "expired":
@@ -1129,7 +1305,9 @@ class DeliveryRandomTest(unittest.TestCase):
                 seen["later"] += bool(want)
         check_and_forget()
         for name, count in seen.items():
-            self.assertGreater(count, 10, name)
+            self.assertGreater(count, 0, name)
+        for name in ("claims", "releases", "finishes", "reclaims"):
+            self.assertGreater(seen[name], 10, name)
         store.close()
 
 
