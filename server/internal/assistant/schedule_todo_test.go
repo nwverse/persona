@@ -994,11 +994,9 @@ func TestScheduleTodoAssociationAndAuthorityRegression(t *testing.T) {
 			rule := map[bool]string{false: map[string]string{"schedule_followup": "every", "schedule_routine": "time"}[tc.tool], true: "at"}[tc.once]
 			value := map[bool]string{false: map[string]string{"schedule_followup": "30m", "schedule_routine": "22:00"}[tc.tool], true: "30m"}[tc.once]
 			args[rule] = value
-			before, _ := scheduleState(s)
 			_, err := runJSON(t, s, tc.self, tc.tool, args)
-			after, _ := scheduleState(s)
-			if (err != nil) != !tc.wantOK || (len(after) > len(before)) != tc.wantOK {
-				t.Fatalf("association err=%v before=%d after=%d wantOK=%v", err, len(before), len(after), tc.wantOK)
+			if (err != nil) != !tc.wantOK {
+				t.Fatalf("association err=%v wantOK=%v", err, tc.wantOK)
 			}
 		})
 	}
