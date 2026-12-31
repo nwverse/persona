@@ -206,3 +206,86 @@ func TestWildcardColdLookup(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationSavedIDs(t *testing.T) {
+	var cfg config
+	if err := json.Unmarshal([]byte(`{"conversation_ids":["keep","blocked"],"allowed_projects":["*"],"excluded_projects":["other"]}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(cfg.ConversationIDs, []string{"keep", "blocked"}) {
+		t.Error("lost saved ID restriction")
+	}
+	h := conversationFixture{rows: []wire.AssistantConversation{
+		{ID: "keep", Origin: "user", Project: "atlas"}, {ID: "skip", Origin: "user", Project: "atlas"},
+		{ID: "blocked", Origin: "user", Project: "other"}, {ID: "main", Origin: "user", Main: true},
+	}}
+	in := conversationInput{Projects: cfg.Projects, Excluded: cfg.Excluded, IDs: cfg.ConversationIDs}
+	c := conversations{input: in, run: func(_ context.Context, v conversationInput) ([]labeledEntry, error) {
+		if len(v.Rows) != 1 || v.Rows[0].ID != "keep" {
+			t.Error("ID and project grants did not intersect")
+		}
+		return nil, nil
+	}}
+	if err := c.sync(t.Context(), h); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type reconcileHub struct {
+	conversationFixture
+	reads int
+}
+
+func (h *reconcileHub) AssistantMessages(ctx context.Context, p wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error) {
+	h.reads++
+	return h.conversationFixture.AssistantMessages(ctx, p)
+}
+
+func TestConversationReconcileDocuments(t *testing.T) {
+	for _, scenario := range []string{"rewind", "settings", "move", "ids"} {
+		t.Run(scenario, func(t *testing.T) {
+			in := wildcardInput(t)
+			in.Root = t.TempDir()
+			in.Bank = "example"
+			h := &reconcileHub{conversationFixture: conversationFixture{rows: []wire.AssistantConversation{{ID: "old", Origin: "user", Project: "atlas"}}}}
+			saveProject(t, in.Root, "old", "atlas")
+			switch scenario {
+			case "settings":
+				in.Excluded = []string{"atlas"}
+			case "move":
+				h.rows[0].Project = "blocked"
+			case "ids":
+				in.IDs = []string{"other"}
+			case "rewind":
+				h.messages = []wire.AssistantMessage{{Role: "assistant", SenderKind: "agent"}, {Role: "assistant", SenderKind: "agent"}}
+			}
+			removed := make(chan bool, 1)
+			s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "DELETE" || filepath.Base(r.URL.Path) != "conversation:old" {
+					t.Error("unexpected request")
+				}
+				select {
+				case removed <- true:
+				default:
+					t.Error("duplicate deletion")
+				}
+				w.WriteHeader(204)
+			}))
+			defer s.Close()
+			in.Endpoint = s.URL
+			c := conversations{input: in, run: nodeRunner(projectScript(t))}
+			if err := c.sync(t.Context(), h); err != nil {
+				t.Fatal(err)
+			}
+			if scenario != "rewind" && h.reads != 0 {
+				t.Error("read denied messages")
+			}
+			if scenario == "rewind" && h.reads != 2 {
+				t.Error("did not read both pages")
+			}
+			if _, err := os.Stat(filepath.Join(in.Root, "old")); !os.IsNotExist(err) || len(removed) != 1 {
+				t.Error("stale document after sync")
+			}
+		})
+	}
+}

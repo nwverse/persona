@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { text } from 'node:stream/consumers'
 const { endpoint, bank, root, rows, query, worker, ...access } = JSON.parse(await text(process.stdin))
 const scope = access.leader ? [access.leader] : worker
+const excluded = id => access.forget?.includes(id) || (access.ids?.length && !access.ids.includes(id))
 const denied = project => access.excluded_projects?.includes(project) || !(access.projects?.includes('*') || access.projects?.includes(project))
 const hook = fileURLToPath(import.meta.resolve('@vectorize-io/hindsight-coding-agents/dist/claude-stop-hook.js'))
 const valid = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,110}$/.test(id)
@@ -17,7 +18,7 @@ async function remove(id) {
   await rm(join(root, id), { recursive: true, force: true })
 }
 async function retain({ id, project, messages }) {
-  if (!messages?.some(m => m.role === 'user')) return access.projects?.includes('*') ? undefined : remove(id)
+  if (!messages?.some(m => m.role === 'user')) return remove(id)
   const turns = messages.map(m => m.via === 'voice' && !m.spoken?.length ? {...m, role: 'assistant'} : m)
   const cwd = join(root, id), transcript_path = join(cwd, 'turns.jsonl')
   const config = join(cwd, 'config.json'), diag = join(cwd, 'stop.jsonl')
@@ -46,10 +47,10 @@ if (!query) {
     try { project = JSON.parse(await readFile(join(root,id,'config.json'))).retainMetadata.project }
     catch (err) {
       if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err
-      if (!access.forget?.includes(id)) continue
+      if (!excluded(id)) continue
     }
     const current = rows?.find(r => r.id === id)
-    if (access.forget?.includes(id) || (project && denied(project)) || (current && current.project !== project && !access.projects?.includes('*'))) await remove(id)
+    if (excluded(id) || (project && denied(project)) || (current && current.project !== project && !access.projects?.includes('*'))) await remove(id)
   }
   for (const row of rows ?? []) if (valid(row.id)) await retain(row)
 } else {
@@ -72,7 +73,7 @@ if (!query) {
     let at
     for (const source of sources) {
       const id = source?.metadata?.conversation
-      if (!id || !valid(id) || access.forget?.includes(id) || source.document_id !== 'conversation:' + id ||
+      if (!id || !valid(id) || excluded(id) || source.document_id !== 'conversation:' + id ||
           source.metadata.project !== project) break
       const chunk = result.chunks?.[source.chunk_id]
       const time = chunk?.text.split('\n').find(l => l.startsWith('{"role":"') && !l.startsWith('{"role":"system"') && l.endsWith('}'))

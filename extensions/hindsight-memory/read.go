@@ -738,7 +738,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		entries[i].Rank = 1000 - i
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.Forget, cfg.RecallMinScore})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Project, env.Visibility, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries, labels, env.CallerScene, cfg.ConversationEnabled, cfg.ConversationBank, cfg.Projects, cfg.Excluded, cfg.ConversationIDs, cfg.Forget, cfg.RecallMinScore})
 	if p.AllSharedProjects {
 		fingerprint = digest([]any{fingerprint, "all_shared_projects"})
 	}

@@ -7,6 +7,7 @@
     "conversation_bank": {"title": "会話専用バンク名"},
     "allowed_projects": {"title": "許可するプロジェクト（* ですべて）"},
     "excluded_projects": {"title": "除外するプロジェクト"},
+    "conversation_ids": {"title": "同期する会話 ID（空欄ですべての対象会話）"},
     "forget_conversations": {"title": "削除して除外する会話"},
     "endpoint": {"title": "Hindsight サービス URL", "description": "HTTPS のサービスオリジン、または数値のループバック HTTP アドレス。"},
     "enabled": {"title": "Hindsight によるメモリ処理を許可", "description": "一致するスコープのクエリを設定したサービスに送信します。このインストールに許可されたサービスとデータセットを使用してください。"},
