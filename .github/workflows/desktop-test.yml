@@ -57,34 +57,16 @@ jobs:
         with:
           path: web/node_modules
           key: web-node-modules-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('web/.nvmrc', 'web/package-lock.json') }}
-      - name: Desktop checks and web client bundle
+      - name: Desktop checks
+        run: scripts/ci/desktop.sh
+      # The acceptance smoke loads the built web client the way the hub serves it. It is built once here (its sign-in
+      # module needs Go) and handed to the macOS and Windows jobs, which need neither Go nor the web's dependencies.
+      # Kept sequential after Desktop checks so timing-sensitive process-group tests in desktop/scripts/link-real-common.test.mjs
+      # never contend for CPU with Vite's production build.
+      - name: Build the web client for the desktop smoke
         env:
           CI_WEB_NODE_MODULES_READY: ${{ steps.web-node-modules.outputs.cache-hit == 'true' && '1' || '0' }}
-        # Desktop checks (desktop/) and the web client bundle (web/ + server/cmd/password-wasm) touch disjoint
-        # directories and are both required before the acceptance smoke and artifact upload. Running them side by side
-        # keeps both verdicts and deterministic grouped logs while cutting wall-clock time to max(desktop, web-bundle).
-        run: |
-          desktop_log="$(mktemp "${RUNNER_TEMP:-/tmp}/persona-desktop-checks.XXXXXX")"
-          web_log="$(mktemp "${RUNNER_TEMP:-/tmp}/persona-desktop-web.XXXXXX")"
-          trap 'rm -f "$desktop_log" "$web_log"' EXIT
-          (
-            set -euo pipefail
-            scripts/ci/desktop.sh
-          ) > "$desktop_log" 2>&1 &
-          desktop_pid=$!
-          (
-            set -euo pipefail
-            scripts/ci/desktop-web.sh
-          ) > "$web_log" 2>&1 &
-          web_pid=$!
-          desktop_rc=0
-          wait "$desktop_pid" || desktop_rc=$?
-          web_rc=0
-          wait "$web_pid" || web_rc=$?
-          cat "$desktop_log"
-          cat "$web_log"
-          if [ "$desktop_rc" -ne 0 ]; then exit "$desktop_rc"; fi
-          exit "$web_rc"
+        run: scripts/ci/desktop-web.sh
       - uses: actions/upload-artifact@v4
         if: ${{ !inputs.linux_only }}
         with:

@@ -346,7 +346,7 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertNotIn('test', build_calls)
             self.assertNotIn('run test:core-only', build_calls)
 
-    def test_desktop_linux_reuses_shared_caches_and_parallelizes_checks_and_web_bundle(self):
+    def test_desktop_linux_reuses_shared_caches_for_web_bundle(self):
         desktop_wf = workflow('desktop-test.yml')
         linux_steps = desktop_wf['jobs']['linux']['steps']
         node_step = next(s for s in linux_steps if str(s.get('uses', '')).startswith('actions/setup-node@'))
@@ -357,10 +357,11 @@ class ConcurrencyTests(unittest.TestCase):
         restore_keys = [s['with']['key'] for s in linux_steps if s.get('uses') == 'actions/cache/restore@v4']
         self.assertTrue(any('server-go-mod-v2-' in k for k in restore_keys), restore_keys)
         self.assertTrue(any('web-node-modules-v1-' in k for k in restore_keys), restore_keys)
-        combined = next(s for s in linux_steps if s.get('name') == 'Desktop checks and web client bundle')
-        self.assertIn('scripts/ci/desktop.sh', combined['run'])
-        self.assertIn('scripts/ci/desktop-web.sh', combined['run'])
-        self.assertIn('CI_WEB_NODE_MODULES_READY', combined['env'])
+        desktop_step = next(s for s in linux_steps if s.get('name') == 'Desktop checks')
+        self.assertEqual(desktop_step['run'], 'scripts/ci/desktop.sh')
+        web_step = next(s for s in linux_steps if s.get('name') == 'Build the web client for the desktop smoke')
+        self.assertEqual(web_step['run'], 'scripts/ci/desktop-web.sh')
+        self.assertIn('CI_WEB_NODE_MODULES_READY', web_step['env'])
         upload_dist = next(
             s for s in linux_steps
             if str(s.get('uses', '')).startswith('actions/upload-artifact@')
