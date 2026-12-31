@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -76,7 +77,7 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 func TestOwnerRecallCurrentWordsAndOrder(t *testing.T) {
 	h := newHost(t)
 	ctx := WithMemoryPersonal(t.Context(), true)
-	for _, q := range []string{"好的", "进展呢", "有结果吗？", "那这个呢", "登录 cookie 和密码怎么改？", "上周 token 消耗如何？", "token usage", "Read-only monitoring errors=0, no automatic rollback", "a < b"} { // i18n-ignore: user query fixtures
+	for _, q := range []string{"好的", "进展呢", "有结果吗？", "那这个呢", "登录 cookie 和密码怎么改？", "上周 token 消耗如何？", "token usage", "show the access token", strings.Repeat("orchard ", 257) + "status", "Read-only monitoring errors=0, no automatic rollback", "a < b"} { // i18n-ignore: user query fixtures
 		t.Run(q, func(t *testing.T) {
 			calls := 0
 			c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, personal bool) []wire.MemoryEntriesResult {
@@ -187,5 +188,14 @@ func TestOwnerRecallArchiveExclusion(t *testing.T) {
 	rows := c.MainFacts(WithMemoryPersonal(t.Context(), true), "hello", nil)
 	if len(rows) != 1 || rows[0].Assistant("").Text != "Visible" {
 		t.Fatal("archive exclusion ignored")
+	}
+}
+
+func TestWorkerCannotUseOwnerCredentialQuery(t *testing.T) {
+	r := &queryRecordingReader{}
+	c := NewWithSync(newHost(t), r)
+	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "" }, t.Logf)
+	if rows, _, _ := search(t.Context(), "show the access token"); len(rows) != 0 || len(r.queries) != 0 {
+		t.Fatal("worker credential query reached the provider")
 	}
 }

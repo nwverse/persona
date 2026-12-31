@@ -210,16 +210,16 @@ sharing a deduplication set across the conversation. A failed optional read leav
 | Direction and space supervisors, rulebooks | 12,288 bytes per book, hard rules may exceed it | Unchanged |
 | Standard owner conversations, standing entries | Configured cache budget up to 4,096 bytes | Legacy cache |
 | Related entries and contact styles | Main 1,536 bytes, space 2,560 bytes, two contact styles | Legacy matching |
-| Owner main and eligible direction conversations, automatic facts | No count or byte limit on engine results: the extension sets its token limit and minimum score, and the host only bounds the complete reply (128 KiB per answer, 256 KiB in all). 2 seconds total including up to 525 ms for local search. The engine decides relevance and order; the host only applies safety, visibility and project checks. Working rules and exact numbers follow the engine's results. Other local text, at most three entries, is used only when the engine fails or times out | No primary call |
+| Owner main and eligible direction conversations, automatic facts | No count or byte limit on engine results: the extension sets its token limit and minimum score, and the host only bounds the complete reply (128 KiB per answer, 256 KiB in all). 2.7 seconds total. The engine determines relevance and order. Only a failed or timed-out read triggers local search for up to three entries, with at most 525 ms subject to the remaining budget | No primary call |
 | Direction, project cache and knowledge | 1,536 bytes, five decisions and three pitfalls | Legacy cache and knowledge |
 | Direction, owner decisions | 12 decisions within 1,536 bytes | Unchanged |
 | Topic and space anchors | 1,024 and 600 bytes respectively | Unchanged |
-| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 2 seconds | No primary call |
+| Planned dispatch, shared facts | Three whole entries within 1,536 rendered bytes, 2.7 seconds | No primary call |
 | Planned dispatch and direct starts, local entries | 1,536 bytes for facts plus standing budget | Legacy assembly |
 | Dispatch, project background, decisions and work notes | Project and decision limits, 8 KiB default for notes | Unchanged |
 | Inbox, general entries | 1,024 bytes | Legacy cache |
-| Explicit knowledge search | 6,144 JSON bytes in 1.5 seconds, two direct results and one inference per source | Lexical search |
-| Worker search and background | Five results in 2 KiB, 1.5 seconds (3 seconds across shared projects), 20 attempts per task, background up to 8 KiB | Rules and enabled background |
+| Explicit knowledge search | 6,144 JSON bytes in 2.7 seconds, two direct results and one inference per source | Lexical search |
+| Worker search and background | Five results in 2 KiB, 2.7 seconds (3 seconds across shared projects), 20 attempts per task, background up to 8 KiB | Rules and enabled background |
 | Explicit decision recall | 3,072 bytes | Legacy recall |
 | Runtime instructions and local memory index | Local index follows the owner setting independently of the writer | Original instructions |
 
@@ -233,8 +233,11 @@ Guest reads never fall back to the owner's main space. A single bound knowledge 
 Without a primary, enabled memory extensions supply the usual standing, Inbox, dispatch and recall entries.
 Selecting a primary disables legacy reads, including optional recall and tension briefs. Only scoped engines
 can answer queries. If they fail, local rules and lexical search remain available. Revocation invalidates cached entries.
-Dispatch checks eligibility before and after the provider responds. Only automatic main facts skip
-conversational filler and queries over 2,048 bytes. All configured reads reject credential requests and private query text.
+Dispatch checks eligibility before and after the provider responds. Automatic owner recall accepts short
+conversational turns and questions longer than 2,048 bytes. Credential terms alone do not block these
+questions. The host masks recognized secret values before screening and sending the query to the engine.
+Private text and sensitive entries remain subject to visibility checks. Guests, shared conversations and
+delegated Agents cannot use this owner path. Worker searches keep their own credential checks.
 
 ## Why files
 
