@@ -5,8 +5,10 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -93,9 +95,8 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 		t.Fatal(err)
 	}
 	var page struct{ Items []proto.Item }
-	b, _ := json.Marshal(out)
-	if err := json.Unmarshal(b, &page); err != nil {
-		t.Fatal(err)
+	if b, _ := json.Marshal(out); json.Unmarshal(b, &page) != nil {
+		t.Fatal("unmarshal items")
 	}
 	var texts []string
 	for _, it := range page.Items {
@@ -108,15 +109,16 @@ func TestCodexPanesAreFoundByTheThreadInTheirTitle(t *testing.T) {
 	}
 	// Post-startup non-Herdr pane refuses older rollout after mtime bump, then claims fresh rollout.
 	bump, nonHerdr, fresh, codexDir := time.Now().Add(2*time.Second), pane("orca:t9:p1", "", proto.StatusIdle), "0a000000-0000-4000-8000-000000000006", filepath.Join(home, ".codex")
-	_ = os.Chtimes(rolloutPath(codexDir, otherNew), bump, bump)
-	if n.setAgents([]host.Agent{resumed, nonHerdr}); n.panes.View().Session("orca:t9:p1") != "" {
-		t.Fatalf("non-Herdr pane claimed older rollout after mtime bump: %s", n.panes.View().Session("orca:t9:p1"))
+	if err := os.Chtimes(rolloutPath(codexDir, otherNew), bump, bump); err != nil {
+		t.Fatal(err)
 	}
-	freshPath := filepath.Join(codexDir, "sessions", bump.Format("2006"), bump.Format("01"), bump.Format("02"), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl")
-	_ = os.MkdirAll(filepath.Dir(freshPath), 0o755)
-	_ = os.WriteFile(freshPath, []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644)
-	expireRollouts(codexDir, false)
-	if n.setAgents([]host.Agent{resumed, nonHerdr}); n.panes.View().AgentsSnapshot()[fresh].PaneID != "orca:t9:p1" {
-		t.Fatalf("non-Herdr pane did not claim fresh rollout: %q", n.panes.View().AgentsSnapshot()[fresh].PaneID)
+	if n.setAgents([]host.Agent{resumed, nonHerdr}); slices.ContainsFunc(slices.Collect(maps.Values(n.panes.View().AgentsSnapshot())), func(a host.Agent) bool { return a.PaneID == "orca:t9:p1" }) || slices.ContainsFunc(n.sessionList(context.Background(), false), func(s proto.Session) bool { return s.PaneID == "orca:t9:p1" }) {
+		t.Fatal("non-Herdr pane claimed older rollout after mtime bump")
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(rolloutPath(codexDir, newThread)), "rollout-"+bump.Format("2006-01-02T15-04-05")+"-"+fresh+".jsonl"), []byte(`{"timestamp":"`+bump.UTC().Format(time.RFC3339)+`","type":"session_meta","payload":{"id":"`+fresh+`","cwd":"`+cwd+`"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if func() { expireRollouts(codexDir, false); n.setAgents([]host.Agent{resumed, nonHerdr}) }(); n.panes.View().AgentsSnapshot()[fresh].PaneID != "orca:t9:p1" {
+		t.Fatal("non-Herdr pane did not claim fresh rollout")
 	}
 }

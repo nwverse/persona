@@ -131,7 +131,13 @@ func TestExitBookGraceFlapReleaseTransientAndUnload(t *testing.T) {
 		t.Fatalf("transient phone turn overlapping release did not re-arm release once idle: %v", due)
 	}
 
-	// Once confirmed unloaded on a ready server, tracking is cleaned up,
+	// NoteUnloadedFenced must compare expectedEpoch strictly (0 is NOT a wildcard).
+	b.NoteUnloadedFenced(id, "srv1", 0)
+	if !b.IsExited(id) || !b.Tracked(id) {
+		t.Fatal("NoteUnloadedFenced treated expectedEpoch=0 as a wildcard and deleted exited entry")
+	}
+
+	// Once confirmed unloaded on a ready server with matching epoch, tracking is cleaned up,
 	// AND tombstones keep rejecting the pre-exit JoinFence even if the thread reappears.
 	b.NoteUnloadedFenced(id, "srv1", b.Epoch(id))
 	if b.IsExited(id) || b.Tracked(id) {
@@ -147,12 +153,18 @@ func TestExitBookGraceFlapReleaseTransientAndUnload(t *testing.T) {
 }
 
 func TestLoadedListValidationAndReadinessGuards(t *testing.T) {
-	// Missing data field in thread/loaded/list must return an error, never empty list.
-	_, err := codexdaemon.ListLoadedThreads(context.Background(), func(_ context.Context, _ string, _, reply any) error {
-		return json.Unmarshal([]byte(`{}`), reply)
-	})
-	if err == nil {
-		t.Fatal("ListLoadedThreads accepted response missing data field")
+	// Missing data field and explicit null data in thread/loaded/list must return an error.
+	for _, payload := range []string{`{}`, `{"data":null}`, `{"data":"bad"}`} {
+		if _, err := codexdaemon.ListLoadedThreads(context.Background(), func(_ context.Context, _ string, _, reply any) error {
+			return json.Unmarshal([]byte(payload), reply)
+		}); err == nil {
+			t.Fatalf("ListLoadedThreads accepted invalid payload %s", payload)
+		}
+	}
+	if ids, err := codexdaemon.ListLoadedThreads(context.Background(), func(_ context.Context, _ string, _, reply any) error {
+		return json.Unmarshal([]byte(`{"data":[]}`), reply)
+	}); err != nil || len(ids) != 0 {
+		t.Fatalf("ListLoadedThreads rejected valid empty array: ids=%v err=%v", ids, err)
 	}
 
 	// Empty serverHomes with unknown serverID must NOT vacuously report ready.

@@ -767,6 +767,29 @@ func TestCodexQuickRestartInSameHerdrCorePaneDoesNotInheritClosedThread(t *testi
 		}
 		return false
 	})
+	// Drive subsequent scans and wait ticks while the terminal title STILL carries the old thread name:
+	// the persisted process-generation excludedID and manual wait Excluded() MUST prevent scan #2+ or
+	// wait promotion from ever reclaiming oldID.
+	recheckTimer := time.NewTimer(250 * time.Millisecond)
+	defer recheckTimer.Stop()
+	<-recheckTimer.C
+	for range 2 {
+		if err := n.hub.Call(n.ctx, "sessions.list", map[string]any{}, &listRes); err != nil {
+			t.Fatal(err)
+		}
+		foundWait := false
+		for _, row := range listRes.Sessions {
+			if row.SessionID == oldID && (row.PaneID == corePane || row.Status != proto.StatusOffline || row.SpaceID != "") {
+				t.Fatalf("subsequent scan after quick restart reclaimed or placed old session: %+v", row)
+			}
+			if row.PaneID == corePane && row.AwaitingFirstMessage && row.SessionID != oldID {
+				foundWait = true
+			}
+		}
+		if !foundWait {
+			t.Fatalf("subsequent scan after quick restart lost fresh waiting row on %s", corePane)
+		}
+	}
 	if !sawPostRestartFrame.Load() {
 		t.Fatal("expected at least one post-restart sessions.changed frame")
 	}
@@ -1009,6 +1032,84 @@ func TestCodexExitReleasePhonePlanSurvivesTurnCompletedAndReleasesOnSettle(t *te
 	settleOnce.Do(func() { close(settlePlan) })
 	n.until("thread unsubscribes once phone plan settles", func() bool {
 		return srv.unsubCount(tid) >= 2
+	})
+}
+
+func TestCodexExitReleaseExitedParentSubagentRejectsExplicitAttachAndSend(t *testing.T) {
+	const (
+		rootID  = "01900000-0000-7000-8000-000000000031"
+		childID = "01900000-0000-7000-8000-000000000032"
+	)
+	n := startNode(t, nil)
+	workDir := filepath.Join(t.TempDir(), "subagent-work")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRolloutFixture(t, n.codexHome, rootID, workDir, time.Now().Add(-time.Minute))
+	writeRolloutFixture(t, n.codexHome, childID, workDir, time.Now().Add(-time.Minute))
+
+	h := listenMultiHerdr(n)
+	workspaces := []map[string]any{{"workspace_id": "w1", "label": "Sub", "number": 1, "cwd": workDir}}
+	tabs := []map[string]any{
+		{"tab_id": "w1:t1", "workspace_id": "w1", "label": "root", "number": 1},
+		{"tab_id": "w1:t2", "workspace_id": "w1", "label": "child", "number": 2},
+	}
+	rootAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p1", "tab_id": "w1:t1",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": rootID},
+	}
+	childAgent := map[string]any{
+		"agent": "codex", "agent_status": proto.StatusIdle, "pane_id": "w1:p2", "tab_id": "w1:t2",
+		"workspace_id": "w1", "cwd": workDir, "agent_session": map[string]any{"kind": "id", "value": childID},
+	}
+	h.setSnapshot(workspaces, tabs, []map[string]any{rootAgent, childAgent}, []map[string]any{rootAgent, childAgent})
+
+	srv := startMultiAppServer(n,
+		&multiCodexThread{id: rootID, name: "parent root", cwd: workDir},
+		&multiCodexThread{id: childID, name: "delegated child", cwd: workDir, parent: rootID},
+	)
+	n.node.CodexExits().SetTiming(200*time.Millisecond, 500*time.Millisecond, 150*time.Millisecond, time.Second)
+	configureWithJoined(n, map[string]string{rootID: "daemon"}, srv.as("daemon"))
+
+	n.untilRow("root live on w1:p1", rootID, func(row proto.Session) bool {
+		return row.PaneID == "w1:p1" && row.CodexRoute == "app_server"
+	})
+	n.untilRow("child live on w1:p2", childID, func(row proto.Session) bool {
+		return row.PaneID == "w1:p2" && row.CodexRoute == "app_server"
+	})
+
+	// Exit both panes and wait for exit grace + unsubscribe.
+	h.setSnapshot(workspaces, tabs, []map[string]any{
+		{"pane_id": "w1:p1", "tab_id": "w1:t1", "workspace_id": "w1", "cwd": workDir},
+		{"pane_id": "w1:p2", "tab_id": "w1:t2", "workspace_id": "w1", "cwd": workDir},
+	}, nil)
+	n.until("both root and child exited and unsubscribed", func() bool {
+		return n.node.CodexExits().IsExited(rootID) && n.node.CodexExits().IsExited(childID) &&
+			srv.unsubCount(rootID) >= 1 && srv.unsubCount(childID) >= 1
+	})
+
+	// Explicit session.attach and session.send on an exited parent-owned subagent MUST STILL be refused,
+	// even though IsExited downgraded remember to false.
+	var attachOut any
+	if err := n.hub.Call(n.ctx, "session.attach", map[string]any{"session_id": childID}, &attachOut); err == nil {
+		t.Fatal("explicit session.attach succeeded on exited parent-owned subagent")
+	}
+	var sendOut any
+	if err := n.hub.Call(n.ctx, "session.send", map[string]any{"session_id": childID, "text": "must refuse", "client_msg_id": "c-child-1"}, &sendOut); err == nil {
+		t.Fatal("explicit session.send succeeded on exited parent-owned subagent")
+	}
+	if got := srv.turnStartCount(childID); got != 0 {
+		t.Fatalf("refused subagent send still started turn: %d", got)
+	}
+
+	// Normal exited root thread still transiently joins and accepts phone send.
+	n.must("session.send", map[string]any{"session_id": rootID, "text": "root ok", "client_msg_id": "c-root-1"})
+	n.until("exited root accepted transient phone send", func() bool {
+		return srv.turnStartCount(rootID) >= 1
+	})
+	srv.completeTurn(rootID, "turn-phone-1")
+	n.until("exited root released again once idle", func() bool {
+		return srv.unsubCount(rootID) >= 2
 	})
 }
 

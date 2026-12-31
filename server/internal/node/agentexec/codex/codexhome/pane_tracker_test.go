@@ -135,8 +135,18 @@ func TestPaneTrackerNewPaneRolloutGuardQuickRestartAndAtomicPlan(t *testing.T) {
 		t.Fatal("new Codex pane rejected its own fresh rollout at procStarted")
 	}
 
-	// Atomic Commit stores both guessed rows and unknown-identity sessions, exposed atomically via Provenance().
-	upd, _, _ := tracker.PlanObserve([]host.Agent{newPane}, nil, nil, nil, nil, t1.Add(time.Second))
+	// Atomic Commit stores both guessed rows and unknown-identity sessions, exposed atomically via Provenance(),
+	// and preserves the replaced excludedID across subsequent scans of the restarted process generation.
+	upd, _, _ := tracker.PlanObserve([]host.Agent{newPane, reopenedPane}, nil, nil, func(a host.Agent) (int, string, time.Time) {
+		return a.ForegroundPID, "mark-new", time.Time{}
+	}, nil, t1.Add(time.Second))
+	if got := tracker.ExcludedIDFrom(upd, "orca:t2:p1"); got != "stale-closed" {
+		t.Fatalf("ExcludedIDFrom on scan #2 after restart = %q, want stale-closed", got)
+	}
+	id, named, titled := codexhome.FilterExcludedIdentity("stale-closed", "stale-closed", "stale-closed", "stale-closed")
+	if id != "" || named != "" || titled != "" {
+		t.Fatalf("FilterExcludedIdentity failed to clear excluded ID: %q %q %q", id, named, titled)
+	}
 	tracker.Commit(upd, map[string]string{"orca:t3:p1": "fresh-thread"}, map[string]string{"w1:p9": "live-unknown"})
 	if !tracker.IsGuessed("orca:t3:p1", "fresh-thread") || tracker.IsGuessed("orca:t3:p1", "other") {
 		t.Fatal("IsGuessed returned unexpected result after Commit")

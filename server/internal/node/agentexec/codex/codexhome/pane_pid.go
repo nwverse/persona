@@ -45,18 +45,51 @@ func PrevCodexAgentsByPane(agents iter.Seq2[string, host.Agent], isWaitID func(s
 	return out
 }
 
-// IsolateRestartedAgent strips prior-generation pane title, stale reported
-// session ID matching replacedID, and prior hook ID when a pane restarted.
-func IsolateRestartedAgent(a host.Agent, reported, replacedID, priorHook string, restarted bool) (host.Agent, string, string) {
-	if !restarted {
-		return a, reported, ""
+// IsolateRestartedAgent strips prior-generation pane title and hook on the
+// restart scan, and strips any stale reported session ID matching excludedID
+// for the entire lifetime of the restarted process generation.
+func IsolateRestartedAgent(a host.Agent, reported, excludedID, priorHook string, restarted bool) (host.Agent, string, string) {
+	ignoreHook := ""
+	if restarted {
+		a.Title = ""
+		ignoreHook = priorHook
 	}
-	a.Title = ""
-	if replacedID != "" && reported == replacedID {
+	if excludedID != "" && reported == excludedID {
 		a.AgentSession = nil
 		reported = ""
 	}
-	return a, reported, priorHook
+	return a, reported, ignoreHook
+}
+
+// FilterExcludedIdentity clears any identity field matching excludedID so
+// stale pane titles or delayed hooks from a replaced Codex generation cannot
+// reclaim the closed session on subsequent scans or manual-wait promotions.
+func FilterExcludedIdentity(excludedID, id, named, titled string) (string, string, string) {
+	if excludedID == "" {
+		return id, named, titled
+	}
+	if id == excludedID {
+		id = ""
+	}
+	if named == excludedID {
+		named = ""
+	}
+	if titled == excludedID {
+		titled = ""
+	}
+	return id, named, titled
+}
+
+// PreservedUnknownSession returns the session ID to keep marked unknown when
+// pane identity lookup transiently times out or fails on a non-restarted pane.
+func PreservedUnknownSession(bound, prev string, restarted bool, isWaitID func(string) bool) string {
+	if restarted {
+		return ""
+	}
+	if bound != "" && !isWaitID(bound) {
+		return bound
+	}
+	return prev
 }
 
 // PostStartupCwdCounts counts non-starting, post-startup unnamed Codex panes

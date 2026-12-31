@@ -749,11 +749,14 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		unknownCodex = nil
 		for _, a := range codex {
 			w, needRestore := n.codexWaitPlanned(view, a.PaneID)
-			bound := view.Session(a.PaneID)
-			reported := a.SessionID()
+			bound, reported := view.Session(a.PaneID), a.SessionID()
 			replacedID, isRestarted := restartedCodex[a.PaneID]
 			isRestarted = isRestarted && !view.Starting(a.PaneID)
 			if isRestarted {
+				if excludedPublic := firstNonEmpty(prevByPane[a.PaneID], bound, replacedID); excludedPublic != "" && !isCodexWaitID(excludedPublic) {
+					restartedCodex[a.PaneID] = excludedPublic
+					paneUpdate.SetExcluded(a.PaneID, excludedPublic)
+				}
 				if w != nil && w.Manual() {
 					dropManualWaits = append(dropManualWaits, w)
 					w, needRestore, bound = nil, false, ""
@@ -770,10 +773,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				curM[bound] = a
 				continue
 			}
-			var aForID host.Agent
-			var ignoreHook string
-			aForID, reported, ignoreHook = codexhome.IsolateRestartedAgent(a, reported, replacedID, hookBefore[a.PaneID], isRestarted)
+			excludedID := n.codexPanes.ExcludedIDFrom(paneUpdate, a.PaneID)
+			aForID, reported, ignoreHook := codexhome.IsolateRestartedAgent(a, reported, excludedID, hookBefore[a.PaneID], isRestarted)
 			look, ok := n.codexPaneIdentityWith(aForID, bound, w != nil, curM, paneDeadline, ignoreHook)
+			if ok && excludedID != "" {
+				look.id, look.named, look.titled = codexhome.FilterExcludedIdentity(excludedID, look.id, look.named, look.titled)
+			}
 			if w != nil {
 				if ok {
 					named[w] = look
@@ -782,17 +787,11 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 				continue
 			}
 			if !ok {
-				if !isRestarted {
-					preserved := bound
-					if preserved == "" || isCodexWaitID(preserved) {
-						preserved = prevByPane[a.PaneID]
+				if preserved := codexhome.PreservedUnknownSession(bound, prevByPane[a.PaneID], isRestarted, isCodexWaitID); preserved != "" {
+					if unknownCodex == nil {
+						unknownCodex = map[string]string{}
 					}
-					if preserved != "" {
-						if unknownCodex == nil {
-							unknownCodex = map[string]string{}
-						}
-						unknownCodex[a.PaneID] = preserved
-					}
+					unknownCodex[a.PaneID] = preserved
 				}
 				continue
 			}
@@ -925,7 +924,7 @@ func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, fou
 			continue
 		}
 		// Its own row until its thread is known. Only Persona starts have a recorded launcher.
-		w := panes.NewWait(codexWaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, "")
+		w := panes.NewWait(codexWaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, restartedCodex[a.PaneID])
 		m[w.ID()] = a
 		waits[w.Pane()] = w
 		after = append(after, func() { // for a restart, unless its thread was identified or its pane went by now

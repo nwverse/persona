@@ -295,6 +295,35 @@ func (t *PaneTracker) AppearedAt(pane string) time.Time {
 	return t.panes[pane].appearedAt
 }
 
+// SetExcluded records the replaced public session ID on pane's current process
+// generation inside a planned update so subsequent scans refuse to reclaim it.
+func (u *PaneUpdate) SetExcluded(pane, id string) {
+	if u == nil || !u.valid || pane == "" || id == "" {
+		return
+	}
+	if p, ok := u.panes[pane]; ok {
+		p.excludedID = id
+		u.panes[pane] = p
+	}
+}
+
+// ExcludedIDFrom returns the session ID excluded for pane's current process
+// generation against update (or committed state when update is invalid).
+func (t *PaneTracker) ExcludedIDFrom(update PaneUpdate, pane string) string {
+	if pane == "" {
+		return ""
+	}
+	if update.valid {
+		return update.panes[pane].excludedID
+	}
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.panes[pane].excludedID
+}
+
 // AllowRolloutGuessWith checks whether a rollout with session ID candidateID
 // and creation timestamp createdAt may be guessed for pane against update (or
 // committed state when update is invalid).

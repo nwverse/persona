@@ -455,12 +455,17 @@ func (b *ExitBook) NoteTransientJoin(id string) {
 // NoteUnloaded removes an exited thread once a ready app-server refresh confirms
 // the thread is no longer loaded.
 func (b *ExitBook) NoteUnloaded(id string) {
-	b.NoteUnloadedFenced(id, "", 0)
+	b.noteUnloaded(id, "", 0, false)
 }
 
 // NoteUnloadedFenced removes an exited thread only if its owning serverID and
 // exit epoch still match the refresh snapshot that confirmed absence.
+// expectedEpoch is compared strictly (0 does not act as a wildcard).
 func (b *ExitBook) NoteUnloadedFenced(id, serverID string, expectedEpoch uint64) {
+	b.noteUnloaded(id, serverID, expectedEpoch, true)
+}
+
+func (b *ExitBook) noteUnloaded(id, serverID string, expectedEpoch uint64, checkEpoch bool) {
 	if b == nil || id == "" {
 		return
 	}
@@ -473,7 +478,7 @@ func (b *ExitBook) NoteUnloadedFenced(id, serverID string, expectedEpoch uint64)
 	if serverID != "" && e.serverID != "" && e.serverID != serverID {
 		return
 	}
-	if expectedEpoch != 0 && e.epoch != expectedEpoch {
+	if checkEpoch && e.epoch != expectedEpoch {
 		return
 	}
 	b.bumpFenceLocked(id)

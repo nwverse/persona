@@ -190,8 +190,7 @@ func TestCodexDaemonJoinBackoffStateResetsOnSuccess(t *testing.T) {
 	cx.joins.End("t1", nil, retryAt, codexJoinRetry, codexJoinRetryMax)
 	afterFails, afterBusy, afterNext := cx.joins.State("t1")
 	if afterFails != 0 || afterBusy || !afterNext.IsZero() || cx.joins.Note("t1") != "" {
-		t.Fatalf("successful join did not reset backoff state: fails=%d busy=%v nextAt=%v note=%q",
-			afterFails, afterBusy, afterNext, cx.joins.Note("t1"))
+		t.Fatalf("successful join did not reset backoff state: fails=%d busy=%v nextAt=%v note=%q", afterFails, afterBusy, afterNext, cx.joins.Note("t1"))
 	}
 	if !cx.joins.Start("t1", retryAt, codexJoinRetry) {
 		t.Fatal("immediate re-Start after reset failed")

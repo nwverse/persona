@@ -361,7 +361,7 @@ func (c *codexRemote) enqueueBackgroundJoins(ids []string) {
 			return
 		}
 		jctx, cancel := context.WithTimeout(c.ctx, 30*time.Second)
-		err = c.joinWithMode(jctx, id, false, true)
+		err = c.joinWithMode(jctx, id, false, false, true)
 		cancel()
 		c.n.cx.joins.End(id, err, time.Now(), codexJoinRetry, codexJoinRetryMax)
 		if err != nil {
@@ -751,6 +751,10 @@ func (c *codexRemote) refresh() error {
 		c.n.logf("%s", codexdaemon.FormatReadFailures(c.spec.ID, len(reads), failed, cut, waiting, ephemeral, timedOut, firstErr, ctx.Err()))
 	}
 	c.mu.Lock()
+	if !c.release.SetLoaded(snapSeq, loadedSet) {
+		c.mu.Unlock()
+		return nil
+	}
 	for raw, at := range c.discardedStarts {
 		delete(next, raw)
 		if _, listed := known[raw]; !listed && snapshot.Sub(at) > budget {
@@ -839,11 +843,10 @@ func (c *codexRemote) refresh() error {
 		}
 	}
 	c.threads = next
-	appliedLoaded := c.release.SetLoaded(snapSeq, loadedSet)
 	c.mu.Unlock()
 	for _, t := range gone { // no longer loaded: an effort still waiting for its next turn is not for a later one
 		c.n.dropCodexPending(t.publicID, c.generation, t.id)
-		if appliedLoaded && !loadedSet[t.id] {
+		if !loadedSet[t.id] {
 			c.n.codices.exits.NoteUnloadedFenced(t.publicID, c.spec.ID, beforeEpochs[t.publicID])
 		}
 	}
@@ -1126,10 +1129,10 @@ func (c *codexRemote) coldResume(ctx context.Context, id string, src codexSource
 }
 
 func (c *codexRemote) join(ctx context.Context, id string, remember bool) error {
-	return c.joinWithMode(ctx, id, remember, false)
+	return c.joinWithMode(ctx, id, remember, remember, false)
 }
 
-func (c *codexRemote) joinWithMode(ctx context.Context, id string, remember, autoBackground bool) error {
+func (c *codexRemote) joinWithMode(ctx context.Context, id string, explicit, remember, autoBackground bool) error {
 	// Capture exit fence BEFORE waiting on the per-thread queue so a join that
 	// began before grace expiry cannot write back config.Joined afterwards.
 	exitedBeforeQueue, fence := c.n.codices.exits.JoinFence(id)
@@ -1161,13 +1164,13 @@ func (c *codexRemote) joinWithMode(ctx context.Context, id string, remember, aut
 		}
 		return refusal("codex_read_only", "无法确定原 app-server，未接入", nil)
 	}
-	if t.parent != "" && remember {
+	if t.parent != "" && explicit {
 		return refusal("codex_read_only", "这个子 Agent 由父 Agent 驱动", nil)
 	}
 	if t.joined {
 		return nil
 	}
-	loadedSet, err := c.loadedCache.Get(ctx, c.ctx, remember, codexdaemon.DefaultLoadedCacheTTL, codexRefreshWait, c.loaded)
+	loadedSet, err := c.loadedCache.Get(ctx, c.ctx, explicit, codexdaemon.DefaultLoadedCacheTTL, codexRefreshWait, c.loaded)
 	if err != nil || !loadedSet[t.id] {
 		return refusal("codex_read_only", "会话已不在原 app-server 中运行，未恢复或新建会话", nil)
 	}
@@ -1254,7 +1257,7 @@ func (n *Node) attachCodex(ctx context.Context, id string) error {
 		return codexOwnerRefusal(err, "仅查看")
 	}
 	exited := n.codices != nil && n.codices.exits.IsExited(id)
-	if err := c.join(ctx, id, !exited); err != nil {
+	if err := c.joinWithMode(ctx, id, true, !exited, false); err != nil {
 		return err
 	}
 	if exited {
@@ -1321,7 +1324,7 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 			c.enqueueBackgroundReleases([]string{id})
 		}
 	}()
-	if err = c.join(ctx, id, !exited); err != nil {
+	if err = c.joinWithMode(ctx, id, true, !exited, false); err != nil {
 		if conflict := codexdaemon.WriterBusy(err); conflict != nil {
 			return conflict
 		}

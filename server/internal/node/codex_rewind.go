@@ -82,7 +82,7 @@ func (n *Node) rewindCodex(ctx context.Context, id string, o rewindOpts) (map[st
 			c.enqueueBackgroundReleases([]string{id})
 		}
 	}()
-	if err := c.join(ctx, id, !exited); err != nil {
+	if err := c.joinWithMode(ctx, id, true, !exited, false); err != nil {
 		return nil, err
 	}
 	if exited {

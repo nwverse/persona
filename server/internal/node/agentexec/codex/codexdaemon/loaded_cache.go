@@ -1,6 +1,7 @@
 package codexdaemon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -110,11 +111,12 @@ func ListLoadedThreads(ctx context.Context, call func(ctx context.Context, metho
 		if err := call(ctx, "thread/loaded/list", p, &page); err != nil {
 			return nil, err
 		}
-		if len(page.Data) == 0 {
-			return nil, errors.New("app-server thread/loaded/list response missing data field")
+		raw := bytes.TrimSpace(page.Data)
+		if len(raw) == 0 || raw[0] != '[' {
+			return nil, errors.New("app-server thread/loaded/list response missing data array")
 		}
 		var pageIDs []string
-		if err := json.Unmarshal(page.Data, &pageIDs); err != nil {
+		if err := json.Unmarshal(raw, &pageIDs); err != nil {
 			return nil, err
 		}
 		ids = append(ids, pageIDs...)
