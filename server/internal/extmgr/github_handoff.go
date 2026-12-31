@@ -91,7 +91,7 @@ func githubRepositoryProvider() extension.RepositoryProviderItem {
 
 // githubPeopleLookup is the one people_lookup declaration the A2 package may add.
 func githubPeopleLookup() extension.PeopleLookupItem {
-	return extension.PeopleLookupItem{ID: githubHandoffID, Name: "GitHub", Prefixes: []string{"github", "gh"}}
+	return extension.PeopleLookupItem{ID: githubHandoffID, Name: "GitHub", Prefixes: []string{githubHandoffID, "gh"}}
 }
 
 // githubHandoff admits a complete approved manifest: the legacy built-in /
