@@ -174,7 +174,7 @@ most one decision.
 ## Known differences
 
 Each `known_differences` entry marks today's baseline drift for one client (`server`, `web`, `apple`,
-`android` or `harmony`). The corpus carries 8 marks across 8 of the 32 scenarios (server 1, apple 2,
+`android` or `harmony`). The corpus carries 9 marks across 9 of the 32 scenarios (server 2, apple 2,
 harmony 5); later U1 PRs burn these marks down to zero as the unified server preview and client
 adoption land:
 
@@ -185,7 +185,7 @@ adoption land:
   `expected` and every replacement must differ from the expected value; the validator rejects a
   vacuous mark.
 
-All 32 scenarios have verified `source` `path:line` references (103 scenario references and 11
+All 32 scenarios have verified `source` `path:line` references (103 scenario references and 12
 known-difference references); the validator rejects any reference to a missing file or an out-of-range line.
 
 ## Verification

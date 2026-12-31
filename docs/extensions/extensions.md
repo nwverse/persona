@@ -204,7 +204,7 @@ What an extension contributes where is written in the manifest's `contributes`: 
 | `mcp_servers` (version 1) | `mcp.` | `id` (`a-z0-9_-`, cannot be `persona` or the legacy server name), `title?` (≤ 40 characters, for the contribution switch), `command`, `env?`, `args?`, `requires?`, `allow?`, `deny?` | Declarative is enough; the command is installed on the computer that runs the assistant | One more MCP server for the Claude assistant (tool names `mcp__<id>__*`), see "MCP servers" below |
 | `mcp_tools` (version 1) | `mcp_tools.` | `id` (the tool's name, prefix rule), `description`, `input_schema`, `access` (`read`/`write`), `sensitivity?` (`normal`/`outward`/`high`), `audience?`, `visible_text_fields?`, `external_data?`, `agents?` | Process speaks the protocol | Assistant tools; see "Assistant tools (`mcp_tools`, #13401)" |
 | `prompt_sections` (version 1) | `prompt_sections.` | `id`, `files` (language → an `.md` file in the package; `zh-Hans` or `en` at least; each UTF-8 and at most 6 KB), `tools?` (names of this extension's `mcp_tools`); at most 3 sections | Declarative is enough; the files exist in the package and pass the install checks | Sections rendered into the main assistant directory's `CLAUDE.md` / `AGENTS.md` in the owner's language; see "Assistant prompt sections (`prompt_sections`, #13401)" |
-| `ui` (version 18) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget` / `side_panel` / `meetings_section`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `upload?` (only full pages and `side_panel`: `{accept, max_bytes, max_files?}`, the files its buttons may take from the user, see "Files from the user"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, the Meetings page, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
+| `ui` (version 19) | `ui.` | `id`, `title`, `placement` (slot, see "UI slots": `extension_page` (old name `plugin_page`) / `launcher_section` / `nav_page` / `overview_card` / `capsule_card` / `machine_section` / `inbox_item` / `widget` / `side_panel` / `meetings_section`), `hosts?` (only for `launcher_section`: gateway host names, may start with `*.`; omitted means any launcher, the extension decides), `icon?` and `icon_color?` (only `nav_page`), `opens?` (only `overview_card`, `capsule_card` and `widget`), `connector?` (only `inbox_item`, and required: the id of a connector contributed by the same extension), `group?` (only `nav_page`: `{"id", "title"}`, the sidebar group the page goes in, see "UI slots"), `upload?` (only full pages and `side_panel`: `{accept, max_bytes, max_files?}`, the files its buttons may take from the user, see "Files from the user"), `families` / `refresh_minutes?` (only `widget`; `families` is required, see "System-level placements") | Process speaks the protocol; `launcher_section` needs permission `launcher_keys` | A page in the extension's details, a section on the launcher page, main navigation, overview, machine details, the details of an Inbox item, the Meetings page, widgets and watch faces outside the App; see "Declarative UI", "UI slots", "System-level placements" below |
 | `agent_sources` (version 1) | `agentsrc.` | `id` (`a-z0-9_-`, also the source segment of session ids `<id>:<sessionKey>`), `name`, `providers?` (`a-z0-9_`, e.g. `grok_bot`) | Process speaks the protocol, `on_startup` | Personal Agents on the Agents page (the hub has no sources of its own; all come from extensions), see "Personal Agent sources" below |
 | `channel` (version 1) | `channel.` | `id` (`^[a-z][a-z0-9_]{0,31}$`, cannot be 8 hex digits), `name`, `kind` (`im` / `mention`), `connector?` (binding and status come from this connector of the same extension), `bind?` (`qr` / `code` / `fields`), `description?`, `capabilities` (receive images / files / voice, `format`, `max_text`, `asks`, `push`, `typing`, `progress`, `threads`) | Process speaks the protocol; `on_startup` when there is no `connector` | A channel for talking to Persona: the hub runs the shared pipeline (into the chat, tracking the turn, sending the answer back, questions), and the extension only talks to the IM; see [channels.md](channels.md) |
 | `events` (version 1) | `event.` | `id`, `subscribe` (a list of event names, see "Events") | Process speaks the protocol, `on_startup` | Only tells the extension what happened on the hub, see "Events" below |
@@ -1994,28 +1994,18 @@ A malformed `where`/`who`/`when` block, an unknown `mode`/place kind/executor/ev
   is the hub's; an extension that pre-filters only hides entries the user's rules would have let through.
 - **Bounds**: 5 seconds per call and at most 1 MB per answer. The hub follows the existing cursors to the end, with
   no page or entry-count cutoff, and caches the complete source. A complete read is bounded by 2 minutes and 128 MiB
-  of answers; exceeding either limit or repeating a cursor fails the read, never caches a truncated prefix. Scene
+  of answers; exceeding either limit or repeating a cursor fails the read, no truncated prefix is used. Scene
   output budgets apply after relevance and visibility filtering. An entry that breaks a rule above (an unknown `status`
   included) is dropped alone, never repaired, and an id seen before is dropped too; the rest of the page is kept.
 - **Errors**: the base error codes, or `not_ready` (the entries are not loaded yet) and `failed` with a one-line
   message. A timeout, an answer that is too large, a page whose own fields (`entries` as an array, `tagged`, `has_more`,
   `after`, `standing_bytes`) do not hold to the schema, or a program that does not run fails that contribution.
-  The manager logs the failure and commits the providers that answered, even if they returned no entries. A failed
-  provider cannot roll back another provider's corrections or withdrawals. Only when none answered can the previous
-  nonempty batch survive, for at most 15 minutes from the first such failure in the same configuration. The manager
-  never falls back to the extension's text.
+  The manager logs the failure and uses only providers that answered this read. It never substitutes an earlier batch.
 - **Who calls**: the manager only, for the owner's personal assemblies; no other extension, device or token can.
-- **How often**: `memory.changed` triggers a refresh, with a 15-minute fallback (`memoryExtensionFresh`) and a
-  refresh on day rollover. Any configuration change (install, upgrade, removal, a switch, settings) reads again
-  at the next assembly. If any provider failed, the next assembly can retry after 10 seconds
-  (`memoryExtensionRetry`), then 20 and at most 30 seconds until a complete read succeeds. One
-  read runs at a time, in the background: once the result is older than that, an assembly still uses it and the read
-  for the next one starts; only an assembly with no result of the current extensions (the first read, or right after
-  a change) waits, for at most 3 seconds (`memoryExtensionWait`), and goes without the extension's entries after that;
-  a read that ends after yet another change is followed by one of the current extensions within the same 3 seconds.
-  The standing context of an owner's message never waits (`CachedMemoryExtensionEntries`): it takes the result it has
-  for the current extensions, or none, and the read that starts serves the next message, so a message's context is
-  never held up by a memory source. Several memory extensions are merged: an untagged
+- **How often**: the manager reads standing entries on demand. An assembly may wait for the provider.
+  `memory.changed` is accepted for compatibility and does not cancel or schedule reads. An in-flight read
+  can return a snapshot taken before a concurrent withdrawal. The next read asks the provider again.
+  Several memory extensions are merged: an untagged
   one's entries are in no track (the strictest rule), a tagged one's keep theirs, and an id another one gave first is
   dropped.
 
@@ -3251,6 +3241,14 @@ sent only as `Authorization: Bearer` to the marketplace's own origin (for a GitH
 - The hub selects the highest semantic version that passes strict manifest validation and supports its build. It gives priority to versions that have a package for its platform. If no compatible version has a matching package, the highest compatible version is shown with the platform problem. Equal versions with equal platform support follow array order, with the top-level release considered last. Catalog display, install previews, bundle dependencies and automatic upgrades use the selected release.
 - If strict manifest parsing fails, the hub may extract bounded display metadata only from well-formed catalog JSON with a safe ID and version, and only when a valid `engines.persona` excludes the hub's positive build number. Compatible manifests, manifests without a range and development hubs (build zero) always require strict parsing. A malformed top-level manifest drops the entry; a strictly rejected alternative with matching ID and valid packages is skipped with a warning. When every valid release is blocked by the hub build, the highest version stays visible with a localized compatibility problem and has no installable package.
 - This is still `market_version: 1`. Earlier hubs ignore `releases` and use the top-level manifest and packages. Keep that version and its immutable archives compatible with the older hubs the marketplace supports. Include every alternative in the exact payload bytes covered by the existing signature.
+- For official publishers, the workflow reads the latest stable Hub build from the release's `cli-web-release.json`
+  once per run. Alongside the newest release it retains only the newest compatible package per Hub platform from
+  the signed predecessor. The top-level release stays in place for older readers. When the stable Hub catches up,
+  the next publication removes redundant alternatives even if no package changed.
+- List explicitly withdrawn extension and version pairs in `WITHDRAWN` in `scripts/extensions/catalog.py` (#50430).
+  To recover an already lost alternative, pin its exact version and signed distribution commit in `RECOVER` (#51114).
+  The signer rechecks retained manifests, packages and translations against the signed source. Before signing, isolated
+  platform jobs download each changed or fallback package selected by the stable Hub and check its process handshake.
 - Broken entries (invalid manifest, no packages, invalid package address, the same id twice) are dropped with a warning and the rest work as usual; a whole index whose `market_version` is not 1 or that has no `name` is rejected.
 - **What a failed read says** (#5597): an address that answers with something other than a catalog is reported as not an extension marketplace, never as "`market_version` 0": a web page (a repository's file page), JSON without `market_version` (a GitHub API or raw link to another file; a proxy's or sign-in page's own answer, whose `message` / `error` text is quoted), with the next step (`github:owner/repo`, the catalog file's own address, or the hub machine's network). A `market_version` above 1 asks for a newer hub. HTTP refusals say not found, sign-in or token needed, or rate limited with when to try again. All of it comes from the hub's catalogs (`extension-market_read`) in English, Chinese and Japanese. A market keeps the error and warnings of its last read with its record, in the language they were written in, and the market list renders them in the owner's language each time (`i18n.MarketText`); text a hub before #5597 stored stays as written until the next read.
   Limits: 4 MB per index, 500 extensions, 32 marketplaces per hub.
@@ -4658,9 +4656,17 @@ using validated targets and in-app routes: it sends no message, changes no desti
 content to the extension, and Back returns to the page with its state. Navigating to `persona://terminal/<machine_id>`
 or `persona://ext-terminal/<ext_id>/<target_id>` **always requires explicit owner confirmation** on the client (even
 when the action omits `confirm`), and native terminal streams or credentials never pass through the extension. Every
-other `open` target (https, knowledge files, machine files) and the other assistant-only action fields (`reply`, `pop`,
+other `open` target (https, and machine files except beside a conversation) and the other assistant-only action fields (`reply`, `pop`,
 a page `push`) stay unavailable to extensions; cards (`overview_card`, `capsule_card`), `inbox_item`, and `*_section`
 slots strip all `open` actions.
+
+UI 19 also lets people follow a full page's `Action.open` to an existing conversation in the current Assistant
+(`persona://open/persona/<conversation-id>`) or a knowledge entry (`persona://open/kb/<kind>/<entry-id>`,
+also `persona://kb/<kind>/<entry-id>`). Use a single conversation ID other than `new`. Only entry IDs may
+contain slashes, written literally or as `%2F`. Encode once. Kinds follow `wire.KBKinds` (projects, topics,
+chats, people, docs, meetings, events and recordings). Neither form accepts a query or fragment.
+The hub validates structure only. The client handles unavailable destinations without notifying the extension.
+Below UI 19 the hub removes these buttons and clears these actions on rows. Session and to-do links are unchanged.
 
 ### Extension WebShell: `machines.exec` and `terminal_sessions` (#16741)
 
@@ -4928,7 +4934,7 @@ In the manifest:
 ```
 
 - Only `nav_page` can name a `group` (#9071): `{"id": "workbench", "title": "工作台"}`, the id `^[a-z][a-z0-9-]{0,31}$` and the title 1–40 characters in the manifest's language, translated in `l10n/<language>.json` under `groups` (`{"groups": {"workbench": "Workbench"}}`). Pages of any extension naming the same id share the group (the first one listed names it). It is only where the page goes by default: the user can move any page to another group, rename, reorder or remove groups, and a removed group's pages go back to **Pages**. `GET …/-/ui` lists it as the place's `group`, its title in the request's language. A hub from before reads manifests strictly and refuses one with `group`; iOS and Android ignore the field until their own PRs.
-- Only `nav_page` can set `icon`, picked from the fixed set a row's icon uses (`NavIcon`, "Row icon / avatar / thumbnail" below): `extension` (default, old name `plugin`), `chart`, `gauge`, `list`, `bell`, `doc`, `calendar`, `money`, `person`, `chat`, `mail`, `link`, `folder`, `star`, `check`, `warning`, `clock`, `tag`, `search`, `settings`, the code-hosting names of UI version 4 (`branch`, `commit`, `code`, `pull_request`, `merge`, `file`) and the names UI version 6 adds; each client maps them to the icon with the same meaning in its own design system (the same one a row draws for the name),
+- Only `nav_page`, and a `side_panel` with `conversation`, can set `icon`, picked from the fixed set a row's icon uses (`NavIcon`, "Row icon / avatar / thumbnail" below): `extension` (default, old name `plugin`), `chart`, `gauge`, `list`, `bell`, `doc`, `calendar`, `money`, `person`, `chat`, `mail`, `link`, `folder`, `star`, `check`, `warning`, `clock`, `tag`, `search`, `settings`, the code-hosting names of UI version 4 (`branch`, `commit`, `code`, `pull_request`, `merge`, `file`) and the names UI version 6 adds; each client maps them to the icon with the same meaning in its own design system (the same one a row draws for the name),
   and draws unknown ones as `extension`. The web drew only the first eight, the code-hosting four and the UI version 6 names on a `nav_page` before #16281 (the rest as `extension`); iOS and Android drew the whole set.
 - Only `nav_page` can set `icon_color` (#10822): one of the named colors (`Color`, the same as a row's `icon_color`), for the page's icon in the sidebar. It is drawn only while the owner chose **Colored** in Settings › Appearance › **Sidebar icons** (off by default, `docs/design/DESIGN_SYSTEM.md` "Sidebar icon colors"); in **Monochrome**, and for a page without it, the icon stays the sidebar's neutral ink, and the open page's icon keeps the open row's ink either way. `GET …/-/ui` lists it as the place's `icon_color`. A hub from before reads manifests strictly and refuses one with `icon_color`; iOS and Android ignore the field until their own PRs (#10822 tracks them).
 - Only `overview_card` can set `opens`: the id of a `nav_page` or `plugin_page` of the same extension; without it the card is not tappable (buttons and rows inside the card still are).
@@ -4937,8 +4943,11 @@ In the manifest:
 
 **Placements not built** (evaluated, not opened for now; names reserved):
 
-- Chat toolbar actions (`session_action`): the chat page is the most used page and the one where opening speed matters most, and every chat opened would have to list the extensions' actions; the toolbar on phones is already full and buttons cannot wrap,
-  so they could only go into a menu, which is of little value; the actions act on an Agent's session, so an extension would need to read the session and drive the Agent to be useful, and those permissions (reading sessions, `agents.control`) do not exist yet.
+- Chat toolbar actions (`session_action`): an arbitrary button in a chat's toolbar that acts on the session. One narrow case is open, experimentally: a `side_panel` may be
+  opened from a conversation ("Opened from a conversation" below), which only shows a page. The three reasons the general slot stays closed, and how that case meets them: the chat
+  page is where opening speed matters most (the entry is drawn from the place list the web already holds, with no request, and the extension runs only once the panel is opened); the
+  toolbar is full on phones and cannot wrap (all of them share one entry, which the user places in the toolbar or ⋯ and which ships hidden); and an action needs to read the session (the conversation's id goes only to an
+  extension granted `assistant.read` or `agents.read`). Acting on a session from the toolbar is still not offered.
   To react to what Agents do, use "Events" (`agent.finished`, `agent.needs_you`) plus your own `nav_page` first.
 - An Agent detail section (`agent_section`): clients have no unified "Agent details" (on iOS it is the chat page's info panel, on the web the right-side panel), and it too would hand the session to the extension; it waits until there is a permission to read sessions.
 
@@ -4981,6 +4990,47 @@ When the app draws a slot, it states in `context` whom it is drawing for and whe
 | `machine` | `machine_section`: machine id (machine name also accepted) | `{id, name, os, online}`; `machine_section` without it returns 404 |
 | `launcher` | `launcher_section`: launcher name (`machine` is the computer it is on) | `{name, base_url, query_id}`, see "Declarative UI" above |
 | `item` | `inbox_item`: the Inbox item's id | `{id, title, summary?, tier?, reason?, done, meta, extra?}`, see "Inbox items" below; `inbox_item` without it returns 404 |
+| `conversation` | `side_panel` with `conversation`: the one shown beside it | `{kind, id, machine_id?}`, see "Opened from a conversation" below; left out when the extension may not read that kind |
+
+### Opened from a conversation
+
+Experimental: the field and what it carries may still change. A `side_panel` with `"conversation": true` is a page
+about the conversation beside it: the files made in it, notes on it, a summary. The web offers it in the
+header of a conversation and tells the extension which conversation is shown.
+
+```json
+"contributes": {"ui": [
+  {"id": "files", "title": "Files made", "placement": "side_panel", "icon": "doc", "conversation": true}
+]},
+"permissions": {"hub": ["assistant.read", "agents.read"]}
+```
+
+- **Where it is offered.** In Persona conversations when the extension is granted `assistant.read`, in Agent sessions
+  when it is granted `agents.read`. The hub works this out from the manifest and the grant and lists the kinds as the
+  place's `conversations` (`["assistant", "agent"]`) in `GET …/-/ui`, the list the web already loads for the sidebar:
+  drawing the entry sends no request and calls no extension. The entry is the placement
+  `core/conversation.extension-panels`: hidden as shipped, like every new optional entry, and turned on in Settings ›
+  Interface Layout, for the toolbar or ⋯, separately for wide and narrow headers. It carries the panel's title and icon; with several such
+  panels it stands for the open one, else the first the hub lists, and the others open from ⌘K. A conversation that is unlisted, or a Health one, does not offer it.
+- **What the extension is told.** `ui.render` and `ui.action` carry `conversation`: `{"kind": "assistant", "id": "…"}`
+  (the id `assistant.conversations` lists) or `{"kind": "agent", "id": "…", "machine_id": "…"}`. Only what names it:
+  title and messages are read through the granted scope as ever. The hub drops it for a kind the extension may not
+  read and for every other placement. An extension from before named scopes (`hub_api`, no `hub` list) reads both kinds.
+  With several assistants, a panel is told only the conversations of the one its extension belongs to: beside another's
+  it is drawn without `conversation`. It is absent too when no conversation has been shown, so draw something without it.
+- **Opening a file.** Beside a conversation, an action's `open` may also be a file on a computer:
+  `persona://file/<machine>/<path>`, each part percent-encoded. The app shows it in its own file viewer in the same
+  panel, with everything that viewer has (a web page in its sandbox with scripts off, PDF, Office, tables, the wide
+  view), and Back returns to the extension's page. The user reads it with their own access: nothing of the file goes to
+  the extension, and it needs no more permission. An older hub leaves such an action out, so set `engines.persona` to the
+  first build that has it. Everywhere else a file target stays unavailable to extensions.
+- **Moving between conversations.** The panel stays open and is drawn anew, without the state it had, for the
+  conversation now shown; an answer still on its way for the one before is dropped. A page without a conversation
+  leaves the panel as it was. While the server or its assistant is out of reach the panel keeps what it shows and
+  asks again by itself; it says so when that takes longer than about 15 seconds.
+- **Consent and older hubs.** The install preview says the extension learns which conversation is open, and an upgrade that adds
+  the field, or such a panel under a new `id`, asks again and says so. A hub from before reads manifests strictly and refuses the field: set `engines.persona` to the
+  first build that has it. Clients that do not draw `side_panel` ignore it.
 
 ### Side panel pages
 
@@ -5005,7 +5055,7 @@ is a declarative View drawn exactly like a `nav_page` (the same components, `ui.
   goes on the panel's own stack, with the view's own Back, and never moves the browser's history. A push naming another
   of the extension's pages must name a full page (`nav_page`, `extension_page`); no push, `opens` or `fallback_ui`
   can name a `side_panel` (`push_not_page`), since it is the user's to open.
-- **What it cannot have.** `icon`, `icon_color`, `group`, `opens`, `fallback_ui` and `web_bundle` are a full page's or a
+- **What it cannot have.** `icon` (unless it opens from a conversation, below), `icon_color`, `group`, `opens`, `fallback_ui` and `web_bundle` are a full page's or a
   card's fields; a side panel with one fails the manifest check.
 - **Remembering.** The web keeps the panel's last state in this browser, as it keeps a `nav_page`'s, so the page opens
   where the user left it after a reload; the extension keeps whatever must survive elsewhere (a book's reading position)
@@ -5194,7 +5244,7 @@ If you do not want to see an extension's entries and cards: disable the extensio
 
 ### Compatibility
 
-**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). Version 18 adds [local forms, copy and sheet navigation](#ui-version-18-local-forms-copy-and-sheet-navigation). The hub reports version 18 in `hub.extension_points.ui` in `initialize`.
+**UI versions**: 1 is the original eight item types and two slots; 2 adds three slots, `chart` / `stat_grid` / `segmented`, `refresh_after` and context; for 3 see "UI version 3" above; for 4 see "UI version 4: code hosting"; for 5 see "UI version 5: code review"; for 6 see "UI version 6"; 7 is a section's `key` for the native stream (see `schema/extension/README.md`), which needs no downgrade; for 8 see "UI version 8"; for 9 see "UI version 9"; for 10 see "UI version 10"; for 11 see "UI version 11"; for 12 see "UI version 12 (#14730)"; for 13 see "UI version 13: go to definition". Versions 14 and 15 share the [Assistant View contract](../assistant/assistant-views.md#ui-v15-visibility-graphs-and-tables). Version 16 adds [header thumbnails](#ui-version-16-header-thumbnails). Version 17 adds [chart annotations, dual axes and missing points](#ui-version-17-chart-annotations-dual-axes-and-missing-points). Version 18 adds [local forms, copy and sheet navigation](#ui-version-18-local-forms-copy-and-sheet-navigation). Version 19 adds full-page links to knowledge entries and Assistant conversations. The hub reports version 19 in `hub.extension_points.ui` in `initialize`.
 
 `progress.style` is an unversioned drawing hint: an app that does not recognize it keeps drawing a bar, so it needs no UI version bump or downgrade. Native stream does not accept this field.
 

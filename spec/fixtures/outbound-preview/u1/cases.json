@@ -1585,7 +1585,20 @@
         "server/internal/modules/lark/chat.go:60",
         "sdk/go/textfmt/clip.go:9"
       ],
-      "known_differences": [],
+      "known_differences": [
+        {
+          "client": "server",
+          "decision": "U1-V5-FEISHU-ASK-CARDS-2500",
+          "why": "The Feishu ask card clips Interaction.Summary at 2500 runes without recording structured summary-cap truncation metadata on the canonical preview.",
+          "source": [
+            "server/internal/modules/lark/ask_cards.go:176"
+          ],
+          "replace": {
+            "truncation": null,
+            "truncation_notice": false
+          }
+        }
+      ],
       "expected": {
         "shown_full_body": false,
         "expanded": false,
