@@ -370,6 +370,20 @@ class SiteOnlyCorePreservationTests(unittest.TestCase):
         self.assertIn("core-latest.json", result.stderr)
         self.assertTrue((self.live_public / "dl/core-latest.json").is_file())
 
+    def test_site_only_preserves_and_verifies_deployed_commits_when_checksummed(self):
+        history = ("# persona deployed commits v1\n# repo: nwverse/persona\n" + "a" * 40 + " feat: test\n").encode()
+        history_sum = hashlib.sha256(history).hexdigest()
+        full_sum = hashlib.sha256(self.full_archive).hexdigest()
+        (self.live_public / "dl/deployed-commits.txt").write_bytes(history)
+        (self.live_public / "dl/SHA256SUMS").write_text(
+            f"{history_sum}  deployed-commits.txt\n{full_sum}  personad-linux-amd64.gz\n"
+        )
+        result = self.run_site_only()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.deployed_marker.exists())
+        self.assertEqual((self.live_public / "dl/deployed-commits.txt").read_bytes(), history)
+        self.assertIn(("GET", "/dl/deployed-commits.txt"), self.requests)
+
     def test_site_only_rejects_unsafe_name_in_served_core_checksums(self):
         self._seed_core_release(sums_text="deadbeef  ../escape.gz\n")
         result = self.run_site_only()

@@ -3,9 +3,12 @@ package update
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 // The deployed commits (#3205, docs/assistant/todo-status-sop.md "Deployed needs evidence"): a hub that cannot reach
@@ -330,6 +334,305 @@ var deployedDescribeHash = lazyre.New(`(?:-g|^)([0-9a-f]{7,40})(?:-dirty)?-[0-9]
 
 // IsFullCommitSHA reports whether s is a full, unadorned Git SHA-1.
 func IsFullCommitSHA(s string) bool { return len(s) == 40 && isHex(s) }
+
+func isSHA256Hex(s string) bool { return len(s) == 64 && isHex(s) }
+
+func readDeployedCommitsFile(path string) ([]byte, *DeploymentHistory, error) {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if st.Size() <= 0 || st.Size() > maxDeployedManifestSize {
+		return nil, nil, fmt.Errorf("%s has invalid size %d", filepath.Base(path), st.Size())
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := io.ReadAll(io.LimitReader(file, maxDeployedManifestSize+1))
+	file.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(raw) == 0 || len(raw) > maxDeployedManifestSize {
+		return nil, nil, fmt.Errorf("%s exceeds %d bytes", filepath.Base(path), maxDeployedManifestSize)
+	}
+	list := parseDeployedCommits(string(raw))
+	if list == nil {
+		return nil, nil, fmt.Errorf("%s is not a valid deployed-commits manifest", filepath.Base(path))
+	}
+	return raw, list, nil
+}
+
+func deployedCommitsMatchesCommit(list *DeploymentHistory, wantCommit string) error {
+	want := strings.TrimSuffix(strings.TrimSpace(wantCommit), "-dirty")
+	if want == "" {
+		return nil
+	}
+	if IsFullCommitSHA(want) {
+		if !strings.EqualFold(list.Head(), want) {
+			return fmt.Errorf("%s head %s does not match commit %s", DeployedCommitsName, list.Head(), strings.ToLower(want))
+		}
+		return nil
+	}
+	if prefix := commitPrefix(want); prefix != "" {
+		if !list.runs(prefix) {
+			return fmt.Errorf("%s head %s does not match commit %s", DeployedCommitsName, list.Head(), prefix)
+		}
+		return nil
+	}
+	return fmt.Errorf("invalid commit %q for %s", wantCommit, DeployedCommitsName)
+}
+
+func describeDeployedCommits(dir, wantCommit string) (File, bool, error) {
+	path := filepath.Join(dir, DeployedCommitsName)
+	raw, list, err := readDeployedCommitsFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return File{}, false, nil
+	}
+	if err != nil {
+		return File{}, false, err
+	}
+	if err := deployedCommitsMatchesCommit(list, wantCommit); err != nil {
+		return File{}, false, err
+	}
+	sum := sha256.Sum256(raw)
+	return File{
+		Name:   DeployedCommitsName,
+		Size:   int64(len(raw)),
+		SHA256: hex.EncodeToString(sum[:]),
+	}, true, nil
+}
+
+func verifyDeployedCommits(dir string, m *Manifest) error {
+	if m == nil {
+		return nil
+	}
+	if m.deployedCommitsErr != nil {
+		return m.deployedCommitsErr
+	}
+	if m.DeployedCommits == nil {
+		return nil
+	}
+	edition, ok := nodeproto.ParseEdition(m.Edition)
+	if !ok {
+		return fmt.Errorf("the manifest names an unknown edition %q", m.Edition)
+	}
+	if m.DeployedCommits.Name != DeployedCommitsName {
+		return fmt.Errorf("deployed_commits must name %s, not %q", DeployedCommitsName, m.DeployedCommits.Name)
+	}
+	if m.DeployedCommits.BinarySHA256 != "" {
+		return fmt.Errorf("deployed_commits must not set binary_sha256")
+	}
+	wantServed := edition.Served(DeployedCommitsName)
+	if wantServed == DeployedCommitsName {
+		wantServed = ""
+	}
+	if m.DeployedCommits.Served != wantServed {
+		return fmt.Errorf("deployed_commits served name %q does not match edition %s (want %q)", m.DeployedCommits.Served, edition, wantServed)
+	}
+	got, ok, err := describeDeployedCommits(dir, m.Commit)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%s is listed in the manifest but missing from %s", DeployedCommitsName, dir)
+	}
+	if got.Size != m.DeployedCommits.Size || !strings.EqualFold(got.SHA256, m.DeployedCommits.SHA256) {
+		return fmt.Errorf("%s is not the file the manifest lists (size or sha256)", DeployedCommitsName)
+	}
+	return nil
+}
+
+// ParseSHA256SUMS parses standard sha256sum/shasum output ("<64-hex>  <name>" or "<64-hex> *<name>").
+// Malformed lines, unsafe file names, or duplicate file entries are rejected.
+func ParseSHA256SUMS(text string) (map[string]string, error) {
+	sums := map[string]string{}
+	sc := bufio.NewScanner(strings.NewReader(text))
+	sc.Buffer(make([]byte, 64*1024), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		sep := strings.IndexAny(line, " \t")
+		if sep != 64 {
+			return nil, fmt.Errorf("SHA256SUMS contains a malformed line")
+		}
+		digest := strings.ToLower(line[:sep])
+		if !isSHA256Hex(digest) {
+			return nil, fmt.Errorf("SHA256SUMS contains an invalid digest")
+		}
+		rest := strings.TrimLeft(line[sep:], " \t")
+		rest = strings.TrimPrefix(rest, "*")
+		if !validArtifactName(rest) {
+			return nil, fmt.Errorf("SHA256SUMS contains an invalid file name %q", rest)
+		}
+		if _, dup := sums[rest]; dup {
+			return nil, fmt.Errorf("SHA256SUMS contains duplicate entry %q", rest)
+		}
+		sums[rest] = digest
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return sums, nil
+}
+
+// writeFileAtomic writes data to path through an exclusive temporary file in the same directory with explicit perm,
+// fsyncing both file and parent directory before/after the rename and cleaning up the temp file on any error.
+func writeFileAtomic(path string, perm os.FileMode, data []byte) error {
+	dir := filepath.Dir(path)
+	out, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := out.Chmod(perm); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if _, err := out.Write(data); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	keep = true
+	syncDir(dir)
+	return nil
+}
+
+// DownloadDeployedCommits fetches deployed-commits.txt for release m from the pinned release base (or base when not a
+// moving GitHub feed), verifies its SHA-256 against SHA256SUMS (and m.DeployedCommits when present) and verifies its
+// head commit matches m.Commit, then stages it atomically in dir and returns the staged path and verified SHA-256 hex.
+func DownloadDeployedCommits(ctx context.Context, client *http.Client, base string, m *Manifest, dir string) (string, string, error) {
+	if m == nil {
+		return "", "", errors.New("missing release manifest")
+	}
+	if m.deployedCommitsErr != nil {
+		return "", "", fmt.Errorf("%w: %v", errMismatch, m.deployedCommitsErr)
+	}
+	wantCommit := strings.TrimSpace(m.Commit)
+	if !IsFullCommitSHA(wantCommit) {
+		return "", "", fmt.Errorf("release manifest commit %q is not a full SHA", m.Commit)
+	}
+	edition, ok := nodeproto.ParseEdition(m.Edition)
+	if !ok {
+		return "", "", fmt.Errorf("release manifest names an unknown edition %q", m.Edition)
+	}
+	sumsName := edition.Served("SHA256SUMS")
+	remoteName := edition.Served(DeployedCommitsName)
+	if m.DeployedCommits != nil {
+		wantServed := remoteName
+		if wantServed == DeployedCommitsName {
+			wantServed = ""
+		}
+		if m.DeployedCommits.Name != DeployedCommitsName || m.DeployedCommits.Served != wantServed || m.DeployedCommits.BinarySHA256 != "" {
+			return "", "", fmt.Errorf("%w: unexpected deployed_commits artifact metadata", errMismatch)
+		}
+		if m.DeployedCommits.Size <= 0 || m.DeployedCommits.Size > maxDeployedManifestSize || !isSHA256Hex(m.DeployedCommits.SHA256) {
+			return "", "", fmt.Errorf("%w: invalid deployed_commits descriptor", errMismatch)
+		}
+	}
+	trimmed := strings.TrimSuffix(base, "/")
+	remoteBase := trimmed
+	if pinned := releaseBase(base, m.Version); pinned != "" {
+		remoteBase = pinned
+	} else if githubLatestRepo(trimmed) != "" || githubBetaRepo(trimmed) != "" {
+		return "", "", fmt.Errorf("cannot pin release tag for version %q", m.Version)
+	}
+	if remoteBase == "" {
+		return "", "", errNotFound
+	}
+	sumsRaw, err := get(ctx, client, remoteBase+"/"+sumsName, 1<<20)
+	if err != nil {
+		return "", "", err
+	}
+	sums, err := ParseSHA256SUMS(string(sumsRaw))
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %v", errMismatch, err)
+	}
+	wantSHA, listed := sums[remoteName]
+	if !listed {
+		return "", "", fmt.Errorf("%w: %s is not in %s", errNotFound, remoteName, sumsName)
+	}
+	if m.DeployedCommits != nil && !strings.EqualFold(m.DeployedCommits.SHA256, wantSHA) {
+		return "", "", fmt.Errorf("%w: %s checksum in %s differs from manifest", errMismatch, remoteName, sumsName)
+	}
+	raw, err := get(ctx, client, remoteBase+"/"+remoteName, maxDeployedManifestSize)
+	if err != nil {
+		return "", "", err
+	}
+	if m.DeployedCommits != nil && int64(len(raw)) != m.DeployedCommits.Size {
+		return "", "", fmt.Errorf("%w: %s size %d differs from manifest %d", errMismatch, remoteName, len(raw), m.DeployedCommits.Size)
+	}
+	sum := sha256.Sum256(raw)
+	actualSHA := hex.EncodeToString(sum[:])
+	if actualSHA != wantSHA {
+		return "", "", fmt.Errorf("%w: %s checksum mismatch", errMismatch, remoteName)
+	}
+	list := parseDeployedCommits(string(raw))
+	if list == nil {
+		return "", "", fmt.Errorf("%w: %s is not a valid deployed-commits manifest", errMismatch, remoteName)
+	}
+	if !strings.EqualFold(list.Head(), wantCommit) {
+		return "", "", fmt.Errorf("%w: %s head %s does not match release commit %s", errMismatch, remoteName, list.Head(), strings.ToLower(wantCommit))
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", "", err
+	}
+	dest := filepath.Join(dir, DeployedCommitsName)
+	if err := writeFileAtomic(dest, 0o600, raw); err != nil {
+		return "", "", err
+	}
+	return dest, actualSHA, nil
+}
+
+// InstallDeployedCommits validates a staged deployed-commits.txt against expectedHead and expectedSHA256 and installs
+// it atomically at dest using an exclusive temporary file with 0600 permissions. When validation fails, dest is untouched.
+func InstallDeployedCommits(src, dest, expectedHead, expectedSHA256 string) error {
+	head := commitPrefix(strings.TrimSuffix(strings.TrimSpace(expectedHead), "-dirty"))
+	if head == "" {
+		return fmt.Errorf("invalid expected head commit %q", expectedHead)
+	}
+	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if !isSHA256Hex(wantSHA) {
+		return fmt.Errorf("invalid expected SHA-256 for %s", DeployedCommitsName)
+	}
+	raw, list, err := readDeployedCommitsFile(src)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	if actual := hex.EncodeToString(sum[:]); actual != wantSHA {
+		return fmt.Errorf("%w: staged %s checksum %s does not match expected %s", errMismatch, DeployedCommitsName, actual, wantSHA)
+	}
+	if err := deployedCommitsMatchesCommit(list, head); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(dest, 0o600, raw)
+}
 
 func commitPrefix(s string) string {
 	if len(s) < 7 || len(s) > 40 || !isHex(s) {

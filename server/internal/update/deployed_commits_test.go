@@ -1,12 +1,25 @@
 package update
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/update/updatetest"
 )
 
 const (
@@ -220,5 +233,551 @@ func TestPruneStaleDeployedCommits(t *testing.T) {
 		if _, err := os.Lstat(keep); err != nil {
 			t.Fatalf("expected %s to remain: %v", filepath.Base(keep), err)
 		}
+	}
+}
+
+func testDeployedCommitsText(head string, extra ...string) []byte {
+	var b strings.Builder
+	b.WriteString(DeployedCommitsHeader + "\n# repo: nwverse/persona\n")
+	b.WriteString(head + " feat: Publish release history (#28238)\n")
+	for _, line := range extra {
+		b.WriteString(line + "\n")
+	}
+	return []byte(b.String())
+}
+
+func testGzip(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	if _, err := zw.Write(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func testSHA256(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestBuildManifestAndVerifyDeployedCommits(t *testing.T) {
+	otherPlat := "plan9-arm"
+	if runtime.GOOS+"-"+runtime.GOARCH == otherPlat {
+		otherPlat = "freebsd-amd64"
+	}
+	const build = 202612271200
+	dir := t.TempDir()
+	bin := []byte("stub binary build 202612271200")
+	if err := os.WriteFile(filepath.Join(dir, "personad-"+otherPlat+".gz"), testGzip(t, bin), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dc := testDeployedCommitsText(newHub, oldHub+" fix: Previous release (#28000)")
+	if err := os.WriteFile(filepath.Join(dir, DeployedCommitsName), dc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := BuildManifest(dir, Manifest{Version: "0.27.0", Build: build, Commit: newHub})
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+	if m.DeployedCommits == nil || m.DeployedCommits.Name != DeployedCommitsName ||
+		m.DeployedCommits.Size != int64(len(dc)) || m.DeployedCommits.SHA256 != testSHA256(dc) ||
+		m.DeployedCommits.Served != "" {
+		t.Fatalf("DeployedCommits = %+v", m.DeployedCommits)
+	}
+	if err := VerifyRelease(context.Background(), dir, m); err != nil {
+		t.Fatalf("VerifyRelease: %v", err)
+	}
+
+	// Core edition stamps the core-served filename.
+	coreManifest, err := BuildManifest(dir, Manifest{Version: "0.27.0", Build: build, Commit: newHub, Edition: nodeproto.EditionCore.Marker()})
+	if err != nil {
+		t.Fatalf("BuildManifest core: %v", err)
+	}
+	if coreManifest.DeployedCommits == nil || coreManifest.DeployedCommits.Served != "core-"+DeployedCommitsName {
+		t.Fatalf("core DeployedCommits = %+v", coreManifest.DeployedCommits)
+	}
+	if err := VerifyRelease(context.Background(), dir, coreManifest); err != nil {
+		t.Fatalf("VerifyRelease core: %v", err)
+	}
+
+	// Edition/served mismatch or unexpected binary_sha256 fails VerifyRelease.
+	badServedFull := *m
+	badServedDC := *m.DeployedCommits
+	badServedDC.Served = "core-" + DeployedCommitsName
+	badServedFull.DeployedCommits = &badServedDC
+	if err := VerifyRelease(context.Background(), dir, &badServedFull); err == nil {
+		t.Fatal("VerifyRelease accepted full manifest with core served name")
+	}
+	badServedCore := *coreManifest
+	badCoreDC := *coreManifest.DeployedCommits
+	badCoreDC.Served = ""
+	badServedCore.DeployedCommits = &badCoreDC
+	if err := VerifyRelease(context.Background(), dir, &badServedCore); err == nil {
+		t.Fatal("VerifyRelease accepted core manifest without core served name")
+	}
+	badBinSHA := *m
+	badBinDC := *m.DeployedCommits
+	badBinDC.BinarySHA256 = m.DeployedCommits.SHA256
+	badBinSHA.DeployedCommits = &badBinDC
+	if err := VerifyRelease(context.Background(), dir, &badBinSHA); err == nil {
+		t.Fatal("VerifyRelease accepted deployed_commits with binary_sha256")
+	}
+
+	// Tampering with deployed-commits.txt fails VerifyRelease.
+	if err := os.WriteFile(filepath.Join(dir, DeployedCommitsName), append(bytes.Clone(dc), 'x'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyRelease(context.Background(), dir, m); err == nil {
+		t.Fatal("VerifyRelease accepted tampered deployed-commits.txt")
+	}
+
+	// Mismatched head commit fails BuildManifest.
+	if err := os.WriteFile(filepath.Join(dir, DeployedCommitsName), testDeployedCommitsText(oldHub), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildManifest(dir, Manifest{Version: "0.27.0", Build: build, Commit: newHub}); err == nil {
+		t.Fatal("BuildManifest accepted deployed-commits.txt for another commit")
+	}
+}
+
+func TestDownloadDeployedCommitsVerification(t *testing.T) {
+	ctx := context.Background()
+	dc := testDeployedCommitsText(newHub, oldHub+" fix: Prior release (#28000)")
+	dcSum := testSHA256(dc)
+
+	t.Run("pinned github tag verifies checksum and head", func(t *testing.T) {
+		src := updatetest.NewReleases(t)
+		m := &Manifest{
+			Version: "0.27.0",
+			Build:   202612271200,
+			Commit:  newHub,
+			Files:   map[string]File{"linux-amd64": {Name: "personad-linux-amd64.gz", Size: 1, SHA256: strings.Repeat("0", 64)}},
+			DeployedCommits: &File{
+				Name:   DeployedCommitsName,
+				Size:   int64(len(dc)),
+				SHA256: dcSum,
+			},
+		}
+		rawManifest, _ := json.Marshal(m)
+		src.Publish("v0.27.0", map[string][]byte{
+			"latest.json":       rawManifest,
+			"SHA256SUMS":        []byte(dcSum + "  " + DeployedCommitsName + "\n"),
+			DeployedCommitsName: dc,
+		}, true)
+		// Publish a newer release as latest to ensure the pinned tag is used.
+		other := testDeployedCommitsText(oldHub)
+		src.Publish("v0.28.0", map[string][]byte{
+			"SHA256SUMS":        []byte(testSHA256(other) + "  " + DeployedCommitsName + "\n"),
+			DeployedCommitsName: other,
+		}, true)
+
+		dir := t.TempDir()
+		got, gotSHA, err := DownloadDeployedCommits(ctx, src.Client(), src.GitHub(), m, dir)
+		if err != nil {
+			t.Fatalf("DownloadDeployedCommits: %v", err)
+		}
+		if gotSHA != dcSum {
+			t.Fatalf("sha256 = %q, want %q", gotSHA, dcSum)
+		}
+		body, err := os.ReadFile(got)
+		if err != nil || !bytes.Equal(body, dc) {
+			t.Fatalf("staged body mismatch: err=%v len=%d", err, len(body))
+		}
+		wantPaths := []string{updatetest.TagPath("v0.27.0", "SHA256SUMS"), updatetest.TagPath("v0.27.0", DeployedCommitsName)}
+		if asked := src.Asked(); !slices.Equal(asked, wantPaths) {
+			t.Fatalf("asked = %v, want %v", asked, wantPaths)
+		}
+	})
+
+	t.Run("core edition fetches core-prefixed checksums and history", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/dl/core-SHA256SUMS":
+				_, _ = w.Write([]byte(dcSum + "  core-" + DeployedCommitsName + "\n"))
+			case "/dl/core-" + DeployedCommitsName:
+				_, _ = w.Write(dc)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		m := &Manifest{
+			Version: "0.27.0",
+			Build:   202612271200,
+			Commit:  newHub,
+			Edition: nodeproto.EditionCore.Marker(),
+			DeployedCommits: &File{
+				Name:   DeployedCommitsName,
+				Served: "core-" + DeployedCommitsName,
+				Size:   int64(len(dc)),
+				SHA256: dcSum,
+			},
+		}
+		got, gotSHA, err := DownloadDeployedCommits(ctx, srv.Client(), srv.URL+"/dl", m, t.TempDir())
+		if err != nil {
+			t.Fatalf("core DownloadDeployedCommits: %v", err)
+		}
+		if filepath.Base(got) != DeployedCommitsName || gotSHA != dcSum {
+			t.Fatalf("staged name = %s sha = %s, want %s %s", filepath.Base(got), gotSHA, DeployedCommitsName, dcSum)
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		files    map[string][]byte
+		manifest *Manifest
+		wantNotF bool
+		wantMis  bool
+	}{
+		{
+			name:     "older release missing SHA256SUMS",
+			files:    map[string][]byte{},
+			manifest: &Manifest{Version: "0.26.0", Build: 1, Commit: newHub},
+			wantNotF: true,
+		},
+		{
+			name:     "older release missing deployed-commits entry in SHA256SUMS",
+			files:    map[string][]byte{"SHA256SUMS": []byte(strings.Repeat("a", 64) + "  personad-linux-amd64.gz\n")},
+			manifest: &Manifest{Version: "0.26.0", Build: 1, Commit: newHub},
+			wantNotF: true,
+		},
+		{
+			name: "digest mismatch against SHA256SUMS",
+			files: map[string][]byte{
+				"SHA256SUMS":        []byte(strings.Repeat("f", 64) + "  " + DeployedCommitsName + "\n"),
+				DeployedCommitsName: dc,
+			},
+			manifest: &Manifest{Version: "0.27.0", Build: 2, Commit: newHub},
+			wantMis:  true,
+		},
+		{
+			name: "head commit mismatch despite valid SHA256SUMS",
+			files: func() map[string][]byte {
+				wrong := testDeployedCommitsText(oldHub)
+				return map[string][]byte{
+					"SHA256SUMS":        []byte(testSHA256(wrong) + "  " + DeployedCommitsName + "\n"),
+					DeployedCommitsName: wrong,
+				}
+			}(),
+			manifest: &Manifest{Version: "0.27.0", Build: 2, Commit: newHub},
+			wantMis:  true,
+		},
+		{
+			name: "manifest digest disagrees with SHA256SUMS",
+			files: map[string][]byte{
+				"SHA256SUMS":        []byte(dcSum + "  " + DeployedCommitsName + "\n"),
+				DeployedCommitsName: dc,
+			},
+			manifest: &Manifest{
+				Version: "0.27.0", Build: 2, Commit: newHub,
+				DeployedCommits: &File{Name: DeployedCommitsName, Size: int64(len(dc)), SHA256: strings.Repeat("e", 64)},
+			},
+			wantMis: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := updatetest.NewReleases(t)
+			src.Publish("v"+tc.manifest.Version, tc.files, true)
+			dir := t.TempDir()
+			_, _, err := DownloadDeployedCommits(ctx, src.Client(), src.GitHub(), tc.manifest, dir)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if tc.wantNotF && !IsNotFound(err) {
+				t.Fatalf("err = %v, want IsNotFound", err)
+			}
+			if tc.wantMis && !IsMismatch(err) {
+				t.Fatalf("err = %v, want IsMismatch", err)
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+				t.Fatalf("left partial files in staging dir: %v", entries)
+			}
+		})
+	}
+}
+
+func TestCheckFeedIgnoresCorruptedDeployedCommitsField(t *testing.T) {
+	ctx := context.Background()
+	otherPlat := "plan9-arm"
+	if runtime.GOOS+"-"+runtime.GOARCH == otherPlat {
+		otherPlat = "freebsd-amd64"
+	}
+	const build = 202612310100
+	bin := []byte("stub binary build 202612310100")
+	gz := testGzip(t, bin)
+	binName := "personad-" + otherPlat + ".gz"
+	dc := testDeployedCommitsText(newHub, oldHub+" fix: Prior (#1)")
+	dcSum := testSHA256(dc)
+
+	for _, tc := range []struct {
+		name             string
+		field            string
+		edition          nodeproto.Edition
+		expectParseFail  bool
+		expectFeedDCNil  bool
+		wantVerifySubstr string
+	}{
+		{
+			name:             "explicit null",
+			field:            `null`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  true,
+			expectFeedDCNil:  true,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "empty object",
+			field:            `{}`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  false,
+			expectFeedDCNil:  false,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "string size",
+			field:            `{"name":"deployed-commits.txt","size":"1234","sha256":"` + dcSum + `"}`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  true,
+			expectFeedDCNil:  true,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "array value",
+			field:            `[]`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  true,
+			expectFeedDCNil:  true,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "string value",
+			field:            `"broken"`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  true,
+			expectFeedDCNil:  true,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "number value",
+			field:            `42`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  true,
+			expectFeedDCNil:  true,
+			wantVerifySubstr: "deployed_commits",
+		},
+		{
+			name:             "wrong edition served on full manifest",
+			field:            `{"name":"deployed-commits.txt","size":` + strconv.Itoa(len(dc)) + `,"sha256":"` + dcSum + `","served":"core-deployed-commits.txt"}`,
+			edition:          nodeproto.EditionFull,
+			expectParseFail:  false,
+			expectFeedDCNil:  false,
+			wantVerifySubstr: "deployed_commits served name",
+		},
+		{
+			name:             "missing core served on core manifest",
+			field:            `{"name":"deployed-commits.txt","size":` + strconv.Itoa(len(dc)) + `,"sha256":"` + dcSum + `"}`,
+			edition:          nodeproto.EditionCore,
+			expectParseFail:  false,
+			expectFeedDCNil:  false,
+			wantVerifySubstr: "deployed_commits served name",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verifyDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(verifyDir, binName), gz, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(verifyDir, DeployedCommitsName), dc, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			servedBin := ""
+			if tc.edition == nodeproto.EditionCore {
+				servedBin = `"served": "core-` + binName + `",`
+			}
+			editionField := ""
+			if marker := tc.edition.Marker(); marker != "" {
+				editionField = `"edition": "` + marker + `",`
+			}
+			raw := []byte(`{
+				"version": "0.28.0",
+				"build": 202612310100,
+				"commit": "` + newHub + `",
+				` + editionField + `
+				"protocol": 2,
+				"min_app_build": 0,
+				"min_client_protocol": 1,
+				"hub_preflight": {"format":1},
+				"files": {
+					"` + otherPlat + `": {
+						"name": "` + binName + `",
+						` + servedBin + `
+						"size": ` + strconv.Itoa(len(gz)) + `,
+						"sha256": "` + testSHA256(gz) + `",
+						"binary_sha256": "` + testSHA256(bin) + `"
+					}
+				},
+				"deployed_commits": ` + tc.field + `
+			}`)
+			src := updatetest.NewReleases(t)
+			feedName := tc.edition.Served("latest.json")
+			sumsName := tc.edition.Served("SHA256SUMS")
+			dcName := tc.edition.Served(DeployedCommitsName)
+			src.Publish("v0.28.0", map[string][]byte{
+				feedName: raw,
+				sumsName: []byte(dcSum + "  " + dcName + "\n"),
+				dcName:   dc,
+			}, true)
+
+			// Client CheckFeed MUST NOT fail binary upgrade discovery due to malformed optional deployed_commits.
+			pub, err := CheckFeed(ctx, src.Client(), src.GitHub(), tc.edition)
+			if err != nil {
+				t.Fatalf("CheckFeed failed on corrupted deployed_commits (%s): %v", tc.name, err)
+			}
+			if pub.Manifest.Version != "0.28.0" {
+				t.Fatalf("unexpected manifest version %q", pub.Manifest.Version)
+			}
+			if tc.expectFeedDCNil && pub.Manifest.DeployedCommits != nil {
+				t.Fatalf("expected nil DeployedCommits for %s, got %+v", tc.name, pub.Manifest.DeployedCommits)
+			}
+			// History download refuses the invalid/mismatched descriptor cleanly (fail-open in updater).
+			if _, _, err := DownloadDeployedCommits(ctx, src.Client(), src.GitHub(), pub.Manifest, t.TempDir()); !IsMismatch(err) {
+				t.Fatalf("DownloadDeployedCommits err = %v, want IsMismatch", err)
+			}
+			// Publisher strict parsing rejects explicit null and type-mismatched deployed_commits.
+			_, parseErr := ParseReleaseManifest(raw)
+			if tc.expectParseFail {
+				if parseErr == nil || !strings.Contains(parseErr.Error(), "deployed_commits") {
+					t.Fatalf("ParseReleaseManifest err = %v, want error mentioning deployed_commits", parseErr)
+				}
+			} else if parseErr != nil {
+				t.Fatalf("ParseReleaseManifest unexpected err = %v", parseErr)
+			}
+			// VerifyRelease against a complete directory with valid binaries MUST fail specifically on deployed_commits.
+			if err := VerifyRelease(ctx, verifyDir, pub.Manifest); err == nil || !strings.Contains(err.Error(), tc.wantVerifySubstr) {
+				t.Fatalf("VerifyRelease err = %v, want error containing %q", err, tc.wantVerifySubstr)
+			}
+		})
+	}
+}
+
+func TestInstallDeployedCommitsAtomicPreservesExistingOnFailure(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, DeployedCommitsName)
+	prior := testDeployedCommitsText(oldHub, mergeSHA+" fix: Prior (#9)")
+	if err := os.WriteFile(dest, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrongStaged := filepath.Join(dir, "wrong.txt")
+	wrongBytes := testDeployedCommitsText(oldHub)
+	if err := os.WriteFile(wrongStaged, wrongBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallDeployedCommits(wrongStaged, dest, newHub, testSHA256(wrongBytes)); err == nil {
+		t.Fatal("InstallDeployedCommits accepted wrong head commit")
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, prior) {
+		t.Fatalf("existing history changed after rejected head commit: err=%v got=%q", err, got)
+	}
+
+	// Same head commit, tampered body: SHA-256 mismatch MUST reject install and preserve prior history.
+	fresh := testDeployedCommitsText(newHub, oldHub+" fix: Prior (#9)")
+	freshSum := testSHA256(fresh)
+	tampered := testDeployedCommitsText(newHub, oldHub+" feat: Injected entry (#99999)")
+	tamperedStaged := filepath.Join(dir, "tampered.txt")
+	if err := os.WriteFile(tamperedStaged, tampered, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallDeployedCommits(tamperedStaged, dest, newHub, freshSum); !IsMismatch(err) {
+		t.Fatalf("InstallDeployedCommits on tampered body = %v, want IsMismatch", err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, prior) {
+		t.Fatalf("existing history changed after tampered body rejection: err=%v got=%q", err, got)
+	}
+
+	// Missing expected SHA-256 must fail closed.
+	goodStaged := filepath.Join(dir, "good.txt")
+	if err := os.WriteFile(goodStaged, fresh, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallDeployedCommits(goodStaged, dest, newHub, ""); err == nil {
+		t.Fatal("InstallDeployedCommits accepted empty expectedSHA256")
+	}
+
+	// Valid staged file installs atomically with 0600 permissions and no leftover temp files.
+	if err := InstallDeployedCommits(goodStaged, dest, newHub, freshSum); err != nil {
+		t.Fatalf("InstallDeployedCommits: %v", err)
+	}
+	if got, err := os.ReadFile(dest); err != nil || !bytes.Equal(got, fresh) {
+		t.Fatalf("installed history mismatch: err=%v got=%q", err, got)
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("installed file mode = %#o, want 0600", perm)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Fatalf("temp files left behind after install: %v", left)
+	}
+
+	// Rename failure (destination is a directory) must clean up its exclusive temp file.
+	failDir := t.TempDir()
+	dirDest := filepath.Join(failDir, DeployedCommitsName)
+	if err := os.Mkdir(dirDest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallDeployedCommits(goodStaged, dirDest, newHub, freshSum); err == nil {
+		t.Fatal("expected error installing over a directory")
+	}
+	if left, _ := filepath.Glob(filepath.Join(failDir, ".*.tmp")); len(left) != 0 {
+		t.Fatalf("temp files left behind after failed rename: %v", left)
+	}
+}
+
+func TestChannelForVersionAndDownloadGuards(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		want    string
+	}{
+		{"0.28.0-beta.1", ChannelBeta},
+		{"v0.28.0-beta.1", ChannelBeta},
+		{"0.28.0", ChannelStable},
+		{"v0.28.0", ChannelStable},
+		{"", ChannelStable},
+	} {
+		if got := ChannelForVersion(tc.version); got != tc.want {
+			t.Errorf("ChannelForVersion(%q) = %q, want %q", tc.version, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	src := updatetest.NewReleases(t)
+	// Moving GitHub feed must never fall back to latest/download when version cannot be pinned.
+	if _, _, err := DownloadDeployedCommits(ctx, src.Client(), src.GitHub(), &Manifest{
+		Version: "../bad",
+		Build:   202612310100,
+		Commit:  newHub,
+	}, t.TempDir()); err == nil {
+		t.Fatal("DownloadDeployedCommits accepted unpinnable version on moving GitHub feed")
+	}
+	if len(src.Asked()) != 0 {
+		t.Fatalf("unpinnable version still sent requests: %v", src.Asked())
+	}
+	// Dirty commits must be rejected by DownloadDeployedCommits.
+	if _, _, err := DownloadDeployedCommits(ctx, src.Client(), src.GitHub(), &Manifest{
+		Version: "0.28.0",
+		Build:   202612310100,
+		Commit:  newHub + "-dirty",
+	}, t.TempDir()); err == nil {
+		t.Fatal("DownloadDeployedCommits accepted dirty commit")
 	}
 }

@@ -69,6 +69,14 @@ func isBetaVersion(version string) bool {
 	return tagVersion.MatchString(version)
 }
 
+// ChannelForVersion reports ChannelBeta for a valid beta prerelease version and ChannelStable otherwise.
+func ChannelForVersion(version string) string {
+	if isBetaVersion(strings.TrimPrefix(strings.TrimSpace(version), "v")) {
+		return ChannelBeta
+	}
+	return ChannelStable
+}
+
 // BetaReleaseBase resolves an immutable prerelease tag from the beta pointer.
 func BetaReleaseBase(feed string, m *Manifest) string {
 	if m == nil || m.Channel != ChannelBeta {

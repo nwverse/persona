@@ -114,7 +114,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                     if step.get("name") == "Bind the verified downloads to the release plan")
         script = re.sub(r"\$\{\{.*?\}\}", "fixture", step["run"])
         required = ("install.sh", "bin/personad-linux-amd64.gz", "bin/VERSION",
-                    "bin/SHA256SUMS", "bin/latest.json")
+                    "bin/SHA256SUMS", "bin/latest.json", "bin/deployed-commits.txt")
         for missing in (None, *required):
             with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
@@ -615,6 +615,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(sign["env"]["APPLE_API_ISSUER"], "${{ secrets.APPLE_API_ISSUER }}")
         self.assertIn("--notarize", sign["run"])
         self.assertEqual(cleanup["if"], "always()")
+        self.assertIn("shasum -a 256 -- *.gz deployed-commits.txt > SHA256SUMS", rebind["run"])
         self.assertIn("release manifest", rebind["run"])
         self.assertIn("release verify", rebind["run"])
         self.assertIn("rebind-signed-darwin", rebind["run"])

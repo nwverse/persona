@@ -997,16 +997,23 @@ class ManualWorkflowTests(unittest.TestCase):
             self.assertNotIn('--latest', text)
         upload = next(step for step in release['jobs']['darwin-cli-sign']['steps']
                       if step.get('name') == 'Upload signed Darwin downloads')
-        for required in ('build-publish/bin/*.gz', 'build-publish/install.sh',
+        for required in ('build-publish/bin/*.gz', 'build-publish/install.sh', 'build-publish/bin/deployed-commits.txt',
                          'build-publish/bin/VERSION', 'build-publish/bin/ci-latest.json', 'build-publish/bin/ci-SHA256SUMS'):
             self.assertIn(required, upload['run'])
         self.assertNotIn('build-publish/bin/latest.json', upload['run'])
         self.assertNotIn('build-publish/bin/SHA256SUMS', upload['run'])
         self.assertNotIn('--clobber', upload['run'])
         self.assertIn('*.exe.gz)', upload['run'])
-        darwin = yaml.dump(release['jobs']['darwin-cli-sign'])
+        darwin = yaml.dump(release['jobs']['darwin-cli-sign'], width=1000)
         self.assertIn('resume_github_release.py prepare', darwin)
         self.assertIn('resume_github_release.py restore', darwin)
+        rebuild = next(step for step in release['jobs']['darwin-cli-sign']['steps']
+                       if step.get('name') == 'Rebuild the manifest from the signed downloads')
+        self.assertLess(
+            rebuild['run'].index('resume_github_release.py restore'),
+            rebuild['run'].index('shasum -a 256 -- *.gz deployed-commits.txt > ci-SHA256SUMS'),
+        )
+        self.assertIn('shasum -a 256 -c -', rebuild['run'])
         self.assertIn('PERSONA_RELEASE_BUILD', darwin)
         resume = next(step for step in release['jobs']['darwin-cli-sign']['steps']
                       if step.get('name') == 'Select reusable Release build')

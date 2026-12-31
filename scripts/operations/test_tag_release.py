@@ -1352,6 +1352,84 @@ class TagReleaseTests(unittest.TestCase):
             "vnext",
         ])
 
+    def test_deployed_commits_validated_in_manifest_and_ci_merge(self):
+        assets = self.release_receipt(build=202612271200, version="0.27.0")
+        directory = Path(assets[0]["path"]).parent
+        history = ("# persona deployed commits v1\n# repo: example/project\n"
+                   + self.commit + " feat: Ship release history (#28238)\n").encode("utf-8")
+        dc_path = directory / "deployed-commits.txt"
+        dc_path.write_bytes(history)
+        dc_sha = tag_release.hashlib.sha256(history).hexdigest()
+        manifest_path = directory / "latest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(history), "sha256": dc_sha}
+        manifest_path.write_text(json.dumps(manifest))
+        sums_path = directory / "SHA256SUMS"
+        sums_path.write_text(dc_sha + "  deployed-commits.txt\n")
+        assets = assets + [
+            {"path": str(dc_path), "name": "deployed-commits.txt"},
+            {"path": str(sums_path), "name": "SHA256SUMS"},
+        ]
+        tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+
+        # merge_ci_windows preserves deployed_commits and includes it in SHA256SUMS.
+        merged_dir = self.root / "merged-ci"
+        merged_dir.mkdir()
+        tag_release.merge_ci_windows(manifest, assets, merged_dir)
+        self.assertIn(dc_sha + "  deployed-commits.txt\n", (merged_dir / "SHA256SUMS").read_text())
+        self.assertEqual(json.loads((merged_dir / "latest.json").read_text())["deployed_commits"]["sha256"], dc_sha)
+
+        # Wrong head commit fails check_release_manifest.
+        wrong = ("# persona deployed commits v1\n# repo: example/project\n"
+                 + "b" * 40 + " feat: Wrong commit (#1)\n").encode("utf-8")
+        dc_path.write_bytes(wrong)
+        wrong_sha = tag_release.hashlib.sha256(wrong).hexdigest()
+        manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(wrong), "sha256": wrong_sha}
+        manifest_path.write_text(json.dumps(manifest))
+        sums_path.write_text(wrong_sha + "  deployed-commits.txt\n")
+        with self.assertRaisesRegex(tag_release.ConfigError, "head commit"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+
+        # SHA256SUMS mismatch or duplicate entry fails check_release_manifest.
+        dc_path.write_bytes(history)
+        manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(history), "sha256": dc_sha}
+        manifest_path.write_text(json.dumps(manifest))
+        sums_path.write_text("0" * 64 + "  deployed-commits.txt\n")
+        with self.assertRaisesRegex(tag_release.ConfigError, "SHA256SUMS"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+        sums_path.write_text(f"{dc_sha}  deployed-commits.txt\n{dc_sha}  deployed-commits.txt\n")
+        with self.assertRaisesRegex(tag_release.ConfigError, "duplicate"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+        # Unexpected served field on full release manifest fails check_release_manifest.
+        sums_path.write_text(dc_sha + "  deployed-commits.txt\n")
+        manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(history), "sha256": dc_sha, "served": "core-deployed-commits.txt"}
+        manifest_path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(tag_release.ConfigError, "unexpected served"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+
+        # Missing SHA256SUMS when deployed-commits.txt is present must be rejected.
+        manifest["deployed_commits"] = {"name": "deployed-commits.txt", "size": len(history), "sha256": dc_sha}
+        manifest_path.write_text(json.dumps(manifest))
+        assets_without_sums = [item for item in assets if item["name"] != "SHA256SUMS"]
+        with self.assertRaisesRegex(tag_release.ConfigError, "SHA256SUMS is missing"):
+            tag_release.check_release_manifest(assets_without_sums, "example/project", "0.27.0")
+
+        # Missing/invalid commit in latest.json when deployed_commits is present must be rejected.
+        manifest_no_commit = dict(manifest)
+        manifest_no_commit.pop("commit", None)
+        manifest_path.write_text(json.dumps(manifest_no_commit))
+        with self.assertRaisesRegex(tag_release.ConfigError, "missing a valid commit"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+        manifest_path.write_text(json.dumps(manifest))
+
+        # Symlinked deployed-commits.txt must be rejected.
+        real_dc = directory / "real-deployed-commits.txt"
+        real_dc.write_bytes(history)
+        dc_path.unlink()
+        dc_path.symlink_to(real_dc)
+        with self.assertRaisesRegex(tag_release.ConfigError, "regular file"):
+            tag_release.check_release_manifest(assets, "example/project", "0.27.0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -657,6 +657,12 @@ func (u *coordinator) publishConfirmed(ctx context.Context, p update.Pending) er
 	if p.Development != nil {
 		nodeErr = errors.Join(nodeErr, PublishDevelopmentPackages(u.Dir, p))
 	}
+	if p.DeployedCommits != "" {
+		InstallConfirmedDeployedCommits(p.DeployedCommits, p.DeployedCommitsSHA256, u.hub.Config().Dir, u.Dir, u.hub.Version(), u.hub.Build().Commit, u.hub.Logf)
+	} else if !p.DeployedCommitsHandled && p.Development == nil {
+		_ = u.Load(ctx)
+		BackfillConfirmedDeployedCommits(ctx, u.Client, u.InstallSource, u.hub.Config().Dir, u.Dir, u.hub.Version(), u.hub.Build(), u.hub.Logf)
+	}
 	u.Mu.Lock()
 	u.Confirmed.Store(true)
 	u.Mu.Unlock()

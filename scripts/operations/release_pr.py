@@ -607,10 +607,60 @@ def check_manifest_bytes(directory, item):
                 raise ReleaseError("a release download's executable digest differs from its manifest")
 
 
+DEPLOYED_COMMITS_NAME = "deployed-commits.txt"
+DEPLOYED_COMMITS_HEADER = "# persona deployed commits v1"
+MAX_DEPLOYED_COMMITS_BYTES = 8 << 20
+
+
+def check_deployed_commits(directory, commit, manifest, sums=None):
+    path = directory / DEPLOYED_COMMITS_NAME
+    if not path.is_file() or path.is_symlink():
+        raise ReleaseError("deployed-commits.txt is missing or not a regular file")
+    raw = path.read_bytes()
+    if not raw or len(raw) > MAX_DEPLOYED_COMMITS_BYTES:
+        raise ReleaseError("deployed-commits.txt has an invalid size")
+    try:
+        lines = raw.decode("utf-8", errors="strict").splitlines()
+    except UnicodeDecodeError as error:
+        raise ReleaseError("deployed-commits.txt is not valid UTF-8") from error
+    if not lines or lines[0].strip() != DEPLOYED_COMMITS_HEADER:
+        raise ReleaseError("deployed-commits.txt is missing its header")
+    repo = ""
+    head = ""
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            rest = stripped[1:].strip()
+            if rest.startswith("repo:"):
+                repo = rest[len("repo:"):].strip()
+            continue
+        candidate = stripped.split(" ", 1)[0].lower()
+        if SHA.fullmatch(candidate):
+            head = candidate
+            break
+    if not repo or not head:
+        raise ReleaseError("deployed-commits.txt is missing its repository or commit history")
+    if head != commit.lower():
+        raise ReleaseError("deployed-commits.txt head commit does not match the release commit")
+    digest = hashlib.sha256(raw).hexdigest()
+    item = manifest.get("deployed_commits")
+    if not isinstance(item, dict) or item.get("name") != DEPLOYED_COMMITS_NAME:
+        raise ReleaseError("the release manifest is missing a valid deployed_commits entry")
+    if item.get("served", "") != "" or item.get("binary_sha256", "") != "":
+        raise ReleaseError("deployed_commits manifest entry has unexpected served or binary_sha256 field")
+    if type(item.get("size")) is not int or item.get("size") != len(raw) or item.get("sha256") != digest:
+        raise ReleaseError("deployed-commits.txt differs from its manifest entry")
+    if sums is not None and sums.get(DEPLOYED_COMMITS_NAME) != digest:
+        raise ReleaseError("SHA256SUMS digest mismatch for " + DEPLOYED_COMMITS_NAME)
+    return digest
+
+
 def bind_cli_web(plan_path, directory):
     plan = json.loads(Path(plan_path).read_text(encoding="utf-8"))
     directory = Path(directory)
-    for name in ("install.sh", "VERSION", "SHA256SUMS", "latest.json"):
+    for name in ("install.sh", "VERSION", "SHA256SUMS", "latest.json", DEPLOYED_COMMITS_NAME):
         path = directory / name
         if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
             raise ReleaseError("a required release bootstrap file is missing, empty or not a regular file: " + name)
@@ -618,6 +668,8 @@ def bind_cli_web(plan_path, directory):
     if (manifest.get("version") != plan.get("version") or manifest.get("commit") != plan.get("commit")
             or manifest.get("build") != plan.get("build") or manifest.get("channel", "release") != plan.get("channel")):
         raise ReleaseError("the built manifest is not the release PR's exact version, source, build and channel")
+    sums = _parse_sha256sums((directory / "SHA256SUMS").read_text(encoding="utf-8"))
+    check_deployed_commits(directory, plan["commit"], manifest, sums)
     artifacts = []
     for path in sorted(directory.iterdir()):
         if path.is_symlink():
@@ -628,6 +680,13 @@ def bind_cli_web(plan_path, directory):
     names = {item["name"] for item in artifacts}
     if not artifacts or len(names) != len(artifacts):
         raise ReleaseError("release downloads are empty or have duplicate names")
+    by_name = {item["name"]: item["sha256"] for item in artifacts}
+    expected_checksummed = {name for name in names if name.endswith(".gz") or name == DEPLOYED_COMMITS_NAME}
+    if set(sums) != expected_checksummed:
+        raise ReleaseError("SHA256SUMS entries do not match the release archives and deployed-commits.txt")
+    for name, expected_sum in sums.items():
+        if by_name.get(name) != expected_sum:
+            raise ReleaseError("SHA256SUMS digest mismatch for " + name)
     for group in ("files", "links"):
         for item in manifest.get(group, {}).values():
             if item.get("name") not in names:
@@ -797,8 +856,8 @@ def _parse_sha256sums(text):
     for line in text.splitlines():
         if not line.strip():
             continue
-        match = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n/]+)", line)
-        if match is None or match.group(2) in digests:
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^\r\n/\\]+)", line)
+        if match is None or match.group(2) in (".", "..") or match.group(2) in digests:
             raise ReleaseError("SHA256SUMS contains malformed or duplicate entries")
         digests[match.group(2)] = match.group(1)
     return digests
@@ -862,9 +921,10 @@ def rebind_signed_darwin(plan_path, directory, repository, channel, commit, merg
         raise ReleaseError("the signed manifest does not list all 10 Darwin CLI archives")
 
     sums = _parse_sha256sums((directory / "SHA256SUMS").read_text(encoding="utf-8"))
-    expected_gzs = {name for name in actual_names if name.endswith(".gz")}
-    if set(sums) != expected_gzs:
-        raise ReleaseError("SHA256SUMS entries do not match the release gzip archives")
+    check_deployed_commits(directory, plan["commit"], manifest, sums)
+    expected_checksummed = {name for name in actual_names if name.endswith(".gz") or name == DEPLOYED_COMMITS_NAME}
+    if set(sums) != expected_checksummed:
+        raise ReleaseError("SHA256SUMS entries do not match the release archives and deployed-commits.txt")
     for name, expected_sum in sums.items():
         if actual_digests.get(name) != expected_sum:
             raise ReleaseError("SHA256SUMS digest mismatch for " + name)

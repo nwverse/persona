@@ -40,6 +40,7 @@ check_served() {
   dir="$(dirname "$sums")"
   [ "$(curl -fsSL "$PERSONA_PUBLISH_URL/dl/SLOT" 2>/dev/null)" = "$slot" ] || { echo "served dl/SLOT is not $slot" >&2; return 1; }
   while read -r expected name; do
+    name="${name#\*}"
     size=""
     [ -f "$dir/$name" ] && size="$(wc -c <"$dir/$name" | tr -d ' ')"
     got="$(curl -fsSI "$PERSONA_PUBLISH_URL/dl/$name" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}')"
@@ -187,6 +188,9 @@ if [ -n "${SITE_ONLY:-}" ]; then
   mkdir -p "$OUT/dl"
   get() { curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 --max-time 60 "$PERSONA_PUBLISH_URL/$1" -o "$2"; }
   for f in VERSION SHA256SUMS latest.json; do get "dl/$f" "$OUT/dl/$f"; done
+  if awk '$2 == "deployed-commits.txt" || $2 == "*deployed-commits.txt" { found=1 } END { exit !found }' "$OUT/dl/SHA256SUMS"; then
+    get "dl/deployed-commits.txt" "$OUT/dl/deployed-commits.txt"
+  fi
   get install.sh "$OUT/install.sh"
   get dl/SLOT "$OUT/dl/SLOT" 2>/dev/null || { echo "the site serves no dl/SLOT (a release from before the bucket, #2541): run a full publish" >&2; exit 1; }
   SLOT="$(cat "$OUT/dl/SLOT")"
@@ -201,6 +205,9 @@ if [ -n "${SITE_ONLY:-}" ]; then
     200)
       HAS_CORE=1
       for f in core-VERSION core-SHA256SUMS; do get "dl/$f" "$OUT/dl/$f"; done
+      if awk '$2 == "core-deployed-commits.txt" || $2 == "*core-deployed-commits.txt" { found=1 } END { exit !found }' "$OUT/dl/core-SHA256SUMS"; then
+        get "dl/core-deployed-commits.txt" "$OUT/dl/core-deployed-commits.txt"
+      fi
       while read -r _ name; do
         case "$name" in */*|""|.*) echo "unexpected name in the served core-SHA256SUMS: $name" >&2; exit 1 ;; esac
       done < "$OUT/dl/core-SHA256SUMS"
@@ -223,12 +230,18 @@ if [ -n "${SITE_ONLY:-}" ]; then
   for f in VERSION SHA256SUMS latest.json; do
     settled "served dl/$f" same_as_served "dl/$f" "$OUT/dl/$f" || exit 1
   done
+  if [ -f "$OUT/dl/deployed-commits.txt" ]; then
+    settled "served dl/deployed-commits.txt" same_as_served "dl/deployed-commits.txt" "$OUT/dl/deployed-commits.txt" || exit 1
+  fi
   settled "served install.sh" same_as_served install.sh "$OUT/install.sh" || exit 1
   settled "the served downloads" check_served "$OUT/dl/SHA256SUMS" "$SLOT" || exit 1
   if [ -n "$HAS_CORE" ]; then
     for f in core-VERSION core-SHA256SUMS core-latest.json; do
       settled "served dl/$f" same_as_served "dl/$f" "$OUT/dl/$f" || exit 1
     done
+    if [ -f "$OUT/dl/core-deployed-commits.txt" ]; then
+      settled "served dl/core-deployed-commits.txt" same_as_served "dl/core-deployed-commits.txt" "$OUT/dl/core-deployed-commits.txt" || exit 1
+    fi
     settled "the served core downloads" check_served "$OUT/dl/core-SHA256SUMS" "$SLOT" || exit 1
   fi
   site_language_result || exit 1
@@ -423,6 +436,13 @@ for p in persona-hub persona-manager; do
   [ "$("$host_p" version -v)" = "$("$host_bin" version -v)" ] || { echo "$p is not the same build as personad" >&2; exit 1; }
 done
 
+# Commit history for the exact stamped commit, so self-updated hubs serve What's New and offline deploy checks.
+DEPLOYED_COMMITS_REPO="${PERSONA_RELEASE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+if [ -z "$DEPLOYED_COMMITS_REPO" ] && [[ "$UPDATE_URL" =~ ^https://github\.com/([^/]+/[^/]+)/releases/ ]]; then
+  DEPLOYED_COMMITS_REPO="${BASH_REMATCH[1]}"
+fi
+python3 scripts/deploy/deployed_commits.py --commit "$COMMIT" ${DEPLOYED_COMMITS_REPO:+--repo "$DEPLOYED_COMMITS_REPO"} --no-open-prs --out "$OUT/bin/deployed-commits.txt"
+
 # Releases only move forward: a larger build number than the one served, and the served commit an ancestor of this one.
 # An explicit verified supersedes list is the sole opt-in exception for an off-main stable pin (#41294); empty by default.
 . "$(dirname "${BASH_SOURCE[0]}")/supersedes_args.sh"
@@ -456,7 +476,7 @@ if [ "$RETRY_SAME_BUILD" = 1 ]; then
   "$host_bin" release verify ${PERSONA_RELEASE_PLAN:+--plan "$PERSONA_RELEASE_PLAN"} --dir "$OUT/bin" --manifest "$OUT/served.json"
 fi
 # Only current product names are public downloads; command compatibility stays inside installed services.
-(cd "$OUT/bin" && shasum -a 256 *.gz > SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
+(cd "$OUT/bin" && { if [ -f deployed-commits.txt ]; then shasum -a 256 -- *.gz deployed-commits.txt; else shasum -a 256 -- *.gz; fi; } > SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
 
 # The manifest hubs update from: version, build number, commit and every download's sha256 (not signed, the user's
 # call: it guards against a broken download over HTTPS, docs/operations/hub-update.md "Security").
@@ -485,7 +505,7 @@ mkdir -p "$OUT/site/public/dl"
 # The slot not served now (a when nothing is): the release before stays in the other one until the next release.
 SLOT="$(select_next_slot)"
 printf '%s\n' "$SLOT" > "$OUT/bin/SLOT"
-cp "$OUT/bin/SHA256SUMS" "$OUT/bin/VERSION" "$OUT/bin/latest.json" "$OUT/bin/SLOT" "$OUT/site/public/dl/"
+cp "$OUT/bin/SHA256SUMS" "$OUT/bin/VERSION" "$OUT/bin/latest.json" "$OUT/bin/SLOT" "$OUT/bin/deployed-commits.txt" "$OUT/site/public/dl/"
 cp "$OUT/install.sh" "$OUT/site/public/install.sh"
 python3 scripts/deploy/check_asset_sizes.py "$OUT/site/public"
 # The core edition goes up only when asked (PERSONA_PUBLISH_CORE=1): its small files with the site, its downloads to
@@ -494,6 +514,7 @@ PUBLISH_CORE=""
 if [ -d "$CORE/dl" ] && [ "${PERSONA_PUBLISH_CORE:-0}" = 1 ]; then
   PUBLISH_CORE=1
   cp "$CORE/dl/core-SHA256SUMS" "$CORE/dl/core-VERSION" "$CORE/dl/core-latest.json" "$OUT/site/public/dl/"
+  [ ! -f "$CORE/dl/core-deployed-commits.txt" ] || cp "$CORE/dl/core-deployed-commits.txt" "$OUT/site/public/dl/"
 fi
 if [ -n "${NO_DEPLOY:-}" ]; then
   echo "personad $VERSION built and checked in $OUT (not deployed)."
@@ -552,12 +573,16 @@ settled "served dl/VERSION" served_is VERSION "$OUT/bin/VERSION" \
   || { echo "deployed, but $PERSONA_PUBLISH_URL/dl/VERSION says '$(curl -fsSL "$PERSONA_PUBLISH_URL/dl/VERSION" 2>/dev/null)'" >&2; exit 1; }
 settled "served dl/SHA256SUMS" same_as_served dl/SHA256SUMS "$OUT/bin/SHA256SUMS" || exit 1
 settled "served dl/latest.json" same_as_served dl/latest.json "$OUT/bin/latest.json" || exit 1
+settled "served dl/deployed-commits.txt" same_as_served dl/deployed-commits.txt "$OUT/bin/deployed-commits.txt" || exit 1
 settled "the served downloads" check_served "$OUT/bin/SHA256SUMS" "$SLOT" || exit 1
 for v in "${VERSIONS[@]}"; do
   settled "dl/$v/" check_versioned "$OUT/bin" "$v" || exit 1
 done
 if [ -n "$PUBLISH_CORE" ]; then
   settled "served dl/core-latest.json" same_as_served dl/core-latest.json "$CORE/dl/core-latest.json" || exit 1
+  if [ -f "$CORE/dl/core-deployed-commits.txt" ]; then
+    settled "served dl/core-deployed-commits.txt" same_as_served dl/core-deployed-commits.txt "$CORE/dl/core-deployed-commits.txt" || exit 1
+  fi
   settled "the served core downloads" check_served "$CORE/dl/core-SHA256SUMS" "$SLOT" || exit 1
 fi
 site_language_result || exit 1

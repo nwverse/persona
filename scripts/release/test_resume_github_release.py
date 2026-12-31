@@ -41,7 +41,9 @@ class ResumeGitHubReleaseTests(unittest.TestCase):
     def test_existing_manifest_build_and_bytes_are_reused(self):
         manifest = json.dumps({"commit": self.commit, "build": 202611110800}).encode()
         archive = b"previous signed archive"
-        assets = [self.asset("ci-latest.json", manifest), self.asset("personad-darwin-arm64.gz", archive)]
+        history = ("# persona deployed commits v1\n# repo: example/project\n" + self.commit + " feat: release\n").encode()
+        assets = [self.asset("ci-latest.json", manifest), self.asset("personad-darwin-arm64.gz", archive),
+                  self.asset("deployed-commits.txt", history)]
         output, run = self.run_with(assets)
         resume_path = self.root / "resume.json"
         with patch.object(resume.subprocess, "check_output", side_effect=output), \
@@ -53,6 +55,7 @@ class ResumeGitHubReleaseTests(unittest.TestCase):
         self.assertFalse(coordinated)
         self.assertEqual((self.root / "bin/personad-darwin-arm64.gz").read_bytes(), archive)
         self.assertEqual((self.root / "bin/ci-latest.json").read_bytes(), manifest)
+        self.assertEqual((self.root / "bin/deployed-commits.txt").read_bytes(), history)
 
     def test_missing_manifest_uses_commit_time_and_bad_digest_is_rejected(self):
         assets = [self.asset("personad-darwin-arm64.gz", b"archive")]

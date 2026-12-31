@@ -113,6 +113,9 @@ func VerifyRelease(ctx context.Context, dir string, m *Manifest) error {
 			}
 		}
 	}
+	if err := verifyDeployedCommits(dir, m); err != nil {
+		return err
+	}
 	return nil
 }
 

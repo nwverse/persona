@@ -18,10 +18,13 @@ import (
 // Artifacts are the verified files of one selection, copied under the update's staging directory (StagedDir).
 // The zero Artifacts holds none.
 type Artifacts struct {
-	selection        Selection
-	hub, nodes       string            // the personad binary; the computers' packages, "" when none are staged
-	programs         map[string]string // the programs beside personad: name -> binary
-	preflightProgram string
+	selection              Selection
+	hub, nodes             string            // the personad binary; the computers' packages, "" when none are staged
+	programs               map[string]string // the programs beside personad: name -> binary
+	deployedCommits        string            // staged deployed-commits.txt, installed on confirmation
+	deployedCommitsSHA256  string            // verified SHA-256 of staged deployed-commits.txt
+	deployedCommitsHandled bool              // true once this Hub adjudicated deployed-commits against the full manifest
+	preflightProgram       string
 }
 
 // Files are where the installer finds the personad binary, the programs beside it, the computers' packages and the
@@ -194,6 +197,15 @@ func (a *Artifacts) stage(ctx context.Context, p SourcePolicy, d prepareDeps) er
 			return err
 		}
 	}
+	if !p.development {
+		a.deployedCommitsHandled = true
+		if path, digest, err := d.downloadDeployedCommits(ctx, r, staged); err == nil {
+			a.deployedCommits = path
+			a.deployedCommitsSHA256 = digest
+		} else if !update.IsNotFound(err) {
+			d.Logf("update: %s not staged (continuing without release history): %v", update.DeployedCommitsName, err)
+		}
+	}
 	if p.development {
 		// Every program and Node package has an independent verified copy in
 		// staged. Only the disposable checkout/build output is removed here;
@@ -302,4 +314,18 @@ func (d prepareDeps) download(ctx context.Context, r *update.Published, f update
 	d.Logf("update: %v", err)
 	d.SourceMoved(src, moved.Now)
 	return "", i18n.Err("hub-selfupdate.err_release_moved", i18n.Args{"version": r.Manifest.Version, "newer": moved.Now.Manifest.Version})
+}
+
+func (d prepareDeps) downloadDeployedCommits(ctx context.Context, r *update.Published, dir string) (string, string, error) {
+	base := r.Source
+	if base == "" {
+		src, err := d.InstallSource(r.Manifest)
+		if err != nil {
+			return "", "", err
+		}
+		base = src.URL
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, deployedCommitsDownloadTimeout)
+	defer cancel()
+	return update.DownloadDeployedCommits(fetchCtx, d.Client, base, r.Manifest, dir)
 }

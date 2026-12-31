@@ -196,6 +196,7 @@ jobs:
       - uses: actions/checkout@v4
         if: steps.owner.outputs.release_pr == 'false'
         with:
+          fetch-depth: 0 # Full commit history for deployed-commits.txt and manifest ancestors.
           persist-credentials: false
       - name: Select reusable Release build
         if: steps.owner.outputs.release_pr == 'false'
@@ -270,8 +271,18 @@ jobs:
               gzip -n -9 -c "$bin" > "$bin.gz"
             done
           done
-          (cd build-publish/bin && shasum -a 256 -- *.gz > ci-SHA256SUMS && printf '%s\n' "$VERSION" > VERSION)
+          rm -f build-publish/bin/ci-SHA256SUMS
           python3 scripts/release/resume_github_release.py restore --repository "$GH_REPO" --tag "$RELEASE_TAG" --commit "$COMMIT" --directory build-publish --resume "$RUNNER_TEMP/release-resume.json" --plan "$RUNNER_TEMP/plan.json"
+          (
+            cd build-publish/bin
+            test -f deployed-commits.txt
+            if [ -f ci-SHA256SUMS ]; then
+              grep -v '\.exe\.gz$' ci-SHA256SUMS | shasum -a 256 -c -
+            else
+              shasum -a 256 -- *.gz deployed-commits.txt > ci-SHA256SUMS
+            fi
+            printf '%s\n' "$VERSION" > VERSION
+          )
           if [ "$has_manifest" != True ]; then
             notes="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["changelog"])' "$RUNNER_TEMP/plan.json")"
             "$host" release manifest --plan "$RUNNER_TEMP/plan.json" --notes "$notes" --dir build-publish/bin --version "$VERSION" --build "$build" --commit "$COMMIT" --channel "$RELEASE_CHANNEL" --out build-publish/bin/ci-latest.json
@@ -287,7 +298,7 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          for f in build-publish/bin/*.gz build-publish/install.sh build-publish/bin/VERSION build-publish/bin/ci-latest.json build-publish/bin/ci-SHA256SUMS; do
+          for f in build-publish/bin/*.gz build-publish/install.sh build-publish/bin/deployed-commits.txt build-publish/bin/VERSION build-publish/bin/ci-latest.json build-publish/bin/ci-SHA256SUMS; do
             test -f "$f" || continue
             name="${f##*/}"
             case "$name" in

@@ -89,24 +89,27 @@ func syncDir(dir string) {
 // piece of hub state outside Postgres, because going back must work when the new version cannot reach the database
 // or does not start at all.
 type Pending struct {
-	FromVersion string                `json:"from_version"`
-	FromBuild   int64                 `json:"from_build"`
-	ToVersion   string                `json:"to_version"`
-	ToBuild     int64                 `json:"to_build"`
-	Target      string                `json:"target"` // the binary the hub runs
-	Prev        string                `json:"prev"`   // the one to go back to
-	Started     time.Time             `json:"started"`
-	Online      []string              `json:"online"` // previously connected Nodes; only ordinary updates wait for them
-	Starts      int                   `json:"starts"` // how many times the new version started (crash loops)
-	Auto        bool                  `json:"auto"`
-	PID         int                   `json:"pid"`        // the hub's process
-	Args        []string              `json:"args"`       // how it was started
-	HealthURL   string                `json:"health_url"` // where the watchdog asks
-	Nodes       string                `json:"nodes"`      // the downloaded node binaries, put in place once confirmed
-	Development *DevelopmentCandidate `json:"development,omitempty"`
-	Backup      *DevelopmentBackup    `json:"backup,omitempty"`
-	Web         string                `json:"web,omitempty"`
-	WebPrev     string                `json:"web_prev,omitempty"`
+	FromVersion            string                `json:"from_version"`
+	FromBuild              int64                 `json:"from_build"`
+	ToVersion              string                `json:"to_version"`
+	ToBuild                int64                 `json:"to_build"`
+	Target                 string                `json:"target"` // the binary the hub runs
+	Prev                   string                `json:"prev"`   // the one to go back to
+	Started                time.Time             `json:"started"`
+	Online                 []string              `json:"online"` // previously connected Nodes; only ordinary updates wait for them
+	Starts                 int                   `json:"starts"` // how many times the new version started (crash loops)
+	Auto                   bool                  `json:"auto"`
+	PID                    int                   `json:"pid"`        // the hub's process
+	Args                   []string              `json:"args"`       // how it was started
+	HealthURL              string                `json:"health_url"` // where the watchdog asks
+	Nodes                  string                `json:"nodes"`      // the downloaded node binaries, put in place once confirmed
+	DeployedCommits        string                `json:"deployed_commits,omitempty"`
+	DeployedCommitsSHA256  string                `json:"deployed_commits_sha256,omitempty"`
+	DeployedCommitsHandled bool                  `json:"deployed_commits_handled,omitempty"`
+	Development            *DevelopmentCandidate `json:"development,omitempty"`
+	Backup                 *DevelopmentBackup    `json:"backup,omitempty"`
+	Web                    string                `json:"web,omitempty"`
+	WebPrev                string                `json:"web_prev,omitempty"`
 	// ControlledAttempt binds rollback to the install journal that this switch prepared.
 	ControlledAttempt string `json:"controlled_attempt,omitempty"`
 	// ControlledReady means all candidate programs are in place and may be admitted as a standby.

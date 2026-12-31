@@ -62,7 +62,7 @@ pack)
   [ -x "$host" ] || { echo "no core-only personad for this machine ($plat) in $out/bin: it writes the manifest" >&2; exit 1; }
   # Every program says its edition in its build info: the core's the tag, the full ones never.
   for f in "$out/bin"/*; do
-    case "$f" in *.gz | *.json) continue ;; esac
+    case "$f" in *.gz | *.json | */deployed-commits.txt) continue ;; esac
     built_with_core "$f" || { echo "$f was not built with $CORE_TAG" >&2; exit 1; }
   done
   [ "$("$host" version)" = "$version" ] || { echo "the core-only personad does not report $version" >&2; exit 1; }
@@ -70,7 +70,7 @@ pack)
     [ "$("$out/bin/$name-$plat" version -v)" = "$("$host" version -v)" ] \
       || { echo "the core edition's $name is not the same build as its personad" >&2; exit 1; }
   done
-  rm -f "$out/bin"/*.gz "$out/bin/latest.json"
+  rm -f "$out/bin"/*.gz "$out/bin/latest.json" "$out/bin/deployed-commits.txt"
   gz_pids=()
   for bin in "$out/bin"/*; do
     gzip -n -9 -c "$bin" > "$bin.gz" &
@@ -79,6 +79,15 @@ pack)
   for pid in "${gz_pids[@]}"; do
     wait "$pid"
   done
+  if [ -n "$full" ] && [ -f "$full/deployed-commits.txt" ]; then
+    cp "$full/deployed-commits.txt" "$out/bin/deployed-commits.txt"
+  elif git rev-parse --verify "${commit}^{commit}" >/dev/null 2>&1; then
+    core_repo="${PERSONA_RELEASE_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
+    if [ -z "$core_repo" ] && [[ "${PERSONA_UPDATE_URL:-}" =~ ^https://github\.com/([^/]+/[^/]+)/releases/ ]]; then
+      core_repo="${BASH_REMATCH[1]}"
+    fi
+    python3 scripts/deploy/deployed_commits.py --commit "$commit" ${core_repo:+--repo "$core_repo"} --no-open-prs --out "$out/bin/deployed-commits.txt" || true
+  fi
   notes=""
   if [ -n "${PERSONA_RELEASE_PLAN:-}" ]; then
     notes="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("changelog",""))' "$PERSONA_RELEASE_PLAN")"
@@ -107,7 +116,12 @@ pack)
   mkdir -p "$out/dl"
   for f in "$out/bin"/*.gz; do ln "$f" "$out/dl/core-${f##*/}" 2>/dev/null || cp "$f" "$out/dl/core-${f##*/}"; done
   cp "$out/bin/latest.json" "$out/dl/core-latest.json"
-  (cd "$out/dl" && shasum -a 256 core-*.gz > core-SHA256SUMS && printf '%s\n' "$version" > core-VERSION)
+  if [ -f "$out/bin/deployed-commits.txt" ]; then
+    cp "$out/bin/deployed-commits.txt" "$out/dl/core-deployed-commits.txt"
+    (cd "$out/dl" && shasum -a 256 -- core-*.gz core-deployed-commits.txt > core-SHA256SUMS && printf '%s\n' "$version" > core-VERSION)
+  else
+    (cd "$out/dl" && shasum -a 256 -- core-*.gz > core-SHA256SUMS && printf '%s\n' "$version" > core-VERSION)
+  fi
   echo "core edition $version: $(ls "$out/dl"/core-*.gz | wc -l | tr -d ' ') downloads in $out/dl"
   ;;
 *) usage ;;

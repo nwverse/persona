@@ -1,14 +1,19 @@
 package updateprogram
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/update"
 )
+
+var deployedCommitsDownloadTimeout = 10 * time.Second
 
 // PublishConfirmedNodes publishes the confirmed build's packages where Redeploy and standalone Managers can find
 // them. The builds of version from that carry no version file go aside first, whether node updates are on or off:
@@ -57,6 +62,83 @@ func PublishConfirmedNodes(p update.Pending, dir, version string, build update.B
 		}
 	}
 	return nil
+}
+
+// InstallConfirmedDeployedCommits atomically installs the staged deployed-commits manifest for the confirmed build
+// into the hub's runtime data directory when it matches both expectedSHA256 and the running commit. Failures are
+// logged and never block update confirmation.
+func InstallConfirmedDeployedCommits(staged, expectedSHA256, configDir, updateDir, version, commit string, logf func(string, ...any)) {
+	if staged == "" {
+		return
+	}
+	head := update.DeployedHead(version, commit)
+	if head == "" {
+		return
+	}
+	dir := configDir
+	if dir == "" {
+		dir = filepath.Dir(updateDir)
+	}
+	dest := filepath.Join(dir, update.DeployedCommitsName)
+	if err := update.InstallDeployedCommits(staged, dest, head, expectedSHA256); err != nil {
+		logf("update: install %s: %v", update.DeployedCommitsName, err)
+	}
+}
+
+// BackfillConfirmedDeployedCommits fetches and verifies deployed-commits.txt for a confirmed release upgrade prepared
+// by an older Hub whose pending.json had no deployed_commits field. It runs with a short independent timeout, skips
+// non-release builds or installations that already have matching history, and fails open without blocking confirmation.
+func BackfillConfirmedDeployedCommits(ctx context.Context, client *http.Client, resolveSource func(*update.Manifest) (Source, error), configDir, updateDir, version string, build update.Build, logf func(string, ...any)) {
+	ver := strings.TrimPrefix(strings.TrimSpace(version), "v")
+	if client == nil || resolveSource == nil || build.Channel != update.Release || ver == "" {
+		return
+	}
+	commit := strings.TrimSpace(build.Commit)
+	if !update.IsFullCommitSHA(commit) {
+		return
+	}
+	dir := configDir
+	if dir == "" {
+		dir = filepath.Dir(updateDir)
+	}
+	var existing update.DeploymentFiles
+	if existing.For(commit, update.DeployedCommitPaths(dir)) != nil {
+		return
+	}
+	m := &update.Manifest{
+		Version: ver,
+		Build:   build.Number,
+		Commit:  commit,
+		Channel: update.ChannelForVersion(ver),
+		Edition: build.Edition.Marker(),
+	}
+	src, err := resolveSource(m)
+	if err != nil || strings.TrimSpace(src.URL) == "" {
+		return
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, deployedCommitsDownloadTimeout)
+	defer cancel()
+	if err := os.MkdirAll(updateDir, 0o700); err != nil {
+		logf("update: backfill %s staging dir: %v", update.DeployedCommitsName, err)
+		return
+	}
+	tmpDir, err := os.MkdirTemp(updateDir, ".deployed-commits-*")
+	if err != nil {
+		logf("update: backfill %s temp dir: %v", update.DeployedCommitsName, err)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+	staged, digest, err := update.DownloadDeployedCommits(fetchCtx, client, src.URL, m, tmpDir)
+	if err != nil {
+		if !update.IsNotFound(err) {
+			logf("update: backfill %s (continuing without release history): %v", update.DeployedCommitsName, err)
+		}
+		return
+	}
+	dest := filepath.Join(dir, update.DeployedCommitsName)
+	if err := update.InstallDeployedCommits(staged, dest, commit, digest); err != nil {
+		logf("update: install backfilled %s: %v", update.DeployedCommitsName, err)
+	}
 }
 
 // PruneDeployedCommits removes deployment commit manifests left by builds this installation has replaced. configDir

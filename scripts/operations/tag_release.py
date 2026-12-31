@@ -351,6 +351,62 @@ def check_release_manifest(assets, repository=None, expected_version=None):
             ran = True
     if not ran:
         raise ConfigError("latest.json has no personad that runs on this machine (%s) to check it with" % here)
+    dc_item = manifest.get("deployed_commits")
+    if dc_item is not None or "deployed-commits.txt" in by_name:
+        if not isinstance(dc_item, dict) or dc_item.get("name") != "deployed-commits.txt":
+            raise ConfigError("latest.json has an invalid deployed_commits entry")
+        if dc_item.get("served", "") != "" or dc_item.get("binary_sha256", "") != "":
+            raise ConfigError("latest.json deployed_commits has unexpected served or binary_sha256 field")
+        dc_path = by_name.get("deployed-commits.txt")
+        if dc_path is None:
+            raise ConfigError("latest.json lists deployed-commits.txt, which is not in the receipt")
+        if dc_path.is_symlink() or not dc_path.is_file():
+            raise ConfigError("deployed-commits.txt must be a regular file")
+        dc_bytes = dc_path.read_bytes()
+        if not dc_bytes or len(dc_bytes) > (8 << 20):
+            raise ConfigError("deployed-commits.txt has an invalid size")
+        dc_sha = hashlib.sha256(dc_bytes).hexdigest()
+        if type(dc_item.get("size")) is not int or dc_path.stat().st_size != dc_item.get("size") or dc_sha != dc_item.get("sha256"):
+            raise ConfigError("deployed-commits.txt is not the file latest.json lists (size or sha256)")
+        try:
+            dc_lines = dc_bytes.decode("utf-8", errors="strict").splitlines()
+        except UnicodeDecodeError as error:
+            raise ConfigError("deployed-commits.txt is not valid UTF-8") from error
+        if not dc_lines or dc_lines[0].strip() != "# persona deployed commits v1":
+            raise ConfigError("deployed-commits.txt is missing its header")
+        dc_repo = ""
+        dc_head = ""
+        for line in dc_lines[1:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                rest = stripped[1:].strip()
+                if rest.startswith("repo:"):
+                    dc_repo = rest[len("repo:"):].strip()
+                continue
+            candidate = stripped.split(" ", 1)[0].lower()
+            if re.fullmatch(r"[0-9a-f]{40}", candidate):
+                dc_head = candidate
+                break
+        if not dc_repo or not dc_head:
+            raise ConfigError("deployed-commits.txt is missing its repository or commit history")
+        manifest_commit = manifest.get("commit")
+        if not isinstance(manifest_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", manifest_commit.lower()):
+            raise ConfigError("latest.json is missing a valid commit for deployed-commits.txt")
+        if dc_head != manifest_commit.lower():
+            raise ConfigError("deployed-commits.txt head commit does not match latest.json commit")
+        sums_path = by_name.get("SHA256SUMS")
+        if sums_path is None:
+            raise ConfigError("SHA256SUMS is missing from the receipt for deployed-commits.txt")
+        if sums_path.is_symlink() or not sums_path.is_file():
+            raise ConfigError("SHA256SUMS must be a regular file")
+        try:
+            sums_digests = release_pr._parse_sha256sums(sums_path.read_text())
+        except release_pr.ReleaseError as error:
+            raise ConfigError(str(error)) from error
+        if sums_digests.get("deployed-commits.txt") != dc_sha:
+            raise ConfigError("SHA256SUMS does not match deployed-commits.txt")
 
 
 def check_android_index(assets, version):
@@ -790,7 +846,11 @@ def use_ci_hub_artifacts(config, tag, commit, assets, gh="gh"):
         merge_ci_windows(manifest, assets, directory)
         downloaded["latest.json"] = directory / "latest.json"
         downloaded["SHA256SUMS"] = directory / "SHA256SUMS"
-        result = [dict(item, path=str(downloaded[item["name"]])) if item["name"] in downloaded else item for item in assets]
+        result = [
+            dict(item, path=str(downloaded[item["name"]])) if item["name"] in downloaded else item
+            for item in assets
+            if item["name"] != "deployed-commits.txt" or "deployed-commits.txt" in downloaded
+        ]
         present = {item["name"] for item in result}
         result += [{"path": str(path), "name": name} for name, path in downloaded.items()
                    if name not in present and name != "ci-latest.json"]
