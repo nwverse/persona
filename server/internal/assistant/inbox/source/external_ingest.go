@@ -88,3 +88,14 @@ func (d *Desk) ExternalGroupingConfigured(ctx context.Context, src assistantwire
 	configured, err := store.ConfiguredExternalRefs(ctx, it.ExternalPath)
 	return err == nil && len(configured) > 0
 }
+
+// RestoreExternalItem puts one persisted external item back into the desk after the gate found it absent from
+// memory. The caller has already read the raw row; a malformed row is returned as an error.
+func (d *Desk) RestoreExternalItem(raw []byte) error {
+	var row record.InboxItem
+	if err := json.Unmarshal(raw, &row); err != nil {
+		return err
+	}
+	d.book.Restored(&row)
+	return nil
+}

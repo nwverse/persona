@@ -226,20 +226,19 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 			}
 		}
 	}
-	if _, ok := s.todoNow(id); ok {
+	if _, exists := s.todoNow(id); exists {
 		return nil
 	}
-	d, ok := s.externalDirection(ctx, dest.Scope)
-	if !ok {
-		return errors.New("the direction for an external to-do is unavailable")
-	}
-	if title := source.ExternalTodoTitle(work, inboxTodoTitleMax); title != "" {
-		origin := source.ExternalTodoOrigin(d, dest.Scope)
-		_, err := s.createTaskTodoAs(ctx, id, title, taskapp.ExternalUpdateText(work.ExternalInboxEvent), origin,
-			"", d.Project, string(work.InboxID), "", string(dest.Scope.ID))
+	d, directionOK := s.externalDirection(ctx, dest.Scope)
+	title := source.ExternalTodoTitle(work, inboxTodoTitleMax)
+	create, err := source.ExternalTodoCreate(directionOK, title != "")
+	if err != nil || !create {
 		return err
 	}
-	return nil
+	origin := source.ExternalTodoOrigin(d, dest.Scope)
+	_, err = s.createTaskTodoAs(ctx, id, title, taskapp.ExternalUpdateText(work.ExternalInboxEvent), origin,
+		"", d.Project, string(work.InboxID), "", string(dest.Scope.ID))
+	return err
 }
 
 func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWork) error {

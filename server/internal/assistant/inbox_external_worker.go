@@ -2,18 +2,15 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
-	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 type externalTarget = w.ExternalInboxTarget
@@ -97,11 +94,9 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		if err != nil || len(raw) == 0 {
 			return TierNoise, err
 		}
-		var row record.InboxItem
-		if err := json.Unmarshal(raw, &row); err != nil {
+		if err := s.inbox.sources.RestoreExternalItem(raw); err != nil {
 			return TierNoise, err
 		}
-		s.inbox.Restored(&row)
 		if tier, current, there = s.inbox.sources.Gate(work, cfg, readable); !there {
 			return TierNoise, nil
 		}
@@ -113,14 +108,13 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 }
 
 func (s *Service) askExternalInboxTriage(ctx context.Context, input externalTriageInput) ([]externalVerdict, error) {
-	raw, err := json.Marshal(input)
+	system, raw, maxTokens, err := source.ExternalTriageRequest(answerLanguage(s.hello(ctx).Locale), input)
 	if err != nil {
 		return nil, err
 	}
 	var answer struct {
 		Results []externalVerdict `json:"results"`
 	}
-	system := prompts.RenderExternalInboxTriage(answerLanguage(s.hello(ctx).Locale))
-	err = s.inboxModelJSON(ctx, w.PurposeInboxTriageRoute, system, string(raw), 400+len(input.Summaries)*250, &answer)
+	err = s.inboxModelJSON(ctx, w.PurposeInboxTriageRoute, system, raw, maxTokens, &answer)
 	return answer.Results, err
 }

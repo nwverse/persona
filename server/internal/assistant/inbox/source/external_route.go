@@ -147,6 +147,15 @@ func ExternalTodoTitle(work w.ExternalInboxWork, max int) string {
 	return clipExternalRunes(text, max)
 }
 
+// ExternalTodoCreate decides whether an external item should create its to-do once the row is known absent. A missing
+// authorizing direction is an error; an item without a usable title is skipped. The root owns the actual create.
+func ExternalTodoCreate(directionOK, hasTitle bool) (bool, error) {
+	if !directionOK {
+		return false, errors.New("the direction for an external to-do is unavailable")
+	}
+	return hasTitle, nil
+}
+
 // ExternalTodoOrigin is the conversation a created to-do belongs to: its authorizing direction, unless that is an
 // outside direction (which has no local conversation).
 func ExternalTodoOrigin(d directionowner.Direction, scope w.ExternalInboxTarget) string {
