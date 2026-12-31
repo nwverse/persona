@@ -105,9 +105,6 @@ func TestNoDirectLazyEvidenceAccess(t *testing.T) {
 			"RestoreBackup":                          "updates Claims on hydrated entry during backup restore",
 			"updateEntryClaimsAfterProposalEvidence": "updates Claims on hydrated entry after proposal mutation",
 		},
-		"internal/curate/consolidate.go": {
-			"afterWrong": "assigns state-loaded evidence to a local probe copy used only for lineage decisions",
-		},
 		"internal/curate/daily.go": {
 			"stampAndTrackRecordingEntries": "mutates Evidence version fields strictly after c.mutateEntry(id) hydrates the entry",
 		},

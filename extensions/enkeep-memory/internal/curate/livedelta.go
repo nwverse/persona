@@ -144,8 +144,7 @@ func (c *Curator) wrongLineageBlocks(e *entry.Entry, id string, includePending b
 // wrongLineageDecision checks persisted corrections and, for ordinary writes,
 // corrections that arrived while the primary store was busy.
 func (c *Curator) wrongLineageDecision(e *entry.Entry, id string, includePending bool) store.OwnerRestatementDecision {
-	decision := store.CheckOwnerRestatement(c.St.S, e, id, c.wrongLineageTombstones(includePending), c.loc())
-	return decision
+	return store.CheckOwnerRestatement(c.St.S, e, id, c.wrongLineageTombstones(includePending), c.loc())
 }
 
 func (c *Curator) nextEpochLocked(stateEpoch uint64) uint64 {

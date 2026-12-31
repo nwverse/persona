@@ -975,14 +975,18 @@ func ApplyLiveDeltaOverlay(base *State, snap *LiveDeltaSnapshot) (*State, []entr
 			for id, e := range out.Entries {
 				if e != nil && len(MatchingTombstones(e, id, removed)) > 0 &&
 					!IsCurrentLineageBlocked(e, id, out.WrongLineages) {
-					mutableEntry(id).RestoreWrong(verdict)
+					if _, live := out.LiveRestatement(e, id, removed); !live {
+						mutableEntry(id).RestoreWrong(verdict)
+					}
 				}
 			}
 			restoreEntry := func(id string) {
 				if e := mutableEntry(id); e != nil {
 					e.Deleted = false
 					if len(MatchingTombstones(e, id, out.WrongLineages)) == 0 {
-						e.RestoreWrong(verdict)
+						if _, live := out.LiveRestatement(e, id, removed); !live {
+							e.RestoreWrong(verdict)
+						}
 					}
 					e.Updated = ev.At
 				}
@@ -1368,7 +1372,7 @@ func MergeLineageTombstones(base, added, restored []entry.LineageTombstone) []en
 	return out
 }
 
-// matchingTombstones returns the active lineage records matching entry e (or id).
+// MatchingTombstones returns the active lineage records matching entry e (or id).
 func MatchingTombstones(e *entry.Entry, id string, tombstones []entry.LineageTombstone) []entry.LineageTombstone {
 	if len(tombstones) == 0 {
 		return nil

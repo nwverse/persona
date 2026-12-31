@@ -5,11 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 )
 
 type OwnerRestatementDecision struct {
@@ -35,6 +36,17 @@ func RestatementID(oldID, markedAt, level string) string {
 	}
 	sum := sha256.Sum256([]byte(oldID + "\x00" + strings.TrimSpace(markedAt) + "\x00" + level))
 	return prefix + "-" + hex.EncodeToString(sum[:5])
+}
+func (s *State) LiveRestatement(e *entry.Entry, id string, removed []entry.LineageTombstone) (string, bool) {
+	for _, ts := range MatchingTombstones(e, id, removed) {
+		want := RestatementID(LineageStableKey(ts), ts.MarkedAt, string(e.Grain))
+		if want != stripDeltaIDPrefix(id) {
+			if r := s.Entries[want]; r != nil && r.Live() {
+				return want, true
+			}
+		}
+	}
+	return "", false
 }
 func tombstoneAt(ts entry.LineageTombstone, loc *time.Location) (time.Time, string, bool) {
 	value := strings.TrimSpace(ts.MarkedAt)
@@ -78,14 +90,8 @@ func IsCurrentLineageBlocked(e *entry.Entry, id string, tombstones []entry.Linea
 		return true
 	}
 	matches := MatchingTombstones(e, id, tombstones)
-	if len(matches) == 0 {
-		return false
-	}
-	latest, _ := latestTombstone(matches, time.Local)
-	if len(latest.EvidenceIDs) == 0 {
-		return true
-	}
-	return id != RestatementID(LineageStableKey(latest), latest.MarkedAt, string(e.Grain))
+	latest, ok := latestTombstone(matches, time.Local)
+	return ok && id != RestatementID(LineageStableKey(latest), latest.MarkedAt, string(e.Grain))
 }
 func ExternalTombstoneBlocks(e *entry.Entry, ids, texts []string, entryTS, allTS []entry.LineageTombstone, loc *time.Location) bool {
 	latest, _ := latestTombstone(MatchingTombstones(e, e.ID, entryTS), loc)

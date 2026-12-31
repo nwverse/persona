@@ -494,7 +494,6 @@ func (c *Curator) observePrimaryWithClaimsLocked(e *entry.Entry, run string, che
 		c.recordObservedForClaimsReread(old.ID, e.Evidence)
 		return old.ID
 	}
-	e.ID = id
 	if restatement {
 		e.First, e.Last, e.Count = "", "", 0
 		if day != "" && entry.KindOf(e) == entry.KindRules {

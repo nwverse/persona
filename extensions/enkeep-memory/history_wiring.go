@@ -288,6 +288,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 		return plan, nil
 	}
 
+	allLineages := slices.Concat(st.S.WrongLineages, pendingTombstones)
 	lookupEntry := func(id string) (*entry.Entry, bool) {
 		if overlay != nil {
 			if e, ok := overlay[id]; ok {
@@ -307,8 +308,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			plan.SkippedNoEvidence++
 			continue
 		}
-		if store.IsCurrentLineageBlocked(e, e.ID, st.S.WrongLineages) ||
-			store.IsCurrentLineageBlocked(e, e.ID, pendingTombstones) {
+		if store.IsCurrentLineageBlocked(e, e.ID, allLineages) {
 			plan.SkippedProtected++
 			continue
 		}
@@ -324,8 +324,7 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			return false
 		}
 		return history.IsProtectedHistoryEntry(cand) ||
-			store.IsCurrentLineageBlocked(cand, cand.ID, st.S.WrongLineages) ||
-			store.IsCurrentLineageBlocked(cand, cand.ID, pendingTombstones)
+			store.IsCurrentLineageBlocked(cand, cand.ID, allLineages)
 	}
 
 	// Build exact-ID and cross-ID protection lookups across hot and cold entries

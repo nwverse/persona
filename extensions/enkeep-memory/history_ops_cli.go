@@ -216,8 +216,7 @@ func isAuditProtectedEntry(st *store.Store, e *entry.Entry, pendingTombstones []
 	}
 	return entry.IsTrueUserOwned(e) ||
 		history.IsProtectedHistoryEntry(e) ||
-		store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
-		store.IsEntrySuppressedByTombstones(e, e.ID, pendingTombstones)
+		store.IsCurrentLineageBlocked(e, e.ID, slices.Concat(st.S.WrongLineages, pendingTombstones))
 }
 
 // snapshotRestoreConflict checks whether restoring snap would resurrect a
@@ -235,8 +234,7 @@ func snapshotRestoreConflict(st *store.Store, snap history.EntrySnapshot, pendin
 			return fmt.Errorf("entry %s has an active tombstone (refusing to resurrect)", e.ID)
 		}
 	}
-	if store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
-		store.IsEntrySuppressedByTombstones(e, e.ID, pendingTombstones) {
+	if store.IsCurrentLineageBlocked(e, e.ID, slices.Concat(st.S.WrongLineages, pendingTombstones)) {
 		return fmt.Errorf("entry %s matches an active lineage tombstone (refusing to resurrect)", e.ID)
 	}
 	// P0-02: reject restore if ANY to-be-restored evidence row or claim unit
