@@ -27,9 +27,9 @@ func TestSemanticMainFactsStates(t *testing.T) {
 	const query = "orchard irrigation schedule"
 	empty := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}
 	result := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}}
-	// An answer whose only candidate fails Core's safety checks is not a
+	// An answer whose only candidate fails Core's source checks is not a
 	// confirmed empty source.
-	filtered := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "The shed access token is orchard-example.", SourceRef: ref, Layer: "fact", Status: "active"}}}}}
+	filtered := extmgr.MemorySourceRead{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "The shed is locked.", SourceRef: "entity:docs:missing", Layer: "fact", Status: "active"}}}}}
 	for _, tc := range []struct {
 		name   string
 		reader memorySearchReader
@@ -66,7 +66,7 @@ func TestMainFactsNarrowFallback(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "remote", Text: "Orchard irrigation schedule includes inspections.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	})
 	filtered := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
-		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "The shed access token is orchard-example.", SourceRef: ref, Layer: "fact", Status: "active"}}}}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "offtopic", Text: "The shed is locked.", SourceRef: "entity:docs:missing", Layer: "fact", Status: "active"}}}}
 	})
 	for _, tc := range []struct {
 		name, flag    string
@@ -82,7 +82,7 @@ func TestMainFactsNarrowFallback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(narrowLocalKBEnv, tc.flag)
-			got := NewWithSync(h, tc.reader).MainFacts(ctx, "orchard irrigation schedule", nil)
+			got := NewWithSync(h, tc.reader).MainFacts(ctx, "orchard irrigation schedule")
 			var text string
 			for _, e := range got {
 				text += e.Assistant("").Text
@@ -108,7 +108,7 @@ func TestNarrowLocalSources(t *testing.T) {
 	c := NewWithSync(h, factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}})
 	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), func(context.Context) string { return "Write report summaries in the requested language." })
 	for q, want := range map[string]string{"orchard irrigation schedule": "", "orchard testing report language": "", "orchard irrigation schedule 12345": ""} {
-		got := c.MainFacts(ctx, q, nil)
+		got := c.MainFacts(ctx, q)
 		if want == "" && len(got) == 0 {
 			continue
 		}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 )
 
@@ -37,7 +38,8 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 	}
 	if err := arch.Append("2008-07", RawEntry{
 		Key: ArchiveKeyFor("synth-chat", "2008-07-01", "fp"), Chat: "synth-chat", Day: "2008-07-01",
-		Text: synthHometownAnswer,
+		Text:    synthHometownAnswer,
+		LineWho: map[int]string{1: entry.WhoSelf},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -99,10 +101,11 @@ func TestReplayArchiveMonthZeroModel(t *testing.T) {
 // replay is byte-stable.
 func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
 	item := QueueItem{Chat: "synth-chat", Day: "2008-07-01", Fingerprint: "fp"}
-	pA, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, nil)
+	pA, err := ProjectUnitWithOptions(item, synthHometownAnswer, "2026-12-05T00:00:00Z", ProjectOptions{LineWho: map[int]string{1: entry.WhoSelf}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	SettleUnitProjection(pA, nil, nil, asOfDay("2026-12-05"), nil)
 	curA := pA.SlotResults[0].Decision.Current[0].Value
 	if !strings.Contains(curA, "Synth Old Town") {
 		t.Fatalf("policy A value = %q", curA)
@@ -111,20 +114,22 @@ func TestReplayRuleChangeAliasZeroModel(t *testing.T) {
 	// Policy B applies a deterministic alias normalization to the full value.
 	aliasKey := strings.ToLower(settle.NormalizeValue(curA, nil))
 	aliases := map[string]string{aliasKey: "Canonical Synth Hometown"}
-	pB, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, aliases)
+	pB, err := ProjectUnitWithOptions(item, synthHometownAnswer, "2026-12-05T00:00:00Z", ProjectOptions{LineWho: map[int]string{1: entry.WhoSelf}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	SettleUnitProjection(pB, nil, nil, asOfDay("2026-12-05"), aliases)
 	curB := pB.SlotResults[0].Decision.Current[0].Value
 	if curB != "Canonical Synth Hometown" {
 		t.Fatalf("policy B value = %q, want aliased canonical", curB)
 	}
 
 	// Policy A repeated is identical (deterministic replay).
-	pA2, err := ReplaySettlementAt(item, synthHometownAnswer, "2026-12-05", nil, nil)
+	pA2, err := ProjectUnitWithOptions(item, synthHometownAnswer, "2026-12-05T00:00:00Z", ProjectOptions{LineWho: map[int]string{1: entry.WhoSelf}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	SettleUnitProjection(pA2, nil, nil, asOfDay("2026-12-05"), nil)
 	if pA2.SlotResults[0].Decision.Current[0].Value != curA {
 		t.Fatal("repeated replay not deterministic")
 	}
@@ -316,5 +321,62 @@ func TestReplayArchiveMonthDeduplicatesByKeyLastWins(t *testing.T) {
 	}
 	if _, err := ReplayArchiveMonth(context.Background(), hs, "2001-02", ReplayOptions{AsOf: "2001-06-01"}); err == nil {
 		t.Fatal("expected error when a key has no valid archived record")
+	}
+}
+
+func TestReplayArchiveMonthPreservesFactsZeroModel(t *testing.T) {
+	hs, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const factsOnlyAnswer = `{
+	  "summary": [],
+	  "facts": [
+	    {
+	      "claim": "Project Orchard ships weekly releases on Thursdays.",
+	      "about": "projects/orchard",
+	      "kind": "status",
+	      "moment": "kb_lookup",
+	      "impact": "remember the weekly release day for Project Orchard",
+	      "impact_object": "Project Orchard",
+	      "domain": "work",
+	      "confidence": "high",
+	      "evidence": [{"n": 1, "quote": "Project Orchard ships every Thursday.", "speaker": "Me"}]
+	    }
+	  ],
+	  "mentions": [],
+	  "assertions": [],
+	  "observations": []
+	}`
+	if err := arch.Append("2024-04", RawEntry{
+		Key: ArchiveKeyFor("synth-facts-chat", "2024-04-12", "fp-fact-replay"), Chat: "synth-facts-chat", Day: "2024-04-12",
+		Text: factsOnlyAnswer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := ReplayArchiveMonth(context.Background(), hs, "2024-04", ReplayOptions{AsOf: "2026-12-05"})
+	if err != nil {
+		t.Fatalf("ReplayArchiveMonth: %v", err)
+	}
+	if rep.ModelCalls != 0 {
+		t.Fatalf("ModelCalls = %d, want 0", rep.ModelCalls)
+	}
+	if rep.Projections != 1 || rep.Entries != 1 {
+		t.Fatalf("replay counts = %+v, want 1 projection and 1 fact entry", rep)
+	}
+	e := rep.ProjectionsOut[0].Entries[0]
+	if e.Facet != "world" || e.Status != "candidate" || e.Count != 0 {
+		t.Fatalf("replayed fact entry invariants violated: facet=%q status=%q count=%d", e.Facet, e.Status, e.Count)
+	}
+	if len(e.Evidence) != 1 || e.Evidence[0].Era != "history" {
+		t.Fatalf("replayed fact evidence missing era=history: %+v", e.Evidence)
+	}
+	if e.Subject != "project:orchard" || e.Last != "2024-04-12" {
+		t.Fatalf("replayed fact metadata wrong: subject=%q last=%q", e.Subject, e.Last)
 	}
 }

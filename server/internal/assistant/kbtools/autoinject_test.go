@@ -68,7 +68,7 @@ func TestMainFactsLogsTimings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logs []string
 			c := NewWithSync(h, tc.reader, WithLogger(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }))
-			c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.query, nil)
+			c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.query)
 			if len(logs) != 1 {
 				t.Fatalf("want one line, got %v", logs)
 			}

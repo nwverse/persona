@@ -24,10 +24,13 @@ const (
 
 const standingAuthorizationsKey = "assistant.standing_authorizations"
 
+// InboxReconcileOverrideKey controls evidence-backed closure despite outstanding replies or suggestions.
+const InboxReconcileOverrideKey = "inbox.reconcile_override"
+
 // AlwaysOwnersSettings are the red-line settings the owner confirms every change of, in autonomous mode too and whatever
-// the turn holds: how much may be spent, what Agents may do for good without asking, and which names are the owner's.
+// the turn holds: how much may be spent, what Agents may do for good without asking, which names are the owner's, and whether to override Inbox reply and suggestion checks.
 func AlwaysOwnersSettings() []string {
-	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey}
+	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey, InboxReconcileOverrideKey}
 }
 
 // AlwaysOwners reports whether a change of setting key is one the owner always confirms. Of the standing authorizations a
@@ -141,7 +144,7 @@ func displaySetting(key string) bool {
 	case UIPlacementsKey, "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits",
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
-		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",
+		"labs.kb_topic_tree", "labs.side_workspace", "labs.extension_conversation", "labs.session_insights", "labs.selection_menu",
 		"labs.main_context_menu", "labs.main_tray_exclude_directions", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
 		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1",
 		"labs.readable_work_rows", "labs.covered_by_task", "labs.health_strength_atlas":

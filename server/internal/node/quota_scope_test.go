@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -14,9 +15,9 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 	codexHome := filepath.Join(home, ".codex")
 	n := &Node{
 		mu:      sync.Mutex{},
-		paths:   map[string]string{"s1": claudePath},
 		codices: &codexRegistry{mu: sync.Mutex{}, threads: map[string]codexSource{"t1": {home: codexHome}}},
 	}
+	n.localTranscripts.Paths().Replace(map[string]string{"s1": claudePath}, nil)
 	for _, tc := range []struct {
 		id, agent, want string
 	}{
@@ -35,11 +36,11 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 }
 
 func TestAgyProfileRuntimeScopeSurvivesUpdatesHistoryAndReconnect(t *testing.T) {
-	host := &runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}}
-	node := &Node{state: newState()}
+	host := saidHello(&runtimeConn{hello: runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}})
+	node := &Node{state: newRecords()}
 	row := proto.Session{SessionID: "agy-limited", Launcher: "agy", TurnErrorKind: proto.TurnErrorUsageLimit}
 	offline := normalizeRuntimeSessions(host, []proto.Session{row})[0]
-	node.state.merge(map[string]sessionState{row.SessionID: {Launcher: "agy@work"}})
+	recordtest.Load(node.state, map[string]recordtest.Row{row.SessionID: {Launcher: "agy@work"}})
 	node.decorateState(&offline, false)
 	live := node.normalizeRuntimeSessionsWithForkDenied(host, []proto.Session{row}, nil)[0]
 	history := node.normalizeRuntimeRowsWithForkDenied(host, []proto.Session{row}, func(_, text string) string { return text }, nil)[0]

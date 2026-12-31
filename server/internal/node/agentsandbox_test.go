@@ -16,9 +16,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 var macSandbox = sandbox.Support{OS: "darwin", SandboxExec: true}
@@ -98,7 +102,7 @@ func TestAssistantCLIInAgentSandbox(t *testing.T) {
 	profile := t.TempDir()
 	env := []string{"PATH=/usr/bin:/bin", "CLAUDE_CONFIG_DIR=" + profile}
 	plain := func(args []string) []string {
-		return append([]string{"/bin/zsh", shellFlag("zsh"), "unset CLAUDE_CODE_EFFORT_LEVEL; echo " + assistantShellReady + "; CLAUDE_CONFIG_DIR=" + shellQuote(profile) + ` claude "$@"`, "persona"}, args...)
+		return append([]string{"/bin/zsh", shellFlag("zsh"), "unset CLAUDE_CODE_EFFORT_LEVEL; echo " + nodeassistant.ShellReadyLine + "; CLAUDE_CONFIG_DIR=" + shellQuote(profile) + ` claude "$@"`, "persona"}, args...)
 	}
 
 	n := agentNode(t, false)
@@ -334,7 +338,7 @@ func TestCodexStartExec(t *testing.T) {
 	t.Chdir(proj)
 	for _, words := range [][]string{{"/x/personad", "launch", "codex-work"}, {"pi", "--session", "s1"}} {
 		path := "/bin/" + filepath.Base(words[0])
-		if p, argv, _, st := codexStartExec(path, words, nil, nil); p != path || !slices.Equal(argv, words) || st.State != sandbox.AgentOff {
+		if p, argv, _, st := codexstart.Exec(path, words, nil, nil, codexLoginShell(), codexBoundary{}); p != path || !slices.Equal(argv, words) || st.State != sandbox.AgentOff {
 			t.Errorf("%v: %s %q %+v", words, p, argv, st)
 		}
 	}
@@ -345,12 +349,12 @@ func TestCodexStartExec(t *testing.T) {
 	command := func(words []string) []string {
 		if runtime.GOOS != "windows" {
 			if shell, err := exec.LookPath(loginShellProgram()); err == nil {
-				return append([]string{shell, shellFlag(shell), codexNativeStartScript, "persona-codex-start", proj, "--"}, words...)
+				return append([]string{shell, shellFlag(shell), codexstart.NativeStartScript(secgate.OpGuardShellRestorePathSnippet), "persona-codex-start", proj, "--"}, words...)
 			}
 		}
 		return append([]string{"/opt/bin/codex"}, words[1:]...)
 	}
-	p, argv, env, st := codexStartExec("/opt/bin/codex", words, []string{"A=1"}, nil)
+	p, argv, env, st := codexstart.Exec("/opt/bin/codex", words, []string{"A=1"}, nil, codexLoginShell(), codexBoundary{})
 	if st.State != sandbox.AgentActive || p != argv[0] || !inSandbox(argv) || !slices.Equal(argv[3:], command(words)) || !slices.Contains(env, sandbox.AgentEnv+"=1") {
 		t.Errorf("danger-full-access: %s %q %q %+v", p, argv, env, st)
 	}
@@ -360,7 +364,7 @@ func TestCodexStartExec(t *testing.T) {
 	if wantPath == "/opt/bin/codex" {
 		want = words
 	}
-	if p, argv, _, st := codexStartExec("/opt/bin/codex", words, nil, nil); p != wantPath || !slices.Equal(argv, want) || st.State != sandbox.AgentSkipped || st.Why == "" {
+	if p, argv, _, st := codexstart.Exec("/opt/bin/codex", words, nil, nil, codexLoginShell(), codexBoundary{}); p != wantPath || !slices.Equal(argv, want) || st.State != sandbox.AgentSkipped || st.Why == "" {
 		t.Errorf("plain codex: %s %q %+v", p, argv, st)
 	}
 	if st := readAgentSandboxStatus(dir)["codex-start"]; st.State != sandbox.AgentSkipped {
@@ -510,7 +514,7 @@ func TestPaneStartOutsideTheSandboxIsRecorded(t *testing.T) {
 
 	// A managed launcher records its own start, and clears an earlier unwrapped one: the user did what the doctor said.
 	n := agentNode(t, true)
-	n.managed.byID = map[string]proto.ManagedLauncher{"work": {Name: "work"}}
+	setManagedEntries(n, map[string]proto.ManagedLauncher{"work": {Name: "work"}})
 	n.notePaneStart("claude")
 	recordAgentSandbox(n.dir, "launch claude", sandbox.AgentStatus{State: sandbox.AgentActive})
 	n.notePaneStart("work")
@@ -527,8 +531,6 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("Linux launch-exec hook integration test")
 	}
-	oldProbe := codexProbeNoDaemon
-	t.Cleanup(func() { codexProbeNoDaemon = oldProbe })
 	t.Setenv(launchhook.EnvVar, "")
 	t.Setenv(launchhook.TimeoutEnvVar, "")
 
@@ -566,8 +568,8 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 	}
 
 	// Codex shared-daemon guard: --remote and unsupported --no-daemon fail closed; supported injects --no-daemon;
-	// `personad launch` passes through codexStartExecWithHook unwrapped so launch.key stays readable.
-	if _, _, _, _, err := codexStartExecWithHook(context.Background(), "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv, nil); err == nil || !strings.Contains(err.Error(), "--remote") {
+	// `personad launch` passes through codexstart.ExecWithHook unwrapped so launch.key stays readable.
+	if _, _, _, _, err := codexstart.ExecWithHook(context.Background(), "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv, nil, codexLoginShell(), codexBoundary{}); err == nil || !strings.Contains(err.Error(), "--remote") {
 		t.Fatalf("codex --remote must fail closed: %v", err)
 	}
 	if _, _, _, _, err := launchExecWithHook(context.Background(), "codex-gw", "codex", managedLaunchOwnerFor("codex"), "/opt/bin/codex", []string{"codex", "--remote", "ws://127.0.0.1:1"}, hookEnv); err == nil || !strings.Contains(err.Error(), "--remote") {
@@ -580,16 +582,16 @@ func TestLaunchExecHookIntegrationAndGuards(t *testing.T) {
 		}
 	}
 	t.Setenv(launchhook.EnvVar, "")
-	codexProbeNoDaemon = func(context.Context, string, []string) bool { return false }
-	if _, _, _, _, err := codexStartExecWithHook(context.Background(), "/opt/bin/codex", []string{"codex", "--", "hi"}, hookEnv, nil); err == nil || !strings.Contains(err.Error(), "shared app-server daemon") {
+	oldCodex := fakeexe.Write(t, filepath.Join(t.TempDir(), "codex"), "#!/bin/sh\necho ' --remote'\n")
+	newCodex := fakeexe.Write(t, filepath.Join(t.TempDir(), "codex"), "#!/bin/sh\necho ' --remote --no-daemon'\n")
+	if _, _, _, _, err := codexstart.ExecWithHook(context.Background(), oldCodex, []string{"codex", "--", "hi"}, hookEnv, nil, codexLoginShell(), codexBoundary{}); err == nil || !strings.Contains(err.Error(), "shared app-server daemon") {
 		t.Fatalf("plain codex without --no-daemon must fail closed: %v", err)
 	}
-	codexProbeNoDaemon = func(context.Context, string, []string) bool { return true }
-	if exe, _, _, st, err := codexStartExecWithHook(context.Background(), "/opt/bin/codex", []string{"codex", "--", "hi"}, hookEnv, nil); err != nil || exe != "/usr/bin/bwrap" || st.State != sandbox.AgentActive {
+	if exe, _, _, st, err := codexstart.ExecWithHook(context.Background(), newCodex, []string{"codex", "--", "hi"}, hookEnv, nil, codexLoginShell(), codexBoundary{}); err != nil || exe != "/usr/bin/bwrap" || st.State != sandbox.AgentActive {
 		t.Fatalf("plain codex with --no-daemon failed: exe=%q st=%+v err=%v", exe, st, err)
 	}
-	if p, a, _, st, err := codexStartExecWithHook(context.Background(), "/opt/bin/personad", []string{"/opt/bin/personad", "launch", "codex-gw"}, hookEnv, nil); err != nil || p != "/opt/bin/personad" || !slices.Equal(a, []string{"/opt/bin/personad", "launch", "codex-gw"}) || st.State != sandbox.AgentOff {
-		t.Fatalf("personad launch must stay unwrapped in codexStartExecWithHook: p=%q a=%q st=%+v err=%v", p, a, st, err)
+	if p, a, _, st, err := codexstart.ExecWithHook(context.Background(), "/opt/bin/personad", []string{"/opt/bin/personad", "launch", "codex-gw"}, hookEnv, nil, codexLoginShell(), codexBoundary{}); err != nil || p != "/opt/bin/personad" || !slices.Equal(a, []string{"/opt/bin/personad", "launch", "codex-gw"}) || st.State != sandbox.AgentOff {
+		t.Fatalf("personad launch must stay unwrapped in codexstart.ExecWithHook: p=%q a=%q st=%+v err=%v", p, a, st, err)
 	}
 
 	// Herdr resume guard: managed resumes propagate hook env and fail closed when unsayable; non-hooked panes (such as agy) are not overwritten.

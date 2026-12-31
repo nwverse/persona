@@ -22,6 +22,7 @@ func TestInboxTaskOwnerBotHandoffPolicy(t *testing.T) {
 		{"ordinary human chat", "larkcli", KindDM, true},
 		{"legacy human chat", "larkcli", KindBot, true},
 		{"another connector's kind", "example", "bot_handoff", true},
+		{"another connector's copy of a Lark chat", "example", KindBot, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it := &record.InboxItem{Source: tc.source, Kind: tc.kind, SourceTrusted: boolPtr(tc.source == "larkcli"), Connector: taskNotification("ou_example")}
@@ -97,7 +98,7 @@ func TestInboxTaskOwnerBotHandoffStaleLinkDoesNotSignal(t *testing.T) {
 	it := linkedItem(s, "larkcli:owner-request", todo.ID, "message", "Check account limits", 1)
 	it.Source, it.Kind, it.Connector, it.SourceTrusted = "larkcli", "bot_handoff", taskNotification("ou_example"), boolPtr(true)
 
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	if signal, ok := pendingInbox(s, todo.ID); ok {
 		t.Fatalf("the owner's request raised a third-party task signal: %+v", signal)
 	}
@@ -117,7 +118,7 @@ func TestInboxTaskOwnerBotHandoffDoesNotFollowContinuation(t *testing.T) {
 	it.Source, it.Kind, it.Connector, it.SourceTrusted = "larkcli", "bot_handoff", taskNotification("ou_example"), boolPtr(true)
 	s.inbox.Release()
 
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, nil)
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), nil)
 	if got := linkOf(s, it); got != previous.ID {
 		t.Fatalf("an excluded owner request followed the task to %q", got)
 	}

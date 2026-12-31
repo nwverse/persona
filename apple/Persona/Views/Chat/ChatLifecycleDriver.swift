@@ -910,7 +910,7 @@ extension ChatView {
     }
 
     var title: String {
-        if backgroundActivity { return String(localized: "Background activity") }
+        if backgroundActivity && !readOnlyTranscript { return String(localized: "Background activity") }
         if style == .dev, let t = host?.title, !t.isEmpty { return t }
         if style == .dev, let s = session, let tab = s.displayTabName(preferTab: preferHerdrTabName) { return tab }
         let t = session?.title ?? ""
@@ -1093,11 +1093,13 @@ final class ChatScratch {
         let itemsRevision: Int
         let frozenCut: Int?
 
-        init(_ store: ChatStore, frozenCut: Int?) {
+        init(_ store: ChatStore, frozenCut: Int?, usesPublishedBlocks: Bool = true) {
             session = store.key
             revision = frozenCut == nil ? store.version : store.prefixRevision
-            // Appending after a frozen cut leaves the frozen prefix reusable; live mode tracks `itemsRevision`.
-            itemsRevision = frozenCut == nil ? store.itemsRevision : 0
+            // Published-blocks mode renders `store.blocks` and waits for `store.version` to advance after
+            // `scheduleRebuild()` finishes, avoiding a premature cache miss against stale blocks on `items.didSet`.
+            // Non-published-blocks paths (branch history / unfrozen rebuilds) keep tracking `itemsRevision`.
+            itemsRevision = (frozenCut == nil && !usesPublishedBlocks) ? store.itemsRevision : 0
             self.frozenCut = frozenCut
         }
     }
@@ -1329,6 +1331,12 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// This page has projected its lines once: only its first projection may build just the newest blocks.
+    var projectedOnce = false
+    /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
+    var tailWindow: ChatTailFirst.Window?
+    /// The list on screen was built from only the newest blocks; the rest is due (`ChatView.hydrateTail`).
+    var showsTail = false
     #if DEBUG
     var linesCacheHits = 0
     var linesCacheMisses = 0

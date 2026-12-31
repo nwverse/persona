@@ -57,7 +57,7 @@ func BenchmarkMainFactsLatency(b *testing.B) {
 			var hits int
 			for b.Loop() {
 				start := time.Now()
-				rows := c.mainFacts(ctx, query, nil, archive)
+				rows := c.mainFacts(ctx, query, archive)
 				worst = max(worst, time.Since(start))
 				if len(rows) > 0 {
 					hits++

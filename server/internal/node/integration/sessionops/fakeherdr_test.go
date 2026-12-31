@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -28,6 +29,7 @@ type terminal struct {
 	agentStatus string // agent_status for the reported agent
 	agentID     string // agent_session id; defaults to the Codex thread
 	agentCwd    string // cwd for the reported agent
+	paneID      string // pane_id reported in snapshot; defaults to pane ("w1:p1")
 	screen      string // plain pane.read answer; "" keeps the legacy one-line screen
 	screenANSI  string // ansi pane.read answer; "" falls back to screen
 	// beforeAnswer, when set, runs after the recorded state is updated but before the reply is written. It may mutate
@@ -44,6 +46,10 @@ type terminal struct {
 	// startScripts records the exact bytes of each agent-start-*.sh file the node wrote, keyed by its path, read when
 	// the pane.send_input that sources it is answered (the file removes itself on run).
 	startScripts map[string]string
+	// focus is the pane herdr shows, "" when it does not say. With one, a subscription to the focus events stays open.
+	focus     string
+	focusSubs []net.Conn
+	focusAsks []string // the pane of each pane.focus request, in order
 }
 
 // herdrError is the wire shape of a herdr error answer.
@@ -147,6 +153,40 @@ func (h *terminal) serve(conn net.Conn) {
 	}
 	answerLine, _ := json.Marshal(reply)
 	_, _ = conn.Write(append(answerLine, '\n'))
+	if asked.Method == "events.subscribe" && strings.Contains(string(asked.Params), "pane.focused") && h.keepFocusSub(conn) {
+		_, _ = conn.Read(make([]byte, 1)) // until the node leaves
+	}
+}
+
+// keepFocusSub takes conn for the focus events, when herdr says what it shows.
+func (h *terminal) keepFocusSub(conn net.Conn) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.focus == "" {
+		return false
+	}
+	h.focusSubs = append(h.focusSubs, conn)
+	return true
+}
+
+// showFocus makes id the focused pane, and tells the subscribers when that is a change.
+func (h *terminal) showFocus(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.focus == id {
+		return
+	}
+	h.focus = id
+	for _, conn := range h.focusSubs {
+		_, _ = conn.Write([]byte(`{"event":"pane_focused","data":{}}` + "\n"))
+	}
+}
+
+// focused is the pane of each pane.focus request so far.
+func (h *terminal) focused() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.focusAsks)
 }
 
 func (h *terminal) answer(method string, params json.RawMessage) (any, func(string, json.RawMessage), *herdrError) {
@@ -179,10 +219,14 @@ func (h *terminal) answer(method string, params json.RawMessage) (any, func(stri
 		agentSession["source"] = "herdr:antigravity_cli"
 		agentSession["agent"] = "agy"
 	}
-	agent := map[string]any{"agent": kind, "agent_status": status, "pane_id": pane, "tab_id": "w1:t1", "workspace_id": "w1",
+	curPane := h.paneID
+	if curPane == "" {
+		curPane = pane
+	}
+	agent := map[string]any{"agent": kind, "agent_status": status, "pane_id": curPane, "tab_id": "w1:t1", "workspace_id": "w1",
 		"cwd": cwd, "agent_session": agentSession}
 	if h.agentLeft {
-		agent = map[string]any{"pane_id": pane, "tab_id": "w1:t1", "workspace_id": "w1", "cwd": cwd}
+		agent = map[string]any{"pane_id": curPane, "tab_id": "w1:t1", "workspace_id": "w1", "cwd": cwd}
 	}
 	var result any
 	switch method {
@@ -195,7 +239,17 @@ func (h *terminal) answer(method string, params json.RawMessage) (any, func(stri
 		if !h.gone {
 			panes = []any{agent}
 		}
-		result = map[string]any{"snapshot": map[string]any{"workspaces": []any{}, "tabs": []any{}, "panes": panes, "agents": agents}}
+		snap := map[string]any{"workspaces": []any{}, "tabs": []any{}, "panes": panes, "agents": agents}
+		if h.focus != "" {
+			snap["focused_workspace_id"], snap["focused_tab_id"], snap["focused_pane_id"] = "w1", "w1:t1", h.focus
+		}
+		result = map[string]any{"snapshot": snap}
+	case "pane.focus":
+		var asked struct {
+			Pane string `json:"pane_id"`
+		}
+		_ = json.Unmarshal(params, &asked)
+		h.focusAsks = append(h.focusAsks, asked.Pane)
 	case "agent.get":
 		if h.agentLeft {
 			result = map[string]any{"agent": map[string]any{}}

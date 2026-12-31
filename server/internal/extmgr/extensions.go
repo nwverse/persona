@@ -23,6 +23,7 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -32,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
@@ -201,12 +203,13 @@ type hubExtension struct {
 	// seams is the module-owned runtime the proxy uses for per-run credentials.
 	seams RuntimeSeams
 
-	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
-	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
-	conns   []*proc.Conn // its connectors
-	links   []*proc.Link // theirs, to proc
-	status  string       // when proc is nil
-	err     error
+	pending  bool              // made before the plugins start (newExtensions): startExtensions runs it
+	proc     *host.Proc        // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
+	conns    []*proc.Conn      // its connectors
+	botOwner syncsucc.RunOwner // whom its program serves the reserved channel as
+	links    []*proc.Link      // theirs, to proc
+	status   string            // when proc is nil
+	err      error
 
 	speechReady atomic.Bool
 
@@ -324,7 +327,7 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
-	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	// memory tracks active reads and per-source backoff (memory_sources.go).
 	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
@@ -703,7 +706,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -741,12 +744,13 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
-	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
-	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
-	// kb_search.
-	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
-	// what it is declared for. The composition supplies the declarations and source rule.
+	// Reserve the claimed host catalog even when an offer has no prompt file.
+	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
+		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
+			reg.Reserve(mcpToolsPoint, string(tool.ID))
+		}
+	}
 	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.RemovalGate(h.store)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)
@@ -1098,7 +1102,7 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.forgetWriteApproval(ctx, c.Old.Record.StorageKey())
 		ps.h.extensionUpgrades().forget(ctx, c.Old.Record.StorageKey()) // installed again later, it starts afresh (extension_autoupgrade.go)
 	}
-	if c.Kind == "upgraded" && ps.h != nil && p != nil {
+	if (c.Kind == "upgraded" || c.Kind == "rolled_back") && ps.h != nil && p != nil {
 		ps.h.refreshClaimedModuleEvidenceAfterUpgrade(ctx, p, c.Actor)
 	}
 	if (c.Kind == "upgraded" || c.Kind == "renamed") && c.Old != nil && p != nil && p.Record.Source == extension.SourceInstalled {
@@ -1907,7 +1911,14 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			}
 		}
 		for _, c := range m.Channels() {
-			if ps.h == nil || syncsucc.Owns(ctx, ps.h.store, ps.h.successorRule(), "channel", c.ID, id, ps.reg) {
+			serves := ps.h == nil
+			if !serves {
+				var err error
+				if serves, err = hp.botOwner.Start(ctx, ps.h.store, ps.h.successorRule(), c.ID, id, ps.reg); err != nil {
+					return extension.InitializeParams{}, storeError(ctx, err)
+				}
+			}
+			if serves {
 				params.Active["channel"] = append(params.Active["channel"], c.ID)
 			}
 		}
@@ -1924,6 +1935,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
 			return extension.InitializeParams{}, storeError(ctx, err)
+		}
+		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
+			channelID, _ := ps.h.successorRule().IDFor("channel")
+			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
+				return extension.InitializeParams{}, storeError(ctx, err)
+			}
 		}
 		return params, nil
 	}
@@ -2310,7 +2327,7 @@ func (h *Manager) addExtensionConnector(ctx context.Context, extID string, c *pr
 		reg = h.extensions.reg
 	}
 	// An owner that cannot be read is not the extension: the hub's own connector stays.
-	if !syncsucc.Owns(ctx, h.store, h.successorRule(), "connectors", c.ID(), extID, reg) {
+	if owns, err := syncsucc.Owns(ctx, h.store, h.successorRule(), "connectors", c.ID(), extID, reg); err != nil || !owns {
 		return nil
 	}
 	// A Messages transition leaves the drained slot visible until the

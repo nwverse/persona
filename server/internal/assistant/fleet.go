@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -389,17 +390,7 @@ func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.
 			return opt.round.m
 		}
 	}
-	return s.todos.cutoffs.Read(s.todos.gen.Load(), time.Now(), func(read func(uint64, map[string]*Todo)) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		read(s.todos.gen.Load(), s.todos.todos)
-	}, func(t *Todo) fleetstate.OwnedTask {
-		agents := make([]fleetstate.OwnedAgent, len(t.Agents))
-		for i, a := range t.Agents {
-			agents[i] = fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt)
-		}
-		return fleetstate.NewOwnedTaskAt(t.closedForGood(), t.DoneAt, agents)
-	})
+	return s.todos.supersededCutoffs(time.Now())
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {
@@ -414,7 +405,7 @@ func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess prot
 // primary needs-you state masks its turn error; a blocked tool may still carry
 // earlier text. The projection lives in fleetstate; the quiet-mark and scheduled
 // quiet verdicts are root knowledge.
-func (s *Service) pendingUnseenResult(sess *proto.Session, quiet map[string]quietMark) bool {
-	mark, ok := quiet[sess.SessionID]
-	return fleetstate.PendingUnseenResult(sess, ok && mark.holds(*sess), s.schedule().QuietRunHolds(*sess))
+func (s *Service) pendingUnseenResult(sess *proto.Session, marks map[string]quiet.QuietMark) bool {
+	mark, ok := marks[sess.SessionID]
+	return fleetstate.PendingUnseenResult(sess, ok && mark.Holds(*sess), s.schedule().QuietRunHolds(*sess))
 }

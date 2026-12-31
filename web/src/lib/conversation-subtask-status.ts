@@ -9,14 +9,15 @@ import { decisionLaterKey, directUserInteraction, entryStatus, isInternalPrerequ
 import type { ConversationTray } from "./conversation-tray-wire";
 import type { LeaderCounts } from "./direction-names";
 import { directionTreeReadState, hasConversationHomes, leaderDirections, secretaryDirection, taskAgents, type Direction, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
-import { hasDeferredPlanTasks, startFailure, startInFlight, type TaskPlan } from "./feed";
+import { hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
+import { taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
 import { foldedState, homeSessionKey, requestHome, sessionKey } from "./child-sessions";
-import { needsAnswer } from "./format";
+import { backgroundWaiting, needsAnswer } from "./format";
 import { sameManager } from "./manager-choice";
 import type { AnsweredCard } from "./store";
 import { decisionDismissed, reviewState } from "./supervision";
 import { hubNeedsYou, hubNeedsYouSection, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, recheckDecision, supersededFailedStarts, todoBucket } from "./todo-triage";
-import { activeDecisionLater, activeSubtaskStatus, failedToStart, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { activeDecisionLater, activeSubtaskStatus, decisionSuppressed, failedToStart, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, projectedOwnerAction, readableTodoView, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { rolePipelineDockOwnsCount, rolePipelineNeedsOwner } from "./role-pipeline-attention";
 import { CORE_TASK_PHASES } from "./task-core-wire";
 import type { AgentState, Interaction, Session } from "./types";
@@ -38,6 +39,8 @@ export interface ConversationSubtaskStatus {
   needsYou: number;
   /** Active subtasks/sessions currently executing. */
   running: number;
+  /** Whether the direction has an active running signal even when `phase` is masked by `needs_you`. */
+  nodeRunning?: boolean;
   /** Dispatched subtasks currently starting their agent (not yet working). */
   starting: number;
   /** Badge count: needsYou when phase === "needs_you", else running + starting when active, else 0. */
@@ -46,6 +49,10 @@ export interface ConversationSubtaskStatus {
   userCheck: number;
   /** The tree's verification count includes these tasks with a distinct delivery approval. */
   deliveryChecks?: number;
+  /** Open owner decisions held for the briefing (Can wait): listed low-emphasis, never counted in needsYou (U8). */
+  deferred: number;
+  /** The deferred decisions, for the low-emphasis badge's hover/focus preview. */
+  deferredItems: readonly { key: string; title: string }[];
   /** Active subtask breakdown ordered by priority (needs_you -> running -> starting) for hover/focus details. */
   items: readonly ConversationSubtaskItem[];
 }
@@ -89,9 +96,45 @@ function hasWorkingTreeAgent(agents: readonly DirectionAgent[] | undefined): boo
   return Boolean(agents?.some((a) => a.state === "working" || hasWorkingTreeAgent(a.children)));
 }
 
+function hasActiveBackgroundWork(s: Session): boolean {
+  return Boolean(
+    (s.children?.working ?? 0) > 0 ||
+    (s.running_subagents ?? 0) > 0 ||
+    (s.running_workflows ?? 0) > 0 ||
+    s.subagents?.some((a) => a.running) ||
+    s.workflows?.some((w) => w.running),
+  );
+}
+
+function isPureBackgroundWait(s: Session): boolean {
+  return backgroundWaiting(s) && !hasActiveBackgroundWork(s);
+}
+
 function agentWorks(a: { machine_id: string; session_id: string; state?: string }, lookup: SessionLookup, tree = false): boolean {
   const s = lookup(a.machine_id, a.session_id);
-  return s ? Boolean(s.background_working || (!s.starting && foldedState(s) === "working")) : tree && a.state === "working";
+  return s
+    ? (!isPureBackgroundWait(s) && Boolean(s.background_working || hasActiveBackgroundWork(s) || (!s.starting && foldedState(s) === "working")))
+    : tree && a.state === "working";
+}
+
+function onlyBackgroundWaiting(todo: Todo | undefined, treeTask: DirectionTask | undefined, lookup: SessionLookup): boolean {
+  if (todo?.child_summary?.working && todo.child_summary.working > 0) return false;
+  const agents = [...(todo?.agents ?? []).filter((a) => !a.released_at && !a.start_error), ...(treeTask ? taskAgents(treeTask) : [])];
+  let sawLiveWait = false;
+  for (const a of agents) {
+    const s = lookup(a.machine_id, a.session_id);
+    if (!s) {
+      if ((a as DirectionAgent).state === "working") return false;
+      continue;
+    }
+    if (s.starting) return false;
+    if (isPureBackgroundWait(s)) {
+      sawLiveWait = true;
+      continue;
+    }
+    if (agentWorks(a, lookup)) return false;
+  }
+  return sawLiveWait;
 }
 
 function hasLiveWorkingAgent(todo: Todo | undefined, treeTask: DirectionTask | undefined, lookup: SessionLookup): boolean {
@@ -490,7 +533,6 @@ function classifyTask(
     superseded: ReadonlySet<string>;
     lookup: SessionLookup;
     plans: Record<string, TaskPlan>;
-    deferred: Record<string, unknown>;
     suppressedRollup: boolean;
     treeAgentRequest: ReturnType<typeof treeTaskAgentRequest>;
     requestsFor: ReturnType<typeof taskRequestRouting>["requestsFor"];
@@ -498,7 +540,7 @@ function classifyTask(
   },
 ): { phase: ActiveSubtaskPhase | null; userCheck: boolean; detail?: string } {
   const { todo: sourceTodo, treeTask } = candidate;
-  const { todos, todosById, superseded, lookup, plans, deferred, requestsFor, now } = ctx;
+  const { todos, todosById, superseded, lookup, plans, requestsFor, now } = ctx;
 
   if (sourceTodo) {
     const { todo, active, own, routed, ownAsks, asks } = requestsFor(sourceTodo);
@@ -524,11 +566,11 @@ function classifyTask(
     }
 
     const review = reviewState(todo);
-    const later = Boolean(activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]);
+    const suppressed = decisionSuppressed(todo, lookup);
     const approvalElsewhere = ownerRequestElsewhere(todo, ctx.conversation);
     const briefingHeld = heldForBriefing(todo);
     const ownerRequestHere = !approvalElsewhere && !briefingHeld;
-    const userCheck = ownerRequestHere && review === "user_check" && !later && !decisionDismissed(todo);
+    const userCheck = ownerRequestHere && review === "user_check" && !suppressed;
     const held = routed.length > 0 && ownAsks.length === 0;
     const supervisedInterrupted = status === "interrupted" && supervised;
     const waits = status === "failed"
@@ -538,7 +580,7 @@ function classifyTask(
     const deliveryApproval = !approvalElsewhere && ownerDeliveryApproval(todo);
     const recheck = recheckDecision(todo);
     const hiddenDecision = !deliveryApproval && !ctx.carriedStepAlert && (recheck ||
-      (status !== "needs_you" && (decision || userCheck) && (decisionDismissed(todo) || later)));
+      (status !== "needs_you" && suppressed && (decision || review === "user_check" || (held && projectedOwnerAction(todo) === "decision"))));
     const hubNeeds = hubNeedsYou(todo, ctx.openParentFor);
     const quietOwnerDecision = decision && quietOwnerRequestSupervisor(todo) === ctx.conversation && hubNeedsYouSection(todo) === true;
     const visibleRequest = ownerRequestHere && !ctx.suppressedRollup;
@@ -551,7 +593,7 @@ function classifyTask(
     // A cardless role_pipeline owner action is one owner request on its scope surface (U8-CONSERVATION); a live card
     // above already represents the same task, so it is never counted twice. A dock-owned pipeline is counted on the
     // dock instead (U8-PIPELINE-ONCE).
-    if (!briefingHeld && !todo.quiet && !decisionDismissed(todo) && !later && !isSuperseded && !isClosedForHistory(todo) &&
+    if (!briefingHeld && !todo.quiet && !suppressed && !isSuperseded && !isClosedForHistory(todo) &&
       rolePipelineNeedsOwner(todo) && !rolePipelineDockOwnsCount(todo, asks.some(directUserInteraction))) {
       return taskResult("needs_you", false);
     }
@@ -573,10 +615,12 @@ function classifyTask(
 
     // 3. Live starting agent session.
     // 3. Live or authoritative hub starting.
+    const pureWait = onlyBackgroundWaiting(todo, treeTask, lookup);
     if (hasLiveStartingAgent(todo, treeTask, lookup) || (todo.view?.section === "working" && todo.view.reason === "starting")) {
       return taskResult("starting", userCheck, startingDetail());
     }
-    if (todo.view?.section === "working" && ["agent_running", "background"].includes(todo.view.reason ?? "")) {
+    if (todo.view?.section === "working" && ["agent_running", "background"].includes(todo.view.reason ?? "") &&
+      !pureWait) {
       return taskResult("running", userCheck);
     }
 
@@ -595,8 +639,10 @@ function classifyTask(
       return taskResult(null, userCheck);
     }
 
-    // 6. Active work rolled up from subtasks or background agent waits.
-    if (status === "working" || status === "waiting") {
+    // 6. Active work rolled up from subtasks or Core summary background work. Confirmed pure background waits and
+    //    external Core waits stay quiet.
+    const coreBackgroundWorking = !todo.view && todo.phase === "working" && todo.working?.reason === "background";
+    if (!pureWait && (status === "working" || (status === "waiting" && coreBackgroundWorking))) {
       return taskResult("running", userCheck);
     }
 
@@ -606,7 +652,7 @@ function classifyTask(
     }
 
     // 8. Tree task explicitly in working state with no attached agents yet (hub projects starting tasks here).
-    if (treeTask?.state === "working" && (treeTask.agents?.length ?? 0) === 0 && todo.view?.reason !== "rest") {
+    if (treeTask?.state === "working" && (treeTask.agents?.length ?? 0) === 0 && todo.view?.reason !== "rest" && !isPlaceholderIdle(todo) && !pureWait) {
       if (nodeRunning && !nodeHasAnyWorkingAgent) {
         return taskResult("running", userCheck);
       }
@@ -637,6 +683,68 @@ function classifyTask(
   return taskResult(null, false);
 }
 
+/** Whether a to-do is an open owner decision held for the briefing (Can wait) in this conversation: canceled,
+ * closed, quiet, carried elsewhere, delivery approval, dismissed, Later, locally deferred, and parent-carried steps are
+ * excluded; listed low-emphasis and never counted in Needs you (U8). */
+export function deferredTodo(todo: Todo | undefined, convId: string, deferred: Record<string, unknown> = {}, carried = false): boolean {
+  if (!todo || carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
+    decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return false;
+  if (!readableTodoView(todo.view) && todo.needs?.kind && todo.needs.kind !== "decision") return false;
+  const v = todo.view;
+  return v?.can_wait === true || v?.reason === "can_wait" || v?.section === "can_wait" || heldForBriefing(todo);
+}
+
+/** Whether a loaded to-do locally settles a hub deferred row: `deferred` (still held for the briefing), `excluded`
+ *  (closed, dismissed, deferred, carried or explicitly no longer held) or `unknown` (no projection signal yet). */
+function localDeferredState(todo: Todo, convId: string, deferred: Record<string, unknown>, carried: boolean): "deferred" | "excluded" | "unknown" {
+  if (deferredTodo(todo, convId, deferred, carried)) return "deferred";
+  if (carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
+    decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return "excluded";
+  if (readableTodoView(todo.view)) return "excluded";
+  const ask = openAsk(todo);
+  if (ask && !(ask.outcome === "decide" && ask.for_briefing === true)) return "excluded";
+  if (todo.supervision?.state && todo.supervision.state !== "needs_user") return "excluded";
+  if (todo.phase && todo.phase !== "needs_you") return "excluded";
+  if (todo.needs?.kind && todo.needs.kind !== "decision") return "excluded";
+  return "unknown";
+}
+
+export interface ConversationCanWaitInput {
+  conversation: string;
+  main?: string;
+  manager?: string;
+  todos: readonly Todo[];
+  deferred?: Record<string, unknown>;
+  cards?: readonly TaskCardMetadata[];
+  feed?: readonly FeedItem[];
+  plans?: Record<string, TaskPlan>;
+}
+
+/** Open owner decisions held for the briefing (Can wait) that belong to this conversation: scoped to the shown manager
+ *  and attributed by the tray's conversation membership (`taskInConversation`, effective direction included), excluding
+ *  steps an open parent carries (the server's carried rule). */
+export function conversationCanWaitTodos(input: ConversationCanWaitInput): Todo[] {
+  const { conversation, main, manager, deferred = {} } = input;
+  const owns = (owner: string | undefined) => !manager || sameManager(owner, manager);
+  const todos = manager ? input.todos.filter((todo) => owns(todo.manager)) : [...input.todos];
+  const plans = manager
+    ? Object.fromEntries(Object.entries(input.plans ?? {}).filter(([, plan]) => owns(plan.manager)))
+    : input.plans ?? {};
+  const isMain = Boolean(main && main === conversation);
+  const byTodo = new Map(todos.map((todo) => [todo.id, todo]));
+  const openOf = openByView(todos);
+  const slots = taskCardSlots(conversation, [...(input.cards ?? [])], [...(input.feed ?? [])], plans, todos, isMain);
+  const slotIds = new Set(slots.map((card) => card.todo_id));
+  const canCarry = (todo: Todo) => !ownerRequestElsewhere(todo, conversation, isMain) &&
+    (!heldForBriefing(todo) || ownerDeliveryApproval(todo));
+  const held = todos.filter((todo) => {
+    if (!isMain && !taskInConversation(todo, conversation)) return false;
+    if (!deferredTodo(todo, conversation, deferred)) return false;
+    return !visibleWaitingParent(todo, slotIds, byTodo, openOf, canCarry);
+  });
+  return held.filter((todo) => !visibleWaitingParent(todo, slotIds, byTodo, openOf, canCarry, { includeCanWait: true }));
+}
+
 /** Pure, deterministic rollup of every non-main conversation's active subtask status. */
 export function computeConversationSubtaskStatuses(input: ConversationSubtaskInput): Map<string, ConversationSubtaskStatus> {
   const {
@@ -661,7 +769,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
   const plans = manager
     ? Object.fromEntries(Object.entries(rawPlans).filter(([, plan]) => owns(plan.manager)))
     : rawPlans;
-  const lookup = withInteractionLookup(input.lookup ?? makeSessionLookup([...sessions]), interactions);
+  const lookup = withInteractionLookup(input.lookup ?? makeSessionLookup([...sessions]), interactions, deferred);
   const directAsks = interactions.filter(directUserInteraction);
 
   const todosById = new Map(todos.map((td) => [td.id, td]));
@@ -780,6 +888,8 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     const candidateIds = new Set(candidates.map((cand) => cand.id));
     const trayCanCarry = (parent: Todo) => !ownerRequestElsewhere(parent, convId, convId === input.mainId) &&
       (!heldForBriefing(parent) || ownerDeliveryApproval(parent));
+    const carriedByParent = (todo: Todo | undefined): boolean =>
+      Boolean(todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry, { includeCanWait: true }));
     const parentCarries = (parentId: string): boolean => {
       const parent = todosById.get(parentId);
       return Boolean(parent && openOf(parent.id) && trayCanCarry(parent) &&
@@ -802,12 +912,26 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       node?.tasks?.some((tk) => hasWorkingTreeAgent(tk.agents)) ||
       node?.sessions?.some((s) => s.state === "working"),
     );
-    const allTreeTasksResolvedInTodos = Boolean(node?.tasks?.length) && node!.tasks!.every((tk) => todosById.has(tk.id));
+    const hasTreeTasks = Boolean(node?.tasks?.length);
+    const hasTreeSessions = Boolean(node?.sessions?.length);
+    const listedWorkingCount = (node?.tasks ?? []).filter((tk) => tk.state === "working").length;
+    const hasUnlistedWorkingCount = (node?.counts.working ?? 0) > listedWorkingCount;
+    const hasUnresolvedWorkingTreeTask = Boolean(node?.tasks?.some((tk) => {
+      if (todosById.has(tk.id) || tk.state !== "working") return false;
+      const agents = taskAgents(tk);
+      return agents.length === 0 || agents.some((a) => agentWorks(a, lookup, true));
+    }));
     const hasLiveNodeSessionWorking = Boolean(node?.sessions?.some((s) => {
       const live = lookup(s.machine_id, s.session_id);
-      return live ? (!live.starting && (foldedState(live) === "working" || Boolean(live.background_working))) : s.state === "working";
+      return live
+        ? (!live.starting && !isPureBackgroundWait(live) && (foldedState(live) === "working" || Boolean(live.background_working) || hasActiveBackgroundWork(live)))
+        : s.state === "working";
     }));
-    const nodeRunning = Boolean(node?.running && !allTreeTasksResolvedInTodos) || hasLiveNodeSessionWorking;
+    const hasLocalNodeDetails = hasTreeTasks || hasTreeSessions;
+    const treeMarkedRunning = Boolean(node?.running || node?.sessions?.some((s) => s.state === "working"));
+    const nodeRunning = Boolean(
+      node?.running && (!hasLocalNodeDetails || hasUnresolvedWorkingTreeTask || hasUnlistedWorkingCount),
+    ) || hasLiveNodeSessionWorking;
 
     const classified: ClassifiedTask[] = [];
     const requestHidden = (todo: Todo) => ownerRequestElsewhere(todo, convId) ||
@@ -815,6 +939,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
         Boolean(activeDecisionLater(todo) || deferred[decisionLaterKey(todo)])) && !ownerDeliveryApproval(todo));
     let userCheckCount = 0;
     const suppressedTreeRows: string[] = [];
+    const deferredRows = new Map<string, { key: string; title: string }>();
 
     for (const cand of candidates) {
       const treeAgentRequest = treeTaskAgentRequest(cand.treeTask, directAgents, input.settledTreeAgents, foldedElsewhere, homeOf);
@@ -826,7 +951,6 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
         superseded,
         lookup,
         plans,
-        deferred,
         openParentFor: (id) => (cand.todo ? parentCarries(id) : false),
         carriedStepAlert: carriedStepAlerts.has(cand.id),
         suppressedRollup: hiddenRollup,
@@ -854,7 +978,29 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
           detail: res.detail,
           todo: cand.todo,
         });
+      } else if (deferredTodo(todo, convId, deferred, carriedByParent(todo))) {
+        // Briefing-held owner decisions (Can wait) are listed low-emphasis and never folded into needsYou (U8).
+        deferredRows.set(cand.id, { key: `task:${cand.id}`, title: cand.title });
       }
+    }
+    // Reconcile the hub's deferred rows with local state: a loaded to-do the client already closed, dismissed, put
+    // on Later, locally deferred, settled or carries under an open parent is filtered out and deducted from the hub
+    // count instead of being restored by a stale tree snapshot.
+    const hubDeferredIds = new Set<string>();
+    let excludedHubRows = 0;
+    for (const row of node?.deferred_tasks ?? []) {
+      if (!row.id || hubDeferredIds.has(row.id)) continue;
+      hubDeferredIds.add(row.id);
+      const local = todosById.get(row.id);
+      if (local) {
+        if (localDeferredState(local, convId, deferred, carriedByParent(local)) === "excluded") {
+          excludedHubRows++;
+          continue;
+        }
+        if (!deferredRows.has(row.id)) deferredRows.set(row.id, { key: `task:${row.id}`, title: local.title || row.title });
+        continue;
+      }
+      if (!deferredRows.has(row.id)) deferredRows.set(row.id, { key: `task:${row.id}`, title: row.title });
     }
 
     // Reconcile freshly dispatched tray running rows whose todo has not arrived in store.todos yet.
@@ -906,7 +1052,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       const rootId = rootOf(item.id);
       const todo = item.todo;
       if (item.id === rootId && todo && isPlaceholderIdle(todo)) continue;
-      if (todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry)) continue;
+      if (todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry, { includeCanWait: true })) continue;
       groupedRequestCounts.set(rootId, (groupedRequestCounts.get(rootId) ?? 0) + 1);
     }
 
@@ -963,7 +1109,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       } else if (live?.starting && state !== "working") {
         starting++;
         item(`session:${ref}`, live.title || session.title || "", "starting", startingDetail());
-      } else if (state === "working" || live?.background_working) {
+      } else if ((state === "working" || live?.background_working || (live && hasActiveBackgroundWork(live))) && !(live && isPureBackgroundWait(live))) {
         running++;
         item(`session:${ref}`, live?.title || session.title || "", "running");
       }
@@ -1036,6 +1182,14 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
 
     const deliveryChecks = treeDeliveryChecks(node?.tasks ?? [], todosById);
     const userCheck = Math.max(userCheckCount, (node?.counts.user_check ?? 0) - deliveryChecks);
+    // The hub's additive counts.can_wait is authoritative when present, minus the hub rows local state suppressed;
+    // an older hub without the count falls back to local rows.
+    const localOnlyDeferred = [...deferredRows.keys()].filter((id) => !hubDeferredIds.has(id)).length;
+    const hubCanWait = node?.counts.can_wait;
+    const deferredCount = hubCanWait === undefined
+      ? deferredRows.size
+      : Math.max(deferredRows.size, Math.max(0, hubCanWait - excludedHubRows) + localOnlyDeferred);
+    const deferredItems = [...deferredRows.values()].sort((a, b) => a.key.localeCompare(b.key));
 
     // Determine overall phase with strict priority: needs_you > running > starting > idle.
     let phase: ConversationSubtaskPhase = "idle";
@@ -1044,11 +1198,25 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     else if (starting > 0) phase = "starting";
 
     const activeCount = phase === "idle" ? 0 : phase === "needs_you" ? needsYou : running + starting;
+    const hasRunningSignal = running > 0 || nodeRunning ||
+      candidates.some((cand) => hasLiveWorkingAgent(cand.todo, cand.treeTask, lookup));
 
-    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds) continue;
+    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds && deferredCount === 0 && !treeMarkedRunning) continue;
 
     items.sort((a, b) => PHASE_RANK[a.phase] - PHASE_RANK[b.phase] || a.key.localeCompare(b.key));
-    out.set(convId, { phase, needsYou, running, starting, activeCount, userCheck, items, ...(deliveryChecks > 0 && { deliveryChecks }) });
+    out.set(convId, {
+      phase,
+      needsYou,
+      running,
+      ...(hasRunningSignal ? { nodeRunning: true } : {}),
+      starting,
+      activeCount,
+      userCheck,
+      deferred: deferredCount,
+      deferredItems,
+      items,
+      ...(deliveryChecks > 0 && { deliveryChecks }),
+    });
   }
 
   return out;
@@ -1062,7 +1230,7 @@ export function mergeLeaderCountsWithSubtasks(
   const out = new Map(base);
   for (const [id, st] of subtasks) {
     const prev = out.get(id);
-    const running = Boolean(prev?.running || st.running > 0 || st.phase === "running");
+    const running = Boolean(st.running > 0 || st.phase === "running" || st.nodeRunning);
     const starting = !running && (st.starting > 0 || st.phase === "starting");
     const needs_you = st.needsYou;
     const user_check = Math.max((prev?.user_check ?? 0) - (st.deliveryChecks ?? 0), st.userCheck);
@@ -1080,9 +1248,12 @@ export function mergeLeaderCountsWithSubtasks(
 export function sameSubtaskStatus(a: ConversationSubtaskStatus | undefined, b: ConversationSubtaskStatus | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  for (const k of ["phase", "needsYou", "running", "starting", "activeCount", "userCheck", "deliveryChecks"] as const) {
+  for (const k of ["phase", "needsYou", "running", "starting", "activeCount", "userCheck", "deliveryChecks", "deferred"] as const) {
     if (a[k] !== b[k]) return false;
   }
+  if (Boolean(a.nodeRunning) !== Boolean(b.nodeRunning)) return false;
+  if (a.deferredItems.length !== b.deferredItems.length ||
+    a.deferredItems.some((x, i) => x.key !== b.deferredItems[i].key || x.title !== b.deferredItems[i].title)) return false;
   if (a.items.length !== b.items.length) return false;
   for (let i = 0; i < a.items.length; i++) {
     const x = a.items[i];

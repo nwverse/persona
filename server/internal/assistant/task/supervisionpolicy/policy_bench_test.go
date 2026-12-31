@@ -40,8 +40,8 @@ func (rapidPolicyBenchHost) SupervisionRoleOf(context.Context, string) supervisi
 	return supervisionrole.RoleSide()
 }
 
-func (rapidPolicyBenchHost) SideEligible(context.Context, string, string) (bool, error) {
-	return true, nil
+func (rapidPolicyBenchHost) SideFacts(context.Context, string, string) (bool, bool, error) {
+	return true, false, nil
 }
 
 func (rapidPolicyBenchHost) SameMachine(a, b string) bool { return a == b }
@@ -64,8 +64,8 @@ func (rapidPolicyBenchHost) WorkingSupervisionRole(context.Context, string, stri
 	return supervisionrole.RoleSide(), false
 }
 
-func (rapidPolicyBenchHost) LeaderPolicy(_ context.Context, _ string, policy string, _ bool, _ supervisionrole.Role, _ Settings) (string, error) {
-	return "led: " + policy, nil
+func (rapidPolicyBenchHost) DirectionNotesForSend(_ context.Context, _ string, _ bool, role supervisionrole.Role) (string, supervisionrole.Role, error) {
+	return "", role, nil
 }
 
 func (rapidPolicyBenchHost) LeaderDirectOn(context.Context, string) bool { return false }

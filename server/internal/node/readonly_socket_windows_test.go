@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"net"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -40,11 +42,11 @@ func TestReadonlyCodexSocketRejectsBroadSIDs(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(home, "cap_sid"), body, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readonlyCodexSID(home); err == nil {
+		if _, err := readonlyreport.CodexSID(home); err == nil {
 			t.Fatalf("accepted broad or malformed capability %q", sid)
 		}
 	}
-	if _, err := readonlyCodexSID(t.TempDir()); !os.IsNotExist(err) {
+	if _, err := readonlyreport.CodexSID(t.TempDir()); !os.IsNotExist(err) {
 		t.Fatalf("missing capability did not remain distinguishable: %v", err)
 	}
 }
@@ -74,11 +76,11 @@ func TestReadonlyCodexSocketOnlyChangesSocketObject(t *testing.T) {
 	}
 	beforeFile := dacl(regular)
 	for _, target := range []string{dir, regular} {
-		if err := grantReadonlySocketData(target, sid, group); err == nil {
+		if err := readonlyreport.GrantReadonlySocketData(target, sid, group); err == nil {
 			t.Fatalf("granted socket permissions to %s", target)
 		}
 	}
-	if err := grantReadonlySocketData(path, sid, group); err != nil {
+	if err := readonlyreport.GrantReadonlySocketData(path, sid, group); err != nil {
 		t.Fatal(err)
 	}
 	if dacl(dir) != beforeParent || dacl(regular) != beforeFile {
@@ -293,7 +295,7 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	n.codices.config.Homes = []string{filepath.Join(home, ".codex")}
 	n.codices.scan = func() []codexProcess { return nil }
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.state.update(sidB, func(st *sessionState) bool { st.AppMode = proto.ModePlan; return true })
+	recordtest.Edit(n.state, sidB, func(st *recordtest.Row) bool { st.AppMode = proto.ModePlan; return true })
 	var mu sync.Mutex
 	seen := map[string]bool{}
 	var files []codexStartFile
@@ -380,11 +382,11 @@ func TestWindowsReadonlyClearKeepsFreshLazyThreadBinding(t *testing.T) {
 	if len(current) != 1 || current[0].SessionID != switchedThread || current[0].AwaitingFirstMessage {
 		t.Fatalf("native thread did not replace the waiting row: %+v", current)
 	}
-	st, _ := n.state.get(switchedThread)
+	st, _ := recordtest.Get(n.state, switchedThread)
 	if st.AppMode != proto.ModePlan || st.Model != "gpt-6" || st.ModelEffort != "high" || st.InheritedTitle != "My agent" || st.Pane != clearPaneID {
 		t.Fatalf("clear lost permissions or metadata: %+v", st)
 	}
-	if old, _ := n.state.get(sidB); old.Pane != "" {
+	if old, _ := recordtest.Get(n.state, sidB); old.Pane != "" {
 		t.Fatalf("previous thread retained the pane: %+v", old)
 	}
 	closesNothing(t, f)

@@ -3,6 +3,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"context"
 	"fmt"
 	"os"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -26,11 +29,11 @@ func TestManagedLauncherRefreshOnContinue(t *testing.T) {
 	n, f, home, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	original := proto.ManagedLauncher{Name: "work", Model: "glm-5", Auth: "bearer", APIKey: "old-fixture", NoProxy: "old.example.com", Env: "LAUNCHER_FIXTURE=old"}
 	n.setManaged([]proto.ManagedLauncher{original})
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	st.Launcher = original.Name
-	n.state.put(sidA, st)
+	recordtest.Put(n.state, sidA, st)
 	pid, stop := idleTerminalTestProcess(t, managedEnv(original)...)
-	scannedClaude(t, n, home, pid, sidA, procEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
+	scannedClaude(t, n, home, pid, sidA, claude.ProcEnv{Cmd: true, MCPConfig: n.agentMCPConfig()})
 
 	updated := original
 	updated.APIKey, updated.NoProxy, updated.Env = "new-fixture", "*", "LAUNCHER_FIXTURE=new"
@@ -329,9 +332,9 @@ printf '%s\n' "$PERSONA_MANAGED_LAUNCHER_CONFIG"
 
 func showManagedClaude(t *testing.T, n *Node, f *fakeHerdr, cwd, status string, config proto.ManagedLauncher, settings string) func() {
 	t.Helper()
-	st, _ := n.state.get(sidA)
+	st, _ := recordtest.Get(n.state, sidA)
 	st.Launcher = config.Name
-	n.state.put(sidA, st)
+	recordtest.Put(n.state, sidA, st)
 	stamp := managedLaunchStamp(config.Name, managedClaudeFingerprint(config), settings, n.dir)
 	pid, stop := idleTerminalTestProcess(t, managedLaunchConfigEnv+"="+stamp)
 	file := filepath.Join(mkdir(t, filepath.Join(n.home, ".claude", "sessions")), fmt.Sprintf("%d.json", pid))

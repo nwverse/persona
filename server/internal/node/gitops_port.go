@@ -5,6 +5,9 @@ import (
 	"errors"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/checkpointrewind"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
@@ -28,7 +31,7 @@ func (d gitopsDeps) GuardRepoPath(root, path string) error {
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(root, p)
 	}
-	if _, err := d.n.realPath(filepath.Clean(p)); errors.Is(err, errOffLimits) || errors.Is(err, errICloud) {
+	if _, err := d.n.realPath(filepath.Clean(p)); errors.Is(err, localpath.ErrOffLimits) || errors.Is(err, errICloud) {
 		return err
 	}
 	return nil
@@ -43,7 +46,7 @@ func (d gitopsDeps) GHMissing(err error) string { return ghMissing(err) }
 func (d gitopsDeps) Refuse(code, message string) error { return refusal(code, message, nil) }
 
 func (d gitopsDeps) CheckpointRefs(ctx context.Context, root, session string) ([]gitops.CheckpointRef, error) {
-	refs, err := checkpointRefs(ctx, root, session)
+	refs, err := checkpointrewind.Refs(ctx, localws.EnvGit{}.Git, root, session)
 	if err != nil {
 		return nil, err
 	}

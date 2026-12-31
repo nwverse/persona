@@ -3,6 +3,9 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -44,8 +47,7 @@ func resumeTest(t *testing.T) (*cliFixture, string) {
 	os.Unsetenv("CLAUDE_CONFIG_DIR")
 	f.n.home = link
 	f.n.dir = filepath.Join(link, ".persona")
-	f.n.cdirs = newClaudeDirs()
-	f.n.cdirs.scan = func() map[int]procEnv { return nil }
+	testSetScan(f.n, func() map[int]claude.ProcEnv { return nil })
 	return f, real
 }
 
@@ -70,7 +72,7 @@ func TestAssistantResumesHomeProfileConversationWithTheVariableUnset(t *testing.
 	if got := f.file("cli-profile"); got != "unset\n" {
 		t.Fatalf("child CLAUDE_CONFIG_DIR = %q, want unset", got)
 	}
-	if st, _ := n.state.get(id); st.ConfigDir != "default" {
+	if st, _ := recordtest.Get(n.state, id); st.ConfigDir != "default" {
 		t.Fatalf("recorded profile %q, want default", st.ConfigDir)
 	}
 }
@@ -99,7 +101,7 @@ func TestAssistantResumeFollowsTheTranscriptOverARecordedProfile(t *testing.T) {
 			cwd := filepath.Join(n.dir, "assistant")
 			private := filepath.Join(n.dir, "profiles", "cc-old")
 			other := t.TempDir()
-			n.cdirs.known = []string{other}
+			testSetKnown(n, []string{other})
 			want := private
 			switch scenario {
 			case "recorded-lacks-transcript":
@@ -132,11 +134,11 @@ func TestAssistantResumeFollowsTheTranscriptOverARecordedProfile(t *testing.T) {
 				}
 			}
 			raw, _ := json.Marshal(map[string]any{"launcher": "cc-old", "cwd": cwd, "config_dir": private})
-			var st sessionState
+			var st recordtest.Row
 			if err := json.Unmarshal(raw, &st); err != nil {
 				t.Fatal(err)
 			}
-			n.state.put(id, st)
+			recordtest.Put(n.state, id, st)
 			params := map[string]any{"launcher": "claude", "cwd": cwd, "text": "hello", "session_id": id, "model_fingerprint": "resume-test"}
 			if _, err := nodeCall(t, n, "assistant.send", params); err != nil {
 				t.Fatalf("resume failed: %v (child saw %q)", err, f.file("cli-profile"))
@@ -149,7 +151,7 @@ func TestAssistantResumeFollowsTheTranscriptOverARecordedProfile(t *testing.T) {
 			if child := strings.TrimSuffix(f.file("cli-profile"), "\n"); want == "default" && child != "unset" || want != "default" && !sameScopePath(strings.TrimPrefix(child, "set:"), want) {
 				t.Fatalf("CLI child profile %q, want %q", child, want)
 			}
-			if st, _ := n.state.get(id); st.ConfigDir != want && !sameScopePath(st.ConfigDir, want) {
+			if st, _ := recordtest.Get(n.state, id); st.ConfigDir != want && !sameScopePath(st.ConfigDir, want) {
 				t.Fatalf("recorded profile %q, want %q", st.ConfigDir, want)
 			}
 			// The recorded profile, asked for explicitly, is no move.

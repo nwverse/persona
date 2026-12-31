@@ -18,15 +18,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
+	"github.com/nwverse/persona/server/extensions/lark/inboxjob"
 	"github.com/nwverse/persona/server/extensions/lark/syncread"
 	"github.com/nwverse/persona/server/extensions/lark/syncstore"
 )
 
-// The candidate asks for the platform's addresses, a place for its access tokens and its sync, and the knowledge base's
-// links without a body. It starts nothing by itself. The one ID of the Lark module it claims is the sync's, and it
-// claims none of larkx or feishu-sidebar.
-func TestManifestAsksOnlyForTheSync(t *testing.T) {
+// The candidate asks for the platform's addresses, a place for its access tokens, its sync and its Inbox, and the
+// knowledge base's links without a body. It starts nothing by itself. The one ID of the Lark module it claims is the
+// sync's: the Inbox has one of its own beside the built-in connector's. It claims none of larkx or feishu-sidebar.
+func TestManifestAsksOnlyForSyncAndInbox(t *testing.T) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(Manifest, &m); err != nil {
 		t.Fatal(err)
@@ -42,20 +44,22 @@ func TestManifestAsksOnlyForTheSync(t *testing.T) {
 	}
 	if want := map[string]any{"network": []any{"open.feishu.cn", "open.larksuite.com", "config:domain"},
 		"secrets": map[string]any{"keys": []any{userTokensKey}}, "hub": []any{"kb.read"},
-		"storage": map[string]any{"records": each(syncstore.Collections)}}; !reflect.DeepEqual(permissions, want) {
+		"storage": map[string]any{"records": each(append(slices.Clone(syncstore.Collections), inboxjob.Collection))}}; !reflect.DeepEqual(permissions, want) {
 		t.Errorf("permissions %v, want %v", permissions, want)
 	}
 	var contributes map[string][]struct {
-		ID        string `json:"id"`
-		Placement string `json:"placement"`
+		ID           string   `json:"id"`
+		Placement    string   `json:"placement"`
+		Capabilities []string `json:"capabilities"`
 	}
 	if err := json.Unmarshal(m["contributes"], &contributes); err != nil {
 		t.Fatal(err)
 	}
 	pages, tokens, connectors := contributes["ui"], contributes["lark_token_providers"], contributes["connectors"]
-	if len(contributes) != 3 || len(connectors) != 1 || connectors[0].ID != syncread.ConnectorID || len(pages) != 1 || pages[0].ID != statusPage || pages[0].Placement != "extension_page" ||
+	if len(contributes) != 3 || len(connectors) != 2 || connectors[0].ID != syncread.ConnectorID || connectors[1].ID != inboxjob.ConnectorID ||
+		!slices.Equal(connectors[1].Capabilities, []string{"status", "inbox"}) || len(pages) != 1 || pages[0].ID != statusPage || pages[0].Placement != "extension_page" ||
 		len(tokens) != 1 || tokens[0].ID != tokensContribution {
-		t.Fatalf("contributes %s, want the status page, the token provider and the sync", m["contributes"])
+		t.Fatalf("contributes %s, want the status page, the token provider, the sync and the Inbox", m["contributes"])
 	}
 }
 
@@ -69,6 +73,19 @@ func each(names []string) []any {
 
 func TestProgramFollowsTheProtocol(t *testing.T) {
 	exttest.Check(t, Manifest, exttest.Serve(t, Program()))
+}
+
+// Each connector call goes to the contribution it names. One that names none, or another, is refused.
+func TestConnectorCallsGoToTheirContribution(t *testing.T) {
+	handle := connectors(map[string]ext.Handler{
+		"one": func(context.Context, string, json.RawMessage) (any, error) { return 1, nil },
+		"two": func(context.Context, string, json.RawMessage) (any, error) { return 2, nil },
+	})
+	for params, want := range map[string]any{`{"contribution":"one"}`: 1, `{"contribution":"two"}`: 2, `{"contribution":"three"}`: nil, `{}`: nil} {
+		if got, err := handle(t.Context(), "status", json.RawMessage(params)); got != want || (err == nil) != (want != nil) {
+			t.Errorf("%s: %v, %v", params, got, err)
+		}
+	}
 }
 
 func TestStatusSpeaksTheReadersLanguage(t *testing.T) {
@@ -169,5 +186,22 @@ func TestModuleImportsNoServerPackage(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStandaloneSiteSettingsSurviveCleanEnvironment(t *testing.T) {
+	t.Setenv("PERSONA_LARKSYNC_SITES", "")
+	t.Setenv("PERSONA_LARKSYNC_DENY_HOSTS", "")
+	var init ext.Init
+	init.InitializeParams.Config = json.RawMessage(`{"sync_sites":"{\"primary\":[\"personal.example.test\",\"sub.corp.example.test\"]}","sync_deny_hosts":"corp.example.test"}`)
+	b := syncread.Binding{Key: "primary", AccountID: "owner", SiteConfig: siteConfig(&init)}
+	sites := syncread.BindingSites(b)
+	if !sites.Allows("https://personal.example.test/docx/control") || sites.Allows("https://sub.corp.example.test/docx/blocked") {
+		t.Fatal("extension site settings were not applied")
+	}
+	init.InitializeParams.Config = json.RawMessage(`{"sync_sites":"{\"primary\":[\"personal.example.test\"]}","sync_deny_hosts":1}`)
+	b.SiteConfig = siteConfig(&init)
+	if syncread.BindingSites(b).Allows("https://personal.example.test/docx/control") {
+		t.Fatal("partially decoded settings permitted a site")
 	}
 }

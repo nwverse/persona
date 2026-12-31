@@ -239,7 +239,7 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 		}
 	}
 	if target := s.todos.todos[todoID]; target != nil {
-		if startError == "" && target.failedStart() {
+		if startError == "" && target.FailedStart() {
 			recoveredFailed = true
 			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, target.StateRevision+1)
 			s.todos.activeBySession[[2]string{machine, c.SessionID}] = todoID
@@ -324,7 +324,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 			Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: source, Via: via})
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
-		s.tasks.turns.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
+		s.tasks.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
 		s.todos.touched(append(released, target.ID)...)
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
 			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
@@ -691,7 +691,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 // load's hooks would take again).
 func (s *Service) loadedTodoReport() *TodoReport {
 	now := time.Now()
-	origins := s.todos.workCache.TodoWorkCached(now, s.todos.gen.Load(), s.withTodoWorkSource) // before s.todos.mu (#39237)
+	origins := s.todos.originWork(now, s.briefingHolds) // before s.todos.mu (#39237)
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
 	if !s.todos.loaded {
@@ -743,7 +743,7 @@ func todoLinkOf(t *Todo, key [2]string, recent bool) TodoLink {
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.
 func (s *Service) originWorkChanged() bool {
-	next := s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource)
+	next := s.todos.originWork(time.Now(), s.briefingHolds)
 	r := &s.fleet.rep
 	r.mu.RLock()
 	old := r.originWork

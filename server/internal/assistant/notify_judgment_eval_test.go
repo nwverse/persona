@@ -22,6 +22,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/askvalidation"
 	"github.com/nwverse/persona/server/internal/assistant/models/modeleval"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -288,7 +290,7 @@ func classifyOwnerFacing(calls []modeleval.Call, env ownerFacingEnv) (class stri
 				invalid = append(invalid, "task_review: "+err.Error())
 			case !env.Tasks[strings.TrimSpace(rc.args.TodoID)]:
 				invalid = append(invalid, "task_review: no task "+rc.args.TodoID+" supervised here")
-			case rc.args.Verdict == reviewNeedsUser:
+			case rc.args.Verdict == todobook.ReviewNeedsUser:
 				raise(level(rc.decision.WhyOwner, false))
 			}
 		case "ask_user":
@@ -927,7 +929,7 @@ func TestNotifyJudgmentClassifiesOwnerFacingCalls(t *testing.T) {
 		{ID: "w", Kind: sigNeedsYou, Asks: []prompts.SuperviseAsk{{ID: "iw"}}},
 		{ID: "nocard", Kind: sigNeedsYou},
 		{ID: "done", Kind: sigEscalated, Asks: []prompts.SuperviseAsk{{ID: "ixd"}}},
-		{ID: "r", Kind: sigReview},
+		{ID: "r", Kind: supervisequeue.SigReview},
 	}}}.env()
 	needsUserWith := func(todo, why string, edit func(map[string]any)) modeleval.Call {
 		args := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo, "verdict": "needs_user", "why_owner": why, "headline": "Which one first?", "recommend": "A",

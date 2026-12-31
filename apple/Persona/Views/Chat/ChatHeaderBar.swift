@@ -158,7 +158,9 @@ extension ChatView {
             style: style,
             backgroundActivity: backgroundActivity,
             sideBars: sideBars,
-            composerTyping: composerTyping,
+            // Read only where it counts (side bars): the header's room is read across the page, and reading the field's
+            // focus there made focusing it redraw the whole page.
+            composerTyping: sideBars && composerTyping,
             sideHeaderHeight: sideHeaderHeight,
             sideTopInset: sideHeaderTopInset,
             chromeHeight: chrome.height + lift,
@@ -219,8 +221,11 @@ extension ChatView {
     func sideHeaderCapsule() -> some View {
         let isCompact = horizontalSizeClass == .compact || pane != .chat
         let inlineActions = usesExpandedSideHeaderCapsuleOnly
+        let standaloneSidebar = showsStandaloneSidebarButton
         return ConversationCapsuleTopBar(compact: isCompact) {
-            agentCapsuleLeading(includeBack: inlineActions, compact: isCompact)
+            agentCapsuleSidebarButton()
+        } leading: {
+            agentCapsuleLeading(includeBack: inlineActions && !standaloneSidebar, compact: isCompact)
         } center: {
             agentCapsuleCenter()
         } trailing: {

@@ -223,7 +223,7 @@ func Body(status int, code string, err error) map[string]any {
 		body["retryable"], body["delivered"] = false, "none"
 	case "conversation_deleted", "conversation_protected", "conversation_busy":
 		body["retryable"], body["delivered"] = false, "none"
-	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary:
+	case "invalid_token", "forbidden", "bad_request", "not_found", "method_not_allowed", "gone", proto.CodeMachineFileBoundary, proto.CodeBotBlocked:
 		body["retryable"] = false
 	case "approval_stale", "approval_not_applied", "approval_cancelled", "terminal_unreadable":
 		body["retryable"], body["delivered"] = false, "none"
@@ -330,7 +330,7 @@ func callStatus(err error) int {
 				status = http.StatusGone
 			case proto.CodeNotFound: // no such session or file there: the client asked for something that is not (#9551)
 				status = http.StatusNotFound
-			case proto.CodeMachineFileBoundary:
+			case proto.CodeMachineFileBoundary, proto.CodeBotBlocked:
 				status = http.StatusForbidden
 			case "conversation_protected", proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable:
 				status = http.StatusBadRequest
@@ -817,6 +817,7 @@ func LocalizeErrorJSON(l i18n.Lang, body []byte) []byte {
 }
 
 var rpcFailureKeys = map[string]string{
+	proto.CodeBotBlocked:           "rpc-errors.bot_blocked",
 	"rewind_busy":                  "rpc-errors.rewind_busy",
 	"rewind_unsupported":           "rpc-errors.rewind_unsupported",
 	"rewind_mismatch":              "rpc-errors.rewind_mismatch",
@@ -1062,9 +1063,15 @@ var reasonKeys = map[string]map[string]string{
 		"resume_timeout": "rpc-errors.not_running_resume_timeout",
 		"agent_exited":   "rpc-errors.not_running_agent_exited",
 	},
-	"pane_foreground_unknown":  {"unreadable": "rpc-errors.pane_foreground_unreadable"},
-	"unsupported":              {"engine_unsupported": "rpc-errors.engine_unsupported", "terminal_unsupported": "rpc-errors.terminal_unsupported"},
-	proto.CodeModesUnsupported: {"session_modes_unavailable": "rpc-errors.session_modes_unavailable"},
+	"pane_foreground_unknown": {"unreadable": "rpc-errors.pane_foreground_unreadable"},
+	"unsupported":             {"engine_unsupported": "rpc-errors.engine_unsupported", "terminal_unsupported": "rpc-errors.terminal_unsupported"},
+	proto.CodeModesUnsupported: {
+		"session_modes_unavailable": "rpc-errors.session_modes_unavailable",
+		// a permission change of an Antigravity Desktop conversation (integrations/antigravity/src/desktop-permissions.ts)
+		"desktop_modes_outdated":    "rpc-errors.desktop_modes_outdated",
+		"desktop_modes_managed":     "rpc-errors.desktop_modes_managed",
+		"desktop_modes_not_applied": "rpc-errors.desktop_modes_not_applied",
+	},
 	proto.CodeLauncherIncompatible: {
 		"agy_companion_launcher_unsupported":      "rpc-errors.agy_companion_launcher_unsupported",
 		"assistant_agent_switch_new_conversation": "rpc-errors.assistant_agent_switch_new_conversation",

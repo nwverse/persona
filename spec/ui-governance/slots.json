@@ -651,7 +651,7 @@
         },
         "apple/Persona/Views/Chat/ChatComposerHost.swift": {
           "builders": ["moduleMenuItems", "extensionPrompts", "quickCommands", "phoneEffort"],
-          "bindings": ["voiceMenuItem", "mentionMenuItem", "composerNotes", "StarterPhoneEffort", "PhoneEffortMenu"]
+          "bindings": ["voiceMenuItem", "mentionMenuItem", "composerNotes", "StarterPhoneEffort", "PhoneEffortMenu", "PhoneEffortSource", "phoneEffortSource", "applyPhoneEffort"]
         },
         "apple/Persona/Views/Chat/ComposerParts.swift": {"containers": ["ComposerRow"]},
         "apple/Persona/Views/Chat/SessionReviewMenu.swift": {"containers": ["SessionReviewMenu"]}
@@ -1290,6 +1290,17 @@
         "harmony/entry/src/main/ets/components/AssistantModelSheet.ets": {
           "containers": ["build"]
         }
+      }
+    },
+    {
+      "client": "web",
+      "surface": "link-routing",
+      "adapter": "react",
+      "binding": {
+        "web/src/views/link/link-routing-placements.ts": {"builders": ["projectLinkRouting"]},
+        "web/src/views/link/LinkRoutingPickerOverlay.tsx": {"containers": ["LinkRoutingPickerHost"], "bindings": ["LinkRoutingPickerHost"]},
+        "web/src/views/shell/chat/ChatView.tsx": {"bindings": ["LinkRoutingPickerHost"]},
+        "web/src/views/session/TerminalPanel.tsx": {"bindings": ["TerminalLinkRoutingHost"]}
       }
     }
   ],

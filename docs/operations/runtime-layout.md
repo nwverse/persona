@@ -3,7 +3,11 @@
 This reference is for operators recovering a Hub after a Web Development upgrade and contributors who add runtime
 files. The runtime home defaults to `~/.persona/` and can be set with `PERSONA_HOME`. A Hub, a local Manager, a
 resident Node, and Persona Link can share that home. An independently installed Manager or Node can use its own
-home. See the [runtime and configuration settings](config.md) and the [runtime home resolver](../../server/internal/identity/paths.go).
+home. Nodes can optionally set `PERSONA_WORK_DIR` to relocate only the large managed subtrees (`scratch/`,
+`task-workspaces/`, and `repos/`) to a separate real directory while keeping credentials, configuration, and
+lightweight state under the runtime home. Existing non-empty `task-workspaces/` or `repos/` directories stay in
+place until an operator stops the node and moves them manually. See the [runtime and configuration settings](config.md) and the
+[runtime home resolver](../../server/internal/identity/paths.go).
 
 To move one assistant's preferences, open work and knowledge to another Hub, use a
 [profile export](profile-export.md) instead of copying the runtime home or an upgrade backup.
@@ -79,7 +83,7 @@ example, a note named `meeting.log` stays in the archive. Socket and FIFO entrie
 | `managers/*/*.sock` | [Node and local runtimes](../../server/internal/nodeclient/nodeclient.go) | No | No | Local sockets of a local Manager's resident Node. |
 | `managers/*/run/` | [Resident Node](../../server/internal/node/attach.go) | No | No | Live process coordination of a local Manager's resident Node. Includes the sealed handover fallback `handover/unsaved-*` and the reader installation marker `handover/installing`. Restoring either from backup could replay a stale generation. |
 | `managers/*/node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Delivery queue of a local Manager's resident Node, replayed by that Node. |
-| `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
+| `managers/*/owner-lines.json*` | [Node line report](../../server/internal/node/resident/ownerlines/report.go) | No | No | Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node. |
 | `managers/*/report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Worker reports a local Manager's Node has not delivered yet; never restored over newer reports. |
 | `managers/*/start-requests/` | [Node Agent starts](../../server/internal/node/startreceipt/store.go) | No | No | Agent start reservations and receipts of a local Manager's Node. |
 | `managers/*/finished-terminal-tails/` | [Node terminal reclaim](../../server/internal/node/finished_close.go) | No | No | Terminal tails a local Manager's Node saved before reclaiming finished Agent panes. |
@@ -168,7 +172,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `cwd-todos.json` | [To-do CLI](../../server/internal/todocli/bindings.go) | No | No | Local directory bindings (0600). Hub and Manager upgrades leave them in place. |
 | `report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Node-local worker reports, including accepted read-only reports, retry after reconnect. Permanently refused files stay in the private `dead-letter/` subdirectory and are excluded from replay. |
 | `node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
-| `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
+| `owner-lines.json*` | [Node line report](../../server/internal/node/resident/ownerlines/report.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
 | `hub-capabilities.json` | [Older node MCP configuration](../../server/internal/node/generated.go) | No | No | Older nodes cached the naming capability here. Current nodes leave the file untouched and always generate the Persona registration. |
 | `node-plugins/` | [Node extension host](../../server/internal/node/localext/program/host.go) | No | No | Node-side extension programs and local data belong to the computer. |
 | `health/` | [Manager and Node](../../server/internal/identity/paths.go) | No | No | Private health workspace on the Node is outside Hub upgrade recovery. |

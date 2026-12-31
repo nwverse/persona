@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"sync"
@@ -262,8 +263,8 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			}
 			return false
 		}
-		switch t.Supervision.state(*t) {
-		case reviewClosing, reviewTimedOut, reviewUserCheck, reviewPending:
+		switch t.Supervision.StateOf(*t) {
+		case reviewClosing, reviewTimedOut, todobook.ReviewUserCheck, todobook.ReviewPending:
 			return false
 		}
 		return true
@@ -556,7 +557,7 @@ func (s *Service) releaseCoveredNodeAgents(ctx context.Context, t Todo, items []
 	if t.DoneAt == nil && t.Supervision != nil {
 		clearSupervisionResumedWhen(ctx, s, t.ID, func(cur Todo) bool {
 			return cur.DoneAt == nil && cur.Supervision != nil && cur.Supervision.ResumedAt != nil &&
-				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.turns.settling(cur.ID)
+				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.judging.Has(cur.ID)
 		}, nil)
 	}
 	return len(agents)

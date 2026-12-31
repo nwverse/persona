@@ -58,11 +58,13 @@ type testNode struct {
 	hangUp    func()              // ends the manager's connection, and with it the node
 	ended     chan struct{}       // closed once the node returned
 
-	mu      sync.Mutex
-	asked   func(method string) // called when the node asks the manager something, before the answer; nil does nothing
-	changed chan struct{}       // closed at each list the node pushes, then replaced
-	rows    map[string]proto.Session
-	told    map[string][]string // the parameters of the events the node sent, by name
+	mu           sync.Mutex
+	asked        func(method string)                // called when the node asks the manager something, before the answer; nil does nothing
+	stateLoadErr func(params json.RawMessage) error // optional error returned for matching state.load requests
+	heard        func(name, params string)          // called with mu held at each event the node sends; nil does nothing
+	changed      chan struct{}                      // closed at each list the node pushes, then replaced
+	rows         map[string]proto.Session
+	told         map[string][]string // the parameters of the events the node sent, by name
 }
 
 // eachMode runs test on a standalone node, which has no capability registry, and on a resident one, which registers a
@@ -94,6 +96,10 @@ func startNode(t *testing.T, drivers *agentexec.Registry) *testNode {
 
 func startNodeWith(t *testing.T, drivers *agentexec.Registry, saved map[string]any) *testNode {
 	t.Helper()
+	return startNodeWithPrep(t, drivers, saved, nil)
+}
+
+func startNodeWithPrep(t *testing.T, drivers *agentexec.Registry, saved map[string]any, prep func(dataDir string)) *testNode {
 	if runtime.GOOS == "windows" {
 		t.Skip("the fake plugin dials a Unix socket")
 	}
@@ -113,6 +119,9 @@ func startNodeWith(t *testing.T, drivers *agentexec.Registry, saved map[string]a
 		"PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES": "1",
 	} {
 		t.Setenv(name, value)
+	}
+	if prep != nil {
+		prep(data)
 	}
 
 	n.run()
@@ -143,15 +152,24 @@ func (n *testNode) run() {
 	n.ctx = ctx
 	nodeEnd, hubEnd := net.Pipe()
 	n.hub = rpc.New("hub", hubEnd)
-	n.hub.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+	n.hub.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
 		n.mu.Lock()
 		asked := n.asked
+		loadErr := n.stateLoadErr
 		n.mu.Unlock()
 		if asked != nil {
 			asked(method)
 		}
 		if method == "state.load" {
-			return map[string]any{"sessions": n.saved}, nil
+			if loadErr != nil {
+				if err := loadErr(params); err != nil {
+					return nil, err
+				}
+			}
+			n.mu.Lock()
+			saved := maps.Clone(n.saved)
+			n.mu.Unlock()
+			return map[string]any{"sessions": saved}, nil
 		}
 		return map[string]any{}, nil
 	}
@@ -223,6 +241,9 @@ func (n *testNode) configure(servers ...proto.CodexServer) {
 func (n *testNode) event(name string, params json.RawMessage) {
 	n.mu.Lock()
 	n.told[name] = append(n.told[name], string(params))
+	if n.heard != nil {
+		n.heard(name, string(params))
+	}
 	n.mu.Unlock()
 	var list struct {
 		Sessions []proto.Session `json:"sessions"`

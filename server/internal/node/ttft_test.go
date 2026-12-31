@@ -109,7 +109,7 @@ func TestTurnTTFTTrackerRawRuntimeAnnotation(t *testing.T) {
 
 func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 	const sid = "11111111-0000-4000-8000-000000000011"
-	n := &Node{state: &stateFile{Sessions: map[string]sessionState{}}}
+	n := &Node{state: newRecords()}
 	n.liveTurnHook(hookInput{HookEventName: "UserPromptSubmit", SessionID: sid, PromptID: "prompt-1"})
 	displayRaw, _ := json.Marshal(displayInput{
 		HookEventName: "MessageDisplay",
@@ -131,8 +131,8 @@ func TestLiveReplyHooksMeasureTTFT(t *testing.T) {
 func TestCodexNotificationStreamingMeasuresTTFT(t *testing.T) {
 	n := &Node{}
 	p := testProc(agentexec.ProcessStart{ID: "cx-1", Agent: "codex"})
-	n.bindOwner(p)
-	cx := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Thread: "cx-1"}, nil, nil, nil)
+	n.seat().Connects(p)
+	cx := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Thread: "cx-1"}, nil)
 
 	n.ttft.arm("cx-1", time.Now().Add(-85*time.Millisecond), "turn-1")
 	n.codexNotified(cx, "item/agentMessage/delta", json.RawMessage(`{"threadId":"cx-1","turnId":"turn-1","delta":"Hello"}`))

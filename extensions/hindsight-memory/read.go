@@ -318,14 +318,14 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
 		"rerank": map[string]bool{"prune": prune},
 		"types":  []string{"world", "experience", "observation"},
-		// Request both kinds and verify every observation parent.
-		"prefer_observations": false,
+		// Prefer a synthesis to the facts it covers. Every parent is still verified.
+		"prefer_observations": true,
 		// Hindsight rejects a flat tags filter alongside compound groups.
 		"tag_groups": groups,
 		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
 	}
-	if floor := cfg.RecallMinScore; floor != nil {
-		query["min_scores"] = map[string]float64{"final": *floor}
+	if floor := cfg.RecallMinScore; floor != nil && *floor > 0 {
+		query["min_scores"] = map[string]float64{"reranker": *floor}
 	}
 	if p.held != nil {
 		res = *p.held

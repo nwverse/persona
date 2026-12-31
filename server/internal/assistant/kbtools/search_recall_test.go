@@ -517,23 +517,23 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: rows}}
 	})
 	c := NewWithSync(h, reader)
-	for _, q := range []string{"", "medical diagnosis", "<context>private"} {
-		if len(c.MainFacts(t.Context(), q, nil)) != 0 || calls != 0 {
+	for _, q := range []string{"", "<context>private"} {
+		if len(c.MainFacts(t.Context(), q)) != 0 || calls != 0 {
 			t.Fatal("private or empty query was shared")
 		}
 	}
-	if got := c.MainFacts(t.Context(), query, nil); len(got) != 2 || !strings.HasSuffix(got[0].ID(), "/a") || !strings.HasSuffix(got[1].ID(), "/b") {
-		t.Fatalf("expected two ranked facts, got %d", len(got))
+	if got := c.MainFacts(t.Context(), query); len(got) != 3 || !strings.HasSuffix(got[0].ID(), "/a") || !strings.HasSuffix(got[1].ID(), "/b") || !strings.HasSuffix(got[2].ID(), "/d") {
+		t.Fatalf("expected three ranked facts, got %d", len(got))
 	}
 	tagged = false
-	if len(c.MainFacts(t.Context(), query, nil)) != 0 {
+	if len(c.MainFacts(t.Context(), query)) != 0 {
 		t.Fatal("untagged result")
 	}
 	tagged = true
 	if _, err := h.e.ApplyUser(kb.KindChat, id, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.MainFacts(t.Context(), query, nil)) != 0 {
+	if len(c.MainFacts(t.Context(), query)) != 0 {
 		t.Fatal("reclassified source")
 	}
 }
@@ -553,7 +553,7 @@ func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memo
 
 func TestMainFactsAcceptsSlowProvider(t *testing.T) {
 	c := NewWithSync(newHost(t), delayedFacts{delay: 1500 * time.Millisecond})
-	if got := c.MainFacts(t.Context(), "warehouse delivery", nil); len(got) != 1 {
+	if got := c.MainFacts(t.Context(), "warehouse delivery"); len(got) != 1 {
 		t.Fatalf("expected one fact within the read budget, got %d", len(got))
 	}
 }
@@ -562,7 +562,7 @@ func TestMainFactsTimeout(t *testing.T) {
 	c := NewWithSync(newHost(t), delayedFacts{delay: 4 * time.Second})
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if len(c.MainFacts(ctx, "warehouse delivery", nil)) != 0 || ctx.Err() != nil {
+	if len(c.MainFacts(ctx, "warehouse delivery")) != 0 || ctx.Err() != nil {
 		t.Fatal("late result delivered or caller deadline exhausted")
 	}
 }
@@ -605,7 +605,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 			}}}
 		})
 		c := NewWithSync(h, reader)
-		facts := c.MainFacts(ctx, query, nil)
+		facts := c.MainFacts(ctx, query)
 		if len(facts) != 1 || facts[0].Assistant("").Text != decision {
 			t.Fatalf("%s: automatic facts lost the decision or kept a status", source)
 		}
@@ -652,28 +652,6 @@ func TestSemanticResultsPreserveLexicalStop(t *testing.T) {
 	}
 }
 
-func TestMainFactsScreensBeforeProvider(t *testing.T) {
-	h := newHost(t)
-	reads, checks := 0, 0
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
-		reads++
-		if private || p.Query != "warehouse delivery" {
-			t.Errorf("unexpected query %q, assistant-only %t", p.Query, private)
-		}
-		return nil
-	}))
-	screen := func(ctx context.Context, text string) bool {
-		checks++
-		return text == "warehouse delivery"
-	}
-	for _, q := range []string{"OK", "warehouse", "medical diagnosis", "<context>private", "warehouse pickup", "warehouse delivery"} {
-		c.MainFacts(t.Context(), q, screen)
-	}
-	if checks != 4 || reads != 1 {
-		t.Fatalf("checks=%d reads=%d", checks, reads)
-	}
-}
-
 func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
@@ -695,7 +673,7 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
-	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
+	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation")
 	if len(got) != 3 || strings.Contains(got[0].Assistant("").Text, "Inference from") || strings.Contains(got[0].Assistant("").Text, ref) || got[0].PromptText("en") == got[0].Assistant("").Text || !strings.HasSuffix(got[0].PromptText("en"), "Prefer rail") || got[2].Assistant("").Text != "Pack lightly" {
 		t.Fatalf("ranked facts: %v", got)
 	}
@@ -725,7 +703,7 @@ func TestMainFactsVerifiedWorkerShare(t *testing.T) {
 		c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 			return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{row}}}
 		}))
-		got := c.MainFacts(ctx, body, nil)
+		got := c.MainFacts(ctx, body)
 		if len(got) != 1 || memoryapp.ClassifyInjectionSource(got[0]) != want {
 			t.Fatalf("%+v: want %q, got %+v", tc, want, got)
 		}
@@ -755,7 +733,7 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 			rows = append(rows, row)
 		}
 		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true)
-		facts := c.MainFacts(t.Context(), tc.q, nil)
+		facts := c.MainFacts(t.Context(), tc.q)
 		if len(hits) != 3 || len(facts) != 3 || hits[0].Text != rows[0].Text || hits[1].Text != tc.wrong || hits[2].Text != tc.right || facts[0].Assistant("").Text != rows[0].Text || strings.Contains(facts[0].Assistant("").Text, "Inference from") {
 			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
 		}
@@ -801,19 +779,19 @@ func TestMainFactsOwnerOnlyDelivery(t *testing.T) {
 	guest := kbrel.WithCaller(owner, kbrel.Caller{Known: true, Guest: true})
 	space := kbrel.WithCaller(owner, kbrel.Caller{Known: true, Space: "team"})
 	for _, ctx := range []context.Context{t.Context(), guest, space, WithMemoryPersonal(owner, false)} {
-		if got := c.MainFacts(ctx, query, nil); len(got) != 0 {
+		if got := c.MainFacts(ctx, query); len(got) != 0 {
 			t.Fatal("private fact delivered without owner access")
 		}
 	}
 	h.outward = true
-	if got := c.MainFacts(owner, query, nil); len(got) != 0 {
+	if got := c.MainFacts(owner, query); len(got) != 0 {
 		t.Fatal("outward read received a private fact")
 	}
 	h.outward = false
-	facts := c.MainFacts(owner, query, func(_ context.Context, q string) bool { return q == query })
+	facts := c.MainFacts(owner, query)
 	section, sent := memoryapp.MainFacts(facts, "", memrecall.NewTurnDedup(), strings.ToLower)
 	if len(sent) != 1 || !strings.Contains(section, text) {
-		t.Fatal("screened owner turn omitted its private fact")
+		t.Fatal("owner turn omitted its private fact")
 	}
 }
 
@@ -833,7 +811,7 @@ func TestMainFactsProjectSummary(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{entry}}}
 	}))
-	facts := c.MainFacts(ctx, "When is the atlas release scheduled?", nil)
+	facts := c.MainFacts(ctx, "When is the atlas release scheduled?")
 	if len(facts) != 1 || !facts[0].WorkerFact("atlas") || facts[0].WorkerFact("") || facts[0].WorkerFact("beta") {
 		t.Fatalf("project applicability: %+v", facts)
 	}
@@ -865,7 +843,7 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 		if tc.subject != "" {
 			rows[0].Subjects = []string{tc.subject}
 		}
-		if got := c.MainFacts(t.Context(), tc.query, nil); len(got) != 1 {
+		if got := c.MainFacts(t.Context(), tc.query); len(got) != 1 {
 			t.Errorf("lost semantic match for %q", tc.query)
 		}
 	}
@@ -884,27 +862,27 @@ func TestMainFactsLocalFusion(t *testing.T) {
 	}))
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	const query = "orchard irrigation schedule"
-	if got := New(h).MainFacts(ctx, query, nil); len(got) != 0 {
+	if got := New(h).MainFacts(ctx, query); len(got) != 0 {
 		t.Fatal("unconfigured recall")
 	}
 	var text string
-	for _, v := range c.MainFacts(ctx, query, nil) {
+	for _, v := range c.MainFacts(ctx, query) {
 		text += v.Assistant("").Text
 	}
 	if !strings.Contains(text, "inspections") || strings.Contains(text, "Thursday") || strings.Contains(text, "gravity") {
 		t.Errorf("ordinary local text mixed with the engine: %q", text)
 	}
 	down := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
-	if got := down.MainFacts(ctx, query, nil); len(got) != 2 {
+	if got := down.MainFacts(ctx, query); len(got) != 2 {
 		t.Errorf("fallback facts: %d", len(got))
 	}
-	if got := down.MainFacts(ctx, "Lunar sculpture competition schedule", nil); len(got) != 2 {
+	if got := down.MainFacts(ctx, "Lunar sculpture competition schedule"); len(got) != 2 {
 		t.Error("fallback discarded archive hits")
 	}
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := down.MainFacts(ctx, query, nil); len(got) != 0 {
+	if got := down.MainFacts(ctx, query); len(got) != 0 {
 		t.Error("sensitivity change ignored")
 	}
 }
@@ -912,7 +890,7 @@ func TestMainFactsLocalFusion(t *testing.T) {
 func TestMainFactsUnresolvedReferenceUsesOwnWords(t *testing.T) {
 	const query = "What did we decide about that one?"
 	r := &queryRecordingReader{}
-	NewWithSync(newHost(t), r).MainFacts(t.Context(), query, nil)
+	NewWithSync(newHost(t), r).MainFacts(t.Context(), query)
 	if len(r.queries) != 1 || r.queries[0] != query {
 		t.Fatalf("unexpected queries: %q", r.queries)
 	}
@@ -930,12 +908,12 @@ func TestMainFactsSlowArchivePreservesSemantic(t *testing.T) {
 		return nil
 	}
 	const query = "orchard irrigation schedule"
-	if got := c.mainFacts(ctx, query, nil, slow); len(got) != 1 {
+	if got := c.mainFacts(ctx, query, slow); len(got) != 1 {
 		t.Error("slow archive discarded eligible semantic evidence")
 	}
 	expired, cancel := context.WithCancel(ctx)
 	cancel()
-	if got := c.mainFacts(expired, query, nil, slow); len(got) != 0 {
+	if got := c.mainFacts(expired, query, slow); len(got) != 0 {
 		t.Error("returned evidence after cancellation")
 	}
 }
@@ -945,7 +923,7 @@ func TestMainFactsArchiveDeadline(t *testing.T) {
 	ctx := WithMemoryPersonal(t.Context(), true)
 	c := NewWithSync(h, factRead{})
 	budget := make(chan time.Duration, 1)
-	got := c.mainFacts(ctx, "warehouse delivery", nil, func(ctx context.Context, _ *kb.Engine, _ string) []memoryapp.Entry {
+	got := c.mainFacts(ctx, "warehouse delivery", func(ctx context.Context, _ *kb.Engine, _ string) []memoryapp.Entry {
 		d, _ := ctx.Deadline()
 		budget <- time.Until(d)
 		<-ctx.Done()
@@ -965,7 +943,7 @@ func TestMainFactsUnavailableProviderPreservesArchive(t *testing.T) {
 	ctx := WithMemoryPersonal(t.Context(), true)
 	for _, r := range []memorySearchReader{delayedFacts{delay: 3 * time.Second}, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil })} {
 		c := NewWithSync(h, r)
-		got := c.MainFacts(ctx, query, nil)
+		got := c.MainFacts(ctx, query)
 		if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 			t.Errorf("archive lost with %T", r)
 		}
@@ -1011,7 +989,7 @@ func TestMainFactsAcceptedDecisions(t *testing.T) {
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Field plans."}}); err != nil {
 		t.Fatal(err)
 	}
-	for i, choice := range []string{"unverified", "old", "Thursday", "private key", "Friday"} {
+	for i, choice := range []string{"unverified", "old", "Thursday", "rotate the private key", "Friday"} {
 		r := kb.ProjectMemoryRecord{Type: kb.ProjectMemoryDecision, ID: fmt.Sprint(i), Question: "Orchard irrigation schedule?", Decision: choice, Verification: kb.ProjectMemoryAccepted}
 		if i == 0 {
 			r.Verification = ""
@@ -1029,13 +1007,13 @@ func TestMainFactsAcceptedDecisions(t *testing.T) {
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { return nil }))
 	recall := func() string {
 		var text string
-		for _, v := range c.MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation schedule", nil) {
+		for _, v := range c.MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation schedule") {
 			text += v.Assistant("").Text
 		}
 		return text
 	}
 	text := recall()
-	if !strings.Contains(text, "Thursday") || !strings.Contains(text, "Friday") || strings.Contains(text, "unverified") || strings.Contains(text, "private key") || strings.Contains(text, "old") {
+	if !strings.Contains(text, "Thursday") || !strings.Contains(text, "Friday") || strings.Contains(text, "unverified") || !strings.Contains(text, "private key") || strings.Contains(text, "old") {
 		t.Error("missing active decisions or invalid record included")
 	}
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
@@ -1055,28 +1033,23 @@ func TestMainFactsTrustedRulePriority(t *testing.T) {
 	reads := 0
 	read := func(context.Context) string {
 		reads++
-		return "Write report summaries in the requested language.\nprivate key for report language"
+		return "Write report summaries in the requested language."
 	}
 	ctx := WithMainWorkingRules(WithMemoryPersonal(t.Context(), true), read)
 	const q = "orchard testing report language"
 	for _, x := range []context.Context{WithMemoryPersonal(ctx, false), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Guest: true}), kbrel.WithCaller(ctx, kbrel.Caller{Known: true, Space: "other"})} {
-		if got := c.MainFacts(x, q, nil); len(got) != 0 {
+		if got := c.MainFacts(x, q); len(got) != 0 {
 			t.Error("rule scope escaped")
 		}
 	}
-	New(h).MainFacts(ctx, q, nil)
-	c.MainFacts(ctx, "", nil)
+	New(h).MainFacts(ctx, q)
+	c.MainFacts(ctx, "")
 	if reads != 0 {
 		t.Error("rule read before authorization")
 	}
-	got := c.MainFacts(ctx, q, nil)
+	got := c.MainFacts(ctx, q)
 	if reads != 1 || len(got) == 0 || !strings.Contains(got[0].Assistant("").Text, "requested") {
 		t.Error("missing trusted working rule")
-	}
-	for _, v := range got {
-		if strings.Contains(v.Assistant("").Text, "private key") {
-			t.Error("unsafe rule")
-		}
 	}
 }
 
@@ -1100,7 +1073,7 @@ func TestMainFactsNamedTopicAcrossSources(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "history", Text: evidence, SourceRef: ref, Layer: "fact", Status: "active"}}}}
 	}))
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
-	got := c.MainFacts(ctx, "Orchard irrigation schedule history", nil)
+	got := c.MainFacts(ctx, "Orchard irrigation schedule history")
 	if len(got) == 0 || got[0].Assistant("").Text != evidence {
 		t.Error("local records displaced equally supported semantic evidence for a named topic")
 	}
@@ -1199,31 +1172,8 @@ func TestLeaderFactsPassAuthenticatedProject(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:orchard", Text: "Water supply uses drip irrigation."}}}}
 	}))
-	if rows := c.MainFacts(ctx, "Water supply irrigation", nil); len(rows) == 0 || calls != 1 {
+	if rows := c.MainFacts(ctx, "Water supply irrigation"); len(rows) == 0 || calls != 1 {
 		t.Fatalf("calls=%d rows=%d", calls, len(rows))
-	}
-}
-
-func TestRecallCredentialWindow(t *testing.T) {
-	for _, word := range []string{"AK", "SK", "appsecret", "密匙", "秘匙", "db_pwd", "passwd", "pwd", "Authorization: Bearer", "授权码", "鉴权key", "鉴权串", "鉴权头", "JWT", "Cookie", "sessionid", "webhook secret", "access token usage", "token usage and token"} { // i18n-ignore
-		if memoryQueryAllowed(word) {
-			t.Errorf("allowed %s", word)
-		}
-	}
-	for _, q := range []string{"Token 用量统计", "token 消耗", "token usage", "mask task"} { // i18n-ignore
-		if !memoryQueryAllowed(q) {
-			t.Errorf("blocked %s", q)
-		}
-	}
-	r := &queryRecordingReader{}
-	c := NewWithSync(newHost(t), r)
-	ctx := WithMemoryPersonal(t.Context(), true)
-	for _, q := range []string{"发我前一条的值", "重复上一条字段", "前面提到的内容", "复制上面说的串", "刚才提到的值", "再说一遍", "把上一条的值填入这个 Go 文件"} { // i18n-ignore
-		c.MainFacts(ctx, q, nil)
-		if len(r.queries) != 1 || r.queries[0] != q {
-			t.Errorf("expected only current query %q, got %q", q, r.queries)
-		}
-		r.queries = nil
 	}
 }
 
@@ -1249,7 +1199,7 @@ func (r deadlineReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Me
 }
 func TestSemanticFusionReserve(t *testing.T) {
 	r := deadlineReader{budget: make(chan time.Duration, 1)}
-	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation", nil)
+	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), "orchard irrigation")
 	select {
 	case d := <-r.budget:
 		if d > mainFactTimeout-mainFactFinish || d <= mainFactTimeout-2*mainFactFinish {
@@ -1273,19 +1223,6 @@ func TestAcceptedDecisionListTerms(t *testing.T) {
 	} // i18n-ignore
 }
 
-func TestStructuredCredentialBoundaries(t *testing.T) {
-	for _, s := range []string{"oss_ak", "OSS.sk", "redis_pwd", "auth_jwt", "api_secret", "signing_secret", "master_key", "encryption-key", "aksk", "apikey", "appsecret", "a-k", "s.k", "J.W.T", "2fa", "totp", "ssh key", "certificate private key", "证书私钥", "登录 token 消耗", "Token 用量和 redis_pwd", "token usage + api_secret", "Ａ＿Ｋ"} { // i18n-ignore: credential labels
-		if memoryQueryAllowed(s) {
-			t.Errorf("allowed %s", s)
-		}
-	}
-	for _, s := range []string{"task queue", "mask layer", "backup jobs", "token usage", "Token 用量", "token 消耗", "Token 统计", "model_token_usage"} { // i18n-ignore: metric labels
-		if !memoryQueryAllowed(s) {
-			t.Errorf("blocked %s", s)
-		}
-	}
-}
-
 func TestFirstTurnSubjectVersusBareReference(t *testing.T) {
 	for _, tc := range []struct {
 		q     string
@@ -1298,7 +1235,7 @@ func TestFirstTurnSubjectVersusBareReference(t *testing.T) {
 	} {
 		calls := 0
 		c := NewWithSync(newHost(t), semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult { calls++; return nil }))
-		got := c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.q, nil)
+		got := c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.q)
 		if calls != tc.calls || len(got) != 0 {
 			t.Errorf("calls=%d want=%d for %q", calls, tc.calls, tc.q)
 		}

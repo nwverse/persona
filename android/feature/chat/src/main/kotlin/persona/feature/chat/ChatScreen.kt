@@ -1734,6 +1734,8 @@ private fun ChatPageTopBar(
         paused = swarmBoardFilter != null,
         refreshKey = session?.agentState,
     )
+    val bot = rememberChatBot(session, chrome.bots.takeIf { inputs.showTopBar }, ctx.pageSources.sessionList.value,
+        cards = ctx.pageRequests.requests)
     Column(Modifier.onSizeChanged { flags.topBarHeight.intValue = it.height }) {
         val header: @Composable () -> Unit = {
             Column {
@@ -1775,7 +1777,9 @@ private fun ChatPageTopBar(
                     swarmProbe = swarmProbe,
                     swarmBoardOpen = swarmBoardFilter != null,
                     onOpenSwarmBoard = if (chrome.swarmBoard != null && session != null) ({ filter -> swarmBoardFilter = filter }) else null,
+                    bot = bot, bots = chrome.bots,
                 )
+                if (bot != null) BotMainChatNotice(session?.botName.orEmpty(), bot) { chrome.bots?.onOpen?.invoke(it) }
                 if (tabs && session != null && onOpenSibling != null) {
                     ChatSiblingTabs(session, siblingSessions, onOpenSibling, trailing = activityPill)
                 } else activityPill?.let { ChatActivityRow(it) }
@@ -2272,11 +2276,31 @@ private fun ChatPageActiveFooter(
     }
     if (assistantChat && (ctx.taskHost == null || plainMainChat)) ToDecideEntry(decisionIds, decisionState, showingDecision, showDecisions)
     val claudeCommands = session?.canTypeClaudeCommands == true
+    ChatDirectionClearBridge(
+        session = ctx.key,
+        api = chrome.assistantManagement,
+        leaderConversations = chrome.leaderConversations,
+        mainConversation = chrome.mainConversation,
+        readOnly = ctx.readOnly || ctx.rewindEdit.branchView.viewingHistory || !ctx.canCompose,
+        assistantChat = assistantChat,
+        hubScope = chrome.hubScope,
+        onReloadChat = { receipt ->
+            val floor = receipt?.clearFloorSeq
+            if (receipt != null && receipt.history.isNotEmpty() && floor != null && floor >= 0) {
+                inputs.repository.applyDirectionClear(ctx.key, receipt.history, floor)
+            } else {
+                inputs.repository.retryLatest(ctx.key)
+            }
+            inputs.sessions.refresh()
+        },
+        onNotice = actions.onNotice,
+    ) { directionClearController, ownsDirectionClearDialog ->
     if (renderStyle == ChatRenderStyle.Assistant && SlashCommand.mainSuggestions(
             composer.value.text,
             clear = ctx.canSend && LocalMainChatClear.current != null,
             permissions = SessionModes.offersPermissions(session),
             resources = ctx.res,
+            directionClear = ctx.canSend && LocalDirectionChatClear.current?.offered == true,
         ).isEmpty()) {
         ChatQueueStrip(
             session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
@@ -2293,6 +2317,8 @@ private fun ChatPageActiveFooter(
         Modifier.padding(horizontal = Tokens.Space.m),
     )
     if (inputs.embedded && assistantChat) LocalMainChatGuidance.current?.invoke()
+    DirectionClearStatusBanner(directionClearController)
+    if (ownsDirectionClearDialog) DirectionClearConfirmDialog(directionClearController)
     val offlineHint = if (ctx.agentChat) offlineAgentPlaceholder(session, ctx.pageRequests.machine, ctx.heldActions != null) else null
     var conversationLauncher by saveables.conversationLauncher
     var conversationModel by saveables.conversationModel
@@ -2306,7 +2332,7 @@ private fun ChatPageActiveFooter(
     if (BuildConfig.FOCUS_LAB && session != null && session.agent == "codex" && session.agentSurface == "desktop" &&
         !ctx.readOnly && !ctx.rewindEdit.branchView.viewingHistory && chrome.actions != null
     ) {
-        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return
+        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return@ChatDirectionClearBridge
     }
     ChatStoppedResumeStatus(
         stoppedAutoResume = ctx.stoppedAutoResume,
@@ -2419,6 +2445,7 @@ private fun ChatPageActiveFooter(
         loop = claudeCommands,
         imageLimits = ctx.imageLimits,
     )
+    }
 }
 
 @NonRestartableComposable

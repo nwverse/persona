@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 )
 
 // preflightHome is a home with Claude Code's directory (settings, a skill linked from elsewhere, a link to nothing) and
@@ -88,7 +89,7 @@ func TestPreflightKillsAHungRead(t *testing.T) {
 	} else if took := time.Since(started); took > env.stall+3*time.Second {
 		t.Errorf("took %s", took)
 	}
-	if c.Status != DoctorFail { // every claude reads its settings
+	if c.Status != doctor.DoctorFail { // every claude reads its settings
 		t.Errorf("status %s", c.Status)
 	}
 	if !strings.Contains(c.Detail, "读 "+fifo+" 超过 400ms 没有返回") || !strings.Contains(c.Detail, "每个 Claude") {
@@ -176,7 +177,7 @@ func TestPreflightDenied(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(locked, 0o700) })
 	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
-	if c.Status != DoctorFail {
+	if c.Status != doctor.DoctorFail {
 		t.Errorf("status %s", c.Status)
 	}
 	if !slices.ContainsFunc(c.Items, func(s string) bool {
@@ -193,7 +194,7 @@ func TestPreflightSymlinkLoopHint(t *testing.T) {
 	symlink(t, linkB, linkA)
 	symlink(t, linkA, linkB)
 	c := pathPreflight(context.Background(), preflightItems(claude, []string{work}), testPreflightEnv(home))
-	if c.Status != DoctorFail {
+	if c.Status != doctor.DoctorFail {
 		t.Fatalf("status %s: %+v", c.Status, c)
 	}
 	if !strings.Contains(c.Detail, "too many levels of symbolic links") || !strings.Contains(c.Detail, "每个 Claude 启动时") {
@@ -225,7 +226,7 @@ func TestPreflightCheckWordsOnAMac(t *testing.T) {
 	} {
 		env := preflightEnv{goos: "darwin", home: home, via: via, exe: "/Users/me/.persona/bin/personad", stall: preflightStall}
 		c := preflightCheck(link, items, env)
-		if c.Status != DoctorFail || !strings.Contains(c.Hint, "完全磁盘访问权限") || !strings.Contains(c.Hint, who) || !strings.Contains(c.Hint, "「桌面」文件夹") {
+		if c.Status != doctor.DoctorFail || !strings.Contains(c.Hint, "完全磁盘访问权限") || !strings.Contains(c.Hint, who) || !strings.Contains(c.Hint, "「桌面」文件夹") {
 			t.Errorf("%q: %+v", via, c)
 		}
 	}
@@ -328,7 +329,7 @@ func TestParsePreflight(t *testing.T) {
 
 func TestLaunchedVia(t *testing.T) {
 	// The node's agent under today's label or the one a Mac set up before the rename keeps.
-	for _, label := range []string{NodeLaunchdLabel, legacyNodeLaunchdLabel} {
+	for _, label := range []string{doctor.NodeLaunchdLabel, doctor.LegacyNodeLaunchdLabel} {
 		for want, env := range map[string]map[string]string{
 			"ssh":     {"SSH_CONNECTION": "192.0.2.2 50000 192.0.2.1 22", "XPC_SERVICE_NAME": label},
 			"launchd": {"XPC_SERVICE_NAME": label},
@@ -422,7 +423,7 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 	runs := 0
 	e.opts.Preflight = func(context.Context, i18n.Lang) DoctorCheck {
 		runs++
-		return DoctorCheck{Name: pathAccessCheck, Status: DoctorFail, Detail: "blocked"}
+		return DoctorCheck{Name: pathAccessCheck, Status: doctor.DoctorFail, Detail: "blocked"}
 	}
 	e.opts.Fix = true
 	rep := RunDoctor(context.Background(), e.opts)
@@ -438,11 +439,11 @@ func TestDoctorRunsThePreflightOnce(t *testing.T) {
 func TestNodeWorkDirs(t *testing.T) {
 	e := newDoctorEnv(t)
 	now := time.Now()
-	e.n.metas = map[string]quickMeta{
+	e.n.transcriptMetaCache.Metas().Replace(map[string]quickMeta{
 		"/p/a/1.jsonl": {cwd: "/w/a", mtime: now.Add(-time.Hour)},
 		"/p/a/2.jsonl": {cwd: "/w/a", mtime: now},
 		"/p/b/1.jsonl": {cwd: "/w/b", mtime: now.Add(-time.Minute)},
-	}
+	})
 	got := e.n.workDirs(3)
 	if len(got) != 3 || got[1] != "/w/a" || got[2] != "/w/b" || !strings.HasSuffix(got[0], "assistant") {
 		t.Errorf("%q", got)

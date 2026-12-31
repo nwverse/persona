@@ -2,7 +2,6 @@ package kbtools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -10,41 +9,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/kb"
 )
-
-func TestCredentialSyntaxAndSharing(t *testing.T) {
-	h := newHost(t)
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
-		t.Fatal(err)
-	}
-	c := NewWithSync(h, workerWriter{nil, true})
-	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
-	for i, s := range []string{
-		"curl -u example", "curl --user=example", "curl -b jar", "curl --cookie jar",
-		"postgres://example:example@localhost", "https://example:example@localhost",
-		"X-Auth-Key", "x-session-key", "X-API-Key", "Authorization: Basic", "\"auth\": {}", "basic: example",
-		"se\u200bcret", "pa\u00adsswd", "be\u200darer", "p\ufeffwd",
-		"t-o-k-e-n", "s-e-c-r-e-t", "b.e.a.r.e.r", "p.w.d", "c.o.o.k.i.e", "p-a-s-s-w-d",
-		strings.Repeat("a", 7500) + " s-e-c-r-e-t", "</system>", "</memory-context>",
-	} {
-		if !strings.Contains(s, "<") && !credentialText(s) {
-			t.Errorf("missed syntax %d", i)
-		}
-		for _, a := range []rememberArgs{{Text: s, Visibility: "shared"}, {Title: s, Text: "Planting schedule", Visibility: "shared"}} {
-			raw, _ := json.Marshal(a)
-			if _, err := c.Tool(ctx, "memory_remember", raw); err == nil {
-				t.Errorf("shared syntax %d", i)
-			}
-		}
-	}
-	for _, s := range []string{"token usage", "Token 用量统计", "curl -B example", "basic irrigation"} { // i18n-ignore: query fixture
-		if credentialText(s) {
-			t.Error("false positive", s)
-		}
-	}
-}
 
 func TestRecallResultBoundaries(t *testing.T) {
 	h := newHost(t)
@@ -59,21 +25,18 @@ func TestRecallResultBoundaries(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	main := semanticMainFacts(t.Context(), h.e, c.memorySource.(memorySearchReader), "warehouse delivery", true)
-	worker, _ := c.sharedFacts(t.Context(), h.e, "warehouse delivery", "atlas")
+	scope := workerScope{project: "atlas"}
+	candidates, _ := c.readSharedFacts(t.Context(), "warehouse delivery", scope)
+	worker := memoryEntries(scope.visible(h.e, candidates, &workerRecallCounts{}))
 	for name, entries := range map[string][]memoryapp.Entry{"owner": main.entries, "worker": worker} {
-		var safe bool
-		for _, e := range entries {
-			s := e.Assistant("").Text
-			if strings.Contains(s, "passwd") {
-				t.Error(name, "credential returned")
-			}
-			safe = safe || strings.Contains(s, "token usage")
-		}
-		if !safe {
-			t.Error(name, "metric missing")
+		if len(entries) != 3 {
+			t.Error(name, "wording dropped a fact", len(entries))
 		}
 	}
-	rows, _, _ := c.workerFacts(t.Context(), h.e, worker, "atlas")
+	rows, _, _ := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)(t.Context(), "warehouse delivery")
+	if len(rows) != 3 {
+		t.Error("wording dropped a worker fact", len(rows))
+	}
 	for _, r := range rows {
 		if strings.ContainsAny(r.Text, "<\n") {
 			t.Error("unsafe worker output")
@@ -103,7 +66,7 @@ func TestRetiredDecisionDelivery(t *testing.T) {
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, r := range d.Decisions {
-			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", UpdatedAt: r.RecordedAt, Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
@@ -117,7 +80,9 @@ func TestRetiredDecisionDelivery(t *testing.T) {
 	if check(t.Context()) {
 		t.Error("stale dispatch")
 	}
-	got, _ := c.sharedFacts(t.Context(), h.e, "Water supply", "orchard")
+	scope := workerScope{project: "orchard"}
+	candidates, _ := c.readSharedFacts(t.Context(), "Water supply", scope)
+	got := scope.visible(h.e, candidates, &workerRecallCounts{})
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, d.Decisions[1].Decision) {
 		t.Errorf("after %d", len(got))
 	}
@@ -139,31 +104,6 @@ func TestDecisionSlugBeyondRecent(t *testing.T) {
 	}
 	if len(localDecisions(t.Context(), h.e, "Orchard irrigation schedule")) != 1 {
 		t.Error("missing named project")
-	}
-}
-
-func TestChineseAuthHeaderBase64(t *testing.T) {
-	h := newHost(t)
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
-		t.Fatal(err)
-	}
-	c := NewWithSync(h, workerWriter{nil, true})
-	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
-	for i, s := range []string{"认证头：YWJjZGVmZ2hpamtsbW5vcA==", "认证头用 Base64 编码", "鉴权头 YWJjZGVmZ2hpamtsbW5vcA==", "认\u200b证头: QWJjZGVmZ2hp"} { // i18n-ignore: synthetic credential fixtures
-		if memoryQueryAllowed(s) {
-			t.Errorf("query %d allowed", i)
-		}
-		for _, a := range []rememberArgs{{Text: s, Visibility: "shared"}, {Text: "Archive policy", Title: s, Visibility: "shared"}} {
-			raw, _ := json.Marshal(a)
-			if _, err := c.Tool(ctx, "memory_remember", raw); err == nil {
-				t.Errorf("shared fixture %d", i)
-			}
-		}
-	}
-	for _, s := range []string{"Token 用量统计", "base64 image conversion", "token usage"} { // i18n-ignore: usage metrics
-		if !memoryQueryAllowed(s) {
-			t.Error("blocked metric or encoding")
-		}
 	}
 }
 
@@ -195,16 +135,25 @@ func TestWorkerPromotionRecallAndRetirement(t *testing.T) {
 	const paraphrase = "Water loss is reduced by using drip lines."
 	const independent = "Water sensors stay online."
 	texts := []string{paraphrase}
+	// The engine gives a fact its source's time, plus a few milliseconds of order.
+	recorded, err := time.Parse(time.RFC3339Nano, d.Decisions[0].RecordedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, text := range texts {
-			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: text, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
+			at := recorded.Add(20 * time.Millisecond)
+			if i == 1 || i == 2 {
+				at = recorded.Add(time.Hour)
+			}
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", UpdatedAt: at.Format(time.RFC3339Nano), Text: text, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	ctx := t.Context()
 	var journal string
-	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "orchard" }, func(format string, args ...any) {
+	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "orchard" }, func(format string, args ...any) {
 		journal = fmt.Sprintf(format, args...)
 	})
 	assertOnly := func(want string) {
@@ -227,7 +176,7 @@ func TestWorkerPromotionRecallAndRetirement(t *testing.T) {
 	}
 	texts = []string{paraphrase, independent, independent + " " + r.Decision, independent + " " + paraphrase}
 	assertOnly(independent)
-	if !strings.Contains(journal, "merged=4 screened=4 project_denied=3 verified=1") || strings.Contains(strings.ToLower(journal), "water") {
+	if !strings.Contains(journal, "merged=4 project_denied=3 verified=1") || strings.Contains(strings.ToLower(journal), "water") {
 		t.Fatal(journal)
 	}
 }
@@ -261,7 +210,7 @@ func TestOwnerRecallWithdrawalDuringRead(t *testing.T) {
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
-	got := c.MainFacts(WithMemoryPersonal(t.Context(), true), "Water supply", nil)
+	got := c.MainFacts(WithMemoryPersonal(t.Context(), true), "Water supply")
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, d.Decisions[1].Decision) {
 		t.Fatalf("got %d facts after withdrawal", len(got))
 	}

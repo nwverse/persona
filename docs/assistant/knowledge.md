@@ -188,11 +188,11 @@ The first message for an eligible `task_plan` or `agent_start` dispatch includes
 
 `assistant.agent_background_search` adds matching excerpts from project and topic `summary.md` files to search. Missing, unreadable or sensitive entity metadata excludes a summary. Excerpts include up to 1 KiB each and share an 8 KiB budget per search. Turn it on only for Agents that should see generated summaries, which may contain details drawn from private sources. Search opens only project and topic summaries up to 16 KiB and never opens chat archives, people, mail, recordings, timelines, or source records. Each `kind: "background"` result includes its text, file modification time and a reminder that it can be outdated and ranks below the owner's rules. The read tool continues to read only published `agent-notes.md` files.
 
-`assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space and a known owner conversation. A task without a project can retrieve global shared facts. If the task names a project, the project must be live and non-sensitive. Every project linked to a shared document must also pass that check. Visitors and outward-facing conversations are excluded. Queries must pass privacy screening and fit in 256 bytes. Each task shares 20 attempts across sessions and restarts, including provider failures. The audit records time, task, returned IDs and duration.
+`assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space and a known owner conversation. A task without a project can retrieve global shared facts. If the task names a project, the project must be live and non-sensitive. Every project linked to a shared document must also pass that check. Visitors and outward-facing conversations are excluded. Queries must be readable text and fit in 256 bytes. The audit records time, task, returned IDs and duration.
 
-`assistant.agent_memory_cross_project` is an independent, default-off option for active `kb_agent_search` calls. It requires `assistant.agent_memory_search`. With a supporting primary engine, eligible workers can search explicitly shared facts across work projects. The host verifies all sources again before delivery and excludes sources it cannot resolve locally, including imported Markdown without a host document. Each result begins with its source slugs, or `[no project]` for a general shared note. These searches have 3 seconds, also when the engine's `timeout_ms` is shorter. Matches from the task project come first, with provider ordering preserved within each group. Turning the option off restores the original project scope. Automatic dispatch context is unchanged.
+`assistant.agent_memory_cross_project` is an independent, default-off option for active `kb_agent_search` calls. It requires `assistant.agent_memory_search`. With a supporting primary engine, eligible workers can search explicitly shared facts across work projects. The host checks every source once, after the engine answers, and excludes sources it cannot resolve locally, including imported Markdown without a host document. Each result begins with its source slugs, or `[no project]` for a general shared note. These searches have 3 seconds, also when the engine's `timeout_ms` is shorter. Results keep the engine's order. Turning the option off restores the original project scope. Automatic dispatch context is unchanged.
 
-Omit `scope` for rules, shared memories and background in that order. Use `memory` for semantic search alone. The `projects` and `topics` scopes bypass memory. The host rechecks sources against live projects, topics and owner documents. The host excludes chat, person and mail sources. A shared document must still carry the owner’s sharing grant. Versioned references must match the current document content. Dispatch checks the grant again before each start attempt and deferred first message. For imported Markdown, the provider must verify current sharing and deletion state on every scoped read. Up to five whole memory results share 2 KiB of JSON. They are historical references and cannot authorize actions. An eligible lookup returns `memory_status` of `ok`, `empty` or `unavailable`. Failure leaves the rule paths intact. Disabled, denied or exhausted searches omit this field.
+Omit `scope` for rules, shared memories and background in that order. Use `memory` for semantic search alone. The `projects` and `topics` scopes bypass memory. The host rechecks sources against live projects, topics and owner documents. The host excludes chat, person and mail sources. A shared document must still carry the owner’s sharing grant. Versioned references must match the current document content. Dispatch checks the grant again before each start attempt and deferred first message. For imported Markdown, the provider must verify current sharing and deletion state on every scoped read. Up to five whole memory results share 2 KiB of JSON. They are historical references and cannot authorize actions. A result carries its source time in `updated_at` when the engine knows it, so the reader can tell an older answer from a newer one. Facts drawn from a withdrawn decision are left out, except an inference that combines it with later sources. A decision that was only replaced stays visible as history. An eligible lookup returns `memory_status` of `ok`, `empty` or `unavailable`. Failure leaves the rule paths intact. Disabled or denied searches omit this field.
 
 These switches default to false and can also be changed with the corresponding unprefixed boolean fields in `PUT /api/v1/assistant`. With extended results enabled, eligible search responses also include `results` with `kind: "rule"` for published notes. The original `paths` array continues to contain paths that can be passed to the read tool. With all switches off, the response retains its original shape and dispatch adds no notes block.
 
@@ -219,7 +219,7 @@ sharing a deduplication set across the conversation. A failed optional read leav
 | Dispatch, project background, decisions and work notes | Project and decision limits, 8 KiB default for notes | Unchanged |
 | Inbox, general entries | 1,024 bytes | Legacy cache |
 | Explicit knowledge search | 6,144 JSON bytes in 2.7 seconds, two direct results and one inference per source | Lexical search |
-| Worker search and background | Five results in 2 KiB, 2.7 seconds (3 seconds across shared projects), 20 attempts per task, background up to 8 KiB | Rules and enabled background |
+| Worker search and background | Five results in 2 KiB, 2.7 seconds (3 seconds across shared projects), background up to 8 KiB | Rules and enabled background |
 | Explicit decision recall | 3,072 bytes | Legacy recall |
 | Runtime instructions and local memory index | Local index follows the owner setting independently of the writer | Original instructions |
 
@@ -234,15 +234,14 @@ Without a primary, enabled memory extensions supply the usual standing, Inbox, d
 Selecting a primary disables legacy reads, including optional recall and tension briefs. Only scoped engines
 can answer queries. If they fail, local rules and lexical search remain available. Revocation invalidates cached entries.
 Dispatch checks eligibility before and after the provider responds. Automatic owner recall accepts short
-conversational turns and questions longer than 2,048 bytes. Credential terms alone do not block these
-questions. The host masks recognized secret values before screening and sending the query to the engine.
-Private text and sensitive entries remain subject to visibility checks. Guests, shared conversations and
-delegated Agents cannot use this owner path. Worker searches keep their own credential checks.
+conversational turns and questions longer than 2,048 bytes. Guests, shared conversations and delegated Agents
+cannot use this owner path.
 
 ## Why files
 
 - Files and grep are natural for Claude Code: the assistant, AI twin and Agents in herdr need no new API; `rg keyword ~/.persona/data` searches directly.
 - People can read and edit directly too (an edited `summary.md` is treated as existing context on the next compression).
+- Every `summary.md` is capped at 14 KiB (14,336 UTF-8 bytes), because `kb_get` truncates the middle of larger files. An explicit `kb_update` that would exceed the cap is rejected with the current size and asks to keep only the current effective state, moving outdated or superseded history to `log.md` or a separate subdocument; automatic summaries are clipped at the boundary and marked instead of failing the background round. `log.md`, raw messages, minutes, transcripts and other files are not bounded by this cap.
 - Postgres holds only the index needed for sorting and filtering (`kb_entities`: type, name, importance, relevance, tags, path, updated time); it can be rebuilt from files if lost.
 - The full-text search index is files as well (`.search/` in the data directory, "Search index" below): worked out from the files, built again from them when it is lost, and gone when they go.
 - The manager keeps the decoded `meta.json` of chats and projects in memory (`kb/meta_cache.go`, #21982). An entry is
@@ -354,6 +353,26 @@ pauses between file batches and index merges while a search is active. Searches 
 caller's cancellation between files, and honor that cancellation while waiting for the index-state lock; an interactive query returns the matches found inside
 its read budget with a partial marker instead of continuing after the caller's deadline. One-time open maintenance also runs from the
 archive lane after the engine is published, so a cold open does not hold the first search behind project and index-file housekeeping.
+
+**Temporary archive maintenance pause for operators.** Before a planned service switch, use the manager's
+`/api/v1/kb/archive-maintenance` control ([protocol](../protocol/protocol.md#knowledge-base-api)) to reduce disk work.
+A pause lasts at most one hour and ends on expiry, explicit resume or manager restart. The status distinguishes
+runtime and environment pauses, reports the source, pause start, expiry, remaining seconds and latest operation, and
+warns when the environment policy still prevents a resume. The manager logs pause, resume and expiry events with the
+optional reason. No file or database row stores this override. Both the hub and the manager must support the route.
+Check the returned state and disk activity before switching. An accepted pause lets an admitted write finish and does
+not certify that all disk work has drained.
+
+The manager checks for a pause between archive steps, startup passes, item sources, chat compressions and project
+maintenance steps. Legacy metadata and summary receipt scans use their existing cancellation checkpoints. The
+archive and chat-compression lanes become due on resume, subject to their usual limits. The manager keeps
+archiving connector messages, updating the time zone and sweeping live rooms and audio jobs. Interactive reads,
+writes, search, task scheduling and unrelated lanes never wait for the pause to end.
+
+`PERSONA_KB_ARCHIVE_MAINTENANCE` remains the underlying policy. Empty, `normal`, `on`, `true` and `1` allow
+maintenance. A value of `pause`, `paused`, `off`, `false` or `0` keeps it paused even after the temporary pause ends.
+A positive Go duration such as `15m` limits each lane independently. Paused rounds leave both clocks unchanged.
+Invalid values fall back to normal with an archive-lane warning.
 
 Heavy disk work also coordinates with host tools that load the same disk, such as a scheduled backup of the data directory (#39909).
 Before it touches the disk, it takes the data directory's heavy-disk lock (`<data dir>/.heavy-disk.lock`, or the path in

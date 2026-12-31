@@ -19,7 +19,6 @@ const (
 	injectSystemMessage = "system_message"
 	injectQueryFiltered = "query_filtered"
 	injectCallerDenied  = "caller_denied"
-	injectScreenDenied  = "info_screen_denied"
 	injectKnowledgeDown = "knowledge_unavailable"
 	injectProjectHidden = "project_hidden"
 

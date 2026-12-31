@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 type memSettings struct {
@@ -119,5 +121,248 @@ func TestPreviewFlagsEveryoneAndBuildAuditRowDistinguishesAutonomous(t *testing.
 	}
 	if cardRow.Authored != proto.SentAuthoredModelEdited {
 		t.Fatalf("card authored = %q, want model_edited", cardRow.Authored)
+	}
+}
+
+func TestPreviewEditEligibility(t *testing.T) {
+	cases := []struct {
+		name                   string
+		fields, editableFields []string
+		args                   string
+		wantField, wantText    string
+		wantComplete           bool
+		wantEditable           bool
+		wantOriginal           int
+	}{
+		{"single top-level", []string{"text"}, []string{"text"}, `{"text":"甲"}`, "text", "甲", true, true, len([]rune("甲"))},
+		{"two top-level", []string{"subject", "body"}, []string{"subject", "body"}, `{"subject":"标题","body":"正文"}`, "", "", true, false, len([]rune("标题\n正文"))},
+		{"top-level plus nested", []string{"text", "payload.body"}, []string{"text"}, `{"text":"甲","payload":{"body":"乙"}}`, "", "", true, false, len([]rune("甲\n乙"))},
+		{"nested only", []string{"payload.body"}, nil, `{"payload":{"body":"乙"}}`, "", "", true, false, len([]rune("乙"))},
+		{"array only", []string{"blocks[].text"}, nil, `{"blocks":[{"text":"乙"}]}`, "", "", true, false, len([]rune("乙"))},
+		{"blank other field", []string{"subject", "body"}, []string{"subject", "body"}, `{"subject":"标题","body":"  "}`, "subject", "标题", true, true, len([]rune("标题"))},
+		{"incomplete", []string{"text", "body"}, []string{"text", "body"}, `{"text":"甲","body":{"x":1}}`, "", "", false, false, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			preview, complete, gotField, gotText := outwardwrite.PreviewWithEdit("tool", "Ext", json.RawMessage(tc.args), tc.fields, tc.editableFields)
+			if complete != tc.wantComplete || gotField != tc.wantField || gotText != tc.wantText {
+				t.Fatalf("edit field=%q text=%q complete=%v, want field=%q text=%q complete=%v", gotField, gotText, complete, tc.wantField, tc.wantText, tc.wantComplete)
+			}
+			if preview == nil || preview.Editable != tc.wantEditable || preview.OriginalRunes != tc.wantOriginal {
+				t.Fatalf("preview=%+v want editable=%v original=%d", preview, tc.wantEditable, tc.wantOriginal)
+			}
+		})
+	}
+}
+
+func TestRapidPreviewEditMatchesBody(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		fields := []string{"text"}
+		values := map[string]string{"text": rapid.StringMatching(`[A-Za-z0-9 ]{1,20}`).Draw(rt, "text")}
+		if rapid.IntRange(1, 2).Draw(rt, "count") == 2 {
+			fields = append(fields, "subject")
+			values["subject"] = rapid.StringMatching(`[A-Za-z0-9 ]{1,20}`).Draw(rt, "subject")
+		}
+		raw, err := json.Marshal(values)
+		if err != nil {
+			rt.Fatal(err)
+		}
+		preview, complete, _, text := outwardwrite.PreviewWithEdit("tool", "Ext", raw, fields, fields)
+		if text != "" {
+			if !complete || !preview.Editable || text != preview.Body {
+				rt.Fatalf("edit text=%q preview=%+v complete=%v", text, preview, complete)
+			}
+		}
+	})
+}
+
+func TestConnectorPrivacyTextMergesPreviewOnlyAndExpandedBodies(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		argsText string
+		preview  *proto.ApprovalMessagePreview
+		want     string
+	}{
+		{"nil_preview", "hello", nil, "hello"},
+		{"same_body_not_duplicated", "hello", &proto.ApprovalMessagePreview{Body: "hello"}, "hello"},
+		{"preview_only_subject_and_body", "", &proto.ApprovalMessagePreview{Subject: "Ref", Body: "forwarded body"}, "Ref\nforwarded body"},
+		{"expanded_preview_appended", "note", &proto.ApprovalMessagePreview{Subject: "Ref", Body: "forwarded body"}, "note\nRef\nforwarded body"},
+		{"blank_preview_ignored", "", &proto.ApprovalMessagePreview{Subject: " ", Body: "\t"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := outwardwrite.ConnectorPrivacyText(tc.argsText, tc.preview); got != tc.want {
+				t.Fatalf("ConnectorPrivacyText(%q, %+v) = %q, want %q", tc.argsText, tc.preview, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) {
+	const (
+		tool       = "samplebook_rule_import"
+		denied     = "The user declined samplebook_rule_import."
+		unanswered = "Nobody answered the confirmation card on the phone (it was closed without a choice): samplebook_rule_import did not run."
+	)
+	timeoutRes := proto.TextResult("context deadline exceeded", true)
+	rateLimitedRes := proto.ErrorResult(proto.ToolErrorRateLimited, "slow down", 12)
+	type waitCase struct {
+		outcomeText             string
+		err                     error
+		callerErr               error
+		refusedWithoutCard      bool
+		outcomeNotApplied       bool
+		cardRegistered          bool
+		cardRegistrationUnknown bool
+		offline                 bool
+		notApplied              bool
+		uncertainResult         *proto.ToolResult
+	}
+	for _, tc := range []struct {
+		name           string
+		in             waitCase
+		wantKind       string
+		wantRetryAfter int
+		wantRelease    bool
+		wantSubstrs    []string
+		forbidSubs     []string
+	}{
+		{
+			name:        "pre_card_error_never_reports_unanswered",
+			in:          waitCase{err: errors.New("the operation was not applied: owner confirmation is required"), notApplied: true},
+			wantRelease: true,
+			wantSubstrs: []string{"No confirmation card was shown."},
+			forbidSubs:  []string{"Nobody answered the confirmation card"},
+		},
+		{
+			name:        "assistant_offline_reports_unavailable",
+			in:          waitCase{err: errors.New("assistant offline"), offline: true, notApplied: true},
+			wantKind:    proto.ToolErrorUnavailable,
+			wantRelease: true,
+			wantSubstrs: []string{"No confirmation card was shown."},
+			forbidSubs:  []string{"Nobody answered the confirmation card"},
+		},
+		{
+			name:        "approved_claim_not_applied_never_reports_unanswered_or_releases",
+			in:          waitCase{outcomeText: "The approved change was not started: durable approval is no longer claimable (cancelled). Nothing was applied.", outcomeNotApplied: true, cardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"The approved change was not started"},
+			forbidSubs:  []string{"Nobody answered", "No confirmation card was shown."},
+		},
+		{
+			name:        "post_approval_not_applied_after_card_does_not_claim_no_card_or_release",
+			in:          waitCase{err: errors.New("the operation was not applied: payload changed"), cardRegistered: true, notApplied: true},
+			wantRelease: false,
+			wantSubstrs: []string{"did not run: the operation was not applied: payload changed."},
+			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "apply_timeout_uncertain_preserves_diagnostic_and_never_releases",
+			in:          waitCase{outcomeText: "The owner allowed the change, but its execution outcome is uncertain: context deadline exceeded. Check the current state before retrying; do not assume it applied or that nothing changed.", err: context.DeadlineExceeded, cardRegistered: true, uncertainResult: &timeoutRes},
+			wantRelease: false,
+			wantSubstrs: []string{"execution outcome is uncertain", "context deadline exceeded"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:           "apply_uncertain_preserves_structured_error_kind_and_retry_after",
+			in:             waitCase{outcomeText: "The owner allowed the change, but its execution outcome is uncertain.", err: errors.New("rpc rate limit"), cardRegistered: true, uncertainResult: &rateLimitedRes},
+			wantKind:       proto.ToolErrorRateLimited,
+			wantRetryAfter: 12,
+			wantRelease:    false,
+			wantSubstrs:    []string{"execution outcome is uncertain", "slow down"},
+			forbidSubs:     []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "post_approval_uncertain_preserves_outcome_text_and_never_releases",
+			in:          waitCase{outcomeText: "Approval execution status is uncertain (executing); check destination before retrying.", err: errors.New("execution uncertain: durable approval state is executing"), cardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"Approval execution status is uncertain"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "unwrapped_error_without_outcome_text_reports_uncertain_and_never_releases",
+			in:          waitCase{err: errors.New("execution uncertain: durable approval state is failed"), cardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"execution outcome is uncertain"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "refused_without_card_burst_never_reports_unanswered",
+			in:          waitCase{outcomeText: "Card burst limit reached: confirmation request was refused.", refusedWithoutCard: true},
+			wantRelease: true,
+			wantSubstrs: []string{"Card burst limit reached"},
+			forbidSubs:  []string{"Nobody answered"},
+		},
+		{
+			name:        "caller_canceled_after_registration_reports_withdrawn_unanswered",
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled, cardRegistered: true},
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstrs: []string{"withdrawn before anyone answered it"},
+		},
+		{
+			name:        "caller_canceled_before_registration_reports_cancelled_without_card",
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled},
+			wantRelease: true,
+			wantSubstrs: []string{"cancelled before a confirmation card was shown"},
+			forbidSubs:  []string{"withdrawn", "Nobody answered"},
+		},
+		{
+			name:        "legacy_ask_unknown_registration_cancel_never_claims_no_card_or_releases",
+			in:          waitCase{err: context.Canceled, callerErr: context.Canceled, cardRegistrationUnknown: true},
+			wantRelease: false,
+			wantSubstrs: []string{"cancelled while waiting for confirmation"},
+			forbidSubs:  []string{"No confirmation card was shown.", "withdrawn", "Nobody answered"},
+		},
+		{
+			name:        "legacy_ask_unknown_registration_error_never_claims_no_card_or_releases",
+			in:          waitCase{err: errors.New("legacy ask failed"), notApplied: true, cardRegistrationUnknown: true},
+			wantRelease: false,
+			wantSubstrs: []string{"did not run: legacy ask failed."},
+			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "owner_declined_preserved",
+			in:          waitCase{outcomeText: denied + " Owner note: not now.", cardRegistered: true},
+			wantKind:    proto.ToolErrorDeclined,
+			wantRelease: false,
+			wantSubstrs: []string{denied},
+		},
+		{
+			name:        "legitimate_unanswered_preserved",
+			in:          waitCase{outcomeText: unanswered, cardRegistered: true},
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstrs: []string{"Nobody answered the confirmation card"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.in
+			res, release := outwardwrite.ConnectorWaitResult(
+				tool, in.outcomeText, denied, unanswered,
+				in.err, in.callerErr,
+				in.refusedWithoutCard, in.outcomeNotApplied, in.cardRegistered, in.cardRegistrationUnknown,
+				in.offline, in.notApplied, in.uncertainResult,
+			)
+			if !res.IsError || res.ErrorKind != tc.wantKind || res.RetryAfter != tc.wantRetryAfter || release != tc.wantRelease {
+				t.Fatalf("got (IsError=%v, Kind=%q, RetryAfter=%d, release=%v), want (true, %q, %d, %v)", res.IsError, res.ErrorKind, res.RetryAfter, release, tc.wantKind, tc.wantRetryAfter, tc.wantRelease)
+			}
+			text := res.Content[0].Text
+			for _, want := range tc.wantSubstrs {
+				if !strings.Contains(text, want) {
+					t.Fatalf("text = %q, want substring %q", text, want)
+				}
+			}
+			for _, forbid := range tc.forbidSubs {
+				if strings.Contains(text, forbid) {
+					t.Fatalf("text = %q, must not contain %q", text, forbid)
+				}
+			}
+		})
+	}
+	if got := outwardwrite.WaitErrorVerb(true, false); got != "did not run" {
+		t.Fatalf("WaitErrorVerb(true,false) = %q", got)
+	}
+	if got := outwardwrite.WaitErrorVerb(false, false); !strings.Contains(got, "uncertain") {
+		t.Fatalf("WaitErrorVerb(false,false) = %q, want uncertain", got)
 	}
 }
