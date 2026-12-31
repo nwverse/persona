@@ -2,15 +2,22 @@ package persona.core.data
 
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -56,6 +63,34 @@ class BotInOrcaTest {
         assertEquals("New words", shown.last().first().lastText)
         assertFalse(shown.any { "Old" in it.first().toString() })
         assertTrue("the other computer's is as it was", shown.all { it.last() == twin })
+    }
+
+    /** The kept rows are read faster than what is blocked. Nothing is shown from the first moment on, and no page draws a kept chat. */
+    @Test fun aStartShowsNoRowBeforeItIsKnownWhatIsHeld() = runBlocking {
+        val disk = java.nio.file.Files.createTempDirectory("lists").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val row = Session("studio", "side", title = "Paint", lastText = "Old words", bot = bot)
+            ListSnapshotStore(disk).run { save("sessions", listOf(row, row.copy(machineId = "laptop"))); save(AgentBotsRepository.ORCA_ONLY_KEY, OrcaOnlyBook.Kept(chats = listOf(OrcaOnlyBook.Chat("studio", "side", "b-1", own = true)))) }
+            val connection = FakeConnection().apply { state.value = ConnectionState.Connecting }
+            val kept = FakeItemsCache(CachedChat(listOf(Item("i-1", kind = "text", role = "assistant", text = "The plan is ready.", seq = 1))))
+            val lists = ChatDataRepositories(kept, disk, FakeChatTransport(), connection, scope, MutableStateFlow(true), null)
+            val shown = java.util.concurrent.CopyOnWriteArrayList<List<Session>>()
+            val chats = java.util.concurrent.CopyOnWriteArrayList<ChatSnapshot>()
+            scope.launch(Dispatchers.Unconfined) { lists.shownSessions.collect(shown::add) }
+            scope.launch(Dispatchers.Unconfined) { lists.chats.observe(chat).collect(chats::add) }
+            withTimeout(5_000) { while (lists.sessions.sessions.value.isEmpty()) delay(5) }
+            delay(100)
+            assertEquals("the kept rows are there, and nobody has said which may be shown", listOf(emptyList<Session>()), shown)
+            assertEquals(emptyList<Item>(), chats.flatMap { it.items })
+            assertTrue("the page says that it is loading", chats.last().loading)
+            lists.connectBots(AgentBotsRepository({ AgentBotRows() }, connection, scope, lists.snapshots, sessions = lists.sessions.sinceRestored))
+            withTimeout(5_000) { while (lists.shownSessions.value.isEmpty()) delay(5) }
+            assertEquals(listOf("Helper" to null, "Paint" to "Old words"), lists.shownSessions.value.map { it.title to it.lastText })
+            assertFalse("not one value of it had a word", shown.flatten().any { it.machineId == "studio" && "Old" in it.toString() })
+            delay(100)
+            assertEquals("nor does the chat", emptyList<Item>(), chats.flatMap { it.items })
+        } finally { scope.cancel(); val _ = disk.deleteRecursively() }
     }
 
     // Cards
