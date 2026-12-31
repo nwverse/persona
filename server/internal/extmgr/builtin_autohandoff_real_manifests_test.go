@@ -20,7 +20,6 @@ import (
 // predicates.
 var autohandoffMarketIDs = []string{
 	imessageExtensionID,
-	mailID,
 	"recording",
 }
 

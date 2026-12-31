@@ -18,8 +18,8 @@ import (
 	"github.com/emersion/go-imap/v2/imapclient"
 	"pgregory.net/rapid"
 
+	"github.com/nwverse/persona-extensions/extensions/mail/internal/program/internal/i18n"
 	"github.com/nwverse/persona/sdk/go/ext"
-	"github.com/nwverse/persona/server/extensions/mail/program/internal/i18n"
 )
 
 func writePipeFetchRow(peer net.Conn, uid int, subject, snippet string) {
@@ -136,7 +136,7 @@ func TestListMissingRequestedUIDReturnsExplicitError(t *testing.T) {
 		}
 	}
 
-	run := s.Methods()
+	run := s.Methods(testManifest(t))
 	params := json.RawMessage(`{"AccountID":"acc_test","Mailbox":"INBOX","Limit":3}`)
 	if _, err := run(context.Background(), "mail.list", params); err == nil {
 		t.Fatal("mail.list succeeded with a missing requested UID")
@@ -201,7 +201,7 @@ func TestListRPCRejectsOversizedRow(t *testing.T) {
 		writePipeFetchRow(peer, 1, strings.Repeat("a", 300<<10), "snippet")
 	})
 
-	run := s.Methods()
+	run := s.Methods(testManifest(t))
 	params := json.RawMessage(`{"AccountID":"acc_test","Mailbox":"INBOX","Limit":1}`)
 	_, err := run(context.Background(), "mail.list", params)
 	var extErr *ext.Error
