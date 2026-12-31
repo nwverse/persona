@@ -87,49 +87,78 @@ var (
 	localCommandStderrTagPrefix = []byte(`<local-command-stderr>`)
 	bashStdoutTagPrefix         = []byte(`<bash-stdout>`)
 	bashStderrTagPrefix         = []byte(`<bash-stderr>`)
+	unicodeLTMarkerLower        = []byte(`\u003c`)
+	unicodeLTMarkerUpper        = []byte(`\u003C`)
 )
 
 // hasLocalOutputMarker reports whether line contains any literal or JSON \u003c-escaped
 // local-command or bash stdout/stderr marker.
 func hasLocalOutputMarker(line []byte) bool {
-	return bytes.Contains(line, localCommandStdoutTagPrefix) ||
-		bytes.Contains(line, localCommandStderrTagPrefix) ||
-		bytes.Contains(line, bashStdoutTagPrefix) ||
-		bytes.Contains(line, bashStderrTagPrefix) ||
-		bytes.Contains(line, localCommandStdoutEscLower) ||
-		bytes.Contains(line, localCommandStdoutEscUpper) ||
-		bytes.Contains(line, localCommandStderrEscLower) ||
-		bytes.Contains(line, localCommandStderrEscUpper) ||
-		bytes.Contains(line, bashStdoutEscLower) ||
-		bytes.Contains(line, bashStdoutEscUpper) ||
-		bytes.Contains(line, bashStderrEscLower) ||
-		bytes.Contains(line, bashStderrEscUpper)
+	if bytes.IndexByte(line, '<') >= 0 {
+		if bytes.Contains(line, localCommandStdoutTagPrefix) ||
+			bytes.Contains(line, localCommandStderrTagPrefix) ||
+			bytes.Contains(line, bashStdoutTagPrefix) ||
+			bytes.Contains(line, bashStderrTagPrefix) {
+			return true
+		}
+	}
+	if bytes.Contains(line, unicodeLTMarkerLower) {
+		if bytes.Contains(line, localCommandStdoutEscLower) ||
+			bytes.Contains(line, localCommandStderrEscLower) ||
+			bytes.Contains(line, bashStdoutEscLower) ||
+			bytes.Contains(line, bashStderrEscLower) {
+			return true
+		}
+	}
+	if bytes.Contains(line, unicodeLTMarkerUpper) {
+		if bytes.Contains(line, localCommandStdoutEscUpper) ||
+			bytes.Contains(line, localCommandStderrEscUpper) ||
+			bytes.Contains(line, bashStdoutEscUpper) ||
+			bytes.Contains(line, bashStderrEscUpper) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasLocalCommandOutputMarker reports whether line contains any literal or JSON \u003c-escaped
 // local-command stdout/stderr marker (used for system subtype:"local_command" lines).
 func hasLocalCommandOutputMarker(line []byte) bool {
-	return bytes.Contains(line, localCommandStdoutTagPrefix) ||
-		bytes.Contains(line, localCommandStderrTagPrefix) ||
-		bytes.Contains(line, localCommandStdoutEscLower) ||
-		bytes.Contains(line, localCommandStdoutEscUpper) ||
-		bytes.Contains(line, localCommandStderrEscLower) ||
-		bytes.Contains(line, localCommandStderrEscUpper)
+	if bytes.IndexByte(line, '<') >= 0 {
+		if bytes.Contains(line, localCommandStdoutTagPrefix) ||
+			bytes.Contains(line, localCommandStderrTagPrefix) {
+			return true
+		}
+	}
+	if bytes.Contains(line, unicodeLTMarkerLower) {
+		if bytes.Contains(line, localCommandStdoutEscLower) ||
+			bytes.Contains(line, localCommandStderrEscLower) {
+			return true
+		}
+	}
+	if bytes.Contains(line, unicodeLTMarkerUpper) {
+		if bytes.Contains(line, localCommandStdoutEscUpper) ||
+			bytes.Contains(line, localCommandStderrEscUpper) {
+			return true
+		}
+	}
+	return false
 }
 
 // turnClosingUserLine reports whether a >8 KiB user line may close a Claude turn
 // in full transcript.ParseLine (via [Request interrupted by user...] -> endTurn or
 // <local-command-stdout/stderr> / <bash-stdout/stderr> -> endLocalTurn) and therefore
 // must not take the >8 KiB skip branch that blindly sets TurnOpen=true, TurnClosed=false.
-// Pure tool_result user lines stay on the fast path even if a tool's output quotes one
-// of these markers literally, while mixed content[] lines (e.g. tool_result + interrupt
-// or local-command/bash output text block) still fall through to full ParseLine.
+// Pure tool_result user lines stay on the fast path in O(1) structural checks without
+// scanning their large tool-output payload, even if tool output quotes these markers,
+// while mixed content[] lines (e.g. tool_result + interrupt or local-command/bash
+// output text block) still fall through to full ParseLine.
 func turnClosingUserLine(line []byte) bool {
-	if !bytes.Contains(line, requestInterruptedKey) && !hasLocalOutputMarker(line) {
-		return false
-	}
+	// Most >8 KiB user lines are pure tool_result arrays; structural check via
+	// isPureToolResultUserLine skips string bodies via bytes.IndexByte without
+	// scanning large payloads for every turn-closing marker.
 	if bytes.Contains(line, toolResultKey) && isPureToolResultUserLine(line) {
 		return false
 	}
-	return true
+	return bytes.Contains(line, requestInterruptedKey) || hasLocalOutputMarker(line)
 }
