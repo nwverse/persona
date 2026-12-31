@@ -230,11 +230,15 @@ class NativeHosts(unittest.TestCase):
             click = f'onClick = {value}'
             self.assertEqual(source.count(click), 1)
             for dead in (
-                'null', '(null)', '{}', '({ })', '{ Unit }',
+                'null', '(null)', '{}', '({ })', '{ Unit }', '{ -> }', '{ -> Unit }', '{ -> ; Unit ; }',
                 'if (enabled) null else null', 'if (enabled) ({}) else null',
                 'if (enabled) null else if (open()) null else null',
                 'when (enabled) { true -> null; else -> null }',
                 'when (enabled) { true -> ({})\n else -> null }',
+                'when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> null\n else -> null }',
+                'when (x) { is State.A -> null\n is State.B -> null }',
+                'when (x) { 1, 2 -> null\n 3, 4 -> null }',
+                'when { a -> null\n b && c -> null }',
             ):
                 with self.subTest(control=control, dead=dead):
                     text = source.replace(click, f'onClick = {dead}')
@@ -251,6 +255,7 @@ class NativeHosts(unittest.TestCase):
                 'if (enabled) null else if (open()) { onToggle } else { null }',
                 'when (enabled) { true -> null; else -> onToggle }',
                 'when (enabled) { true -> ({ folded = !folded })\n else -> null }',
+                'when (event.kind) { AgendaKind.Meeting -> null\n AgendaKind.Personal -> open\n else -> null }',
                 '/* comment */ { folded = !folded }',
             ):
                 with self.subTest(control=control, live=live):
@@ -276,6 +281,29 @@ class NativeHosts(unittest.TestCase):
             with self.subTest(control=control, extra=True):
                 extra = source.replace(f'    {control}(', f'    JIconButton(icon, label, onExtra)\n    {control}(', 1)
                 self.blocked(path, source, extra, 'onExtra')
+
+    def test_jsectionheader_and_jrow_positional_click_and_long_click_are_guarded(self):
+        # JSectionHeader(title, modifier, count, status, trailing, onClick)
+        # JRow(title, modifier, subtitle, leadingIcon, leading, value, trailing, onClick, onLongClick)
+        # JRow(modifier, trailing, onClick, onLongClick, ...) { content }
+        for snippet, expected in (
+            ('JRow(Modifier, null, open) { Text(title) }', 'JRow open'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, open)', 'JRow open'),
+            ('JRow(event.key, Modifier, null, null, null, null, null, null, onLong)', 'JRow onLong'),
+            ('JSectionHeader(title, Modifier, null, null, null, callback)', 'JSectionHeader callback'),
+            ('JRow(Modifier, onLongClick = open) { Text(title) }', 'JRow open'),
+            ('JRow(Modifier, onClick = null, onLongClick = open) { Text(title) }', 'JRow open'),
+        ):
+            with self.subTest(snippet=snippet):
+                self.blocked(SCREEN, app_bar(''), app_bar(snippet), expected)
+        for dead in (
+            'JRow(Modifier, null, null) { Text(title) }',
+            'JRow(Modifier, null, { -> Unit }, null) { Text(title) }',
+            'JRow(event.key, Modifier, null, null, null, null, null, null, { -> })',
+            'JSectionHeader(title, Modifier, null, null, null, if (flag) null else null)',
+        ):
+            with self.subTest(dead=dead):
+                self.assertEqual(guard.compare({SCREEN: app_bar('')}, {SCREEN: app_bar(dead)}), [])
 
     def test_the_android_bots_section_compares_its_fold_and_open_actions(self):
         path = 'android/feature/agents/src/main/kotlin/persona/feature/agents/AgentsBots.kt'
