@@ -14,7 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -197,7 +199,7 @@ func agyRuntimeOf(hello runtimeHello, facts runtimeTraits) runtimeAgent {
 
 // launcher: the companion's own launcher runs a saved profile and a managed Antigravity launcher, not a shell wrapper.
 func (agyRuntime) launcher(n *Node, name string) (string, bool) {
-	if _, wrapper := discoveredAgyWrapperEnv(name); !wrapper && (strings.HasPrefix(name, agyProfilePrefix) || n.isManagedAgyLauncher(name)) {
+	if _, wrapper := launchers.DiscoveredAgyWrapperEnv(name); !wrapper && (strings.HasPrefix(name, agyProfilePrefix) || n.isManagedAgyLauncher(name)) {
 		return agyAgent, true
 	}
 	return name, false
@@ -211,7 +213,7 @@ func (agyRuntime) modelEffort(n *Node, launcher, model, effort string) (string, 
 }
 
 func (agyRuntime) readonlyOffer(n *Node) ([]string, bool) {
-	sandbox, err := n.agyReadonlySandbox(nil)
+	sandbox, err := n.writes().AgyReadonlySandbox(nil, n.knownAgyDirs)
 	if err != nil || len(sandbox) == 0 {
 		return nil, false
 	}
@@ -319,12 +321,12 @@ func (agyRuntime) limitTurn(ctx context.Context, n *Node, h *runtimeConn, sid, l
 		}
 	}
 	if enforceRO {
-		if req.ReadonlySandbox, err = n.agyReadonlySandbox(ch); err != nil {
+		if req.ReadonlySandbox, err = n.writes().AgyReadonlySandbox(ch, n.knownAgyDirs); err != nil {
 			return readonlyStartUnsupported()
 		}
 		req.EnforceReadonly = true
 	}
-	req.Channel, err = runtimeextras.AgyNativeMigrateChannel(ctx, true, !setChannel || (sid != "" && n.isVisitorSession(sid)), req.Channel)
+	req.Channel, err = runtimeextras.AgyNativeMigrateChannel(ctx, true, !setChannel || (sid != "" && n.sessionFlags().Visitor(sid)), req.Channel)
 	return err
 }
 
@@ -372,7 +374,7 @@ func (n *Node) agyUnlistedInfoDeps(h *runtimeConn) agy.UnlistedInfoDeps {
 	listed := h == nil || h.listedSessions()
 	return agy.NewUnlistedInfoDeps(
 		n.sessionScope != nil, h != nil && h.agyDataDir() != "", listed,
-		n.startWait(), agyPresenceNow, uuidRe.MatchString, isAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
+		n.startWait(), agyPresenceNow, sessionassistant.UUIDPattern.MatchString, isAgyDesktopSessionID, agyHasConversation, n.agyDesktopRootFor,
 		func(id, conv string) bool {
 			r := n.starts.get(id)
 			_, liveAgent := n.agent(id)

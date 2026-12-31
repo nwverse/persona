@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // The launcher probes on a message's path are kept in nodeassistant.ProfileProbeCache instead of taken again before
@@ -35,12 +38,12 @@ func (n *Node) takeProbeValue(ctx context.Context, launcher string, args []strin
 	if launcher == "" {
 		p, err = mprobe.ShellEnvProbe(ctx, runLoginShellOutput)
 	} else {
-		p, err = n.launcherProbe(ctx, launcher, args...)
+		p, err = n.launcherConfig().Probe(ctx, launcher, args...)
 	}
 	if err != nil {
 		return p, false, err
 	}
-	accept := p.File == "" || (p.FileFP != "" && scriptProbeFingerprint(p.File, n.home) == p.FileFP)
+	accept := p.File == "" || (p.FileFP != "" && launchers.ScriptProbeFingerprint(p.File, n.home) == p.FileFP)
 	return p, accept, nil
 }
 
@@ -60,13 +63,75 @@ func (n *Node) renewKeptProbes(ctx context.Context) int {
 	)
 }
 
-// launcherProfileEnv returns the environment the probe saw launcher set for the agent (mprobe.Probe.Env), or its failure. The map is shared: read it, never change it.
-func (n *Node) launcherProfileEnv(ctx context.Context, launcher string) (map[string]string, error) {
-	p, err := n.keptProbe(ctx, launcher)
-	if err != nil {
-		return nil, fmt.Errorf("launcher %q probe did not answer; refusing to select a profile or start a session: %w", launcher, err)
+func (n *Node) profiles() nodeassistant.Profiles {
+	var scope *string
+	if n.sessionScope != nil {
+		scope = &n.sessionScope.claude
 	}
-	return p.Env, nil
+	return nodeassistant.NewProfiles(n.home, n.dir, n.bin, n.claudeDirsOwner().DefaultDir(), scope, n.claudeStartDir.Load(), &n.managed, n.profileProbe)
+}
+
+// profileProbe returns the environment a managed launcher or shell actually supplies.
+func (n *Node) profileProbe(ctx context.Context, name string) (mprobe.Probe, error) {
+	if name == "" {
+		return n.keptProbe(ctx, "")
+	}
+	if err := n.managed.ReadyLocal(ctx, name, n); err != nil {
+		return mprobe.Probe{}, err
+	}
+	if l, managed := n.managed.Launcher(name); managed {
+		return mprobe.Probe{Env: modelswitch.ProviderEnv(l, "", "", true)}, nil
+	}
+	p, err := n.keptProbe(ctx, name)
+	if err != nil {
+		return p, nodekit.PreparationFailed(fmt.Errorf("launcher %q probe did not answer; refusing to select a profile or start a session: %w", name, err))
+	}
+	return p, nil
+}
+
+// profileSession reads the existing conversation without holding the connection
+// lock across transcript discovery, launcher refresh or a subagent scan.
+func (n *Node) profileSession(ctx context.Context, id string, resume bool) (nodeassistant.ProfileSession, error) {
+	if n.sessionScope != nil {
+		return nodeassistant.ProfileSession{}, nil
+	}
+	var selected string
+	if n.state != nil {
+		st, _ := n.state.Get(id)
+		if resume {
+			if err := n.managed.ReadyLocal(ctx, st.Launcher(), n); err != nil {
+				return nodeassistant.ProfileSession{}, err
+			}
+			st, _ = n.state.Get(id)
+		}
+		selected = st.ConfigDir()
+	}
+	p := n.localSessionProc(id)
+	var busy func() bool
+	if resume {
+		busy = func() bool { return n.hasRunningSubagent(id) }
+	}
+	return nodeassistant.NewProfileSession(selected, n.transcriptPath(id), p, busy), nil
+}
+
+func (n *Node) selectProfile(ctx context.Context, id, launcher, asked string, resume bool) (string, error) {
+	var session nodeassistant.ProfileSession
+	if resume {
+		var err error
+		session, err = n.profileSession(ctx, id, true)
+		if err != nil {
+			return "", err
+		}
+	}
+	return n.profiles().Select(ctx, id, launcher, asked, resume, session, n.signedInResume)
+}
+
+func (n *Node) authProfile(ctx context.Context, launcher, id, asked string) (string, bool, error) {
+	var session nodeassistant.ProfileSession
+	if id != "" {
+		session, _ = n.profileSession(ctx, id, false)
+	}
+	return n.profiles().Auth(ctx, launcher, id, asked, session, n.isOtherShellLauncherProfile)
 }
 
 // shellStamp hashes the node environment, shell startup files, and launcher wrapper scripts so edits invalidate cached
@@ -75,6 +140,6 @@ func shellStamp(home, launcher string) (stamp string, settled bool) {
 	var extraScripts []string
 	extraScripts = mprobe.DefaultDiscovery.StampScriptPaths(launcher)
 	return nodeassistant.ShellStamp(home, launcher, extraScripts, func(p string) string {
-		return scriptProbeFingerprint(p, home)
+		return launchers.ScriptProbeFingerprint(p, home)
 	})
 }

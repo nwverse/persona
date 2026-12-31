@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
@@ -44,7 +45,7 @@ func (n *Node) ownLauncher(id string) (string, bool) {
 }
 
 // switchCwd is the directory session id's conversation belongs to, which `claude --resume` must run in: Claude Code
-// finds a conversation by the project folder named after the directory it started in (nodeassistant.W122GuestClaudeProjectName). The first of
+// finds a conversation by the project folder named after the directory it started in (sessionassistant.ClaudeProjectName). The first of
 // the record's directory, the agent's, and the one its transcript names whose name (or its real path's) is the
 // transcript's project folder; "" when none is. With no transcript yet (it starts under its id), the record's or the
 // agent's.
@@ -122,7 +123,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 	in := modelswitch.ClaudeDirInput{Home: n.home, IsPlainClaude: launcher == "claude",
 		LoginShell: func() (string, bool) { return loginShellConfigDir(ctx) },
 		Probe: func() (modelswitch.ProbeView, bool) {
-			p, err := n.launcherProbe(ctx, launcher)
+			p, err := n.launcherConfig().Probe(ctx, launcher)
 			return modelswitch.ProbeView{Agent: p.Agent, Args: p.Args, Env: p.Env, Shell: p.Shell, Unset: p.Unset}, err == nil && p.Shell != nil
 		}}
 	if n.sessionScope != nil {
@@ -130,7 +131,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 	}
 	if l, managed := n.managed.Launcher(launcher); managed {
 		in.Managed, in.Local = true, l.Local
-		if d, set := providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"]; set {
+		if d, set := modelswitch.ProviderEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"]; set {
 			in.ManagedConfigDir, in.ManagedConfigSet = d, true
 		}
 	}
@@ -148,7 +149,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 // model, a launcher the probe cannot follow.
 func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bool) {
 	if l, managed := n.managed.Launcher(launcher); managed {
-		env := providerEnv(l, "", "", false)
+		env := modelswitch.ProviderEnv(l, "", "", false)
 		for _, k := range nodeassistant.ClaudeModelVars() {
 			if env[k] != "" {
 				return "", true
@@ -399,8 +400,8 @@ func (c claudeCLI) Gone(ctx context.Context, id string, t switchflow.RestartTick
 }
 
 func (c claudeCLI) Allowed(id string) error {
-	if guest, _, _, _, _ := c.n.guestSessionInfo(id, ""); guest || c.n.isDispatchReadonly(id) {
-		return modelpool.RestartRefusal(guest, errGuestAgent)
+	if guest, _, _, _, _ := c.n.guests(nil).Resolve(id, ""); guest || c.n.isDispatchReadonly(id) {
+		return modelpool.RestartRefusal(guest, assistantguest.ErrAgent)
 	}
 	return nil
 }
