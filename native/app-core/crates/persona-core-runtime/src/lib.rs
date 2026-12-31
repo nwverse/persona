@@ -7,6 +7,9 @@
 
 pub mod wire;
 
+#[cfg(test)]
+mod hotpaths;
+
 pub use persona_core::transport;
 
 #[cfg(any(target_os = "android", feature = "test-support"))]
