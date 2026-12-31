@@ -13,7 +13,7 @@ var tierConfirmClauses = []string{
 	"改动须手机确认；",
 	"需要用户澄清或作出没有专用流程的决定时，用 `ask_user`。",
 	"模型推断、无人值守或跨轮弹确认卡；",
-	"先查证、起草，再请用户确认。",
+	"Verify/draft. Report and advise. Keep approvals.",
 	"对外填 `owner_step: outward`，等用户点「开始」；`money`、`irreversible` 须点「开始」。",
 }
 
@@ -53,6 +53,29 @@ func TestTierClaudeMDGuidedAndModelLedKeepConfirmations(t *testing.T) {
 					if strings.Contains(got, bad) {
 						t.Errorf("%s lang=%q workGuide=%v gained autonomous text %q", tier, lang, workGuide, bad)
 					}
+				}
+			}
+		}
+	}
+}
+
+func TestTierClaudeMDFollowUpQuestions(t *testing.T) {
+	for _, lang := range []string{"", "English", "日本語"} {
+		for _, workGuide := range []bool{false, true} {
+			for _, tier := range []string{"guided", "model_led", "autonomous"} {
+				got := tierClaudeMD(tier, lang, workGuide)
+				for _, old := range []string{"先查证、起草，再请用户确认", "新方向先问"} {
+					if strings.Contains(got, old) {
+						t.Errorf("%s lang=%q workGuide=%v still requires %q", tier, lang, workGuide, old)
+					}
+				}
+				// The work guide moves task routing out of the shared instructions.
+				const routing = "Main: clarify task direction only if ambiguity affects next steps."
+				if wantRouting := !workGuide; strings.Contains(got, routing) != wantRouting {
+					t.Errorf("%s lang=%q workGuide=%v: unexpected direction clarification rule", tier, lang, workGuide)
+				}
+				if !strings.Contains(got, "不可逆操作须明确批准，禁到期自动执行。") {
+					t.Errorf("%s lang=%q workGuide=%v lost explicit irreversible approval", tier, lang, workGuide)
 				}
 			}
 		}
