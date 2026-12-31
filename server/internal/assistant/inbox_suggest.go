@@ -528,7 +528,7 @@ func (x *suggesting) card(ctx context.Context, in *assist.SuggestIn, to suggestT
 	s, it, lang := x.s, x.it, x.s.inbox.UserLang()
 	links := inboxcontext.ResolveSuggestionLinks(in.Links, in.Artifacts, in.Text, in.Note)
 	if in.Kind == record.SuggestReply && !in.Handback {
-		if dg, hText, hNote, hLinks, cov, reason, n := cardpolicy.EvaluateInboxReplyGrounding(lang, it.Connector, it.Title, it.Preview, it.Context, in.Text, inboxItemOwnerInstruction(it, x.from), nil); dg {
+		if dg, hText, hNote, hLinks, cov, reason, n := cardpolicy.EvaluateInboxReplyGrounding(lang, it.Connector, it.Title, it.Preview, it.Context, in.Text, assist.OwnerReplyInstruction(it, x.from), nil); dg {
 			s.logf("inbox: grounding_downgrade item=%s coverage=%s reason=%s ungrounded=%d", it.ID, cov, reason, n)
 			in.Handback, in.Text, in.Note, in.Mentions, links = true, hText, hNote, nil, hLinks
 		}
@@ -832,22 +832,6 @@ func guardInboxAgentCwd(ctx context.Context, s *Service, sessionID, machine, raw
 		spaceAt = func(p string) string { return s.spaceSlugAt(ctx, target, p) }
 	}
 	return inboxreconcile.GuardInboxAgentCwd(rawCwd, target.Home, target.HomeReal, callerSpace, fallbackCwd, allowReject, judge, identity.IsMainAssistantDir, spaceAt)
-}
-
-func inboxItemOwnerInstruction(it *record.InboxItem, from *SessionRef) string {
-	instr, fm, fs := "", "", ""
-	if it.ReplyInstruction != nil {
-		instr = it.ReplyInstruction.Detail
-	}
-	if from != nil {
-		fm, fs = from.MachineID, from.SessionID
-	}
-	return inboxreconcile.OwnerReplyInstruction(it.Chain, instr, fm, fs, func(e record.InboxChainEntry) (string, string, string, string, string, string) {
-		if e.Link != nil {
-			return e.Kind, e.Via, e.Detail, e.Link.Type, e.Link.MachineID, e.Link.SessionID
-		}
-		return e.Kind, e.Via, e.Detail, "", "", ""
-	})
 }
 
 func (s *Service) observeInboxTiming(machine, session string, items []proto.Item) {

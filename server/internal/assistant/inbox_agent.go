@@ -51,13 +51,6 @@ const (
 // a while on a waking machine, so a timeout leaves the result unknown (the session may exist on the node).
 var inboxAgentStartWait = 110 * time.Second
 
-// inboxAgentStartMaxAttempts bounds starts whose result was unknown: the first try plus two retries.
-const inboxAgentStartMaxAttempts = 3
-
-// inboxAgentStartBackoff is the wait before the second and third starts, indexed by attempts already made minus one.
-// The waits are covered by the hub's inbox rounds (it starts queued agents on every round, a couple of minutes).
-var inboxAgentStartBackoff = []time.Duration{time.Minute, 5 * time.Minute}
-
 // errNoInboxMachine is the definite "no computer can run the inbox agent" refusal before any node call.
 var errNoInboxMachine = errors.New("no machine for the inbox agent")
 
@@ -288,7 +281,9 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		}
 		if err != nil {
 			lang := s.lang(ctx)
-			r.Failed(ctx, func(attempts int) (*time.Time, string) { return nextInboxStart(lang, err, attempts, time.Now().UTC()) })
+			r.Failed(ctx, func(attempts int) (*time.Time, string) {
+				return assist.NextAgentStart(lang, err, attempts, time.Now().UTC(), models.ErrInboxLauncherIncompatible, errNoInboxMachine, ErrNoDevice)
+			})
 			s.logf("inbox: agent for %s: %v", ref.ID(), err)
 			continue
 		}
@@ -408,17 +403,6 @@ func tryReuseInboxChatSession(
 
 func definiteStartError(err error) bool {
 	return inboxreconcile.DefiniteStartError(err, errNoInboxMachine, ErrNoDevice, models.ErrInboxLauncherIncompatible)
-}
-
-// nextInboxStart is when a start that answered without a conversation is tried again, or why it is not. A definite refusal
-// fails at once; one whose result is unknown is tried again until its attempts are used up.
-func nextInboxStart(lang i18n.Lang, err error, attempts int, now time.Time) (retryAt *time.Time, reason string) {
-	retryAt, key := inboxreconcile.StartFailureDecision(err, attempts, inboxAgentStartMaxAttempts,
-		inboxAgentStartBackoff, now, true, models.ErrInboxLauncherIncompatible, errNoInboxMachine, ErrNoDevice)
-	if retryAt == nil {
-		reason = i18n.T(lang, key)
-	}
-	return retryAt, reason
 }
 
 // sweepInboxAgents settles the events' conversations: one looking that ended its turn without a suggestion (after its

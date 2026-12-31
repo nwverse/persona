@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -71,4 +72,22 @@ func (g SuggestGrounds) Moved(now SuggestGrounds) (staleTurn, policyMoved bool) 
 		return false, true
 	}
 	return false, false
+}
+
+// OwnerReplyInstruction describes the owner's unanswered instruction and where the hand-in came from, for the reply
+// grounding check. An empty origin fields mean the item's processing conversation.
+func OwnerReplyInstruction(it *record.InboxItem, from *assistantwire.SessionRef) string {
+	instr, fm, fs := "", "", ""
+	if it.ReplyInstruction != nil {
+		instr = it.ReplyInstruction.Detail
+	}
+	if from != nil {
+		fm, fs = from.MachineID, from.SessionID
+	}
+	return inboxreconcile.OwnerReplyInstruction(it.Chain, instr, fm, fs, func(e record.InboxChainEntry) (string, string, string, string, string, string) {
+		if e.Link != nil {
+			return e.Kind, e.Via, e.Detail, e.Link.Type, e.Link.MachineID, e.Link.SessionID
+		}
+		return e.Kind, e.Via, e.Detail, "", "", ""
+	})
 }
