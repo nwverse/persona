@@ -322,7 +322,7 @@ func TestV07ConcurrentMarkWrongWhileDailyHoldsRunMu(t *testing.T) {
 	effAfterDaily, _, _ := c.EffectiveState(c.Live.Snapshot().State)
 	candsAfterDaily, _ := memsrc.CompileResidentWithOptions(effAfterDaily, nil, memsrc.ResidentBytes, memsrc.CompileOptions{AsOfDay: day})
 	for _, cand := range candsAfterDaily {
-		if cand.ID == successorID && cand.Standing {
+		if cand.ID == successorID {
 			t.Fatalf("pending restatement entered standing memory: %+v", cand)
 		}
 	}
