@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Check every route, including requests whose original source was classified by a mesh member.
@@ -101,37 +99,4 @@ func publicAddressIn(raw string) (netip.Addr, bool) {
 	}
 	ip, _ := netip.ParseAddr(host)
 	return publicshare.PublicIP(ip)
-}
-
-// Background pushes require a device key. Alerts without a key carry only the fallback.
-var errNoPushKey = errors.New("office network mode: the phone registered no push key, so a background push is not sent")
-
-// APNs sees the localized fallback; the device decrypts the sealed payload.
-func (p *Pusher) sealedDirect(d Device, pushType string, payload map[string]any) ([]byte, error) {
-	var sealed string
-	if d.PushKey != "" {
-		var err error
-		sealed, err = p.sealFor(d, payload)
-		if err != nil {
-			return nil, fmt.Errorf("seal: %w", err)
-		}
-	}
-	var out map[string]any
-	switch pushType {
-	case "background":
-		if sealed == "" {
-			return nil, errNoPushKey
-		}
-		out = map[string]any{"aps": map[string]any{"content-available": 1}}
-	default:
-		l := p.langOf(d)
-		out = map[string]any{"aps": map[string]any{
-			"alert":           map[string]any{"title": "Persona", "body": i18n.T(l, "push.sealed_fallback")},
-			"mutable-content": 1, "sound": "default",
-		}}
-	}
-	if sealed != "" {
-		out["e"] = sealed
-	}
-	return json.Marshal(out)
 }

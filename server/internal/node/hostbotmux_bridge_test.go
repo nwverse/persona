@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/engineport"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -560,5 +561,29 @@ func TestBotmuxSendRoutesThroughPort(t *testing.T) {
 		if _, data := refusalOf(t, n.checkPaneFor(t.Context(), "botmux:"+sidA, "claude", sendOpts{readBox: true})); data["read_error"] != "unsupported" {
 			t.Errorf("botmux read refusal %v, want read_error unsupported", data)
 		}
+	}
+}
+
+// botmux takes messages only: the ultracode switch is refused at once, and a message still goes in.
+func TestBotmuxRefusesUltracode(t *testing.T) {
+	n, stub, _, home := bmxBridgeNode(t)
+	stub.mu.Lock()
+	stub.agents = []host.Agent{bmxAgent(sidA, "claude", proto.StatusIdle)}
+	stub.mu.Unlock()
+	writeTranscript(t, home, bmxCwd, sidA, time.Now().Add(-time.Minute), `{"type":"user","message":{"role":"user","content":"hi"}}`)
+	if s := byID(listSessions(t, n))[sidA]; s.PaneID == "" {
+		t.Fatalf("row: %+v", s)
+	}
+	if _, err := request(t, n, "session.ultracode", map[string]any{"session_id": sidA, "ultracode": true}); refusalCode(err) != ultracode.UnsupportedCode {
+		t.Fatalf("refusal: %v", err)
+	}
+	if got := stub.promptTexts(); len(got) != 0 {
+		t.Fatalf("sent to botmux before a send: %v", got)
+	}
+	if err := n.send(context.Background(), sidA, "继续", nil, sendOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := stub.promptTexts(); len(got) != 1 || got[0] != "继续" {
+		t.Fatalf("sent: %v", got)
 	}
 }

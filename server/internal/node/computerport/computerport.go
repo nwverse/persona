@@ -62,7 +62,7 @@ func Browser(s moduleswitch.Set) BrowserBridge {
 
 // FillTaker consumes a secret-fill ticket staged by the node core's secret stage (secret.stage with fill) and returns
 // its values, removing the ticket; nil when it is unknown, used, expired or an Agent start's. The node core registers
-// the process secret stage's takeFill at startup; the computer-use browser module calls it so it never imports the
+// the process secret stage's TakeFill at startup; the computer-use browser module calls it so it never imports the
 // node root. Unlike Browser this is always-on core state, so it is a plain injectable function rather than a
 // switchable module port.
 type FillTaker func(ticket string) [][]byte

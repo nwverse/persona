@@ -1112,6 +1112,9 @@ extension AppModel {
         forgetGroups([group])
         if removedCurrent { hubChanged() }
         pushWatchConfigs()
+        #if os(iOS)
+        LiveActivityController.shared.pairingRecovered()
+        #endif
     }
 
     /// One hub of a group goes (the group stays with its other hubs). Its last hub: the group goes.

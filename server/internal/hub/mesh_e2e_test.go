@@ -356,9 +356,8 @@ func startTestHubOpts(t *testing.T, id, name string, st *meshStore, dir string, 
 	if meshLogs {
 		logger = log.New(os.Stderr, "["+name+"] ", log.Lmicroseconds)
 	}
-	h := withLive(&Hub{cfg: cfg, version: "test", logger: logger, byID: map[string]*Machine{}, clients: map[*client]struct{}{},
-		push: newPusher(cfg.dir, nil, func(string, ...any) {})})
-	h.push.hubID = h.hubID
+	h := withLive(&Hub{cfg: cfg, version: "test", logger: logger, byID: map[string]*Machine{}, clients: map[*client]struct{}{}})
+	testPush(h)
 	h.store = st
 	h.public.id = id
 	mh := &testHub{h: h, store: st, nodes: map[string]*meshNode{}}

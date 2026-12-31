@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
@@ -84,7 +85,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident/update"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
@@ -323,7 +326,7 @@ type Node struct {
 	codexPanes          codexhome.PaneTracker                   // codex pane appearances, restarts, and guessed rows
 	paneSeen            map[string]time.Time                    // claude pane without a host session id -> first seen (zero: there when node started)
 	settings            modelpool.Settings                      // the one mode/effort/model/confirmation ledger (modes.go)
-	ultracodes          map[string]*ultracodeState              // independent Claude ultracode workflow book (ultracode.go)
+	ultracodeBook       ultracode.Book                          // Claude Code's ultracode switch in each session (agentexec/claude/ultracode)
 	heldSends           claude.HeldSends                        // messages outside Claudes held, by session
 	terms               termhost.Streams                        // the terminals streaming to the hub, and the local sockets reading along (terminal.go)
 	fulls               fullclient.Views                        // the web's full herdr views, and their focus sync (terminal.go)
@@ -522,8 +525,6 @@ type Node struct {
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool
 	gateAlways           larkgate.Always // what "Always allow in this session" covers
-	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
-	secrets *secretStage
 	// gateProxies has the proxy that adds the gates' credentials when no process-long share owns one (gateOwner, #1317).
 	gateProxies larkgate.Gates
 	// sharedGates is the resident process's gate proxy from residentShare, shared by every connection generation;
@@ -682,9 +683,8 @@ func New(version string, args ...any) (*Node, error) {
 		bin:     bin,
 		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
 
-		panePIDs:   map[string]panePID{},
-		ultracodes: map[string]*ultracodeState{},
-		events:     newHerdrEvents(),
+		panePIDs: map[string]panePID{},
+		events:   newHerdrEvents(),
 		// Only the opt-in out-of-process resident-upgrade E2E enables this: its
 		// isolated Codex fixture lives under the short /tmp root for socket length.
 		// Production keeps the temporary-home protection (#34815).
@@ -846,7 +846,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (admitAssistant)
 	n.peer.AcceptEpoch = true
-	// Every outbound line hides values handed to Agent starts (secretenv.go).
+	// Every outbound line hides values handed to Agent starts (secgate/secrets).
 	// Terminal frames have already been scrubbed for both output paths.
 	n.peer.LineFilter = n.scrubRPCLine
 	n.peer.LineWritten = n.updater.LineWritten()
@@ -883,7 +883,10 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 			n.existingSourceProxy().Close()
 		}
 	}() // release standalone Node attribution proxy after warm agy pool stops
-	defer n.agyRuns().close() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
+	defer func() {
+		n.modelAdapterTable()
+		n.adapters.agy.Close()
+	}() // tear down any warm agy acp model.run worker before Serve exits
 	n.peer.OnEventContext = func(ctx context.Context, event string, params json.RawMessage) {
 		if n.resident.HandoverHold().HandleEvent(ctx, n.resident.ManagerEpochs(), &n.mgrEpoch, n.peer, event, params) {
 			return
@@ -1003,7 +1006,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedTasks(adopted)
 			n.state.NoteVisitorProcesses(n.runtimes.runsIn)
-			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
+			n.ultraSwitches().StateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
 		}
@@ -1031,7 +1034,7 @@ const stateLoadTimeout = 20 * time.Second
 
 // loadState pulls session state from the hub and uploads legacy sessions.json once.
 func (n *Node) loadState(ctx context.Context) bool {
-	defer n.ultracodeStateLoaded()
+	defer n.ultraSwitches().StateLoaded()
 	n.resident.StateDirty().NextConnEpoch()
 	n.state.Connect(n.persistState, func(id string) { n.resident.StateDirty().ClearClean(id, 0) })
 	n.importLegacyState()
@@ -1547,10 +1550,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if sessionSend && !n.isAssistantSession(p.SessionID) {
 		refs, err := assistantskills.References(p.Text)
 		if err != nil {
-			return nil, skillSelectionError(err)
+			return nil, localext.SelectionError(err)
 		}
 		hasSelectedSkills = len(refs) > 0
-		ctx = withSkillOwner(ctx, p.SkillOwner)
+		ctx = localext.WithOwner(ctx, p.SkillOwner)
 	}
 	if sessionSend {
 		// An @-quoted session's address (#13831), before any path below takes the message and records its echo: a Codex
@@ -1569,7 +1572,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		} else if w := n.panes.View().WaitByID(p.SessionID); w != nil {
 			if method == "session.send" {
 				if hasSelectedSkills {
-					return nil, skillSelectionError(assistantskills.ErrReference)
+					return nil, localext.SelectionError(assistantskills.ErrReference)
 				}
 				return n.sendFirstCodexCall(ctx, w, params, p.Text, p.Images)
 			}
@@ -1876,7 +1879,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return ok(n.setSessionSpeed(ctx, p.SessionID, p.ServiceTier))
 	}
 	if method == "session.ultracode" {
-		return ok(n.setUltracode(ctx, p.SessionID, p.Ultracode, p.DismissLost))
+		partial, err := n.ultraSwitches().Set(ctx, p.SessionID, p.Ultracode, p.DismissLost)
+		if partial {
+			err = partialModesErr(err)
+		}
+		return ok(err)
 	}
 	admission := Admission{method: methodName(method), sessionID: p.SessionID, lease: admissionFrom(ctx)}
 	if h := n.methods().sessions[admission.method]; h != nil {
@@ -1915,7 +1922,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if hasSelectedSkills {
-			return nil, skillSelectionError(assistantskills.ErrReference)
+			return nil, localext.SelectionError(assistantskills.ErrReference)
 		}
 		if pane, a, held := n.agyOpenCall(method, targetSID); held { // a leased route never drives what a terminal agy has open
 			return n.agyHeldCall(ctx, method, targetSID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
@@ -1954,7 +1961,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return nil, err
 	} else if h != nil {
 		if hasSelectedSkills {
-			return nil, skillSelectionError(assistantskills.ErrReference)
+			return nil, localext.SelectionError(assistantskills.ErrReference)
 		}
 		if err := n.switchNowElsewhere(method, p.SessionID, params); err != nil {
 			return nil, err // the runtime would take the message without the switch (launcher_switch.go)
@@ -1980,7 +1987,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	} else if r, ok := n.terminalOnly(p.SessionID); ok { // a pi or opencode without its extension, any other agent (opencode.go)
 		if hasSelectedSkills {
-			return nil, skillSelectionError(assistantskills.ErrReference)
+			return nil, localext.SelectionError(assistantskills.ErrReference)
 		}
 		if err := n.switchNowElsewhere(method, p.SessionID, params); err != nil {
 			return nil, err
@@ -2088,7 +2095,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.content":
 		execution := modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, Runtime: p.Runtime, ConfigDir: p.ConfigDir,
 			Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, Public: p.Public}
-		sctx := withSkillOwner(context.WithValue(ctx, taskInputKey{}, true), p.SkillOwner)
+		sctx := localext.WithOwner(context.WithValue(ctx, taskInputKey{}, true), p.SkillOwner)
 		return map[string]any{"valid": true}, n.validatePromptContent(sctx, p.SessionID, p.Cwd, p.Launcher, p.Text, execution)
 	case "assistant.directory":
 		directory, err := n.taskDirectory(p.Path)
@@ -2110,7 +2117,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, err
 			}
 		}
-		sctx := withSkillOwner(ctx, p.SkillOwner)
+		sctx := localext.WithOwner(ctx, p.SkillOwner)
 		if p.TaskInput {
 			sctx = context.WithValue(promptLanguageContext(sctx, params), taskInputKey{}, true)
 		}
@@ -2412,7 +2419,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into admitAssistant.
 					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
-					_, err := n.admitAssistant(withStoppedBackgroundTasks(withSkillOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: assistantCwd, launcher: p.Launcher, text: p.Text, images: p.Images, effort: p.Effort}, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					_, err := n.admitAssistant(withStoppedBackgroundTasks(localext.WithOwner(cursor.WithNoticeLang(msgCtx, i18n.Lang(p.Lang)), p.SkillOwner), p.StoppedBackgroundTasks), assistantMessage{id: p.SessionID, cwd: assistantCwd, launcher: p.Launcher, text: p.Text, images: p.Images, effort: p.Effort}, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
 					return err
 				}
 				if _, err := runtimeextras.AgyNativeMigrateChannel(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {
@@ -2844,7 +2851,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			agentUsage(f, items)
 			f.MarkBeforeCompact(items)
-			return nonNil(n.echoed(p.SessionID, f, items))
+			return nodekit.NonNilItems(n.echoed(p.SessionID, f, items))
 		}
 		limit := p.Limit
 		if limit <= 0 || limit > 500 {
@@ -3360,10 +3367,36 @@ func withSpan(m map[string]any, sp transcript.Span, continues bool) map[string]a
 	return m
 }
 
-func nonNil(items []proto.Item) []proto.Item { return nodekit.NonNilItems(items) }
-
 func (n *Node) info(ctx context.Context) proto.NodeInfo {
 	return n.connectionInfo(ctx, false)
+}
+
+// capabilities is what this node announces: hand-offs of secrets only from a resident node (secrets.Announced).
+func (n *Node) capabilities() []string {
+	capabilities := secrets.Announced(nodeproto.Announced, n.handsOn != nil)
+	if n.external != nil {
+		capabilities = append(capabilities, nodeproto.ExternalLauncherInventory)
+	}
+	if n.repoAdapters.Available() {
+		capabilities = append(capabilities, nodeproto.RepoAdapters)
+	}
+	if n.resumeWindow > 0 { // a resident node's only (attach_resume.go)
+		capabilities = append(capabilities, nodeproto.NodeResume)
+	}
+	if n.residentPending() { // serving itself where a resident node is installed: it moves there (attach_watch.go)
+		capabilities = append(capabilities, nodeproto.ResidentPending)
+	}
+	if n.updater.ManagedBy() == proto.UpdateManagedByPersonaLinkApp {
+		capabilities = append(capabilities, nodeproto.MacBundleUpdate)
+	}
+	// A resident node that hands its sessions over at an update's exit announces session_host_v1, and reports
+	// node.info.handover for the hub's verified deployment (devices/deploy_rpc.go). The legacy node_runner_v1 and
+	// node_hot_update_v1 names are no longer announced by the current node; they remain reserved wire identifiers for
+	// older nodes and the hub's retained legacy deployment path.
+	if n.announcesHotUpdate() {
+		capabilities = append(capabilities, nodeproto.SessionHost)
+	}
+	return capabilities
 }
 
 func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.NodeInfo {
@@ -3386,7 +3419,7 @@ func (n *Node) connectionInfo(ctx context.Context, deferVersion bool) proto.Node
 		Edition:            nodeproto.Edition(n.Edition.Marker()), // left out by a full build
 		Executable:         cmp.Or(n.exe, n.bin),                  // the update target: the file, never a link to it
 		ProtocolMin:        nodeproto.MinManagerVersion,
-		Capabilities:       capabilities, // secret_env only from a resident node (secretenv.go)
+		Capabilities:       capabilities, // secret_env only from a resident node (secrets.Announced)
 		NodeUpdate:         canUpdate,
 		NodeUpdateReason:   updateReason,
 		UpdateManagedBy:    n.updater.ManagedBy(),
@@ -3441,8 +3474,6 @@ func claudeProbe(ctx context.Context) (version string, missing bool) {
 		return oneShot(loginShell(c, localClaudeVersionCommand())).Output()
 	}, claude.ProbeResult)
 }
-
-func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
 func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
 	if n == nil || n.state == nil {
@@ -3848,7 +3879,11 @@ func (n *Node) nodeConfigure(_ context.Context, params json.RawMessage) (any, er
 		}
 	}
 	if c.OpGuard != nil {
-		n.setOpGuard(*c.OpGuard)
+		// Whether sessions started from now on get the 1Password CLI guard: a marker on disk, since environment builders
+		// only know the node's directory and a running shim reads it.
+		if err := secgate.SetOpGuardAllowed(n.dir, !*c.OpGuard); err != nil {
+			n.logf("op guard: keep the owner's choice (on=%t): %v", *c.OpGuard, err)
+		}
 	}
 	if c.AgyIdleCompaction != nil {
 		n.setAgyIdleCompaction(*c.AgyIdleCompaction)

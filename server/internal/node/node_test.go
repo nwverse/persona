@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
@@ -206,7 +207,7 @@ func TestParseClaudeVersion(t *testing.T) {
 		"\x1b]1337;RemoteHost=me@box\x07\x1b]1337;ShellIntegrationVersion=14;shell=zsh\x072.1.283 (Claude Code)\n": "2.1.283",
 		"\x1b[31mERROR\x1b[39m: gitstatus failed\n\x1b[32m2.1.300\x1b[39m (Claude Code)":                           "2.1.300",
 	} {
-		if got := parseClaudeVersion(out); got != want {
+		if got := nodekit.ParseClaudeVersion(out); got != want {
 			t.Errorf("%q: %q, want %q", out, got, want)
 		}
 	}

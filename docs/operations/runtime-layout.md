@@ -38,8 +38,8 @@ older version can still use.
 | `tls/` | [Hub](../../server/internal/hub/tlscert.go) | Yes | Yes | Hub TLS identity and trust material used by paired clients. |
 | `docker/db-password` | [Container installer](../../deploy/docker/personad.sh) | Yes | Yes | Password for the managed Postgres cluster, kept with its Hub configuration. |
 | `hub.machines_kept/` | [Hub and legacy restore tooling](../../server/internal/operations/backup/files.go) | Yes | Yes | Retained machine ownership files on older installs. Current ownership is in Postgres. |
-| `apns.json` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
-| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
+| `apns.json` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Hub configuration for direct Apple push delivery. |
+| `apns_key.p8` | [Hub push delivery](../../server/internal/hub/push/push.go) | Yes | Yes | Conventional signing key file for the Hub's direct Apple pushes. |
 | `tailcat-hub.json` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Hub-side tunnel identity that older builds or the Manager file migration may still read. |
 | `handles.key` | [Manager migration](../../server/internal/managerconf/files.go) | Yes | Yes | Legacy knowledge-base identity key that can be copied into the built-in Manager. |
 | `devices.json` | [Hub migration](../../server/internal/hub/legacy.go) | Yes | Yes | Device registrations that a Hub may still import into Postgres. |

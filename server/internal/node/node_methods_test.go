@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -160,9 +161,12 @@ func TestMethodsMovedToTheTableAnswerAsBefore(t *testing.T) {
 			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return n.doctor(ctx, p, true) }, "bad node.doctor params"},
 		{proto.MethodRoutineCheck, `{"command":"","timeout":1}`, plain,
 			func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return routineCheck(ctx, p) }, "invalid routine check command or timeout"},
-		{proto.MethodSecretRun, `{"password":`, plain, (*Node).secretRun, "secret.run: bad params"},
+		{proto.MethodSecretRun, `{"password":`, plain,
+			func(n *Node, ctx context.Context, p json.RawMessage) (any, error) { return secrets.Run(ctx, n.home, p) }, "secret.run: bad params"},
 		{proto.MethodSecretStage, `{"env":`, plain,
-			func(n *Node, _ context.Context, p json.RawMessage) (any, error) { return n.secretStageCall(p) }, "unexpected end of JSON input"},
+			func(n *Node, _ context.Context, p json.RawMessage) (any, error) {
+				return secrets.Process().Answer(p, n.handsOn != nil)
+			}, "unexpected end of JSON input"},
 		{proto.MethodModelHTTP, `{"url":1}`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return modelhttp.Send(ctx, p) }, ""},
 		{proto.MethodModelRun, `{"launcher":`, plain, (*Node).modelRun, "model.run: bad params"},
 		{methodClipboardSet, `{"mime":`, plain, func(_ *Node, ctx context.Context, p json.RawMessage) (any, error) { return clipshare.Set(ctx, p) }, ""},

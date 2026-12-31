@@ -316,7 +316,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 
 	pass := newListRound()
 	s1 := proto.Session{SessionID: offlineID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s1, pass)
+	n.ultraSwitches().Row(&s1, ultracodePort{n, pass})
 	if _, checked := pass.assistantRoutes[offlineID]; checked {
 		t.Fatal("offline Claude session with no ultracode state probed isAssistantSessionIn")
 	}
@@ -325,7 +325,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	}
 
 	s2 := proto.Session{SessionID: storedID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s2, pass)
+	n.ultraSwitches().Row(&s2, ultracodePort{n, pass})
 	if s2.Ultracode == nil || !*s2.Ultracode {
 		t.Fatalf("stored offline ultracode state not restored: %+v", s2)
 	}

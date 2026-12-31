@@ -101,7 +101,8 @@ func TestRefuseBlockedBot(t *testing.T) {
 }
 
 // The computer says of the sessions it is asked about, and of no other, which it has listed as a bot's chat, closed ones too: by their id
-// and the bot's. It says so whether or not a folder is blocked, and never by a folder or a name alone.
+// and the bot's. It says so whether or not a folder is blocked, and never by a folder or a name alone. Of the others it says which were seen
+// to be nobody's: not one that it merely has no bot for, nor one that it does not have.
 func TestWhichSessionsAreABotsChats(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "chats.json")
 	book, now := OpenBook(path), time.Unix(1_700_000_000, 0)
@@ -113,16 +114,23 @@ func TestWhichSessionsAreABotsChats(t *testing.T) {
 		{Orca: "by-name", Agent: "codex", Cwd: "/bots/helper", Bot: "Helper"},
 		{Orca: "plain", Agent: "codex", Cwd: "/bots/helper"},
 		{Orca: "not-asked", Agent: "codex", Cwd: "/bots/helper", Bot: "Helper", BotID: "b1"},
+		{Orca: "nobodys", Agent: "codex", Cwd: "/work/site", Nobodys: true},
+		{Orca: "unsaid", Agent: "codex", Cwd: "/work/site"},
+		{Orca: "nobodys-not-asked", Agent: "codex", Cwd: "/work/site", Nobodys: true},
+		{Orca: "in-its-folder", Agent: "codex", Cwd: "/bots/helper/notes", Nobodys: true},
 	} {
 		id[e.Orca] = wireids.SessionID(book.Note(e, now).Persona)
 	}
 	book.Flush(now, true)
-	raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{id["home"], id["side"], id["homeless"], id["by-name"], id["plain"], "unknown", ""}})
+	raw, _ := json.Marshal(proto.SessionsBotsRequest{Sessions: []wireids.SessionID{id["home"], id["side"], id["homeless"], id["by-name"], id["plain"], id["nobodys"], id["unsaid"], id["in-its-folder"], "unknown", ""}})
 	for _, dirs := range []blockedDirs{"", "/bots/helper"} {
 		answer, err, done := AboutChats(context.Background(), proto.MethodSessionsBots, raw, func() string { return path }, nil, func(string) string { return "" }, dirs)
 		got, _ := answer.(proto.SessionsBots)
 		if err != nil || !done || len(got.Chats) != 3 {
 			t.Fatalf("%+v, %v, %t", answer, err, done)
+		}
+		if !slices.Equal(got.Nobodys, []wireids.SessionID{id["nobodys"]}) {
+			t.Errorf("seen to be nobody's: %v", got.Nobodys)
 		}
 		slices.SortFunc(got.Chats, func(a, b proto.SessionOfBot) int { return strings.Compare(a.Folder, b.Folder) })
 		for i, want := range []proto.SessionOfBot{

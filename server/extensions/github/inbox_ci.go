@@ -36,29 +36,34 @@ type ciMeta struct {
 }
 
 type ciInspection struct {
-	billing      bool
-	billingOwner string
-	billingMsg   string
-	scheduled    bool
+	billing             bool
+	billingOwner        string
+	billingMsg          string
+	scheduled           bool
+	confirmedNonBilling bool
 }
 
 func isFailedConclusion(conclusion string) bool {
 	return conclusion == "failure" || conclusion == "timed_out" || conclusion == "startup_failure"
 }
 
-func (c *Poller) inspectBillingSuite(ctx context.Context, repo string, suiteID int64) (bool, string) {
+func (c *Poller) inspectBillingSuite(ctx context.Context, repo string, suiteID int64) (billing bool, msg string, conclusive bool) {
 	if suiteID <= 0 || c.io.RatesLow() {
-		return false, ""
+		return false, "", false
 	}
 	var res struct {
 		Runs []wire.CheckRun `json:"check_runs"`
 	}
 	if _, err := c.request.get(ctx, CheckSuiteRunsPath(repo, suiteID), &res); err != nil {
-		return false, ""
+		return false, "", false
 	}
-	failedCount, billingMsg := 0, ""
+	failedCount, nonBillingRuns, billingMsg, sawPending, hitLimit := 0, 0, "", false, false
 	for _, cr := range res.Runs {
-		if cr.Status != "completed" || !cr.Failed() {
+		if cr.Status != "completed" {
+			sawPending = true
+			continue
+		}
+		if !cr.Failed() {
 			continue
 		}
 		failedCount++
@@ -68,28 +73,46 @@ func (c *Poller) inspectBillingSuite(ctx context.Context, repo string, suiteID i
 			}
 			continue
 		}
-		if cr.Output.AnnotationsCount <= 0 || failedCount > 5 {
-			return false, ""
+		if cr.Output.AnnotationsCount <= 0 {
+			nonBillingRuns++
+			continue
+		}
+		if failedCount > 5 {
+			hitLimit = true
+			break
 		}
 		var annotations []wire.CheckRunAnnotation
 		if _, err := c.request.get(ctx, CheckRunAnnotationsPath(repo, cr.ID), &annotations); err != nil {
-			return false, ""
+			return false, "", false
 		}
-		matched := ""
-		for _, a := range annotations {
-			if IsBillingFailureMessage(a.Message) {
-				matched = a.Message
-				break
-			}
-		}
+		matched := firstBillingAnnotation(annotations)
 		if matched == "" {
-			return false, ""
+			nonBillingRuns++
+			continue
 		}
 		if billingMsg == "" {
 			billingMsg = matched
 		}
 	}
-	return failedCount > 0 && billingMsg != "", billingMsg
+	if failedCount == 0 {
+		return false, "", false
+	}
+	if nonBillingRuns == 0 && !hitLimit && billingMsg != "" {
+		return true, billingMsg, true
+	}
+	if nonBillingRuns > 0 && billingMsg == "" && !sawPending && !hitLimit {
+		return false, "", true
+	}
+	return false, "", false
+}
+
+func firstBillingAnnotation(annotations []wire.CheckRunAnnotation) string {
+	for _, a := range annotations {
+		if IsBillingFailureMessage(a.Message) {
+			return a.Message
+		}
+	}
+	return ""
 }
 
 func firstNonEmptyStr(vals ...string) string {
@@ -132,21 +155,27 @@ func (c *Poller) inspectRuns(ctx context.Context, repo string, runs []WorkflowRu
 	}
 	owner, _, _ := strings.Cut(repo, "/")
 	out := ciInspection{scheduled: allSchedule}
+	billingCount, nonBillingCount, inconclusive := 0, 0, 0
 	for _, r := range matching {
-		if r.CheckSuiteID <= 0 {
-			return out
-		}
-		ok, msg := c.inspectBillingSuite(ctx, repo, r.CheckSuiteID)
-		if !ok {
-			return out
-		}
-		if out.billingMsg == "" {
-			out.billingMsg = msg
+		b, msg, conclusive := c.inspectBillingSuite(ctx, repo, r.CheckSuiteID)
+		switch {
+		case b:
+			billingCount++
+			if out.billingMsg == "" {
+				out.billingMsg = msg
+			}
+		case conclusive:
+			nonBillingCount++
+		default:
+			inconclusive++
 		}
 	}
-	if owner != "" && out.billingMsg != "" {
+	if billingCount == len(matching) && owner != "" && out.billingMsg != "" {
 		out.billing = true
 		out.billingOwner = strings.ToLower(owner)
+	}
+	if billingCount == 0 && inconclusive == 0 && nonBillingCount == len(matching) {
+		out.confirmedNonBilling = true
 	}
 	return out
 }
@@ -219,6 +248,30 @@ func (c *Poller) myOpenPR(ctx context.Context, repo, branch, me string) (int, er
 	return 0, nil
 }
 
+func newBillingThing(owner, repo, branch, workflow, msg string, at time.Time, avatar string) (wire.InboxThing, *ciMeta) {
+	summary := "账户 Actions 账单或额度受限"
+	if workflow != "" {
+		summary = fmt.Sprintf("例如 %s/%s 的 %s 未能启动", repo, branch, workflow)
+	} else if repo != "" {
+		summary = fmt.Sprintf("例如 %s/%s 未能启动", repo, branch)
+	}
+	t := wire.InboxThing{
+		Thread:  BillingThread(owner),
+		Kind:    wire.InboxCIFailed,
+		Label:   "Actions 受限",
+		Sender:  "GitHub Actions",
+		Preview: msg,
+		At:      at,
+		Title:   owner + " · GitHub Actions 账单/额度受限",
+		URL:     "https://github.com/settings/billing",
+		Tier:    "action",
+		Why:     "规则：GitHub Actions 账单或消费额度受限（非代码 CI 失败）",
+		Context: fmt.Sprintf("GitHub 账户 %s 的 Actions 账单或消费额度受限（%s）：%s", owner, summary, msg),
+		Avatar:  avatar,
+	}
+	return t, &ciMeta{repo: repo, branch: branch, billingOwner: owner, checked: time.Now()}
+}
+
 // describeCI makes a failed CI run into its branch's item and follow-up metadata. A nil meta means the branch
 // is excluded by the inbox options.
 func (c *Poller) describeCI(ctx context.Context, n Notification, run CIRun, me string) (wire.InboxThing, *ciMeta, error) {
@@ -228,20 +281,8 @@ func (c *Poller) describeCI(ctx context.Context, n Notification, run CIRun, me s
 		if c.rules.CI() == CIOff {
 			return wire.InboxThing{}, nil, nil
 		}
-		t := wire.InboxThing{
-			Kind:    wire.InboxCIFailed,
-			Label:   "Actions 受限",
-			Sender:  "GitHub Actions",
-			Preview: info.billingMsg,
-			At:      n.UpdatedAt,
-			Title:   info.billingOwner + " · GitHub Actions 账单/额度受限",
-			URL:     "https://github.com/settings/billing",
-			Tier:    "action",
-			Why:     "规则：GitHub Actions 账单或消费额度受限（非代码 CI 失败）",
-			Context: fmt.Sprintf("GitHub 账户 %s 的 Actions 账单或消费额度受限（例如 %s/%s 的 %s 未能启动）：%s", info.billingOwner, repo, branch, run.workflow, info.billingMsg),
-			Avatar:  c.ownerAvatar(ctx, n),
-		}
-		return t, &ciMeta{repo: repo, branch: branch, billingOwner: info.billingOwner, checked: time.Now()}, nil
+		t, meta := newBillingThing(info.billingOwner, repo, branch, run.workflow, info.billingMsg, n.UpdatedAt, c.ownerAvatar(ctx, n))
+		return t, meta, nil
 	}
 	t := wire.InboxThing{Kind: wire.InboxCIFailed, Label: "CI 失败", Sender: "GitHub Actions", Preview: n.Subject.Title, At: n.UpdatedAt,
 		Title: ciItemTitle(repo, branch), URL: ActionsURL(n.Repository.HTMLURL, branch),
@@ -312,7 +353,8 @@ func (c *Poller) FollowUpCI(ctx context.Context) bool {
 		m := *meta
 		meta.checked = time.Now()
 		st.mu.Unlock()
-		check, err := c.ciCheck(ctx, m, time.Now())
+		now := time.Now()
+		check, err := c.ciCheck(ctx, m, now)
 		if err != nil {
 			continue
 		}
@@ -322,15 +364,12 @@ func (c *Poller) FollowUpCI(ctx context.Context) bool {
 		if t := st.things[thread]; t != nil && t.Done == "" {
 			switch {
 			case check.over != "":
+				if check.billingThing != nil {
+					st.ensureBillingThing(thread, t, check, epoch, now)
+				}
 				t.Done, t.Why, moved = "read", check.over, true
 				if m.billingOwner != "" {
-					delete(st.billingAt, m.billingOwner)
-					prefix := "ci:" + m.billingOwner + "/"
-					for th := range st.billingThreads {
-						if strings.HasPrefix(strings.ToLower(th), prefix) {
-							delete(st.billingThreads, th)
-						}
-					}
+					st.clearBillingTracking(m.billingOwner)
 				}
 			case check.failed.at.After(t.At):
 				// News the user has not seen, even if they read the item's notification: GitHub sent none of this run.
@@ -345,11 +384,58 @@ func (c *Poller) FollowUpCI(ctx context.Context) bool {
 	return moved
 }
 
+func (st *Inbox) clearBillingTracking(owner string) {
+	delete(st.billingAt, owner)
+	prefix := "ci:" + owner + "/"
+	for th := range st.billingThreads {
+		if strings.HasPrefix(strings.ToLower(th), prefix) {
+			delete(st.billingThreads, th)
+		}
+	}
+}
+
+func (st *Inbox) ensureBillingThing(sourceThread string, sourceThing *wire.InboxThing, check ciState, epoch uint64, now time.Time) {
+	if st.billingThreads == nil {
+		st.billingThreads = map[string]bool{}
+	}
+	st.billingThreads[sourceThread] = true
+	if check.billingMeta == nil || check.billingMeta.billingOwner == "" {
+		return
+	}
+	owner := check.billingMeta.billingOwner
+	bThread := BillingThread(owner)
+	lastAt, seenCooldown := st.billingAt[owner]
+	inCooldown := seenCooldown && now.Sub(lastAt) < billingCooldown
+	existing := st.things[bThread]
+	if (existing == nil || existing.Done != "") && !inCooldown {
+		bt := *check.billingThing
+		if bt.Avatar == "" && sourceThing != nil {
+			bt.Avatar = sourceThing.Avatar
+		}
+		stamp := bt.At.UTC().Format(time.RFC3339)
+		bt.Last = MarkLast(stamp, epoch)
+		if st.things == nil {
+			st.things = map[string]*wire.InboxThing{}
+		}
+		if st.ci == nil {
+			st.ci = map[string]*ciMeta{}
+		}
+		if st.billingAt == nil {
+			st.billingAt = map[string]time.Time{}
+		}
+		st.things[bThread] = &bt
+		st.ci[bThread] = check.billingMeta
+		st.billingAt[owner] = now
+	}
+}
+
 // ciState is what a follow-up check found: why the item is over ("" while it is not), else the branch's newest
 // failed run settled long enough to add (zero when none).
 type ciState struct {
-	over   string
-	failed struct {
+	over         string
+	billingThing *wire.InboxThing
+	billingMeta  *ciMeta
+	failed       struct {
 		workflow string
 		at       time.Time
 	}
@@ -388,7 +474,7 @@ func (c *Poller) ciCheck(ctx context.Context, m ciMeta, now time.Time) (ciState,
 			s.over = "GitHub：Actions 已恢复运行"
 			return s, nil
 		}
-		if len(runs.Runs) > 0 && !c.inspectRuns(ctx, m.repo, runs.Runs, "").billing {
+		if len(runs.Runs) > 0 && c.inspectRuns(ctx, m.repo, runs.Runs, "").confirmedNonBilling {
 			s.over = "GitHub：Actions 已恢复运行"
 		}
 		return s, nil
@@ -397,7 +483,18 @@ func (c *Poller) ciCheck(ctx context.Context, m ciMeta, now time.Time) (ciState,
 		s.over = "GitHub：后来成功了"
 		return s, nil
 	}
-	if len(runs.Runs) > 0 && c.inspectRuns(ctx, m.repo, runs.Runs, "").billing {
+	if info := c.inspectRuns(ctx, m.repo, runs.Runs, ""); len(runs.Runs) > 0 && info.billing {
+		if c.rules.CI() == CIOff {
+			s.over = "GitHub：CI 失败已设为不提醒"
+			return s, nil
+		}
+		at := s.failed.at
+		if at.IsZero() {
+			at = now
+		}
+		bt, bm := newBillingThing(info.billingOwner, m.repo, m.branch, s.failed.workflow, info.billingMsg, at, "")
+		s.billingThing = &bt
+		s.billingMeta = bm
 		s.over = "GitHub：已合并至账户 Actions 账单受限提醒"
 		return s, nil
 	}

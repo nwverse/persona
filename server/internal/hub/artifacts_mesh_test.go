@@ -66,10 +66,9 @@ func startArtifactMeshPair(t *testing.T, centerStore *db.DB, centerArtifacts *ar
 			logger:  log.New(io.Discard, "", 0),
 			byID:    map[string]*Machine{},
 			clients: map[*client]struct{}{},
-			push:    newPusher(dir, nil, func(string, ...any) {}),
 			store:   st,
 		})
-		h.push.hubID = h.hubID
+		testPush(h)
 		h.public.id = id
 		setAdmin(h, AdminConfig{Access: accessAny})
 

@@ -307,15 +307,6 @@ func TestAgyModelRunOrchestratorSettingsAndValidation(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	n, _ := testNode(t)
 
-	// Warm ACP pool must bypass whenever Orchestrator overrides are present.
-	if _, handled, err := n.agyRuns().modelRunAgyWarm(context.Background(), proto.ModelRunParams{
-		Launcher:     "agy",
-		Model:        "gemini-pro-orchestrator-neon",
-		Orchestrator: &proto.OrchestratorConfig{Planner: "gemini-4-neon-xhigh"},
-	}, false, errors.New("timeout")); handled || err != nil {
-		t.Fatalf("expected modelRunAgyWarm bypass, got handled=%v err=%v", handled, err)
-	}
-
 	rawSettings, err := modelpool.AgyModelRunSettingsFrom(n.agyDataRoot(), "gemini", &proto.OrchestratorConfig{
 		Planner:  "gemini-4-neon-xhigh",
 		Executor: "gemini-4-hydrogen-medium",
