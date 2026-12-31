@@ -58,6 +58,18 @@ function outwardPreviewCard(ix: Interaction): boolean {
   return Boolean(preview && (preview.editable || outwardMessageChannel(preview.channel)));
 }
 
+/** Plain-language label for a server truncation reason code (`proto.MessagePreviewTruncation*`). Unknown or empty
+ *  values fall back to the generic label and never show the raw enum code. */
+export function truncationReasonLabel(reason: string | null | undefined): string {
+  switch (reason?.trim()) {
+    case "transport_cap": return t("approval-action.message_preview_truncated_reason_transport_cap");
+    case "preview_cap": return t("approval-action.message_preview_truncated_reason_preview_cap");
+    case "summary_cap": return t("approval-action.message_preview_truncated_reason_summary_cap");
+    case "card_cap": return t("approval-action.message_preview_truncated_reason_card_cap");
+    default: return t("approval-action.message_preview_truncated_reason_unknown");
+  }
+}
+
 /** A permission card: a command waiting for a line (#14527) has a card of its own, in this chunk so the chat's first
  *  screen carries none of it; any other is a tool approval. */
 export function PermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
@@ -461,7 +473,7 @@ function MessagePreviewBlock({ ix, editedBody }: { ix: Interaction; editedBody?:
   const edited = editedBody?.trim() ? editedBody : null;
   const body = edited ?? review.body;
   const hasContent = Boolean(target || mentions.length || review.subject || replyPreview || review.attachments.length || body || review.blocked);
-  const truncationReason = review.truncationReason ?? t("approval-action.message_preview_truncated_reason_unknown");
+  const truncationReason = truncationReasonLabel(review.truncationReason);
   const truncationNotice = review.originalRunes !== null
     ? t("approval-action.message_preview_truncated_meta", { reason: truncationReason, original: review.originalRunes })
     : t("approval-action.message_preview_truncated_meta_unknown_length", { reason: truncationReason });
