@@ -5,7 +5,6 @@ import {
   INVALID_PAIR_INPUT, INVALID_PAIR_STDIN, RECEIPT_EXECUTABLE, RECEIPT_HOME, SCENARIOS, SETUP_BRIDGE,
   boundaryVerdict, digestKey, linkRealEnvironment, overallVerdict, parseBuildInfo, sandboxVerdict, scenarioVerdicts,
 } from "./link-real-verdict.mjs";
-import { extractLinkPairURI } from "../dist-test/src/link-contract.cjs";
 
 const RUN = "/tmp/persona-link-real-test";
 const GO = "a".repeat(64);
@@ -52,9 +51,10 @@ function passing() {
 
 const failuresOf = (receipt, name) => scenarioVerdicts(receipt, { pairStdinDigest: pairDigest }).find(item => item.name === name).failures;
 
-test("the invalid pairing input passes the desktop contract and reaches the CLI normalized", () => {
-  assert.equal(extractLinkPairURI(INVALID_PAIR_INPUT), INVALID_PAIR_STDIN);
-  assert.doesNotMatch(INVALID_PAIR_INPUT, /token=|hub=|url=/);
+// desktop/test/link.test.ts checks that link-contract turns INVALID_PAIR_INPUT into INVALID_PAIR_STDIN.
+test("the invalid pairing input carries no credential or address", () => {
+  assert.doesNotMatch(INVALID_PAIR_INPUT, /token=|hub=|url=|fp=/);
+  assert.doesNotMatch(INVALID_PAIR_STDIN, /token=|hub=|url=|fp=/);
 });
 
 test("the isolated environment passes nothing of the caller's environment but the display", () => {
