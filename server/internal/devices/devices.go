@@ -133,6 +133,9 @@ type Options struct {
 	// HiddenAgentDirsChanged is told after a machine's hidden Agent folders changed (agentdirs.go), outside every
 	// lock of the devices: the assistant shows the sessions again by the new rules.
 	HiddenAgentDirsChanged func(machine string)
+	// ArchivedRow is the row that the archive has of session on machine, if it has one; read is false while the archive has not been
+	// read. It waits for nothing. Nil: there is no archive.
+	ArchivedRow func(machine, session string) (row proto.Session, archived, read bool)
 	// Location is the user's time zone ("today" of the token usage); nil: the machine's.
 	Location func() *time.Location
 	// UpdateHandoffGrace bounds how long a node update waits for natural idle before refusing new headless turns.

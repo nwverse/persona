@@ -2,8 +2,11 @@ package fleetinventory_test
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -267,6 +270,17 @@ func fillWords(v reflect.Value, depth int) {
 type ruledFolders struct {
 	folder string
 	known  []string
+	// nobodys are the sessions of the archive that studio has said to be nobody's.
+	nobodys []string
+}
+
+func (d ruledFolders) UnknownOwners(machine string) func(session, folder string) bool {
+	if !d.BlocksAgentFolder(machine, "") {
+		return nil
+	}
+	return func(session, folder string) bool {
+		return d.BlocksAgentFolder(machine, folder) && !slices.Contains(d.known, session) && !slices.Contains(d.nobodys, session)
+	}
 }
 
 func (d ruledFolders) BlocksAgentFolder(machine, folder string) bool {
@@ -274,7 +288,7 @@ func (d ruledFolders) BlocksAgentFolder(machine, folder string) bool {
 }
 
 func (d ruledFolders) BlockedBotChat(machine, session, folder string) (proto.BotRef, bool) {
-	return proto.BotRef{}, d.BlocksAgentFolder(machine, cmp.Or(folder, "/nowhere"))
+	return proto.BotRef{}, d.BlocksAgentFolder(machine, cmp.Or(folder, "/nowhere")) || d.BlocksAgentFolder(machine, "") && slices.Contains(d.known, session)
 }
 
 func (d ruledFolders) BlockedBotChats(machine string) []string {
@@ -289,6 +303,13 @@ func botRow(session, folder, bot string) proto.Session {
 	if bot != "" {
 		row.SetBot(&proto.BotRef{ID: proto.BotID(bot), Name: "Helper"})
 	}
+	return row
+}
+
+// archivedRow is what the archive has of session, which ran in Orca.
+func archivedRow(session, folder string) proto.Session {
+	row := botRow(session, folder, "")
+	row.SourceKind, row.SourceInstanceID, row.Archived = proto.SourceRuntime, proto.EngineOrca, true
 	return row
 }
 
@@ -325,22 +346,75 @@ func TestWithoutBlockedBots(t *testing.T) {
 	}
 }
 
-// The rows that the archive alone has are made when they are told. The bots' among them are looked at before, and only while a folder is
-// blocked on their computer.
+// The rows that the archive alone has are made when they are told. The bots' among them, and those from Orca that nobody knows the owner of,
+// are looked at before, and only while a folder is blocked on their computer.
 func TestArchivedBots(t *testing.T) {
 	part := archiveread.Part{Records: map[string]archiveread.Record{}}
-	for _, row := range []proto.Session{botRow("old chat", "/bots/helper", "bot-1"), botRow("plain", "/bots/helper", "")} {
+	other := archivedRow("other tool's", "/bots/helper")
+	other.SourceInstanceID = "another"
+	for _, row := range []proto.Session{botRow("old chat", "/bots/helper", "bot-1"), botRow("no source", "/bots/helper", ""), archivedRow("unknown", "/bots/helper"),
+		archivedRow("proven", "/bots/helper"), archivedRow("elsewhere", "/work/site"), other} {
 		key := archiveread.RuntimeListID("studio", row.SessionID)
 		part.Keys, part.Records[key] = append(part.Keys, key), archiveread.Record{Session: archiveread.KeepSession(archiveread.Snapshot(row)), Archived: true}
 	}
-	rows := fleetinventory.ArchivedBots(ruledFolders{folder: "/bots/helper"}, "studio", part)
-	if listed(rows) != "old chat " || !rows[0].Archived || rows[0].Bot().ID != "bot-1" {
+	blocked := ruledFolders{folder: "/bots/helper", nobodys: []string{"proven"}}
+	rows := fleetinventory.ArchivedBots(blocked, "studio", part)
+	if listed(rows) != "old chat unknown " || !rows[0].Archived || rows[0].Bot().ID != "bot-1" {
 		t.Errorf("blocked there: %+v", rows)
 	}
-	for what, got := range map[string][]proto.Session{"no rule": fleetinventory.ArchivedBots(ruledFolders{}, "studio", part), "elsewhere": fleetinventory.ArchivedBots(ruledFolders{folder: "/bots/helper"}, "laptop", part),
-		"nobody knows": fleetinventory.ArchivedBots(nil, "studio", part), "nothing archived": fleetinventory.ArchivedBots(ruledFolders{folder: "/bots/helper"}, "studio", archiveread.Part{})} {
+	if keys := fleetinventory.BlockedBots(blocked, "studio", rows); len(keys) != 2 || !keys[[2]string{"studio", "unknown"}] {
+		t.Errorf("given to nobody: %v", keys)
+	}
+	for what, got := range map[string][]proto.Session{"no rule": fleetinventory.ArchivedBots(ruledFolders{}, "studio", part), "elsewhere": fleetinventory.ArchivedBots(blocked, "laptop", part),
+		"nobody knows": fleetinventory.ArchivedBots(nil, "studio", part), "nothing archived": fleetinventory.ArchivedBots(blocked, "studio", archiveread.Part{})} {
 		if len(got) != 0 {
 			t.Errorf("%s: %+v", what, got)
 		}
+	}
+}
+
+// A row of the archive's from Orca in a blocked folder is given to nobody as long as nobody has said whose chat it is, put back or not. What
+// must not lose the session is given it without its words. Everything else is given as it is.
+func TestRowsOfUnknownOwners(t *testing.T) {
+	back, listedNow, tools, own := archivedRow("row", "/bots/helper"), archivedRow("row", "/bots/helper"), archivedRow("row", "/bots/helper"), archivedRow("row", "/bots/helper")
+	at := time.Unix(1_700_000_000, 0)
+	back.Archived, back.ArchiveChangedAt = false, &at
+	listedNow.Archived, tools.SourceKind, own.Assistant = false, "codex_app_server", true
+	rule := ruledFolders{folder: "/bots/helper"}
+	for _, tc := range []struct {
+		what     string
+		row      proto.Session
+		machine  string
+		devices  any
+		withheld bool
+	}{
+		{"archived", archivedRow("row", "/bots/helper"), "studio", rule, true},
+		{"put back", back, "studio", rule, true},
+		{"seen to be nobody's", archivedRow("row", "/bots/helper"), "studio", ruledFolders{folder: "/bots/helper", nobodys: []string{"row"}}, false},
+		{"known as a bot's that is blocked", archivedRow("row", "/work/site"), "studio", ruledFolders{folder: "/bots/helper", known: []string{"row"}}, true},
+		{"a bot's, by itself", botRow("row", "/bots/helper", "bot-1"), "studio", rule, true},
+		{"in another folder", archivedRow("row", "/work/site"), "studio", rule, false},
+		{"never archived", listedNow, "studio", rule, false},
+		{"another tool's", tools, "studio", rule, false},
+		{"the assistant's own", own, "studio", rule, false},
+		{"on another computer", archivedRow("row", "/bots/helper"), "laptop", rule, false},
+		{"no rule", archivedRow("row", "/bots/helper"), "studio", ruledFolders{}, false},
+		{"devices that do not know", archivedRow("row", "/bots/helper"), "studio", nil, false},
+	} {
+		if got := fleetinventory.Withheld(tc.devices, tc.machine, &tc.row); got != tc.withheld {
+			t.Errorf("%s: withheld %t", tc.what, got)
+		}
+		if got := len(fleetinventory.WithoutBlockedBots(tc.machine, []proto.Session{tc.row}, tc.devices)) == 0; got != tc.withheld {
+			t.Errorf("%s: out of a list %t", tc.what, got)
+		}
+		tc.row.LastText, tc.row.State = "SECRET", proto.StateIdle
+		got, ok, err := fleetinventory.Unworded(tc.devices, tc.machine)(tc.row, true, nil)
+		if raw := fmt.Sprintf("%+v", got); !ok || err != nil || got.SessionID != "row" || got.State != proto.StateIdle || strings.Contains(raw, "SECRET") == tc.withheld || got.Cwd != tc.row.Cwd {
+			t.Errorf("%s: without its words: %s, %t, %v", tc.what, raw, ok, err)
+		}
+	}
+	row := archivedRow("row", "/bots/helper")
+	if got, ok, err := fleetinventory.Unworded(rule, "studio")(row, false, context.Canceled); ok || err != context.Canceled || got.Title != "SECRET" {
+		t.Errorf("a row that was not read: %+v, %t, %v", got, ok, err)
 	}
 }

@@ -1,15 +1,15 @@
-package node
+package secrets
 
 // The 1Password CLI inside the sessions Persona starts (#17679, the follow-up of the 1Password extension's quiet asks).
 // 1Password authorizes `op` per process chain: the resident node and its extension hold one approval, and any Agent,
 // terminal or script that starts `op` itself is another chain, so a Mac without Touch ID leaves an approval dialog
 // nobody can answer until it expires. An Agent Persona starts may run `op` in Bash; the sessions Persona starts load
-// the PreToolUse hooks (doctor.go hookSettingsForOS), and this decides those commands here, at once, with no card. The
+// the PreToolUse hooks (node/doctor.go hookSettingsForOS), and this decides those commands here, at once, with no card. The
 // calls that never prompt (`op --version`, `op whoami`) pass, and so does everything when a service-account token is
 // set; the rest is refused with the node and extension tools that keep the secret out of the model's context. What a
-// script does once it runs, the sessions the user starts themselves (their global hooks only report, globalhooks.go),
+// script does once it runs, the sessions the user starts themselves (their global hooks only report, node/globalhooks.go),
 // and any other program that starts `op` are not covered; docs/extensions/secret-providers.md says so. The owner can
-// turn the guard off per machine (setOpGuard, #25340), and then this lets every call through (opBashVerdictOn). The
+// turn the guard off per machine (secgate.SetOpGuardAllowed, #25340), and then this lets every call through (OpRefusalOn). The
 // marker it reads is a file of the same user, so like the rest of this gate it stops an Agent's ordinary calls, not one
 // that sets out to disarm it.
 
@@ -34,25 +34,6 @@ var opGateOS = runtime.GOOS
 // opServiceAccountEnv is 1Password's service-account token: it authorizes without the desktop app, so a command that
 // carries it never opens a prompt. Persona does not use one, but an owner who does is not blocked.
 const opServiceAccountEnv = "OP_SERVICE_ACCOUNT_TOKEN"
-
-// stripLineContinuations removes POSIX backslash-newline line continuations so split tokens like `o\\\np`
-// are reassembled before fallback word matching.
-func stripLineContinuations(command string) string {
-	return strings.NewReplacer("\\\r\n", "", "\\\n", "").Replace(command)
-}
-
-// shellWordsMention finds a gate word after the shell removes line continuations, quotes, and escapes: `o'p'` runs `op`.
-func shellWordsMention(command, word string) bool {
-	cleaned := strings.NewReplacer("'", "", "\"", "", "\\", "").Replace(stripLineContinuations(command))
-	for _, token := range strings.FieldsFunc(cleaned, func(r rune) bool {
-		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || strings.ContainsRune(";&|(){}<>", r)
-	}) {
-		if token == word || filepath.Base(token) == word {
-			return true
-		}
-	}
-	return false
-}
 
 func shellQuotesBalanced(command string) bool {
 	var single, double bool
@@ -103,11 +84,11 @@ func opFallbackMatches(cmd string) bool {
 }
 
 func opFallbackMatchesWithContext(cmd string, inShellHeredoc bool) bool {
-	norm := stripLineContinuations(cmd)
+	norm := shellcmd.JoinContinuedLines(cmd)
 	if opCallText.MatchString(norm) {
 		return true
 	}
-	if (shellQuotesBalanced(norm) || inShellHeredoc || strings.Contains(norm, "<<")) && shellWordsMention(norm, "op") {
+	if (shellQuotesBalanced(norm) || inShellHeredoc || strings.Contains(norm, "<<")) && shellcmd.MentionsWord(norm, "op") {
 		return true
 	}
 	return false
@@ -387,7 +368,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 		return remaining, true
 	}
 	for {
-		for len(words) > 0 && larkgate.IsAssignment(words[0]) {
+		for len(words) > 0 && shellcmd.IsAssignment(words[0]) {
 			if k, v, _ := strings.Cut(words[0], "="); k == opServiceAccountEnv {
 				segmentServiceAccount = v != ""
 			}
@@ -526,7 +507,7 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 				words = words[1:] // the duration before the program
 			}
 		case "env":
-			for len(words) > 0 && larkgate.IsAssignment(words[0]) {
+			for len(words) > 0 && shellcmd.IsAssignment(words[0]) {
 				if k, v, _ := strings.Cut(words[0], "="); k == opServiceAccountEnv {
 					segmentServiceAccount = v != ""
 				}
@@ -558,14 +539,20 @@ func opAnalyzeCallWords(words []string, serviceAccount bool, depth int) (calls [
 	return calls, false, segmentServiceAccount, true
 }
 
+// RunsOp says whether command runs op, or cannot be followed where it looks like it does: what the gate has to see.
+func RunsOp(command string) bool {
+	calls, ok := opCalls(command)
+	return len(calls) > 0 || !ok
+}
+
 // opGateApplies: the gate is the Mac App's approval, and a service-account token in the hook's own environment
 // authorizes without it.
 func opGateApplies() bool {
 	return opGateOS == "darwin" && os.Getenv(opServiceAccountEnv) == ""
 }
 
-// opBashVerdict is why a Bash command running op is refused, "" to let it go.
-func opBashVerdict(cmd string) string {
+// OpRefusal is why a Bash command running op is refused, "" to let it go.
+func OpRefusal(cmd string) string {
 	if !opGateApplies() {
 		return ""
 	}
@@ -589,13 +576,13 @@ func opBashVerdict(cmd string) string {
 	return ""
 }
 
-// opBashVerdictOn is opBashVerdict for the node whose directory is nodeDir: nothing is refused while the owner has the
+// OpRefusalOn is OpRefusal for the node whose directory is nodeDir: nothing is refused while the owner has the
 // guard off on that machine (secgate.OpGuardAllowed, #25340).
-func opBashVerdictOn(nodeDir, cmd string) string {
+func OpRefusalOn(nodeDir, cmd string) string {
 	if secgate.OpGuardAllowed(nodeDir) {
 		return ""
 	}
-	return opBashVerdict(cmd)
+	return OpRefusal(cmd)
 }
 
 // opAllowed: the calls that never open an approval. Everything else is refused.
@@ -608,52 +595,4 @@ func opAllowed(args []string) bool {
 		return true
 	}
 	return false
-}
-
-// setOpGuard is node.configure op_guard: whether sessions started from now on get the 1Password CLI guard. The choice is a
-// marker on disk (secgate/op_guard.go): environment builders only know the node's directory, and a running shim reads it.
-func (n *Node) setOpGuard(on bool) {
-	if err := secgate.SetOpGuardAllowed(n.dir, !on); err != nil {
-		n.logf("op guard: keep the owner's choice (on=%t): %v", on, err)
-	}
-}
-
-// prependPathList puts dir first in a colon/ListSeparator-delimited PATH without duplicating an existing entry.
-func prependPathList(pathVal, dir string) string {
-	if dir == "" {
-		return pathVal
-	}
-	sep := string(os.PathListSeparator)
-	cleanDir := filepath.Clean(dir)
-	var parts []string
-	parts = append(parts, dir)
-	for _, p := range strings.Split(pathVal, sep) {
-		if p == "" {
-			continue
-		}
-		if filepath.Clean(p) == cleanDir {
-			continue
-		}
-		parts = append(parts, p)
-	}
-	return strings.Join(parts, sep)
-}
-
-// withOpGuardEnv returns env with the 1Password CLI guard variables set and the shim directory prepended to PATH.
-func withOpGuardEnv(env []string, nodeDir string) []string {
-	if !secgate.OpGuardActive(nodeDir) {
-		return env
-	}
-	_ = secgate.EnsureOpGuard(nodeDir)
-	curPath := envValue(env, "PATH")
-	if curPath == "" {
-		curPath = os.Getenv("PATH")
-	}
-	out := withoutEnv(env, []string{secgate.OpBiometricUnlockEnv, secgate.OpConfigDirEnv, "PATH"})
-	out = append(out,
-		secgate.OpBiometricUnlockEnv+"=false",
-		secgate.OpConfigDirEnv+"="+secgate.OpGuardConfigDir(nodeDir),
-		"PATH="+prependPathList(curPath, secgate.OpGuardBinDir(nodeDir)),
-	)
-	return out
 }

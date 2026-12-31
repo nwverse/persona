@@ -28,7 +28,7 @@ RECENT_POLLS = 16
 # One in-window simulator log summary runs this long before polling ends, so a
 # probe that is still waiting has evidence before Xcode timeout cleanup.
 LOG_LEAD = 30
-SERVICE_ROW = re.compile(r"\s*(-|\d+)\s+(-|-?\d+|\([A-Za-z0-9]+\))\s+(\S+)\s*")
+SERVICE_ROW = re.compile(r"\s*(-|\d+)\s+(-|-?\d+|\([A-Za-z0-9_]+\))\s+(\S+)\s*")
 
 
 def bounded_file(command, path, timeout=COMMAND_TIMEOUT, limit=MAX_SAMPLE_BYTES):
@@ -128,6 +128,7 @@ def simulator_services(udid, runner=subprocess.run):
     rows = None
     pids = set()
     listed = []
+    unparsed = False
     for line in output.decode("utf-8", "replace").splitlines():
         stripped = line.strip()
         if rows is None:
@@ -137,14 +138,16 @@ def simulator_services(udid, runner=subprocess.run):
             break
         match = SERVICE_ROW.fullmatch(line)
         if not match:
+            # A row naming the CI bundle in an unexpected shape is not proof of absence.
+            unparsed = unparsed or launch.BUNDLE in line
             continue
         rows += 1
         if service_label(match[3]):
             listed.append(match[2])
             if match[1] not in ("-", "0"):
                 pids.add(int(match[1]))
-    if rows is None:
-        # A successful command whose output has no service list is not an absent service.
+    if rows is None or (unparsed and not pids):
+        # A successful command whose service list cannot be fully read is not an absent service.
         return {"query_status": "unrecognized-output", "exit_code": 0, **unknown}
     state = "running" if pids else ("listed-not-running" if listed else "absent")
     observation = {"query_status": "completed", "exit_code": 0, "service_state": state,

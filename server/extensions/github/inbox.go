@@ -82,6 +82,29 @@ func (st *Inbox) Bind(ctx context.Context) (context.Context, uint64) {
 	return AsEpoch(ctx, epoch), epoch
 }
 
+// acceptBillingNotification folds a billing-blocked branch thread into the owner's single
+// ci-billing:<owner> thread and enforces the 24h billing cooldown.
+func (st *Inbox) acceptBillingNotification(epoch uint64, owner string, at, now time.Time, pending map[string]*wire.InboxThing, billingPending map[string]time.Time, billingThreads, unread map[string]bool, sourceThread string) (string, bool) {
+	billingThreads[sourceThread] = true
+	thread := BillingThread(owner)
+	unread[thread] = true
+	if !st.enter(epoch) {
+		return thread, true
+	}
+	lastBilling, ok := st.billingAt[owner]
+	_, alreadyPending := billingPending[owner]
+	olderBilling := pending[thread] != nil && at.Before(pending[thread].At)
+	if st.things[thread] != nil && at.Before(st.things[thread].At) {
+		olderBilling = true
+	}
+	st.mu.Unlock()
+	if (ok && now.Sub(lastBilling) < billingCooldown) || alreadyPending || olderBilling {
+		return thread, true
+	}
+	billingPending[owner] = now
+	return thread, false
+}
+
 // TakeLeft says whether things were retired since it was last asked and the inbox is ready to settle.
 func (st *Inbox) TakeLeft() bool {
 	st.mu.Lock()
@@ -385,24 +408,12 @@ func (c *Poller) ApplyNotifications(ctx context.Context, ns []Notification, comp
 					continue
 				}
 				if meta.billingOwner != "" {
-					billingThreads[thread] = true
-					thread = BillingThread(meta.billingOwner)
-					unread[thread] = true
-					if !st.enter(epoch) {
-						return false, false
-					}
-					lastBilling, ok := st.billingAt[meta.billingOwner]
-					_, alreadyPending := billingPending[meta.billingOwner]
-					olderBilling := pending[thread] != nil && n.UpdatedAt.Before(pending[thread].At)
-					if st.things[thread] != nil && n.UpdatedAt.Before(st.things[thread].At) {
-						olderBilling = true
-					}
-					st.mu.Unlock()
-					if (ok && now.Sub(lastBilling) < billingCooldown) || alreadyPending || olderBilling {
+					var skip bool
+					thread, skip = st.acceptBillingNotification(epoch, meta.billingOwner, n.UpdatedAt, now, pending, billingPending, billingThreads, unread, thread)
+					if skip {
 						seen[n.ID] = stamp
 						continue
 					}
-					billingPending[meta.billingOwner] = now
 				}
 				ciUpdates[thread] = meta
 				delete(recheckCI, thread)

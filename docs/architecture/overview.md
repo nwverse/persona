@@ -414,7 +414,7 @@ profiles do not constitute a universal signed task profile.
 Sources: [Agent sandbox and limitations](../server/agent-sandbox.md),
 [Linux implementation](../../server/internal/extension/sandbox/agent_bwrap.go),
 [command-gate proxy](../../server/internal/node/larkgate/gate_proxy.go),
-[secret handoff](../../server/internal/node/secretenv.go),
+[secret handoff](../../server/internal/node/secgate/secrets/handoff.go),
 [channel credentials](../../server/internal/assistant/models/execution_channel_credentials.go)
 and [MCP configuration](../../server/internal/node/assistant_mcp.go).
 

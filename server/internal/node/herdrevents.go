@@ -31,10 +31,6 @@ func newHerdrEvents() *herdrEvents { return &herdrEvents{Events: termherdr.NewEv
 
 func (e *herdrEvents) isLive() bool { return e.Events.IsLive() }
 
-func nextChange(ctx context.Context, tick <-chan time.Time, sigs map[string]*watcherSignals, listed time.Time) (map[string]bool, bool) {
-	return termherdr.NextChange(ctx, tick, sigs, listed)
-}
-
 // watchHerdr keeps the Herdr event subscription open; the loop is the extracted
 // core, the Node supplies hosts/panes/logging.
 func (n *Node) watchHerdr(ctx context.Context) {

@@ -1,4 +1,4 @@
-package node
+package secrets
 
 import (
 	"bytes"
@@ -7,33 +7,18 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/node/computerport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// fillStage is where the node's fill callers take staged fill values: the process's hand-offs (Node.handoffs), as
-// secret.stage keeps them; a test may give its own. The Cua driver fill path (computer_fill.go) uses it directly; the
-// computer-use browser module reaches the same stage through the computerport fill-taker seam registered below.
-var fillStage = func() *secretStage {
-	processStageOnce.Do(func() { processStage = newSecretStage() })
-	return processStage
-}
+// The secret.stage {fill} half of the hand-offs: the browser and the Cua driver fill paths both have their values staged
+// here, and only the matching program's call takes them. The fill automation lives in the computer-use module
+// (internal/modules/computer-use/nodebrowser, nodecua), which reads a ticket through the narrow computerport fill-taker
+// seam (TakeFill) rather than importing the node.
 
-func init() {
-	computerport.ProvideFillTaker(func(ticket string) [][]byte {
-		return fillStage().takeFill(ticket)
-	})
-}
-
-// This file keeps the secret.stage {fill} half of the process secret stage in the node core: the browser and the Cua
-// driver fill paths both stage values here (secretenv.go), and only the matching program's call takes them. The
-// browser-side fill automation lives in the computer-use module (internal/modules/computer-use/nodebrowser), which
-// reads the ticket through the narrow computerport fill-taker seam rather than importing the node root.
-
-// stageFill keeps a browser call's values sealed to stage key p.KeyID, for a ticket only takeFill takes. They are
+// stageFill keeps a browser call's values sealed to stage key p.KeyID, for a ticket only TakeFill takes. They are
 // hidden in that call's browser results and its conversation's later ones (the module's fill memory), not in
 // everything the process sends: a short value (a one-time code, a user name) would garble ordinary output.
-func (s *secretStage) stageFill(p proto.SecretStageParams, now time.Time) (any, error) {
+func (s *Stage) stageFill(p proto.SecretStageParams, now time.Time) (any, error) {
 	s.mu.Lock()
 	k, ok := s.keys[p.KeyID]
 	delete(s.keys, p.KeyID) // one use, opened or not
@@ -58,7 +43,7 @@ func (s *secretStage) stageFill(p proto.SecretStageParams, now time.Time) (any, 
 	expires := now.Add(proto.SecretStageKeep)
 	s.mu.Lock()
 	s.dropExpired(now)
-	if len(s.staged) >= secretStageMost {
+	if len(s.staged) >= stageMost {
 		s.mu.Unlock()
 		clearValues(values)
 		return nil, errors.New("secret.stage: too many hand-offs at once")
@@ -69,9 +54,9 @@ func (s *secretStage) stageFill(p proto.SecretStageParams, now time.Time) (any, 
 	return proto.SecretStageResult{Ticket: ticket, ExpiresAt: expires.UTC()}, nil
 }
 
-// takeFill removes a browser call's values staged under ticket and returns them (the caller zeroes them); nil when it
+// TakeFill removes a browser call's values staged under ticket and returns them (the caller zeroes them); nil when it
 // is unknown, used, expired or an Agent start's (which stays for its start).
-func (s *secretStage) takeFill(ticket string) [][]byte {
+func (s *Stage) TakeFill(ticket string) [][]byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.staged[ticket]

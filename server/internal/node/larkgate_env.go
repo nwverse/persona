@@ -91,7 +91,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 	basePath := os.Getenv("PATH")
 	if secgate.OpGuardActive(n.dir) {
 		_ = secgate.EnsureOpGuard(n.dir)
-		basePath = prependPathList(basePath, secgate.OpGuardBinDir(n.dir))
+		basePath = secgate.PrependPathList(basePath, secgate.OpGuardBinDir(n.dir))
 	}
 	path := bin + string(os.PathListSeparator) + basePath
 	// Non-login shells may lack the CLI's install directory. Keep existing commands first.

@@ -780,7 +780,7 @@ func (n *Node) startingNow(id string) bool {
 }
 
 // backgroundWork says what background work session id's agent has going, "" when none: what a quit would end. A
-// background task counts from its claude process's start on (its process boundary, ultracode.go), however long ago,
+// background task counts from its claude process's start on (its process boundary, agentexec/claude/ultracode), however long ago,
 // where the session list leaves out the ones started over a day ago (backgroundTasks); a session whose process is not
 // known gets that rule. A transcript whose first read has not finished counts as busy: what runs is not known yet.
 func (n *Node) backgroundWork(id string) string {
@@ -792,7 +792,7 @@ func (n *Node) backgroundWork(id string) string {
 	m := n.meta(p, fi)
 	c := 0
 	if !m.bgWait {
-		c = n.liveBackground(p, n.processSince(id))
+		c = n.liveBackground(p, n.ultraSwitches().Since(id))
 	}
 	wf, sub := n.backgroundAgents(id, m, false)
 	return modelswitch.BackgroundWorkDecision(m.bgWait, c, wf, sub, m.loop != nil)
@@ -828,24 +828,7 @@ func (n *Node) backgroundRuns(id string) bool {
 		return false
 	}
 	wf, sub := n.backgroundAgents(id, m, true)
-	return modelswitch.BackgroundRunsDecision(m.bgWait, pending, n.liveBackground(p, n.processSince(id)), wf, sub)
-}
-
-// processSince is when session id's claude process started as far as the node saw it (its ultracode process
-// boundary: a start or resume of Persona's, a SessionStart hook), zero when it did not.
-func (n *Node) processSince(id string) time.Time {
-	n.mu.Lock()
-	var since time.Time
-	if u := n.ultracodes[id]; u != nil {
-		since = u.Since
-	}
-	n.mu.Unlock()
-	if since.IsZero() {
-		if rec, ok := n.state.Ultracode(id); ok {
-			since = rec.Since
-		}
-	}
-	return since
+	return modelswitch.BackgroundRunsDecision(m.bgWait, pending, n.liveBackground(p, n.ultraSwitches().Since(id)), wf, sub)
 }
 
 // liveBackground counts the background commands and monitors path's transcript has going (its last scan, brought up

@@ -725,3 +725,26 @@ func TestListKeyHierarchy(t *testing.T) {
 		t.Fatal("a hierarchy with nothing in it is kept")
 	}
 }
+
+func TestUltracodeListKeyTracksAllFields(t *testing.T) {
+	at := time.Date(2026, 1, 1, 8, 0, 0, 0, time.UTC)
+	later := at.Add(time.Nanosecond)
+	variants := map[string]proto.Session{
+		"unknown":    {},
+		"off":        {Ultracode: new(false)},
+		"on":         {Ultracode: new(true)},
+		"note":       {UltracodeNote: "需要开启工作流"},
+		"pending":    {UltracodePending: true},
+		"lost":       {UltracodeLostAt: &at},
+		"lost later": {UltracodeLostAt: &later},
+	}
+	seen := map[string]string{}
+	for name, row := range variants {
+		row.SessionID = "abcdef01-0000-4000-8000-000000000001"
+		key := listKey([]proto.Session{row})
+		if other, ok := seen[key]; ok {
+			t.Fatalf("%s and %s have the same list key", name, other)
+		}
+		seen[key] = name
+	}
+}

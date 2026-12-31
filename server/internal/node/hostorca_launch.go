@@ -35,7 +35,6 @@ func (orcaLocal) NewID() string             { return newUUID() }
 
 func (h *orcaHost) launchable(pane host.PaneRef) bool { return h.Launchable(pane) }
 
-func orcaLaunchPath(path string) string    { return orcahost.LaunchPath(path) }
 func orcaCanAutoRegister(path string) bool { return orcahost.CanAutoRegister(path, realPath) }
 
 // backendAgentCwd is the working directory to attest for a backend launch.
@@ -134,9 +133,6 @@ func (orcaLocal) AddWorktree(ctx context.Context, dir string, args ...string) (s
 func (orcaLocal) WorktreeError(ctx context.Context, key string, args ...i18n.Args) error {
 	return composerError(ctx, key, args...)
 }
-
-func findGitRoot(path string) (string, error) { return orcahost.FindGitRoot(path) }
-func isInsideOrEqual(sub, base string) bool   { return orcahost.IsInsideOrEqual(sub, base) }
 
 func branchCheckedOutAt(ctx context.Context, dir, branch string) (string, error) {
 	return managedworkspace.BranchCheckedOutAt(ctx, dir, branch, git)

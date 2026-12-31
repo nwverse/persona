@@ -118,6 +118,11 @@ var movedClusters = []struct {
 	// stems are not prefixes; the exact moved names and the claudepeer_ family are.
 	{"node", "node/agentexec/claude", []string{"claude_desktop_envs.go", "claudepeer_other.go",
 		"claudepeer_windows.go", "claudepeer_"}, nil},
+	// Claude Code's ultracode switch (#33387): what was seen of it per process, the queued switch and the command that
+	// makes it. The root keeps ultracodeport.go, which answers what the package asks of the node.
+	{"node", "node/agentexec/claude/ultracode", []string{"ultracode.go", "ultracode_history.go"},
+		[]string{"ultracodeState", "Book", "Switches", "Evidence", "NewEvidence", "Wanted", "StartsProcess", "UnsupportedCode",
+			"wantsUltracode", "ultracodeOutcome", "ultracodeVersionNote", "ultracodeCommand", "readUltracodeHistory"}},
 	// The AGY transcript file and the model-run account-stat platform files moved into node/agentexec/agy (#34235, #34336).
 	// The root keeps modelrun_agy_pool.go and agyaliases.go as wiring; W6-5 (#33387) deleted the
 	// modelrun_agy_account.go pure-alias shell and call sites bind the leaf directly (agy.X), with the node GOOS
@@ -220,8 +225,7 @@ var movedClusters = []struct {
 	// The security-gate coarse domain (W8-1d #33387) absorbs the former node/readonlyguard micro-package whole (the
 	// pre-execution read-only command classifier, plan-then mode validation and the per-command Check* family), the
 	// former node/vizguard micro-package (fail-closed visualization fragment path/symlink/extension/size checks), and
-	// the node root's pure secret-redaction engine (secgate.SecretScrubber). The root keeps the *Node-coupled secret
-	// staging, browser/computer fill wiring and thin scrub entry points. W8-2b-1 #33387 moved the inbox read-only Bash
+	// the node root's pure secret-redaction engine (secgate.SecretScrubber). W8-2b-1 #33387 moved the inbox read-only Bash
 	// four-layer classifier (L0 precheck, mvdan AST whitelist, command/subcommand allowlists, operand and recursive
 	// credential scans) into secgate behind the InboxBashHost / InboxGateVerdict port; the root keeps the thin
 	// *Node adapter that binds real path/secret predicates and maps the precomputed Lark verdict. The node root
@@ -229,6 +233,10 @@ var movedClusters = []struct {
 	// shim (a would-be secgate→larkgate import cycle) and the Codex launch wiring, and move with later W8-2b
 	// boundary work. The automatic export check locks every secgate export out of the root.
 	{"node", "node/secgate", nil, nil},
+	// How a secret reaches a command or an Agent (#33387): the hand-offs' keys, tickets, values and scrubber, the password
+	// card's commands and the 1Password CLI gate, with all their state. The root keeps secrets_rpc.go, which hands over
+	// the requests, whether the node is resident and what it knows of a launcher.
+	{"node", "node/secgate/secrets", []string{"op_gate", "secretenv", "secretrun", "secret_fill"}, nil},
 	// The ego browser program moved whole into the optional computer-use module (W8-2a #33387): browser.go and the
 	// browser_cookies/fill family now live in modules/computer-use/nodebrowser, behind the strongly typed
 	// node/computerport BrowserBridge. The root keeps browser_bridge.go (the bridge lookup plus the machine-wide
