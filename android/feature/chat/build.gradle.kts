@@ -74,7 +74,7 @@ dependencies {
 // stay untouched for local whole-suite and `--tests` runs.
 val chatShotsTestPattern = "**/*Shots*.class"
 
-fun registerChatDebugUnitTestShard(taskName: String, includeShots: Boolean) {
+fun registerChatDebugUnitTestShard(taskName: String, includeShots: Boolean) =
     tasks.register<Test>(taskName) {
         group = "verification"
         description = if (includeShots) {
@@ -82,18 +82,6 @@ fun registerChatDebugUnitTestShard(taskName: String, includeShots: Boolean) {
         } else {
             "Runs :feature:chat debug unit tests excluding $chatShotsTestPattern."
         }
-        val baseProvider = tasks.named("testDebugUnitTest", AndroidUnitTest::class.java)
-        testClassesDirs = files(baseProvider.map { it.testClassesDirs })
-        classpath = files(baseProvider.map { it.classpath })
-        inputs.files(baseProvider.map { it.testConfigInputs.resourceApk })
-            .withPropertyName("androidResourceApk")
-            .withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.files(baseProvider.map { it.testConfigInputs.mergedAssets })
-            .withPropertyName("androidMergedAssets")
-            .withPathSensitivity(PathSensitivity.RELATIVE)
-        inputs.files(baseProvider.map { it.testConfigInputs.mergedManifest })
-            .withPropertyName("androidMergedManifest")
-            .withPathSensitivity(PathSensitivity.RELATIVE)
         maxHeapSize = "1536m"
         forkEvery = 40
         systemProperty("java.awt.headless", "true")
@@ -110,8 +98,29 @@ fun registerChatDebugUnitTestShard(taskName: String, includeShots: Boolean) {
         reports.junitXml.outputLocation.set(layout.buildDirectory.dir("test-results/$taskName"))
         reports.html.outputLocation.set(layout.buildDirectory.dir("reports/tests/$taskName"))
     }
-}
 
-registerChatDebugUnitTestShard("testDebugUnitTestShots", includeShots = true)
-registerChatDebugUnitTestShard("testDebugUnitTestCore", includeShots = false)
+val chatShotsShard = registerChatDebugUnitTestShard("testDebugUnitTestShots", includeShots = true)
+val chatCoreShard = registerChatDebugUnitTestShard("testDebugUnitTestCore", includeShots = false)
+
+// Wire upstream inputs directly from `testDebugUnitTest`'s FileCollections/Providers inside `afterEvaluate` rather than
+// `baseProvider.map { ... }`, because `TaskProvider.map` implicitly adds `dependsOn(testDebugUnitTest)` and would run
+// the entire unsharded suite before every shard.
+afterEvaluate {
+    val base = tasks.named("testDebugUnitTest", AndroidUnitTest::class.java).get()
+    for (shardProvider in listOf(chatShotsShard, chatCoreShard)) {
+        shardProvider.configure {
+            testClassesDirs = base.testClassesDirs
+            classpath = base.classpath
+            inputs.files(base.testConfigInputs.resourceApk)
+                .withPropertyName("androidResourceApk")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
+            inputs.files(base.testConfigInputs.mergedAssets)
+                .withPropertyName("androidMergedAssets")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
+            inputs.files(base.testConfigInputs.mergedManifest)
+                .withPropertyName("androidMergedManifest")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
+        }
+    }
+}
 

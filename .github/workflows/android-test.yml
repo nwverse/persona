@@ -40,9 +40,11 @@ jobs:
       # Heavy self-hosted runners (9C/34Gi reserved, 30C/110Gi burst) can safely raise Gradle workers, daemon heaps,
       # intra-module test forks/recycling thresholds, explicit lint worker heap (so AGP runs lint analyses in parallel
       # instead of defaulting each worker to the 12g daemon heap), and Terminal VT native build jobs above the 16 GB local defaults.
-      ANDROID_CI_MAX_WORKERS: '16'
-      ANDROID_CI_TEST_FORKS: '12'
-      ANDROID_CI_TEST_FORK_EVERY: '120'
+      # Keep test forks at 8 (matching reserved CPU capacity without starving Robolectric main-looper timings in
+      # Compose/hub tests) and recycle Robolectric workers every 80 classes under a 2 GiB heap.
+      ANDROID_CI_MAX_WORKERS: '12'
+      ANDROID_CI_TEST_FORKS: '8'
+      ANDROID_CI_TEST_FORK_EVERY: '80'
       ANDROID_CI_TEST_MAX_HEAP: '2048m'
       ANDROID_CI_LINT_HEAP_SIZE: '4g'
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -Dfile.encoding=UTF-8'
