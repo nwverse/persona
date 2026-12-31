@@ -1,6 +1,7 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 
 	"bytes"
@@ -127,7 +128,7 @@ func (n *Node) paneFSMDeps() agy.PaneFSMDeps {
 			if n.peer == nil {
 				return nil
 			}
-			return n.peer.NotifyContext(ctx, "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(items)}, span, true))
+			return n.peer.NotifyContext(ctx, "session.items", withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(items)}, span, true))
 		},
 		AttachUses:     n.toolViews.attachWithUses,
 		AttachUsesLazy: n.toolViews.attachWithUsesLazy,

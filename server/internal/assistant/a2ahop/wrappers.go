@@ -39,6 +39,15 @@ func (s *Engine) probeUnlistedSession(ctx context.Context, machine, id string, m
 	return sessionPresence{absent: s.d.ProbeUnlistedSession(ctx, machine, id, matchPrefix).Absent}
 }
 
+// receiptRoute is where a receipt for to goes, and whether session.get hides to for good (ReceiptRouteView).
+func (s *Engine) receiptRoute(to Ref) (Ref, bool) {
+	v := s.d.ReceiptRoute(to.Machine, to.Session)
+	if v.To.Session == "" {
+		v.To = to
+	}
+	return v.To, v.Hidden
+}
+
 func (s *Engine) models() *models.Component { return s.d.Models() }
 
 func (s *Engine) store() platform.Store { return s.d.Store() }

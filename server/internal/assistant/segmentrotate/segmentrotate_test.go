@@ -789,13 +789,13 @@ func TestTrailingCompletedToolTurnsAndMediaBudgetHandoffFiltering(t *testing.T) 
 		{ID: "i4", Seq: 4, Role: "assistant", Kind: proto.KindToolResult, ToolName: "Bash", Text: "duration=14.2s h264 1920x1080"},
 		{ID: "i5", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "API Error: " + mediaErr},
 	}
-	tail, _ := TrailingCompletedToolTurns(items)
+	tail, _, _ := TrailingCompletedToolTurns(items)
 	if len(tail) != 2 || tail[0].Role != "tool_use" || !strings.Contains(tail[0].Text, "ffprobe clip1.mov") ||
 		tail[1].Role != "tool_result" || !strings.Contains(tail[1].Text, "duration=14.2s") {
 		t.Fatalf("TrailingCompletedToolTurns = %+v", tail)
 	}
 
-	summaryTurns, _ := SummaryTurns(items, 120000)
+	summaryTurns, _, _ := SummaryTurns(items, 120000)
 	if len(summaryTurns) != 3 {
 		t.Fatalf("SummaryTurns should keep user + tool_use + tool_result while dropping image & mediaresolve error, got %+v", summaryTurns)
 	}
@@ -824,8 +824,8 @@ func TestStalledContextHandoffKeepsWorkWithoutTimeoutNoise(t *testing.T) {
 		{Role: "assistant", Kind: proto.KindToolResult, Text: "Report saved"},
 		{Role: "assistant", Kind: proto.KindText, Text: timeout},
 	}
-	tail, _ := TrailingCompletedToolTurns(items)
-	summary, _ := SummaryTurns(items, 4096)
+	tail, _, _ := TrailingCompletedToolTurns(items)
+	summary, _, _ := SummaryTurns(items, 4096)
 	if !NeedsTrailingToolHandoff(proto.Session{TurnErrorCode: proto.TurnErrorContextStalled}) ||
 		len(tail) != 1 || tail[0].Text != "Report saved" || len(summary) != 2 {
 		t.Fatalf("tail = %+v, summary = %+v", tail, summary)
@@ -916,5 +916,44 @@ func TestBoundHandoffRejectsTruncatedAgyCheckpointSummary(t *testing.T) {
 	_, _, outValid, _, _ := BoundHandoff("agy", "model-x", midTruncatedWithReal, nil, false)
 	if outValid != validCore {
 		t.Fatalf("expected valid trailing summary to survive BoundHandoff, got %q, want %q", outValid, validCore)
+	}
+}
+
+func TestSegmentHandoffPartialNotesDistinguishBudgetFromMissingHistory(t *testing.T) {
+	base := prompts.SegmentHandoff{
+		Language: "en",
+		Previous: prompts.EngineHandoffTranscript{Engine: "agy", Session: "s1", Path: "/tmp/a.jsonl"},
+		Recent:   []prompts.HandoffTurn{{Role: "user", Text: "hi"}},
+	}
+	bounded := base
+	bounded.Partial = true
+	got := RenderSegment(bounded)
+	if !strings.Contains(got, "compact excerpt") || strings.Contains(got, "Some history is unavailable.") {
+		t.Fatalf("routine budget bounding must show the bounded-excerpt note, not the unavailable alarm:\n%s", got)
+	}
+
+	missing := base
+	missing.Partial = true
+	missing.HistoryMissing = true
+	got = RenderSegment(missing)
+	if !strings.Contains(got, "Some history is unavailable.") || strings.Contains(got, "compact excerpt") {
+		t.Fatalf("genuine history loss must show the unavailable alarm and suppress the bounded note:\n%s", got)
+	}
+}
+
+func TestSummaryTurnsSeparatesByteTruncationFromIncompleteStoredItems(t *testing.T) {
+	incomplete := []proto.Item{{
+		ID: "i1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "stored text",
+		Stored: &proto.StoredItem{Complete: false},
+	}}
+	turns, truncated, incompleteFlag := SummaryTurns(incomplete, 120000)
+	if len(turns) != 0 || truncated || !incompleteFlag {
+		t.Fatalf("an incomplete stored item must be dropped and flag incomplete, not byte truncation: turns=%d truncated=%v incomplete=%v", len(turns), truncated, incompleteFlag)
+	}
+
+	long := []proto.Item{{ID: "i2", Seq: 2, Role: "user", Kind: proto.KindText, Text: strings.Repeat("a", 100)}}
+	turns, truncated, incompleteFlag = SummaryTurns(long, 10)
+	if len(turns) != 0 || !truncated || incompleteFlag {
+		t.Fatalf("the byte budget cut must flag truncated only: turns=%d truncated=%v incomplete=%v", len(turns), truncated, incompleteFlag)
 	}
 }

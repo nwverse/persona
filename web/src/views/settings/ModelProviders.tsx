@@ -510,7 +510,7 @@ export function Models({ catalog, manager, onOpenIntegration }: ModelsProps = {}
   return (
     <>
       <div className="mb-8">
-        <h2 className="mb-1 px-1 text-[15px] font-semibold text-ink">{t("settings-nav.tab_providers")}</h2>
+        <h2 className="mb-1 px-1 text-body font-semibold text-ink">{t("settings-nav.tab_providers")}</h2>
         <div className="mb-4 flex items-center gap-2">
         <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-control bg-surface px-3 shadow-btn focus-within:shadow-[inset_0_0_0_1px_var(--accent)]">
           <Icon name="search" size={13} stroke={2} className="text-ink-3" />

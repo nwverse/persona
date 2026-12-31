@@ -430,6 +430,9 @@ type Cache struct {
 	total      int
 	clock      int64
 	reads      readFlights
+	images     imageCache
+	imageReads imageFlights
+	now        func() time.Time
 }
 
 // BeginRead mints the ticket a remote read must carry back to StoreRead / StaleRead.
@@ -472,6 +475,7 @@ func (c *Cache) bumpFenceLocked(key Key) {
 	f.epoch++
 	f.at = time.Now()
 	c.fences[key] = f
+	c.images.evictSessionLocked(key)
 	c.pruneFencesLocked()
 }
 
@@ -602,6 +606,7 @@ func (c *Cache) InvalidateMachine(machineID string) {
 			delete(c.fences, k)
 		}
 	}
+	c.images.evictMachineLocked(machineID)
 }
 
 // Clear forgets every conversation and invalidates every read ticket, including tickets for keys that currently have
@@ -617,6 +622,7 @@ func (c *Cache) Clear() {
 	c.fences = nil
 	c.machineGen = nil
 	c.total = 0
+	c.images.clearLocked()
 }
 
 // Len is how many conversations are cached.

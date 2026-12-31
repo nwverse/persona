@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
@@ -516,7 +517,7 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 	n.runtimeHost = &RuntimeHost{}
 	n.runtimeHost.agy().bin = program
 	params := proto.ModelRunParams{Launcher: "builtin-agy-test", Model: "model ' $[]", Effort: "high", Prompt: "exact 中文\r\n' $[]", System: "isolated system"}
-	answer, err := n.agyRuns().modelRunAgyCold(t.Context(), params, true, context.DeadlineExceeded)
+	answer, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded})
 	if err != nil || answer.Text != "agy-ok" {
 		t.Fatalf("%+v %v", answer, err)
 	}
@@ -545,7 +546,7 @@ func TestPowerShell7BuiltinAgyModelRunUsesAbsoluteExecutable(t *testing.T) {
 		t.Fatalf("isolation: %+v", got)
 	}
 	t.Setenv("PERSONA_PWSH_TEST_MODE", "agy-exit")
-	if _, err := n.agyRuns().modelRunAgyCold(t.Context(), params, true, context.DeadlineExceeded); err == nil || !strings.Contains(err.Error(), "controlled builtin failure") {
+	if _, err := n.adapters.agy.Invoke(t.Context(), agentexec.ModelInvokeRequest{Params: params, VerifiedRuntime: true, Timeout: context.DeadlineExceeded}); err == nil || !strings.Contains(err.Error(), "controlled builtin failure") {
 		t.Fatalf("nonzero native exit: %v", err)
 	}
 }

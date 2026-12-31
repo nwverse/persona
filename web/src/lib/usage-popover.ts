@@ -3,6 +3,8 @@
 import { formatDate, t as tr } from "../i18n";
 import { canAliasUsageAccount, canonicalUsageProvider, isHistoricalCodexReading, windowMinutes, type UsageAccount, type UsageAccountUse, type UsageWindow } from "./usage-windows";
 
+export { providerTitle } from "./usage-pools";
+
 const PLAN_ACRONYMS = new Set(["api", "ai", "vip", "gpt", "llm", "mcp", "sso", "cli", "ide"]);
 
 /** Normalize a subscription plan label for display (e.g. "max" -> "Max", "api" -> "API", "claude_max_20x" -> "Claude Max 20x")
@@ -127,13 +129,6 @@ export function groupByProvider(accounts: UsageAccount[], aliases?: ReadonlyMap<
     });
     return { provider, accounts: sorted, historicalReadings, sampledAt: Number.isFinite(newest) ? new Date(newest).toISOString() : "" };
   });
-}
-
-const PROVIDER_TITLES: Record<string, string> = { xai: "xAI", deepseek: "DeepSeek", kimi: "Kimi" };
-/** A provider's name for a card title: its own spelling when known, else the id with a capital. */
-export function providerTitle(provider: string): string {
-  const id = canonicalUsageProvider(provider);
-  return PROVIDER_TITLES[id] ?? id.charAt(0).toUpperCase() + id.slice(1);
 }
 
 const HOUR_MS = 3600_000;

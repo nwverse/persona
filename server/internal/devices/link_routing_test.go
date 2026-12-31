@@ -1,13 +1,18 @@
 package devices
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/linkwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func newLinkRoutingMux(t *testing.T) (*Devices, *settingsStore, http.Handler) {
@@ -84,6 +89,11 @@ func TestLinkRoutingConfigValidation(t *testing.T) {
 		{"bad default action", `{"revision":0,"default_action":"weird","rules":[]}`, "link_routing_invalid"},
 		{"bad regex", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"ask","host_pattern":"["}]}`, "link_routing_invalid"},
 		{"machine rule without target", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"open_machine"}]}`, "link_routing_invalid"},
+		{"in-app mode without target", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"open_machine","open_mode":"in_app"}]}`, "link_routing_invalid"},
+		{"in-app mode on ask", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"ask","target_machine_id":"mac","open_mode":"in_app"}]}`, "link_routing_invalid"},
+		{"open mode on open_local", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"open_local","open_mode":"browser"}]}`, "link_routing_invalid"},
+		{"unknown open mode", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"open_machine","target_machine_id":"mac","open_mode":"weird"}]}`, "link_routing_invalid"},
+		{"removed open_in_app action", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"open_in_app","target_machine_id":"mac"}]}`, "link_routing_invalid"},
 		{"session without source", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"ask","session_id":"s1"}]}`, "link_routing_invalid"},
 		{"duplicate ids", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"ask"},{"id":"r","action":"ask"}]}`, "link_routing_invalid"},
 		{"whitespace in machine id", `{"revision":0,"default_action":"open_local","rules":[{"id":"r","action":"ask","source_machine_id":"m 1"}]}`, "link_routing_invalid"},
@@ -229,4 +239,115 @@ func TestLinkRoutingUnicodeAndPOSIXClassesRejected(t *testing.T) {
 			t.Fatalf("pattern %q should be rejected", pattern)
 		}
 	}
+}
+
+func TestLinkRoutingInAppRuleAccepted(t *testing.T) {
+	_, _, h := newLinkRoutingMux(t)
+	body := `{"revision":0,"default_action":"open_local","rules":[{"id":"r_app","action":"open_machine","open_mode":"in_app","target_machine_id":"macbook","host_pattern":"^docs\\.example\\.com$","allow_private_network":true}]}`
+	rec := serveLink(t, h, "PUT", "/api/v1/link-routing/config", body, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"action":"open_machine"`) || !strings.Contains(rec.Body.String(), `"open_mode":"in_app"`) || !strings.Contains(rec.Body.String(), `"target_machine_id":"macbook"`) {
+		t.Fatalf("in-app rule: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLinkRoutingOpenModeProperty covers the closed open_mode parser and its action/target constraints, along with
+// opaque IDs and canonical persistence through the stored JSON shape.
+func TestLinkRoutingOpenModeProperty(t *testing.T) {
+	actions := []linkwire.LinkRoutingRuleKind{
+		linkwire.LinkRoutingRuleKindOpenMachine,
+		linkwire.LinkRoutingRuleKindOpenLocal,
+		linkwire.LinkRoutingRuleKindAsk,
+		"open_in_app", "", "weird",
+	}
+	openModes := []linkwire.LinkRoutingOpenMode{
+		"",
+		linkwire.LinkRoutingOpenModeBrowser,
+		linkwire.LinkRoutingOpenModeInApp,
+		"weird", "OPEN_MACHINE",
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		action := rapid.SampledFrom(actions).Draw(t, "action")
+		openMode := rapid.SampledFrom(openModes).Draw(t, "open_mode")
+		hasTarget := rapid.Bool().Draw(t, "has_target")
+		target := ""
+		if hasTarget {
+			target = rapid.SampledFrom([]string{"macbook", "m-1", "机器-2"}).Draw(t, "target")
+		}
+		id := rapid.SampledFrom([]string{"", "r1", "rule-opaque"}).Draw(t, "id")
+		browserID := rapid.SampledFrom([]string{"", "chromium-chrome", "browser:1"}).Draw(t, "browser")
+		profileID := rapid.SampledFrom([]string{"", "chromium-default", "profile/1"}).Draw(t, "profile")
+		if rapid.Bool().Draw(t, "bad_path_browser") {
+			browserID = rapid.SampledFrom([]string{"/Users/x/Chrome", `C:\Chrome`, "bad\\id"}).Draw(t, "bad_browser")
+		}
+		if rapid.Bool().Draw(t, "bad_space_id") {
+			id = rapid.SampledFrom([]string{"r 1", "r\t1", "r\x7f1"}).Draw(t, "bad_id")
+		}
+		rule := linkwire.LinkRoutingRuleInput{
+			ID:              linkwire.LinkRoutingRuleID(id),
+			Action:          action,
+			TargetMachineID: wireids.MachineID(target),
+			OpenMode:        openMode,
+			BrowserID:       linkwire.LinkRoutingBrowserID(browserID),
+			ProfileID:       linkwire.LinkRoutingProfileID(profileID),
+		}
+		in := linkwire.LinkRoutingConfigInput{
+			DefaultAction: linkwire.LinkRoutingDefaultChoiceOpenLocal,
+			Rules:         []linkwire.LinkRoutingRuleInput{rule},
+		}
+		actionValid := action.Valid()
+		openModeValid := openMode == "" || openMode.Valid()
+		browserValid := browserID == "" || (!strings.ContainsAny(browserID, `/\`) && !hasControl(browserID))
+		profileValid := profileID == "" || !strings.ContainsAny(profileID, `/\`)
+		idValid := id == "" || validateLinkRoutingRuleID(id) == nil
+		openModeOK := openMode == "" ||
+			(openMode.Valid() && action == linkwire.LinkRoutingRuleKindOpenMachine && target != "")
+		wantOK := actionValid && openModeValid && openModeOK &&
+			browserValid && profileValid && idValid &&
+			!(action == linkwire.LinkRoutingRuleKindOpenMachine && target == "")
+		cfg, err := validateLinkRoutingInput(in)
+		if !wantOK {
+			if err == nil || !errors.Is(err, errLinkRoutingInvalid) {
+				t.Fatalf("action=%q open_mode=%q target=%q id=%q browser=%q profile=%q: want invalid error, got cfg=%+v err=%v", action, openMode, target, id, browserID, profileID, cfg, err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("action=%q open_mode=%q target=%q id=%q browser=%q profile=%q: want accepted, got %v", action, openMode, target, id, browserID, profileID, err)
+		}
+		if len(cfg.Rules) != 1 {
+			t.Fatalf("canonical rules = %d, want 1", len(cfg.Rules))
+		}
+		got := cfg.Rules[0]
+		if got.Action != action || got.TargetMachineID != wireids.MachineID(target) || got.OpenMode != openMode ||
+			got.BrowserID != linkwire.LinkRoutingBrowserID(browserID) || got.ProfileID != linkwire.LinkRoutingProfileID(profileID) {
+			t.Fatalf("canonical rule mismatch: got %+v input %+v", got, rule)
+		}
+		if id != "" && got.ID != linkwire.LinkRoutingRuleID(id) {
+			t.Fatalf("explicit rule id not preserved: got %q want %q", got.ID, id)
+		}
+		if id == "" && (got.ID == "" || validateLinkRoutingRuleID(string(got.ID)) != nil) {
+			t.Fatalf("auto rule id is not canonical: %q", got.ID)
+		}
+		// Persist through the real settings write path, then reload through a fresh manager (marshaled JSON row).
+		store := &settingsStore{vals: map[string][]byte{}}
+		writer := &Devices{opts: Options{Store: store}}
+		if _, err := writer.putLinkRoutingConfig(context.Background(), in, nil); err != nil {
+			t.Fatalf("putLinkRoutingConfig: %v", err)
+		}
+		reader := &Devices{opts: Options{Store: store}}
+		stored, err := reader.linkRoutingConfig(context.Background())
+		if err != nil {
+			t.Fatalf("reload persisted config: %v", err)
+		}
+		if len(stored.Rules) != 1 || stored.Rules[0].OpenMode != openMode ||
+			stored.Rules[0].Action != action || stored.Rules[0].TargetMachineID != wireids.MachineID(target) {
+			t.Fatalf("persisted rule changed after reload: got %+v want %+v", stored.Rules, got)
+		}
+		if id != "" && stored.Rules[0].ID != linkwire.LinkRoutingRuleID(id) {
+			t.Fatalf("persisted explicit rule id changed: got %q want %q", stored.Rules[0].ID, id)
+		}
+		if id == "" && (stored.Rules[0].ID == "" || validateLinkRoutingRuleID(string(stored.Rules[0].ID)) != nil) {
+			t.Fatalf("persisted auto rule id is not canonical: %q", stored.Rules[0].ID)
+		}
+	})
 }

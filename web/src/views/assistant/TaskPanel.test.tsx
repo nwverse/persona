@@ -490,7 +490,7 @@ describe("Agent panel new-window destination", () => {
     // Copy session ID starts hidden on a wide window (#44011); the session details have it.
     expect(labels).not.toContain(t("chat-chatview.copy_session_id"));
     expect(labels.indexOf(t("chat-chatview.session_info"))).toBeGreaterThan(labels.indexOf(t("chat-chatview.mute")));
-    expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize"), t("agentmenus.developer")]);
+    expect(headings).toEqual([t("agentmenus.section_conversation"), t("agentmenus.section_organize")]);
     expect(new Set(labels).size).toBe(labels.length);
   });
 

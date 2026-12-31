@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -127,7 +128,7 @@ var paseoBridgeCommand = func(ctx context.Context, rh *RuntimeHost) (*exec.Cmd, 
 	}
 	rh.logger.Printf("paseo bridge: Node.js %s, %s: %s", js.Version(), js.From(), js.Path())
 	cmd := exec.Command(js.Path(), light.PaseoBridgeArgs(dir, rh.dialPath(), rh.mcpConfig(), home)...)
-	cmd.Env = withOpGuardEnv(js.Env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), filepath.Dir(rh.path))
+	cmd.Env = secgate.WithOpGuardEnv(js.Env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), filepath.Dir(rh.path))
 	cmd.Dir = dir
 	return cmd, nil
 }

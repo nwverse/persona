@@ -134,7 +134,7 @@ export function AgentArchives({ onToggleSidebar }: { onToggleSidebar: () => void
             list keeps its grouping and filter (stored in this browser) */}
         {/* host-protected back navigation to Agents directory */}
         <IconButton icon="chevronLeft" label={t("agents-archives.back")} onClick={() => navigate({ name: "agent-list" })} />
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink">
           {t("agents-archives.title")}
           {rows && rows.length > 0 && <span className="ml-2 text-[12px] font-normal text-ink-3 tabular-nums">{rows.length}</span>}
         </h1>

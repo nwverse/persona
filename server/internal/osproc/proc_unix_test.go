@@ -198,7 +198,7 @@ func TestInvalidPIDGuards(t *testing.T) {
 		return
 	}
 
-	// Preserve negative-pgid liveness polling (used by node/secretrun.go).
+	// Preserve negative-pgid liveness polling (used by node/secgate/secrets/run.go).
 	groupCmd := exec.Command("sleep", "30")
 	groupCmd.SysProcAttr = GroupAttr()
 	if err := groupCmd.Start(); err != nil {

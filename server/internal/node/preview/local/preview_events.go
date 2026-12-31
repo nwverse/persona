@@ -76,13 +76,36 @@ func (t *previewTab) event(method string, params json.RawMessage) bool {
 		if json.Unmarshal(params, &r) != nil {
 			return false
 		}
-		if r.ResourceType == "Document" && (r.FrameID == t.frame || r.FrameID == "") && !allowedTop(r.Request.URL) {
-			// A 204 answer leaves the page where it was (an error page would replace it); the web opens the link.
-			t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 204, "responseHeaders": []any{}})
-			t.send(map[string]any{"t": "external", "url": r.Request.URL})
-			return false
+		if r.ResourceType == "Document" && (r.FrameID == t.frame || r.FrameID == "") {
+			if t.remote {
+				if err := remoteTopError(r.Request.URL, t.allowPrivate); err != nil {
+					// Stop the navigation before any connection; the web gets the policy code and may ask the owner
+					// for explicit private-network permission.
+					t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 403, "responseHeaders": []any{}})
+					t.sendBlocked(r.Request.URL, err)
+					return false
+				}
+			} else if !allowedTop(r.Request.URL) {
+				// A 204 answer leaves the page where it was (an error page would replace it); the web opens the link.
+				t.cdp("Fetch.fulfillRequest", map[string]any{"requestId": r.RequestID, "responseCode": 204, "responseHeaders": []any{}})
+				t.send(map[string]any{"t": "external", "url": r.Request.URL})
+				return false
+			}
 		}
 		t.cdp("Fetch.continueRequest", map[string]any{"requestId": r.RequestID})
+	case "Fetch.authRequired":
+		var a struct {
+			RequestID     string `json:"requestId"`
+			AuthChallenge struct {
+				Source string `json:"source"`
+			} `json:"authChallenge"`
+		}
+		if json.Unmarshal(params, &a) != nil {
+			return false
+		}
+		if resp, ok := t.authRequiredResponse(a.RequestID, a.AuthChallenge.Source); ok {
+			t.cdp("Fetch.continueWithAuth", resp)
+		}
 	case "Page.frameNavigated":
 		var f struct {
 			Frame struct {

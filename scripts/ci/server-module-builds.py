@@ -47,7 +47,8 @@ def _shm_test_tmpdir() -> str | None:
     if free_bytes < MIN_SHM_FREE_BYTES:
         return None
     try:
-        return tempfile.mkdtemp(prefix="persona-mod-test-", dir=str(shm))
+        # Keep the TMPDIR prefix ultra-short so Go's t.TempDir() unix domain sockets stay well under Linux's 108-byte sun_path limit.
+        return tempfile.mkdtemp(prefix="pm", dir=str(shm))
     except OSError:
         return None
 

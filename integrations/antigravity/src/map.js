@@ -1336,6 +1336,133 @@ async function readCheckpointSliceAsync(target, byteStart, byteEnd, expectedStep
   }
 }
 
+async function readTranscriptTailSliceAsync(target, byteStart, byteEnd, opts = {}) {
+  const reqSignal = opts?.signal;
+  if (reqSignal?.aborted) throw abortErr(reqSignal);
+  const length = byteEnd - byteStart;
+  const maxBytes = Number.isInteger(opts?.maxBytes) && opts.maxBytes > 0 ? opts.maxBytes : HUGE_TRANSCRIPT_READ_BYTES;
+  if (!target || byteStart < 0 || length <= 0 || length > maxBytes) return null;
+  const reqPrio = normalizePriority(opts?.priority ?? "high");
+  const effPrio = Math.max(reqPrio, opts?._parentCtrl?.prio ?? 0);
+  const endHigh = effPrio >= 2 ? beginHighWork() : null;
+  const isHuge = length > HUGE_TRANSCRIPT_READ_BYTES;
+  const isSmall = !isHuge && length <= SMALL_TRANSCRIPT_BYTES;
+  const makeCtrl = () => makeWorkCtrl(effPrio, reqSignal, opts?._parentCtrl);
+  let ctrl = makeCtrl();
+  try {
+    for (;;) {
+      try {
+        return await withTranscriptReadSlot(ctrl, async () => {
+          const handle = await openAsync(target, "r");
+          try {
+            if (opts?.dev !== undefined && opts?.ino !== undefined) {
+              const st = await handle.stat();
+              if (st.dev !== opts.dev || st.ino !== opts.ino || st.size < byteEnd) return null;
+            }
+            const checkBoundary = byteStart > 0;
+            const readStart = checkBoundary ? byteStart - 1 : 0;
+            const readLen = checkBoundary ? length + 1 : length;
+            const buf = await readRangeAsync(handle, readStart, readLen, ctrl);
+            if (buf.length !== readLen) return null;
+            if (checkBoundary && buf[0] !== 10) return null;
+            const sliceBuf = checkBoundary ? buf.subarray(1) : buf;
+            const parsed = await parseTranscriptBufferAsync(sliceBuf, undefined, "", "", undefined, undefined, ctrl);
+            if (parsed.branch || parsed.committedTail || parsed.committedRestored || parsed.out.length === 0) {
+              return null;
+            }
+            if (Number.isInteger(opts?.minStepIndex) &&
+                typeof parsed.out[0]?.step_index === "number" &&
+                parsed.out[0].step_index < opts.minStepIndex) {
+              return null;
+            }
+            return parsed.out;
+          } finally {
+            await handle.close();
+          }
+        }, isHuge, isSmall);
+      } catch (err) {
+        if (!isPreemptedError(err)) throw err;
+        if (reqSignal?.aborted) throw abortErr(reqSignal);
+        ctrl.cleanup?.();
+        ctrl = makeCtrl();
+      }
+    }
+  } catch (err) {
+    if (err?.code === "cancelled" || reqSignal?.aborted) throw err;
+    return null;
+  } finally {
+    ctrl.cleanup?.();
+    endHigh?.();
+  }
+}
+
+function collectStepMedia(step, index, stepOffset, media) {
+  if (!step) return;
+  const type = step.type;
+  if ((type !== "USER_INPUT" && type !== "GENERIC") || !Array.isArray(step.media) || step.media.length === 0) {
+    return;
+  }
+  if (type === "USER_INPUT") {
+    if (step.source && step.source !== "USER_EXPLICIT") return;
+    const text = cleanUserText(step.content);
+    if (isCompactCommand(text)) return;
+    const k = typeof step.step_index === "number" ? step.step_index : stepOffset + index;
+    const seq = k + 1;
+    const identity = step[STEP_IDENTITY] ?? stepIdentity(step);
+    const line = identity ? (identity.includes("@") ? identity : `${seq}@${identity}`) : String(seq);
+    const attached = attachedImagePaths(text);
+    for (const [idx, ref] of step.media.entries()) {
+      if (!isImageReference(ref)) continue;
+      const local = ref.uri && localMediaPath(ref.uri);
+      if (local && attached.has(local)) continue;
+      media.set(`${line}#media${idx}`, ref);
+    }
+    return;
+  }
+  const k = typeof step.step_index === "number" ? step.step_index : stepOffset + index;
+  const seq = k + 1;
+  const identity = step[STEP_IDENTITY] ?? stepIdentity(step);
+  const line = identity ? (identity.includes("@") ? identity : `${seq}@${identity}`) : String(seq);
+  for (const [idx, ref] of step.media.entries()) {
+    if (!isImageReference(ref)) continue;
+    media.set(`${line}#media${idx}`, ref);
+  }
+}
+
+function indexMediaSteps(steps, opts = {}) {
+  const media = new Map();
+  if (!Array.isArray(steps) || steps.length === 0) return media;
+  const stepOffset = Number.isInteger(opts.stepOffset) ? opts.stepOffset : 0;
+  for (let i = 0; i < steps.length; i++) {
+    collectStepMedia(steps[i], i, stepOffset, media);
+  }
+  return media;
+}
+
+async function indexMediaStepsAsync(steps, opts = {}) {
+  const prio = normalizePriority(opts.priority ?? "normal");
+  const ctrl = opts._ctrl || { prio, signal: opts.signal, wake: null, onPromote: null };
+  if (ctrl.signal?.aborted) throw abortErr(ctrl.signal);
+  const media = new Map();
+  if (!Array.isArray(steps) || steps.length === 0) return media;
+  const endHigh = prio >= 2 ? beginHighWork() : null;
+  const stepOffset = Number.isInteger(opts.stepOffset) ? opts.stepOffset : 0;
+  try {
+    let t0 = Date.now();
+    for (let i = 0; i < steps.length; i++) {
+      collectStepMedia(steps[i], i, stepOffset, media);
+      if (((i + 1) & 63) === 0 &&
+          (ctrl.signal?.aborted || Date.now() - t0 >= YIELD_SLICE_MS || (ctrl.prio === 0 && activeHighWork > 0))) {
+        await yieldCooperative(ctrl);
+        t0 = Date.now();
+      }
+    }
+    return media;
+  } finally {
+    endHigh?.();
+  }
+}
+
 function awaitFlightWithSignal(flight, signal) {
   if (!signal) {
     flight.waiters++;
@@ -1475,7 +1602,17 @@ async function readTranscriptAsync(brainDir, full = false, opts = {}) {
 
 const NATIVE_WORKING_STATUSES=new Set(["CASCADE_RUN_STATUS_RUNNING","CASCADE_RUN_STATUS_CANCELING","CASCADE_RUN_STATUS_BUSY"]);function nativeWorking(summary){return!summary?.killed&&(NATIVE_WORKING_STATUSES.has(summary?.status)||!!summary?.not_fully_idle)}function isCompactCommand(text){return/^\/compact(?:\s|$)/i.test(String(text||"").trim())}function transcriptStateEvidence(steps){const l=steps.findLastIndex(s=>["USER_INPUT","PLANNER_RESPONSE","GENERIC","ERROR_MESSAGE"].includes(s?.type)&&!(s.type==="USER_INPUT"&&isCompactCommand(cleanUserText(s.content)))),last=l>=0?steps[l]:void 0;let turnStart=0;for(let i=l;i>=0;i--){const s=steps[i];if(s?.type==="PERSONA_AUTONOMOUS_WAKE"||s?.[OBSERVED_WAKE]){turnStart=i;break}if(s?.type==="USER_INPUT"&&!isCompactCommand(cleanUserText(s.content))&&!s.steered&&(!s.source||s.source==="USER_EXPLICIT")){turnStart=i;break}}const sf=createSilentFinishTracker();let f=!1,lastFailed=!1;for(let i=turnStart;i<=l;i++){const s=steps[i];if(!s)continue;const idx=typeof s.native_step_index=="number"&&s.native_step_index>=0?s.native_step_index:typeof s.step_index=="number"&&s.step_index>=0?s.step_index:-1;sf.observeStep(s,idx);if(s.type==="USER_INPUT"&&!isCompactCommand(cleanUserText(s.content))){if(s.prompt_notice?.error&&!sf.suppress("error",s.prompt_notice.error.turn_error))f=!0;continue}if(s.type==="ERROR_MESSAGE"){if(!sf.suppress(isInterruptedErrorStep(s)?"interrupted":"error",s.error||s.content||"")){f=!0;if(i===l)lastFailed=!0}continue}if(isPlannerErrorStep(s)){const pf=plannerFailure(s);if(!pf||!sf.suppress(pf.kind,pf.text)){f=!0;if(i===l)lastFailed=!0}continue}if(i===l&&isFailedAgyStatus(s.status)&&!sf.suppress("cancelled",""))lastFailed=!0}return{empty:steps.length===0,last:last&&{index:last.step_index,type:last.type,failed:f||lastFailed,completed:completedReply(last)}}}function transcriptStateFromEvidence({last,empty},summary,opts){
   const status = normalizeSummaryStatus(summary?.status);
-  if(summary?.killed)return{status:"idle"};if(nativeWorking(summary))return{status:"working"};const q=opts?.quietUnspecified===!0&&!!summary&&(summary.status==null||summary.status===""||summary.status==="CASCADE_RUN_STATUS_UNSPECIFIED");if(!last)return empty&&(status==="CASCADE_RUN_STATUS_IDLE"||q)&&summary.step_count===0?{status:"idle"}:{status:"unknown",reason:"no_relevant_step"};if(last.failed)return{status:"idle"};if(!summary)return{status:"unknown",reason:"no_summary"};if(status!=="CASCADE_RUN_STATUS_IDLE"&&!q)return{status:"unknown",reason:"summary_not_idle"};if(!Number.isInteger(last.index))return{status:"unknown",reason:"no_step_index"};if(!(summary.step_count>last.index))return{status:"unknown",reason:"summary_behind"};return{status:last.completed?"done":"idle"}}function transcriptState(steps,summary,opts){return transcriptStateFromEvidence(transcriptStateEvidence(steps),summary,opts)}
+  if(summary?.killed)return{status:"idle"};if(nativeWorking(summary))return{status:"working"};const q=opts?.quietUnspecified===!0&&!!summary&&(summary.status==null||summary.status===""||summary.status==="CASCADE_RUN_STATUS_UNSPECIFIED");if(!last)return empty&&(status==="CASCADE_RUN_STATUS_IDLE"||q)&&summary.step_count===0?{status:"idle"}:{status:"unknown",reason:"no_relevant_step"};if(last.failed)return{status:"idle"};if(!summary)return{status:"unknown",reason:"no_summary"};if(status!=="CASCADE_RUN_STATUS_IDLE"&&!q)return laggingSummaryState(last,opts,"summary_not_idle",summary.status==null||summary.status===""||summary.status==="CASCADE_RUN_STATUS_UNSPECIFIED");if(!Number.isInteger(last.index))return{status:"unknown",reason:"no_step_index"};if(!(summary.step_count>last.index))return laggingSummaryState(last,opts,"summary_behind",!0);return{status:last.completed?"done":"idle"}}
+// While agy's summary lags a conversation an agy CLI opened, or has no run state, the transcript tells (#13451): working
+// while another process writes it, done once its last step is a complete reply and the CLI closed it or nobody wrote it
+// for a minute. Anything else stays unknown, so an open tool call or new input never reads idle (#12003). opts.cli gives
+// the CLI's part (cli-presence.ts cliPresence), undefined for a conversation no CLI opened; it is asked only here.
+function laggingSummaryState(last, opts, reason, eligible) {
+  const cli = eligible && typeof opts?.cli === "function" ? opts.cli() : undefined;
+  if (cli?.writing) return { status: "working" };
+  if (cli?.settled && last.completed) return { status: "done" };
+  return { status: "unknown", reason };
+}function transcriptState(steps,summary,opts){return transcriptStateFromEvidence(transcriptStateEvidence(steps),summary,opts)}
 function workspacePathOf(summary,fallbackCwd="",skip=null){if(Array.isArray(summary?.WorkspaceURIs)&&summary.WorkspaceURIs.length>0)for(const raw of summary.WorkspaceURIs){if(typeof raw!="string")continue;const u=raw.trim();if(!u||u.includes("\0"))continue;let p=u;if(/^file:\/\//i.test(u))try{const parsed=new URL(u);if(parsed.hostname&&parsed.hostname.toLowerCase()!=="localhost"||parsed.pathname.startsWith("//")||(p=decodeURIComponent(parsed.pathname),p.startsWith("//")||p.includes("\0")))continue;/^\/[A-Za-z]:\//.test(p)&&(p=p.slice(1))}catch{continue}if(p&&!p.includes("\0")&&!(skip&&skip(p)))return p}return fallbackCwd}
 export function conflictsWithNativeMode(result, target) {
   const conflicts = mode => mode != null && mode !== target;
@@ -1860,7 +1997,7 @@ function cleanUserText(raw, opts) {
   }
   return body.trim();
 }
-export{HUGE_TRANSCRIPT_READ_BYTES,cancelledAfterToolsTurnError,isCompletedGenericResult,isPlannerErrorStep,parseTranscriptBuffer,plannerHasMoreCalls,resolveProjectedHistory,SAMPLED_VERIFY_MIN_BYTES,isUpdateStepsTool,hasExternalOutput,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,PREFIX,RUNTIME,abortErr,agyModeToPersona,applyHandoffIdentities,beginHighWork,captureTranscriptCursor,canonicalizeManagedBrainPath,cleanAssistantText,cleanGenericOutput,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,clearPagingBrain,completedReply,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isSilentFinishTailNoise,itemWeight,itemsStateCacheStats,lookupCachedItem,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,mapToolCall,mapToolInput,mapToolName,markImmutableSteps,modelWork,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,saveCheckpointIndex,setSampledVerifyMinBytes,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,toAgyId,toPersonaId,touchTranscriptRevision,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,verifiedTranscriptVersion,workspacePathOf};
+export{HUGE_TRANSCRIPT_READ_BYTES,cancelledAfterToolsTurnError,indexMediaSteps,indexMediaStepsAsync,isCompletedGenericResult,isPlannerErrorStep,parseTranscriptBuffer,plannerHasMoreCalls,resolveProjectedHistory,SAMPLED_VERIFY_MIN_BYTES,isUpdateStepsTool,hasExternalOutput,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,PREFIX,RUNTIME,abortErr,agyModeToPersona,applyHandoffIdentities,beginHighWork,captureTranscriptCursor,canonicalizeManagedBrainPath,cleanAssistantText,cleanGenericOutput,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,clearPagingBrain,completedReply,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isSilentFinishTailNoise,itemWeight,itemsStateCacheStats,lookupCachedItem,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,mapToolCall,mapToolInput,mapToolName,markImmutableSteps,modelWork,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,readTranscriptTailSliceAsync,releaseColdTranscriptCaches,rememberObservedWake,saveCheckpointIndex,setSampledVerifyMinBytes,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,toAgyId,toPersonaId,touchTranscriptRevision,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,verifiedTranscriptVersion,workspacePathOf};
 
 const streamTimeout=s=>s?.type==="ERROR_MESSAGE"&&/\bstream idle timeout \(10m0s\)/i.test(s.error||s.content);export const stalledContextError={turn_error_kind:"user",turn_error_code:"context_stalled"};export function repeatedStreamTimeout(steps,after=-1,i=steps.length-1){const l=steps[i],x=l?.step_index??i;if(x<=after||!streamTimeout(l))return!1;for(;--i>=0;){const s=steps[i];if(s.type==="ERROR_MESSAGE")return streamTimeout(s)&&(s.step_index??i)<x;if(completedReply(s)||s.type==="CHECKPOINT")break}return!1}
 

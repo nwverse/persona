@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/artifacts/rules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	devicerelay "github.com/nwverse/persona/server/internal/hub/device/relay"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
@@ -162,8 +163,8 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	})
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
-	push.RegisterRoutes(api, h.pushDeviceDeps())
-	push.RegisterWebPushRoutes(api, h.webPushDeps())
+	push.RegisterRoutes(api, h.push.DeviceRoutes())
+	push.RegisterWebPushRoutes(api, h.push.WebRoutes(webPushCredential))
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingLegacyRoutes)
 	push.RegisterGradingRoutes(api, h.pushGradingDeps())
@@ -178,13 +179,16 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 			return h.withMachine(func(w http.ResponseWriter, r *http.Request, m *Machine) {
 				fn(w, r, httpauth.MachineAdapter(m.call, m.announces))
 			})
-		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, func(r *http.Request, mid, action string, raw []byte) {
-			h.machineAudit(r.Context(), mid, action, trustActor(principalOf(r.Context())), raw)
-		}, callErr))
+		}, func(r *http.Request) bool { return userDeviceWrite(principalOf(r.Context())) }, func(r *http.Request, mid string) string { return principalOf(r.Context()).ID + "|" + mid }, h.auditRequest, callErr))
 	})
 	previeworigin.RegisterRoutes(api, h.previewDeps())
 	register(h.managerRoutes, h.linkRoutes, h.publicRoutes, h.androidAppRoutes, h.peerRoutes, h.runtimeCLIRoutes)
 	register(h.componentRoutes)
+}
+
+// auditRequest records a security-sensitive machine action as the actor behind the request's credential.
+func (h *Hub) auditRequest(r *http.Request, id, action string, raw []byte) {
+	h.machineAudit(r.Context(), id, action, trustActor(principalOf(r.Context())), raw)
 }
 
 func (h *Hub) outerLayers(routes http.Handler) http.Handler {
@@ -950,20 +954,20 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	query := r.URL.Query()
-	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
-	var preview int
-	if query.Has("preview") {
-		preview = atoi(query.Get("preview"))
-		if preview <= 0 || preview > proto.ThumbMax {
-			writeErr(w, http.StatusBadRequest, errors.New("invalid image preview size"))
-			return
-		}
-		params["preview"] = preview
+	sid, iid := r.PathValue("sid"), r.PathValue("iid")
+	params, preview, err := sessioncache.SessionImageParams(sid, iid, query)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	var img proto.Image
-	if err := m.call(ctx, "session.image", params, &img); err != nil {
+	key, session := m.cacheSession(sid)
+	img, err := h.sessionCache.ReadImage(ctx, key, session, iid, preview, func(callCtx context.Context) (proto.Image, error) {
+		var got proto.Image
+		return got, m.call(callCtx, "session.image", params, &got)
+	})
+	if err != nil {
 		callErr(w, r, err)
 		return
 	}
@@ -1809,7 +1813,7 @@ type client struct {
 	phoneID        string
 	phoneToolNames map[string]bool
 	phonePhysical  bool
-	relayChannels  map[string]*deviceRelayChannel
+	relay          *devicerelay.Connection
 	activeAt       time.Time
 	sim            bool // a simulator registered as phone: only used when no real iPhone is connected
 	// runtimeCLI: the phone's DEBUG app offers its runtime CLI (runtime_cli.go); never one of the phone's tools.
@@ -1818,7 +1822,6 @@ type client struct {
 	desktop bool
 	// device, role and kind: whose credential opened the connection (devicetokens.go); device is empty for the pairing token.
 	device, role, kind string
-	devicePrefs        devicePrefSocket
 	scopes             []string
 	expiresAt          time.Time
 	uiConnection       string // hub-owned identity for targeted extension page transport
@@ -2411,7 +2414,6 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		urlFeatures: urlFeatures(r), acceptLang: i18n.FromRequest(r), meta: requestClientOf(r.Context()).socketMeta(ctx.Done())}
 	c.extSocket = extsocket.New(who.Manager, c.scopes, who.Role == roleExtension && h.spacesHidden(r), h.machineOwner,
 		h.extensionSessionSpace, c.socketSubscribed, h.toldTo(r).Socket())
-	c.devicePrefs.target.Name = clip(who.Name, 80)
 	appCtx := ctx
 	if c.role == roleReadOnly {
 		// A 4001 handshake owns the transport until its close frame goes out.
@@ -2452,7 +2454,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	putEntry(&h.wsConnections, c, struct{}{})
 	h.mu.Unlock()
-	var session *deviceSessionConnection
+	var session *httpauth.DeviceSession
 	var writerDone chan struct{}
 	defer func() {
 		cancel()
@@ -2461,7 +2463,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 			<-writerDone
 		}
 		c.rotateSocketTraffic(time.Now(), true)
-		session.disconnected(err)
+		h.deviceSessionDisconnected(session, c, err)
 		h.dropClient(c)
 		c.mu.Lock()
 		subs := c.subs
@@ -2487,11 +2489,11 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Track registration too: shutdown must not miss a newly hijacked connection.
-	session = h.deviceSessionConnected(r.WithContext(ctx), c)
+	session = h.deviceSessionConnected(r.WithContext(ctx))
 	if session != nil {
 		// Normal client cancellation is not a hub shutdown.
-		session.ctx = r.Context()
-		c.deviceSessionID = session.id
+		session.SetContext(r.Context())
+		c.deviceSessionID = session.ID()
 	}
 	if !h.registerAndReplay(r, c, h.helloFor(who)) {
 		if c.role == roleReadOnly {
@@ -2507,8 +2509,8 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer close(writerDone)
 		defer c.cancel()
-		session.writerStopped(c.writeWS(ctx, conn, func(hb heartbeatConfig) {
-			session.heartbeat(hb)
+		session.WriterStopped(c.writeWS(ctx, conn, func(hb heartbeatConfig) {
+			session.Heartbeat(h.deviceSessionWriter(), hb.Interval)
 			if err := setHeartbeatKeepAlive(upgrade.conn, hb); err != nil {
 				h.logf("websocket keepalive: %v", err)
 			}
@@ -2627,12 +2629,13 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	}
 	h.mu.Lock()
 	c.activeAt = time.Now()
+	h.syncDeviceRelayPresence(c)
 	h.mu.Unlock()
 	switch msg.Type {
 	case string(devicewire.DevicePrefFrameDevicePrefReady):
-		c.readyDevicePrefs(data)
+		h.readyDevicePrefs(c, data)
 	case string(devicewire.DevicePrefFrameDevicePrefReceipt):
-		c.receiveDevicePref(data)
+		c.relay.Receipt(data)
 	case "extension_ui_stream":
 		h.forwardUIStream(ctx, c, data)
 	case string(extwire.ExtTerminalActionOpen), string(extwire.ExtTerminalActionSubscribe), string(extwire.ExtTerminalActionInput), string(extwire.ExtTerminalActionResize), string(extwire.ExtTerminalActionClose):
@@ -2749,6 +2752,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			h.mu.Lock()
 			wasPhone := c.phone
 			c.runtimeCLI, c.sim, c.name, c.since = true, simulator, msg.DeviceName, time.Now()
+			h.syncDeviceRelayPresence(c)
 			c.phone, c.phonePhysical, c.phoneToolNames = false, false, nil
 			h.ext.phoneReady.Drop(c, c.device, c.since)
 			h.mu.Unlock()
@@ -2762,6 +2766,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.mu.Lock()
 		c.phone, c.sim, c.name, c.since, c.pushDevice = true, simulator, msg.DeviceName, time.Now(), msg.DeviceID
 		c.runtimeCLI, c.phoneID = cli, deviceID
+		h.syncDeviceRelayPresence(c)
 		c.phonePhysical = msg.Simulator != nil && !simulator && userDeviceWrite(principalOf(ctx))
 		c.phoneToolNames = map[string]bool{}
 		for _, tool := range tools {
@@ -2805,9 +2810,9 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 	case "device_relay_register":
 		h.onDeviceRelayRegister(c, data)
 	case "device_relay_unregister":
-		h.onDeviceRelayUnregister(c, data)
+		h.deviceRelay.Unregister(c.relay, data)
 	case "device_relay_result":
-		h.onDeviceRelayResult(c, data)
+		h.deviceRelay.Result(c.relay, data)
 	}
 }
 

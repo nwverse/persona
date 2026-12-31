@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
@@ -300,17 +301,20 @@ func (s *Service) prepareAgentTask(ctx context.Context, conversation string, m D
 		supervisor, source = conversation, "plan"
 	}
 	tabName, _ := tab.(string)
-	title, retitle := s.taskTitle(ctx, "", prompt)
+	// The auto-start guardrail wrapper is an instruction to the Agent, not the task: title, notes and brief goal
+	// come from the task instruction itself.
+	taskPrompt := inboxautoagent.StripPromptGuardrail(prompt)
+	title, retitle := s.taskTitle(ctx, "", taskPrompt)
 	if title == "" {
 		title, retitle = tabName, false
 	}
-	todo, err := s.newTodo(ctx, title, prompt, conversation, "", s.quietTask(ctx, conversation))
+	todo, err := s.newTodo(ctx, title, taskPrompt, conversation, "", s.quietTask(ctx, conversation))
 	if err != nil {
 		s.logf("agent_start on %s: todo: %v", m.ID, err)
 		return Todo{}, "", false
 	}
 	if retitle {
-		s.nameTodoLater(ctx, todo.ID, title, prompt)
+		s.nameTodoLater(ctx, todo.ID, title, taskPrompt)
 	}
 	if supervisor != "" {
 		if err := s.superviseTodo(ctx, todo.ID, supervisor, nil, 0, source); err != nil {

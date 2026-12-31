@@ -800,6 +800,7 @@ func New(o Options) *Service {
 		s.logf = func(string, ...any) {}
 	}
 	s.tasks.trust = settings.NewTrustWriter(func() settings.TrustStore { return s.store() }, s.logf)
+	s.tasks.starts.OnInFlightChange(s.todos.workCache.Invalidate)
 	s.todos.markers = wakemarks.New(func() wakemarks.Store { return s.store() }, s.logf)
 	s.wireTokenSync(func(run func()) { go run() })
 	s.dbridge = decisionbridge.New(

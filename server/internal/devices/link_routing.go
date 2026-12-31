@@ -283,10 +283,16 @@ func validateLinkRoutingInput(in linkwire.LinkRoutingConfigInput, explicitPorts 
 		if err := validateOpaqueBrowserID("profile_id", string(r.ProfileID)); err != nil {
 			return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d %v", errLinkRoutingInvalid, i, err)
 		}
-		if r.Action == linkwire.LinkRoutingRuleKindOpenMachine {
-			if r.TargetMachineID == "" {
-				return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d open_machine requires target_machine_id", errLinkRoutingInvalid, i)
+		if r.OpenMode != "" {
+			if !r.OpenMode.Valid() {
+				return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d open_mode is invalid", errLinkRoutingInvalid, i)
 			}
+			if r.Action != linkwire.LinkRoutingRuleKindOpenMachine || r.TargetMachineID == "" {
+				return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d open_mode requires action open_machine and target_machine_id", errLinkRoutingInvalid, i)
+			}
+		}
+		if r.Action == linkwire.LinkRoutingRuleKindOpenMachine && r.TargetMachineID == "" {
+			return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d %s requires target_machine_id", errLinkRoutingInvalid, i, r.Action)
 		}
 		if err := validateRoutingScopeID("target_machine_id", string(r.TargetMachineID)); err != nil {
 			return linkwire.LinkRoutingConfig{}, fmt.Errorf("%w: rule %d %v", errLinkRoutingInvalid, i, err)
@@ -310,6 +316,7 @@ func validateLinkRoutingInput(in linkwire.LinkRoutingConfigInput, explicitPorts 
 			Port:                r.Port,
 			Action:              r.Action,
 			TargetMachineID:     r.TargetMachineID,
+			OpenMode:            r.OpenMode,
 			BrowserID:           r.BrowserID,
 			ProfileID:           r.ProfileID,
 			AllowPrivateNetwork: r.AllowPrivateNetwork,

@@ -266,6 +266,27 @@ func (c *Component) RootMachine(root *db.LogicalConversation, machine, session s
 	return conversationhistory.RootMachine(c.PhysicalDevices(), root, machine, session)
 }
 
+// ReceiptRoute says where a delivery addressed to machine's physical session goes when session.get may hide it while
+// its node still lists it (A2A receipts, #29537). A private segment of a live conversation answers under the
+// conversation's public root, which session.get lists and logical sends accept. A segment of a deleted conversation,
+// or of one with no active segment, is hidden for good. Anything else, an unreadable index included, is the session
+// itself and not hidden.
+func (c *Component) ReceiptRoute(machine, session string) (rootMachine, rootSession string, hidden bool) {
+	_, index, err := c.ReadLogicalIndex(false)
+	if err != nil {
+		return machine, session, false
+	}
+	conv, err := c.w.PhysicalLogicalIndex(index, machine, session)
+	if err != nil || conv == nil {
+		return machine, session, false
+	}
+	_, live := conv.Active()
+	if live = live && !conv.Deleted; !live || c.RootMachine(conv, machine, session) == conv.MachineID && conv.SessionID == session {
+		return machine, session, !live
+	}
+	return conv.MachineID, conv.SessionID, false
+}
+
 // ReadRootMachine returns the registered id if unambiguous, or the requested id otherwise.
 // Callers that need to know whether the index was readable also get the read error.
 func (s *Component) ReadRootMachine(machine, session string) (string, error) {

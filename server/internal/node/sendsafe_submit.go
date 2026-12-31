@@ -93,11 +93,11 @@ func (c claudeSend) deliver(ctx context.Context, pane string) error {
 		}
 	}
 	// A queued ultracode switch goes in before this message while Claude rests; at work, the message joins Claude's
-	// own queue and the switch waits for the turn to end (ultracode.go). Whatever becomes of the switch (its
+	// own queue and the switch waits for the turn to end (agentexec/claude/ultracode). Whatever becomes of the switch (its
 	// ultracode_note says), the message is sent: only a command that may still sit in the input box is not typed
 	// over.
-	if typed, err := n.applyUltracode(ctx, id, pane); typed && err != nil {
-		if err := n.ultracodeBoxClear(ctx, pane); err != nil {
+	if typed, err := n.ultraSwitches().Apply(ctx, id, pane); typed && err != nil {
+		if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
 			return err
 		}
 	}

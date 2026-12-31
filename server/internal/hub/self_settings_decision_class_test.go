@@ -10,7 +10,6 @@ import (
 
 func TestHubPersonaSettingsStampsDecisionClass(t *testing.T) {
 	h := newTestHub(t)
-	h.push.store = newGradingStore()
 	var seen []proto.Interaction
 	h.askVia = func(_ context.Context, ix proto.Interaction) (proto.Resolution, error) {
 		seen = append(seen, ix)

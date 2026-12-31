@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
@@ -19,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -47,7 +47,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		return nil
 	}
 	cfg := s.inboxConfig(ctx)
-	recon := s.entityReconContext(ctx)
+	recon := s.inbox.sources.EntityReconContext(ctx)
 	b.sources.Extends(cfg.Extensions)
 	b.sources.Read(r)
 	b.larkAccount.Store(int64(cfg.LarkAccount))
@@ -55,7 +55,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	var changed []ledger.Ref
 	// Mail (the hub's own), then the connectors in the order the hub has them.
 	if r.Mail != nil {
-		changed = append(changed, s.collectMail(ctx, r.Mail)...)
+		changed = append(changed, b.sources.CollectMail(ctx, r.Mail)...)
 	}
 	for _, src := range r.Sources {
 		if src.ReadError != "" && len(src.Things) == 0 {
@@ -69,7 +69,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 	readsChanged := !r.Replay && b.sources.RecordReads(r)
 	now := time.Now()
 	changed = b.sources.Gather(r, changed, now)
-	s.prepareExternalInbox(ctx, changed)
+	b.sources.PrepareExternalInbox(ctx, changed)
 	round := b.sources.Finish(changed, recon, now)
 	changed = round.Changed()
 	failed := b.SaveRound(ctx, changed, round.Silent(), round.Writes(), r.Replay)
@@ -205,42 +205,44 @@ func (s *Service) handleRecoveredInbox(ctx context.Context, moves []inboxMove) {
 
 // ---- the connectors' ----
 
-func isActiveAutonomousOwnerTask(t Todo) bool {
-	if !taskOpen(t) || t.WaitingKind != "" || t.StartError != "" {
-		return false
-	}
-	if t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser {
-		return false
-	}
-	if t.Phase == assistantwire.TaskPhaseReviewing {
-		return false
-	}
-	return t.Audience == "autonomous" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() })
+func hasOpenActionCIItem(things []connector.InboxThing) bool {
+	return slices.ContainsFunc(things, isOpenActionCIItem)
 }
 
-// demoteOwnedPRCIItems moves non-billing PR ci_failed items to FYI when an open
-// autonomous task already owns the matching PR and is not waiting on the owner.
+func isOpenActionCIItem(t connector.InboxThing) bool {
+	return t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read
+}
+
+func taskReceivesPRCI(t Todo, prURL string, forward, direct bool) bool {
+	if !taskOpen(t) || t.StartError != "" || t.Phase == assistantwire.TaskPhaseReviewing {
+		return false
+	}
+	if needsUserWakeEligible(t) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitUser) {
+		return false
+	}
+	parked := t.WaitingKind == string(assistantwire.WaitExternal) || (t.WaitState != nil && t.WaitState.WaitingOn == assistantwire.WaitExternal)
+	if t.WaitingKind != "" && !parked {
+		return false
+	}
+	return t.CIGoesToAgent(prURL, forward, parked, direct)
+}
+
+// demoteOwnedPRCIItems moves PR ci_failed items to FYI when an active task
+// already owns the matching PR with a proven CI handoff and is not waiting on the owner.
 func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things []connector.InboxThing) {
-	if s.store() == nil {
-		return
-	}
-	hasCandidate := false
-	for _, t := range things {
-		if t.Kind == "ci_failed" && t.Tier == connector.TierAction && t.Done == "" && !t.Read && !strings.HasPrefix(t.Thread, "ci-billing:") {
-			hasCandidate = true
-			break
-		}
-	}
-	if !hasCandidate || s.ensureTodosLoaded(ctx) != nil {
+	if s.store() == nil || !hasOpenActionCIItem(things) || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
 	idx := s.forwardIndex(ctx)
 	if idx == nil {
 		return
 	}
+	forward := s.inboxTodoForwardOn(ctx)
+	direct := s.prEventsRouteToAgentOn(ctx)
+	links := s.inboxLinks()
 	for i := range things {
 		t := &things[i]
-		if t.Kind != "ci_failed" || t.Tier != connector.TierAction || t.Done != "" || t.Read || strings.HasPrefix(t.Thread, "ci-billing:") {
+		if !isOpenActionCIItem(*t) {
 			continue
 		}
 		probe := record.InboxItem{
@@ -253,8 +255,15 @@ func (s *Service) demoteOwnedPRCIItems(ctx context.Context, srcID string, things
 			UpdatedAt: t.At,
 			Connector: &assistantwire.InboxConnector{Thread: t.Thread, URL: t.URL, OpenURL: t.OpenURL, Tags: t.Tags},
 		}
-		matches := idx.forwardMatches(s.inboxLinks().Subject(&probe))
-		if slices.ContainsFunc(matches, func(m todoForwardMatch) bool { return isActiveAutonomousOwnerTask(m.todo) }) {
+		prs, ok := inboxlink.PRs(&probe)
+		if !ok || len(prs) != 1 {
+			continue
+		}
+		prURL := prs[0]
+		matches := idx.forwardMatches(links.Subject(&probe))
+		if slices.ContainsFunc(matches, func(m todoForwardMatch) bool {
+			return taskReceivesPRCI(m.todo, prURL, forward, direct)
+		}) {
 			t.Tier = connector.TierFYI
 			t.Why = "该 PR 正由自主任务处理，CI 失败由任务跟进"
 		}
@@ -275,7 +284,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	// Follow-ups waiting for a reply in one of these chats look at it now (schedule_wake_on.go); the things go on as they are.
 	s.schedule().NoteWakeOnThings(src)
 	// State reports update their existing events; batches of new messages go to the model, not the list.
-	things, changed := s.applyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
+	things, changed := b.sources.ApplyGroupStates(ctx, src, s.prepareOwnerPromises(ctx, src))
 	things = s.relateBatches(ctx, src, things)
 	var own []connector.InboxThing // a migrated connector's things that keep the inbox's own item shape
 	if src.Migrated {
@@ -296,7 +305,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	s.demoteOwnedPRCIItems(ctx, src.ID, things)
 	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
-		changed = append(changed, s.settleConnector(ctx, src.ID)...)
+		changed = append(changed, b.sources.SettleConnector(ctx, src.ID)...)
 	}
 	return changed
 }
@@ -437,7 +446,7 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, source, identity, b
 
 func (s *Service) saveSyntheticInbox(ctx context.Context, from string, thing connector.InboxThing) error {
 	s.inbox.SyncRuleVisibility(ctx)
-	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.prepareExternalInbox)
+	saved, err := s.inbox.sources.SaveSynthetic(ctx, from, thing, s.externalInboxDB() != nil, s.inbox.sources.PrepareExternalInbox)
 	if err != nil {
 		return err
 	}

@@ -53,7 +53,7 @@ func connect(t *testing.T, hosts *host.Registry, site Site, hide *scrub.SecretSc
 	h2nR, h2nW := io.Pipe()
 	peer, hub := rpc.New("n", n2hW), rpc.New("h", h2nW)
 	hub.OnEvent = onEvent
-	m := NewManager(&Views{}, NewLink(peer, hosts, hide), site)
+	m := NewManager(&Views{}, NewLink(peer, hosts, hide.ReadOnly()), site)
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = peer.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { m.CloseAll(); cancel(); _ = n2hW.Close(); _ = h2nW.Close() })

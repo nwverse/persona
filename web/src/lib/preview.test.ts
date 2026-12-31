@@ -4,7 +4,7 @@ import {
   addressOf, canvasFit, commandLine, DIRECT_IFRAME_SANDBOX, DIRECT_LOAD_TIMEOUT_MS, directOriginURL, editCommand, elementQuote,
   frameImageMime, initialPreviewMode, keyMessage, localhostLink, modsOf, normalizeSelectOpen, parseBinary, parseDirectNav,
   parsePreviewGrant, parseUnreachableMessage, placeSelectPopup, prettyHTML, PREVIEW_ORIGIN_FEATURE, previewOptions, previewPortKey,
-  previewProblems, previewSocketURL, safeExternal, stepSelectOption, toPage, type PickedElement, type PreviewServers,
+  previewProblems, previewSocketURL, previewURLOrigin, remotePreviewSocketURL, safeExternal, stepSelectOption, toPage, type PickedElement, type PreviewServers,
 } from "./preview";
 
 const res: PreviewServers = {
@@ -311,5 +311,32 @@ describe("isolated preview origin helpers", () => {
     expect(parseDirectNav("//evil.example.com/x", 5173)).toEqual({ kind: "invalid" });
     expect(parseDirectNav("javascript:alert(1)", 5173)).toEqual({ kind: "invalid" });
     expect(parseDirectNav("   ", 5173)).toEqual({ kind: "invalid" });
+  });
+});
+
+describe("remote URL preview socket", () => {
+  it("addresses /preview/connect with url and optional allow_private_network", () => {
+    const size = { w: 800, h: 600, dpr: 2, mobile: false };
+    const strict = new URL(remotePreviewSocketURL({ protocol: "https:", host: "hub.example" }, "m 1", "https://example.com/a?b=1#c", false, size));
+    expect(strict.pathname).toBe("/api/v1/machines/m%201/preview/connect");
+    expect(strict.protocol).toBe("wss:");
+    expect(strict.searchParams.get("url")).toBe("https://example.com/a?b=1#c");
+    expect(strict.searchParams.get("allow_private_network")).toBeNull();
+    expect(strict.searchParams.get("port")).toBeNull();
+    expect(strict.searchParams.get("w")).toBe("800");
+
+    const allowed = new URL(remotePreviewSocketURL({ protocol: "http:", host: "localhost:3000" }, "m1", "http://127.0.0.1:8080/", true, { ...size, mobile: true }));
+    expect(allowed.protocol).toBe("ws:");
+    expect(allowed.searchParams.get("allow_private_network")).toBe("1");
+    expect(allowed.searchParams.get("mobile")).toBe("1");
+    expect(allowed.searchParams.get("url")).toBe("http://127.0.0.1:8080/");
+  });
+
+  it("shows only the safe origin of an http(s) URL", () => {
+    expect(previewURLOrigin("https://user:pass@example.com:8443/a?b=1#c")).toBe("https://example.com:8443");
+    expect(previewURLOrigin(" http://example.com/ ")).toBe("http://example.com");
+    expect(previewURLOrigin("javascript:alert(1)")).toBeNull();
+    expect(previewURLOrigin("file:///etc/passwd")).toBeNull();
+    expect(previewURLOrigin("not a url")).toBeNull();
   });
 });

@@ -3,6 +3,9 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"slices"
@@ -317,6 +320,52 @@ func TestAgentSandboxInnerReasonsSpeakDoctorLanguage(t *testing.T) {
 					t.Errorf("doctor leaked canonical Chinese into %s: %+v", language.lang, got)
 				}
 			})
+		}
+	}
+}
+
+func TestNodePackageInitDoesNotTranslate(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gen.Specs {
+				for _, value := range spec.(*ast.ValueSpec).Values {
+					ast.Inspect(value, func(n ast.Node) bool {
+						if _, lazy := n.(*ast.FuncLit); lazy {
+							return false // a function body runs at its call site, not during package initialization
+						}
+						call, ok := n.(*ast.CallExpr)
+						if !ok {
+							return true
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok {
+							return true
+						}
+						pkg, ok := sel.X.(*ast.Ident)
+						if ok && pkg.Name == "i18n" && sel.Sel.Name == "T" {
+							t.Errorf("%s: package initialization calls i18n.T", fset.Position(call.Pos()))
+						}
+						return true
+					})
+				}
+			}
 		}
 	}
 }

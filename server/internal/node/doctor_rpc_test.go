@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -151,6 +152,7 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("checks = %v\nwant     %v", got, want)
 	}
+	const launchdCheck = "launchd-process-type"
 	// On a Mac, and wherever the preflight runs, two more (#5944): the web shows them under "Other checks" when they
 	// are not fine, and offers no Fix for them (their state is "").
 	e.opts.LaunchAgent, e.opts.LaunchdTarget = filepath.Join(e.n.home, "none.plist"), "gui/501/"+doctor.NodeLaunchdLabel
@@ -167,6 +169,31 @@ func TestDoctorRPCCheckNamesAreWhatTheWebGroups(t *testing.T) {
 	}
 	if want = append(want, launchdCheck, pathAccessCheck); !slices.Equal(got, want) {
 		t.Errorf("checks = %v\nwant     %v", got, want)
+	}
+}
+
+// The node's own options: the agent looked at on a Mac, never reloaded from inside.
+func TestNodeDoctorOptionsStayInsideTheNode(t *testing.T) {
+	e := newDoctorEnv(t)
+	opts := e.n.doctorOptions()
+	if !opts.InsideNode {
+		t.Error("node.doctor may reload the agent it runs under")
+	}
+	if (opts.LaunchAgent != "") != (runtime.GOOS == "darwin") {
+		t.Errorf("LaunchAgent %q on %s", opts.LaunchAgent, runtime.GOOS)
+	}
+	// No agent in this home: today's loose plist label or an active SMAppService node agent on this Mac.
+	if runtime.GOOS == "darwin" {
+		wantLoose := opts.LaunchAgent == doctor.NodeLaunchAgentPath(e.n.home, doctor.NodeLaunchdLabel) &&
+			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.NodeLaunchdLabel)
+		wantBundle := opts.LaunchAgent == doctor.SMAppServiceNodeLaunchdLabel &&
+			strings.HasSuffix(opts.LaunchdTarget, "/"+doctor.SMAppServiceNodeLaunchdLabel)
+		if !wantLoose && !wantBundle {
+			t.Errorf("LaunchAgent %q %q", opts.LaunchAgent, opts.LaunchdTarget)
+		}
+	}
+	if (opts.Preflight != nil) != (runtime.GOOS != "windows") {
+		t.Error("preflight")
 	}
 }
 

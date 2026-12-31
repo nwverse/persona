@@ -25,7 +25,7 @@ export interface LinkRoutingContext {
   hubOrigins?: readonly string[];
 }
 
-export type LinkRoutingDecisionKind = "local" | "machine" | "ask";
+export type LinkRoutingDecisionKind = "local" | "machine" | "app" | "ask";
 
 export interface LinkRoutingDecision {
   kind: LinkRoutingDecisionKind;
@@ -402,6 +402,14 @@ function decisionFromRule(rule: LinkRoutingRule): LinkRoutingDecision {
   if (rule.action === "ask") return { kind: "ask", rule };
   if (rule.action === "open_local") return { kind: "local", rule };
   if (rule.action === "open_machine" && rule.target_machine_id) {
+    if (rule.open_mode === "in_app") {
+      return {
+        kind: "app",
+        rule,
+        targetMachineId: rule.target_machine_id,
+        allowPrivateNetwork: rule.allow_private_network === true ? true : undefined,
+      };
+    }
     return {
       kind: "machine",
       rule,

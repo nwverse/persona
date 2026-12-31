@@ -693,6 +693,10 @@ evictInspectOnlySession(id, proc) {
   if (!current?.inspectOnly) return false;
   removeMcpReceipt(current.mcpReceipt);
   this.loadedSessions.delete(id);
+  // agy keeps every session it loaded open until it is closed. One loaded only to be read is closed again, so this agy
+  // does not keep the conversation open beside an agy CLI or whoever takes it up next (#13451). A call still loading it
+  // for itself keeps it.
+  if (this.proc && !this.closed && !this.sessionInFlight.has(id)) this._rawCall("session/close", { sessionId: id }, 1e4).catch(() => {});
   return true;
 }
 _recordLoadedSession(id, proc, seq, started, patch) {

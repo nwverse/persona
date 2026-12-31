@@ -249,6 +249,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
     var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
+    /// The bot whose chat asks, as on that chat's session (`Session.bot`, #50237). Absent on other cards and from older hubs.
+    var bot: SessionBot? = nil
     var answerDelivery: String?
     /// RFC 3339 timestamp when the hub queued this interaction's answer (#19397).
     var answerQueuedAt: Date? = nil
@@ -489,7 +491,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var screenDialog: ScreenParser.Dialog? { dialog?.parsed ?? screen.flatMap(ScreenParser.dialog) }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
+        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager, bot
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
@@ -544,6 +546,7 @@ nonisolated extension Interaction {
             answerIn = nil
         }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
+        bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         answerQueuedAt = Self.decodeAnswerQueuedAt(in: c)
         answerWaitReason = c.decodeLossyIfPresent(String.self, forKey: .answerWaitReason)
@@ -615,6 +618,7 @@ nonisolated extension Interaction {
             reviewKind = nil
         }
         reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
+        if isWithheld { self = withheld() }
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -637,6 +641,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
         try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
+        try c.encodeIfPresent(bot, forKey: .bot)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(answerQueuedAt, forKey: .answerQueuedAt)
         try c.encodeIfPresent(answerWaitReason, forKey: .answerWaitReason)

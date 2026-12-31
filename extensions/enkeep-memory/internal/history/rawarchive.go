@@ -267,11 +267,20 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// maxArchiveMemberBytes bounds decompressed bytes read from a single gzip
+// member during physical integrity verification and tail inspection (64 MiB =
+// 4 * maxLogLine), preventing unbounded decompression while covering multi-line
+// members and legacy >16 MiB records without destructive truncation.
+const maxArchiveMemberBytes = 4 * maxLogLine
+
 // probePhysicalGzipMemberAt checks strictly whether f starting at off contains
 // a physically complete, structurally valid gzip member (valid header, DEFLATE
 // stream, CRC32 & ISIZE trailer, non-empty decompressed payload) without
-// assuming single-line JSONL encoding (R5-P0-2). Any underlying non-EOF ReadAt
-// error is returned so callers never misclassify I/O failures as missing members.
+// assuming single-line JSONL encoding (R5-P0-2). Decompression is bounded by
+// maxArchiveMemberBytes; exceeding the bound after a valid header conservatively
+// treats the member as present so RepairCorruptTail never truncates past it.
+// Any underlying non-EOF ReadAt error is returned so callers never misclassify
+// I/O failures as missing members.
 func probePhysicalGzipMemberAt(f io.ReaderAt, off, fileSize int64) (bool, error) {
 	if off < 0 || off+10 > fileSize {
 		return false, nil
@@ -286,13 +295,20 @@ func probePhysicalGzipMemberAt(f io.ReaderAt, off, fileSize int64) (bool, error)
 		return false, nil
 	}
 	gz.Multistream(false)
-	written, derr := io.Copy(io.Discard, gz)
+	written, derr := io.Copy(io.Discard, io.LimitReader(gz, maxArchiveMemberBytes+1))
 	if derr != nil {
 		_ = gz.Close()
 		if cr.readErr != nil {
 			return false, cr.readErr
 		}
 		return false, nil
+	}
+	if written > maxArchiveMemberBytes {
+		_ = gz.Close()
+		if cr.readErr != nil {
+			return false, cr.readErr
+		}
+		return true, nil
 	}
 	if cerr := gz.Close(); cerr != nil {
 		if cr.readErr != nil {
@@ -493,10 +509,12 @@ func (a *MonthlyRawArchive) RepairCorruptTailContext(ctx context.Context, month 
 
 		// R5-P0-2: verify physical gzip member integrity (header, DEFLATE,
 		// CRC32, ISIZE) completely separately from line-by-line JSONL content
-		// validation, supporting multi-line JSONL gzip members cleanly.
+		// validation, supporting multi-line JSONL gzip members cleanly while
+		// bounding total decompression per member to maxArchiveMemberBytes.
 		mbr := bufio.NewReaderSize(gz, 64*1024)
 		var memberContentErr error
 		var memberGzipErr error
+		var memberBoundedExceeded bool
 		for {
 			if ctx != nil && ctx.Err() != nil {
 				_ = gz.Close()
@@ -509,10 +527,14 @@ func (a *MonthlyRawArchive) RepairCorruptTailContext(ctx context.Context, month 
 					memberContentErr = fmt.Errorf("history: raw archive %s member at offset %d exceeds %d byte record limit (preserved intact): %w",
 						month, memberStart, maxLogLine, ErrLogLineTooLong)
 				}
-				// Drain the rest of this gzip member so we verify physical CRC32/ISIZE
-				// and distinguish a physically intact >16 MiB member from a torn tail.
-				if _, derr := io.Copy(io.Discard, mbr); derr != nil {
+				// Drain the rest of this gzip member up to maxArchiveMemberBytes so
+				// we verify physical CRC32/ISIZE for legacy >16 MiB records while
+				// preventing unbounded decompression.
+				nDrain, derr := io.Copy(io.Discard, io.LimitReader(mbr, maxArchiveMemberBytes+1))
+				if derr != nil {
 					memberGzipErr = derr
+				} else if nDrain > maxArchiveMemberBytes {
+					memberBoundedExceeded = true
 				}
 				break
 			}
@@ -533,12 +555,19 @@ func (a *MonthlyRawArchive) RepairCorruptTailContext(ctx context.Context, month 
 				break
 			}
 		}
-		if memberGzipErr == nil {
-			if _, derr := io.Copy(io.Discard, gz); derr != nil {
+		if memberGzipErr == nil && !memberBoundedExceeded {
+			nDrain, derr := io.Copy(io.Discard, io.LimitReader(gz, maxArchiveMemberBytes+1))
+			if derr != nil {
 				memberGzipErr = derr
+			} else if nDrain > maxArchiveMemberBytes {
+				memberBoundedExceeded = true
 			}
 		}
-		if cerr := gz.Close(); cerr != nil && memberGzipErr == nil {
+		if memberBoundedExceeded && memberContentErr == nil {
+			memberContentErr = fmt.Errorf("history: raw archive %s member at offset %d exceeds %d byte decompression limit (preserved intact): %w",
+				month, memberStart, maxArchiveMemberBytes, ErrLogLineTooLong)
+		}
+		if cerr := gz.Close(); cerr != nil && memberGzipErr == nil && !memberBoundedExceeded {
 			memberGzipErr = cerr
 		}
 		// Never treat non-EOF underlying OS/filesystem I/O errors as physical

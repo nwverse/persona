@@ -7,6 +7,7 @@ import { api, ApiError, credentialOwner, getToken, subscribeCredentialOwner } fr
 import { afterStartupSidebar, isFirstScreenGateOpen } from "./first-screen-gate";
 import { USAGE_ALERT_DEFAULT, usageAlertAt } from "./sidebar-usage";
 import { isBalanceAccount, liveAccounts } from "./usage-live";
+import type { UsagePool } from "./usage-pools";
 
 export { isBalanceAccount, isWarn, liveAccounts, SAMPLE_MAX_AGE_MS, sampleAge, WARN_PERCENT, windowMinutes } from "./usage-live";
 
@@ -174,22 +175,22 @@ function tightestOf(windows: readonly UsageWindow[]): TightestWindow {
   return best;
 }
 
-/** Most constrained window of an account by headroom `h = r - R` (smallest first, then smallest `r`).
- *  Per-model windows do not override plan windows while plan windows exist. When an account has only
- *  per-model pools (no plan windows), each pool is constrained by its own tightest window and the account
- *  takes the pool with the most headroom so one exhausted model pool does not hide healthy sibling pools. */
-export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWindow {
-  if (!a.windows.length) return { remaining: 100, reserve: 0, headroom: 100, paused: false };
-  const plan = a.windows.filter((w) => !w.model?.trim());
-  if (plan.length) return tightestOf(plan);
+/** The windows an account as a whole is judged by. Per-model windows do not override plan windows while plan windows
+ *  exist. When an account has only per-model pools (no plan windows), each pool is constrained by its own tightest
+ *  window and the account takes the pool with the most headroom so one exhausted model pool does not hide healthy
+ *  sibling pools. */
+export function accountWindows(windows: readonly UsageWindow[]): readonly UsageWindow[] {
+  const plan = windows.filter((w) => !w.model?.trim());
+  if (plan.length || !windows.length) return plan;
   const byModel = new Map<string, UsageWindow[]>();
-  for (const w of a.windows) {
+  for (const w of windows) {
     const k = w.model!.trim().toLowerCase();
     const list = byModel.get(k);
     if (list) list.push(w);
     else byModel.set(k, [w]);
   }
   let best: TightestWindow | null = null;
+  let widest: UsageWindow[] = [];
   for (const pool of byModel.values()) {
     const cur = tightestOf(pool);
     if (
@@ -198,9 +199,16 @@ export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWin
       (cur.headroom === best.headroom && (cur.remaining > best.remaining || (cur.remaining === best.remaining && !cur.paused && best.paused)))
     ) {
       best = cur;
+      widest = pool;
     }
   }
-  return best!;
+  return widest;
+}
+
+/** Most constrained of an account's windows (accountWindows) by headroom `h = r - R` (smallest first, then smallest `r`). */
+export function tightestRemaining(a: Pick<UsageAccount, "windows">): TightestWindow {
+  const windows = accountWindows(a.windows);
+  return windows.length ? tightestOf(windows) : { remaining: 100, reserve: 0, headroom: 100, paused: false };
 }
 
 type Countdown = { kind: "due" | "clock" | "span"; text: string };
@@ -296,14 +304,15 @@ export function canAliasUsageAccount(a: UsageAccount): boolean {
   return Boolean(a.id) && canonicalUsageProvider(a.provider) === "codex" && a.reading_source !== "rollout";
 }
 
-/** The sidebar takes the two accounts with lowest headroom `h = r - R`, with stale accounts last. Rank whole
- *  percentages as displayed so sub-percent jitter keeps the same order. Balance accounts have their own rows. */
-export function topAccounts(accounts: UsageAccount[], n = 2): UsageAccount[] {
-  return accounts
-    .filter((a) => !isBalanceAccount(a) && a.windows.length > 0)
+/** The sidebar takes the two accounts, or pools of them, with lowest headroom `h = r - R`, with stale ones last. Rank
+ *  whole percentages as displayed so sub-percent jitter keeps the same order. Balance accounts have their own rows. */
+export function topAccounts<T extends UsageAccount | UsagePool = UsageAccount>(rows: T[], n = 2): T[] {
+  const tight = (a: T) => ("tight" in a ? a.tight : tightestRemaining(a));
+  return rows
+    .filter((a) => "tight" in a || (!isBalanceAccount(a) && a.windows.length > 0))
     .sort((a, b) => {
-      const ta = tightestRemaining(a);
-      const tb = tightestRemaining(b);
+      const ta = tight(a);
+      const tb = tight(b);
       return Number(!!a.stale) - Number(!!b.stale)
         || Math.round(ta.headroom) - Math.round(tb.headroom)
         || Math.round(ta.remaining) - Math.round(tb.remaining)
@@ -554,18 +563,23 @@ export function isPinnableUsageAccount(a: UsageAccount): boolean {
   return isBalanceAccount(a) || a.windows.length > 0;
 }
 
-export type SidebarUsageItem =
+type SidebarAccountItem =
   | { kind: "account"; key: string; account: UsageAccount }
   | { kind: "window"; key: string; account: UsageAccount; window: UsageWindow }
   | { kind: "balance"; key: string; account: UsageAccount };
+export type SidebarUsageItem = SidebarAccountItem | { kind: "pool"; key: string; pool: UsagePool };
 
 /** Choose which live accounts or specific usage windows appear in the collapsed sidebar strip:
  *  when pinned IDs match at least one live pinnable account or window, show those matched items in pinned order;
- *  otherwise fall back to the default automatic ranking (`topAccounts(live)` followed by live balance accounts). */
+ *  otherwise fall back to the default automatic ranking (`topAccounts(live)` followed by live balance accounts), where
+ *  each of the `pools` (lib/usage-pools.ts) stands for its accounts. */
+export function selectSidebarUsageItems(readings: UsageAccount[], pinnedIds: readonly string[], attentionOnly?: boolean): { items: SidebarAccountItem[]; custom: boolean };
+export function selectSidebarUsageItems(readings: UsageAccount[], pinnedIds: readonly string[], attentionOnly: boolean, pools: readonly UsagePool[]): { items: SidebarUsageItem[]; custom: boolean };
 export function selectSidebarUsageItems(
   readings: UsageAccount[],
   pinnedIds: readonly string[],
   attentionOnly = false,
+  pools: readonly UsagePool[] = [],
 ): { items: SidebarUsageItem[]; custom: boolean } {
   const live = readings.filter((a) => !isHistoricalCodexReading(a));
   if (pinnedIds.length > 0) {
@@ -587,20 +601,40 @@ export function selectSidebarUsageItems(
     }
     if (items.length > 0) return { items, custom: true };
   }
-  const automatic = attentionOnly ? live.filter(sidebarUsageAccountNeedsAttention) : live;
+  const alone = live.filter((a) => !pools.some((p) => p.covers.has(a.id)));
+  const inUse = alone.filter((a) => !isTakenOutOfPools(a));
+  const automatic = attentionOnly ? inUse.filter((a) => needsAttentionAmong(live, a)) : inUse.length || pools.length ? inUse : alone;
+  const rows: (UsageAccount | UsagePool)[] = [...automatic, ...pools.filter((p) => !attentionOnly || p.atRisk)];
   return {
     items: [
-      ...topAccounts(automatic).map((account): SidebarUsageItem => ({ kind: "account", key: account.id, account })),
+      ...topAccounts(rows)
+        .map((row): SidebarUsageItem => ("tight" in row ? { kind: "pool", key: row.id, pool: row } : { kind: "account", key: row.id, account: row })),
       ...automatic.filter(isBalanceAccount).map((account): SidebarUsageItem => ({ kind: "balance", key: account.id, account })),
     ],
     custom: false,
   };
 }
 
+/** Whether every gateway that has the account took it out of its pool on purpose and no computer is signed in to it:
+ *  nothing runs on it, so its quota is no news while there is anything else to show. */
+const isTakenOutOfPools = (a: UsageAccount) => !a.local && Boolean(a.seats?.length) && a.seats!.every((seat) => seat.state === "disabled");
+
+const hasWords = (a: UsageAccount) => Boolean(a.notice?.trim() || a.headline?.trim());
+
+/** The current readings of its provider that an out-of-date row gives way to; none for a current row (#50088). */
+function replacements(a: UsageAccount, live: readonly UsageAccount[]): UsageAccount[] {
+  return live.filter((b) => a.stale && !b.stale && (b.windows.length > 0 || b.balance) && canonicalUsageProvider(b.provider) === canonicalUsageProvider(a.provider));
+}
+
 /** Whether this account's own row earns the sidebar: degraded source, text notice, a balance that needs attention, or
  *  usage outside the calm headroom band. Historical-only readings are premises of the card, not rows. */
-export function sidebarUsageAccountNeedsAttention(a: UsageAccount): boolean {
-  if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
+export const sidebarUsageAccountNeedsAttention = (a: UsageAccount) => needsAttentionAmong([], a);
+
+/** The same next to the `live` readings: once out of date, its words do not count beside a current reading of the provider,
+ *  nor its source's failure beside a healthy one. */
+function needsAttentionAmong(live: readonly UsageAccount[], a: UsageAccount): boolean {
+  if (hasWords(a) && !replacements(a, live).length) return true;
+  if (a.problem && replacements(a, live).every((b) => sidebarUsageAccountNeedsAttention(b))) return true;
   if (isBalanceAccount(a)) {
     const amount = a.balance ? Number(a.balance.amount) : NaN;
     return !Number.isFinite(amount) || amount <= 0;
@@ -610,32 +644,32 @@ export function sidebarUsageAccountNeedsAttention(a: UsageAccount): boolean {
   return remainingTone(tightest.remaining, tightest.reserve) !== "green";
 }
 
-/** Whether the sidebar card earns its room: an account or pinned window has left the green headroom band, or a prepaid
- *  balance is empty or unreadable. The bands are the remaining-quota tones (remainingTone: the user's alert level and
- *  `REMAINING_WARN_HEADROOM`) relative to each window's protection reserve, not a second threshold. */
+/** The rows of words alone that the strip draws next to its items. An out-of-date one is folded into the popover while a
+ *  current reading of its provider replaces it, or when nothing runs on the account. A current one says something is wrong
+ *  now and stays, unless all it can add is what its pool's row counts already: a rest that the gateway itself confirms.
+ *  Pinned accounts keep theirs. */
+export function sidebarUsageNotices(live: readonly UsageAccount[], pinnedIds: readonly string[], pools: readonly UsagePool[] = []): UsageAccount[] {
+  const folded = (a: UsageAccount) => (a.stale
+    ? isTakenOutOfPools(a) || replacements(a, live).length > 0
+    : !a.problem && a.seats?.every((seat) => seat.state === "cooling") && pools.some((p) => p.covers.has(a.id)));
+  const pinned = (a: UsageAccount) => pinnedIds.some((id) => id === a.id || parseUsageWindowPinId(id)?.accountId === a.id);
+  return live.filter((a) => !isBalanceAccount(a) && !a.windows.length && hasWords(a) && (pinned(a) || !folded(a)));
+}
+
+/** Whether the sidebar card earns its room: something is pinned, an account or a pool as a whole has left the green
+ *  headroom band, a prepaid balance is empty or unreadable, or a source or notice says something is wrong. The bands are
+ *  the remaining-quota tones (remainingTone: the user's alert level and `REMAINING_WARN_HEADROOM`) relative to each
+ *  window's protection reserve, not a second threshold. */
 export function sidebarUsageNeedsAttention(
   accounts: UsageAccount[],
   pinnedIds: readonly string[] = [],
   now = Date.now(),
+  pools: readonly UsagePool[] = [],
 ): boolean {
   const live = displayUsageAccounts(accounts, now);
-  const { items, custom } = selectSidebarUsageItems(live, pinnedIds, true);
-  if (custom && items.length > 0) return true;
-  if (items.some((item) => {
-    const a = item.account;
-    if (item.kind === "balance") {
-      const amount = a.balance ? Number(a.balance.amount) : NaN;
-      return !Number.isFinite(amount) || amount <= 0;
-    }
-    if (a.notice?.trim() || a.headline?.trim() || a.problem) return true;
-    if (item.kind === "window") {
-      return remainingTone(remainingPercent(item.window.used_percent), protectReserve(item.window.protect_percent) ?? 0) !== "green";
-    }
-    const tightest = tightestRemaining(a);
-    return remainingTone(tightest.remaining, tightest.reserve) !== "green";
-  })) return true;
   // Notice/headline extensions and a historical-only Codex reading have no ranked item, but UsageBars draws them directly.
-  return live.some((a) => Boolean(a.notice?.trim() || a.headline?.trim() || a.problem)) ||
+  return selectSidebarUsageItems(live, pinnedIds, true, pools).items.length > 0 ||
+    sidebarUsageNotices(live, pinnedIds, pools).length > 0 ||
     (!live.some(hasCurrentUsageReading) &&
       live.some(isHistoricalCodexReading));
 }
