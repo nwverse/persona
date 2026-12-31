@@ -118,6 +118,24 @@ internal class AssistantTrayState {
     /** The cards that alone waited on entering, without their words: whether they belong here decides about opening for them. */
     internal var entryWithheld by mutableStateOf<Set<String>?>(null)
     fun toggle(tray: AssistantTray) { expanded = tray.takeUnless { expanded == tray } }
+
+    /**
+     * What waits on entering the main conversation, and again each time what is [withheld] of it changes: Needs you opens once, for
+     * what is known to belong here. What is withheld is awaited. A card the user went to on their own ([byHand]) settles nothing, and
+     * nothing is to open over it.
+     */
+    internal fun entered(autoOpen: Boolean, needsCount: Int, asks: List<String>, withheld: Set<String>, byHand: Boolean) {
+        if (entryAutoOpenHandled) return
+        if (byHand) { entryAutoOpenHandled = true; return }
+        val before = entryWithheld
+        val settled = if (before == null) needsCount - withheld.size else asks.count { it in before && it !in withheld }
+        if (settled == 0 && withheld.any { before == null || it in before }) {
+            entryWithheld = before ?: withheld
+            return
+        }
+        if (shouldAutoOpenNeedsYou(true, autoOpen, false, expanded, settled)) expanded = AssistantTray.NeedsYou
+        entryAutoOpenHandled = true
+    }
 }
 
 /** Whether entering Main chat should auto-open the Needs you tray (#17100): off by default, once per entry. */
@@ -137,19 +155,7 @@ private fun NeedsYouAutoOpenEffect(isMain: Boolean, state: AssistantTrayState, n
     val withheld = remember(asks, from) { asks.filter(from::withholds).mapTo(HashSet()) { it.id } }
     val byHand = from.opened.isNotEmpty()
     LaunchedEffect(isMain, withheld, byHand) {
-        if (!isMain || state.entryAutoOpenHandled) return@LaunchedEffect
-        // The user went to a card on their own: nothing is settled by that, and nothing is to open over it.
-        if (byHand) { state.entryAutoOpenHandled = true; return@LaunchedEffect }
-        val entered = state.entryWithheld
-        val settled = if (entered == null) latestNeedsCount - withheld.size else asks.count { it.id in entered && it.id !in withheld }
-        if (settled == 0 && withheld.any { entered == null || it in entered }) {
-            state.entryWithheld = entered ?: withheld
-            return@LaunchedEffect
-        }
-        if (shouldAutoOpenNeedsYou(true, latestAutoOpen, false, state.expanded, settled)) {
-            state.expanded = AssistantTray.NeedsYou
-        }
-        state.entryAutoOpenHandled = true
+        if (isMain) state.entered(latestAutoOpen, latestNeedsCount, asks.map { it.id }, withheld, byHand)
     }
 }
 
@@ -169,6 +175,22 @@ internal fun trayApproval(request: Interaction, session: Session?): Resolution? 
         else -> return null
     }
     return AnswerBuilder.build(request, action, AnswerDraft(), AnswerContext()).resolution
+}
+
+/**
+ * What the rows of Needs you offer to approve in one tap: of [own] and [asking] the card each row shows, never the next one behind it.
+ * Approve all is these and nothing else, so that it takes no card the user has not been offered in a row of its own.
+ */
+internal fun trayApprovals(own: List<Interaction>, asking: List<NeedsYouEntry>, sessions: Map<SessionKey, Session>, from: PassedUpFrom): List<Pair<Interaction, Resolution>> {
+    fun offer(card: Interaction, task: Boolean): Pair<Interaction, Resolution>? =
+        if (!from.vouchesFor(card, task)) null else trayApproval(card, sessions[GroupKeys.rawKey(card.sessionKey)])?.let { card to it }
+    return own.mapNotNull { offer(it, task = false) } + asking.mapNotNull { entry ->
+        when (entry) {
+            is NeedsYouEntry.Task -> entry.asks.firstOrNull()?.let { offer(it, task = true) }
+            is NeedsYouEntry.Agent -> entry.asks.firstOrNull()?.let { offer(it, task = false) }
+            else -> null
+        }
+    }
 }
 
 internal data class TrayProgress(val id: String, val title: String, val todo: Todo? = null,
@@ -475,12 +497,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
     val drafts = needs.drafts
     val needsCount = needs.count
     val needsGroups = needs.groups
-    val shownRequests = remember(own, asking) {
-        own + asking.flatMap { (it as? NeedsYouEntry.Task)?.asks ?: (it as NeedsYouEntry.Agent).asks }
-    }
-    val approvals = remember(shownRequests, bySession, passedUpFrom) {
-        shownRequests.filterNot(passedUpFrom::withholds).mapNotNull { r -> trayApproval(r, bySession[GroupKeys.rawKey(r.sessionKey)])?.let { r to it } }
-    }
+    val approvals = remember(own, asking, bySession, passedUpFrom) { trayApprovals(own, asking, bySession, passedUpFrom) }
     val acceptVerificationsUi = remember(host.conversation) { AcceptVerificationsUiState() }
     val acceptingVerifications = TasksStore.acceptVerificationsKey(host.conversation) in taskBusy
     val verificationBatch = remember(host.conversation, main, entries.verify, awaitingRecheck) {
@@ -601,6 +618,7 @@ internal fun AssistantTrays(host: AssistantTaskHost, state: AssistantTrayState,
                             onSend = onSend,
                             onPlan = onPlan,
                             withholds = passedUpFrom::withholds,
+                            approvals = approvals.associate { (card, approval) -> card.id to approval },
                         )
                         AssistantTray.Verify -> verifyTrayItems(
                             verify = entries.verify,
@@ -895,6 +913,8 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
     onSend: (TrayDraft) -> Unit,
     onPlan: (TaskPlan) -> Unit,
     withholds: (Interaction) -> Boolean,
+    /** By card, what [trayApprovals] offers: the same for its row and for Approve all. */
+    approvals: Map<String, Resolution>,
 ) {
     if (needsCount == 0) item { JEmptyState(stringResource(R.string.chat_tray_caught_up), "", icon = PhIcons.CheckCircle) }
     // #4314: one group, as before; with several supervising conversations, each under its title,
@@ -923,7 +943,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
             // one row for the task or Agent: its oldest card, the next one once that is answered
             val request = asks.first()
             val withheld = entry is NeedsYouEntry.Agent && withholds(request)
-            val approval = if (withheld) null else trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            val approval = approvals[request.id]
             Box(Modifier.testTag(tag)) {
                 TrayDecisionRow(if (withheld) stringResource(R.string.chat_tray_other_conversation) else title, request.headline.shown, if (approval != null) R.string.chat_tray_approve else R.string.chat_tray_review,
                     "assistant-decision-${request.id}", enabled && !busy, onOpen = { onReview(request) }) {
@@ -932,7 +952,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.needsYouTrayItems(
             }
         }
         items(own.takeIf { group.conversation == host.conversation }.orEmpty(), key = { "request:${it.id}" }) { request ->
-            val approval = if (withholds(request)) null else trayApproval(request, bySession[GroupKeys.rawKey(request.sessionKey)])
+            val approval = approvals[request.id]
             val asker = bySession[GroupKeys.rawKey(request.sessionKey)]
             TrayDecisionRow(if (withholds(request)) stringResource(R.string.chat_tray_other_conversation)
                 else request.trayTitle(asker) { request.sessionTitle ?: asker?.displayTitle },

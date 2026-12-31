@@ -68,7 +68,8 @@ class AssistantTraysShotsTest {
     private val question = Interaction("question", machineId = blocked.machineId, sessionId = blocked.sessionId, kind = "question", summary = "Which release window?")
     private val inboxDraft = AssistantInboxDraft("reply-item", "Reply to the release discussion", InboxSuggestion(version = 7, kind = "reply", text = "The release is planned for Thursday."))
 
-    private inner class Fixture {
+    /** [given]: the hub's list of this run, where the rows of [sessionRows] are those the phone kept; null: they are the hub's word themselves. */
+    private inner class Fixture(given: Flow<List<Session>>? = null) {
         val requests = MutableStateFlow(listOf(permission, planRequest, question))
         val drafts = MutableStateFlow(listOf(inboxDraft))
         val approvals = mutableListOf<Pair<String, Resolution>>()
@@ -78,6 +79,7 @@ class AssistantTraysShotsTest {
         val accepted = mutableListOf<Pair<String, String>>()
         val patches = mutableListOf<Pair<String, Boolean?>>()
         var completionGate: CompletableDeferred<Unit>? = null
+        var resolveGate: CompletableDeferred<Unit>? = null
         var completionFailure: Throwable? = null
         val sessionRows = MutableStateFlow(listOf(Session(main.machineId, main.sessionId, title = "Persona", assistant = true, status = "done", state = "idle"), running, blocked, unread, manual))
         val sessions = object : SessionsRepository {
@@ -90,6 +92,7 @@ class AssistantTraysShotsTest {
             override suspend fun refresh() = Unit
             override suspend fun resolve(id: String, resolution: Resolution) {
                 approvals += id to resolution
+                resolveGate?.await()
                 requests.value = requests.value.filterNot { it.id == id }
             }
         }
@@ -131,7 +134,7 @@ class AssistantTraysShotsTest {
             override suspend fun mainConversation() = "main"
             override suspend fun inboxReply(itemId: String, text: String, card: String?) = error("bulk approval must never send a draft")
         }
-        val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
+        val tasks = TasksStore(api, connection, scope, listed = given, mutes = given?.let { MutableStateFlow(HubPreferenceSet()) }).also { it.reloadTodos() }
         val chats = object : ChatRepository {
             override fun observe(session: SessionKey) = flowOf(ChatSnapshot(loading = false, items = listOf(
                 Item("user", 1, role = "user", kind = "text", text = "Simplify the Assistant page.", ts = "2026-11-01T09:00:00Z"),
@@ -769,6 +772,33 @@ class AssistantTraysShotsTest {
         fixture.sessionRows.value = fixture.sessionRows.value.map { if (it.key == blocked.key) it.copy(state = "working", status = "working") else it }; settle()
         rule.onNodeWithTag("assistant-tray-needs").assertDoesNotExist()
         rule.onNodeWithTag("assistant-entry-needs").assertIsEnabled()
+    }
+
+    /** Approve all goes card by card: one whose Agent the hub says is hidden by now is left alone, though the page still has its row. */
+    @Test fun aBatchLeavesOutWhatIsNoLongerOffered() {
+        val given = MutableSharedFlow<List<Session>>(replay = 1)
+        val byItself = Interaction("by-itself", machineId = manual.machineId, sessionId = manual.sessionId, kind = "permission", toolName = "Bash", summary = "Clear the crash logs")
+        val fixture = Fixture(given).apply {
+            sessionRows.value = sessionRows.value.map { if (it.key == manual.key) it.copy(state = "needs_you", status = "blocked") else it }
+            requests.value = listOf(permission, byItself)
+            drafts.value = emptyList()
+            resolveGate = CompletableDeferred()
+        }
+        rule.mainClock.autoAdvance = false
+        rule.setContent { PersonaTheme(reduceMotion = true) {
+            ChatScreen(main, fixture.chats, fixture.sender, fixture.interactions, fixture.sessions, {},
+                chrome = ChatChromeBindings(tasks = fixture.tasks), renderStyle = ChatRenderStyle.Assistant, showTopBar = false)
+        } }
+        settle()
+        rule.onNodeWithTag("assistant-entry-needs").performClick(); settle()
+        rule.onNodeWithTag("assistant-approve-all").assertDoesNotExist()
+        assertTrue(given.tryEmit(fixture.sessionRows.value)); settle()
+        rule.onNodeWithTag("assistant-approve-all").performClick(); settle()
+        assertEquals(listOf("permission"), fixture.approvals.map { it.first })
+        assertTrue(given.tryEmit(fixture.sessionRows.value.map { if (it.key == manual.key) it.copy(sessionHidden = true) else it })); settle()
+        val _ = fixture.resolveGate!!.complete(Unit); settle()
+        assertEquals("the other one is left alone", listOf("permission"), fixture.approvals.map { it.first })
+        assertEquals(listOf(byItself), fixture.requests.value)
     }
 
     @Test fun aManualAgentRowOpensItsChatAndInProgressKeepsTheTaskBoardAction() {

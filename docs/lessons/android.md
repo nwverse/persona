@@ -1525,6 +1525,10 @@ the source itself, after its first answer of this run (`HubSessionsRepository.gi
 kept only keep one out. A connection that is lost and back within its grace stays `Online` throughout, so a first read that failed was not
 tried again; only the new hello tells.
 
+What a list shows, what a row approves and what a batch approves are three uses of one answer. Once they were worked out apart, a task's
+card said Approve on a kept row while Approve all left it out. Making the batch wider would have approved on the same stale row: derive
+both from one list (`trayApprovals`), and ask for the current word again right before each card is sent.
+
 ## A click is not always a touch (#50669)
 
 Holding back early touches on a question card's Skip (#36795) left the other way in open: `ACTION_CLICK` from an accessibility service

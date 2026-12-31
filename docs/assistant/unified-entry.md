@@ -183,7 +183,8 @@ rule below. Native clients keep their existing two-entry presentation until they
   one, which proves nothing. Android then keeps out what it knew to be hidden or muted, over a restart too, and lists and
   counts any other card without its words, closed, until a row settles it or the user opens it (#51926). The list and the
   mutes a phone kept from its last run settle nothing either: until the hub has given its own in this run they can only
-  keep a card out. The same goes for an Agent that asks by itself in the main chat (#52029).
+  keep a card out. The same goes for an Agent that asks by itself in the main chat (#52029). A task's own card keeps its words
+  meanwhile, but no card is approved in one tap, by its row or by Approve all, before the hub has given its Agent's row.
   `spec/fixtures/passed-up-cards` pins the settled cases. iOS and HarmonyOS do not follow it yet.
 - **A supervisor's review is not the owner's.** A supervised task judged finished waits in `pending_review` for its
   supervisor (the background supervisor, a leader, or the conversation that handed it out; "Supervision" and

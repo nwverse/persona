@@ -228,7 +228,8 @@ internal class ChatInteractionController(
         }
     }
 
-    fun approve(captured: List<Pair<Interaction, Resolution>>, taskAgentSessions: Map<SessionKey, Session>) {
+    /** [stillOffered] is asked right before each one goes: what is known of who asked can change while the one before it is sent. */
+    fun approve(captured: List<Pair<Interaction, Resolution>>, taskAgentSessions: Map<SessionKey, Session>, stillOffered: (Interaction) -> Boolean) {
         if (trayApproving.value || taps.value.busy || readOnly.value) return
         trayApproving.value = true
         scope.launch {
@@ -238,7 +239,7 @@ internal class ChatInteractionController(
                     val sourceSession = sessions.sessions.value.firstOrNull { it.key == interaction.sessionKey }
                         ?: taskAgentSessions[persona.core.contracts.GroupKeys.rawKey(interaction.sessionKey)]
                     if (!taps.value.canTap(interaction, current, java.time.Instant.now()) ||
-                        trayApproval(interaction, sourceSession) != resolution) continue
+                        trayApproval(interaction, sourceSession) != resolution || !stillOffered(interaction)) continue
                     taps.value = taps.value.tapped(interaction.id)
                     try {
                         val result = submitInteraction { resolve(interaction, resolution) }

@@ -45,6 +45,7 @@ import persona.core.contracts.FeedResponse
 import persona.core.contracts.Interaction
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Question
+import persona.core.contracts.Resolution
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -58,6 +59,7 @@ import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.tasks.Asker
 import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.conversationTaskKeys
 import persona.core.domain.tasks.passedUpAskers
 import persona.core.domain.tasks.passedUpFrom
 import persona.core.domain.tasks.trayRequests
@@ -194,6 +196,49 @@ class WithheldCardUiTest {
         rule.runOnIdle { heard = mapOf(solo.key to Asker(hidden = true, current = false)) }
         rule.waitForIdle()
         rule.onAllNodesWithText("Another conversation").assertCountEquals(0)
+    }
+
+    /** A task's card keeps the task's name and its words. Its row and Approve all offer one tap together: once the hub has given its Agent's row. */
+    @Test fun aTasksCardIsApprovedInOneTapOnTheHubsWordAlone() {
+        val at = Instant.now().minusSeconds(600)
+        val todo = JsonCodec.decodeFromString(Todo.serializer(), """{"id":"t","title":"Plant the beds","origin":"main","created_at":"$at",
+            "updated_at":"$at","agents":[{"machine_id":"box","session_id":"w","linked_at":"$at"}]}""")
+        val worker = Session("box", "w", title = "Quiet garden", state = "needs_you", status = "blocked", manager = "assistant")
+        val cards = listOf("first" to "Dig the beds", "second" to "Order the seeds").mapIndexed { index, (id, words) ->
+            Interaction(id, "box", "w", kind = "permission", toolName = "Bash", summary = words, createdAt = at.plusSeconds(index.toLong()).toString()) }
+        val main = SessionKey("hub", "main")
+        var heard by mutableStateOf(emptyMap<SessionKey, Asker>())
+        val approved = mutableListOf<List<Pair<Interaction, Resolution>>>()
+        var reviewed: Interaction? = null
+        val state = AssistantTrayState().apply { expanded = AssistantTray.NeedsYou }
+        val host = AssistantTaskHost(host(listOf(todo)).tasks, "main", listOf(worker), { "Computer" }, {}, {}, {}, sheet = mutableStateOf(null))
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                Column(Modifier.fillMaxWidth().background(PersonaTheme.palette.background)) {
+                    val from = passedUpFrom(emptySet(), listOf(worker), main, AgentPreferences(), heard, rowsDecide = false)
+                    val requests = trayRequests(main, cards, listOf(worker), conversationTaskKeys(listOf(todo), main), "assistant", "assistant", passedUpFrom = from)
+                    AssistantTrays(host, state, requests, emptyList(), { 600.dp }, busy = false, enabled = true,
+                        onApprove = { approved += listOf(it) }, onReview = { reviewed = it }, onSend = {}, passedUpFrom = from)
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Plant the beds").assertIsDisplayed()
+        rule.onAllNodesWithText("Approve", substring = true).assertCountEquals(0)
+        rule.onNodeWithTag("assistant-approve-all").assertDoesNotExist()
+        shoot("task-kept")
+        rule.onNodeWithText("Review").assertIsDisplayed()
+        rule.onNodeWithTag("assistant-decision-first").performClick()
+        assertEquals("the whole card is the way to it", cards[0] to emptyList<Any>(), reviewed to approved)
+        rule.runOnIdle { heard = mapOf(worker.key to Asker.of(worker)) }
+        rule.waitForIdle()
+        shoot("task-heard")
+        rule.onNodeWithText("Approve").assertIsDisplayed()
+        rule.onNodeWithTag("assistant-decision-first").performClick()
+        rule.onNodeWithTag("assistant-approve-all").performClick()
+        rule.waitForIdle()
+        assertEquals("the same one, and not the card behind it", listOf(listOf("first"), listOf("first")), approved.map { batch -> batch.map { it.first.id } })
+        assertEquals(approved[0], approved[1])
     }
 
     @Test fun aTaskWhoseAgentHasNoRowIsNotCalledStopped() {
