@@ -63,18 +63,49 @@ describe("outboundBodyReview", () => {
     expect(outboundApprovalAllowed(ix)).toBe(true);
   });
 
-  it("blocks an outward flag or one of the eight channels when preview is absent and editable text is blank", () => {
+  it("blocks a message card missing a preview and a non-blank editable draft", () => {
     for (const ix of [
-      { ...base, tool_name: "Bash", outward_write: true },
       ...OUTWARD_CHANNELS.map((tool_name) => ({ ...base, tool_name })),
       { ...base, tool_name: "Bash", outward_write: true, editable_text: "   \n\t" },
       { ...base, outward_write: true, editable_text: "" },
+      { ...base, tool_name: "Bash", outward_write: true, sender_options: [{ key: "larkcli:bot", label: "Bot", connector: "larkcli", identity: "bot" as const }] },
+      { ...base, tool_name: "Bash", outward_write: true, default_sender: "larkcli:bot" },
+      { ...base, tool_name: "Bash", outward_write: true, draft_sha256: "abc123" },
+      { ...base, tool_name: "Bash", outward_write: true, lint_report: { lang: "en" as const, soft_hints: [{ code: "EN_MSG_FILLER" as const, msg: "Filler phrase" }] } },
     ]) {
       const r = outboundBodyReview(ix);
       expect(r?.blocked).toBe(true);
       expect(r?.reasonKey).toBe("approval-action.message_preview_missing");
       expect(outboundApprovalAllowed(ix)).toBe(false);
     }
+  });
+
+  it("does not require a message preview for a non-message outward write", () => {
+    for (const ix of [
+      { ...base, tool_name: "Bash", outward_write: true },
+      { ...base, tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } },
+      { ...base, tool_name: "remote_vcs", outward_write: true },
+      { ...base, tool_name: "Bash", outward_write: true, decision_class: "outward" },
+    ]) {
+      expect(outboundBodyReview(ix)).toBeNull();
+      expect(outboundApprovalAllowed(ix)).toBe(true);
+      expect(isOutwardCard(ix)).toBe(true);
+    }
+  });
+
+  it("exempts an exact owner proposal without a preview even on an outward message tool", () => {
+    for (const ix of [
+      { ...base, owner_proposal: true, approval_batch_id: "batch_1", outward_write: true },
+      { ...base, tool_name: "message_send", owner_proposal: true, approval_batch_id: "batch_1", outward_write: true },
+      { ...base, tool_name: "Bash", owner_proposal: true, approval_batch_id: "batch_1", outward_write: true },
+      { ...base, owner_proposal: true, approval_batch_id: " batch_1 ", outward_write: true },
+    ]) {
+      expect(outboundBodyReview(ix)).toBeNull();
+      expect(outboundApprovalAllowed(ix)).toBe(true);
+      expect(isOutwardCard(ix)).toBe(true);
+    }
+    expect(outboundBodyReview({ ...base, tool_name: "message_send", owner_proposal: true, outward_write: true })?.reasonKey).toBe("approval-action.message_preview_missing");
+    expect(outboundBodyReview({ ...base, tool_name: "message_send", owner_proposal: true, approval_batch_id: "  ", outward_write: true })?.blocked).toBe(true);
   });
 
   it("does not gate decision_class alone or ordinary preview-less cards", () => {

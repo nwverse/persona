@@ -124,14 +124,17 @@ describe("an outward message's preview on its approval card", () => {
     expect(block.querySelector("[data-message-preview-blocked]")).not.toBeNull();
   });
 
-  it("blocks an empty preview with no subject or attachments, and fails closed without a preview on an outward card", async () => {
+  it("blocks an empty preview with no subject or attachments, fails closed without a preview on a message card, and allows a non-message outward command", async () => {
     await draw({ ...send, message_preview: {} });
     expect(preview()?.querySelector("[data-message-preview-blocked]")).not.toBeNull();
     expect(preview()?.querySelector("[data-message-preview-body]")).toBeNull();
     const { message_preview: _omitted, ...plain } = send;
-    await draw(plain);
+    await draw({ ...plain, tool_name: "message_send" });
     expect(preview()?.querySelector("[data-message-preview-blocked]")?.textContent).toBe(t("approval-action.message_preview_missing"));
     expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(true);
+    await draw(plain);
+    expect(preview()).toBeNull();
+    expect(host.querySelector<HTMLButtonElement>('[data-permission-action="allow"]')?.disabled).toBe(false);
     await draw({ ...plain, outward_write: false, tool_name: "Bash", tool_input: { command: "git status" } });
     expect(preview()).toBeNull();
     expect(host.querySelector("[data-approval-command-preview]")).not.toBeNull();

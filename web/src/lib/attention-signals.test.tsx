@@ -488,6 +488,48 @@ describe("已在需要你时又来一张卡（#4058）", () => {
       }
     });
 
+    it("非消息外发写入（被污染的 Bash 命令）：Allow 仍变「打开审阅」，保留 Deny 快捷动作", async () => {
+      const key = "persona.confirmOutwardActions";
+      const previous = localStorage.getItem(key);
+      localStorage.setItem(key, "0");
+      setConfirmationEnabled(false);
+      try {
+        const tainted = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } };
+        await show([session("a", "working")]);
+        await show([session("a", "needs_you")], [tainted]);
+        await act(async () => {});
+        expect(shown).toHaveLength(1);
+        expect(shown[0]?.ix).toBe(tainted.id);
+        expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["open", "deny"]);
+        expect(posted).toEqual([]);
+      } finally {
+        setConfirmationEnabled(previous !== "0");
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    });
+
+    it("精确提案外发卡：Allow 仍变「打开审阅」，保留 Deny 快捷动作", async () => {
+      const key = "persona.confirmOutwardActions";
+      const previous = localStorage.getItem(key);
+      localStorage.setItem(key, "0");
+      setConfirmationEnabled(false);
+      try {
+        const proposal = { ...perm, id: "p_owner_proposal", tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1" };
+        await show([session("a", "working")]);
+        await show([session("a", "needs_you")], [proposal]);
+        await act(async () => {});
+        expect(shown).toHaveLength(1);
+        expect(shown[0]?.ix).toBe(proposal.id);
+        expect(shown[0]?.actions?.map((a) => a.action)).toEqual(["open", "deny"]);
+        expect(posted).toEqual([]);
+      } finally {
+        setConfirmationEnabled(previous !== "0");
+        if (previous === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, previous);
+      }
+    });
+
     it("不能批的会话（approve=false）：不带按钮，照旧弹普通通知", async () => {
       const locked = { ...session("a", "needs_you"), source_kind: "codex_history", capabilities: { approve: false } } as Session;
       await show([{ ...locked, state: "working", status: "working" }]);

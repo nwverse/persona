@@ -25,9 +25,10 @@ export function isOutwardCard(ix: Interaction): boolean {
  *
  * A truncated preview without a complete editable draft blocks Allow even when attachments exist. A complete
  * preview with no text but a subject and/or attachments shows them and can be allowed. A complete preview with no
- * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward card with neither a
- * preview nor a non-blank editable draft is a missing body too. A non-outward card without a preview and without an
- * editable draft keeps its existing behavior.
+ * body, subject, attachments or editable draft is a missing body and blocks Allow. An outward message card with
+ * neither a preview nor a non-blank editable draft is a missing body too; a non-message outward write (a tainted
+ * command, deploy or other owner action) and an exact owner proposal show their full command or operation instead
+ * and are not blocked. A card without a preview and without an editable draft keeps its existing behavior.
  */
 export interface OutboundBodyReview {
   /** Canonical preview body; null when the preview has no non-blank text. */
@@ -52,11 +53,27 @@ function trimmed(value: string | undefined | null): string | null {
   return text ? text : null;
 }
 
+/** True when the card carries outbound message content: an outward message channel, an editable draft field (even
+ *  blank), sender choices, a frozen draft digest or a voice-lint report. Other outward writes carry none of these. */
+function hasMessageContent(ix: Interaction): boolean {
+  return outwardMessageChannel(ix.tool_name)
+    || typeof ix.editable_text === "string"
+    || (ix.sender_options?.length ?? 0) > 0
+    || trimmed(ix.default_sender) !== null
+    || trimmed(ix.draft_sha256) !== null
+    || (ix.lint_report !== undefined && ix.lint_report !== null);
+}
+
+/** Exact owner proposals show their complete arguments unclipped (mirrors server ask_cards.go). */
+function isExactOwnerProposal(ix: Interaction): boolean {
+  return ix.owner_proposal === true && trimmed(ix.approval_batch_id) !== null;
+}
+
 export function outboundBodyReview(ix: Interaction): OutboundBodyReview | null {
   const preview = ix.message_preview;
   const hasEditableDraft = trimmed(ix.editable_text) !== null;
   if (!preview && !hasEditableDraft) {
-    if (!isOutwardCard(ix)) return null;
+    if (!isOutwardCard(ix) || isExactOwnerProposal(ix) || !hasMessageContent(ix)) return null;
     return {
       body: null,
       subject: null,

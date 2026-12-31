@@ -216,8 +216,10 @@ it("opens the card for Allow on every outward card, complete or not, and keeps D
   const missing: Interaction = { ...perm, tool_name: "message_send" };
   const truncated: Interaction = { ...perm, tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
   const blankDraft: Interaction = { ...perm, outward_write: true, editable_text: "   " };
+  const tainted: Interaction = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } };
+  const proposal: Interaction = { ...perm, id: "p_proposal", tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1" };
   const complete: Interaction = { ...perm, tool_name: "message_send", message_preview: { body: "Ship it" } };
-  for (const ix of [missing, truncated, blankDraft, complete]) {
+  for (const ix of [missing, truncated, blankDraft, tainted, proposal, complete]) {
     expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
     expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
   }
@@ -232,8 +234,10 @@ it("opens the card for Allow on every outward card even when outward confirmatio
     const missing: Interaction = { ...perm, id: "p_missing", tool_name: "message_send" };
     const truncated: Interaction = { ...perm, id: "p_truncated", tool_name: "Bash", outward_write: true, message_preview: { body: "prefix", truncated: true, truncation_reason: "preview_cap", original_runes: 900 } };
     const blankDraft: Interaction = { ...perm, id: "p_blank", outward_write: true, editable_text: "   " };
+    const tainted: Interaction = { ...perm, id: "p_tainted", tool_name: "Bash", outward_write: true, tool_input: { command: "git push origin main" } };
+    const proposal: Interaction = { ...perm, id: "p_proposal", tool_name: "message_send", outward_write: true, owner_proposal: true, approval_batch_id: "batch_1" };
     const complete: Interaction = { ...perm, id: "p_complete", tool_name: "message_send", message_preview: { body: "Ship it" } };
-    for (const ix of [missing, truncated, blankDraft, complete]) {
+    for (const ix of [missing, truncated, blankDraft, tainted, proposal, complete]) {
       expect(planClick(note("allow", ix.id), [ix], Date.now())).toBeUndefined();
       expect(planClick(note("deny", ix.id), [ix], Date.now())).toEqual({ ix, allow: false, body: denyBody() });
     }

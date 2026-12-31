@@ -194,3 +194,49 @@ it("shows subject, body and attachment names together when the message has text"
   expect(attachments.match(/report\.pdf/g)).toHaveLength(2);
   expect(allowButton().disabled).toBe(false);
 });
+
+describe("non-message outward writes and exact owner proposals", () => {
+  it("allows a tainted shell command outward write with no message preview", async () => {
+    show({
+      id: "ix_taint", tool_name: "Bash", outward_write: true, decision_class: "outward",
+      summary: "Tainted session (external content) requested remote_vcs pivot: git push origin main",
+      tool_input: { command: "git push origin main" },
+      gated_command: { risk: "write", references: ["git"], line_count: 1 },
+    });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+    expect(allowButton().disabled).toBe(false);
+    act(() => allowButton().click());
+    await flush();
+    expect(api.calls).toEqual([{ allow: true }]);
+  });
+
+  it("allows an exact owner proposal without a preview and keeps owner reply enabled", async () => {
+    show({
+      id: "ix_owner", tool_name: "message_send", outward_write: true, owner_proposal: true,
+      approval_batch_id: "batch_1", owner_approval_phrases: ["approve"],
+      summary: "Exact owner proposal", no_hand_back: true,
+    });
+    await flush();
+    expect(host.querySelector("[data-message-preview-blocked]")).toBeNull();
+    expect(allowButton().disabled).toBe(false);
+    const reply = host.querySelector<HTMLButtonElement>('[data-permission-action="reply"]')!;
+    expect(reply.disabled).toBe(false);
+    act(() => reply.click());
+    await flush();
+    expect(api.calls.at(-1)).toMatchObject({ text: "approve", approval_reply_to: "ix_owner" });
+  });
+
+  it("still blocks a real message card missing a preview and a non-blank draft", async () => {
+    for (const tool_name of ["message_send", "larkx_send", "mail_send", "collab_send"]) {
+      api.calls.length = 0;
+      show({ id: `ix_missing_${tool_name}`, tool_name, outward_write: true });
+      await flush();
+      expect(host.querySelector("[data-message-preview-blocked]")).not.toBeNull();
+      expect(allowButton().disabled).toBe(true);
+      act(() => allowButton().click());
+      await flush();
+      expect(api.calls).toEqual([]);
+    }
+  });
+});
