@@ -373,7 +373,7 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
+	opaqueLookup    *codexhistory.OpaqueLookup // private opaque-id ledger: directory stamps, TTL and size bound live in codexhistory
 	takeovers       codexTakeovers
 	claudeTakeovers claude.TakeoverBook[claude.TakeoverPlan]
 	usageWindows    orchestrator.WindowsHolder // subscription rate-limit windows owner (agentexec/usagequota, #2432)
@@ -415,9 +415,9 @@ type Node struct {
 	// missingTranscripts: live Claudes seen working with no transcript found (transcript_missing.go).
 	missingTranscripts missingTranscripts
 
-	// share: what the node keeps of launcher switches outside the state records, shared by a resident node's Nodes
-	// (switch_share.go, attach.go); nil until the first use when attach set none (switches).
-	share atomic.Pointer[switchShare]
+	// carriedBooks are the resident node's books, set by attach; a node that serves one connection uses ownBooks (books).
+	carriedBooks *resident.Books
+	ownBooks     resident.Books
 
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
@@ -460,6 +460,7 @@ type Node struct {
 	mgrEpoch resident.ConnEpoch
 	// handsOn is what a resident node's connections hand on to each other; nil when this one is the node's only connection.
 	handsOn *nodeassistant.Resident
+	reviews *sessionexec.LoadedConnection[reviewSeat] // residentShare.reviews, nil like handsOn
 	// Resuming (attach_resume.go): a resident node keeps a connection whose transport ended resumeWindow for the
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
@@ -561,9 +562,8 @@ type Node struct {
 	// live in internal/modules/screen-share/nodescreen behind this port.
 	media screenport.Media
 	// links: the screen sessions (#6398, screenlink): a live screen whose phone asked for one has its RFB and video
-	// streams as channels of one session, so they can move between routes without losing a byte. nil: never.
-	links   screenport.Links
-	linksMu sync.Mutex // serialize session admission with module shutdown
+	// streams as channels of one session, so they can move between routes without losing a byte.
+	links machineops.ScreenLinks
 	// inputs: pixel scrolling (#7775, machineops/inputhelper): on a Mac, each paired 5900 stream is read for the phone's scroll
 	// records, which go to Persona Input. The RFB record parser is the screen-share module's InputWrap; without it the
 	// streams pass as they come.
@@ -725,7 +725,6 @@ func New(version string, args ...any) (*Node, error) {
 		}
 	}
 	n.SetUpdater(nil)
-	n.codices.index.logf = n.logf
 	// The write boundary last recorded on this computer, until a fetch succeeds (write_boundary_seed.go): a main
 	// conversation started before the manager answers does not start without it.
 	n.seedWriteBoundaryPolicy()
@@ -755,7 +754,7 @@ func New(version string, args ...any) (*Node, error) {
 	// on this computer's LAN and Tailscale addresses, only while a session is live, and never when the macOS firewall
 	// would ask about it. Without the module a live screen is the plain relayed stream.
 	if newLinks := screenport.New(); newLinks != nil {
-		n.links = newLinks(n.logger.Printf)
+		n.links.Set(newLinks(n.logger.Printf))
 	}
 	n.configureCodex(proto.CodexConfig{})
 	n.hosts = host.NewRegistry(nodeHosts(proto.EngineHerdr, false, n.logger.Printf)...) // herdr until engine.use, botmux until the hub says
@@ -840,6 +839,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.gateClosedSince, n.gateDropLogAt, n.gateDropCount, n.gateLoggedDrop = time.Now(), time.Time{}, 0, false
 	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
+	n.joinReviews()
+	n.books().Switches().Join(switchConnection{n})
 	runtimeextras.ApplyNodeLimits(n.peer, n.logger.Printf)
 	n.peer.AcceptTrace = true // the hub's trace, passed on by the manager: a send's span starts under it (admitAssistant)
 	n.peer.AcceptEpoch = true
@@ -973,7 +974,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.keepProbesFresh(ctx) // a message after a quiet spell finds its launcher's probe fresh (#9097)
 	n.startTodoTokensReconciler(ctx)
 	defer n.starts.close()
-	defer n.switches().leave(n) // the records of a switch still running go to the next connection's Node
+	defer n.stopReviews()
+	defer n.books().Switches().Leave(switchConnection{n}) // the records of a switch still running go to the next connection's Node
 	// First once the connection ended: the hook events it never sent are in the spool before the next one replays it.
 	defer n.hookOut.Wait(5 * time.Second)
 	defer n.terms.RevokeOutput()
@@ -1070,7 +1072,7 @@ func (n *Node) persistState(id string, v record.Saved) {
 	}
 	if err := n.notifyStateVer(id, v, ver, sd.ConnEpoch()); err != nil {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "send_error")
-		n.switches().keep(n, v)
+		n.books().Switches().Keep(switchConnection{n}, v)
 	} else if v.NamesCreation() {
 		devicewire.ShareCreationLog(n.logf, id, "node_notify", "sent_unacknowledged")
 	}
@@ -1106,7 +1108,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}
 	forgetOfflineScan()
 	n.flushSegmentInputs()
-	n.switches().receive(n)
+	n.books().Switches().Receive(switchConnection{n}, n.state)
+	n.takeReviews()
 	n.state.ClearStoppedTasks(n.takeStoppedTasks)
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error { return n.recoverAssistantSend(ctx, id, text) })
 	panes := n.state.Panes()
@@ -1959,7 +1962,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, localext.SelectionError(assistantskills.ErrReference)
 		}
 		if err := n.switchNowElsewhere(method, p.SessionID, params); err != nil {
-			return nil, err // the runtime would take the message without the switch (launcher_switch.go)
+			return nil, err // the runtime would take the message without the switch (sessionexec/switchflow/launcher.go)
 		}
 		dctx := runtimeextras.WithRuntimeDispatchCtx(ctx, gen, false)
 		if isAgyDesktopSessionID(p.SessionID) {
@@ -2315,7 +2318,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.memoryOwner().Handle(a)
-	case "session.switch": // the switch picked a moment before, carried out now with no message (launcher_switch.go)
+	case "session.switch": // the switch picked a moment before, carried out now with no message (sessionexec/switchflow/launcher.go)
 		var to struct {
 			From string `json:"from"`
 		}
@@ -2519,7 +2522,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		until := time.Now().Add(claude.AnswerWait)
 		if dl.Multi || dl.Rev != "" { // no key lands in a message being typed, nor a message between the check and the key
-			if err := n.switchingRefusal(p.SessionID); err != nil { // a launcher switch, maybe on the last connection's Node
+			if err := n.switching().Refusal(p.SessionID); err != nil { // a launcher switch, maybe on the last connection's Node
 				return nil, err
 			}
 			unlock, err := n.execution().Writes().Enter(ctx, p.SessionID)
@@ -2903,7 +2906,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.seen": // the user saw it in Persona: only a runtime keeping its own unread mark is told (runtimes_calls.go)
 		return ok(nil)
 	case "codex.settings":
-		list, err := n.getCodexSettings()
+		list, err := codexSettingsWire(n.codexHome())
 		return map[string]any{"settings": list}, err
 	case "codex.settings.set":
 		var a struct {
@@ -2913,10 +2916,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		if err := n.setCodexSetting(a.Key, a.Value); err != nil {
+		if err := codexhome.SetSetting(n.codexHome(), a.Key, a.Value); err != nil {
 			return nil, err
 		}
-		list, err := n.getCodexSettings()
+		list, err := codexSettingsWire(n.codexHome())
 		return map[string]any{"settings": list}, err
 	case "agy.settings":
 		list, err := n.getAgySettings()
@@ -3607,7 +3610,9 @@ func (n *Node) privateChat(id string) focusbox.Client {
 			return n.sessionScope == nil && !n.codexBlocked(id) && rolloutUUID(src.thread) && codexDesktopChat(src)
 		},
 		func() bool { return n.hasSessionContentTaint(id) }).
-		WithHistory(codexHistoryDBPath, readSQLiteJSON).
+		WithHistory(func(home string) string {
+			return codexhistory.HistoryDBPath(home, codexNumberedDBGlob)
+		}, readSQLiteJSON).
 		WithQueue(func() string {
 			if !codexDesktopChat(codexSource{home: src.home, thread: src.thread, path: rolloutPath(src.home, src.thread)}) {
 				return ""

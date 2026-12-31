@@ -1200,8 +1200,8 @@ of entry goes through the same design. The central lists keep the entries they h
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
      (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
      Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
-     #16183 wrote it, which `registerLoop` then adds the listed loops through;
-  4. `registerRoutes` and `registerLoop` (#7891);
+     #16183 wrote it;
+  4. `registerRoutes` and `registerLoop` in `server/internal/assistant/seam_slots.go` (#16163, #7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
   Until a slot exists, its entries go where they went before. The route calls already in `New`, and the tools and
@@ -1238,6 +1238,9 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   `Registry.Register` a name another module took. `seam.NewRoute(pattern, serve)` refuses a pattern in neither
   `assistantwire.Routes` nor `assistantwire.InboxRoutes` and a nil handler, and `Kernel.Route` a pattern already
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
+- **Domain entries.** `registerRoutes` and `registerLoop` reject zero names, duplicate names within each kind and nil
+  functions during `init`. Before other modules register, `New` binds each route group through `routesThrough` under its
+  own module name and any loops under `assistant-loops`. The registry checks for collisions across modules.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
   is a defect. It offers shared services (`Route`, `Full`, `BodyError` and `Publish`) and the slots that replace
   central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot` below).
@@ -1282,7 +1285,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   and fails on a listed name among them.
 - **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
   zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
-  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  `Registry.StartLoops` once, after the loops it lists and before `s.schedule().ScheduleLoop(ctx)`, and each registered loop runs on a
   goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
   base's `knowledge-archive` and `knowledge-history` loops.
 - **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
@@ -1456,6 +1459,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - direct top-level `s.X(…)` calls in the assistant's `New` in `service.go`, by method name (`s.archiveRoutes`), with new route groups going through `registerRoutes`;
+  - `go` statements in `Service.Run` in `service_run.go`, including conditional starts, by callee (`s.a2aLoop`), with new loops going through `registerLoop`;
   - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
@@ -3231,6 +3236,12 @@ does not count, so the ratchets measure state, not only files:
   fields form eleven groups. `TestSessionRecordGroups` lets only the file that declares a group write its fields, and
   refuses an exported name that takes or gives a whole record. Tests outside the package make and read records through
   `record/recordtest`, in the stored format.
+
+- **Starting an agent again in its terminal**: `sessionexec/switchflow` owns the one order for a move to another
+  launcher, another CLI or a permission mode no key reaches, and the books of what is under way (`switchflow.Book`,
+  held by the resident process through `resident.Books`). A CLI answers only for itself, through `Source`, `Target`,
+  `Relauncher` and `Restarter`; the root says where a session runs and does what its terminals are asked. When to look
+  again, what may be sent twice and what a failure goes back to change there and nowhere else.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

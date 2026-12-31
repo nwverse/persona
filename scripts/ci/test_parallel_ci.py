@@ -34,7 +34,7 @@ class RuntimesParallelTests(unittest.TestCase):
         (tmp / "scripts/ci").mkdir(parents=True)
         (tmp / "sdk/ts").mkdir(parents=True)
         (tmp / "bin").mkdir()
-        for name in ("runtimes.sh", "common.sh", "run.py"):
+        for name in ("runtimes.sh", "common.sh", "run.py", "node-test-shard-hook.mjs"):
             shutil.copyfile(ROOT / "scripts/ci" / name, tmp / "scripts/ci" / name)
         (tmp / "scripts/ci/opencode-contract.mjs").write_text(
             'import fs from "node:fs";\n'
@@ -233,6 +233,52 @@ exec {real_node!r} "$@"
             ]
             self.assertEqual(sorted(seen_agy_files), expected_agy)
             self.assertEqual(len(seen_agy_files), len(set(seen_agy_files)))
+
+    def test_node_test_shard_hook_partitions_target_file_disjointly(self):
+        with tempfile.TemporaryDirectory(prefix="persona-node-hook-") as tmp_str:
+            tmp = Path(tmp_str)
+            hook = ROOT / "scripts/ci/node-test-shard-hook.mjs"
+            target = tmp / "queue-handoff.test.js"
+            other = tmp / "other.test.js"
+            target.write_text(
+                "import { test } from 'node:test'\n"
+                "for (const i of [1, 2, 3, 4, 5, 6, 7]) {\n"
+                "  test(`qh-${i}`, () => { console.log(`RAN_QH_${i}`) })\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            other.write_text(
+                "import { test } from 'node:test'\n"
+                "test('other-1', () => { console.log('RAN_OTHER_1') })\n",
+                encoding="utf-8",
+            )
+            seen = []
+            for idx in (1, 2, 3):
+                env = dict(
+                    os.environ,
+                    PERSONA_NODE_TEST_SPLIT_FILE="queue-handoff.test.js",
+                    PERSONA_NODE_TEST_SPLIT_SHARD=f"{idx}/3",
+                )
+                proc = subprocess.run(
+                    ["node", "--import", str(hook), "--test", str(target), str(other)],
+                    cwd=tmp,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                # Non-target file runs in full on every invocation (TAP prefixes console.log with `# `).
+                self.assertIn("RAN_OTHER_1", proc.stdout)
+                shard_ran = [
+                    line.lstrip("# ").strip()
+                    for line in proc.stdout.splitlines()
+                    if line.lstrip("# ").strip().startswith("RAN_QH_")
+                ]
+                self.assertTrue(shard_ran, proc.stdout)
+                seen.extend(shard_ran)
+            self.assertEqual(sorted(seen), [f"RAN_QH_{i}" for i in range(1, 8)])
+            self.assertEqual(len(seen), len(set(seen)))
 
     def test_opencode_contract_rejects_unknown_version_and_invalid_shard(self):
         script = ROOT / "scripts/ci/opencode-contract.mjs"
@@ -542,6 +588,9 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         text = (ROOT / "scripts/ci/core-install.py").read_text(encoding="utf-8")
         self.assertIn("concurrent.futures.ThreadPoolExecutor", text)
         self.assertIn('*(f"./cmd/{program}" for program in PROGRAMS)', text)
+        self.assertIn("warm shared Go package exports", text)
+        self.assertIn("_default_gzip_level", text)
+        self.assertIn("_gzip_file", text)
         self.assertIn("prepare_containers", text)
         self.assertIn("core_edition.sh", text)
         self.assertIn("_make_work_dir", text)
@@ -549,6 +598,23 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertIn("run_full_install_and_checks", text)
         self.assertIn("client_ip=core.ip", text)
         self.assertIn("client_ip=full.ip", text)
+
+    def test_core_install_stored_gzip_writes_valid_rfc1952_stream(self):
+        import gzip
+        spec = importlib.util.spec_from_file_location("core_install_gzip_test", ROOT / "scripts/ci/core-install.py")
+        ci_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ci_mod)
+        with tempfile.TemporaryDirectory(prefix="persona-core-gz-") as tmp_str:
+            src = Path(tmp_str) / "sample-bin"
+            payload = b"persona-core-install-stored-gzip-payload" * 1024
+            src.write_bytes(payload)
+            ci_mod._gzip_file(src, "-0")
+            gz_path = Path(str(src) + ".gz")
+            self.assertTrue(gz_path.exists())
+            with gzip.open(gz_path, "rb") as f:
+                self.assertEqual(f.read(), payload)
+            with mock.patch.dict(os.environ, {"PERSONA_CI_GZIP_LEVEL": "-9"}):
+                self.assertEqual(ci_mod._default_gzip_level(Path(tmp_str)), "-9")
 
     def test_server_vet_lpt_partition_covers_every_package_disjointly(self):
         spec = importlib.util.spec_from_file_location("server_vet_under_test", ROOT / "scripts/ci/server-vet.py")
@@ -599,6 +665,14 @@ class ServerBuildSubLanesTests(unittest.TestCase):
         self.assertEqual(site.since(0, client_ip="172.18.0.3"), ["/dl/core-personad-linux-amd64.gz", "/dl/core-SHA256SUMS"])
         self.assertEqual(site.since(0, client_ip="172.18.0.4"), ["/dl/personad-linux-amd64.gz", "/dl/SHA256SUMS"])
         self.assertEqual(len(site.since(0)), 4)
+        self.assertEqual(
+            ci_mod.full_names(["/dl/core-latest.json", "/dl/android.json", "/dl/core-SHA256SUMS"]),
+            [],
+        )
+        self.assertEqual(
+            ci_mod.full_names(["/dl/android.json", "/dl/personad-linux-amd64.gz"]),
+            ["/dl/personad-linux-amd64.gz"],
+        )
 
     def test_core_smoke_and_samples_skip_dwarf_and_overlap_postgres(self):
         smoke_text = (ROOT / "scripts/ci/core-only-smoke.py").read_text(encoding="utf-8")
