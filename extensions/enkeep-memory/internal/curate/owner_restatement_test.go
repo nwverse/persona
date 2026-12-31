@@ -494,6 +494,30 @@ func TestRestoreRemarkKeepsOriginalRetiredAndMergesOriginalOnRestore(t *testing.
 	}
 }
 
+func TestRestoreWrongLineagesMergesOriginalAndDoesNotRestoreIt(t *testing.T) {
+	h := newOwnerRestatementHarness(t, time.UTC)
+	h.seedOld(1)
+	h.markWrong(true)
+	r := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
+	if r == "" || r == h.oldID {
+		t.Fatalf("restatement ID=%q", r)
+	}
+
+	h.st.Lock()
+	defer h.st.Unlock()
+	a := h.st.S.Entries[h.oldID]
+	spec := store.WrongLineageForEntry(a)
+	if err := h.c.restoreWrongLineages([]entry.LineageTombstone{spec}, entry.Verdict{
+		Mark: "right", At: "2026-12-03T11:00:00Z", By: "user",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := h.st.S.Entries[h.oldID]
+	if got == nil || got.Live() || got.Status != entry.Retired || got.MergedInto != r {
+		t.Fatalf("original was restored instead of remaining merged: %+v", got)
+	}
+}
+
 func TestRestoreWrongLineagesReturnsMergeErrorAndKeepsOriginalRetired(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
