@@ -142,16 +142,30 @@ func rejectItemWrite(res *kbwire.ItemsWriteAck, index int, conflict *kbwire.Item
 	res.Skipped++
 }
 
+// canonicalTargetByNames resolves a canonical record through the store's alias/name cache. It covers requests
+// without a canonical key whose own ID or aliases name an existing canonical item.
+func (e *Engine) canonicalTargetByNames(it *Item) (*Item, bool) {
+	if e == nil || e.Store == nil || it == nil {
+		return nil, false
+	}
+	for _, name := range itemLookupNames(it) {
+		if named, ok := e.Store.canonicalItemByName(it.Kind, name); ok && canonicalPairCompatible(named, it) {
+			return named, true
+		}
+	}
+	return nil, false
+}
+
 // admitItemWrite re-reads every target named by the incoming item inside the caller's ingestion critical section.
 // It returns the fresh primary target, the account that may legally complete a legacy shell, or a permanent
 // conflict. It never writes: the caller persists the normal merge and the account completion together.
-func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, source string) (*Item, string, *kbwire.ItemConflict) {
+func (e *Engine) admitItemWrite(old *Item, incoming *Item, source string) (*Item, string, *kbwire.ItemConflict) {
 	if e == nil || e.Store == nil || incoming == nil {
 		return old, "", nil
 	}
 	ordered := make([]*Item, 0, 2)
 	seen := map[string]bool{}
-	add := func(id string) {
+	addID := func(id string) {
 		if id == "" || seen[id] {
 			return
 		}
@@ -161,11 +175,18 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 		}
 	}
 	if old != nil {
-		add(old.ID)
+		addID(old.ID)
 	}
-	if tokens != nil {
-		for _, candidate := range tokens.candidates(e.Store, incoming) {
-			add(candidate.ID)
+	names := itemLookupNames(incoming)
+	if old != nil {
+		names = append(names, itemLookupNames(old)...)
+	}
+	for _, name := range names {
+		if direct, ok := e.Store.Item(incoming.Kind, name); ok {
+			addID(direct.ID)
+		}
+		if named, ok := e.Store.canonicalItemByName(incoming.Kind, name); ok {
+			addID(named.ID)
 		}
 	}
 	if len(ordered) == 0 {
@@ -177,11 +198,12 @@ func (e *Engine) admitItemWrite(tokens *itemTokens, old *Item, incoming *Item, s
 	inRefs := normalizedSourceRefs(incoming.Sources, fallbackIn)
 	inChannels := sourceChannelSet(inRefs, fallbackIn)
 	inAccounts, inAccountsValid := sourceAccountSet(inRefs)
-	active := larkLikeSource(source) || larkLikeSource(incoming.Source) || hasLiveKBRef(inRefs)
+	active := larkLikeSource(source) || larkLikeSource(incoming.Source) || hasLiveKBRef(inRefs) || len(inAccounts) > 0
 	for _, candidate := range ordered {
 		fallbackOld := fallbackSourceChannel(e.itemSource(candidate))
 		oldRefs := normalizedSourceRefs(candidate.Sources, fallbackOld)
-		if larkLikeSource(fallbackOld) || hasLiveKBRef(oldRefs) {
+		oldAccounts, _ := sourceAccountSet(oldRefs)
+		if larkLikeSource(fallbackOld) || hasLiveKBRef(oldRefs) || len(oldAccounts) > 0 {
 			active = true
 		}
 	}

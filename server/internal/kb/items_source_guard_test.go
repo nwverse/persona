@@ -151,7 +151,7 @@ func TestAdmissionRereadsTargetAfterSourceChange(t *testing.T) {
 		kbwire.SourceRef{Channel: "lark", Account: "account-work", Entry: "search"})
 	incoming := ItemFromWire(wireItem)
 	incoming.Source = "lark"
-	fresh, _, conflict := e.admitItemWrite(nil, stale, &incoming, "lark")
+	fresh, _, conflict := e.admitItemWrite(stale, &incoming, "lark")
 	if conflict == nil || conflict.Code != itemConflictSource || conflict.Reason != reasonCrossSource {
 		t.Fatalf("conflict = %+v, want cross-source refusal after reread", conflict)
 	}

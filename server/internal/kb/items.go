@@ -58,22 +58,25 @@ func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.
 		old, directOK := e.Store.Item(it.Kind, it.ID)
 		ok := directOK
 		aliasTarget := false
-		hasLookupNames := it.CanonicalKey != "" || len(it.Aliases) > 0 || it.URL != ""
-		if !ok && hasLookupNames {
-			// Resolve aliases, canonical-key tokens and links for every request, including one without kid.
+		if !ok && it.CanonicalKey != "" {
+			// Canonical sightings also match non-canonical stubs by ID, alias or link token.
 			old, ok = aligned.find(e.Store, &it)
+		}
+		if !ok {
+			// Without kid, the request's own ID may still be an alias of a canonical record.
+			old, ok = e.canonicalTargetByNames(&it)
 			aliasTarget = ok
 		}
 		completion := ""
-		if ok || hasLookupNames {
+		if ok {
 			var conflict *kbwire.ItemConflict
-			old, completion, conflict = e.admitItemWrite(&aligned, old, &it, source)
+			old, completion, conflict = e.admitItemWrite(old, &it, source)
 			if conflict != nil {
 				rejectItemWrite(&res, index, conflict)
 				continue
 			}
-			if old != nil && !directOK {
-				ok, aliasTarget = true, true
+			if old != nil && !directOK && it.CanonicalKey == "" {
+				aliasTarget = true
 			}
 		}
 		if it.CanonicalKey != "" || aliasTarget {
