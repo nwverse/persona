@@ -103,8 +103,70 @@ func TestEndDepartedEndsRestoredCardWithNodeClockAhead(t *testing.T) {
 	}, func(string, string) (proto.Session, bool) {
 		return proto.Session{}, false
 	}, func(proto.Session) bool { return false })
-	if ended := b.EndDeparted(over, &nativeStore{}); len(ended) != 1 || len(b.Views()) != 0 {
+	if ended := b.EndDeparted(ix.MachineID, over, &nativeStore{}); len(ended) != 1 || len(b.Views()) != 0 {
 		t.Fatalf("EndDeparted ended %d cards, %d left; want 1 ended and 0 left", len(ended), len(b.Views()))
+	}
+}
+
+func TestEndDepartedNativeArchiveOnlyThroughKnownOccurrence(t *testing.T) {
+	var b Book
+	ix := codexQuestion("cxq_restored")
+	restored, err := b.Restore(ix, nativeRestoreStub{rec: &db.InteractionRecord{Interaction: ix, Status: "pending"}}, Grace{})
+	if err != nil || restored.Card() == nil {
+		t.Fatalf("Restore = (%+v, %v)", restored, err)
+	}
+	later, unknown := codexQuestion("cxq_later"), codexQuestion("cxq_undated")
+	later.CreatedAt, unknown.CreatedAt = ix.CreatedAt.Add(time.Nanosecond), time.Time{}
+	newCard, undated := putNative(t, &b, later), putNative(t, &b, unknown)
+	session := proto.CodexSessionID(ix.SessionID)
+	list := NodeList{Machine: ix.MachineID, Evidence: true, ArchivedThrough: map[proto.CodexSessionID]time.Time{session: ix.CreatedAt}}
+	end := func() []*Card {
+		b.SyncListed(list, time.Now())
+		return b.EndDeparted(ix.MachineID, codexq.Weighed{}, &nativeStore{})
+	}
+	if len(end()) != 0 {
+		t.Fatal("a cutoff alone cannot confirm an archive")
+	}
+	list.ArchivedSessions = []proto.CodexSessionID{session}
+	if ended := end(); len(ended) != 1 || ended[0] != restored.Card() || !b.IsCurrent(newCard) || !b.IsCurrent(undated) {
+		t.Fatal("only the restored question at the cutoff should end")
+	}
+}
+
+func TestEndDepartedNativeArchiveUsesLatestListingOnItsMachine(t *testing.T) {
+	var b Book
+	ix := codexQuestion("cxq_archived")
+	card := putNative(t, &b, ix)
+	other := codexQuestion("cxq_other")
+	other.MachineID = "second"
+	otherCard := putNative(t, &b, other)
+	list := NodeList{Machine: ix.MachineID, Evidence: true, ArchivedSessions: []proto.CodexSessionID{proto.CodexSessionID(ix.SessionID)}}
+	end := func(machine string) int { return len(b.EndDeparted(machine, codexq.Weighed{}, &nativeStore{})) }
+	b.SyncListed(list, time.Now())
+	if end(other.MachineID) != 0 || !b.IsCurrent(card) || !b.IsCurrent(otherCard) {
+		t.Fatal("one machine's archive was applied to another machine's pass")
+	}
+	b.SyncListed(NodeList{Machine: ix.MachineID, Evidence: true}, time.Now())
+	if end("") != 0 {
+		t.Fatal("an older archive survived a newer listing without archive evidence")
+	}
+	list.Cards = map[string]proto.Interaction{ix.ID: ix}
+	b.SyncListed(list, time.Now())
+	if end("") != 0 {
+		t.Fatal("the node still lists the question")
+	}
+	list.Cards = nil
+	b.SyncListed(list, time.Now())
+	answer := "a"
+	list.Facts = []proto.CodexQuestionFact{{SessionID: proto.CodexSessionID(ix.SessionID), CallID: proto.CodexCallID(ix.ToolUseID), CreatedAt: ix.CreatedAt, Answer: &answer}}
+	got := b.SyncListed(list, time.Now())
+	if got.Settled[card].Status() != "resolved" || end("") != 0 {
+		t.Fatal("a receipt must win even if saving it has to wait")
+	}
+	list.Facts = nil
+	b.SyncListed(list, time.Now())
+	if end(ix.MachineID) != 1 || b.IsCurrent(card) || !b.IsCurrent(otherCard) {
+		t.Fatal("only the archived machine's unlisted question should end")
 	}
 }
 

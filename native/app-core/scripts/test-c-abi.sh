@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Compile an independent C client against the exact release library and check its dynamic C exports (#8560, #8912).
-# The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, answer and
+# The client replays the unchanged spec fixtures through every pure C projection: sort's empty_list, Needs You (18),
+# Assistant entries (52 snapshots + 10 grouped trays), answer and
 # display_answer (15 + 9 cases), stream_chunks (21), stream_repair (80 complete objects, #9241),
 # plain_open_fence (5 explicit + 31 source-derived expectations, #9563), turns (57 static
 # cases with the checked-in current-iOS overlay applied by the client), task_index (5 complete expected objects plus
 # the background receipt), viewed_images
 # (ordinary post-overlay and source-derived folded complete objects, #9017), and all 21 recents fixture objects (#9654).
-# Malformed inputs
-# must return empty buffers and a deliberately wrong expectation must be detected, per domain.
+# It also creates one runtime per sync-driver case and independently encodes commands and expected replies in C11.
+# Malformed inputs must return empty buffers and a deliberately wrong expectation must be detected, per domain.
 # This is Linux host ABI evidence only, not Swift importer, Apple ABI, NAPI, device or performance evidence.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -21,11 +22,12 @@ command -v "$NM_BIN" >/dev/null 2>&1 || { printf 'test-c-abi: FAIL nm not found:
 [ -f "$RELEASE" ] || { printf 'test-c-abi: FAIL build the exact release library first: %s\n' "$RELEASE" >&2; exit 2; }
 [ -f "$WORK/tests/c_abi_smoke.c" ] || { printf 'test-c-abi: FAIL missing C client source\n' >&2; exit 2; }
 [ -d "$ROOT/spec/fixtures/lines/ios" ] || { printf 'test-c-abi: FAIL missing fixture corpus: %s\n' "$ROOT/spec/fixtures" >&2; exit 2; }
+[ -d "$ROOT/spec/fixtures/sync-driver" ] || { printf 'test-c-abi: FAIL missing sync-driver corpus\n' >&2; exit 2; }
 mkdir -p "$OUT"
 "$CC_BIN" -std=c11 -Wall -Wextra -Werror -pedantic \
   -I"$WORK/crates/persona-core-ffi/include" "$WORK/tests/c_abi_smoke.c" \
   -L"$WORK/target/release" -Wl,-rpath,"$WORK/target/release" -lpersona_core -o "$OUT/c_abi_smoke"
-"$OUT/c_abi_smoke" "$ROOT/spec/fixtures"
+"$OUT/c_abi_smoke" "$ROOT/spec/fixtures" "$WORK/tests/entries_manifest.json"
 "$NM_BIN" -D --defined-only "$RELEASE" > "$OUT/exports.txt"
 python3 -I -c 'import pathlib,re,sys
 header=pathlib.Path(sys.argv[1]).read_text()

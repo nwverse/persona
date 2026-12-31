@@ -4,8 +4,13 @@ import json
 import os
 import sqlite3
 import threading
+import time
+from contextlib import contextmanager
 
+from .mention_marks import same_answer
 from .real import owner_reaction_keys
+
+MAIN_STREAM = "main"  # The anchor of an answer in the chat itself; one in a topic has "topic:" and the topic's root.
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -22,8 +27,22 @@ CREATE INDEX IF NOT EXISTS messages_chat ON messages (chat, position);
 CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NOT IN ('', '0');
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT, account TEXT, owner TEXT);
+CREATE TABLE IF NOT EXISTS outbound_deliveries (
+  ref TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  extension TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'offered', created_at REAL NOT NULL, deadline REAL NOT NULL,
+  matched_at REAL NOT NULL DEFAULT 0, message_id TEXT NOT NULL DEFAULT '', anchor TEXT NOT NULL DEFAULT '',
+  request TEXT NOT NULL DEFAULT '', after_seq INTEGER NOT NULL DEFAULT 0, expired INTEGER NOT NULL DEFAULT 0,
+  mentions TEXT NOT NULL DEFAULT '', topic_group INTEGER);
+CREATE INDEX IF NOT EXISTS outbound_deliveries_deadline ON outbound_deliveries (deadline);
+CREATE TABLE IF NOT EXISTS outbound_echoes (
+  message_id TEXT NOT NULL, ref TEXT NOT NULL, PRIMARY KEY (message_id, ref));
 CREATE TABLE IF NOT EXISTS pending_reactions (
-  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
+  account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, target TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account, request));
+CREATE TABLE IF NOT EXISTS active_reactions (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, target TEXT NOT NULL, request TEXT NOT NULL,
+  fold_key TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, UNIQUE (account, request));
+CREATE INDEX IF NOT EXISTS active_reactions_target ON active_reactions (account, target);
 CREATE TABLE IF NOT EXISTS guest_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0,
   created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
@@ -33,13 +52,32 @@ CREATE TABLE IF NOT EXISTS guest_pace (
 CREATE TABLE IF NOT EXISTS trusted_requests (
   id TEXT PRIMARY KEY, chat TEXT NOT NULL, sender TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
   trigger TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0, account TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS agent_delivery_modes (
+  request TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, sender TEXT NOT NULL,
+  delivery_mode TEXT NOT NULL, source_text TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reaction_triggers (
+  account TEXT NOT NULL, message TEXT NOT NULL, emoji TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
+  reply_target TEXT NOT NULL DEFAULT '', chat TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS command_threads (
   command_group TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, created_at REAL NOT NULL,
   PRIMARY KEY (command_group, chat));
 CREATE TABLE IF NOT EXISTS reactions (
-  id TEXT PRIMARY KEY, mine TEXT NOT NULL DEFAULT '[]', checked_at REAL NOT NULL DEFAULT 0);
+  account TEXT NOT NULL DEFAULT '', id TEXT NOT NULL, mine TEXT NOT NULL DEFAULT '[]',
+  checked_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (account, id));
+CREATE TABLE IF NOT EXISTS pending_agent_handovers (
+  id TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, payload TEXT NOT NULL,
+  created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS pending_agent_handovers_account ON pending_agent_handovers (account, created_at);
 """
+
+
+# How long a reaction that already handed its message over is remembered. Longer than any message is kept, so taking
+# the reaction off and putting it back on does not hand the message over again once the message itself is pruned.
+REACTION_TRIGGER_KEEP_SECONDS = 400 * 86400
+# Matches the hub's RunMost (4 hours): an unanswered in-flight run older than this never blocks DONE forever.
+ACTIVE_REACTION_TTL_SECONDS = 4 * 3600
 
 
 _UPSERT_FEED_CHAT_SQL = """
@@ -78,6 +116,20 @@ ORDER BY +position DESC, at DESC, seq DESC
 LIMIT ?
 """
 
+# Whether an echo may still confirm a delivery at :now.
+_OPEN = "(state = 'succeeded' OR state = 'offered' AND deadline > :now)"
+# Whether the words of a delivery may confirm it: not when they may be a mention and it was not kept of whom.
+_BY_WORDS = "(mentions != '' OR fingerprint NOT LIKE '%@%' AND fingerprint NOT LIKE '%<at%')"
+
+
+_FORGET = ("INSERT INTO meta (key, value) VALUES ('forgotten', '1')"
+           " ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
+
+
+def _literal_like_pattern(query):
+    escaped = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return "%" + escaped + "%"
+
 
 def _feed_chat_params(item, checked_at):
     if not isinstance(item, dict):
@@ -112,13 +164,21 @@ def _feed_chat_params(item, checked_at):
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, clock=time.time):
+        self.clock = clock
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()  # create_outbound_delivery reads while it writes.
+        self._wal_checkpoint_pending = False
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA secure_delete = ON")
+        # WAL lets the WebSocket receive loop and background history/feed writes read and write concurrently
+        # without "database is locked"; busy_timeout waits out short contention instead of failing, and NORMAL is
+        # crash-safe enough for this cache. secure_delete still zeroes deleted bytes inside the database.
+        self._db.execute("PRAGMA busy_timeout = 5000")
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
         self._db.executescript(SCHEMA)
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(sends)")}
         if "account" not in columns:
@@ -148,6 +208,13 @@ class Store:
             self._db.execute("ALTER TABLE messages ADD COLUMN recalled INTEGER NOT NULL DEFAULT 0")
         if "deleted" not in columns:
             self._db.execute("ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
+        # What the message itself said about its chat (said_kind), which outlives the chat's own row: any later message
+        # writes that one again. Older messages said nothing that was kept.
+        if "said_kind" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN said_kind TEXT NOT NULL DEFAULT ''")
+        # Feishu gave no time for the message: at is when this computer first saw it, good for sorting only.
+        if "at_missing" not in columns:
+            self._db.execute("ALTER TABLE messages ADD COLUMN at_missing INTEGER NOT NULL DEFAULT 0")
         # Set only while guest answers are paced (guest_pace.py): held = a draft of this request went to the owner,
         # yielded = the owner took the conversation over after the request was handed to the hub.
         columns = {r["name"] for r in self._db.execute("PRAGMA table_info(guest_requests)")}
@@ -179,6 +246,28 @@ class Store:
         ):
             if col not in columns:
                 self._db.execute("ALTER TABLE chats ADD COLUMN %s %s" % (col, ddl))
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(pending_reactions)")}
+        if "target" not in columns:
+            self._db.execute("ALTER TABLE pending_reactions ADD COLUMN target TEXT NOT NULL DEFAULT ''")
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(reaction_triggers)")}
+        if "chat" not in columns:
+            self._db.execute("ALTER TABLE reaction_triggers ADD COLUMN chat TEXT NOT NULL DEFAULT ''")
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(reactions)")}
+        if "account" not in columns:
+            # Pre-isolation reactions rows have no owning account and cannot safely be attributed to any account.
+            self._db.execute("DROP TABLE reactions")
+            self._db.execute(
+                "CREATE TABLE reactions ("
+                "account TEXT NOT NULL DEFAULT '', id TEXT NOT NULL, mine TEXT NOT NULL DEFAULT '[]', "
+                "checked_at REAL NOT NULL DEFAULT 0, PRIMARY KEY (account, id))"
+            )
+        # Deliveries from before these columns do not say where their answer goes: only a report confirms them.
+        columns = {r["name"] for r in self._db.execute("PRAGMA table_info(outbound_deliveries)")}
+        for col, ddl in (("anchor", "TEXT NOT NULL DEFAULT ''"), ("request", "TEXT NOT NULL DEFAULT ''"),
+                         ("after_seq", "INTEGER NOT NULL DEFAULT 0"), ("expired", "INTEGER NOT NULL DEFAULT 0"),
+                         ("mentions", "TEXT NOT NULL DEFAULT ''"), ("topic_group", "INTEGER")):
+            if col not in columns:
+                self._db.execute("ALTER TABLE outbound_deliveries ADD COLUMN %s %s" % (col, ddl))
         # 0.1 named a direct chat it saw only through the user's own messages 私聊 ("direct chat") for good.
         self._db.execute("UPDATE chats SET name = '' WHERE kind = 'dm' AND name = '私聊'")
         self._db.commit()
@@ -238,8 +327,36 @@ class Store:
                     "UPDATE trusted_requests SET account = ? WHERE id = ? AND account = ''", (owner, req_id),
                 )
 
+    @property
+    def wal_checkpoint_pending(self):
+        with self._lock:
+            return self._wal_checkpoint_pending
+
+    def _checkpoint_wal(self):
+        """Truncate the WAL sidecar so deleted plaintext does not linger in larkx.db-wal after pruning.
+
+        Returns True when SQLite reports busy == 0 (WAL truncated), False when a concurrent reader blocked
+        truncation or a SQLite error occurred.
+        """
+        try:
+            row = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.Error:
+            return False
+        return row is not None and int(row[0]) == 0
+
+    def flush_wal_checkpoint(self):
+        """Retry a deferred WAL truncation once readers release their snapshots. True when no truncation is pending."""
+        with self._lock:
+            if not self._wal_checkpoint_pending:
+                return True
+            ok = self._checkpoint_wal()
+            self._wal_checkpoint_pending = not ok
+            return ok
+
     def close(self):
         with self._lock:
+            ok = self._checkpoint_wal()
+            self._wal_checkpoint_pending = not ok
             self._db.close()
 
     def _all(self, sql, *args):
@@ -256,32 +373,129 @@ class Store:
             self._db.commit()
             return cur.rowcount
 
-    def add_message(self, m, sender_name, mine, *, history_only=False):
-        """Keeps a message once; True when it is new. If an existing message is later seen as recalled or deleted,
-        persists that state while still returning False."""
+    @contextmanager
+    def _writing(self):
+        """One write transaction that no other connection can interleave with; an error undoes all of it. Yields the
+        time once nobody else can write: a deadline may pass while waiting for that."""
+        with self._lock, self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            yield self.clock()
+
+    def _apply_existing_update(self, m):
+        """Updates an already-stored message in place when its content or recall/delete state changed.
+        Caller holds self._lock and commits. Returns True when any stored field changed."""
+        msg_id, chat = m["id"], m["chat"]
+        kind = said_kind(m)
+        if kind:
+            self._db.execute(
+                "UPDATE messages SET said_kind = ? WHERE id = ? AND chat = ? AND said_kind != ?"
+                " AND (said_kind = '' OR ? = 'dm')",
+                (kind, msg_id, chat, kind, kind),
+            )
         recalled = 1 if m.get("recalled") else 0
         deleted = 1 if m.get("deleted") else 0
-        inserted = self._do(
-            "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
-            " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
-            m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
-            1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
-            recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
-            json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
-            json.dumps(m.get("parts") or [], ensure_ascii=False),
-            1 if m.get("in_topic") else 0, int(history_only)) > 0
-        if not inserted and (recalled or deleted):
-            self._do("UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?) WHERE id = ?",
-                     recalled, deleted, m["id"])
+        if recalled or deleted:
+            cur = self._db.execute(
+                "UPDATE messages SET recalled = MAX(recalled, ?), deleted = MAX(deleted, ?)"
+                " WHERE id = ? AND chat = ? AND (recalled < ? OR deleted < ?)",
+                (recalled, deleted, msg_id, chat, recalled, deleted),
+            )
+            return cur.rowcount > 0
+        msg_type = m.get("type") or ""
+        text = m.get("text") or ""
+        markdown = m.get("markdown") or ""
+        media = m.get("media") or []
+        mentions = m.get("mentions") or []
+        parts = m.get("parts") or []
+        if not (text or markdown or media or parts):
+            return False
+        media_json = json.dumps(media, ensure_ascii=False)
+        mentions_json = json.dumps(mentions, ensure_ascii=False)
+        parts_json = json.dumps(parts, ensure_ascii=False)
+        has_at_me = 1 if "at_me" in m else 0
+        at_me = 1 if m.get("at_me") else 0
+        has_at_all = 1 if "at_all" in m else 0
+        at_all = 1 if m.get("at_all") else 0
+        cur = self._db.execute(
+            "UPDATE messages SET type = ?, text = ?, markdown = ?, media = ?, mentions = ?, parts = ?,"
+            " at_me = CASE WHEN ? THEN ? ELSE at_me END,"
+            " at_all = CASE WHEN ? THEN ? ELSE at_all END"
+            " WHERE id = ? AND chat = ? AND recalled = 0 AND deleted = 0"
+            " AND (type != ? OR text != ? OR markdown != ? OR media != ? OR mentions != ? OR parts != ?)",
+            (
+                msg_type, text, markdown, media_json, mentions_json, parts_json,
+                has_at_me, at_me, has_at_all, at_all,
+                msg_id, chat,
+                msg_type, text, markdown, media_json, mentions_json, parts_json,
+            ),
+        )
+        return cur.rowcount > 0
+
+    def update_message(self, m):
+        """Updates an already-stored message in place when its content or recall/delete state changed.
+        Returns True when any stored field changed."""
+        with self._lock:
+            updated = self._apply_existing_update(m)
+            self._db.commit()
+            return updated
+
+    def upsert_message(self, m, sender_name, mine, *, history_only=False):
+        """Keeps a message once and updates content or recall/delete state on subsequent copies.
+        Returns (inserted, updated)."""
+        recalled = 1 if m.get("recalled") else 0
+        deleted = 1 if m.get("deleted") else 0
+        with self._lock:
+            cur = self._db.execute(
+                "INSERT OR IGNORE INTO messages (id, chat, position, sender, sender_name, mine, type, text, at, root, parent,"
+                " at_me, at_all, sender_type, recalled, deleted, media, mentions, markdown, parts, in_topic, history_only,"
+                " said_kind, at_missing)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    m["id"], m["chat"], m.get("position") or 0, m.get("sender") or "", sender_name, 1 if mine else 0,
+                    m.get("type") or "", m.get("text") or "", m.get("at") or 0, m.get("root") or "", m.get("parent") or "",
+                    1 if m.get("at_me") else 0, 1 if m.get("at_all") else 0, m.get("sender_type") or "",
+                    recalled, deleted, json.dumps(m.get("media") or [], ensure_ascii=False),
+                    json.dumps(m.get("mentions") or [], ensure_ascii=False), m.get("markdown") or "",
+                    json.dumps(m.get("parts") or [], ensure_ascii=False),
+                    1 if m.get("in_topic") else 0, int(history_only), said_kind(m), 1 if m.get("at_missing") else 0,
+                ),
+            )
+            inserted = cur.rowcount > 0
+            updated = False if inserted else self._apply_existing_update(m)
+            self._db.commit()
+            return inserted, updated
+
+    def add_message(self, m, sender_name, mine, *, history_only=False):
+        """Keeps a message once; True when it is new. If an existing message is later edited, recalled, or deleted,
+        persists that state while still returning False."""
+        inserted, _ = self.upsert_message(m, sender_name, mine, history_only=history_only)
         return inserted
 
+    def note_said_kind(self, m):
+        """Another copy of a stored message came in. A direct chat once said is never taken back, and what was not known
+        is filled in."""
+        kind = said_kind(m)
+        if kind:
+            self._do("UPDATE messages SET said_kind = ? WHERE id = ? AND chat = ? AND said_kind != ?"
+                     " AND (said_kind = '' OR ? = 'dm')", kind, m["id"], m["chat"], kind, kind)
+
+    def said_otherwise(self, chat, kind):
+        """Whether any stored message of the chat said it is the other one of a direct chat and a group."""
+        return self._one("SELECT 1 FROM messages WHERE chat = ? AND said_kind = ? LIMIT 1",
+                         chat, "group" if kind == "dm" else "dm") is not None
+
     def mark_recalled(self, msg_id):
-        self._do("UPDATE messages SET recalled = 1 WHERE id = ?", str(msg_id))
+        if not self._do("UPDATE messages SET recalled = 1 WHERE id = ?", str(msg_id)):
+            self._do(_FORGET)
 
     def mark_deleted(self, msg_id):
-        self._do("UPDATE messages SET deleted = 1 WHERE id = ?", str(msg_id))
+        if not self._do("UPDATE messages SET deleted = 1 WHERE id = ?", str(msg_id)):
+            self._do(_FORGET)
+
+    def forgotten(self):
+        """Another value whenever a message was withdrawn, or may have been, that the store has no row of any more. What
+        Feishu said of a message before that may be out of date, and nothing here would tell."""
+        return self.get_meta("forgotten")
 
     def update_message_text(self, msg_id, text):
         # Edited text no longer matches parsed POST parts or its Markdown rendering; rebuild from text.
@@ -347,11 +561,11 @@ class Store:
         return self._one("SELECT * FROM chats WHERE id = ?", chat)
 
     def chats(self, limit, query="", *, unread_only=False):
-        like = "%" + query + "%"
+        where = "name LIKE ? ESCAPE '!'"
         if unread_only:
-            return self._all("SELECT * FROM chats WHERE name LIKE ? AND unread > 0 ORDER BY last_at DESC LIMIT ?",
-                             like, limit)
-        return self._all("SELECT * FROM chats WHERE name LIKE ? ORDER BY last_at DESC LIMIT ?", like, limit)
+            where += " AND unread > 0"
+        return self._all("SELECT * FROM chats WHERE %s ORDER BY last_at DESC LIMIT ?" % where,
+                         _literal_like_pattern(query), limit)
 
     def all_chats(self, limit=2000):
         return self._all("SELECT * FROM chats ORDER BY last_at DESC, id LIMIT ?", limit)
@@ -381,8 +595,8 @@ class Store:
         """Local SQLite fallback message search, newest first."""
         clauses, args = ["type != 'SYSTEM'", "recalled = 0", "deleted = 0"], []
         if query:
-            clauses.append("text LIKE ?")
-            args.append("%" + query + "%")
+            clauses.append("text LIKE ? ESCAPE '!'")
+            args.append(_literal_like_pattern(query))
         if chat:
             clauses.append("chat = ?")
             args.append(str(chat))
@@ -546,32 +760,76 @@ class Store:
             else:
                 cur = self._db.execute("DELETE FROM messages WHERE at < ? AND (history_only = 1 OR seq <= ?)", (before_at, upto_seq))
             gone = cur.rowcount
+            if gone > 0:
+                self._db.execute(_FORGET)
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
-            self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
+            # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
+            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
+            self._db.execute("DELETE FROM outbound_echoes WHERE ref NOT IN (SELECT ref FROM outbound_deliveries)")
+            self._db.execute(
+                "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"
+            )
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE target NOT IN (SELECT id FROM messages) OR created_at < ?",
+                (time.time() - ACTIVE_REACTION_TTL_SECONDS,),
+            )
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
+            self._db.execute("DELETE FROM agent_delivery_modes WHERE request NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_pace WHERE updated_at < ?", (before_at,))
+            self._db.execute("DELETE FROM reaction_triggers WHERE created_at < ?",
+                             (min(before_at, time.time() - REACTION_TRIGGER_KEEP_SECONDS),))
+            self._db.execute("DELETE FROM pending_agent_handovers WHERE created_at < ?", (before_at,))
             self._db.execute("DELETE FROM meta WHERE key GLOB 'route:*' AND substr(key, 7) NOT IN (SELECT id FROM messages)")
             self._db.commit()
             if gone > 0:
                 self._db.execute("VACUUM")
+            if gone > 0 or self._wal_checkpoint_pending:
+                # VACUUM rebuilds the main file, but in WAL mode deleted frames can still sit in the -wal sidecar.
+                # Verify busy == 0; when a reader blocks truncation, keep it pending for the next prune/flush/close.
+                self._wal_checkpoint_pending = not self._checkpoint_wal()
             return gone
 
-    def owner_reactions(self, ids):
-        """The user's own reactions last read for messages ids: {id: (reaction types, when read)}; unread ids are absent."""
-        if not ids:
+    def owner_reactions(self, ids, account=""):
+        """The account's own reactions last read for messages ids: {id: (reaction types, when read)}.
+        Unread ids and rows without a verified owning account are absent."""
+        acct = str(account or "")
+        if not ids or not acct:
             return {}
-        rows = self._all("SELECT * FROM reactions WHERE id IN (%s)" % ",".join("?" * len(ids)), *ids)
+        rows = self._all(
+            "SELECT * FROM reactions WHERE account = ? AND id IN (%s)" % ",".join("?" * len(ids)),
+            acct, *ids,
+        )
         return {r["id"]: (owner_reaction_keys(json.loads(r["mine"] or "[]")), r["checked_at"]) for r in rows}
 
-    def set_owner_reactions(self, msg_id, types, checked_at):
-        self._do("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)"
-                 " ON CONFLICT (id) DO UPDATE SET mine = excluded.mine, checked_at = excluded.checked_at",
-                 msg_id, json.dumps(owner_reaction_keys(types), ensure_ascii=False), checked_at)
+    def set_owner_reactions(self, msg_id, types, checked_at, account=""):
+        acct = str(account or "")
+        if not acct:
+            return
+        self._do("INSERT INTO reactions (account, id, mine, checked_at) VALUES (?, ?, ?, ?)"
+                 " ON CONFLICT (account, id) DO UPDATE SET mine = excluded.mine, checked_at = excluded.checked_at",
+                 acct, msg_id, json.dumps(owner_reaction_keys(types), ensure_ascii=False), checked_at)
+
+    def clear_owner_reactions(self, account=None):
+        if account is None:
+            self._do("DELETE FROM reactions")
+        else:
+            self._do("DELETE FROM reactions WHERE account = ?", str(account))
 
     def name(self, key):
         row = self._one("SELECT name FROM names WHERE id = ?", key)
         return row["name"] if row else ""
+
+    def find_names(self, query):
+        """Exact case-insensitive match by id or name in the local names cache."""
+        q = str(query or "").strip()
+        if not q:
+            return []
+        rows = self._all(
+            "SELECT id, name FROM names WHERE lower(id) = lower(?) OR lower(name) = lower(?) LIMIT 5",
+            q, q,
+        )
+        return [(r["id"], r["name"]) for r in rows]
 
     def command_thread(self, group, chat, thread, now, ttl_seconds, reset):
         """Keep the active thread until its fixed lifetime ends, or replace it on reset."""
@@ -601,6 +859,153 @@ class Store:
         """Durably record an echoed outgoing message id so sent_message recognizes it."""
         self._do("INSERT OR IGNORE INTO sends (key, result, account) VALUES (?, ?, ?)", key, ident, account)
 
+    def create_outbound_delivery(self, compose):
+        """Persist an external-delivery offer before it is handed out. A ref is offered once.
+
+        compose gets the time and gives the row, or None to offer nothing after all; what it gave is returned. It runs
+        in the transaction that writes the row: what it reads from this store, such as whether a message was recalled,
+        cannot change before the offer exists. It must not write itself.
+
+        created_at is when Feishu says the request was sent: no older message can be the echo of its answer, and
+        neither can one that is already stored (after_seq). anchor is where the answer goes: MAIN_STREAM or its topic.
+        topic_group says whether the chat is a topic group, None when that is not known. mentions are the names of the
+        people the answer mentions, {account: [name, …]}; where they are is in the fingerprint.
+        """
+        with self._writing() as now:
+            row = compose(now)
+            if row is not None:
+                self._db.execute(
+                    "INSERT INTO outbound_deliveries (ref, account, chat, anchor, request, fingerprint, extension,"
+                    " created_at, deadline, mentions, topic_group, after_seq)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) FROM messages))",
+                    (row["ref"], row["account"], row["chat"], row["anchor"], row["request"], row["fingerprint"],
+                     row["extension"], row["created_at"], row["deadline"],
+                     json.dumps(row.get("mentions") or {}, ensure_ascii=False), row.get("topic_group")))
+            return row
+
+    def outbound_delivery(self, ref):
+        return self._one("SELECT * FROM outbound_deliveries WHERE ref = ?", ref)
+
+    def expire_outbound_delivery(self, ref):
+        """Close an offer at its deadline, or one that failed, before larkx sends the answer itself; from then on it may
+        be out. False when that is not this caller's to do. One that did not fail may have been sent all the same, so an
+        echo may still be its."""
+        return self._do("UPDATE outbound_deliveries SET state = 'closed', expired = (state = 'offered')"
+                        " WHERE ref = ? AND state IN ('offered', 'failed')", ref) > 0
+
+    def settle_outbound_delivery(self, ref, state, *, message_id="", fingerprint=""):
+        """End an offer as succeeded, or as failed when nothing was sent; fingerprint replaces the offered text's when
+        another was sent. Returns the refs of the deliveries this confirms: an undecided echo that cannot be this
+        one's is another's. None when the offer is over already."""
+        with self._writing() as now:
+            row = self._db.execute(
+                "SELECT fingerprint FROM outbound_deliveries WHERE ref = ? AND state = 'offered' AND deadline > ?",
+                (ref, now)).fetchone()
+            if row is None:
+                return None
+            self._db.execute(
+                "UPDATE outbound_deliveries SET state = ?, message_id = ?, fingerprint = ?"
+                " WHERE ref = ? AND state = 'offered'", (state, message_id, fingerprint or row["fingerprint"], ref))
+            own = message_id and self._db.execute(
+                "SELECT 1 FROM outbound_echoes WHERE message_id = ?", (message_id,)).fetchone()
+            if own or state == "failed" or fingerprint not in ("", row["fingerprint"]):
+                self._db.execute("DELETE FROM outbound_echoes WHERE ref = ?", (ref,))
+            if own:
+                self._db.execute("DELETE FROM outbound_echoes WHERE message_id = ?", (message_id,))
+                self._db.execute("INSERT INTO outbound_echoes (message_id, ref) VALUES (?, ?)", (message_id, ref))
+            return self._confirm_echoed(now)
+
+    def reclaim_send(self, key, account, owner):
+        """Take over the unfinished claim of an earlier process once its external delivery has ended."""
+        self._do("UPDATE sends SET owner = ? WHERE key = ? AND account = ? AND result IS NULL", owner, key, account)
+
+    def take_over_failed_send(self, key, account, owner):
+        """Give the claim of an answer that failed to owner, who then sends it. True for one caller only, and never for
+        a closed delivery: larkx may have sent that one, and earlier versions closed failed ones as well."""
+        with self._writing():
+            taken = self._db.execute(
+                "UPDATE sends SET owner = ? WHERE key = ? AND account = ? AND result IS NULL"
+                " AND EXISTS (SELECT 1 FROM outbound_deliveries WHERE ref = key AND state = 'failed')",
+                (owner, key, account)).rowcount > 0
+            if taken:
+                self._db.execute("UPDATE outbound_deliveries SET state = 'closed' WHERE ref = ?", (key,))
+            return taken
+
+    def _awaiting(self, account, chat, fingerprints, message_id, at, now):
+        """The deliveries a message may be the echo of as far as its words, time and id say, oldest first."""
+        rows = self._db.execute(
+            "SELECT ref, anchor, topic_group, request, fingerprint, mentions, message_id, " + _OPEN + " AS open"
+            " FROM outbound_deliveries"
+            " WHERE account = :account AND chat = :chat AND matched_at = 0"
+            " AND (open OR (state = 'offered' OR expired) AND deadline >= :at)"
+            " AND NOT EXISTS (SELECT 1 FROM sends WHERE key = 'external-echo:' || :id)"
+            " AND (message_id = :id OR anchor != '' AND " + _BY_WORDS + " AND created_at <= :at"
+            "  AND NOT EXISTS (SELECT 1 FROM messages WHERE id = :id AND seq <= after_seq)"
+            "  AND NOT EXISTS (SELECT 1 FROM sends WHERE result = :id AND account = :account))"
+            " ORDER BY created_at, rowid",
+            {"account": account, "chat": chat, "now": now, "id": message_id, "at": at}).fetchall()
+        return [r for r in rows if r["message_id"] == message_id] or [
+            r for r in rows if any(same_answer(r["fingerprint"], f, delivery_mentions(r)) for f in fingerprints)]
+
+    def awaits_external_echo(self, account, chat, fingerprints, message_id, *, at):
+        """The deliveries consume_external_echo could take the message for; where it stands is worth finding out only
+        when there are any."""
+        with self._lock:
+            return self._awaiting(account, chat, fingerprints, message_id, at, self.clock())
+
+    def consume_external_echo(self, account, chat, fingerprints, message_id, *, anchor, quote, at):
+        """Take a read-back message as the echo of an external delivery. None when it is none, else the confirmed refs.
+
+        The receipt decides when it names this very message. Otherwise account, chat, words and place must fit: the
+        same topic, or for an answer in the main stream no quote or one of the request; inside a topic a quoted request
+        tells two answers apart. History is read too, so the message must be sent (at, Feishu's time, 0 when it gave
+        none) no earlier than the request and must not have confirmed another delivery. An offer matches until its
+        deadline; a confirmed delivery matches however late its echo is read. The received id is recorded in the sends
+        ledger, which outlives the delivery row.
+
+        An echo that fits several deliveries is kept in outbound_echoes and confirms none of them until a report, a
+        failure or another echo decides (_confirm_echoed). One past its deadline is no match by itself, but the echo
+        may be its as well as an open one's. The clock says so, not expire_outbound_delivery: whoever waits may get to
+        that late, or only when the hub asks again after a restart.
+        """
+        with self._writing() as now:
+            fits = self._awaiting(account, chat, fingerprints, message_id, at, now)
+            if not any(r["message_id"] == message_id for r in fits):
+                fits = [r for r in fits if r["anchor"] == anchor]
+                quoted = [r for r in fits if quote and r["request"] == quote]
+                if quoted or quote and anchor == MAIN_STREAM:
+                    fits = quoted
+            if not any(r["open"] for r in fits):
+                return None
+            self._db.execute("INSERT INTO sends (key, result, account) VALUES (?, ?, ?)",
+                             ("external-echo:" + message_id, message_id, account))
+            self._db.executemany("INSERT INTO outbound_echoes (message_id, ref) VALUES (?, ?)",
+                                 [(message_id, r["ref"]) for r in fits])
+            return self._confirm_echoed(now)
+
+    def _confirm_echoed(self, now):
+        """Confirm, inside the caller's transaction, each delivery that the undecided echoes cannot do without: if it
+        had not been sent, one of them would be nobody's. Returns the refs. What is left does not depend on the order
+        in which echoes, reports and failures came in. One past its deadline only gets its echo and keeps its state:
+        larkx sends it itself, and whoever waits for it still has to close it."""
+        fits, is_open = {}, {}
+        # A delivery known to be sent comes first: its echo is the one to expect.
+        for row in self._db.execute(
+                "SELECT e.message_id, e.ref, " + _OPEN + " AS open FROM outbound_echoes e"
+                " JOIN outbound_deliveries d ON d.ref = e.ref AND (d.message_id = e.message_id OR " + _BY_WORDS + ")"
+                " ORDER BY state != 'succeeded', e.rowid", {"now": now}):
+            fits.setdefault(row["message_id"], []).append(row["ref"])
+            is_open[row["ref"]] = row["open"]
+        pairs = _pair_echoes(fits)
+        confirmed = [ref for ref in pairs if len(_pair_echoes(fits, without=ref)) < len(pairs)]
+        for ref in confirmed:
+            self._db.execute(
+                "UPDATE outbound_deliveries SET state = CASE WHEN ? THEN 'succeeded' ELSE state END,"
+                " matched_at = ?, message_id = COALESCE(NULLIF(message_id, ''), ?)"
+                " WHERE ref = ? AND matched_at = 0", (is_open[ref], now, pairs[ref], ref))
+            self._db.execute("DELETE FROM outbound_echoes WHERE ref = ?", (ref,))
+        return [ref for ref in confirmed if is_open[ref]]
+
     def set_name(self, key, name):
         self._do("INSERT INTO names (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name", key, name)
 
@@ -625,20 +1030,126 @@ class Store:
         """True when key was taken for a send, whatever that send ended with."""
         return self._one("SELECT 1 FROM sends WHERE key = ? AND (account IS NULL OR owner IS NOT NULL)", key) is not None
 
-    def defer_reaction(self, account, request, receipt):
+    def defer_reaction(self, account, request, receipt, target=""):
         """Retries and split replies share one receipt for this account and request."""
+        target = str(target or request)
         with self._lock, self._db:
-            self._db.execute("INSERT OR IGNORE INTO pending_reactions VALUES (?, ?, ?)", (account, request, receipt))
+            self._db.execute(
+                "INSERT OR IGNORE INTO pending_reactions (account, request, receipt, target) VALUES (?, ?, ?, ?)",
+                (account, request, receipt, target),
+            )
             return self._db.execute("SELECT receipt FROM pending_reactions WHERE account = ? AND request = ?",
                                     (account, request)).fetchone()["receipt"]
 
     def pending_reaction(self, account, receipt):
         """An absent row is settled. Hide the request when its account is signed out."""
-        return self._one("SELECT CASE WHEN account = ? THEN request END AS request "
-                         "FROM pending_reactions WHERE receipt = ?", account, receipt)
+        return self._one(
+            "SELECT CASE WHEN account = ? THEN request END AS request,"
+            " CASE WHEN account = ? THEN COALESCE(NULLIF(target, ''), request) END AS target"
+            " FROM pending_reactions WHERE receipt = ?",
+            account, account, receipt,
+        )
 
     def clear_reaction(self, account, request):
         self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
+
+    def has_pending_reactions_for_target(self, account, target):
+        """True when any pending work receipt remains for this account on target message id."""
+        return self._one(
+            "SELECT 1 FROM pending_reactions WHERE account = ?"
+            " AND COALESCE(NULLIF(target, ''), request) = ? LIMIT 1",
+            account, str(target),
+        ) is not None
+
+    def start_active_reaction(self, account, target, request, fold_key, now):
+        """Persist an in-flight progress reaction with monotonic hand-over order across restarts."""
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            )
+            self._db.execute(
+                "INSERT INTO active_reactions (account, target, request, fold_key, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (account, str(target), str(request), str(fold_key or ""), float(now)),
+            )
+
+    def set_active_reaction_fold_key(self, account, request, fold_key):
+        self._do(
+            "UPDATE active_reactions SET fold_key = ? WHERE account = ? AND request = ?",
+            str(fold_key or ""), account, str(request),
+        )
+
+    def remove_active_reaction(self, account, request):
+        self._do("DELETE FROM active_reactions WHERE account = ? AND request = ?", account, str(request))
+
+    def settle_active_reaction(self, account, target, request):
+        """Remove request from active_reactions together with any strictly earlier unanswered runs on the same
+        (account, target, fold_key) that the hub may have folded into request. Never touches pending_reactions."""
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT seq, fold_key FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            ).fetchone()
+            self._db.execute(
+                "DELETE FROM active_reactions WHERE account = ? AND request = ?",
+                (account, str(request)),
+            )
+            if row is not None and row["fold_key"]:
+                self._db.execute(
+                    "DELETE FROM active_reactions WHERE account = ? AND target = ? AND fold_key = ? AND seq < ?",
+                    (account, str(target), row["fold_key"], row["seq"]),
+                )
+
+    def has_open_reactions_for_target(self, account, target, now=None):
+        """True when any non-expired active run or deferred work receipt remains for (account, target)."""
+        cutoff = (time.time() if now is None else float(now)) - ACTIVE_REACTION_TTL_SECONDS
+        with self._lock:
+            has_active = self._db.execute(
+                "SELECT 1 FROM active_reactions WHERE account = ? AND target = ? AND created_at >= ? LIMIT 1",
+                (account, str(target), cutoff),
+            ).fetchone() is not None
+            if has_active:
+                return True
+            return self._db.execute(
+                "SELECT 1 FROM pending_reactions WHERE account = ?"
+                " AND COALESCE(NULLIF(target, ''), request) = ? LIMIT 1",
+                (account, str(target)),
+            ).fetchone() is not None
+
+    def claim_reaction_trigger(self, account, message, emoji, request, chat, now):
+        """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.
+        Only one whose hand-over failed can be taken again."""
+        chat = str(chat or "").strip()
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, chat, state, created_at)"
+                " VALUES (?, ?, ?, ?, '', ?, 'claimed', ?)"
+                " ON CONFLICT (account, message, emoji) DO UPDATE SET state = 'claimed',"
+                " chat = excluded.chat, created_at = excluded.created_at"
+                " WHERE reaction_triggers.state = 'failed'",
+                (account, message, emoji, request, chat, now))
+            return cur.rowcount > 0
+
+    def finish_reaction_trigger(self, request, handed):
+        self._do("UPDATE reaction_triggers SET state = ? WHERE request = ?", "handed" if handed else "failed", request)
+
+    def reaction_triggered(self, account, message, emoji):
+        return self._one("SELECT 1 FROM reaction_triggers WHERE account = ? AND message = ? AND emoji = ?"
+                         " AND state != 'failed'", account, message, emoji) is not None
+
+    def reaction_request(self, request):
+        """The trigger a hub answer belongs to, by the request id it was handed over under."""
+        row = self._one("SELECT * FROM reaction_triggers WHERE request = ?", request)
+        return dict(row) if row else None
+
+    def newest_messages(self, since, limit):
+        """(id, chat, at) of the latest stored messages sent since then, newest first. Bounded by row number, so a large
+        store is not scanned."""
+        return self._all(
+            "SELECT id, chat, at FROM (SELECT * FROM messages ORDER BY seq DESC LIMIT ?)"
+            " WHERE at >= ? AND type != 'SYSTEM' AND recalled = 0 AND deleted = 0 ORDER BY at DESC, seq DESC LIMIT ?",
+            limit * 5, since, limit)
 
     def register_guest_request(self, msg_id, chat, sender, created_at, account=""):
         """Records a request handed to the hub. The row is durable so a later answer can be checked after a restart."""
@@ -716,6 +1227,74 @@ class Store:
     def trusted_request(self, msg_id):
         return self._one("SELECT * FROM trusted_requests WHERE id = ?", msg_id)
 
+    def record_agent_delivery_mode(self, request_id, *, account, chat, sender, mode, source_text="", created_at=0):
+        """Persist the inbound owner decision once; later message edits cannot rewrite it."""
+        self._do(
+            "INSERT OR IGNORE INTO agent_delivery_modes"
+            " (request, account, chat, sender, delivery_mode, source_text, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
+            str(request_id), str(account or ""), str(chat or ""), str(sender or ""), str(mode),
+            str(source_text or ""), float(created_at or 0),
+        )
+
+    def agent_delivery_mode(self, request_id):
+        return self._one("SELECT * FROM agent_delivery_modes WHERE request = ?", str(request_id))
+
+    def save_pending_agent_handover(self, msg_id, account, chat, payload, created_at):
+        """Persist an in-flight /agent handover so an unexpected restart can recover it within the freshness window."""
+        self._do(
+            "INSERT INTO pending_agent_handovers (id, account, chat, payload, created_at)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT (id) DO UPDATE SET account = excluded.account, chat = excluded.chat,"
+            " payload = excluded.payload, created_at = excluded.created_at",
+            str(msg_id), str(account or ""), str(chat or ""),
+            json.dumps(payload, ensure_ascii=False), float(created_at or 0),
+        )
+
+    def delete_pending_agent_handover(self, msg_id):
+        """Remove a pending /agent handover once channel.receive succeeds or terminates."""
+        self._do("DELETE FROM pending_agent_handovers WHERE id = ?", str(msg_id))
+
+    def pending_agent_handovers(self, account, min_created_at):
+        """Return still-fresh pending /agent handovers for account, oldest first."""
+        acct = str(account or "")
+        if not acct:
+            return []
+        rows = self._all(
+            "SELECT id, account, chat, payload, created_at FROM pending_agent_handovers"
+            " WHERE account = ? AND created_at >= ? ORDER BY created_at ASC, id ASC",
+            acct, float(min_created_at or 0),
+        )
+        out = []
+        for row in rows:
+            try:
+                payload = json.loads(row["payload"] or "{}")
+            except (TypeError, ValueError):
+                self.delete_pending_agent_handover(row["id"])
+                continue
+            if not isinstance(payload, dict):
+                self.delete_pending_agent_handover(row["id"])
+                continue
+            out.append({
+                "id": row["id"],
+                "account": row["account"],
+                "chat": row["chat"],
+                "payload": payload,
+                "created_at": row["created_at"],
+            })
+        return out
+
+    def prune_pending_agent_handovers(self, before_at):
+        """Drop expired pending /agent handover records older than before_at."""
+        return self._do("DELETE FROM pending_agent_handovers WHERE created_at < ?", float(before_at or 0))
+
+    def clear_pending_agent_handovers(self, account=None):
+        """Clear pending /agent handovers for one account (or all when account is None)."""
+        if account is None:
+            self._do("DELETE FROM pending_agent_handovers")
+        else:
+            self._do("DELETE FROM pending_agent_handovers WHERE account = ?", str(account))
+
     def finish_send(self, key, result, *, owner=None):
         self._do("UPDATE sends SET result = ? WHERE key = ? AND owner IS ? AND result IS NULL"
                  " AND (account IS NULL OR owner IS NOT NULL)",
@@ -728,6 +1307,37 @@ class Store:
                      " AND key NOT LIKE 'channel:%' AND key NOT LIKE 'command-ack:%'", key)
         else:
             self._do("UPDATE sends SET owner = NULL WHERE key = ? AND owner = ? AND result IS NULL", key, owner)
+
+
+def delivery_mentions(row):
+    """The people an offered answer mentions, {account: [name, …]}."""
+    return json.loads(row["mentions"] or "{}")
+
+
+def _pair_echoes(fits, without=None):
+    """Give as many echoes as possible a delivery of their own: {ref: message id}, from {message id: refs it fits}."""
+    pairs = {}
+
+    def place(ident, tried):
+        refs = [ref for ref in fits[ident] if ref != without and ref not in tried]
+        tried.update(refs)
+        for ref in sorted(refs, key=pairs.__contains__):  # A free one before one whose echo has to move.
+            if ref not in pairs or place(pairs[ref], tried):
+                pairs[ref] = ident
+                return True
+        return False
+
+    for ident in fits:
+        place(ident, set())
+    return pairs
+
+
+def said_kind(m):
+    """What a message as it came in says its chat is: dm, group, unknown when it says something else, "" when nothing."""
+    kind = m.get("chat_kind")
+    if m.get("chat_kind_unknown"):
+        return "unknown"
+    return kind if kind in ("dm", "group") else "unknown" if kind else ""
 
 
 def _message(row):
@@ -747,4 +1357,5 @@ def _message(row):
     row["recalled"] = bool(row.get("recalled"))
     row["deleted"] = bool(row.get("deleted"))
     row["in_topic"] = bool(row.get("in_topic"))
+    row["at_missing"] = bool(row.get("at_missing"))
     return row

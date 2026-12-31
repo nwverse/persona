@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
-	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -302,7 +301,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 		if pending.Project != project || pending.SharedWithWorkers != kb.SharedRemember(item) {
 			return nil, nil
 		}
-		if !pending.Ref.Equal(ref) || pending.ArchiveSource != kbwire.SourceRemember {
+		if !pending.Ref.Equal(ref) || pending.ArchiveSource != string(kbwire.SourceRemember) {
 			return nil, errRetainChanged
 		}
 		if !slices.Equal(pending.Categories, cats) {
@@ -326,7 +325,7 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if item != nil && !kb.SharedRemember(item) {
 		title = item.Title
 	}
-	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
+	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), Project: project, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: string(kbwire.SourceRemember), Categories: cats, Content: string(raw)}, nil
 }
 
 // Only opaque journal positions and fixed outcomes may enter diagnostics.
@@ -372,7 +371,7 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 			if pending != nil && pending.SharedWithWorkers {
 				return nil, nil
 			}
-			if e.ArchiveHidden(kind, id) || kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) || outboundtext.PrivacySignal(material.Context) {
+			if e.ArchiveHidden(kind, id) {
 				c.retainStatus(position, "unavailable")
 				return nil, c.supersedeSummary(ctx, consumer, event, ref)
 			}
@@ -413,16 +412,7 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 		c.retainStatus(position, "unavailable")
 		return nil, c.supersedeSummary(ctx, consumer, event, ref)
 	}
-	if kind == kb.KindProject || kind == kb.KindPerson {
-		if kb.PrivateProfileLine(material.Content) || outboundtext.PrivacySignal(material.Content) {
-			c.retainStatus(position, "sensitive")
-			rev := string(ref.SourceRevision)
-			if kind == kb.KindProject && !strings.HasPrefix(rev, "log-") && !strings.HasPrefix(rev, "decision-") {
-				c.host.Logf("kb: project=%s reason=summary_privacy_check", slug)
-			}
-			return nil, c.supersedeSummary(ctx, consumer, event, ref)
-		}
-	}
+
 	if kind == kb.KindProject {
 		material.Project = slug
 		grant, ok := c.memoryRetainer.(interface{ WorkerMemoryWritable() bool })

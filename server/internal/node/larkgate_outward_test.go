@@ -35,13 +35,13 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 			cfg := olCfg()
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			n, fh := readCardBypassNode(t, cfg)
-			n.larkRisks = map[string]string{
+			knowsRisks(t, n, map[string]string{
 				"\x00docs +fetch":            "read",
 				"\x00im +messages-send":      "write",
 				"\x00im +chat-messages-list": "read",
-			}
+			})
 			// Every case runs in default mode: Full access lets these through without a card (#25228).
-			n.persistModes(testThread, proto.ModeDefault, "")
+			n.writeModes(testThread, "", proto.ModeDefault, "", false, false)
 			_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
@@ -62,8 +62,8 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 		cfg := olCfg()
 		cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 		n, fh := readCardBypassNode(t, cfg)
-		n.larkRisks = map[string]string{"\x00im +chat-messages-list": "read"}
-		n.persistModes(testThread, proto.ModeDefault, "") // Full access would let it through (#25228)
+		knowsRisks(t, n, map[string]string{"\x00im +chat-messages-list": "read"})
+		n.writeModes(testThread, "", proto.ModeDefault, "", false, false) // Full access would let it through (#25228)
 		_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
@@ -113,12 +113,12 @@ func TestLarkDownloadApprovalImpact(t *testing.T) {
 				cfg.Rules = []proto.LarkRule{{Method: "CLI", Path: "/im/+messages-send", Action: "allow"}}
 			}
 			n, fh := readCardBypassNode(t, cfg)
-			n.larkRisks = map[string]string{
+			knowsRisks(t, n, map[string]string{
 				"\x00im +messages-resources-download": "write",
 				"\x00im +chat-messages-list":          "read",
 				"\x00im +messages-send":               "write",
-			}
-			n.persistModes(testThread, tc.mode, "")
+			})
+			n.writeModes(testThread, "", tc.mode, "", false, false)
 			ctx := i18n.With(t.Context(), i18n.En)
 			decision, _, err := n.larkCheck(ctx, testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})

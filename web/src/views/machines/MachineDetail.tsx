@@ -6,7 +6,7 @@
 // while the page scrolls, and does not wait for Cua Driver, which the screen does not use. The screen is the screen-share
 // module's page of its own (core/module-host.ts `standalonePages`): while that module is off there is no button.
 import { MoveToManager } from "../ManagerParts";
-import { bindingOf, useCloudStore } from "../../lib/cloud-hosts";
+import { ensureCloud, readBinding } from "../../lib/cloud-hosts";
 import { offlineManagerOf, useRoster } from "../../lib/managers";
 import { hostedManagersForMachine } from "../../lib/managers-admin";
 import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -40,7 +40,7 @@ import {
   type Level,
   type MetricRange,
 } from "../../lib/machine-detail";
-import { alertLabel, launcherFailing, launcherHealthStale, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
+import { alertLabel, launcherEndpointFailing, launcherEndpointModelLimited, launcherFailing, launcherHealthStale, launcherModelLimited, launcherNotLoggedIn, loadDefinition, machineAlerts, perCoreLabel, type LauncherHealthRecord } from "../../lib/machine-alerts";
 import { channelLabel, executionHealth } from "../../lib/execution";
 import { hubLabel } from "../../lib/mesh";
 import { routeText } from "../../lib/hub-route";
@@ -83,6 +83,10 @@ import { boardAgentPreset } from "../../lib/workspace-agent-preset";
 import { BotmuxSwitch } from "./BotmuxSwitch";
 import { PersonaSessionFilter } from "./PersonaSessionFilter";
 import { PersonaSessionFilterChip } from "./PersonaSessionFilterChip";
+import { WorkDirAdvancedSection } from "./WorkDirSetting";
+import { MACHINE_DETAIL_WORK_DIR, projectMachineDetailWorkDir } from "./machine-detail-placements";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../ui/media-query";
 import { ENGINE_HOSTS } from "../../lib/engines";
 import { NodeHealth } from "./NodeHealth";
 import { UsageSection } from "./UsageSection";
@@ -172,8 +176,13 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const m = machines.find((x) => x.id === mid);
   const online = m?.online ?? false;
   const timedOut = m && connectionTimedOut(m);
-  const cloudBound = !!bindingOf(useCloudStore(), mid);
-  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel
+  useEffect(() => void ensureCloud(), []); // read ahead, so that Reconnect knows at once whether it is rented
+  const [cloudShown, setCloudShown] = useState(0); // counts the presses that lead to its cloud panel, while Management is open
+  const managing = useRef(management);
+  managing.current = management;
+  useEffect(() => {
+    if (!management) setCloudShown(0); // left: opening Management again is no press
+  }, [management]);
   const deployment = m ? machineDeployment(m) : null;
   const expectedDisconnect = deployment?.expectedDisconnect ?? false;
 
@@ -196,7 +205,10 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   const [channelHealth, setChannelHealth] = useState<LauncherHealthRecord[]>([]);
   const [reconnecting, setReconnecting] = useState(false);
   const alive = useRef(true);
-  useEffect(() => () => void (alive.current = false), []);
+  useEffect(() => {
+    alive.current = true; // React's StrictMode unmounts and mounts once more
+    return () => void (alive.current = false);
+  }, []);
 
   const setRange = (r: MetricRange) => {
     navigate({ name: "machine", mid, subview: "monitoring", range: r === "1h" ? undefined : r }, true);
@@ -257,12 +269,14 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // Asks the hub to reconnect, then watches the machine list (up to 15 s) for it to come online.
   // A rented computer may be powered off, where that does nothing: its cloud panel has what brings it back.
   const reconnect = async () => {
-    if (cloudBound) {
-      if (!management) navigate({ name: "machine", mid, subview: "management" });
+    setReconnecting(true);
+    if (await readBinding(mid)) {
+      if (!alive.current) return;
+      setReconnecting(false);
+      if (!managing.current) navigate({ name: "machine", mid, subview: "management" });
       setCloudShown((n) => n + 1);
       return;
     }
-    setReconnecting(true);
     try {
       await api(`/machines/${enc(mid)}/reconnect`, { method: "POST" });
     } catch (e) {
@@ -326,6 +340,12 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
   // a hub that renames computers, and one of its own (a linked hub's is renamed there)
   const canRename = useStore((s) => s.features.includes(MACHINE_RENAME_FEATURE)) && m?.kind !== "hub" && ownHub;
   const [renaming, setRenaming] = useState(false);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const devicesPlacement = useMemo(
+    () => projectMachineDetailWorkDir(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const spatial = useSpatialActive();
 
   if (!m) {
@@ -376,7 +396,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             </span>
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <h2 className="truncate text-[15px] font-semibold text-ink">{m.name}</h2>
+                <h2 className="truncate text-body font-semibold text-ink">{m.name}</h2>
                 <MachineStatusBadgeAtom online={online} tone={timedOut ? "timeout" : undefined}
                   label={online ? t("machines-machinedetail.online") : t(timedOut ? "node-health.timeout_title" : "machines-machinedetail.offline")} />
                 {hub && (
@@ -581,7 +601,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
         <section>
           <Heading title={t("machines-machinedetail.configuration")} />
           <PersonaSessionFilter key={`persona-filter-${m.id}`} machineID={m.id} manager={m.manager} />
-          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-sm font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
+          <EngineSection key={m.id} machine={m} heading={<h3 className="mb-2 flex items-center gap-2 text-meta font-medium text-ink"><Icon name="gear" size={14} />{t("machines-machinedetail.engine")}</h3>} />
           <div className="my-3 flex flex-wrap items-center gap-2">
             {canRename && (renaming ? <RenameMachine m={m} onDone={() => setRenaming(false)} /> :
               <Button icon="write" onClick={() => setRenaming(true)}>{t("machines-machinedetail.rename")}</Button>)}
@@ -601,6 +621,16 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
             className="mx-4 mb-3.5"
           />
           <HostedManagersList managers={hostedManagers} nodeVersion={m.node_version} className="border-t border-line px-4 py-3" />
+          {devicesPlacement.showWorkDir && (
+            <WorkDirAdvancedSection
+              key={`work-dir-adv-${m.id}`}
+              data-ui-placement={MACHINE_DETAIL_WORK_DIR}
+              machineID={m.id}
+              machineName={m.name}
+              online={online}
+              manager={m.manager}
+            />
+          )}
         </section>
 
         <Suspense fallback={null}>
@@ -625,12 +655,15 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                 const label = r.channel_kind === "native" ? channelLabel(undefined, name) : name;
                 const notLoggedIn = launcherNotLoggedIn(r);
                 const failing = launcherFailing(r);
-                const tone = r.state === "ok" ? "green" : failing ? "red" : r.state === "repairing" ? "orange" : undefined;
+                const modelLimited = launcherModelLimited(r);
+                const tone = r.state === "ok" ? "green" : failing ? "red" : (r.state === "repairing" || modelLimited) ? "orange" : undefined;
                 const badge = r.state === "ok"
                   ? t("machines-machinedetail.channel_ok")
                   : notLoggedIn
                     ? t("machines-machinedetail.channel_not_logged_in")
-                    : r.state === "repairing"
+                    : modelLimited
+                      ? t("machines-machinedetail.channel_model_limited")
+                      : r.state === "repairing"
                       ? t("machines-machinedetail.channel_repairing")
                       : t("machines-machinedetail.channel_failing");
                 return (
@@ -649,7 +682,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                     {notLoggedIn && (
                       <p className="text-submeta text-ink-3">{t("machines-machinedetail.channel_not_logged_in_hint")}</p>
                     )}
-                    {failing && r.error && (
+                    {(failing || modelLimited) && r.error && (
                       <p className="line-clamp-2 break-words font-mono text-submeta text-ink-3" title={r.error}>{r.error}</p>
                     )}
                     {(() => {
@@ -658,8 +691,8 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                       return (
                         <div className="flex flex-wrap gap-1 pt-0.5">
                           {eps.map((ep) => (
-                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherFailing(ep) ? "red" : undefined}>
-                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : t("machines-machinedetail.channel_failing")}
+                            <Pill key={ep.protocol} size="sm" tone={ep.state === "ok" ? "green" : launcherEndpointFailing(r, ep) ? "red" : launcherEndpointModelLimited(r, ep) ? "orange" : undefined}>
+                              {ep.protocol} · {ep.state === "ok" ? t("machines-machinedetail.channel_ok") : launcherEndpointModelLimited(r, ep) ? t("machines-machinedetail.channel_model_limited") : t("machines-machinedetail.channel_failing")}
                             </Pill>
                           ))}
                         </div>
@@ -684,7 +717,7 @@ export function MachineDetail({ mid, subview = "work", mode, onToggleSidebar }: 
                   {item.model && <code className="break-all text-submeta">{item.model}</code>}
                 </div>
               ))}
-              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-sm font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
+              heading={<h3 id="agy-profiles-heading" className="flex items-center gap-2 text-meta font-medium text-ink"><Icon name="profile" size={14} />{t("machines-machinedetail.agy_profiles")}</h3>} />
           </div>
           <div className="overflow-hidden rounded-card bg-surface shadow-card">
             {!online ? (
@@ -767,7 +800,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
           <Icon name="chevronLeft" size={14} stroke={2.2} />
           {t(back || parent.name === "machine" ? "machines.view_back" : "machines-machinedetail.machines")}
         </a>
-        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink" title={mid}>
+        <h1 className="min-w-0 flex-1 truncate text-card-title font-semibold text-ink" title={mid}>
           {title}
         </h1>
         {right}
@@ -782,7 +815,7 @@ function Page({ mid, subview, title, right, onToggleSidebar, children }: { mid: 
 function Heading({ title, count, right }: { title: string; count?: number; right?: React.ReactNode }) {
   return (
     <div className="mb-2.5 flex min-h-7 items-center gap-2 px-1">
-      <h2 className="text-meta font-medium text-ink">{title}</h2>
+      <h2 className="text-body font-semibold text-ink">{title}</h2>
       {count !== undefined && <span className="text-label text-ink-3 tabular-nums">{count}</span>}
       <span className="flex-1" />
       {right}

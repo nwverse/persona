@@ -7,9 +7,11 @@ import (
 	"os/exec"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -52,8 +54,8 @@ func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.
 	home := n.codexHome()
 	_, model, effort, stamp := modelswitch.CodexCatalogConfig(nil, []string{"CODEX_HOME=" + home}, n.home)
 	key := n.home + "\x00" + codexAppLauncher + "\x00codex\x00" + home + "\x00" + stamp
-	res, err := readLauncherModelsCache(key, refresh, nil, func() (proto.LauncherModels, error) {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherModelsTimeout)
+	res, err := launchers.ReadModels(key, refresh, nil, func() (proto.LauncherModels, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launchers.ModelsTimeout)
 		defer cancel()
 		var models []proto.AgentModel
 		if cli, err := codexAppCLI(); err == nil && cli != "" {
@@ -78,7 +80,7 @@ func (n *Node) codexAppLauncherModels(ctx context.Context, refresh bool) (proto.
 		}
 		res.LocalDefault = codexmodel.LocalDefault(home, res.Models)
 	}
-	if !codexDesktopBusAvailable(home) {
+	if !codexdesktop.CodexDesktopBusAvailable(home) {
 		res.Locked = codexAppModelLocked
 	}
 	return res, nil

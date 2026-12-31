@@ -91,6 +91,13 @@ func (s *extensionStore) Extensions(context.Context) ([]extension.Record, error)
 	}
 	return out, nil
 }
+
+func (s *extensionStore) HasUninstallStopShell(ctx context.Context, id string) (bool, error) {
+	var stopped bool
+	_, err := s.Setting(ctx, "migrations.builtin_stop_shell."+id, &stopped)
+	return stopped, err
+}
+
 func (s *extensionStore) PutExtension(ctx context.Context, r extension.Record) error {
 	return s.PutExtensionPlan(ctx, []extension.Record{r})
 }
@@ -559,6 +566,7 @@ type blockingInitSecretStore struct {
 	*extensionStore
 	mu             sync.Mutex
 	armed, blocked bool
+	blockCtx       context.Context
 	started        chan struct{}
 	release        chan struct{}
 	audits         map[string]*initAuditBlock
@@ -572,7 +580,7 @@ func (s *blockingInitSecretStore) arm() {
 
 func (s *blockingInitSecretStore) ExtensionSecrets(ctx context.Context, id string) (map[string]string, error) {
 	s.mu.Lock()
-	block := s.armed && !s.blocked
+	block := s.armed && !s.blocked && (s.blockCtx == nil || ctx == s.blockCtx)
 	if block {
 		s.blocked = true
 	}

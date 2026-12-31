@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy/cardledger"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -100,20 +101,19 @@ const (
 	cardAskEscalatedOutward      = "ask_escalated_outward"      // ask_route.go: ask_escalate with why_owner visible_to_others
 	cardAskEscalatedIrreversible = "ask_escalated_irreversible" // ask_route.go: ask_escalate with why_owner irreversible
 	// Producer-stamped decision-class sources (untagged legacy sources above stay category 0).
-	cardHealthTellFailed     = platform.CardSourceHealthTellFailed // health.go: isolated Health track unconfirmed failure; owner must inspect in person
-	cardSettingsDirection    = "settings_direction"                // persona_settings: goals, direction, delivery bar or autonomy rules
-	cardSettingsOwnerKnows   = "settings_owner_knows"              // persona_settings: personal facts, triage rules, notification or privacy preferences
-	cardSettingsOutward      = "settings_outward"                  // persona_settings: outward identity or reply-relay settings
-	cardSettingsMoney        = "settings_money"                    // persona_settings: launcher, model or subscription tier selection
-	cardSettingsIrreversible = "settings_irreversible"             // persona_settings: data retention, module disable or mail account removal
-	cardSettingsInPerson     = "settings_in_person"                // persona_settings: password or secret form typed by the owner on the phone
-	cardOwnerDirection       = "owner_direction"                   // trusted server-produced owner decision card: goals and direction
-	cardOwnerKnows           = "owner_knows"                       // trusted server-produced owner decision card: only the owner knows
-	cardOwnerMoney           = "owner_money"                       // trusted server-produced owner decision card: money
-	cardOwnerIrreversible    = "owner_irreversible"                // trusted server-produced owner decision card: irreversible, never said
-	cardOwnerInPerson        = "owner_in_person"                   // trusted server-produced owner decision card: only the owner in person
-	cardOwnerTurnQuestion    = "owner_turn_question"               // an Agent's question in a turn the owner started, with no task supervising the session
-	cardAgentCardsToOwner    = "agent_cards_to_owner"              // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
+	cardSettingsDirection    = "settings_direction"    // persona_settings: goals, direction, delivery bar or autonomy rules
+	cardSettingsOwnerKnows   = "settings_owner_knows"  // persona_settings: personal facts, triage rules, notification or privacy preferences
+	cardSettingsOutward      = "settings_outward"      // persona_settings: outward identity or reply-relay settings
+	cardSettingsMoney        = "settings_money"        // persona_settings: launcher, model or subscription tier selection
+	cardSettingsIrreversible = "settings_irreversible" // persona_settings: data retention, module disable or mail account removal
+	cardSettingsInPerson     = "settings_in_person"    // persona_settings: password or secret form typed by the owner on the phone
+	cardOwnerDirection       = "owner_direction"       // trusted server-produced owner decision card: goals and direction
+	cardOwnerKnows           = "owner_knows"           // trusted server-produced owner decision card: only the owner knows
+	cardOwnerMoney           = "owner_money"           // trusted server-produced owner decision card: money
+	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
+	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
+	cardOwnerTurnQuestion    = "owner_turn_question"   // an Agent's question in a turn the owner started, with no task supervising the session
+	cardAgentCardsToOwner    = "agent_cards_to_owner"  // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
 )
 
 // Every push source is a constant above. cardCategories is its pure source-to-bucket table (kinds 1-6 decisions, 7 alerts/reminders, 0 none);
@@ -323,14 +323,14 @@ func (s *Service) reportCardLedger(ctx context.Context, now time.Time) {
 	if u := unattendedReport(s.unattendedBySupervisor(ctx, s.unattendedHandedOut())); u != "" {
 		text = strings.TrimSpace(text + "\n\n" + u)
 	}
-	if sc := s.selfCheckReportText(ctx, now); sc != "" {
+	if sc := s.selfCheck().ReportText(ctx, now); sc != "" {
 		text = strings.TrimSpace(text + "\n\n" + sc)
 	}
 	if text != "" {
 		if main == "" {
 			return // nobody to tell yet: tried again on the next tick
 		}
-		if _, ok := s.keepRelayLater(main, relayMsg{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
+		if _, ok := s.keepRelayLater(main, relay.Message{From: cardLedgerFrom, FromTitle: cardLedgerTitle, Tool: cardLedgerFrom, Text: text, At: now.UTC(), Internal: true}); !ok {
 			return // the relay state could not be saved: tried again on the next tick
 		}
 		s.publish(ctx) // shown waiting above the main conversation's composer

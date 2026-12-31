@@ -9,24 +9,25 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func newDismissals(s *Service) *acceptance.Dismissals {
-	return acceptance.NewDismissals(acceptanceHost{s}.Settings, &s.tasks.turns.judging, s.logf)
+	return acceptance.NewDismissals(acceptanceHost{s}.Settings, &s.tasks.judging, s.logf)
 }
 
 // currentDecisionReview names the latest review while it waits for the owner, not the separately generated acceptance
 // ask. Legacy needs_user reviews can have only a note and no ask; nothing is synthesized.
 func currentDecisionReview(t Todo) *projection.DecisionReview {
 	v := t.Supervision
-	if t.DoneAt != nil || v == nil || v.State != reviewNeedsUser || len(v.Reviews) == 0 {
+	if t.DoneAt != nil || v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
 		return nil
 	}
 	r := v.Reviews[len(v.Reviews)-1]
-	if r.Verdict != reviewNeedsUser || r.At.IsZero() {
+	if r.Verdict != todobook.ReviewNeedsUser || r.At.IsZero() {
 		return nil
 	}
 	return &projection.DecisionReview{ReviewAt: r.At}

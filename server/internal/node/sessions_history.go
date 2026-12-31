@@ -55,18 +55,13 @@ func (n *Node) sessionsHistory(ctx context.Context, raw json.RawMessage) (histor
 	}
 	after := historyread.CursorKey(q)
 	wants := func(source string) bool { return p.Source == "" || p.Source == source }
-	// Warm startup can serve History before this connection's full node.configure reaches the node.
-	if n.sessionListingPending.Load() && n.sessionConfigReady != nil {
-		select {
-		case <-n.sessionConfigReady:
-		case <-ctx.Done():
-			return historywire.Answer{}, ctx.Err()
-		}
+	if err := n.awaitSessionConfig(ctx); err != nil {
+		return historywire.Answer{}, err
 	}
 	ownedOnly := n.personaStartedSessionsOnly.Load()
 	// History is one-shot, unlike the live list which publishes again when the launch state arrives. Wait for the
 	// initial copy even without the Persona-only filter: the rows assembled below restore their origin from it.
-	if err := n.state.loaded(ctx); err != nil {
+	if err := n.state.Loaded(ctx); err != nil {
 		return historywire.Answer{}, err
 	}
 	linkedCursor := n.cursorPanes.LinkedIDs()
@@ -233,7 +228,7 @@ func (n *Node) claudeHistory(q historywire.Query, ownedOnly bool) []sessionhisto
 		if !validID(id) {
 			continue
 		}
-		if ownedOnly && !n.state.ownsLaunch(id) {
+		if ownedOnly && !n.state.OwnsLaunch(id) {
 			continue
 		}
 		st, err := os.Stat(p)
@@ -244,7 +239,7 @@ func (n *Node) claudeHistory(q historywire.Query, ownedOnly bool) []sessionhisto
 		if base := filepath.Base(filepath.Dir(p)); own.assistantProject(base) || assistantShapedProject(base) {
 			continue
 		}
-		if !forked[id] && (n.agentFiltered("claude", p) || !unlisted[id] && n.oneShotRun(id, filepath.Base(filepath.Dir(p)), p, st, persona)) {
+		if !forked[id] && (n.listPolicy.Filtered(n.home, "claude", p) || !unlisted[id] && n.oneShotRun(id, filepath.Base(filepath.Dir(p)), p, st, persona)) {
 			continue
 		}
 		if c, ok := newest[id]; ok && !st.ModTime().After(c.st.ModTime()) {
@@ -252,7 +247,7 @@ func (n *Node) claudeHistory(q historywire.Query, ownedOnly bool) []sessionhisto
 		}
 		newest[id] = cand{p, st}
 	}
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
 	for id, c := range newest {
 		m := n.metaQuick(c.path, c.st)
@@ -307,11 +302,11 @@ func (n *Node) codexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 			if err != nil || st.ModTime().UnixMilli() < q.Since.UnixMilli() {
 				continue
 			}
-			if meta := metaOf(home, p); meta.sub || identity.IsAssistantDir(meta.cwd) || readCodexOriginIn(p, nil).exec {
+			if meta := metaOf(home, p); meta.sub || identity.IsAssistantDir(meta.cwd) || readCodexOriginIn(p, nil).Exec() {
 				continue
 			}
 			id := n.codexPublicID(home, thread)
-			if ownedOnly && !n.state.ownsLaunch(id) {
+			if ownedOnly && !n.state.OwnsLaunch(id) {
 				continue
 			}
 			if c, ok := newest[id]; ok && !st.ModTime().After(c.st.ModTime()) {
@@ -320,10 +315,10 @@ func (n *Node) codexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 			newest[id] = cand{home, p, thread, st, i >= len(live)}
 		}
 	}
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	var out []sessionhistory.Item[historywire.Row]
 	for id, c := range newest {
-		if n.isAssistantSession(id) || n.agentFiltered("codex", c.path) && !keep[id] || n.codexBlocked(id) {
+		if n.isAssistantSession(id) || n.listPolicy.Filtered(n.home, "codex", c.path) && !keep[id] || n.codexBlocked(id) {
 			continue
 		}
 		m := n.metaQuick(c.path, c.st)

@@ -7,6 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 	"html"
 	"os"
 	"slices"
@@ -14,16 +24,6 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
-
-	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
-	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
-	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestCompactRecoveryTodoNotes(t *testing.T) {
@@ -299,7 +299,7 @@ func TestCompactRecoveryOrdinaryConversationScope(t *testing.T) {
 	putTodo(s, Todo{ID: "todo_room", Title: "ROOM_TODO", Origin: "room", UpdatedAt: time.Now()})
 	putTodo(s, Todo{ID: "todo_main", Title: "MAIN_TODO", Origin: "main", UpdatedAt: time.Now()})
 	f.setItems(proto.Item{ID: "latest", Seq: 3, Role: "user", Kind: proto.KindText, Text: "ROOM_LATEST_WORDS"})
-	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "room-checkpoint", Checkpoint: `{"profile":"open_discussion","Question":["ROOM_SCOPE"],"Corrections":["ROOM_CORRECTION"]}`})
+	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "room", RecoveryID: "room-checkpoint", Checkpoint: `{"profile":"ops_delivery","Question":["ROOM_SCOPE"],"Corrections":["ROOM_CORRECTION"]}`})
 	for _, want := range []string{"room-checkpoint", "ROOM_TODO", "ROOM_SCOPE", "ROOM_CORRECTION"} {
 		if !strings.Contains(got.Recovery, want) {
 			t.Errorf("room recovery lacks %q: %s", want, got.Recovery)
@@ -462,7 +462,7 @@ func prepareRecovery(t *testing.T, s *Service, machine, sid string, data compact
 
 func TestCompactRecoveryRetiresHistoricalCardlessReview(t *testing.T) {
 	old := time.Now().AddDate(0, 0, -9)
-	todo := Todo{DoneAt: &old, DoneBy: db.DoneByReview, Supervision: &Supervision{State: reviewAccepted}}
+	todo := Todo{DoneAt: &old, DoneBy: db.DoneByReview, Supervision: &Supervision{State: todobook.ReviewAccepted}}
 	ask := acceptance.Ask{AskedAt: old, NoCard: true, Conclusion: true}
 	for _, policy := range []string{"", "guided", "autonomous"} {
 		if ask.Waits(taskFacts(todo), policy, false) || !ask.AcceptedAt.IsZero() {
@@ -483,7 +483,7 @@ func TestCompactRecoveryLiveReceipts(t *testing.T) {
 	scope := fmt.Sprintf("%x", sha256.Sum256([]byte("server/main")))
 	mustDo(t, st.ApplyPromiseReceipts(ctx, scope, "main", map[string]string{strings.Repeat("a", 64): "weekly check"}, nil))
 	p := ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "latest", RecoveryOnly: true}
-	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.handoffOpenTodos(ctx, "main")} {
+	for _, got := range []string{s.compactRecoveryContext(ctx, p).Recovery, s.segmentTodos(ctx, "main", s.settings(ctx).MachineID, "")} {
 		if !strings.Contains(got, "aaaaaaaaaaaa") {
 			t.Fatalf("missing live receipt: %s", got)
 		}

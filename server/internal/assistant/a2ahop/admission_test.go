@@ -383,7 +383,7 @@ func TestAdmissionContinueTaskDedupeAndOneShotConfirm(t *testing.T) {
 	default:
 	}
 	task.Events[0].Delivery = a2aDelivered
-	task.Append(Event{ID: "ask-1", Kind: "status", State: a2aInput, Text: "Which env?"})
+	task.Append(Event{ID: "ask-1", Kind: "status", State: Input, Text: "Which env?"})
 	if err := eng.A2ASave(t.Context(), st, task); err != nil {
 		t.Fatalf("A2ASave: %v", err)
 	}

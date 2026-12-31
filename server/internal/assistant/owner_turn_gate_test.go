@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,10 +25,10 @@ func TestOwnerTurnGateHoldsTheWholeQueue(t *testing.T) {
 	}
 	// A backlog: an ordinary relayed message, a decision-bearing notice and a late answer, each of a different rank.
 	at := time.Now().UTC()
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "ordinary", At: at})
-	s.queueRelay("conv1", relayMsg{From: "t1", Tool: noticeTool, State: "needs", Text: "a decision", At: at})
-	s.queueRelay("conv1", relayMsg{From: "t2", Tool: askAnswerTool, Text: "the late answer", At: at})
-	if q := s.queuedFor("conv1"); q != 3 {
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "ordinary", At: at})
+	s.queueRelay("conv1", relay.Message{From: "t1", Tool: relay.NoticeTool, State: "needs", Text: "a decision", At: at})
+	s.queueRelay("conv1", relay.Message{From: "t2", Tool: relay.AskAnswerTool, Text: "the late answer", At: at})
+	if q := s.relays.QueueCount("conv1"); q != 3 {
 		t.Fatalf("seeded %d queued messages, want 3", q)
 	}
 	// The owner speaks while the conversation is idle: the gate arms, and a drain delivers nothing of the queue.
@@ -39,26 +41,26 @@ func TestOwnerTurnGateHoldsTheWholeQueue(t *testing.T) {
 	if sent := f.sentTo("conv1"); sent != 0 {
 		t.Fatalf("the gate let %d queued message(s) out while the owner's round was on", sent)
 	}
-	if q := s.queuedFor("conv1"); q != 3 {
+	if q := s.relays.QueueCount("conv1"); q != 3 {
 		t.Fatalf("the gate let queued messages out: %d left, want 3", q)
 	}
 	// The round runs: still nothing of the queue.
-	s.setSessions("server", []proto.Session{session(proto.StatusWorking)})
+	listRows(s, "server", []proto.Session{session(proto.StatusWorking)})
 	s.drainRelays("server", []proto.Session{session(proto.StatusWorking)})
 	if sent := f.sentTo("conv1"); sent != 0 {
 		t.Fatalf("a working conversation took %d queued sends, want 0", sent)
 	}
 	// The round ends: the gate releases and one message drains (the late answer, first by rank). A new round is on
 	// again for that message while the rest keep waiting.
-	s.setSessions("server", []proto.Session{session(proto.StatusIdle)})
+	listRows(s, "server", []proto.Session{session(proto.StatusIdle)})
 	// The drain pops the queue only once the send returns: wait for both, never for the moment between them (#7643).
 	waitFor(t, "the first queued message after the owner's round", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 2
+		return f.sentTo("conv1") == 1 && s.relays.QueueCount("conv1") == 2
 	})
-	if n := f.notices(); len(n) != 1 || relayWords(n[0]) != "the late answer" {
+	if n := f.notices(); len(n) != 1 || agentdelivery.RelayWords(n[0]) != "the late answer" {
 		t.Fatalf("delivered %v, want the late answer first", n)
 	}
-	if q := s.queuedFor("conv1"); q != 2 {
+	if q := s.relays.QueueCount("conv1"); q != 2 {
 		t.Fatalf("%d queued left, want 2", q)
 	}
 }
@@ -72,18 +74,18 @@ func TestOwnerTurnGateSafetyStartWait(t *testing.T) {
 	stopHolds(t, s)
 	ctx := context.Background()
 	session := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "held", At: time.Now().UTC()})
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "held", At: time.Now().UTC()})
 	spoke := time.Now()
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	s.drainRelays("server", []proto.Session{session})
 	// The gate holds until at least spoke+ownerTurnStartWait: a count read before then must be 0. A machine that
 	// stalled past the limit before the read proves nothing either way (#7643).
-	if sent := f.sentTo("conv1"); time.Since(spoke) < s.relays.timings().start && sent != 0 {
+	if sent := f.sentTo("conv1"); time.Since(spoke) < s.relays.Timings().Start && sent != 0 {
 		t.Fatalf("the gate let a message out at once: %d", sent)
 	}
 	// The drain pops the queue only once the send returns: wait for both, never for the moment between them (#7643).
 	waitFor(t, "the safety limit to release the gate", func() bool {
-		return f.sentTo("conv1") == 1 && s.queuedFor("conv1") == 0
+		return f.sentTo("conv1") == 1 && s.relays.QueueCount("conv1") == 0
 	})
 }
 
@@ -96,21 +98,22 @@ func TestOwnerTurnGateHardCapAndRefresh(t *testing.T) {
 	stopHolds(t, s)
 	ctx := context.Background()
 	session := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true}
-	s.queueRelay("conv1", relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "held", At: time.Now().UTC()})
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
-	s.setSessions("server", []proto.Session{session, {SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}})
-	// The owner speaks again mid-round: the cap starts over. Put the first turn at an exact timestamp rather than
-	// sleeping to make it old enough; the second turn must still hold against its own refreshed timestamp.
-	s.relays.mu.Lock()
-	turn := s.relays.ownerTurns["conv1"]
-	turn.at = time.Now().UTC().Add(-150 * time.Millisecond)
-	s.relays.ownerTurns["conv1"] = turn
-	s.relays.mu.Unlock()
+	// Put the first turn at an exact timestamp rather than sleeping to make it old enough; the second turn must still
+	// hold against its own refreshed timestamp.
+	editRelayMemory(t, s, func(m *relayMemory) {
+		turn := m.Owner["conv1"]
+		turn.At = time.Now().UTC().Add(-150 * time.Millisecond)
+		m.Owner["conv1"] = turn
+	})
+	s.queueRelay("conv1", relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "held", At: time.Now().UTC()})
+	listRows(s, "server", []proto.Session{session, {SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}})
+	// The owner speaks again mid-round: the cap starts over.
 	spoke := time.Now()
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	s.drainRelays("server", []proto.Session{{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking}})
 	// Read before spoke+ownerTurnMax, the count must be 0; past it, a stalled machine proves nothing (#7643).
-	if sent := f.sentTo("conv1"); time.Since(spoke) < s.relays.timings().maxTurn && sent != 0 {
+	if sent := f.sentTo("conv1"); time.Since(spoke) < s.relays.Timings().MaxTurn && sent != 0 {
 		t.Fatalf("the refreshed gate let a message out: %d", sent)
 	}
 	// The list never shows the round stop; the hard cap releases it.
@@ -128,7 +131,7 @@ func TestOwnerTurnGateScopedToConversation(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
-	msg := relayMsg{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()}
+	msg := relay.Message{From: "c2", FromTitle: "Research", Tool: "conversation_send", Text: "hello", At: time.Now().UTC()}
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
 	s.relayOrQueue(ctx, "conv1", msg)
 	s.relayOrQueue(ctx, "lead1", msg)

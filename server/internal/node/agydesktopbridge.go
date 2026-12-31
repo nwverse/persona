@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -216,7 +218,7 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 		args = append(args, "--instance", instance)
 	}
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(setEnvVar(slices.Clone(os.Environ()), "PERSONA_RUNTIME_SOCKET", rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
@@ -224,6 +226,49 @@ var agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agy
 // isAgyDesktopRuntimeHello reports whether hello is an Antigravity Desktop companion runtime.
 func isAgyDesktopRuntimeHello(hello runtimeHello) bool {
 	return hello.Runtime == agyDesktopRuntimeID || hello.Agent == agyDesktopRuntimeID
+}
+
+// admit: an external desktop companion takes over from the built-in one, and the rows that one listed go with it.
+func (b *agyDesktopBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
+	if h.isDaemon() || !isAgyDesktopRuntimeHello(hello) {
+		return a, nil
+	}
+	named, instance := hello.Runtime == agyDesktopRuntimeID, rh.builtinAgyDesktopInstance()
+	builtin := named && instance != "" && hello.Instance == instance && h.startedAs(rh.builtinAgyDesktopPID())
+	if instance != "" && !builtin {
+		if named {
+			a.replaces = replacesInstance(instance)
+		}
+		err = a.takeOver(ctx, "antigravity-desktop", &b.takeover, func() (*runtimeConn, bool) { return rh.agyDesktopPeers(instance) }, cmp.Or(b.yieldGrace, agyDesktopYieldGrace), func(old *runtimeConn, drain context.Context) { _ = old.peer.WaitPending(drain) })
+	}
+	yielded := a.yielded
+	a.registered = func() []string {
+		if builtin {
+			rh.noteAgyDesktopHello(hello.Instance)
+		}
+		if yielded == nil {
+			return nil
+		}
+		return rh.reg.purgeReplacedDesktop(yielded)
+	}
+	return a, err
+}
+
+func (b *agyDesktopBridge) joined(rh *RuntimeHost, h *runtimeConn, _ runtimeHello) {
+	if !b.left(rh, h) {
+		return
+	}
+	if n := rh.current(); n != nil {
+		go n.ensureAgyDesktopMCPForRuntime()
+	}
+}
+
+func (b *agyDesktopBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
+	if !h.isAgyDesktopRuntime() {
+		return false
+	}
+	rh.wakeAgyDesktopBridge()
+	return true
 }
 
 func (h *runtimeConn) isAgyDesktopRuntime() bool {

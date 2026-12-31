@@ -184,7 +184,7 @@ func (f *remoteFixture) serve(w http.ResponseWriter, r *http.Request) {
 				if len(ids) > 1 {
 					ids = ids[1:]
 				}
-				result = map[string]any{"data": ids}
+				result = map[string]any{"data": append([]string{}, ids...)}
 			}
 		case "thread/read":
 			f.mu.Lock()
@@ -269,8 +269,7 @@ func remoteTestNode(t *testing.T) *Node {
 	n.codices.checked = func() ([]codexProcess, bool) { return n.codices.scan(), true }
 	fixtureCodexIndex(n.codices)
 	n.logger = log.New(io.Discard, "", 0)
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = filepath.Join(home, ".persona")
 	n.configureCodex(proto.CodexConfig{})
 	return n

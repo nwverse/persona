@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -113,7 +114,7 @@ func (p *startProbe) rejectedLine(screen string) string {
 // probeFor is the probe of a start of launcher under session id id, typed into a tab whose shells are shells.
 func (n *Node) probeFor(ctx context.Context, id, launcher string, shells []string) *startProbe {
 	program := launcher
-	if _, ok := n.managedLauncher(launcher); ok {
+	if _, ok := n.managed.Launcher(launcher); ok {
 		program = n.bin
 	}
 	shell := ""
@@ -137,7 +138,7 @@ func (n *Node) launcherListed(ctx context.Context, name string) bool {
 	if name == "claude" || name == traexAgent {
 		return true
 	}
-	if _, ok := n.managedLauncher(name); ok {
+	if _, ok := n.managed.Launcher(name); ok {
 		return true
 	}
 	if n.runtimes.launcherRuntime(name) != nil {
@@ -204,7 +205,7 @@ func (p *startProbe) refusal(code string, m shellMiss) error {
 		return refusal(code, fmt.Sprintf("%s has no command %s: it printed %q, and this computer does not list that launcher either "+
 			"(removed, or renamed?)", tab, m.Word(), m.Line()), map[string]any{"launcher": p.launcher, "missing": m.Word(), "line": m.Line()})
 	}
-	lshell, rc := launcherShell()
+	lshell, rc := launchers.ShellInfo(loginShellProgram(), shellFlag("bash"))
 	var msg string
 	switch {
 	case code == proto.CodeClaudeMissing && p.launcher != "claude":

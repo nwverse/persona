@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +20,7 @@ import (
 
 // mainOnlySignals are the signals that always stay with the main conversation; their handling needs tools only it
 // calls (task_start_screen, task_start_keys, task_retry, conversation_send).
-var mainOnlySignals = []string{sigFailed, sigStarted, sigEscalated, sigLeaderStuck, sigTodoReady}
+var mainOnlySignals = []string{supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigEscalated, supervisequeue.SigLeaderStuck, supervisequeue.SigTodoReady}
 
 // roundConnectorTools are the round's tools that come with the Lark extension (lark_search) or the lark-cli connector
 // (larkcli_search) rather than the assistant's own list.
@@ -36,18 +38,18 @@ func TestBackgroundRoundGetsOnlyExplicitLegacySignals(t *testing.T) {
 		t.Fatalf("new tasks are followed up by %q, not the main conversation", own)
 	}
 	for _, kind := range append(slices.Clone(mainOnlySignals), backgroundSignals...) {
-		if got := s.digestTo(context.Background(), cfg, superviseSignal{Todo: todo.ID, Kind: kind}); got != "conv1" {
+		if got := s.digestTo(context.Background(), cfg, supervisequeue.Signal{Todo: todo.ID, Kind: kind}); got != "conv1" {
 			t.Errorf("new %s goes to %q, not the main conversation", kind, got)
 		}
 	}
 	for _, kind := range backgroundSignals {
-		if got := s.digestTo(context.Background(), cfg, superviseSignal{Todo: todo.ID, Kind: kind, To: "bg1"}); got != "bg1" {
+		if got := s.digestTo(context.Background(), cfg, supervisequeue.Signal{Todo: todo.ID, Kind: kind, To: "bg1"}); got != "bg1" {
 			t.Errorf("explicit legacy %s goes to %q, not the existing background conversation", kind, got)
 		}
 	}
-	for name, g := range map[string]superviseSignal{
-		"a task leader's decision for main":    {Todo: todo.ID, Kind: sigDecide, To: "conv1"},
-		"a card held by the legacy background": {Todo: todo.ID, Kind: sigAsk, To: "bg1"},
+	for name, g := range map[string]supervisequeue.Signal{
+		"a task leader's decision for main":    {Todo: todo.ID, Kind: supervisequeue.SigDecide, To: "conv1"},
+		"a card held by the legacy background": {Todo: todo.ID, Kind: supervisequeue.SigAsk, To: "bg1"},
 	} {
 		want := "bg1"
 		if g.To == "conv1" {
@@ -118,7 +120,7 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			}
 			waitsForReview(t, s, f, todo.ID, "Two ways: roll out to 10% first, or to everyone.")
 			bg := withBackgroundBG1(t, s, f)
-			wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
+			wakeRound(s, supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigReview, Key: "legacy-review"})
 			waitFor(t, "the background supervisor's message", func() bool { return len(f.noticesTo(bg)) == 1 })
 
 			raw, _ := json.Marshal(map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": todo.ID, "verdict": "needs_user",
@@ -131,8 +133,8 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			if r.IsError {
 				t.Fatalf("the background supervisor's needs_user: %s", res)
 			}
-			if st := todoNow(s, todo.ID).Supervision.State; st != reviewNeedsUser {
-				t.Fatalf("the task's state is %q, not %q", st, reviewNeedsUser)
+			if st := todoNow(s, todo.ID).Supervision.State; st != todobook.ReviewNeedsUser {
+				t.Fatalf("the task's state is %q, not %q", st, todobook.ReviewNeedsUser)
 			}
 			if bot {
 				// The decision card's header, in the bots' language, from the same string decisionConclusionCard uses
@@ -151,7 +153,7 @@ func TestBackgroundRoundAsksTheOwnerWithNeedsUser(t *testing.T) {
 			if bot && len(got) != 0 {
 				t.Fatalf("posted decision woke Main: %q", got)
 			}
-			if !bot && !strings.Contains(strings.Join(got, "\n"), "signal="+sigEscalated) {
+			if !bot && !strings.Contains(strings.Join(got, "\n"), "signal="+supervisequeue.SigEscalated) {
 				t.Fatalf("missing card did not wake Main: %q", got)
 			}
 		})

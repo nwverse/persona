@@ -2,6 +2,7 @@
 downloaded from GitHub at the commit in upstream.json and checked file by file, and its dependencies are installed from
 the hash-locked requirements.txt. Nothing here imports it at the top: the handshake must not wait for either."""
 import asyncio
+import copy
 import hashlib
 import io
 import json
@@ -17,9 +18,11 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .emoji import text as _emoji_text
+from .mention_marks import has_marks, mark, mark_tags, mark_unknown
 
 UPSTREAM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "upstream.json")
 FETCH_SECONDS = 120
@@ -29,6 +32,9 @@ PYPI_INDEX = "https://pypi.org/simple"
 # A connection that lasted this long was fine: the next failure starts the backoff over.
 STEADY_SECONDS = 60
 BACKOFF_MOST = 60
+# Frames read and ACKed but waiting for the single ordered processing consumer.
+WS_PACKET_QUEUE = 256
+_QUEUE_END = object()
 EMOJI_CACHE_SECONDS = 3600
 EMOJI_CATALOGUE_MOST = 500
 EMOJI_GROUPS_MOST = 30
@@ -37,13 +43,94 @@ EMOJI_LABEL_MOST = 80
 QUICK_REACTIONS_MOST = 12
 EMOJI_KEY = re.compile(r"[a-zA-Z0-9_+-]{1,64}")
 
-# Feishu reports a message's typing status in the reaction list under this pseudo type; it is not an emoji reaction.
-TYPING_REACTION = "Typing"
+# The long connection's frames that say who reacted to what: reactions.PushReactions (a message's reactions as they are
+# now) and reactions.PushReactionStatus (one user's reaction put on or taken off).
+PUSH_REACTIONS = 27
+PUSH_REACTION_STATUS = 137
 
 
 def owner_reaction_keys(types):
-    """The signed-in user's own reaction keys, without Feishu's Typing pseudo-reaction."""
-    return [str(t) for t in types or [] if t and str(t) != TYPING_REACTION]
+    """The signed-in user's own reaction keys."""
+    return [str(t) for t in types or [] if t]
+
+
+def reaction_seconds(value):
+    """A reaction's time in seconds, whatever unit the field carries (nanoUpdateTime and the misspelt udpateTimes differ);
+    0 when there is none, or something that is not a whole number."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        return 0.0
+    for floor, unit in ((10 ** 17, 1e9), (10 ** 14, 1e6), (10 ** 11, 1e3)):
+        if value >= floor:
+            return value / unit
+    return float(value)
+
+
+def _wire_id(value):
+    """An id exactly as Feishu writes it, a non-empty string that is not "0"; "" for anything else. Nothing is converted:
+    a number or a flag that would read like the user's id is not the user."""
+    return value if isinstance(value, str) and value and value != "0" and value == value.strip() else ""
+
+
+def _wire_items(value):
+    """The entries of a repeated field, pushed (protobuf) or pulled (a list); none when it is something else."""
+    return list(value) if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) else []
+
+
+def _wire_users(value):
+    """The users of a reaction; none at all when one of them is not an id, since the list then cannot be trusted."""
+    users = _wire_items(value)
+    return set(users) if all(_wire_id(u) for u in users) else set()
+
+
+def _reaction_event(message, key, at, user):
+    message = _wire_id(message)
+    if not message or not isinstance(key, str) or not EMOJI_KEY.fullmatch(key):
+        return None
+    return {"message": message, "key": key, "at": reaction_seconds(at), "user": user}
+
+
+def _own_time(times, me):
+    """User me's entry in a per-user time map, a protobuf map (pushed) or a dict (pulled). Never somebody else's."""
+    return times[me] if isinstance(times, Mapping) and me in times else 0
+
+
+def own_reaction_events(message_reactions, me):
+    """The reactions user me has on now in MessageReaction items, as {message, key, at, user}. Everybody else's are left out
+    here already; at is 0 when Feishu did not say when this user reacted."""
+    out, me = [], _wire_id(me)
+    for item in _wire_items(message_reactions) if me else ():
+        for reaction in _wire_items(_proto_value(item, "reactions", None)):
+            if not any(me in _wire_users(_proto_value(reaction, field, None)) for field in ("userIds", "chatterIds")):
+                continue
+            at = (_own_time(_proto_value(reaction, "nanoUpdateTimes", None), me)
+                  or _own_time(_proto_value(reaction, "udpateTimes", None), me))
+            event = _reaction_event(_proto_value(item, "messageId", ""), _proto_value(reaction, "type", ""), at, me)
+            if event:
+                out.append(event)
+    return out
+
+
+def own_reaction_status_events(push, me):
+    """The reactions a PushReactionStatus says user me just put on, without those the same push takes off again."""
+    statuses = _wire_items(_proto_value(push, "userReactionStatus", None))
+    with_users = _proto_value(push, "reactionStatusWithUsers", None)
+    if with_users is not None:
+        statuses.append(_proto_value(with_users, "reactionStatus", None))
+    out, me = {}, _wire_id(me)
+    for status in statuses:
+        if status is None or not me or _proto_value(status, "userId", "") != me:
+            continue
+        event = _reaction_event(_proto_value(status, "messageId", ""), _proto_value(status, "reactionType", ""),
+                                _proto_value(status, "nanoUpdateTime", 0), me)
+        if event is None:
+            continue
+        if _proto_value(status, "isCancelled", False) is False:
+            out[(event["message"], event["key"])] = event
+        else:
+            out.pop((event["message"], event["key"]), None)
+    return list(out.values())
 
 
 class Expired(Exception):
@@ -161,9 +248,10 @@ def rich_text(rich):
     return linked[0] if linked else None
 
 
-def _linked(rich, always=False):
+def _linked(rich, always=False, marked=False):
     """rich_text's text and the AT elements' spans in that same text ({id, start, end, label}, as _mentions gives them
-    for LarkAgentX's text), or None without a link, named emotion or native markdown. POST always rebuilds to retain childIds order."""
+    for LarkAgentX's text), or None without a link, named emotion or native markdown. POST always rebuilds to retain childIds order.
+    With marked, mentions are marks (mention_marks) and not their labels."""
     # A decoder of another shape (a dictionary that is not one, elements or ids of another type) leaves LarkAgentX's
     # text as it is: None, never an exception that would lose the whole message.
     try:
@@ -183,13 +271,16 @@ def _linked(rich, always=False):
         tag, prop = v.get("tag", 1), v.get("property")
         if not isinstance(tag, int) or isinstance(tag, bool):
             tag = 0
-        if not prop and tag != _EMOTION:
+        if not prop and tag != _EMOTION and not (marked and tag == _AT):
             continue
         piece, user_id = None, ""
         if tag in _TEXT_TAGS:
             piece = _string(prop, 1) + ("\n" if tag == _PARAGRAPH else "")
         elif tag == _AT:
-            user_id, piece = _string(prop, 1), _string(prop, 2) or None  # AtProperty.userId, .content
+            if prop:
+                user_id, piece = _string(prop, 1), _string(prop, 2) or None  # AtProperty.userId, .content
+            if marked:
+                piece = mark(user_id) if user_id else mark_unknown()
         elif tag == _EMOTION:
             piece = _emotion(prop)
             has_emotion = has_emotion or piece != "[表情]"
@@ -207,6 +298,7 @@ def _linked(rich, always=False):
         elif tag == _MARKDOWN_TAG:
             # MarkdownProperty.content is field 1; _string ignores images(2), atUserIds(3), and isAtAll(4).
             piece = _string(prop, 1)
+            piece = mark_at_tags(piece) if marked else piece
             has_md = has_md or bool(piece)
         if piece is None:
             piece = _PLACEHOLDERS.get(tag, "")
@@ -366,11 +458,12 @@ def _sanitize_markdown(value):
     return "\n".join(out_lines)
 
 
-def _markdown(rich):
+def _markdown(rich, marked=False):
     """A safe Markdown display form of LarkAgentX's decoded richText, or None when it cannot be rebuilt.
 
-    The plain normalized text remains authoritative for mentions, /agent and archives. This tree walk retains child
-    order and list nesting; unknown containers still render their children instead of discarding readable text.
+    The plain normalized text remains authoritative for mentions and /agent. This tree walk retains child
+    order and list nesting; unknown containers still render their children instead of discarding readable text. With
+    marked, mentions are marks (mention_marks) and not their labels.
     """
     try:
         dictionary = rich["elements"]["dictionary"]
@@ -444,24 +537,43 @@ def _markdown(rich):
                 else:
                     code_parts.append(render(child, depth))
             return _inline_code("".join(code_parts))
-        if tag == 31:  # CODE_BLOCK
+        if tag in (31, _POST_CODE_BLOCK_V2):
+            if tag == 31:
+                code = _string(prop, 2) or _string(prop, 1)
+            else:
+                try:
+                    code, _ = _post_code_block_v2(prop)
+                except ValueError:
+                    code = ""
+            if not code:
+                return render_children()
             # A fence is only a fence at the start of a line, including when the preceding element was plain text.
-            return "\n" + _code_block(_string(prop, 1) if prop else "") + "\n\n" + render_children()
+            return "\n" + _code_block(code) + "\n\n" + render_children()
         if tag == 32:  # HR
             return "---\n\n" + render_children()
         if tag == _MARKDOWN_TAG:
-            own = _sanitize_markdown(_string(prop, 1)) if prop else ""
-            body = own + render_children()
+            own = _string(prop, 1) if prop else ""
+            body = _sanitize_markdown(mark_at_tags(own) if marked else own) + render_children()
             return body.rstrip("\n") + "\n\n" if body else ""
 
         if tag == _ANCHOR:
             own = _safe_markdown_link(_string(prop, 1), _string(prop, 2) or _string(prop, 3)) if prop else ""
         elif tag == _EMOTION:
             own = _escape_markdown(_emotion(prop))
-        elif tag == 17:  # LINK / LinkProperty.url
+        elif tag == 17:  # LINK carries its label in child text nodes.
+            if children and all(isinstance(dictionary.get(child), dict) and dictionary[child].get("tag") == 1
+                                and not dictionary[child].get("childIds") for child in children):
+                label = "".join(_string(dictionary[child].get("property"), 1) for child in children if child not in seen)
+                seen.update(children)
+                return _safe_markdown_link(_string(prop, 1), label)
             own = _safe_markdown_link(_string(prop, 1)) if prop else ""
+        elif tag in (_POST_MENTION, _POST_AT_USER_GROUP, _POST_TIME):
+            own = _escape_markdown(_string(prop, 2))
         elif tag == _AT:
             own = _escape_markdown(_string(prop, 2)) if prop else ""
+            if marked:
+                account = _string(prop, 1) if prop else ""
+                own = mark(account) if account else mark_unknown()
         elif tag in _TEXT_TAGS or tag in (23, 24, 25, _LIST_ITEM, 29):
             own = _escape_markdown(_string(prop, 1)) if prop else ""
         else:
@@ -500,6 +612,20 @@ def _markdown(rich):
         previous_tag = tag
     out = "".join(pieces).rstrip()
     return out or None
+
+
+def _marked(rich):
+    """The text and Markdown of a message with each real mention as a mark, or None when it has none. An <at> tag is one
+    only in native Markdown: anywhere else Feishu shows the tag as it was typed."""
+    try:
+        elements = [v for v in rich["elements"]["dictionary"].values() if isinstance(v, dict)]
+    except (AttributeError, KeyError, TypeError, IndexError):
+        return None
+    if not any(v.get("tag") == _AT or v.get("tag") == _MARKDOWN_TAG and v.get("property")
+               and "<at" in _string(v["property"], 1).lower() for v in elements):
+        return None
+    linked = _linked(rich, always=True, marked=True)
+    return [linked[0] if linked else "", _markdown(rich, marked=True) or ""]
 
 
 def _inline_images(rich):
@@ -1262,10 +1388,16 @@ def normalize(msg, extract_key):
         text = re.sub(r",\s*key=%s(?=[)\s]|$)" % re.escape(key), "", text)
     if name == "CARD" and isinstance(data, dict):
         from .cards import summary
-        text = summary(data, text)
+        text = summary(data, text, _markdown(data.get("richtext")))
+    if name == "MERGE_FORWARD":
+        from .forwards import render
+        removed = any(msg.get(key) for key in ("is_removed", "recalled", "is_deleted", "deleted", "is_no_trace_removed"))
+        text = "" if removed else render(data, normalize, extract_key)
     mentions = _mentions(data, text)
     post = name == "POST"
     rich = data.get("richText") if name in ("TEXT", "POST") and isinstance(data, dict) else None
+    if post and not rich and isinstance(data, dict):
+        rich = data.get("richTextWithMd")
     linked = _linked(rich, always=post) if name in ("TEXT", "POST") else None
     markdown = _markdown(rich) if name in ("TEXT", "POST") else None
     if linked and linked[0]:  # an empty rebuild keeps LarkAgentX's text, as its own `extract_rich_text(...) or text` does
@@ -1276,6 +1408,9 @@ def normalize(msg, extract_key):
         mentions = [dict(m, start=m["start"] + len(head), end=m["end"] + len(head)) for m in linked[1]]
         if any(text[m["start"]:m["end"]] != m["label"] for m in mentions):
             mentions = []
+    marked = _marked(rich)
+    if marked and has_marks(text + (markdown or "")):
+        marked = []  # Somebody wrote what only marks have: nothing here is certain.
     if markdown and post:
         head = "[富文本] %s" % data.get("title", "")
         markdown = (_escape_markdown(head) + "\n" + markdown).rstrip()
@@ -1350,21 +1485,28 @@ def normalize(msg, extract_key):
         "recalled": bool(msg.get("is_removed") or msg.get("recalled")),
         "deleted": bool(msg.get("is_deleted") or msg.get("deleted") or msg.get("is_no_trace_removed")),
         "media": media, "mentions": mentions, "markdown": markdown or "", "parts": parts,
+        "history_only": bool(msg.get("history_only")),
     }
+    if marked is not None:
+        out["marked"] = marked  # Only for read_back_fingerprints; it is not stored.
     if chat_type not in (1, 2, 3):
         out["chat_kind_unknown"] = True
+    if not at:
+        out["at_missing"] = True  # at is this computer's clock then, for sorting; it proves nothing about the message
     edit = (_positive_int(msg.get("edit_version")), _positive_int(msg.get("edit_time")))
     if any(edit):
         out["edit_mark"] = "%d:%d" % edit
     return out
 
 
-def own_chat_ok(info, me):
-    """Whether a chat's info (chats.PullChatsByIdsRequest) proves a direct chat with nobody but the user me in it. Pure,
-    for the tests. It fails closed: only positive evidence counts, a direct chat whose memberCount is exactly 1 and
-    whose ownerId is me (as the user's chat with themself reports both); a missing or unreadable count or owner is no
-    evidence, and so is a userCount over 1."""
+def own_chat_ok(info, me, chat):
+    """Whether a chat's info (chats.PullChatsByIdsRequest) proves that chat is a direct chat with nobody but the user me
+    in it. Pure, for the tests. It fails closed: only positive evidence counts, about this very chat id, a direct chat
+    whose memberCount is exactly 1 and whose ownerId is me (as the user's chat with themself reports both); a missing or
+    unreadable id, count or owner is no evidence, and so is a userCount over 1."""
     if not isinstance(info, dict) or info.get("type") not in (1, "P2P") or not me:
+        return False
+    if not _wire_id(chat) or _wire_id(info.get("id")) != chat:
         return False
 
     def count(name):
@@ -1691,6 +1833,69 @@ def _i18n_text(value):
     return ""
 
 
+def _install_deps(requirements, building):
+    """Return only a fixed diagnostic on failure. Both pip output and process exceptions can contain private URLs."""
+    timeout = "[PIP_TIMEOUT] pip 安装依赖超时，请检查 PyPI 连接和代理设置后重试。"
+    # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
+    # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
+    # hashes in requirements.txt, the dependencies' dependencies too.
+    try:
+        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
+                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
+    except (subprocess.TimeoutExpired, TimeoutError):
+        return timeout
+    except (OSError, subprocess.SubprocessError):
+        return "[PIP_START] 无法启动 pip，请检查 Python 的执行权限和 pip 是否已安装后重试。"
+    if done.returncode == 0:
+        return None
+
+    stderr = (done.stderr or b"").lower()
+    if re.search(rb"no module named ['\"]?pip\b", stderr):
+        return "[PIP_MISSING] 当前 Python 缺少 pip，请用 ensurepip 或系统包管理器为该解释器安装 pip 后重试。"
+    if any(word in stderr for word in (b"do not match the hashes", b"hash mismatch", b"hashmismatch",
+                                       b"hash verification failed", b"require-hashes mode")):
+        return "[PIP_HASH] 依赖哈希校验失败，请核对扩展包和下载来源，清理 pip 缓存后重试。"
+    if b"timed out" in stderr or b"timeout" in stderr:
+        return timeout
+    if any(word in stderr for word in (b"proxy", b"connection", b"network", b"could not fetch url", b"ssl",
+                                       b"certificate verify failed", b"name resolution", b"getaddrinfo", b"name or service not known")):
+        return "[PIP_NETWORK] pip 无法访问 PyPI，请检查网络、代理和证书设置后重试。"
+    return "[PIP_INSTALL] pip 安装依赖失败，请检查 pip 版本、Python 兼容性和数据目录写权限后重试。"
+
+
+class _SessionClient:
+    """LarkAgentX's client for one session. Every request first runs check, which raises once the session is over, so a
+    question that takes several of them stops in between; a sign-in Feishu no longer accepts is Expired in all of them."""
+
+    def __init__(self, client, check, expired):
+        self._client, self._check, self._expired = client, check, expired
+
+    def __getattr__(self, name):
+        def ask(*args, **kwargs):
+            self._check()
+            try:
+                return getattr(self._client, name)(*args, **kwargs)
+            except Exception as error:
+                if self._expired(error):
+                    raise Expired("session expired") from error
+                raise
+        return ask
+
+    def is_thread_chat(self, chat):
+        """LarkAgentX's own takes every failure for an ordinary group. Here it shows, and only a mode that Feishu gave is
+        kept, where LarkAgentX keeps it."""
+        modes, chat = self._client._thread_chats, str(chat)
+        if chat not in modes:
+            from .feed import topic_mode
+            info = self.get_chat_info(chat)
+            mode = topic_mode(info) if info else None
+            if mode is None:
+                return False
+            modes[chat] = mode
+        return modes[chat]
+
+
 class RealBackend:
     Expired = Expired
 
@@ -1713,6 +1918,7 @@ class RealBackend:
         self._quick_cache = None
         self._quick_cache_at = 0.0
         self._emoji_account = None
+        self._bound = False
 
     def hook_locale(self):
         """Return (region, locale) for command hook payloads without network calls."""
@@ -1747,25 +1953,25 @@ class RealBackend:
 
     def _deps(self):
         requirements = os.path.join(self._root, "requirements.txt")
-        with open(requirements, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()[:12]
-        deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
-        if os.path.isdir(deps):
-            return deps
-        building = deps + ".new"
-        shutil.rmtree(building, ignore_errors=True)
-        # PyPI itself, whatever index the machine's pip config names: the manifest's network list has only PyPI's hosts,
-        # and in the hub's sandbox (or behind its egress proxy) a mirror is refused. Every file is checked against the
-        # hashes in requirements.txt, the dependencies' dependencies too.
-        done = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-input",
-                               "--index-url", PYPI_INDEX, "--require-hashes", "--target", building, "-r", requirements],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=PIP_SECONDS)
-        if done.returncode != 0:
-            tail = done.stderr.decode(errors="replace").strip().splitlines()[-1:]
-            raise RuntimeError("pip 没装上依赖：" + (tail[0][:160] if tail else "没有输出"))
-        os.rename(building, deps)
-        drop_others(self._data_dir, "deps-", deps)
-        return deps
+        try:
+            with open(requirements, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+            deps = os.path.join(self._data_dir, "deps-py%d%d-%s" % (sys.version_info[0], sys.version_info[1], digest))
+            if os.path.isdir(deps):
+                return deps
+            building = deps + ".new"
+            if os.path.exists(building):
+                shutil.rmtree(building)
+            error = _install_deps(requirements, building)
+            if not error:
+                os.rename(building, deps)
+                drop_others(self._data_dir, "deps-", deps)
+                return deps
+            shutil.rmtree(building, ignore_errors=True)
+        except OSError:
+            error = "[DEPS_IO] 无法读写依赖文件，请检查扩展包完整性、数据目录权限和磁盘空间后重试。"
+        # Raise outside the handler so the original exception (including local paths) is not chained.
+        raise RuntimeError(error)
 
     def _hub_auth(self, saved):
         backend = self
@@ -1820,6 +2026,13 @@ class RealBackend:
                 self._quick_cache = None
                 self._quick_cache_at = 0.0
                 self._emoji_account = account
+
+    def bound(self, check):
+        """This backend for what the session it has now still wants to know: a later sign-in changes neither its client nor
+        its account, and check runs before every request (_SessionClient)."""
+        backend = copy.copy(self)
+        backend._client, backend._bound = _SessionClient(self._client, check, self._auth_expired), True
+        return backend
 
     def _credentials(self):
         a = self._auth
@@ -1881,9 +2094,14 @@ class RealBackend:
         self._save = None
         self._clear_emoji_caches()
 
-    def listen(self, on_message, on_link, stop):
-        """Holds the long connection until stop, reconnecting with a growing wait."""
+    def listen(self, on_message, on_link, stop, on_reaction=None):
+        """Holds the long connection until stop, reconnecting with a growing wait. on_reaction, when given, gets each
+        reaction of the signed-in user the connection pushes; without it reaction frames are skipped undecoded."""
         wait = 1
+        reacted = None
+        if on_reaction is not None:
+            async def reacted(event):
+                await asyncio.to_thread(on_reaction, event)
 
         async def received(message):
             await asyncio.to_thread(on_message, message)
@@ -1892,23 +2110,34 @@ class RealBackend:
             client, began = self._client, time.time()
             if client is None:
                 return
+            # "up" is reported only after the WebSocket handshake succeeds inside _receive_ws. A failed connect
+            # therefore produces no link event at all; "down" follows only a connection that actually came up.
+            up_reported = False
+
+            def report_up():
+                nonlocal up_reported
+                if not up_reported:
+                    up_reported = True
+                    on_link("up")
+
             try:
-                on_link("up")
-                self._run(client, received, stop)
+                self._run(client, received, stop, reacted, on_link_up=report_up)
             except self._lark.AuthExpired:
                 on_link("expired")
                 return
             except Exception:
                 pass
-            on_link("down")
+            if up_reported:
+                on_link("down")
             if time.time() - began > STEADY_SECONDS:
                 wait = 1
             stop.wait(wait)
             wait = min(wait * 2, BACKOFF_MOST)
 
-    def _run(self, client, received, stop):
+    def _run(self, client, received, stop, reacted=None, on_link_up=None):
         async def until_stopped():
-            task = asyncio.ensure_future(self._receive_ws(client, received, stop))
+            task = asyncio.ensure_future(
+                self._receive_ws(client, received, stop, reacted, on_link_up=on_link_up))
             try:
                 while not task.done():
                     if stop.is_set():
@@ -1931,33 +2160,60 @@ class RealBackend:
 
         asyncio.run(until_stopped())
 
-    async def _receive_ws(self, client, received, stop):
+    async def _receive_ws(self, client, received, stop, reacted=None, on_link_up=None):
         import websockets
         from larkx.proto import lark_all_pb2 as L
         from larkx.proto import proto_pb2 as P
 
         url = client.build_ws_url()
         async with websockets.connect(url) as ws:
+            # The handshake succeeded: only now is the link "up".
+            if on_link_up is not None:
+                on_link_up()
+            # Parsing and ACK run in the receive task so a slow HTTP pull or SQLite write in the consumer cannot delay
+            # later frames or their ACKs. The bounded queue applies backpressure only when processing falls far behind.
+            queue = asyncio.Queue(maxsize=WS_PACKET_QUEUE)
+            draining = [False]
+            process = asyncio.create_task(
+                self._process_ws_packets(queue, client, received, L, reacted, draining))
             heartbeat = asyncio.create_task(client.heartbeat_loop(ws))
-            receive = asyncio.create_task(self._receive_frames(ws, client, received, P, L, stop))
+            receive = asyncio.create_task(self._receive_frames(ws, client, P, queue, stop))
+            tasks = (receive, heartbeat, process)
             try:
-                done, _ = await asyncio.wait({receive, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(set(tasks), return_when=asyncio.FIRST_COMPLETED)
                 error = None
-                for task in (receive, heartbeat):
+                for task in tasks:
                     if task in done and not task.cancelled():
                         found = task.exception()
                         if found is not None and (error is None or self._auth_expired(found)):
                             error = found
+                # Reading ended (stream closed/dropped, or heartbeat stopped): drain packets already parsed and ACKed
+                # so the old inline ordering and delivery are preserved before reporting the connection error, unless
+                # authentication has already expired.
+                if (receive in done or heartbeat in done) and not self._auth_expired(error):
+                    if not receive.done():
+                        receive.cancel()
+                        try:
+                            await receive
+                        except asyncio.CancelledError:
+                            pass
+                        except Exception as receive_error:
+                            if error is None or self._auth_expired(receive_error):
+                                error = receive_error
+                    if not process.done() and not self._auth_expired(error):
+                        drain_error = await self._drain_ws_queue(queue, process, draining)
+                        if drain_error is not None and (error is None or self._auth_expired(drain_error)):
+                            error = drain_error
                 if error is not None:
                     raise error
                 # A heartbeat that ends on its own (normally or by error) must not leave a silent connection open.
                 if heartbeat in done:
                     raise ConnectionError("ws heartbeat stopped")
             finally:
-                for task in (receive, heartbeat):
+                for task in tasks:
                     if not task.done():
                         task.cancel()
-                for task in (receive, heartbeat):
+                for task in tasks:
                     try:
                         await task
                     except asyncio.CancelledError:
@@ -1965,11 +2221,48 @@ class RealBackend:
                     except Exception:
                         pass
 
-    async def _receive_frames(self, ws, client, received, P, L, stop):
+    async def _drain_ws_queue(self, queue, process, draining):
+        """Signal the consumer to finish queued packets and await it, returning its first exception (if any).
+
+        Uses a non-blocking drain flag + best-effort sentinel so draining never deadlocks when the bounded queue is
+        full and the consumer exits early with an exception (for example AuthExpired).
+        """
+        draining[0] = True
+        try:
+            queue.put_nowait(_QUEUE_END)
+        except asyncio.QueueFull:
+            pass
+        try:
+            await process
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            return error
+        return None
+
+    async def _receive_frames(self, ws, client, P, queue, stop):
         async for raw in ws:
             if stop.is_set():
                 return
-            await self._handle_ws_raw(raw, ws, client, received, P, L)
+            parsed = await self._parse_and_ack_frame(raw, ws, client, P)
+            if parsed is None:
+                continue
+            cmd, payload = parsed
+            await queue.put((cmd, payload))
+
+    async def _process_ws_packets(self, queue, client, received, L, reacted, draining):
+        """Consumes packets in arrival order. AuthExpired propagates so the connection terminates and re-authenticates."""
+        while True:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                if draining[0]:
+                    return
+                item = await queue.get()
+            if item is _QUEUE_END:
+                return
+            cmd, payload = item
+            await self._dispatch_ws_packet(cmd, payload, client, received, L, reacted)
 
     def _auth_expired(self, error):
         cls = getattr(self._lark, "AuthExpired", None)
@@ -1996,7 +2289,9 @@ class RealBackend:
             counts = self._ws_warning_counts
             counts[key] = counts.get(key, 0) + 1
 
-    async def _handle_ws_raw(self, raw, ws, client, received, P, L):
+    async def _parse_and_ack_frame(self, raw, ws, client, P):
+        """Parse one wire frame and send its ACK before any slow packet handling. Returns (cmd, payload), or None when
+        the frame is malformed, skipped (JSON), or its ACK failed. AuthExpired propagates to the connection loop."""
         try:
             frame = P.Frame()
             frame.ParseFromString(raw)
@@ -2007,16 +2302,16 @@ class RealBackend:
             if self._auth_expired(error):
                 raise
             self._warn_ws("frame", error)
-            return
+            return None
         try:
             decoded = _decode_frame_payload(payload, encoding, payload_type=payload_type)
         except Exception as error:
             if self._auth_expired(error):
                 raise
             self._warn_ws("decode", error)
-            return
+            return None
         if decoded is None:
-            return
+            return None
         try:
             packet = P.Packet()
             packet.ParseFromString(decoded)
@@ -2024,7 +2319,7 @@ class RealBackend:
             if self._auth_expired(error):
                 raise
             self._warn_ws("packet", error)
-            return
+            return None
         sid = getattr(packet, "sid", "") or ""
         if sid:
             try:
@@ -2033,24 +2328,36 @@ class RealBackend:
                 if self._auth_expired(error):
                     raise
                 self._warn_ws("ack", error)
-                return
+                return None
         try:
             cmd = int(getattr(packet, "cmd", 0) or 0)
         except (TypeError, ValueError):
-            return
+            return None
         payload = getattr(packet, "payload", b"") or b""
+        return cmd, payload
+
+    async def _dispatch_ws_packet(self, cmd, payload, client, received, L, reacted=None):
         try:
             if cmd == 6:
                 await self._handle_push_messages(payload, client, received, L)
             elif cmd == 6000:
-                await self._handle_push_sid(payload, client, received, L)
+                await self._handle_push_sid(payload, client, received, L, reacted)
             elif cmd == 134:
                 await self._handle_batch_copy(payload, client, received, L)
+            elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                await self._handle_push_reactions(cmd, payload, L, reacted)
         except Exception as error:
             if self._auth_expired(error):
                 raise
-            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}[cmd]
+            stage = {6: "push_messages", 6000: "push_sid", 134: "batch_copy"}.get(cmd, "push_reactions")
             self._warn_ws(stage, error)
+
+    async def _handle_ws_raw(self, raw, ws, client, received, P, L, reacted=None):
+        parsed = await self._parse_and_ack_frame(raw, ws, client, P)
+        if parsed is None:
+            return
+        cmd, payload = parsed
+        await self._dispatch_ws_packet(cmd, payload, client, received, L, reacted)
 
     async def _emit_live(self, norm, received):
         try:
@@ -2081,7 +2388,21 @@ class RealBackend:
                     raise
                 self._warn_ws("message", error)
 
-    async def _handle_push_sid(self, payload, client, received, L):
+    async def _handle_push_reactions(self, cmd, payload, L, reacted):
+        """Hands on the signed-in user's own reactions of one push. Other people's never leave this function."""
+        me = getattr(self._auth, "user_id", "")
+        if cmd == PUSH_REACTIONS:
+            push = L.reactions.PushReactions()
+            push.ParseFromString(payload)
+            events = own_reaction_events(push.messageReactions, me)
+        else:
+            push = L.reactions.PushReactionStatus()
+            push.ParseFromString(payload)
+            events = own_reaction_status_events(push, me)
+        for event in events:
+            await self._emit_live(event, reacted)
+
+    async def _handle_push_sid(self, payload, client, received, L, reacted=None):
         inner = L.improto.Packet()
         inner.ParseFromString(payload)
         sids = _unique_ids([getattr(inner, "sid", "")] + list(getattr(inner, "compactedSids", []) or []))
@@ -2106,10 +2427,12 @@ class RealBackend:
                 ordered.append(packet)
         for packet in ordered:
             try:
-                if int(_proto_value(packet, "cmd", 0) or 0) != 6:
-                    continue
+                cmd = int(_proto_value(packet, "cmd", 0) or 0)
                 body = _proto_value(packet, "payload", b"") or b""
-                await self._handle_push_messages(body, client, received, L)
+                if cmd == 6:
+                    await self._handle_push_messages(body, client, received, L)
+                elif reacted is not None and cmd in (PUSH_REACTIONS, PUSH_REACTION_STATUS):
+                    await self._handle_push_reactions(cmd, body, L, reacted)
             except Exception as error:
                 if self._auth_expired(error):
                     raise
@@ -2186,10 +2509,13 @@ class RealBackend:
         thread_chat = self._thread_chat_for(client, v)
         return self._decode_raw_message(v, chat, thread_chat, at_me=at_me)
 
-    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, plain=False, at_all=False):
+    def send(self, chat, text, root, mentions=(), reply_in_thread=True, *, plain_reply_to=None, plain=False, at_all=False,
+             thread_chat=None):
         # Keep LarkAgentX's single-TEXT fast path when there are neither explicit mentions nor Markdown formatting,
         # the caller does not request an in-chat quoted reply (root set with reply_in_thread=False), and the message
         # is not opening a new topic in a topic-mode group (which requires PutMessageRequest.isThreadGroupTopic=True).
+        # thread_chat is the mode of the chat when the caller knows it. Nobody is asked for it then, neither by LarkAgentX,
+        # whose fast path for a reply looks it up by itself and takes a failure for an ordinary group.
         at_all = _validate_at_all(at_all)
         if at_all and (plain_reply_to is not None or plain):
             raise SendPreparationError("at_all is not available on the plain transport")
@@ -2201,7 +2527,7 @@ class RealBackend:
                 blocks, inner_text, has_rich, has_markdown = [("line", [("text", text)])], text, False, False
         except Exception as error:
             raise SendPreparationError("message formatting failed") from error
-        topic_chat = None
+        topic_chat = thread_chat
 
         def is_topic_chat():
             nonlocal topic_chat
@@ -2212,7 +2538,8 @@ class RealBackend:
                     raise SendPreparationError("chat lookup failed") from error
             return topic_chat
 
-        if plain_reply_to is None and not has_rich and ((not root and not is_topic_chat()) or (root and reply_in_thread)):
+        if plain_reply_to is None and not has_rich and (
+                (not root and not is_topic_chat()) or (root and reply_in_thread and thread_chat is None)):
             msg_id = self._client.send_msg(text, chat, root_id=root)
             if msg_id and str(msg_id).startswith("-"):
                 raise SendRejectedError(code=None, message="", status=None)
@@ -2395,42 +2722,68 @@ class RealBackend:
         """Takes the user's reaction key off a message (DELETE_REACTION)."""
         self._reaction(26, "DeleteReactionRequest", msg_id, key)
 
+    def _me_wire_id(self):
+        raw = getattr(self._auth, "user_id", None)
+        if type(raw) is int:
+            raw = str(raw)
+        return _wire_id(raw)
+
     def reaction_counts(self, msg_ids, mine=None):
         """Only request membership when the caller wants the signed-in user's own keys."""
-        me = str(self._auth.user_id) if mine is not None else None
+        me = self._me_wire_id() if mine is not None else ""
         ids = set(msg_ids)
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(msg_ids), "fetchUsers": mine is not None})
         out = {}
         for item in (resp or {}).get("messageReactions") or []:
-            mid = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            mid = _wire_id(item.get("messageId"))
             if mid not in ids:
                 continue
-            for reaction in item.get("reactions") or []:
-                key = str(reaction.get("type") or "")
+            for reaction in _wire_items(item.get("reactions")):
+                if not isinstance(reaction, Mapping):
+                    continue
+                key = reaction.get("type")
                 count = reaction.get("count")
-                if (key != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", key)
+                if (isinstance(key, str) and EMOJI_KEY.fullmatch(key)
                         and type(count) is int and count > 0):
                     out.setdefault(mid, {})[key] = count
-                    if me and me in (str(uid) for uid in reaction.get("userIds") or []):
+                    if me and me in _wire_users(reaction.get("userIds")):
                         mine.setdefault(mid, []).append(key)
         return out
 
     def owner_reactions(self, msg_ids):
         """The user's own reactions on messages (PULL_REACTIONS): {message id: [reaction types]}, every asked id present.
         Only reactions the user has on now count: Feishu lists a reaction's current users, a cancelled one is gone."""
-        me = str(self._auth.user_id)
+        me = self._me_wire_id()
         out = {str(i): [] for i in msg_ids}
+        if not me:
+            return out
         resp = self._client.api("reactions.PullReactionsRequest", {"messageIds": list(out), "fetchUsers": True})
         for item in (resp or {}).get("messageReactions") or []:
-            msg_id = str(item.get("messageId") or "")
+            if not isinstance(item, Mapping):
+                continue
+            msg_id = _wire_id(item.get("messageId"))
             if msg_id not in out:
                 continue
-            for r in item.get("reactions") or []:
-                kind = str(r.get("type") or "")
-                if (kind and kind != TYPING_REACTION and me in [str(u) for u in r.get("userIds") or []]
+            for r in _wire_items(item.get("reactions")):
+                if not isinstance(r, Mapping):
+                    continue
+                kind = r.get("type")
+                if (isinstance(kind, str) and EMOJI_KEY.fullmatch(kind)
+                        and me in _wire_users(r.get("userIds"))
                         and kind not in out[msg_id]):
                     out[msg_id].append(kind)
         return out
+
+    def own_reaction_times(self, msg_ids):
+        """The user's own reactions on messages with when each was put on ([{message, key, at, user}], PULL_REACTIONS)."""
+        ids = [str(i) for i in msg_ids]
+        if not ids:
+            return []
+        resp = self._api_call("reactions.PullReactionsRequest", {"messageIds": ids, "fetchUsers": True})
+        found = resp.get("messageReactions") if isinstance(resp, dict) else None
+        return [e for e in own_reaction_events(found, getattr(self._auth, "user_id", "")) if e["message"] in ids]
 
     def _reaction(self, cmd, request, msg_id, key):
         from larkx.proto import builders
@@ -2560,7 +2913,7 @@ class RealBackend:
         refused, a group or a chat with somebody in it: a push may carry what only the user should read."""
         me = str(self._auth.user_id)
         chat = self.create_chat(me)
-        return chat if own_chat_ok(self._client.get_chat_info(chat), me) else None
+        return chat if own_chat_ok(self._client.get_chat_info(chat), me, chat) else None
 
     def search(self, query):
         return self._client.search(query)
@@ -2586,7 +2939,12 @@ class RealBackend:
         from larkx.proto import decoders
         message_type = decoders.enum_to_int(v.get("type", 0))
         chat_type = decoders.enum_to_int(v.get("chatType", 0))
-        summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
+        if message_type == 11:
+            # The SDK recursively renders a 20-child preview before returning the envelope.
+            # Pass through the bytes so visibility and depth limits apply before any child decoding.
+            summary, data = "", v.get("content", b"")
+        else:
+            summary, data = decoders.decode_message_content(message_type, v.get("content", b""))
         root_id = _clean_id(v.get("rootId"))
         thread_id = _clean_id(v.get("threadId"))
         scope, anchor = decoders.resolve_scope(v.get("id"), message_type, chat_type, root_id, thread_id,
@@ -3098,6 +3456,19 @@ class RealBackend:
             out.append(self._decode_raw_message(v, chat, thread_chat))
         return out
 
+    def message_by_id(self, msg_id):
+        """One message whose chat is not known yet, decoded the way history decodes it, or None. A reaction names only
+        the message. A bound backend does not ask for the mode of the chat as well: an answer only needs to know where
+        the message is and whether it still stands."""
+        msg_id = str(msg_id or "").strip()
+        if msg_id in ("", "0"):
+            return None
+        for v in _pulled_messages(self._api_call("messages.PullMessagesByIdsRequest", {"messageIds": [msg_id]})):
+            chat = str(v.get("chatId") or v.get("channelId") or "") if isinstance(v, dict) else ""
+            if chat and str(v.get("id") or "") == msg_id:
+                return self._decode_raw_message(v, chat, not self._bound and self._client.is_thread_chat(chat))
+        return None
+
     def pins(self, chat, limit=20):
         """A chat's pinned messages, newest first (pin.PullChatPinsRequest), with sender names and decoded text."""
         chat_id = _pin_id(chat, "chat_id")
@@ -3248,7 +3619,13 @@ class RealBackend:
         return True
 
     def chat_info(self, chat):
-        return _chat_info(self._client.get_chat_info(chat))
+        """One chat's metadata. id is the chat the answer is about, for a caller that must not take another one's."""
+        info = self._client.get_chat_info(chat)
+        out = _chat_info(info)
+        chat_id = _wire_id(_proto_value(info, "id", ""))
+        if chat_id:
+            out["id"] = chat_id
+        return out
 
     def outbound_chat(self, chat):
         """Read-only destination proof from the signed-in account, never inferred from cached messages."""
@@ -3341,6 +3718,83 @@ class RealBackend:
                     by_id.setdefault(cid, info)
         return {cid: _chat_info(by_id.get(cid)) for cid in ids}
 
+    def bot_identities(self, chatter_ids):
+        ids = list(dict.fromkeys(chatter_ids))
+        if not ids:
+            return {}
+        result = self._api_call("chatters.PullChattersByIdsRequest", {"chatterIds": ids, "needBotInfo": True}) or {}
+        chatters = {str(key): value for key, value in (result.get("chatters") or {}).items()}
+        bots = {str(key): value for key, value in (result.get("botInfo") or {}).items()}
+        out = {}
+        for uid in ids:
+            if (chatters.get(uid) or {}).get("type") not in (2, "BOT"):
+                continue
+            app = ((bots.get(uid) or {}).get("appStatus") or {}).get("cliId")
+            out[uid] = app if isinstance(app, str) and re.fullmatch(r"cli_[A-Za-z0-9_-]+", app) else ""
+        return out
+
+    def bot_chat(self, chat):
+        chat = str(chat)
+        resp = self._api_call("chats.PullChatsByIdsRequest", {"chatIds": [chat]}) or {}
+        chats = {str(key): value for key, value in (resp.get("chats") or {}).items()}
+        info = chats.get(chat) or next((row for row in chats.values()
+                                       if isinstance(row, dict) and str(row.get("id")) == chat), {})
+        normalized = _chat_info(info)
+        if normalized.get("kind") != "group":
+            return {}
+        settings = info.get("chatEntitySetting") or {}
+        return {"kind": "group", "name": normalized.get("name", ""),
+                "open_chat_id": normalized.get("open_chat_id", ""), "owner_id": _clean_id(info.get("ownerId")),
+                "is_admin": bool(info.get("isAdmin")),
+                "approval": settings.get("addMemberApplySetting"),
+                "permission": settings.get("addMemberPermissionSetting")}
+
+    def bot_in_chat(self, chat, bot):
+        resp = self._api_call("chats.CheckChattersInChatRequest", {"chatId": chat, "chatterIds": [bot]}) or {}
+        members = {str(key): value for key, value in (resp.get("chatters") or {}).items()}
+        value = members.get(bot)
+        if type(value) is not bool:
+            raise ValueError("membership response did not name the bot")
+        return value
+
+    def invite_bot(self, chat, bot, me, *, approval, with_pick=False):
+        params = {"chatId": str(chat), "chatterIds": [str(bot)]}
+        if approval:
+            params.update(ways=2, inviterId=str(me))
+            return self._membership_write("chats.PutAddChatChatterApplyRequest", params)
+
+        method = "chats.PutChatChatterRequest"
+        params["isInviteAtChatters"] = True
+        if not with_pick:
+            try:
+                result = self._membership_write(method, params)
+            except SendRejectedError:
+                with_pick = True
+        if with_pick:
+            result = self._membership_write(method, {
+                **params, "pickEntities": [{"pickType": 1, "pickIds": [str(bot)]}],
+            })
+        info = (result or {}).get("chat")
+        return _chat_info(info) if info else {}
+
+    def _membership_write(self, method, params):
+        from larkx.proto import gateway, proto_pb2
+        from larkx.proto.ids import generate_long_request_id
+
+        cmd, request, resp_cls = gateway.resolve_cmd(method)
+        body = gateway.request_from_dict(request, params)
+        packet = gateway.build_packet(cmd, generate_long_request_id(), req_msg=body)
+        raw = self._client._gateway_post(packet)
+        if not raw:
+            raise ValueError("missing bot invitation receipt")
+        response = proto_pb2.Packet()
+        response.ParseFromString(raw)
+        if response.status:
+            raise SendRejectedError(status=response.status)
+        if resp_cls is not None and response.payload:
+            return gateway.response_to_dict(resp_cls, response.payload)
+        return {}
+
     def user_name(self, user, chat):
         return self._client.get_user_name(user, chat)
 
@@ -3411,7 +3865,7 @@ class RealBackend:
             return {"kind": "image", "key": self._upload_image(item)}
         return dict(self._upload_file(item), kind="file")
 
-    def send_post(self, chat, post, root, reply_in_thread=True, banner=None):
+    def send_post(self, chat, post, root, reply_in_thread=True, banner=None, thread_chat=None):
         from larkx.proto import ids, proto_pb2
         from larkx.proto import lark_all_pb2 as L
         try:
@@ -3426,7 +3880,7 @@ class RealBackend:
                 banner_key = None
 
         def _build(with_banner):
-            req = self._message_request(chat, root, reply_in_thread)
+            req = self._message_request(chat, root, reply_in_thread, thread_chat)
             req.type = 2
             req.content.title = title
             post_blocks = blocks
@@ -3451,14 +3905,15 @@ class RealBackend:
             raise SendPreparationError("invalid post") from error
         return self._put_message(req)
 
-    def send_image(self, chat, item, root, reply_in_thread=True):
+    def send_image(self, chat, item, root, reply_in_thread=True, thread_chat=None):
         try:
             uploaded = self.upload(item)
         except Exception as error:
             raise SendPreparationError("image upload failed") from error
-        return self.send_media(chat, uploaded, root, reply_in_thread=reply_in_thread)
+        return self.send_media(chat, uploaded, root, reply_in_thread=reply_in_thread, thread_chat=thread_chat)
 
-    def _message_request(self, chat, root, reply_in_thread):
+    def _message_request(self, chat, root, reply_in_thread, thread_chat=None):
+        """thread_chat as for send."""
         from larkx.proto import ids
         from larkx.proto import lark_all_pb2 as L
         req = L.messages.PutMessageRequest()
@@ -3468,18 +3923,18 @@ class RealBackend:
         req.version = 1
         if root:
             req.rootId = req.parentId = str(root)
-            if reply_in_thread and not self._client.is_thread_chat(chat):
+            if reply_in_thread and not (self._client.is_thread_chat(chat) if thread_chat is None else thread_chat):
                 req.isReplyInThread = True
-        elif self._client.is_thread_chat(chat):
+        elif self._client.is_thread_chat(chat) if thread_chat is None else thread_chat:
             req.isThreadGroupTopic = True
         return req
 
-    def send_media(self, chat, uploaded, root, reply_in_thread=True):
+    def send_media(self, chat, uploaded, root, reply_in_thread=True, thread_chat=None):
         """Sends one uploaded picture (IMAGE) or file (FILE) as its own message: its id, or None when Feishu's answer
         does not prove it went out. Raises SendRejectedError when Feishu explicitly rejects the send before delivery.
         root answers in that topic, as send does."""
         try:
-            req = self._message_request(chat, root, reply_in_thread)
+            req = self._message_request(chat, root, reply_in_thread, thread_chat)
             if uploaded["kind"] == "image":
                 req.type = MESSAGE_IMAGE
                 # The web client sends the uploaded key as cryptoToken too; an image message without it is refused.
@@ -4022,13 +4477,8 @@ def _parsed(cls, content, what):
         raise UploadError("%s失败：飞书的回应看不懂" % what) from e
 
 
-def _remind_state(value):
-    if type(value) is not bool:
-        return None
-    return "normal" if value else "muted"
-
-
 def _chat_info(info):
+    from .feed import has_unread_counters, topic_mode, unread_count
     if not isinstance(info, dict):
         info = {}
     out = {
@@ -4041,12 +4491,17 @@ def _chat_info(info):
         out["kind"] = "dm"
     elif (type(raw_type) is int and raw_type in (2, 3)) or raw_type in ("GROUP", "TOPIC_GROUP"):
         out["kind"] = "group"
+    topic = topic_mode(info) if out.get("kind") != "dm" else None
+    if topic is not None:
+        out["topic"] = topic
     open_chat_id = str(info.get("openChatId") or "").strip()
     if re.fullmatch(r"oc_[A-Za-z0-9_-]{1,253}", open_chat_id):
         out["open_chat_id"] = open_chat_id
     members = _member_count(info)
     if members:
         out["members"] = members
+    if has_unread_counters(info):
+        out["unread"] = unread_count(info)
     return out
 
 
@@ -4060,19 +4515,9 @@ def _member_count(info):
 
 
 def mute_state(info):
-    """The verified whole-chat reminder state; isMuteAtAll is a different setting and is never used here."""
-    if not isinstance(info, dict):
-        return "unknown"
-    states = []
-    settings = info.get("userSetting")
-    if isinstance(settings, dict):
-        state = _remind_state(settings.get("isRemind"))
-        if state is not None:
-            states.append(state)
-    state = _remind_state(info.get("isRemind"))
-    if state is not None:
-        states.append(state)
-    return states[0] if states and len(set(states)) == 1 else "unknown"
+    """The verified whole-chat reminder state; isMuteAtAll, botAutoMutes and noticeType are different settings and are never used here."""
+    from .feed import mute_of
+    return mute_of(info)
 
 
 def _validate_mentions(mentions):
@@ -4109,8 +4554,8 @@ def _validate_at_all(value):
     return value
 
 
-def _mention_excluded_spans(text):
-    """Source ranges whose @text is code, a valid Markdown link or a bare URL."""
+def _code_spans(text):
+    """Source ranges that are fenced or inline code."""
     excluded = []
     fence = None
     offset = 0
@@ -4128,6 +4573,12 @@ def _mention_excluded_spans(text):
         offset = end
     for match in _MD_CODE_SPAN_RE.finditer(text):
         excluded.append((match.start(), match.end()))
+    return excluded
+
+
+def mention_excluded_spans(text):
+    """Source ranges whose @text is code, a valid Markdown link or a bare URL."""
+    excluded = _code_spans(text)
     for match in _MD_LINK_SPAN_RE.finditer(text):
         if _safe_http_url(match.group(1)):
             excluded.append((match.start(), match.end()))
@@ -4136,9 +4587,14 @@ def _mention_excluded_spans(text):
     return excluded
 
 
+def mark_at_tags(text):
+    """Native Markdown with its <at> tags as marks, those in code excepted."""
+    return mark_tags(text, _code_spans(text)) if "<at" in text.lower() else text
+
+
 def _at_all_spans(text):
     """Literal @all tokens outside fenced/inline code, Markdown links and bare URLs."""
-    excluded = _mention_excluded_spans(text)
+    excluded = mention_excluded_spans(text)
     return [match.span() for match in _AT_ALL_TOKEN_RE.finditer(text)
             if not any(start <= match.start() < end for start, end in excluded)]
 
@@ -4174,16 +4630,30 @@ def _mention_targets(mentions, at_all=False):
     return targets
 
 
+def mark_mentions(text, mentions):
+    """text with every @name mention_parts would send as a mention as a mark, and the ids of those found."""
+    parts, found = _split_mentions(text, _mention_targets(mentions))
+    return "".join(mark(part["id"]) if kind == "at" else part for kind, part in parts), found
+
+
 def mention_parts(text, mentions, at_all=False):
     """Split only exact @name occurrences of explicit, numeric user ids; longest names win at the same position."""
     targets = _mention_targets(mentions, at_all)
+    out, matched_ids = _split_mentions(text, targets)
+    if any(user_id != AT_ALL_ID and user_id not in matched_ids for user_id, _ in targets):
+        raise ValueError("write @name in text for every person to mention")
+    return out
+
+
+def _split_mentions(text, targets):
+    """[("text", words) or ("at", mention)] of text, and the ids mentioned in it."""
     pattern = re.compile("(" + "|".join("@" + re.escape(name) for _, name in targets) + r")(?![\w-])") if targets else None
     by_name = {name: {"id": user_id, "name": name} for user_id, name in targets}
     out = []
     matched_ids = set()
     if not pattern:
-        return [("text", text)] if text else []
-    excluded = _mention_excluded_spans(text)
+        return [("text", text)] if text else [], matched_ids
+    excluded = mention_excluded_spans(text)
     cursor = 0
     for match in pattern.finditer(text):
         if match.start() > cursor:
@@ -4199,9 +4669,7 @@ def mention_parts(text, mentions, at_all=False):
         out.append(("at", mention) if mention and not protected else ("text", raw))
     if cursor < len(text):
         out.append(("text", text[cursor:]))
-    if any(user_id != AT_ALL_ID and user_id not in matched_ids for user_id, _ in targets):
-        raise ValueError("write @name in text for every person to mention")
-    return out
+    return out, matched_ids
 
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")

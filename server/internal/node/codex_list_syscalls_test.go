@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,10 +17,13 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,7 +55,7 @@ func TestTraexPathInSharesListPassAndSkipsMissingHomeSubdirs(t *testing.T) {
 		t.Fatalf("missing traexHome stat count = %d, want 1", calls[traexHome])
 	}
 	for p, count := range calls {
-		if p != traexHome && pathWithin(p, traexHome) {
+		if p != traexHome && codexdesktop.PathWithin(p, traexHome) {
 			t.Fatalf("missing traexHome still stat'ed child %q (%d times), want 0", p, count)
 		}
 	}
@@ -100,7 +104,7 @@ func TestAssistantSessionRouteMemoizedPerPass(t *testing.T) {
 	}
 
 	// State changes are observed by a fresh pass (nothing leaks across passes).
-	n.state.put(parentID, sessionState{RuntimeAssistant: true})
+	recordtest.Put(n.state, parentID, recordtest.Row{RuntimeAssistant: true})
 	if n.isAssistantSessionIn(parentID, pass) {
 		t.Fatal("same pass should return its memoized answer")
 	}
@@ -163,7 +167,7 @@ func TestCodexSharedRemoteInAndDesktopRunningUsePass(t *testing.T) {
 
 func TestCodexQueueCanOpenInUsesPass(t *testing.T) {
 	if runtime.GOOS != "darwin" {
-		t.Skip("codexQueueCanOpen is darwin-only")
+		t.Skip("asking an App by its bundle is darwin-only")
 	}
 	userHome, err := os.UserHomeDir()
 	if err != nil {
@@ -179,17 +183,20 @@ func TestCodexQueueCanOpenInUsesPass(t *testing.T) {
 		evalCalls[path]++
 		return filepath.EvalSymlinks(path)
 	}
+	canonicalIn := func(pass *listFS) func(string, string) string {
+		return func(home, user string) string { return canonicalCodexHomeIn(home, user, pass) }
+	}
 	for range 5 {
-		if got, want := codexQueueCanOpenIn(cli, defaultHome, pass.files()), codexQueueCanOpenIn(cli, defaultHome, nil); got != want {
-			t.Fatalf("codexQueueCanOpenIn(default) = %t, want %t", got, want)
+		if got, want := codexdesktop.QueueCanOpen(cli, defaultHome, canonicalIn(pass.files())), codexdesktop.QueueCanOpen(cli, defaultHome, canonicalIn(nil)); got != want {
+			t.Fatalf("QueueCanOpen(default) = %t, want %t", got, want)
 		}
-		if got, want := codexQueueCanOpenIn(cli, otherHome, pass.files()), codexQueueCanOpenIn(cli, otherHome, nil); got != want {
-			t.Fatalf("codexQueueCanOpenIn(other) = %t, want %t", got, want)
+		if got, want := codexdesktop.QueueCanOpen(cli, otherHome, canonicalIn(pass.files())), codexdesktop.QueueCanOpen(cli, otherHome, canonicalIn(nil)); got != want {
+			t.Fatalf("QueueCanOpen(other) = %t, want %t", got, want)
 		}
 	}
 	for path, count := range evalCalls {
 		if count > 1 {
-			t.Fatalf("codexQueueCanOpenIn called evalPath(%q) %d times in one pass, want <= 1", path, count)
+			t.Fatalf("QueueCanOpen called evalPath(%q) %d times in one pass, want <= 1", path, count)
 		}
 	}
 }
@@ -205,7 +212,7 @@ func TestToolLoopOfInUsesPass(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.setPath(id, path)
+	n.localTranscripts.Paths().SetNow(id, path)
 
 	pass := newListRound()
 	statCalls := map[string]int{}
@@ -246,18 +253,10 @@ func TestCodexSessionsInEarlySkipsDBGuardians(t *testing.T) {
 	n.codices.threads[normalID] = codexSource{home: home, thread: normalID}
 	n.codices.mu.Unlock()
 
-	guardianRow := codexAppThread{ID: guardianID, Source: `{"subagent":{"other":"guardian"}}`, Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
-	guardianRow.parsedOrigin, guardianRow.originParsed = guardianRow.computeOrigin(), true
-	normalRow := codexAppThread{ID: normalID, Source: "vscode", Title: "normal-chat", Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
-	normalRow.parsedOrigin, normalRow.originParsed = normalRow.computeOrigin(), true
-	codexAppDBs.Lock()
-	codexAppDBs.byHome[home] = &codexAppDB{at: time.Now(), byID: map[string]codexAppThread{guardianID: guardianRow, normalID: normalRow}}
-	codexAppDBs.Unlock()
-	t.Cleanup(func() {
-		codexAppDBs.Lock()
-		delete(codexAppDBs.byHome, home)
-		codexAppDBs.Unlock()
-	})
+	guardianRow := appdb.Thread{ID: guardianID, Source: `{"subagent":{"other":"guardian"}}`, Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
+	normalRow := appdb.Thread{ID: normalID, Source: "vscode", Title: "normal-chat", Cwd: t.TempDir(), UpdatedAtMs: time.Now().UnixMilli()}
+	seedCodexAppRows(home, map[string]appdb.Thread{guardianID: guardianRow, normalID: normalRow}, nil, nil)
+	t.Cleanup(func() { appdb.StateRows.Invalidate(home) })
 
 	pass := newListRound()
 	pass.rollouts.paginated[home] = nil
@@ -306,11 +305,11 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	n := remoteTestNode(t)
 	const offlineID = "11111111-1111-4111-8111-111111111111"
 	const storedID = "22222222-2222-4222-8222-222222222222"
-	n.state.Sessions[storedID] = sessionState{StartedAt: time.Now().UTC(), Ultracode: &ultracodeRecord{Since: time.Now().UTC(), Value: ultraBool(true)}}
+	recordtest.Set(n.state, storedID, recordtest.Row{StartedAt: time.Now().UTC(), Ultracode: &recordwire.Ultracode{Since: time.Now().UTC(), Value: new(recordwire.UltracodeSwitch(true))}})
 
 	pass := newListRound()
 	s1 := proto.Session{SessionID: offlineID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s1, pass)
+	n.ultraSwitches().Row(&s1, ultracodePort{n, pass})
 	if _, checked := pass.assistantRoutes[offlineID]; checked {
 		t.Fatal("offline Claude session with no ultracode state probed isAssistantSessionIn")
 	}
@@ -319,7 +318,7 @@ func TestUltracodeRowOfflineSkipsAssistantProbe(t *testing.T) {
 	}
 
 	s2 := proto.Session{SessionID: storedID, Agent: "claude", Status: proto.StatusOffline}
-	n.ultracodeRow(&s2, pass)
+	n.ultraSwitches().Row(&s2, ultracodePort{n, pass})
 	if s2.Ultracode == nil || !*s2.Ultracode {
 		t.Fatalf("stored offline ultracode state not restored: %+v", s2)
 	}
@@ -429,9 +428,7 @@ func TestSessionListPollArchiveStatCompressedRollouts(t *testing.T) {
 	}
 	n.codices.mu.Lock()
 	n.codices.liveRollouts = map[string]string{heldID: codexHolderCLI}
-	n.codices.index.mu.Lock()
-	n.codices.index.homes = map[string]*codexHomeScan{home: {fresh: at, ok: true}}
-	n.codices.index.mu.Unlock()
+	primeCodexHome(n.codices.index, home, true, false, time.Hour)
 	n.codices.mu.Unlock()
 
 	wantRows := n.sessionListIn(context.Background(), false, nil)
@@ -601,8 +598,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	n.codices = newCodexRegistry()
 	n.codices.scan = func() []codexProcess { return nil }
 	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
-	n.metas = map[string]quickMeta{}
-	n.bgScans = map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.dir = filepath.Join(base, ".persona")
 	n.configureCodex(proto.CodexConfig{})
 	home := canonicalCodexHome(n.codexHome(), n.home)
@@ -648,9 +644,7 @@ func BenchmarkCodexListSteadyStateCompressed(b *testing.B) {
 	if err := os.Chtimes(lockDir, old, old); err != nil {
 		b.Fatal(err)
 	}
-	n.codices.index.mu.Lock()
-	n.codices.index.homes = map[string]*codexHomeScan{home: {fresh: at, ok: true}}
-	n.codices.index.mu.Unlock()
+	primeCodexHome(n.codices.index, home, true, false, time.Hour)
 
 	for _, mode := range []struct {
 		name string

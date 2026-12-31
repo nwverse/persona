@@ -1,6 +1,6 @@
 // Loaded only in the desktop shell. This projection keeps the browser implementation out of the first screen bundle.
 import { useEffect, useMemo, useRef } from "react";
-import type { DesktopHubRosterReport, DesktopKnownHubEntry } from "../../../spec/desktop-bridge";
+import type { DesktopHubRosterReport } from "../../../spec/desktop-bridge";
 import { connPhase } from "./connection";
 import { chooseManager, shownManager, useShownManager } from "./manager-choice";
 import { managerHostName, switcherLine, switcherManagers, switcherShowsSeveral, statusLine, useRoster } from "./managers";
@@ -8,18 +8,12 @@ import { personaConversationCards, useManagerBadges } from "./manager-attention"
 import { refreshReadiness } from "./readiness";
 import { navigate, useRoute, type Route } from "./router";
 import { routeAfterSwitch } from "./persona-nav";
-import { switchAssistant } from "../views/AssistantSwitcher";
+import { switchAssistant } from "./assistant-switch";
 import { directoryVisibleCards, useAgentSessions, useCounts } from "./sessions";
 import { useStore } from "./store";
 import type { AgentMutes } from "./agent-groups";
-import { loadHubs, loadRemoved, onHubsChange } from "./hubs";
-
-function knownHubEntries(): DesktopKnownHubEntry[] {
-  return [
-    ...loadHubs(),
-    ...loadRemoved().map(({ url, at }) => ({ removed: url, at })),
-  ];
-}
+import { knownHubEntries } from "./desktop-hub-session";
+import { onHubsChange } from "./hubs";
 
 function phaseOf(value: ReturnType<typeof connPhase>): "online" | "connecting" | "offline" {
   return value === "online" ? "online" : value === "connecting" || value === "restarting" ? "connecting" : "offline";

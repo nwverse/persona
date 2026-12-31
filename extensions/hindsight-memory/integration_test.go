@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -107,15 +108,20 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	a := fixtureRetain("alpha", "atlas-gate", "atlas", content("VIOLET-731"), 1)
 	accessA := fixtureAccess("alpha", "atlas")
 	first := retainComplete(t, e, a)
-	inspectDoc := func(r receipt, access access) providerDocument {
+	readDoc := func(r receipt) providerDocument {
 		t.Helper()
-		result, err := e.inspect(ctx, inspectRequest{access: access, Kind: "document", ID: r.DocumentID})
-		if err != nil || result.Document == nil {
-			t.Fatalf("inspect document: %v", err)
+		b, err := e.openBank(ctx, a.partition, false)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return *result.Document
+		defer b.close()
+		doc, err := b.readDocument(ctx, b.state.Documents[r.DocumentID])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
 	}
-	firstDoc := inspectDoc(first, accessA)
+	firstDoc := readDoc(first)
 	if firstDoc.UnitCount == 0 || !strings.Contains(firstDoc.OriginalText, "VIOLET-731") {
 		t.Fatalf("first retain did not produce the source fact: %+v", firstDoc)
 	}
@@ -126,16 +132,22 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	replay := a
 	replay.OperationID = "same-revision-replay"
 	again := retainComplete(t, e, replay)
-	againDoc := inspectDoc(again, accessA)
+	againDoc := readDoc(again)
 	if again.DocumentID != first.DocumentID || firstDoc.UnitCount != againDoc.UnitCount || firstDoc.ContentHash != againDoc.ContentHash {
 		t.Fatal("retain replay changed stable document")
 	}
 	t.Logf("retain replay: same document=%s units=%d revision=%d hash unchanged", first.DocumentID, againDoc.UnitCount, again.Revision)
+	modelID := seedLegacyModel(t, ctx, e, a, query)
+	modelPath := bankPath(bankA) + "/mental-models/" + modelID
+	var model providerModel
+	if err := e.client.request(ctx, http.MethodGet, modelPath, nil, &model); err != nil || !strings.Contains(model.Content, "VIOLET-731") {
+		t.Fatalf("legacy model: %+v %v", model, err)
+	}
 	a.Source.Revision = 2
 	a.OperationID = "revision-2"
 	a.Content = content("JADE-842")
 	updated := retainComplete(t, e, a)
-	updatedDoc := inspectDoc(updated, accessA)
+	updatedDoc := readDoc(updated)
 	if updated.DocumentID != first.DocumentID || !strings.Contains(updatedDoc.OriginalText, "JADE-842") || strings.Contains(updatedDoc.OriginalText, "VIOLET-731") {
 		t.Fatal("stable document replacement failed")
 	}
@@ -187,7 +199,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	if _, err := e.recall(ctx, recallRequest{access: access{partition: a.partition, Visibility: accessA.Visibility}, Query: query, Limit: 20}); err == nil {
 		t.Fatal("empty scope accepted")
 	}
-	if _, err := e.inspect(ctx, inspectRequest{access: fixtureAccess("beta", "atlas"), Kind: "memory", ID: alphaRecall.Candidates[0].ID}); !missing(err) {
+	if err := e.client.request(ctx, http.MethodGet, bankPath(bankB)+"/memories/"+alphaRecall.Candidates[0].ID, nil, nil); !missing(err) {
 		t.Fatalf("cross-bank memory read should be HTTP 404, got %v", err)
 	}
 	t.Logf("strict recall: alpha=%d candidates, beta isolated, untagged and wrong-scope excluded, empty scope denied", len(alphaRecall.Candidates))
@@ -196,14 +208,14 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 		t.Fatalf("legacy memory.entries: %v", err)
 	}
 	t.Logf("memory.entries: %d tagged project entries", len(legacy.Entries))
-	modelReq := reflectRequest{partition: a.partition, OperationID: "model-create", ModelID: "atlas-summary", Scope: a.Scope, Visibility: a.Visibility, Revision: 1, Name: "Synthetic Atlas gate summary", Query: query}
-	model, err := e.reflect(ctx, modelReq)
-	mustComplete(t, model, err)
-	mi, err := e.inspect(ctx, inspectRequest{access: accessA, Kind: "mental_model", ID: model.ModelID, IncludeHistory: true})
-	if err != nil || mi.Model == nil || !strings.Contains(mi.Model.Content, "JADE-842") {
-		t.Fatalf("mental model did not reflect source: %+v %v", mi.Model, err)
+	seedLegacyModel(t, ctx, e, a, query)
+	var history json.RawMessage
+	if err := e.client.request(ctx, http.MethodGet, modelPath+"/history", nil, &history); err != nil || !strings.Contains(string(history), "VIOLET-731") {
+		t.Fatalf("legacy history: %s %v", history, err)
 	}
-	t.Logf("mental model create completed: %s content=%q", model.ProviderOperation, mi.Model.Content)
+	if err := e.client.request(ctx, http.MethodGet, modelPath, nil, &model); err != nil || !strings.Contains(model.Content, "JADE-842") {
+		t.Fatalf("refreshed model: %+v %v", model, err)
+	}
 	var fact candidate
 	for _, c := range alphaRecall.Candidates {
 		if c.Kind == "fact" || c.Kind == "experience" {
@@ -212,28 +224,8 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 		}
 	}
 	if fact.ID == "" {
-		t.Fatal("no source fact to edit")
+		t.Fatal("no source fact")
 	}
-	edit := mutateRequest{access: accessA, OperationID: "edit-fact", ID: fact.ID, Expected: fact.Revision, Action: "edit", Text: content("CORAL-265")}
-	edited, err := e.mutate(ctx, edit)
-	mustComplete(t, edited, err)
-	checkRecall(recall(accessA), "CORAL-265", "JADE-842")
-	if _, err := e.mutate(ctx, mutateRequest{access: accessA, OperationID: "stale-edit", ID: fact.ID, Expected: fact.Revision, Action: "edit", Text: content("STALE-000")}); err == nil {
-		t.Fatal("stale edit accepted")
-	}
-	modelReq.OperationID = "model-refresh"
-	modelReq.Expected = 1
-	modelReq.Revision = 2
-	model, err = e.reflect(ctx, modelReq)
-	mustComplete(t, model, err)
-	mi, err = e.inspect(ctx, inspectRequest{access: accessA, Kind: "mental_model", ID: model.ModelID, IncludeHistory: true})
-	if err != nil || mi.Model == nil || !strings.Contains(mi.Model.Content, "CORAL-265") {
-		t.Fatalf("mental model refresh: %+v %v", mi.Model, err)
-	}
-	if !strings.Contains(string(mi.History), "JADE-842") {
-		t.Fatal("test needs real prior mental model history")
-	}
-	t.Logf("edit readback and refresh complete: model=%q, prior history contains JADE-842", mi.Model.Content)
 	otherRecall := recall(fixtureAccess("alpha", "other"))
 	var otherFact candidate
 	for _, c := range otherRecall.Candidates {
@@ -243,12 +235,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 		}
 	}
 	if otherFact.ID == "" {
-		t.Fatal("no fact to invalidate")
-	}
-	invalidation, err := e.mutate(ctx, mutateRequest{access: fixtureAccess("alpha", "other"), OperationID: "invalidate-other", ID: otherFact.ID, Expected: otherFact.Revision, Action: "invalidate", Reason: "Synthetic correction"})
-	mustComplete(t, invalidation, err)
-	if len(recall(fixtureAccess("alpha", "other")).Candidates) != 0 {
-		t.Fatal("invalidated fact remains in recall")
+		t.Fatal("no fact")
 	}
 	// Require a real derived observation before testing propagation.
 	var consolidation struct {
@@ -286,7 +273,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	pr, err := e.purge(ctx, purge)
 	mustComplete(t, pr, err)
 	t.Logf("purge receipt: %+v", pr)
-	for _, path := range []string{"/documents/" + updated.DocumentID, "/memories/" + fact.ID, "/mental-models/" + model.ModelID, "/mental-models/" + model.ModelID + "/history"} {
+	for _, path := range []string{"/documents/" + updated.DocumentID, "/memories/" + fact.ID, "/mental-models/" + modelID, "/mental-models/" + modelID + "/history"} {
 		if err := e.client.request(ctx, http.MethodGet, bankPath(bankA)+path, nil, nil); !missing(err) {
 			t.Fatalf("expected 404 for %s: %v", path, err)
 		}
@@ -300,7 +287,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	if len(recall(accessA).Candidates) != 0 {
 		t.Fatal("purged source remains in strict recall")
 	}
-	checkRecall(recall(fixtureAccess("beta", "atlas")), "AMBER-946", "JADE-842", "CORAL-265")
+	checkRecall(recall(fixtureAccess("beta", "atlas")), "AMBER-946", "JADE-842")
 	if _, err := e.retain(ctx, a); err == nil {
 		t.Fatal("purged revision resurrected")
 	}

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,6 +26,32 @@ const SpaceRecordingLimit = 8 << 20
 // ValidSpaceRecordingName reports whether name matches the manager's dated-UUID transcript file name.
 func ValidSpaceRecordingName(name string) bool {
 	return spaceRecordingName.MatchString(name)
+}
+
+// spaceRecordingParams are assistant.space_recording's JSON RPC payload.
+type spaceRecordingParams struct {
+	Dir     string `json:"dir"`
+	Slug    string `json:"slug"`
+	Name    string `json:"name"`
+	Content string `json:"content"`
+	Remove  bool   `json:"remove"`
+}
+
+// SpaceRecordingRPC decodes and validates an assistant.space_recording call, resolves the track directory with
+// resolveDir, and writes or removes the recording transcript.
+func SpaceRecordingRPC(raw json.RawMessage, resolveDir func(string) (string, error)) (map[string]any, error) {
+	var p spaceRecordingParams
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	if err := ValidateSpaceRecording(p.Dir, p.Slug, p.Name, p.Content, p.Remove); err != nil {
+		return nil, err
+	}
+	dir, err := resolveDir(p.Dir)
+	if err != nil {
+		return nil, err
+	}
+	return SpaceRecordingIn(dir, p.Slug, p.Name, p.Content, p.Remove)
 }
 
 // ValidateSpaceRecording validates the request fields for assistant.space_recording before resolving dir.

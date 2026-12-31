@@ -4,7 +4,9 @@ package node
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"reflect"
 	"strings"
@@ -14,8 +16,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const snapA = `**这是主对话**：示例用户平时都在这里找你，接着之前聊过的事往下做。
@@ -32,7 +37,7 @@ const snapA = `**这是主对话**：示例用户平时都在这里找你，接�
 func TestAssistantIdleCompaction(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
-	n.state.put(id, sessionState{IsMain: true})
+	recordtest.Put(n.state, id, recordtest.Row{IsMain: true})
 	in := &stdinBuf{}
 	p := testProc(agentexec.ProcessStart{ID: id, Agent: "claude", Stdin: in})
 	n.processes.Register(id, "", p)
@@ -121,7 +126,7 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 
 	// Existing session state supplies cwd to assistantContext(id).
 	const spaceDir = "/home/u/.persona/tracks/qa-plain"
-	n.state.put("sess-known", sessionState{Launcher: "claude", Cwd: spaceDir})
+	recordtest.Put(n.state, "sess-known", recordtest.Row{Launcher: "claude", Cwd: spaceDir})
 	_ = n.assistantContext("sess-known")
 
 	// A new session has no id yet. Only the source kind travels with the query.
@@ -131,13 +136,13 @@ func TestAssistantContextSendsCwd(t *testing.T) {
 		{Kind: proto.SourceExtension, Origin: proto.MessageOriginChannelHuman, Title: "Feishu"},
 	}
 	for i := range sources {
-		n.assistantContextForCwd(withSupervisionDelivery(ctx, &sources[i]), "", spaceDir, "hello codex", "")
+		n.assistantContextForCwd(sessionassistant.WithSource(ctx, &sources[i]), "", spaceDir, "hello codex", "")
 	}
 
-	// Real assistantSend supplies cwd on assistant.context during a send even when session state has none.
+	// Real admitAssistant supplies cwd on assistant.context during a send even when session state has none.
 	viewErrorsClaude(t, n, &stdinBuf{}, func(s *procNow) { s.Cwd = spaceDir })
-	n.state.put(testThread, sessionState{Launcher: "claude", StartedAt: time.Now().UTC()})
-	if _, err := n.assistantSend(withRuntimeInterject(ctx, true), testThread, spaceDir, "claude", "hello space", nil, "", ""); err != nil {
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "claude", StartedAt: time.Now().UTC()})
+	if _, err := n.admitAssistant(sessionassistant.WithInterject(ctx, true), assistantMessage{id: testThread, cwd: spaceDir, launcher: "claude", text: "hello space"}); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -188,11 +193,11 @@ func TestSupervisionDecisionDelivery(t *testing.T) {
 	in := &fakeClaudeIn{}
 	p := viewErrorsClaude(t, n, in)
 	in.p = p
-	ctx := withSupervisionDelivery(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
+	ctx := sessionassistant.WithSource(t.Context(), &proto.MessageSource{Kind: proto.SourceSupervision})
 	send := func(card string, decisions ...prompts.TodoDecision) string {
 		t.Helper()
 		text := supervisionQuestion("task-1", card, decisions...)
-		if _, err := n.assistantSend(ctx, testThread, p.StartedWith().Cwd, "claude", text, nil, "", ""); err != nil {
+		if _, err := n.admitAssistant(ctx, assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: text}); err != nil {
 			t.Fatal(err)
 		}
 		lines := in.userLines()
@@ -283,5 +288,24 @@ func TestSupervisionDecisionCodexReceipts(t *testing.T) {
 	n.codexNotified(c, "turn/completed", json.RawMessage(`{"turn":{"id":"second","status":"interrupted"}}`))
 	if got, _ := p.SupervisionInput(text, true, func() {}); got != text {
 		t.Fatalf("reused history after interruption: %s", got)
+	}
+}
+
+func fakeRuntimePeer(t *testing.T, onCall func(method string, params json.RawMessage) (any, error)) (*rpc.Peer, func()) {
+	t.Helper()
+	aR, bW := io.Pipe()
+	bR, aW := io.Pipe()
+	client := rpc.New("node", aW)
+	server := rpc.New("runtime", bW)
+	server.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		return onCall(method, params)
+	}
+	go func() { _ = client.Serve(context.Background(), aR) }()
+	go func() { _ = server.Serve(context.Background(), bR) }()
+	return client, func() {
+		_ = aW.Close()
+		_ = bW.Close()
+		_ = aR.Close()
+		_ = bR.Close()
 	}
 }

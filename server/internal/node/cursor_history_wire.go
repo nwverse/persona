@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
@@ -56,7 +57,7 @@ func (n *Node) cursorHistory(q historywire.Query, ownedOnly bool, runtimeIDs map
 	if ownedOnly {
 		return nil
 	}
-	keep := n.keptSessions()
+	keep := n.listPolicy.KeepSnapshot()
 	linked := n.cursorPanes.LinkedIDs()
 	var out []sessionhistory.Item[historywire.Row]
 	for _, ch := range n.cursorChats() {
@@ -211,5 +212,5 @@ func (n *Node) pushCursorItems(id string, before, now *cursor.Snapshot) {
 		return
 	}
 	_ = n.peer.NotifyBulk(context.Background(), "session.items",
-		withSpan(map[string]any{"session_id": id, "items": nonNil(items)}, transcript.Span{History: history, From: fromSeq, To: toSeq}, true))
+		withSpan(map[string]any{"session_id": id, "items": nodekit.NonNilItems(items)}, transcript.Span{History: history, From: fromSeq, To: toSeq}, true))
 }

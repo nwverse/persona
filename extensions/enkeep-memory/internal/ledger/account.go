@@ -14,7 +14,6 @@ import (
 
 // Accounting thresholds.
 const (
-	PromoteActiveMinDays     = 2  // extracted rules auto-promote proposed -> active at >= 2 distinct days
 	RecentViolationDays      = 14 // rolling window (inclusive) for RecentViol14d
 	PromoteHardRecentViol    = 2  // RecentViol14d >= 2 triggers rule_promote_hard / rule_sharpen
 	PromoteHardTotalViol     = 3  // ViolationCount >= 3 across >= 2 days also triggers rule_promote_hard
@@ -333,6 +332,11 @@ func resolveObservationPermissionPolarity(existing, text, hint string) string {
 func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.Entry, ev ObservationEvent, asOfDay string, pol Policy) AccountResult {
 	var res AccountResult
 	if s == nil {
+		return res
+	}
+	// Daily, weekly and replay callers share this boundary. A summary or dispatch
+	// can be context, but cannot register a new occurrence of a personal rule.
+	if ev.Authority == entry.AuthAutomatedDispatch || ev.Source == entry.SrcMemory || strings.HasPrefix(ev.EvidenceRef, "memory/") {
 		return res
 	}
 	s.init()
@@ -1288,7 +1292,7 @@ func AccountEntryToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, rel
 // the same observation builder and forces its ledger target.
 func AccountEvidenceToRuleWithPolicy(s *State, st *store.State, e *entry.Entry, ev entry.Evidence, quote, rel, asOfDay, ruleID string) AccountResult {
 	return accountFromEntryWithPolicyOpts(s, st, e, rel, asOfDay, DefaultPolicy(), true,
-		entryObservationOverride{evidence: &ev, quote: quote, ruleID: ruleID})
+		entryObservationOverride{evidence: &ev, quote: quote, ruleID: ruleID, day: dayPrefix(ev.Day)})
 }
 
 func accountFromEntryWithPolicyOpts(s *State, st *store.State, e *entry.Entry, rel, asOfDay string, pol Policy, deriveScenarioTags bool, overrides ...entryObservationOverride) AccountResult {
@@ -1760,23 +1764,72 @@ func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser bool, ol
 	}
 }
 
-func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, namedHard bool) []*LedgerRule {
+func sameExecutorAllowlist(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	setB := make(map[string]struct{}, len(b))
+	for _, role := range a {
+		setA[role] = struct{}{}
+	}
+	for _, role := range b {
+		setB[role] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for role := range setA {
+		if _, ok := setB[role]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, namedHard bool) ([]*LedgerRule, string) {
 	seen := map[string]bool{}
 	var out []*LedgerRule
+	var merged, skipped []string
 	for _, did := range dropIDs {
 		d := s.Resolve(did)
-		if d != nil && d.ID != keep.ID && d.Status == StatusHard && !namedHard {
-			logHardPolicyEvent(d, "hard_merge_blocked", "status_hard")
-			continue
+		reason := ""
+		switch {
+		case d == nil:
+			reason = "未找到"
+		case d.ID == keep.ID:
+			reason = "与保留规矩相同"
+		case d.Status == StatusHard && !namedHard:
+			reason = "是硬规矩"
+		case d.Status == StatusRetired:
+			reason = "已退役"
+		case d.UserEdited:
+			reason = "是你改过的"
+		case automatic && isSupervisorOwned(d):
+			reason = "主管已定过"
+		case seen[d.ID]:
+			reason = "重复来源"
 		}
-		if d == nil || d.ID == keep.ID || d.Status == StatusRetired || d.UserEdited ||
-			(automatic && isSupervisorOwned(d)) || seen[d.ID] {
+		if reason != "" {
+			label := ""
+			if d != nil {
+				label = "「" + clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20) + "」"
+			}
+			skipped = append(skipped, label+reason+"（"+did+"）")
+			if reason == "是硬规矩" {
+				logHardPolicyEvent(d, "hard_merge_blocked", "status_hard")
+			}
 			continue
 		}
 		seen[d.ID] = true
+		merged = append(merged, "「"+clipRunes(strings.ReplaceAll(strings.TrimSpace(d.Text), "\n", " "), 20)+"」（"+d.ID+"）")
 		out = append(out, d)
 	}
-	return out
+	report := strings.Join(skipped, "；")
+	if len(merged) > 0 {
+		report = "已合并：" + strings.Join(merged, "；")
+		if len(skipped) > 0 {
+			report += "；未合并：" + strings.Join(skipped, "；")
+		}
+	}
+	return out, report
 }
 
 // MergeRules folds dropIDs into keepID, preserving the union of evidence, days, scenes, violations,
@@ -1787,12 +1840,13 @@ func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, 
 type MergeOptions struct {
 	Actor     string
 	NamedHard bool
+	Report    *string
 }
 
 func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactText, exception string, poles []Pole, asOfDay string, opts ...MergeOptions) error {
 	keep := s.Resolve(keepID)
 	if keep == nil || keep.Status == StatusRetired {
-		return fmt.Errorf("ledger merge: keep rule %q not found", keepID)
+		return fmt.Errorf("保留规矩 %q 不存在或已退役", keepID)
 	}
 	var opt MergeOptions
 	if len(opts) > 0 {
@@ -1805,10 +1859,16 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	if automatic && isSupervisorOwned(keep) {
 		return nil
 	}
+	drops, report := resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard)
+	for _, d := range drops {
+		if !sameExecutorAllowlist(keep.Executors, d.Executors) {
+			return fmt.Errorf("合并失败：%s 与 %s 的执行范围不同，请先统一 who 设置", keep.ID, d.ID)
+		}
+	}
 	mergedCount := 0
 	droppedSet := map[string]bool{}
 	var inheritedSuperseded []string
-	for _, d := range resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard) {
+	for _, d := range drops {
 		droppedSet[d.ID] = true
 		dropOldText, dropOldUser := d.Text, supervisorPriorUser(d)
 		dropOldStatus := d.Status
@@ -1880,7 +1940,13 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 		mergedCount++
 	}
 	if mergedCount == 0 {
+		if !automatic && len(dropIDs) > 0 {
+			return fmt.Errorf("一条都没合并：%s", report)
+		}
 		return nil
+	}
+	if opt.Report != nil && len(dropIDs) > len(drops) {
+		*opt.Report = report
 	}
 	if opt.Actor == "user" {
 		keep.SupervisorDecidedAt = ""

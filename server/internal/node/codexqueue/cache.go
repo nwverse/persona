@@ -1,50 +1,107 @@
 package codexqueue
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
 
 type cacheEntry struct {
-	at    time.Time
-	texts []string
+	at       time.Time
+	texts    []string
+	revision string
+	internal int
+	failures int
+	partial  bool // optimistic additions may omit earlier submissions
 }
 
-type refreshState[R any] struct {
-	repoll bool
-	remote R
-	done   chan struct{}
+type refresh struct {
+	list    func() ([]string, []string, string, int, error)
+	publish func([]string, bool)
+	until   time.Time
 }
 
-// WireCache keeps the latest `thread/queue/list` texts per Codex thread for session projection,
-// coalescing per-thread async refreshes and fencing stale responses against newer local writes.
+type refreshState struct {
+	next  *refresh
+	done  chan struct{}
+	stale bool
+}
+
+// Each process or remote connection owns a separate WireCache.
+// WireCache keeps the latest `thread/queue/list` texts per Codex session for its projection, coalescing per-session
+// async refreshes and fencing stale responses against newer local writes. Its keys are public session ids, which say the
+// Codex home too: threads of two homes can have the same id.
 type WireCache[R any] struct {
 	initOnce   sync.Once
 	mu         sync.Mutex
 	m          map[string]cacheEntry
-	gens       map[string]uint64
-	refreshing map[string]*refreshState[R]
+	refreshing map[string]*refreshState
+	retired    bool
 }
 
 func (q *WireCache[R]) init() {
 	q.initOnce.Do(func() {
 		q.m = map[string]cacheEntry{}
-		q.gens = map[string]uint64{}
-		q.refreshing = map[string]*refreshState[R]{}
+		q.refreshing = map[string]*refreshState{}
 	})
 }
 
-// Remember replaces the projected queue texts for a thread at now.
-func (q *WireCache[R]) Remember(threadID string, texts []string, now time.Time) {
-	if threadID == "" {
+// Remember replaces the projected queue texts for a session at now.
+func (q *WireCache[R]) Remember(sessionID string, texts []string, now time.Time) {
+	q.RememberRevision(sessionID, texts, "", now)
+}
+
+// Retire closes this incarnation permanently. It serializes with registration,
+// commit and publication, including a reader that has already returned.
+func (q *WireCache[R]) Retire() {
+	if q == nil {
 		return
+	}
+	q.init()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.retired = true
+	clear(q.m)
+	clear(q.refreshing)
+}
+
+// Forget invalidates both an in-flight list and notifications from before
+// the owner went away. Later notifications can still request a new list.
+func (q *WireCache[R]) Forget(sessionID string) {
+	q.init()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.m, sessionID)
+	delete(q.refreshing, sessionID)
+}
+
+// Only a notification after a local write can request another list.
+func (q *WireCache[R]) invalidateLocked(sessionID string) {
+	if st := q.refreshing[sessionID]; st != nil {
+		st.next = nil
+		st.stale = true
+	}
+}
+
+// RememberRevision stores the identity, visible texts and optional hidden count of the same wire read.
+// Callers with a complete queue snapshot must supply the count; omitting it is for visible-only projections.
+func (q *WireCache[R]) RememberRevision(sessionID string, texts []string, revision string, now time.Time, internal ...int) {
+	if sessionID == "" {
+		return
+	}
+	hidden := 0
+	if len(internal) > 0 {
+		hidden = max(internal[0], 0)
 	}
 	cp := append([]string(nil), texts...)
 	q.init()
 	q.mu.Lock()
-	q.m[threadID] = cacheEntry{at: now, texts: cp}
-	q.gens[threadID]++
-	q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.retired {
+		return
+	}
+	q.m[sessionID] = cacheEntry{at: now, texts: cp, revision: revision, internal: hidden}
+	q.invalidateLocked(sessionID)
 }
 
 func withinWindow(at, now time.Time, ttl time.Duration) bool {
@@ -52,108 +109,271 @@ func withinWindow(at, now time.Time, ttl time.Duration) bool {
 	return elapsed >= 0 && elapsed <= ttl
 }
 
-// Append adds one text to a thread's fresh projection, dropping expired rows first.
-func (q *WireCache[R]) Append(threadID, text string, now time.Time, ttl time.Duration) {
-	if threadID == "" || text == "" {
+// BeginThread records the initial state before the first projection. A new
+// thread starts empty. A resumed thread needs a list even without a change
+// event. Never overwrite a snapshot or an add that arrived during startup.
+func (q *WireCache[R]) BeginThread(sessionID string, resumed bool) {
+	if sessionID == "" {
 		return
 	}
 	q.init()
 	q.mu.Lock()
-	e := q.m[threadID]
-	if e.at.IsZero() || !withinWindow(e.at, now, ttl) {
-		e.texts = nil
+	defer q.mu.Unlock()
+	if _, known := q.m[sessionID]; !known && !q.retired {
+		q.m[sessionID] = cacheEntry{at: time.Now(), partial: resumed}
 	}
-	e.at = now
-	e.texts = append(append([]string(nil), e.texts...), text)
-	q.m[threadID] = e
-	q.gens[threadID]++
-	q.mu.Unlock()
 }
 
-// Cached returns the fresh projected queue texts for threadID and whether a fresh entry exists.
-func (q *WireCache[R]) Cached(threadID string, now time.Time, ttl time.Duration) ([]string, bool) {
-	if threadID == "" {
-		return nil, false
-	}
-	q.init()
-	q.mu.Lock()
-	e, ok := q.m[threadID]
-	q.mu.Unlock()
-	if !ok || !withinWindow(e.at, now, ttl) {
-		return nil, false
-	}
-	return append([]string(nil), e.texts...), true
+// Append adds one text to a session's fresh projection, dropping expired rows first.
+func (q *WireCache[R]) Append(sessionID, text string, now time.Time, ttl time.Duration) {
+	q.append(sessionID, text, now, ttl, false)
 }
 
-// ActiveRefreshDone returns the completion channel for an in-flight refresh of threadID, if any.
-func (q *WireCache[R]) ActiveRefreshDone(threadID string) <-chan struct{} {
+// AppendInternal adds one optimistically acknowledged hidden submission without exposing its text.
+func (q *WireCache[R]) AppendInternal(sessionID string, now time.Time, ttl time.Duration) {
+	q.append(sessionID, "", now, ttl, true)
+}
+
+func (q *WireCache[R]) append(sessionID, text string, now time.Time, ttl time.Duration, internal bool) {
+	if sessionID == "" || text == "" {
+		if !internal {
+			return
+		}
+	}
+	if sessionID == "" {
+		return
+	}
 	q.init()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if st := q.refreshing[threadID]; st != nil {
+	if q.retired {
+		return
+	}
+	e := q.m[sessionID]
+	if e.failures > 0 || e.at.IsZero() || !withinWindow(e.at, now, ttl) {
+		e = cacheEntry{partial: true}
+	}
+	e.revision = "" // Optimistic text has no authoritative submission identity.
+	e.at = now
+	if internal {
+		e.internal++
+	} else {
+		e.texts = append(append([]string(nil), e.texts...), text)
+	}
+	q.m[sessionID] = e
+	q.invalidateLocked(sessionID)
+}
+
+// Cached returns the fresh projected queue texts for sessionID and whether a fresh entry exists.
+func (q *WireCache[R]) Cached(sessionID string, now time.Time, ttl time.Duration) ([]string, bool) {
+	texts, _, ok := q.CachedRevision(sessionID, now, ttl)
+	return texts, ok
+}
+
+// CachedRevision reads both parts under the same lock.
+func (q *WireCache[R]) CachedRevision(sessionID string, now time.Time, ttl time.Duration) ([]string, string, bool) {
+	texts, revision, _, ok := q.CachedRevisionWithInternal(sessionID, now, ttl)
+	return texts, revision, ok
+}
+
+// CachedRevisionWithInternal reads visible texts, revision and hidden count from one snapshot.
+func (q *WireCache[R]) CachedRevisionWithInternal(sessionID string, now time.Time, ttl time.Duration) ([]string, string, int, bool) {
+	if sessionID == "" {
+		return nil, "", 0, false
+	}
+	q.init()
+	q.mu.Lock()
+	e, ok := q.m[sessionID]
+	q.mu.Unlock()
+	if !ok || e.failures != 0 || !withinWindow(e.at, now, ttl) {
+		return nil, "", 0, false
+	}
+	return append([]string(nil), e.texts...), e.revision, e.internal, true
+}
+
+// ActiveRefreshDone returns the completion channel for an in-flight refresh of sessionID, if any.
+func (q *WireCache[R]) ActiveRefreshDone(sessionID string) <-chan struct{} {
+	q.init()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if st := q.refreshing[sessionID]; st != nil {
 		return st.done
 	}
 	return nil
 }
 
-// Refresh schedules or coalesces an async wire refresh for threadID.
+// Refresh schedules or coalesces an async wire refresh for sessionID.
 func (q *WireCache[R]) Refresh(
-	threadID string,
+	sessionID string,
 	remote R,
 	list func(R, string) ([]string, []string, error),
 	onCommitted func(R, []string),
 ) {
-	if threadID == "" || list == nil {
+	if list == nil {
 		return
+	}
+	q.RefreshRevision(sessionID, remote, func(r R, id string) ([]string, []string, string, error) {
+		texts, ids, err := list(r, id)
+		return texts, ids, "", err
+	}, func(r R, ids []string, ok bool) {
+		if ok && onCommitted != nil {
+			onCommitted(r, ids)
+		}
+	})
+}
+
+// ListTimeout bounds a wire read and the time a live projection may bridge
+// the TTL while waiting for that read. Cached and Append keep the strict TTL.
+const ListTimeout = 8 * time.Second
+
+// Displayed is the expected head for comparison with Send now's mandatory
+// wire read, including the short interval a user can see it during renewal.
+func (q *WireCache[R]) Displayed(sessionID string, ttl time.Duration) ([]string, string, bool) {
+	return q.CachedRevision(sessionID, time.Now(), ttl+ListTimeout)
+}
+
+// Project is a memory-only list pass. A failed read drops the payload, but
+// retains evidence of an unresolved queue. A live owner may retry on subsequent
+// passes after 2, 4 and 8 seconds. A change notification always bypasses backoff.
+// publish runs under the cache lock and must only enqueue work or update local
+// tracking. It must never acquire an owner lock or call back into the cache.
+func (q *WireCache[R]) Project(sessionID string, ttl time.Duration, nativePending bool, list func() ([]string, []string, string, error), publish func([]string, bool)) ([]string, string, bool) {
+	texts, revision, _, unknown := q.ProjectInternal(sessionID, ttl, nativePending, func() ([]string, []string, string, int, error) {
+		texts, ids, revision, err := list()
+		return texts, ids, revision, 0, err
+	}, publish)
+	return texts, revision, unknown
+}
+
+// ProjectInternal is Project with the hidden count returned from the same queue snapshot.
+func (q *WireCache[R]) ProjectInternal(sessionID string, ttl time.Duration, nativePending bool, list func() ([]string, []string, string, int, error), publish func([]string, bool)) ([]string, string, int, bool) {
+	q.init()
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.retired || sessionID == "" {
+		return nil, "", 0, false
+	}
+	e, known := q.m[sessionID]
+	now := time.Now()
+	if e.failures > 0 {
+		if list != nil && e.failures <= 3 && now.Sub(e.at) >= time.Second<<e.failures && q.refreshing[sessionID] == nil {
+			q.startLocked(sessionID, refresh{list: list, publish: publish, until: now.Add(ListTimeout)})
+		}
+		return nil, "", e.internal, true
+	}
+	if e.partial || !known && q.refreshing[sessionID] != nil {
+		// An add proves membership, not completeness. The owner schedules a
+		// post-add refresh. A silent handoff needs its first read here.
+		if list != nil && q.refreshing[sessionID] == nil {
+			q.startLocked(sessionID, refresh{list: list, publish: publish, until: now.Add(ListTimeout)})
+		}
+		if withinWindow(e.at, now, ttl) {
+			return append([]string(nil), e.texts...), "", e.internal, true
+		}
+		return nil, "", e.internal, true
+	}
+	if len(e.texts) == 0 && e.internal == 0 {
+		// A fresh empty wire list supersedes older screen and database rows.
+		if known && withinWindow(e.at, now, ttl) {
+			return []string{}, "", e.internal, false
+		}
+		if nativePending && list != nil && q.refreshing[sessionID] == nil {
+			q.startLocked(sessionID, refresh{list: list, publish: publish, until: now.Add(ListTimeout)})
+		}
+		return nil, "", e.internal, nativePending
+	}
+	if !withinWindow(e.at, now, ttl+ListTimeout) {
+		q.m[sessionID] = cacheEntry{at: now, failures: 1, internal: e.internal}
+		return nil, "", e.internal, true
+	}
+	if list != nil && now.Sub(e.at) >= ttl-ListTimeout && q.refreshing[sessionID] == nil {
+		q.startLocked(sessionID, refresh{list: list, publish: publish, until: e.at.Add(ttl + ListTimeout)})
+	}
+	return append([]string(nil), e.texts...), e.revision, e.internal, false
+}
+
+// RefreshRevision commits the revision and texts from the same list.
+func (q *WireCache[R]) RefreshRevision(sessionID string, remote R, list func(R, string) ([]string, []string, string, error), onCommitted func(R, []string, bool)) {
+	q.RefreshRevisionInternal(sessionID, remote, func(cur R, id string) ([]string, []string, string, int, error) {
+		texts, ids, revision, err := list(cur, id)
+		return texts, ids, revision, 0, err
+	}, onCommitted)
+}
+
+// RefreshRevisionInternal commits the revision, visible texts and hidden count from the same list.
+func (q *WireCache[R]) RefreshRevisionInternal(sessionID string, remote R, list func(R, string) ([]string, []string, string, int, error), onCommitted func(R, []string, bool)) {
+	if sessionID == "" || list == nil {
+		return
+	}
+	job := refresh{
+		list: func() ([]string, []string, string, int, error) { return list(remote, sessionID) },
+		publish: func(ids []string, ok bool) {
+			if onCommitted != nil {
+				onCommitted(remote, ids, ok)
+			}
+		},
 	}
 	q.init()
 	q.mu.Lock()
-	if st, active := q.refreshing[threadID]; active {
-		st.repoll = true
-		st.remote = remote
-		q.mu.Unlock()
+	defer q.mu.Unlock()
+	if q.retired {
 		return
 	}
-	st := &refreshState[R]{remote: remote, done: make(chan struct{})}
-	q.refreshing[threadID] = st
-	startGen := q.gens[threadID]
-	q.mu.Unlock()
+	if st := q.refreshing[sessionID]; st != nil {
+		// Keep the latest reader and its callback together: a notification
+		// may supersede a list pass, or arrive on a replacement connection.
+		st.next = &job
+		return
+	}
+	q.startLocked(sessionID, job)
+}
 
-	go func(cur R, gen uint64) {
-		defer func() {
-			if recover() != nil {
-				q.mu.Lock()
-				if q.refreshing[threadID] == st {
-					delete(q.refreshing, threadID)
-				}
-				q.mu.Unlock()
-			}
-			close(st.done)
-		}()
+// Fail only this read. In particular, an invalidation that raced it still
+// owns the next read and its own completion callback.
+func (job refresh) read() (texts, ids []string, revision string, internal int, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("queue list panicked")
+		}
+	}()
+	return job.list()
+}
+
+func (q *WireCache[R]) startLocked(sessionID string, job refresh) {
+	st := &refreshState{done: make(chan struct{})}
+	q.refreshing[sessionID] = st
+	go func() {
+		defer close(st.done)
 		for {
-			texts, clientIDs, err := list(cur, threadID)
+			texts, ids, revision, internal, err := job.read()
 			q.mu.Lock()
-			stale := q.gens[threadID] != gen || st.repoll
-			if err == nil && !stale {
-				q.m[threadID] = cacheEntry{at: time.Now(), texts: append([]string(nil), texts...)}
-				q.gens[threadID]++
-				delete(q.refreshing, threadID)
+			if q.refreshing[sessionID] != st {
 				q.mu.Unlock()
-				if onCommitted != nil {
-					onCommitted(cur, clientIDs)
-				}
 				return
 			}
-			if st.repoll {
-				st.repoll = false
-				cur = st.remote
-				gen = q.gens[threadID]
+			if st.next != nil {
+				job, st.next = *st.next, nil
+				st.stale = false
 				q.mu.Unlock()
 				continue
 			}
-			delete(q.refreshing, threadID)
-			q.mu.Unlock()
+			defer q.mu.Unlock()
+			delete(q.refreshing, sessionID)
+			if st.stale {
+				return
+			}
+			now := time.Now()
+			ok := err == nil && (job.until.IsZero() || !now.After(job.until))
+			if ok {
+				q.m[sessionID] = cacheEntry{at: now, revision: revision, texts: append([]string(nil), texts...), internal: max(internal, 0)}
+			} else {
+				previous := q.m[sessionID]
+				q.m[sessionID] = cacheEntry{at: now, failures: previous.failures + 1, internal: previous.internal}
+			}
+			if job.publish != nil {
+				job.publish(ids, ok)
+			}
 			return
 		}
-	}(remote, startGen)
+	}()
 }

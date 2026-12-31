@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -40,6 +41,8 @@ type fleetFixture struct {
 	url     string
 	peer    *rpc.Peer
 	lookups atomic.Int32
+	started atomic.Pointer[proto.Session] // what a start is answered with (start)
+	items   atomic.Pointer[[]proto.Item]  // what a read of any session's items on box is answered with (nil: that it is not there)
 	resyncs chan json.RawMessage
 }
 
@@ -142,12 +145,35 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 			if p.SessionID == "legacy" {
 				return nil, &rpc.Error{Code: bus.CodeUnknownMethod, Message: method}
 			}
+			if p.SessionID == "unread" {
+				return nil, &rpc.Error{Code: "internal", Message: "session index unavailable"}
+			}
 			for _, row := range rows {
 				if row.MachineID == string(p.MachineID) && row.SessionID == string(p.SessionID) {
 					return assistantwire.FleetSessionLookupResult{Found: true, Session: &row, Archived: row.Archived}, nil
 				}
 			}
 			return assistantwire.FleetSessionLookupResult{}, nil
+		case devicewire.MethodCall, devicewire.MethodReadCall:
+			if items := f.items.Load(); items != nil {
+				return map[string]any{"items": *items, "history": "h1", "from_seq": 0, "to_seq": len(*items)}, nil
+			}
+			var call devicewire.NodeCall
+			var asked struct {
+				SessionID string `json:"session_id"`
+			}
+			if json.Unmarshal(raw, &call) == nil && call.Method == "session.info" && json.Unmarshal(call.Params, &asked) == nil {
+				switch asked.SessionID {
+				case "gone":
+					return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "no such session", Data: json.RawMessage(`{"reason":"` + proto.NotFoundUnknownSession + `"}`)}
+				case "unread":
+					return nil, &rpc.Error{Code: "node_unreachable", Message: "away"}
+				}
+			}
+			return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "not there"}
+		case assistantwire.MethodHTTP:
+			body, err := json.Marshal(map[string]any{"session": f.started.Load()})
+			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}, err
 		}
 		return struct{}{}, nil
 	}
@@ -169,11 +195,17 @@ func newFleetFixture(t *testing.T, rows ...proto.Session) *fleetFixture {
 	if err := f.peer.Call(ctx, assistantwire.MethodHello, map[string]string{"id": fleetManager}, nil); err != nil {
 		t.Fatal(err)
 	}
+	f.online(t, true)
+	return f
+}
+
+// online has the manager say whether box is connected.
+func (f *fleetFixture) online(t *testing.T, is bool) {
+	t.Helper()
 	f.send(t, devicewire.EventState, devicewire.States{Machines: []devicewire.State{{
-		Connected: true, ConnectedAt: time.Now().UTC(), Machine: proto.Machine{ID: "box", Name: "Box", Online: true},
+		Connected: is, ConnectedAt: time.Now().UTC(), Machine: proto.Machine{ID: "box", Name: "Box", Online: is},
 	}}})
 	f.wantResyncs(t, 0)
-	return f
 }
 
 func (f *fleetFixture) send(t *testing.T, event string, params any) {
@@ -214,10 +246,23 @@ func (f *fleetFixture) sessions(t *testing.T, token, query string, wantStatus in
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.url+"/api/v1/sessions?"+query, nil)
+	return f.request(ctx, t, token, http.MethodGet, "/api/v1/sessions?"+query, wantStatus)
+}
+
+// start has the manager answer a start with row, which no list has.
+func (f *fleetFixture) start(t *testing.T, row proto.Session) {
+	t.Helper()
+	f.started.Store(&row)
+	f.request(t.Context(), t, fleetOwner, http.MethodPost, "/api/v1/assistant/conversations?manager="+fleetManager, http.StatusOK)
+}
+
+func (f *fleetFixture) request(ctx context.Context, t *testing.T, token, method, path string, wantStatus int) []byte {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, f.url+path, strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-Persona-Client", "cli/dev")
 	req.Header.Set("X-Persona-Client-Protocol", strconv.Itoa(proto.MinClientProtocol))
@@ -233,7 +278,7 @@ func (f *fleetFixture) sessions(t *testing.T, token, query string, wantStatus in
 		t.Fatal(err)
 	}
 	if resp.StatusCode != wantStatus {
-		t.Fatalf("%s: want HTTP %d, got %s %s", query, wantStatus, resp.Status, raw)
+		t.Fatalf("%s: want HTTP %d, got %s %s", path, wantStatus, resp.Status, raw)
 	}
 	return raw
 }

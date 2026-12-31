@@ -10,11 +10,11 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -39,12 +39,52 @@ type Host interface {
 // the to-do; mu guards the map alone and is taken inside it. A caller that also holds the to-do writer locks takes
 // them first.
 type Book struct {
-	host         Host
-	loading      records.InventoryLoad
-	stageWriting sync.Mutex
-	mu           sync.Mutex
-	stages       map[string]TodoStage
-	loaded       bool
+	host             Host
+	loading          records.InventoryLoad
+	stageWriting     sync.Mutex
+	mu               sync.Mutex
+	stages           map[string]TodoStage
+	slimCloseoutSkip map[[2]string]struct{}
+	loaded           bool
+}
+
+const slimCloseoutSkipMost = 512
+
+// NoteSlimCloseoutSkip marks an in-flight slim supervised start (machine, session)
+// whose SessionStart hook may arrive before the session is linked to its to-do.
+func (b *Book) NoteSlimCloseoutSkip(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.slimCloseoutSkip == nil || len(b.slimCloseoutSkip) >= slimCloseoutSkipMost {
+		b.slimCloseoutSkip = map[[2]string]struct{}{}
+	}
+	b.slimCloseoutSkip[[2]string{machine, session}] = struct{}{}
+}
+
+// ClearSlimCloseoutSkip removes an in-flight slim closeout skip marker once the
+// start finishes or fails.
+func (b *Book) ClearSlimCloseoutSkip(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.slimCloseoutSkip, [2]string{machine, session})
+}
+
+// HasSlimCloseoutSkip reports whether (machine, session) has an active in-flight
+// slim closeout skip marker.
+func (b *Book) HasSlimCloseoutSkip(machine, session string) bool {
+	if machine == "" || session == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ok := b.slimCloseoutSkip[[2]string{machine, session}]
+	return ok
 }
 
 // New is the book over host's store, read on first use.
@@ -84,7 +124,7 @@ func (b *Book) All(ctx context.Context) map[string]TodoStage {
 	}
 	all := make(map[string]TodoStage, len(b.stages))
 	for id, st := range b.stages {
-		all[id] = st.clone()
+		all[id] = st.Clone()
 	}
 	return all
 }
@@ -96,7 +136,7 @@ func (b *Book) Of(ctx context.Context, id string) (st TodoStage, read bool) {
 	if !b.loadLocked(ctx) {
 		return TodoStage{}, false
 	}
-	return b.stages[id].clone(), true
+	return b.stages[id].Clone(), true
 }
 
 // CreationRun is the attempt that sent task id's creation ID to its node; read is false while it cannot be told.
@@ -119,7 +159,7 @@ func (b *Book) Follows(id, url string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	st := b.stages[id]
-	return st.PR == url || slices.Contains(st.PRs, url)
+	return taskapp.PRAmong(append([]string{st.PR}, st.PRs...), url) != ""
 }
 
 // Return puts the stages of to-dos back that left the memory with SweepSection.Forget, as publish puts the to-dos

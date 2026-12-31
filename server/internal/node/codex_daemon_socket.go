@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
@@ -63,6 +64,7 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 			for id, c := range r.remotes {
 				if canonicalCodexHome(c.spec.Home, n.home) == canon {
 					remotes = append(remotes, c)
+					c.queues.Retire()
 					delete(r.remotes, id)
 					r.retryBook.Forget(id)
 				}
@@ -94,5 +96,5 @@ func (n *Node) codexOnSharedDaemon(argv []string) bool {
 	if len(argv) > 0 && filepath.Base(argv[0]) != "codex" && !shellcmd.AssignRe.MatchString(argv[0]) {
 		return false
 	}
-	return codexdaemon.OnSharedDaemon(argv, n.bin, codexOwnProcess(argv), codexOnRemote(argv))
+	return codexdaemon.OnSharedDaemon(argv, n.bin, codexstart.OwnProcess(argv), codexOnRemote(argv))
 }

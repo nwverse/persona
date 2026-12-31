@@ -4,8 +4,10 @@ data directory of an installed extension or a run of its own:
   LARKX_UPSTREAM=<its larkagentx-… directory> LARKX_DEPS=<its deps-… directory> python3 tests/test_real.py"""
 import asyncio
 import contextlib
+import gc
 import gzip
 import io
+import itertools
 import json
 import os
 import sys
@@ -443,10 +445,55 @@ class MuteStateTest(unittest.TestCase):
             ({"isRemind": 1}, "unknown"),
             ({"isRemind": "false"}, "unknown"),
             ({"userSetting": {"isRemind": "false"}}, "unknown"),
+            # Large-group auto-mute overrides legacy isRemind=True; botAutoMutes and noticeType are distinct settings.
+            ({"isRemind": True, "userSetting": {"isRemind": True},
+              "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 1}, "noticeType": 1}}, "muted"),
+            ({"isRemind": True, "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 2}}}, "muted"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True}}}, "muted"),
+            ({"chatAutoMuteSetting": {"largeChatAutoMute": {"isMute": True}}}, "muted"),
+            ({"isRemind": True, "userSetting": {"isRemind": True},
+              "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": False}, "noticeType": 1}}, "normal"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": False}}}, "unknown"),
+            ({"isRemind": True, "userAutoMuteSetting": {"noticeType": 2, "showTopBanner": False}}, "normal"),
+            ({"isRemind": True, "userAutoMuteSetting": {"botAutoMutes": {"9001": {"isMute": True}}}}, "normal"),
+            ({"userAutoMuteSetting": {"botAutoMutes": {"9001": {"isMute": True}}}}, "unknown"),
+            ({"isRemind": True, "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": 1}}}, "normal"),
+            ({"userAutoMuteSetting": {"largeChatAutoMute": {"isMute": "true"}}}, "unknown"),
         ]
         for info, expected in cases:
             with self.subTest(info=info):
                 self.assertEqual(mute_state(info), expected)
+
+    def test_chat_info_includes_unread_only_when_counters_are_present(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = {
+            "name": "话题大群",
+            "type": 2,
+            "chatMode": 3,
+            "isRemind": True,
+            "userSetting": {"isRemind": True},
+            "userAutoMuteSetting": {"largeChatAutoMute": {"isMute": True, "muteWay": 1}, "noticeType": 1},
+            "lastThreadPosition": 420,
+            "readThreadPosition": 395,
+            "lastThreadPositionBadgeCount": 1200,
+            "readThreadPositionBadgeCount": 1175,
+        }
+        self.assertEqual(backend.chat_info("6001"), {
+            "name": "话题大群", "last_position": 0, "mute": "muted", "kind": "group", "topic": True, "unread": 25,
+        })
+        backend._client.get_chat_info.return_value = {
+            "name": "普通群",
+            "type": 2,
+            "isRemind": True,
+            "lastMessagePosition": 100,
+            "readPosition": 96,
+            "lastMessagePositionBadgeCount": 90,
+            "readPositionBadgeCount": 86,
+        }
+        self.assertEqual(backend.chat_info("6002"), {
+            "name": "普通群", "last_position": 100, "mute": "normal", "kind": "group", "unread": 4,
+        })
 
     def test_chat_info_keeps_existing_fields_and_returns_the_mute_state(self):
         backend = RealBackend(ROOT, "", "test")
@@ -485,6 +532,113 @@ class MuteStateTest(unittest.TestCase):
 
         backend._client.api.return_value = None
         self.assertEqual(backend.chat_infos(["6001"]), {"6001": {"name": "", "last_position": 0, "mute": "unknown"}})
+
+    def test_a_bound_backend_stays_with_the_client_it_was_bound_to(self):
+        """What an ended session still wanted to know is never asked as the account that signed in after it."""
+        backend, old, new = RealBackend(ROOT, "", "test"), mock.MagicMock(), mock.MagicMock()
+        backend._client, backend._auth = old, mock.Mock(user_id="7001")
+        bound = backend.bound(lambda: None)
+        backend._client, backend._auth = new, mock.Mock(user_id="7002")
+        for question, args in (("chat_info", ("6001",)), ("is_thread_chat", ("6001",)), ("message_by_id", ("9001",)),
+                               ("chat_members", ("6001",)), ("user_name", ("7003", "6001"))):
+            with self.subTest(question):
+                old.reset_mock()
+                with contextlib.suppress(Exception):  # The answer of a mock need not make sense.
+                    getattr(bound, question)(*args)
+                self.assertTrue(old.mock_calls)
+                self.assertEqual(new.mock_calls, [])
+        self.assertEqual((bound._auth.user_id, backend._auth.user_id), ("7001", "7002"))
+        with contextlib.suppress(Exception):
+            backend.chat_info("6001")
+        self.assertTrue(new.mock_calls)
+
+    # (question, its arguments, how often it asks Feishu when that answers with the members below)
+    LOOKUPS = (("chat_info", ("6001",), 1), ("is_thread_chat", ("6001",), 1), ("message_by_id", ("9001",), 1),
+               ("chat_members", ("6001",), 2), ("user_name", ("7003", "6001"), 1))
+
+    def session_backend(self, answer, check=lambda: None):
+        """A bound backend whose client gets every answer from answer(how many came before), and what it asked."""
+        asked = []
+
+        def ask(*args, **_):
+            asked.append(args)
+            return answer(len(asked) - 1)
+
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = types.SimpleNamespace(api=ask, get_chat_info=ask, get_user_name=ask, _thread_chats={})
+        return backend.bound(check), asked
+
+    @staticmethod
+    def page(before):
+        return {"chatters": {str(7001 + before): {"name": "Example"}}, "nextCursor": 0 if before else 5}
+
+    def test_a_bound_backend_looks_at_its_session_before_every_request(self):
+        class Over(Exception):
+            pass
+
+        for question, args, requests in self.LOOKUPS:
+            for allowed in range(requests):
+                with self.subTest(question, allowed=allowed):
+                    backend, asked = self.session_backend(
+                        self.page, mock.Mock(side_effect=[None] * allowed + [Over()] * 9))
+                    with self.assertRaises(Over):
+                        getattr(backend, question)(*args)
+                    self.assertEqual(len(asked), allowed)
+
+    def test_a_bound_backend_says_when_feishu_does_not_accept_the_sign_in(self):
+        """In every lookup alike. Any other failure stays what it is, also where LarkAgentX itself hides it."""
+        class AuthExpired(Exception):
+            """Named as LarkAgentX's."""
+
+        for (question, args, requests), (error, shown) in itertools.product(
+                self.LOOKUPS, ((AuthExpired, Expired), (TimeoutError, TimeoutError))):
+            for failing in range(requests):
+                with self.subTest(question, error=error.__name__, failing=failing):
+                    def answer(before):
+                        if before == failing:
+                            raise error("offline")
+                        return self.page(before)
+
+                    backend, asked = self.session_backend(answer)
+                    with self.assertRaises(shown):
+                        getattr(backend, question)(*args)
+                    self.assertEqual(len(asked), failing + 1)
+
+    def test_a_bound_backend_keeps_only_a_mode_that_feishu_gave(self):
+        for info, mode, kept in (({"type": 2, "chatMode": 2}, True, {"6001": True}), ({"type": 3}, True, {"6001": True}),
+                                 ({"type": 2, "chatMode": 1}, False, {"6001": False}), ({"type": 2}, False, {}),
+                                 ({"type": 2, "chatMode": 99}, False, {}), (None, False, {})):
+            with self.subTest(info):
+                backend, asked = self.session_backend(lambda _: info)
+                self.assertIs(backend.is_thread_chat("6001"), mode)
+                self.assertEqual(backend._client._client._thread_chats, kept)
+                self.assertIs(backend.is_thread_chat("6001"), mode)
+                self.assertEqual(len(asked), 1 if kept else 2)
+
+    def test_only_a_bound_backend_leaves_the_mode_out_of_a_single_message(self):
+        """An answer asks where a message is, a reaction what it is about."""
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock(_thread_chats={})
+        backend._client.api.return_value = {"messages": {"9001": {"id": "9001", "chatId": "6001"}}}
+        backend._client.is_thread_chat.return_value = True
+        decoded = backend._decode_raw_message = mock.Mock(return_value={"id": "9001"})
+        self.assertEqual(backend.bound(lambda: None).message_by_id("9001"), {"id": "9001"})
+        self.assertEqual(decoded.call_args.args[1:], ("6001", False))
+        backend._client.is_thread_chat.assert_not_called()
+        backend._client.get_chat_info.assert_not_called()
+        self.assertEqual(backend.message_by_id("9001"), {"id": "9001"})
+        self.assertEqual(decoded.call_args.args[1:], ("6001", True))
+
+    def test_chat_info_names_the_chat_it_is_about(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = {"id": "6002", "type": 1}
+        got = backend.chat_info("6001")
+        self.assertEqual((got["id"], got["kind"]), ("6002", "dm"))
+        for value in (6001, "", "0", None, ["6001"]):
+            with self.subTest(value=value):
+                backend._client.get_chat_info.return_value = {"id": value, "type": 1}
+                self.assertNotIn("id", backend.chat_info("6001"))
 
     def test_chat_info_says_a_member_count_only_when_feishu_does(self):
         # memberCount (Chat field 12 of the pinned proto) becomes members; anything but a positive whole number is no
@@ -535,7 +689,7 @@ class OwnerReactionsTest(unittest.TestCase):
         backend._client.api.assert_called_once_with(
             "reactions.PullReactionsRequest", {"messageIds": ["m1", "m2", "m3"], "fetchUsers": True})
 
-    def test_typing_pseudo_reaction_is_not_a_reaction(self):
+    def test_typing_standard_reaction_is_included_for_counts_and_owner_only(self):
         backend = RealBackend(ROOT, "", "test")
         backend._auth = mock.Mock(user_id="u")
         backend._client = mock.Mock()
@@ -543,11 +697,60 @@ class OwnerReactionsTest(unittest.TestCase):
             {"messageId": "m1", "reactions": [{"type": "Typing", "count": 1, "userIds": ["u"]},
                                               {"type": "OK", "count": 2, "userIds": ["u"]},
                                               {"type": "DONE", "userIds": ["u"]}]},
+            {"messageId": "m2", "reactions": [{"type": "Typing", "count": 1, "userIds": ["bot_1"]}]},
         ]}
         mine = {}
-        self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"OK": 2}})
-        self.assertEqual(mine, {"m1": ["OK"]})
-        self.assertEqual(backend.owner_reactions(["m1"]), {"m1": ["OK", "DONE"]})
+        self.assertEqual(backend.reaction_counts(["m1", "m2"], mine),
+                         {"m1": {"Typing": 1, "OK": 2}, "m2": {"Typing": 1}})
+        self.assertEqual(mine, {"m1": ["Typing", "OK"]})
+        self.assertEqual(backend.owner_reactions(["m1", "m2"]),
+                         {"m1": ["Typing", "OK", "DONE"], "m2": []})
+
+    def test_pull_reactions_ignores_malformed_user_ids_while_keeping_valid_counts(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._auth = mock.Mock(user_id="7001")
+        backend._client = mock.Mock()
+        for bad_users in ([7001], {"7001": False}, ["7001", None], ["7001", ""], "7001"):
+            with self.subTest(bad_users=bad_users):
+                backend._client.api.return_value = {"messageReactions": [
+                    {"messageId": "m1", "reactions": [{"type": "Typing", "count": 2, "userIds": bad_users}]},
+                ]}
+                mine = {}
+                self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"Typing": 2}})
+                self.assertEqual(mine, {})
+                self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+        for bad_me in ("", "0", 0, False, True, None):
+            with self.subTest(bad_me=bad_me):
+                backend._auth = mock.Mock(user_id=bad_me)
+                backend._client.api.return_value = {"messageReactions": [
+                    {"messageId": "m1", "reactions": [{"type": "Typing", "count": 1, "userIds": ["7001", "0"]}]},
+                ]}
+                mine = {}
+                self.assertEqual(backend.reaction_counts(["m1"], mine), {"m1": {"Typing": 1}})
+                self.assertEqual(mine, {})
+                self.assertEqual(backend.owner_reactions(["m1"]), {"m1": []})
+
+    def test_own_reaction_times_includes_owner_typing_and_excludes_other_users(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._auth = mock.Mock(user_id="7001")
+        backend._api_call = mock.Mock(return_value={"messageReactions": [
+            {"messageId": "m1", "reactions": [
+                {"type": "VRHeadset", "count": 2, "userIds": ["7002", "7001"],
+                 "nanoUpdateTimes": {"7002": 1793000001 * 10 ** 9, "7001": 1793000005 * 10 ** 9}},
+                {"type": "Typing", "count": 1, "userIds": ["7001"],
+                 "nanoUpdateTimes": {"7001": 1793000003 * 10 ** 9}},
+            ]},
+            {"messageId": "m2", "reactions": [
+                {"type": "OK", "count": 1, "userIds": ["7002"],
+                 "nanoUpdateTimes": {"7002": 1793000002 * 10 ** 9}},
+                {"type": "Typing", "count": 1, "userIds": ["bot_1"],
+                 "nanoUpdateTimes": {"bot_1": 1793000004 * 10 ** 9}},
+            ]},
+        ]})
+        self.assertEqual(backend.own_reaction_times(["m1", "m2"]), [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
 
     def test_an_empty_answer_is_no_reactions(self):
         backend = RealBackend(ROOT, "", "test")
@@ -1276,12 +1479,19 @@ class RealTest(unittest.TestCase):
         sys.path[:0] = [UPSTREAM, DEPS]
         cls.home = tempfile.TemporaryDirectory()
         os.environ["LARKX_HOME"] = cls.home.name
-        import larkx
-        from larkx import media
-        from larkx.proto import decoders
-        from larkx.proto import gateway
-        from larkx.proto import lark_all_pb2 as lark
-        from larkx.proto import proto_pb2 as P
+        # Earlier tests leave garbage such as unclosed sockets. Collected in the middle of an import, its warning imports
+        # something too, and that breaks the import locks of CPython 3.11 (a KeyError).
+        gc.collect()
+        gc.disable()
+        try:
+            import larkx
+            from larkx import media
+            from larkx.proto import decoders
+            from larkx.proto import gateway
+            from larkx.proto import lark_all_pb2 as lark
+            from larkx.proto import proto_pb2 as P
+        finally:
+            gc.enable()
         cls.larkx, cls.media, cls.decoders, cls.P = larkx, media, decoders, P
         cls.gateway, cls.full_lark = gateway, lark
         cls.anchor = lark.entities.RichTextElement.AnchorProperty
@@ -1480,9 +1690,64 @@ class RealTest(unittest.TestCase):
         response.chats["6001"].userSetting.isMuteAtAll = True
         info = self.gateway.response_to_dict(type(response), response.SerializeToString())["chats"]["6001"]
         self.assertEqual(mute_state(info), "unknown")
+
+        # Pin Chat.userAutoMuteSetting (#150) -> largeChatAutoMute (#1) -> isMute (#1) and Chat.chatMode THREAD_V2 (3).
+        auto_mute_fields = chat_fields["userAutoMuteSetting"].message_type.fields_by_name
+        large_mute_fields = auto_mute_fields["largeChatAutoMute"].message_type.fields_by_name
+        self.assertEqual(chat_fields["userAutoMuteSetting"].number, 150)
+        self.assertEqual((auto_mute_fields["largeChatAutoMute"].number, large_mute_fields["isMute"].number), (1, 1))
+        self.assertEqual(chat_fields["chatMode"].enum_type.values_by_name["THREAD_V2"].number, 3)
+        auto_resp = L.chats.PullChatsByIdsResponse()
+        auto_chat = auto_resp.chats["6002"]
+        auto_chat.name = "大群话题"
+        auto_chat.type = 2
+        auto_chat.chatMode = 3
+        auto_chat.isRemind = True
+        auto_chat.userSetting.isRemind = True
+        auto_chat.userAutoMuteSetting.largeChatAutoMute.isMute = True
+        auto_chat.userAutoMuteSetting.largeChatAutoMute.muteWay = 1
+        auto_chat.userAutoMuteSetting.noticeType = 1
+        auto_chat.lastThreadPosition = 500
+        auto_chat.readThreadPosition = 470
+        auto_chat.lastThreadPositionBadgeCount = 320
+        auto_chat.readThreadPositionBadgeCount = 295
+        auto_info = self.gateway.response_to_dict(type(auto_resp), auto_resp.SerializeToString())["chats"]["6002"]
+        backend = RealBackend(ROOT, self.home.name, "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = auto_info
+        self.assertEqual(backend.chat_info("6002"), {
+            "name": "大群话题", "last_position": 0, "mute": "muted", "kind": "group", "topic": True, "unread": 25,
+        })
         from larkx_persona.real import _chat_info
         self.assertEqual(_chat_info({"openChatId": "oc_group_123"})["open_chat_id"], "oc_group_123")
         self.assertNotIn("open_chat_id", _chat_info({"openChatId": "chat_123"}))
+        for info, topic in (({"type": 2, "chatMode": 1}, False), ({"type": "GROUP", "chatMode": "DEFAULT"}, False),
+                            ({"type": 2, "chatMode": 2}, True), ({"type": "GROUP", "chatMode": "THREAD_V2"}, True),
+                            ({"type": 3}, True), ({"type": "TOPIC_GROUP"}, True), ({"type": 3, "chatMode": 1}, True),
+                            # Not said, or not in a way larkx knows: that is not an ordinary group.
+                            ({"type": 2}, None), ({"type": 2, "chatMode": 0}, None), ({"type": 2, "chatMode": 99}, None),
+                            ({"type": 2, "chatMode": "NEWER"}, None), ({"type": 2, "chatMode": None}, None),
+                            ({"type": 1}, None), ({"type": 1, "chatMode": 2}, None)):
+            with self.subTest(info):
+                said = _chat_info(info)
+                self.assertEqual(said["kind"], "dm" if info["type"] == 1 else "group")
+                self.assertIs(said.get("topic"), topic)
+                self.assertEqual("topic" in said, topic is not None)
+
+    def test_a_chat_mode_newer_than_the_pinned_protocol_is_not_an_ordinary_group(self):
+        """Decoding keeps a number the protocol does not name."""
+        L, backend = self.full_lark, RealBackend(ROOT, "", "test")
+        number = L.entities.Chat.DESCRIPTOR.fields_by_name["chatMode"].number << 3
+        tag = bytes([number]) if number < 128 else bytes([number & 127 | 128, number >> 7])
+        backend._client = mock.Mock()
+        for mode, topic in ((0, None), (1, False), (2, True), (3, True), (99, None)):
+            with self.subTest(mode=mode):
+                response = L.chats.PullChatsByIdsResponse()
+                response.chats["6001"].MergeFromString(L.entities.Chat(type=2).SerializePartialToString() + tag + bytes([mode]))
+                info = self.gateway.response_to_dict(type(response), response.SerializePartialToString())["chats"]["6001"]
+                self.assertEqual(info["chatMode"], mode)
+                backend._client.get_chat_info.return_value = info
+                self.assertIs(backend.chat_info("6001").get("topic"), topic)
 
     def test_a_text_in_a_group_that_mentions_the_user(self):
         m = self.normalized(self.frame([self.message("9001", 4, self.text("周五开会"))], at_me=["9001"]))[0]
@@ -2436,6 +2701,52 @@ class RealTest(unittest.TestCase):
                 self.assertIs(full.isReplyInThread, expect_thread)
                 self.assertIs(full.HasField("isReplyInThread"), expect_thread)
 
+    def test_a_mode_that_is_known_is_neither_looked_up_nor_taken_from_larkagentx(self):
+        """LarkAgentX remembers the wrong mode, or none and cannot ask. A plain reply has the very fields it has when
+        LarkAgentX itself sends it and knows the mode."""
+        from larkx.proto import builders
+        done = self.P.PutMessageResponse()
+        done.message.id = "9004"
+        post = {"title": "", "content": [{"tag": "markdown", "text": "ok"}]}
+        ways = {
+            "text": lambda b, root, **k: b.send("6001", "ok", root, **k),
+            "plain text": lambda b, root, **k: b.send("6001", "**ok**", root, plain=True, **k),
+            "mention": lambda b, root, **k: b.send("6001", "@Example ok", root, [{"id": "7001", "name": "Example"}], **k),
+            "Markdown": lambda b, root, **k: b.send("6001", "**ok**", root, **k),
+            "post": lambda b, root, **k: b.send_post("6001", post, root, **k),
+            "picture": lambda b, root, **k: b.send_image("6001", {"kind": "image"}, root, **k),
+            "file": lambda b, root, **k: b.send_media(
+                "6001", {"kind": "file", "key": "file_1", "name": "a.txt", "size": 2, "mime": "text/plain"}, root, **k),
+        }
+
+        def fields(request):
+            text = request.content.richText
+            return (request.type, request.chatId, request.rootId, request.parentId, request.isNotified, request.version,
+                    request.HasField("isReplyInThread"), request.isReplyInThread, text.innerText,
+                    [(text.elements.dictionary[i].tag, text.elements.dictionary[i].property) for i in text.elementIds])
+
+        for (way, send), topic, root, remembered in itertools.product(
+                ways.items(), (True, False), ("9001", None), ("the wrong mode", "nothing")):
+            with self.subTest(way, topic=topic, root=root, remembered=remembered):
+                backend, sent = RealBackend(ROOT, self.home.name, "test"), []
+                client = backend._client = self.larkx.LarkClient.__new__(self.larkx.LarkClient)
+                client._thread_chats = {"6001": not topic} if remembered == "the wrong mode" else {}
+                client.api = mock.Mock(side_effect=TimeoutError("offline"))
+                client._gateway_post = lambda packet: sent.append(packet) or self.P.Packet(
+                    payload=done.SerializeToString()).SerializeToString()
+                backend._upload_image = lambda item: "img_1"
+                self.assertEqual(send(backend, root, thread_chat=topic), "9004")
+                client.api.assert_not_called()
+                self.assertEqual(len(sent), 1)
+                request = self.full_lark.messages.PutMessageRequest.FromString(sent[0].payload)
+                self.assertEqual((request.rootId, request.parentId), (root or "", root or ""))
+                self.assertEqual(request.HasField("isReplyInThread"), bool(root) and not topic)
+                self.assertEqual(request.HasField("isThreadGroupTopic"), not root and topic)
+                if way == "text" and root:
+                    usual = builders.build_send_message_packet("ok", "6001", "1", root_id=root, thread_chat=topic)
+                    self.assertEqual(fields(self.P.PutMessageRequest.FromString(sent[0].payload)),
+                                     fields(self.P.PutMessageRequest.FromString(usual.payload)))
+
     def test_reply_in_thread_false_with_markdown_and_plain_fallback_omits_thread_flag(self):
         from larkx_persona.real import RealBackend
         from larkx.proto import lark_all_pb2 as L
@@ -3080,6 +3391,106 @@ class RealTest(unittest.TestCase):
         self.assertEqual(client.acks, ["outer"])
         self.assertEqual(client.calls, [("improto.PullPacketsBySidsRequest", {"sids": ["2", "3", "1"]})])
         self.assertEqual([m["id"] for m in delivered], ["m-sid-2", "m-sid-3", "m-sid-1"])
+
+    def ws_reactions(self, backend, raw, client=None):
+        """The reactions one frame hands on, and the messages it hands on."""
+        reactions, messages = [], []
+
+        async def received(message):
+            messages.append(message)
+
+        async def reacted(event):
+            reactions.append(event)
+
+        asyncio.run(backend._handle_ws_raw(
+            raw, object(), client or _WsClient({}), received, self.P, self.full_lark, reacted))
+        return reactions, messages
+
+    def reaction_push(self):
+        """Two people have VRHeadset on m1, the owner has Typing on m1, and another user/bot has OK and Typing on m2."""
+        push = self.full_lark.reactions.PushReactions()
+        for mid, key, users in (("m1", "VRHeadset", {"7002": 1793000001, "7001": 1793000005}),
+                                ("m2", "OK", {"7002": 1793000002}), ("m1", "Typing", {"7001": 1793000003}),
+                                ("m2", "Typing", {"7002": 1793000004})):
+            item = push.messageReactions.add(messageId=mid)
+            reaction = item.reactions.add(type=key, count=len(users))
+            for user, at in users.items():
+                reaction.userIds.append(user)
+                reaction.nanoUpdateTimes[user] = at * 10 ** 9
+        return push
+
+    def reaction_status(self, user, cancelled=False, key="VRHeadset"):
+        push = self.full_lark.reactions.PushReactionStatus()
+        push.userReactionStatus.add(userId=user, messageId="m1", reactionType=key, isCancelled=cancelled,
+                                    nanoUpdateTime=1793000005 * 10 ** 9)
+        return push
+
+    def test_ws_reaction_pushes_hand_on_only_the_users_own(self):
+        mine = [{"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"}]
+        mine_push = mine + [{"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"}]
+        mine_typing = [{"message": "m1", "key": "Typing", "at": 1793000005.0, "user": "7001"}]
+        backend = self.ws_backend()
+        for cmd, push, expected in ((27, self.reaction_push(), mine_push), (137, self.reaction_status("7001"), mine),
+                                    (137, self.reaction_status("7001", key="Typing"), mine_typing),
+                                    (137, self.reaction_status("7002"), []),
+                                    (137, self.reaction_status("7002", key="Typing"), []),
+                                    (137, self.reaction_status("7001", cancelled=True), [])):
+            with self.subTest(cmd=cmd, expected=len(expected)):
+                client = _WsClient({})
+                raw = self.ws_frame(self.ws_packet(cmd, push.SerializeToString(), sid="s1"))
+                self.assertEqual(self.ws_reactions(backend, raw, client), (expected, []))
+                self.assertEqual(client.acks, ["s1"])
+
+    def test_ws_reaction_pushes_are_skipped_undecoded_without_a_listener(self):
+        backend = self.ws_backend()
+        with mock.patch.object(backend, "_handle_push_reactions") as decode:
+            raw = self.ws_frame(self.ws_packet(27, self.reaction_push().SerializeToString()))
+            self.assertEqual(self.ws_handle(backend, raw, _WsClient({})), [])
+        decode.assert_not_called()
+
+    def test_ws_reactions_compacted_into_cmd6000_are_handed_on(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.improto.PullPacketsBySidsResponse()
+        for sid, cmd, payload in (("1", 27, self.reaction_push()), ("2", 137, self.reaction_status("7002"))):
+            response.packets[sid].sid, response.packets[sid].cmd = sid, cmd
+            response.packets[sid].payload = payload.SerializeToString()
+        inner = self.full_lark.improto.Packet(sid="1")
+        inner.compactedSids.append(2)
+        raw = self.ws_frame(self.ws_packet(6000, inner.SerializeToString(), sid="outer"))
+        client = _WsClient({"improto.PullPacketsBySidsRequest": protobuf_to_dict(response)})
+        reactions, messages = self.ws_reactions(self.ws_backend(), raw, client)
+        self.assertEqual(reactions, [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
+        self.assertEqual(messages, [])
+
+    def test_pulled_reactions_carry_the_users_own_time(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.reactions.PullReactionsResponse()
+        response.messageReactions.extend(self.reaction_push().messageReactions)
+        backend = self.ws_backend()
+        backend._client = _WsClient({"reactions.PullReactionsRequest": protobuf_to_dict(response)})
+        self.assertEqual(backend.own_reaction_times(["m1", "m2"]), [
+            {"message": "m1", "key": "VRHeadset", "at": 1793000005.0, "user": "7001"},
+            {"message": "m1", "key": "Typing", "at": 1793000003.0, "user": "7001"},
+        ])
+        self.assertEqual(backend._client.calls,
+                         [("reactions.PullReactionsRequest", {"messageIds": ["m1", "m2"], "fetchUsers": True})])
+        self.assertEqual(backend.own_reaction_times([]), [])
+
+    def test_a_message_is_read_by_id_without_knowing_its_chat(self):
+        from protobuf_to_dict import protobuf_to_dict
+        response = self.full_lark.messages.PullMessagesByIdsResponse()
+        m = response.messages["101"]
+        m.id, m.fromId, m.chatId, m.type, m.chatType, m.position = "101", "7002", "6001", 4, 1, 10
+        m.createTime, m.content = 1793000001, self.text("hello")
+        backend = self.ws_backend()
+        backend._client = _WsClient({"messages.PullMessagesByIdsRequest": protobuf_to_dict(response)})
+        got = backend.message_by_id("101")
+        self.assertEqual((got["id"], got["chat"], got["chat_kind"], got["text"]), ("101", "6001", "dm", "hello"))
+        self.assertIsNone(backend.message_by_id("102"))
+        self.assertIsNone(backend.message_by_id("0"))
 
     def test_ws_cmd134_batch_copy_wire_format_and_position_sort(self):
         from protobuf_to_dict import protobuf_to_dict

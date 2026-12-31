@@ -5,44 +5,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
-
-// DriveMode is DriveTuiMode for session id in pane. After a failure that pressed a key the session shows the mode last
-// seen there, not the one from before, and SeeMode corrects it from then on.
-func (n TerminalEdits) DriveMode(ctx context.Context, d PaneDriver, id, pane, target string) (bool, error) {
-	changed, shown, err := DriveTuiMode(ctx, d, id, pane, target)
-	if changed {
-		left := leftMode{}
-		if err != nil {
-			left = leftMode{id: id, shown: shown}
-			n.port.NoteModes(id, shown, "")
-		}
-		n.picks.setLeftMode(pane, left)
-	}
-	return changed, err
-}
-
-// SeeMode takes a screen of pane read for something else. When a change of mode failed there, the first other mode it
-// shows is the one the terminal was left in, and the session's.
-func (n TerminalEdits) SeeMode(pane, text string) {
-	left, mode := n.picks.leftMode(pane), TuiMode(text)
-	if left.id == "" || mode == "" || mode == left.shown {
-		return
-	}
-	unlock, ok := n.port.TryModesInput(left.id)
-	if !ok {
-		return // a change is under way, and says itself what it left
-	}
-	defer unlock()
-	if a, live := n.port.Agent(left.id); !live || a.PaneID != pane || n.picks.leftMode(pane) != left {
-		return // another session is in the pane, or a change just ended
-	}
-	n.picks.setLeftMode(pane, leftMode{})
-	n.port.NoteModes(left.id, mode, "")
-	n.port.NotifySoon()
-}
 
 func (n TerminalEdits) DropPermission(id, mode string) bool {
 	pick := n.picks.Permission(id)
@@ -147,7 +113,7 @@ func (n TerminalEdits) ProjectPermission(s *proto.Session) {
 		if s.PaneID == pick.pane && s.Status != proto.StatusOffline && n.sameTerminalProcess(id, pick.pid, pick.start) {
 			return
 		}
-	} else if s.Status == proto.StatusBlocked && time.Since(pick.at) <= claude.ModeRestartMaxAge {
+	} else if s.Status == proto.StatusBlocked && time.Since(pick.at) <= switchflow.RestartMaxAge {
 		return
 	}
 	unlock, ok := n.port.TryWrite(id)
@@ -158,7 +124,7 @@ func (n TerminalEdits) ProjectPermission(s *proto.Session) {
 		defer unlock()
 		ctx, cancel := context.WithTimeout(context.Background(), n.port.ProbeWait())
 		defer cancel()
-		defer n.port.TakeModesInput(id)()
+		defer n.picks.input.Take(id)()
 		n.applyTerminalPermission(ctx, id)
 	}()
 }
@@ -168,7 +134,7 @@ func (n TerminalEdits) ProjectPermission(s *proto.Session) {
 func (n TerminalEdits) applyTerminalPermission(ctx context.Context, id string) {
 	share := n.picks
 	pick := share.Permission(id)
-	if pick.mode == "" || n.port.Restarting(id) {
+	if pick.mode == "" || n.switches.UnderWay(id) {
 		return
 	}
 	if pick.failed {
@@ -188,7 +154,7 @@ func (n TerminalEdits) applyTerminalPermission(ctx context.Context, id string) {
 		n.port.ReportModeRestart(id, pick.mode, outcome, reason)
 		n.port.NotifySoon()
 	}
-	if time.Since(pick.at) > claude.ModeRestartMaxAge {
+	if time.Since(pick.at) > switchflow.RestartMaxAge {
 		settle(proto.ModeRestartDropped, proto.ModeRestartReasonExpired)
 		return
 	}
@@ -204,7 +170,7 @@ func (n TerminalEdits) applyTerminalPermission(ctx context.Context, id string) {
 		settle(proto.ModeRestartDropped, proto.ModeRestartReasonProcessReplaced)
 		return
 	}
-	guest := n.port.GuestInfo(id).IsGuest()
+	guest := n.port.IsGuest(id)
 	if guest || n.port.IsDispatchReadonly(id) || !n.port.ModelQueuePane(id, a.PaneID, a.Agent) || pick.mode == proto.ModeBypass && n.port.NeedsRestart(id, pick.mode) {
 		settle(proto.ModeRestartFailed, "")
 		return

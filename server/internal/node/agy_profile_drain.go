@@ -104,7 +104,8 @@ func (n *Node) drainAgyProfile(id string) error {
 			return ctx.Err()
 		}
 	}
-	n.agyRuns().stopProfile(id)
+	n.modelAdapterTable()
+	n.adapters.agy.StopProfile(id)
 	if n.runtimes == nil {
 		return nil
 	}

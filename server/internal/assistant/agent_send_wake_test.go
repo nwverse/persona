@@ -11,7 +11,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -44,7 +47,7 @@ func TestAgentSendReplyBatchWaitsForEveryTarget(t *testing.T) {
 		}
 	}
 	g := expectAgentSendWake(t, s, "conv1", todo.ID, "Auditor (box/agent-a): replied", "Builder (box/agent-b): replied", "Checker (box/agent-c): replied")
-	if !g.immediate() {
+	if !relay.SignalClass(g).AtOnce() {
 		t.Fatalf("reply wake did not bypass routine batching: %+v", g)
 	}
 	s.applyReplyWakes(nil, s.tasks.replyWaits.Observe("box", rows[2], sentAt.Add(time.Minute), s.logf))
@@ -66,7 +69,7 @@ func TestAgentSendReplyBurstRetractsWakeWhileSenderIsBusy(t *testing.T) {
 	s.applyReplyWakes(nil, s.tasks.replyWaits.Observe("box", first, sentAt.Add(time.Second), s.logf))
 	old := expectAgentSendWake(t, s, "conv1", "", "Auditor")
 	s.sendDigest(ctx)
-	if got := s.queuedFor("conv1"); got != 0 {
+	if got := s.relays.QueueCount("conv1"); got != 0 {
 		t.Fatalf("the incomplete burst left %d relays behind the sender's active turn", got)
 	}
 	expectAgentSendWake(t, s, "conv1", "", "Auditor")
@@ -75,7 +78,7 @@ func TestAgentSendReplyBurstRetractsWakeWhileSenderIsBusy(t *testing.T) {
 		t.Fatalf("registering another target left the first wake pending: %+v", wakes)
 	}
 	s.signal(old)
-	s.restoreDigest([]superviseSignal{old}, time.Time{}, time.Time{})
+	s.restoreDigest([]supervisequeue.Signal{old}, time.Time{}, time.Time{})
 	if wakes := pendingAgentSendWakes(s); len(wakes) != 0 {
 		t.Fatalf("a digest retry restored the superseded wake: %+v", wakes)
 	}
@@ -288,7 +291,7 @@ func TestAgentSendReplyWakeSkipsExitOnlyCommandsAndHandoffs(t *testing.T) {
 	}
 }
 func TestAgentSendReplyDigestCoalescesWithTodoTurn(t *testing.T) {
-	for _, kind := range []string{sigReview, sigIdle} {
+	for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigIdle} {
 		t.Run(kind, func(t *testing.T) {
 			s, f := newQuietService(t)
 			s.stopSuperviseTimers()
@@ -300,20 +303,20 @@ func TestAgentSendReplyDigestCoalescesWithTodoTurn(t *testing.T) {
 			if err := s.superviseTodo(ctx, todo.ID, "conv1", nil, 0); err != nil {
 				t.Fatal(err)
 			}
-			if kind == sigReview {
+			if kind == supervisequeue.SigReview {
 				if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-					v.State = reviewPending
+					v.State = todobook.ReviewPending
 					return true
 				}); err != nil {
 					t.Fatal(err)
 				}
 			}
-			s.signal(superviseSignal{Todo: todo.ID, Kind: kind, Key: "turn-end", At: at})
-			s.signal(superviseSignal{Todo: todo.ID, Kind: sigAgentSendReplies, Key: "task-wake", At: at, To: "conv1", Detail: "Same to-do reply"})
-			s.signal(superviseSignal{Kind: sigAgentSendReplies, Key: "standalone-wake", At: at, To: "conv1", Detail: "Standalone reply"})
+			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: kind, Key: "turn-end", At: at})
+			s.signal(supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigAgentSendReplies, Key: "task-wake", At: at, To: "conv1", Detail: "Same to-do reply"})
+			s.signal(supervisequeue.Signal{Kind: supervisequeue.SigAgentSendReplies, Key: "standalone-wake", At: at, To: "conv1", Detail: "Standalone reply"})
 			s.sendDigest(ctx)
 			got := sendsToConversation(f, "conv1")
-			if len(got) != 1 || !strings.Contains(got[0], "signal="+kind) || strings.Count(got[0], "signal="+sigAgentSendReplies) != 1 ||
+			if len(got) != 1 || !strings.Contains(got[0], "signal="+kind) || strings.Count(got[0], "signal="+supervisequeue.SigAgentSendReplies) != 1 ||
 				strings.Contains(got[0], "Same to-do reply") || !strings.Contains(got[0], "Standalone reply") {
 				t.Fatalf("recipient digest = %q, want the turn end and the standalone reply", got)
 			}
@@ -346,7 +349,7 @@ func TestAgentSendReplyWakeFromToolThroughFleetToSendingSideConversation(t *test
 	e.s.toldRecipient("side1", time.Now())
 	e.s.sendDigest(t.Context())
 	got := sendsToConversation(e.f, "side1")
-	if len(got) != 1 || !strings.Contains(got[0], "signal="+sigAgentSendReplies) || !strings.Contains(got[0], "agent_read") {
+	if len(got) != 1 || !strings.Contains(got[0], "signal="+supervisequeue.SigAgentSendReplies) || !strings.Contains(got[0], "agent_read") {
 		t.Fatalf("side conversation received %q, want the reply wake", got)
 	}
 	if got := sendsToConversation(e.f, "conv1"); len(got) != 0 {
@@ -823,8 +826,8 @@ func TestAgentSendReplyPersistenceRetractionDedupAndTriedQueueRecheck(t *testing
 		if durable := storedSupervisePending(t, s); len(durable) != 0 {
 			t.Fatalf("restored wake stayed in durable pending after all targets were read: %+v", durable)
 		}
-		orig.agentSendTracked = false
-		s.restoreDigest([]superviseSignal{orig}, time.Time{}, time.Time{})
+		orig.AgentSendTracked = false
+		s.restoreDigest([]supervisequeue.Signal{orig}, time.Time{}, time.Time{})
 		if wakes := pendingAgentSendWakes(s); len(wakes) != 0 {
 			t.Fatalf("restoreDigest resurrected retracted restored wake: %+v", wakes)
 		}
@@ -914,7 +917,7 @@ func TestAgentSendReplyPersistenceRetractionDedupAndTriedQueueRecheck(t *testing
 		f.mu.Unlock()
 		s.sendDigest(ctx)
 		stopRelayTimer(s, "conv1")
-		if q := s.queuedFor("conv1"); q != 1 {
+		if q := s.relays.QueueCount("conv1"); q != 1 {
 			t.Fatalf("expected 1 unconfirmed queued wake, got %d", q)
 		}
 		beforeRetries := len(sendsToConversation(f, "conv1"))
@@ -929,7 +932,7 @@ func TestAgentSendReplyPersistenceRetractionDedupAndTriedQueueRecheck(t *testing
 		advanceRelayLook(t, s, "conv1", 2)
 		drainRelayTest(t, s, conv1)
 		stopRelayTimer(s, "conv1")
-		if q := s.queuedFor("conv1"); q != 0 {
+		if q := s.relays.QueueCount("conv1"); q != 0 {
 			t.Fatalf("tried queued wake was not dropped after agent_read: queued=%d", q)
 		}
 		if after := len(sendsToConversation(f, "conv1")); after != beforeRetries {
@@ -956,13 +959,11 @@ func TestAgentSendReplyPersistenceRetractionDedupAndTriedQueueRecheck(t *testing
 		}
 		// Even if durable SupervisePending still held the exact same wake (e.g. crash before outbox ACK),
 		// its confirmed dedup entry must block a second delivery.
-		g.agentSendTracked = false
-		s.updateSupervisePending(func(pending map[string]superviseSignal) {
-			pending[g.id()] = g
-		})
+		g.AgentSendTracked = false
+		keepPending(s, g)
 		s.supervise.mu.Lock()
-		delete(s.supervise.sent, g.id())
-		s.supervise.pending[g.id()] = g
+		delete(s.supervise.sent, g.ID())
+		s.supervise.pending[g.ID()] = g
 		s.supervise.mu.Unlock()
 		s.sendDigest(ctx)
 		if got := sendsToConversation(f, "conv1"); len(got) != 1 {

@@ -16,8 +16,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -159,7 +162,7 @@ func TestCanWaitIsForDecisionsOnly(t *testing.T) {
 	if _, err := reviewErr(s, todo.ID, withWait); err == nil {
 		t.Fatal("accepted with can_wait")
 	}
-	if v := todoNow(s, todo.ID); v.DoneAt != nil || v.Supervision.State != reviewPending || len(v.Supervision.Reviews) != 0 {
+	if v := todoNow(s, todo.ID); v.DoneAt != nil || v.Supervision.State != todobook.ReviewPending || len(v.Supervision.Reviews) != 0 {
 		t.Fatalf("a refused review changed the task: %+v", v.Supervision)
 	}
 	reviewTask(t, s, todo.ID, accept()) // without can_wait the same review goes through
@@ -318,12 +321,12 @@ func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 }
 
 // ageDecision makes task id's decision by older, as if that time had passed: the sweeps read the clock themselves.
-func ageDecision(s *Service, id string, by time.Duration) {
-	s.tasks.turns.mu.Lock()
-	turn := s.tasks.turns.doc.Turns[id]
-	turn.At, turn.RecoveredEndAt = turn.At.Add(-by), time.Time{}
-	s.tasks.turns.doc.Turns[id] = turn
-	s.tasks.turns.mu.Unlock()
+func ageDecision(t *testing.T, s *Service, id string, by time.Duration) {
+	replaceLedgerWithDoc(t, s, func(doc *turns.TaskTurnsDoc) {
+		turn := doc.Turns[id]
+		turn.At, turn.RecoveredEndAt = turn.At.Add(-by), time.Time{}
+		doc.Turns[id] = turn
+	})
 	age := func(times ...*time.Time) {
 		for _, at := range times {
 			if !at.IsZero() {
@@ -428,14 +431,14 @@ func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 				if rec := answerAsk(s, todo.ID, map[string]string{"option": "直接全量"}); rec.Code != http.StatusOK {
 					rt.Fatalf("hour %d: not answerable: %d %s", h, rec.Code, rec.Body.String())
 				}
-				ageDecision(s, todo.ID, 10*24*time.Hour)
+				ageDecision(t, s, todo.ID, 10*24*time.Hour)
 				s.sweepDecisionDeadlines(time.Now())
 				if _, listed := s.todoAsks(context.Background())[todo.ID]; listed || deadlinePushes(f, todo.ID) != pushes {
 					rt.Fatal("still in Needs you or pushed after the answer")
 				}
 				return
 			}
-			ageDecision(s, todo.ID, time.Hour)
+			ageDecision(t, s, todo.ID, time.Hour)
 		}
 	})
 }
@@ -585,7 +588,7 @@ func TestMainConversationsHeldDecisionIsNotEscalated(t *testing.T) {
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}
-	id := superviseSignal{Todo: todo.ID, Kind: sigEscalated}.id()
+	id := supervisequeue.Signal{Todo: todo.ID, Kind: supervisequeue.SigEscalated}.ID()
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
 	if _, waits := s.supervise.pending[id]; waits || s.supervise.sent[id] != "" {
@@ -674,7 +677,7 @@ func TestHeldMainNoticeWiring(t *testing.T) {
 		}
 	})
 	t.Run("stopped sibling is not active after the session list shows it idle", func(t *testing.T) {
-		s, f, todo := newAsk(t, true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusIdle, reviewPending) })
+		s, f, todo := newAsk(t, true, func(s *Service, f *fakeHub) { sibling(s, f, proto.StatusIdle, todobook.ReviewPending) })
 		res := review(t, s, f, todo)
 		waitFor(t, "held ask", func() bool { return askOf(s, todo.ID) != nil && !askOf(s, todo.ID).AskedAt.IsZero() })
 		flushSuperviseDigest(t, context.Background(), s)

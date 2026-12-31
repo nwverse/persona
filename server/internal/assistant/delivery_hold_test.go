@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -34,13 +36,13 @@ func TestSupervisedDeliveryHoldWaitsForItsSupervisor(t *testing.T) {
 	}{
 		{"supervised, no review", Todo{Delivery: hold(), Supervision: supervised("")}, stages.UnblockSupervisor, false},
 		{"supervised, review before the hold", Todo{Delivery: hold(), Supervision: supervised("",
-			TaskReview{At: at.Add(-time.Hour), Verdict: reviewRework, Note: "补测试"})}, stages.UnblockSupervisor, false},
-		{"the supervisor's needs_user after it", Todo{Delivery: hold(), Supervision: supervised(reviewNeedsUser,
-			TaskReview{At: at.Add(time.Minute), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
-		{"the supervisor's needs_user before it", Todo{Delivery: hold(), Supervision: supervised(reviewNeedsUser,
-			TaskReview{At: at.Add(-time.Minute), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
-		{"parked on a date after it", Todo{Delivery: hold(), Supervision: supervised(reviewParked,
-			TaskReview{At: at.Add(100 * time.Second), Verdict: reviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, stages.UnblockOther, false},
+			TaskReview{At: at.Add(-time.Hour), Verdict: todobook.ReviewRework, Note: "补测试"})}, stages.UnblockSupervisor, false},
+		{"the supervisor's needs_user after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			TaskReview{At: at.Add(time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"the supervisor's needs_user before it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewNeedsUser,
+			TaskReview{At: at.Add(-time.Minute), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})}, stages.UnblockUser, true},
+		{"parked on a date after it", Todo{Delivery: hold(), Supervision: supervised(todobook.ReviewParked,
+			TaskReview{At: at.Add(100 * time.Second), Verdict: todobook.ReviewParked, WaitingOn: parkDate, Reason: "03:30 再看"})}, stages.UnblockOther, false},
 		{"unsupervised", Todo{Delivery: hold()}, stages.UnblockUser, true},
 		{"no supervisor named", Todo{Delivery: hold(), Supervision: &Supervision{}}, stages.UnblockUser, true},
 	}
@@ -96,18 +98,18 @@ func TestDeliveryHoldGoesToItsSupervisorOnce(t *testing.T) {
 	}
 	forgetSignals(t, s)
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("told twice: %v", got)
 	}
 	// The same hold reported again with no review since: still told.
 	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at.Add(time.Minute)})
 	s.superviseWatch(ctx, time.Now().Add(time.Hour))
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("the same hold told again: %v", got)
 	}
 	// A review, then a new owner hold: told anew.
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewRework, Note: "先把切换做完"})
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewRework, Note: "先把切换做完"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -129,8 +131,8 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 	at := time.Now().Add(-2 * deliveryHoldSettle).UTC()
 	s.setTaskDelivery(ctx, todo.ID, stages.TodoDelivery{State: stages.DeliveryPR, Gate: "等用户批授权卡实发验收", Unblock: stages.UnblockUser, At: at})
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool {
-		v.State = reviewNeedsUser
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewNeedsUser, Reason: "批群 A 实发"})
+		v.State = todobook.ReviewNeedsUser
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewNeedsUser, Reason: "批群 A 实发"})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -147,7 +149,7 @@ func TestDeliveryHoldAfterNeedsUserIsTheOwners(t *testing.T) {
 		t.Fatal("the snapshot's task list does not say it waits for the owner")
 	}
 	s.superviseWatch(ctx, time.Now())
-	if got := pendingKinds(s, todo.ID); slices.Contains(got, sigDeliveryHold) {
+	if got := pendingKinds(s, todo.ID); slices.Contains(got, supervisequeue.SigDeliveryHold) {
 		t.Fatalf("an owner's hold went to the supervisor: %v", got)
 	}
 }

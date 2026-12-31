@@ -55,6 +55,52 @@ extension ChatView {
         #endif
     }
 
+    /// Whether Markdown prose inside chat bubbles lifts the 680 pt `MarkdownProse.measure` cap on unfolded iPhone Duo
+    /// landscape so prose fills expanded assistant bubbles with only standard inner padding.
+    var usesUnboundedMarkdownProse: Bool {
+        #if os(iOS)
+        DuoExpandedReadingAreaLayout.usesUnboundedProse(
+            isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+            readingMeasure: readingMeasure
+        )
+        #else
+        false
+        #endif
+    }
+
+    /// True when the chat footer hosts floating status/action pills above the composer (Assistant action bar,
+    /// Plan pill, or regular-width Agent steer bar) and therefore requires a solid page backdrop behind the footer
+    /// so scrolled transcript bubbles and task cards never bleed through behind the pills.
+    nonisolated static func usesFooterStatusBackdrop(
+        isAssistant: Bool,
+        hasFooterPlan: Bool,
+        isRegularWidth: Bool,
+        isWorking: Bool,
+        steersQueue: Bool
+    ) -> Bool {
+        isAssistant || hasFooterPlan || (isRegularWidth && isWorking && steersQueue)
+    }
+
+    var hasFooterStatusBackdrop: Bool {
+        #if os(iOS)
+        Self.usesFooterStatusBackdrop(
+            isAssistant: style == .assistant,
+            hasFooterPlan: footerPlan != nil,
+            isRegularWidth: horizontalSizeClass == .regular,
+            isWorking: status.isActive,
+            steersQueue: session?.steersQueue == true
+        )
+        #else
+        Self.usesFooterStatusBackdrop(
+            isAssistant: style == .assistant,
+            hasFooterPlan: footerPlan != nil,
+            isRegularWidth: false,
+            isWorking: status.isActive,
+            steersQueue: session?.steersQueue == true
+        )
+        #endif
+    }
+
     @inline(never) func applyChatSurface(_ base: AnyView) -> AnyView {
         // The header's overlay and the side-bars top under it start a segment of their own (#9709): the chain had grown
         // two longer at its end, where each slot holds all before it.
@@ -596,6 +642,16 @@ extension ChatView {
         #endif
     }
 
+    /// A root Agent chat with its regular-width sidebar collapsed hosts a standalone circular Show Sidebar button
+    /// beside `ConversationCapsuleTopBar` so it matches `AssistantTopBar` with zero duplicate toolbar items.
+    var showsStandaloneSidebarButton: Bool {
+        #if os(iOS)
+        backShowsList && split?.drawer != true
+        #else
+        false
+        #endif
+    }
+
     /// The header's leading button: back to the chat from files / Git; on the chat ‹, or a hosting page's ✕ / ‹.
     /// A root picked in the list, with the list closed (#8603): the sidebar's button, as on the main conversation, not a ‹
     /// that opened the sidebar. Only a page pushed from inside another has ‹.
@@ -653,6 +709,13 @@ struct ChatWorkflowBarSlot: View {
     }
 }
 
+
+/// Whether the chat's composer has the keyboard (`ChatView.composerTyping`). Set when the field's focus changes, read only
+/// by the views that change with it, so focusing the field does not evaluate the whole chat page again.
+@Observable
+final class ComposerTypingFocus {
+    var typing = false
+}
 
 /// How far the Agents header is folded (0 = open, maxCollapse = just the slim bar). Written on every scroll frame
 /// (`fold(to:animation:)`), read only by `ChromeHeader`, so following the finger redraws the header and nothing else.

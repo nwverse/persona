@@ -12,12 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -39,7 +40,7 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 	if p == nil || p.Full == nil {
 		return out, fmt.Errorf("claimed module %s is not installed", contract.ID)
 	}
-	out.Problem = p.Problem
+	out.Problem, out.Development = p.Problem, moduleslot.DevelopmentPackage(contract, p.Record)
 	out.Official = h.installedOfficialPackage(ctx, p.Record)
 	out.Signed = out.Official
 	out.Remote = p.Record.Remote != nil
@@ -54,7 +55,8 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 		return out, fmt.Errorf("active storage space not found: %w", err)
 	}
 	identity := claimedProviderIdentity(h.opts.ManagerID, p)
-	target, err := spaces.ReadMigrationTarget(ctx, p.Record.ID, p.Record.StorageKey(), string(contract.ID),
+	// The installation row is keyed by its storage key, even when its public ID differs.
+	target, err := spaces.ReadMigrationTarget(ctx, p.Record.StorageKey(), p.Record.StorageKey(), string(contract.ID),
 		string(identity.DeviceInstallationID), p.Record.InstalledAt)
 	if err != nil {
 		return out, err
@@ -64,30 +66,9 @@ func (h *Manager) InspectClaimedMigrationTarget(ctx context.Context, contract mo
 	}
 	target.PackageVersion = p.Record.Version
 	out.Target = target
-	out.GrantsComplete = p.Record.GrantedDigest != "" && p.Record.GrantedDigest == extension.Digest(p.Full) &&
-		p.Record.Source == extension.SourceInstalled && p.Full.Runtime.SpeaksRPC()
-	for _, collection := range contract.RequiredRecords {
-		if !p.Record.Granted.Storage.AllowsRecord(extension.RecordCollection(collection)) {
-			out.GrantsComplete = false
-		}
-	}
-	out.ContributionsComplete = true
-	for _, required := range contract.RequiredContributions {
-		point, id, _ := cutMigrationContribution(required)
-		if !slices.Contains(p.Full.Items(point), id) {
-			out.ContributionsComplete = false
-		}
-	}
+	out.GrantsComplete = moduleslot.GrantsComplete(p, contract)
+	out.ContributionsComplete = moduleslot.ContributionsComplete(p.Full, contract)
 	return out, nil
-}
-
-func cutMigrationContribution(value string) (point, id string, found bool) {
-	for i := 0; i < len(value); i++ {
-		if value[i] == '/' {
-			return value[:i], value[i+1:], true
-		}
-	}
-	return value, "", false
 }
 
 // OfflineMigrationProcess is a dedicated stdio RPC process with no hub token, secrets, grants, network callbacks or
@@ -163,16 +144,14 @@ func startOfflineMigrationProcess(ctx context.Context, command, dir, extensionID
 	initCtx, initCancel := context.WithTimeout(ctx, 30*time.Second)
 	defer initCancel()
 	params := map[string]any{
-		"protocol":  extension.Protocol,
-		"hub":       map[string]any{},
-		"extension": map[string]any{"id": extensionID, "version": version},
-		"granted":   map[string]any{},
-		"migration_context": map[string]any{
-			"token": token, "installation": installationID,
-		},
+		"protocol":          extension.Protocol,
+		"hub":               map[string]any{},
+		"extension":         map[string]any{"id": extensionID, "version": version},
+		"granted":           map[string]any{},
+		"migration_context": map[string]any{"token": token, "installation": installationID},
 	}
 	var result any
-	if err := peer.Call(initCtx, "initialize", params, &result); err != nil {
+	if err := peer.Call(initCtx, extwire.MethodInitialize, params, &result); err != nil {
 		process.Close()
 		return nil, fmt.Errorf("initialize offline converter: %w", err)
 	}
@@ -206,7 +185,7 @@ func (p *OfflineMigrationProcess) ConvertMigrationPage(ctx context.Context, doma
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	if err := p.peer.Call(callCtx, "health_migration.convert", params, &response); err != nil {
+	if err := p.peer.Call(callCtx, extwire.MethodHealthMigrationConvert, params, &response); err != nil {
 		return nil, err
 	}
 	if response.Version != migrationPageFormat {

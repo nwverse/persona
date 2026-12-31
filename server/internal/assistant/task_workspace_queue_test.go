@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -223,7 +224,7 @@ func TestTaskWorkspaceSerialQueueAfterImplicitOptInAndRequestGraph(t *testing.T)
 		}
 		s.maybeEmitTodoReady(ctx, beforeB)
 		s.supervise.mu.Lock()
-		_, readyPending := s.supervise.pending[taskBID+"|"+sigTodoReady]
+		_, readyPending := s.supervise.pending[taskBID+"|"+supervisequeue.SigTodoReady]
 		s.supervise.mu.Unlock()
 		if readyPending {
 			t.Fatal("auto-started workspace-queued task must not also emit a duplicate todo_ready supervision signal")
@@ -420,7 +421,7 @@ func TestTaskWorkspaceSerialQueueRestartDurabilityAndIdempotency(t *testing.T) {
 			restarted.todos.todos[id] = &cp
 			if cp.DoneAt == nil {
 				for _, a := range cp.Agents {
-					if a.active() {
+					if a.Active() {
 						restarted.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = cp.ID
 					}
 				}

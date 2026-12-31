@@ -4,13 +4,18 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 )
 
@@ -19,7 +24,6 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	s, f, task := newPRConflictTask(t, st)
 	ctx := context.Background()
 	now := time.Now()
-
 	// Observe open first, then transition to merged.
 	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "head-a", Checks: "success"}}
 	s.deploy.forge = forge
@@ -36,17 +40,17 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	if got.DoneAt != nil {
 		t.Fatal("merged PR blindly auto-closed the open task")
 	}
-	if got.Supervision.State != beforeState || got.Supervision.State == reviewPending {
+	if got.Supervision.State != beforeState || got.Supervision.State == todobook.ReviewPending {
 		t.Fatalf("pr_merged mutated unparked supervision state %q -> %q", beforeState, got.Supervision.State)
 	}
 	if pendingReviewSignal(s, task.ID) {
-		t.Fatal("unparked PR merge emitted sigReview instead of sigPRMerged")
+		t.Fatal("unparked PR merge emitted supervisequeue.SigReview instead of sigPRMerged")
 	}
 	g, ok := pendingPRMerged(s, task.ID, task.PRURL)
 	if !ok {
 		t.Fatal("unparked PR transition to merged did not queue sigPRMerged")
 	}
-	if !g.immediate() {
+	if !relay.SignalClass(g).AtOnce() {
 		t.Fatalf("sigPRMerged should be urgent and batch-immediate: %+v", g)
 	}
 
@@ -55,13 +59,13 @@ func TestPRMergedWakeUnparkedOpenTaskTransition(t *testing.T) {
 	if len(notices) != 1 {
 		t.Fatalf("got %d notices, want 1: %q", len(notices), notices)
 	}
-	for _, want := range []string{"signal=" + sigPRMerged, task.PRURL, "done_when", "task_review(accepted)"} {
+	for _, want := range []string{"signal=" + supervisequeue.SigPRMerged, task.PRURL, "done_when", "task_review(accepted)"} {
 		if !strings.Contains(notices[0], want) {
 			t.Errorf("delivered pr_merged notice missing %q:\n%s", want, notices[0])
 		}
 	}
 
-	key := wakeDeliveryKey(superviseSignal{Todo: task.ID, Kind: sigPRMerged, Key: prMergeSignalKey(task.PRURL)})
+	key := wakeDeliveryKey(supervisequeue.Signal{Todo: task.ID, Kind: supervisequeue.SigPRMerged, Key: prMergeSignalKey(task.PRURL)})
 	requireTodoDeliveryState(t, s, key, todoruntime.Acked())
 }
 
@@ -76,7 +80,7 @@ func TestPRMergedWakeUnparkedStageMergeAndNeedsUser(t *testing.T) {
 				s.setTaskStage(ctx, task.ID, "merge", task.PRURL)
 			case "needs_user":
 				if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-					v.State = reviewNeedsUser
+					v.State = todobook.ReviewNeedsUser
 					return true
 				}); err != nil {
 					t.Fatal(err)
@@ -97,7 +101,7 @@ func TestPRMergedWakeUnparkedStageMergeAndNeedsUser(t *testing.T) {
 				t.Fatalf("%s: did not queue sigPRMerged", mode)
 			}
 			sendPendingPRConflicts(t, s)
-			if notices := f.notices(); len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigPRMerged) {
+			if notices := f.notices(); len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigPRMerged) {
 				t.Fatalf("%s: expected 1 sigPRMerged notice, got %q", mode, notices)
 			}
 		})
@@ -179,9 +183,7 @@ func TestPRMergedWakeReferenceOnlyPRDoesNotWake(t *testing.T) {
 		t.Errorf("reference-role PR was still polled after its role changed")
 	}
 	// An already running poll can finish after the role edit.
-	if err := s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "merged", CheckedAt: now.Add(deployRecheck)}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, task, stages.TodoPRStatus{URL: task.PRURL, State: "merged", CheckedAt: now.Add(deployRecheck)}))
 	if cur := todoNow(s, task.ID); cur.Stage != "review" || cur.PRStatus == nil || cur.PRStatus.State != "open" {
 		t.Errorf("reference-role PR observation changed delivery state: stage=%q, status=%+v", cur.Stage, cur.PRStatus)
 	}
@@ -194,7 +196,7 @@ func TestPRMergedWakeReferenceOnlyPRDoesNotWake(t *testing.T) {
 }
 
 func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
-	t.Run("merge park uses sigReview without duplicate sigPRMerged", func(t *testing.T) {
+	t.Run("merge park uses supervisequeue.SigReview without duplicate sigPRMerged", func(t *testing.T) {
 		s, _, task := newPRConflictTask(t, &memStore{})
 		ctx := context.Background()
 		if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
@@ -207,7 +209,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		forge.status.State = "merged"
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		got := todoNow(s, task.ID)
-		if got.Supervision.State != reviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{sigReview}) {
+		if got.Supervision.State != todobook.ReviewPending || !slices.Equal(pendingKinds(s, task.ID), []string{supervisequeue.SigReview}) {
 			t.Fatalf("merge-parked task state=%q signals=%v, want reviewPending + [review]", got.Supervision.State, pendingKinds(s, task.ID))
 		}
 	})
@@ -224,7 +226,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		forge.status.State = "merged"
 		s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 		got := todoNow(s, task.ID)
-		if got.Supervision.State != reviewParked {
+		if got.Supervision.State != todobook.ReviewParked {
 			t.Fatalf("unrelated park was ended: state=%q", got.Supervision.State)
 		}
 		if _, ok := pendingPRMerged(s, task.ID, task.PRURL); !ok || pendingReviewSignal(s, task.ID) {
@@ -236,7 +238,7 @@ func TestPRMergedWakePreservesParkedTasksAndUnrelatedParks(t *testing.T) {
 		s, _, task := newPRConflictTask(t, &memStore{})
 		ctx, now := context.Background(), time.Now()
 		if _, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-			v.State = reviewUserCheck
+			v.State = todobook.ReviewUserCheck
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -266,7 +268,7 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 	forge.status.State = "merged"
 	s1.sweepPRStatuses(ctx, now.Add(deployRecheck))
 	sendPendingPRConflicts(t, s1)
-	if len(f1.notices()) != 1 || !strings.Contains(f1.notices()[0], "signal="+sigPRMerged) {
+	if len(f1.notices()) != 1 || !strings.Contains(f1.notices()[0], "signal="+supervisequeue.SigPRMerged) {
 		t.Fatalf("initial merge wake failed: %q", f1.notices())
 	}
 
@@ -295,20 +297,30 @@ func TestPRMergedWakeIdempotentAcrossSweepsAndRestart(t *testing.T) {
 		t.Fatalf("restarted service re-emitted duplicate pr_merged wake: %q", f2.notices())
 	}
 
-	// Closing the task allows prunePRMergeWakes to clean up the stored marker.
-	legacy := prMergeWakeMarkerKey(task.ID, prURL)
-	if err := st.PutSetting(ctx, prMergeWakesKey, map[string]prMergeWakeMarker{legacy: {TodoID: task.ID, PRURL: prURL, State: "merged", At: now}}); err != nil {
+	// Closing the task allows the marker owner to clean up the stored marker on a freshly assembled service.
+	legacy := wakemarks.MergeKey(task.ID, prURL, "")
+	markerRaw, err := json.Marshal(map[string]any{"todo_id": task.ID, "pr_url": prURL, "state": "merged", "at": now})
+	if err != nil {
 		t.Fatal(err)
 	}
-	s2.todos.prMergeWakeMu.Lock()
-	s2.todos.prMergeWakesLoaded = false
-	s2.todos.prMergeWakeMu.Unlock()
+	if err := st.PutSetting(ctx, wakemarks.MergeWakesKey, map[string]json.RawMessage{legacy: markerRaw}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s2.editTodo(ctx, task.ID, dbTodoDoneEdit(true)); err != nil {
 		t.Fatal(err)
 	}
-	s2.prunePRMergeWakes(ctx)
-	var markers map[string]prMergeWakeMarker
-	if _, err := st.Setting(ctx, prMergeWakesKey, &markers); err != nil {
+	closed := todoNow(s2, task.ID)
+	if closed.DoneAt == nil {
+		t.Fatalf("task %s was not closed before the restart snapshot", task.ID)
+	}
+	s3, _ := newTodoReadyService(t, st)
+	s3.todos.mu.Lock()
+	s3.todos.loaded = true
+	s3.todos.todos = map[string]*Todo{task.ID: &closed}
+	s3.todos.mu.Unlock()
+	s3.todos.markers.PruneMerged(ctx, s3.todos.closedWakeIDs)
+	var markers map[string]json.RawMessage
+	if _, err := st.Setting(ctx, wakemarks.MergeWakesKey, &markers); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := markers[legacy]; ok {

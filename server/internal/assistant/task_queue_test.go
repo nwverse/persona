@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 	"slices"
@@ -157,7 +158,7 @@ func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
 	}
 	s.sendDigest(context.Background())
 	notices := f.notices()
-	if len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigAdmissionWait) {
+	if len(notices) != 1 || !strings.Contains(notices[0], "signal="+supervisequeue.SigAdmissionWait) {
 		t.Fatalf("one admission_wait notice expected, got %v", notices)
 	}
 	s.sweepAdmissionQueue(context.Background())
@@ -294,8 +295,8 @@ func failedSignalled(s *Service, id string) bool {
 	b := &s.supervise
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, waits := b.pending[id+"|"+sigFailed]
-	_, sent := b.sent[id+"|"+sigFailed]
+	_, waits := b.pending[id+"|"+supervisequeue.SigFailed]
+	_, sent := b.sent[id+"|"+supervisequeue.SigFailed]
 	return waits || sent
 }
 
@@ -1171,7 +1172,7 @@ func TestQueuedStartWithLiveAgentIsSuppressedAndSignalsSupervisor(t *testing.T) 
 	task := admissionPlanTask("box", machineFixed)
 	task.TodoID = todo.ID
 	task.Queue = &TaskQueue{Key: blockerWaitQueueKey, QueuedAt: time.Now().Add(-time.Minute)}
-	if current := todoNow(s, todo.ID); len(current.Agents) != 1 || !current.Agents[0].active() {
+	if current := todoNow(s, todo.ID); len(current.Agents) != 1 || !current.Agents[0].Active() {
 		t.Fatalf("fixture agents = %+v", current.Agents)
 	}
 	if err := s.checkQueuedStartDuplicate(t.Context(), task); err == nil {
@@ -1464,8 +1465,7 @@ func checkLegacyStartOverlap(t *testing.T, st Store, confirmed bool) {
 	p, td := queuedStart(t, old, "busy")
 	busyHealthy(d)
 	reply := holdAdmissionReply(t, old, f)
-	fresh, h, fleet := admissionHubWithStore(t, st)
-	holdDigest(fresh)
+	fresh, h, fleet := quietAdmissionHub(t, st)
 	if confirmed {
 		answerAdmissionStarted(h)
 	}
@@ -1517,10 +1517,15 @@ func TestAdmissionRestartRecoveryWriteFaultPG(t *testing.T) {
 	}
 }
 
-func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *fakeHub, *TaskPlan, Todo) {
-	st := &platformtest.SettlementFaults{DB: managerDB(t)}
+func quietAdmissionHub(t *testing.T, st Store) (*Service, *fakeHub, *resourceDevs) {
 	s, f, d := admissionHubWithStore(t, st)
 	holdDigest(s)
+	return s, f, d
+}
+
+func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *fakeHub, *TaskPlan, Todo) {
+	st := &platformtest.SettlementFaults{DB: managerDB(t)}
+	s, f, d := quietAdmissionHub(t, st)
 	busyOverloaded(d)
 	p, td := queuedStart(t, s, "busy")
 	busyHealthy(d)
@@ -1551,8 +1556,7 @@ func TestAdmissionRecoveryClaimSwapPG(t *testing.T) {
 	st, old, _, p, td := queuedSettlement(t)
 	ctx := t.Context()
 	mustDo(t, old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Queue.Claimed = true; pt.Queue.ReconnectMachine = "busy"; pt.StartOpID = "old" }))
-	s, _, _ := admissionHubWithStore(t, st)
-	holdDigest(s)
+	s, _, _ := quietAdmissionHub(t, st)
 	swapped := false
 	st.BeforeFail = func() {
 		mustDo(t, old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Queue.NextAt = time.Now().UTC().Add(time.Hour); pt.StartOpID = "new" }))
@@ -1577,16 +1581,14 @@ func TestAdmissionLinkedBeforeFailurePG(t *testing.T) {
 		st.BeforeFail = nil
 		mustDo(t, old.linkPlanAgent(ctx, pt, "busy", "existing", false))
 	}
-	fresh, _, _ := admissionHubWithStore(t, st)
-	holdDigest(fresh)
+	fresh, _, _ := quietAdmissionHub(t, st)
 	mustDo(t, fresh.recoverTaskStarts(ctx, fresh.tasks.recoverBefore))
 	checkAdmissionRestart(t, st, p.ID, td.ID, 0)
 }
 
 func checkAdmissionRestart(t *testing.T, st *platformtest.SettlementFaults, plan, id string, receipts int32) {
 	t.Helper()
-	next, h, _ := admissionHubWithStore(t, st)
-	holdDigest(next)
+	next, h, _ := quietAdmissionHub(t, st)
 	ctx := t.Context()
 	mustDo(t, next.recoverTaskStarts(ctx, next.tasks.recoverBefore))
 	x := todoNow(next, id)
@@ -1610,8 +1612,7 @@ func TestAdmissionOverlapPG(t *testing.T) {
 			reply := holdAdmissionReply(t, old, f)
 			unblock := sync.OnceFunc(func() { close(resume) })
 			defer unblock()
-			fresh, h, _ := admissionHubWithStore(t, st)
-			holdDigest(fresh)
+			fresh, h, _ := quietAdmissionHub(t, st)
 			var receipts int32
 			if order == "linkFirst" {
 				st.BeforeFail = func() { st.BeforeFail = nil; stop(); reply(); waitSignal(t, linked, "link commit") }
@@ -1655,8 +1656,7 @@ func TestAdmissionPriorRunLinkPG(t *testing.T) {
 		pt.StartOpID = "new"
 	}))
 	for range 2 {
-		fresh, _, _ := admissionHubWithStore(t, st)
-		holdDigest(fresh)
+		fresh, _, _ := quietAdmissionHub(t, st)
 		mustDo(t, fresh.recoverTaskStarts(ctx, fresh.tasks.recoverBefore))
 		x := todoNow(fresh, td.ID)
 		if x.StartError == "" || len(x.Agents) != 1 || loadedQueue(t, fresh, p.ID) != nil || st.Receipts.Load() != 1 {
@@ -1742,8 +1742,7 @@ func TestAdmissionPendingRecoveryPG(t *testing.T) {
 		if expired {
 			mustDo(t, old.patchPlanTask(t.Context(), p.ID, 0, func(pt *PlanTask) { pt.Queue.NextAt = time.Now().Add(-pt.planStartTimeout() - time.Minute) }))
 		}
-		s, h, d := admissionHubWithStore(t, st)
-		holdDigest(s)
+		s, h, d := quietAdmissionHub(t, st)
 		h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
 			return proto.StartStatus{State: proto.StartStatusPending}, nil
 		})
@@ -1832,8 +1831,7 @@ func TestAuditAdmissionClockRollbackPG(t *testing.T) {
 	if !startfailure.SameQueue(q, loadedQueue(t, old, p.ID)) {
 		t.Fatal("recovery took the live claim")
 	}
-	fresh, h, d := admissionHubWithStore(t, st)
-	holdDigest(fresh)
+	fresh, h, d := quietAdmissionHub(t, st)
 	// A preflight claim on the same manager must survive the very same scan.
 	busyOverloaded(d)
 	live, other := startAdmissionRecoveryTask(t, fresh, *admissionPlanTask("busy", machineFixed))
@@ -1858,13 +1856,15 @@ func TestAuditAdmissionClockRollbackPG(t *testing.T) {
 }
 
 func TestAuditCloseBetweenPendingAndStartedPG(t *testing.T) {
-	for _, action := range []string{"done", "cancel", "reopen"} {
+	for _, action := range []string{"done", "cancel", "reopen", "writable"} {
 		t.Run(action, func(t *testing.T) {
 			st, old, f, p, td := queuedSettlement(t)
 			// The old RPC is released only in cleanup. Recovery must work without it.
+			if action == "writable" {
+				mustDo(t, old.patchPlanTask(t.Context(), p.ID, 0, func(pt *PlanTask) { pt.Readonly = true }))
+			}
 			holdAdmissionReply(t, old, f)
-			fresh, h, d := admissionHubWithStore(t, st)
-			holdDigest(fresh)
+			fresh, h, d := quietAdmissionHub(t, st)
 			h.answerNode(proto.MethodStartStatus, func(string, json.RawMessage) (any, error) {
 				return proto.StartStatus{State: proto.StartStatusPending}, nil
 			})
@@ -1891,11 +1891,13 @@ func TestAuditCloseBetweenPendingAndStartedPG(t *testing.T) {
 					_, err = fresh.editTodo(ctx, td.ID, todoDoneEdit(false))
 					mustDo(t, err)
 				}
-				fresh, h, d = admissionHubWithStore(t, st)
-				holdDigest(fresh)
+				fresh, h, d = quietAdmissionHub(t, st)
 				busyHealthy(d)
 			}
 			answerAdmissionStarted(h)
+			if action == "writable" {
+				d.setSessions("busy", []proto.Session{{SessionID: "existing", Status: proto.StatusWorking, Agent: "claude", PermissionMode: "acceptEdits"}})
+			}
 			mustDo(t, fresh.recoverAdmissionQueueClaims(ctx, fresh.tasks.recoverBefore))
 			sweepAndSettle(t, fresh, ctx)
 			reader, _, _ := admissionHubWithStore(t, st)

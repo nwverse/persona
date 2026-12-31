@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -86,12 +86,12 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 }
 
 func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
-	if t.StateRevision != r.StateRevision || !records.SameStoredTime(t.UpdatedAt, r.UpdatedAt) || r.historical != nil && t.historical.link.BriefID != r.historical.link.BriefID {
+	if t.StateRevision != r.StateRevision || !records.SameStoredTime(t.UpdatedAt, r.UpdatedAt) || r.Historical != nil && t.Historical.Link.BriefID != r.Historical.Link.BriefID {
 		return false
 	}
 	full := formatOwnedTodo(copyTodoLocked(t))
 	r.Notes, r.Supervision, r.CancelledReason = full.Notes, full.Supervision, full.CancelledReason
-	if b := t.historical.brief; b != nil {
+	if b := t.Historical.Brief; b != nil {
 		v := b.View()
 		r.Brief = &v
 		r.Todo = withoutRequestEcho(r.Todo, v)
@@ -102,8 +102,8 @@ func fillHistoricalTodo(r *listedTodo, t *Todo) bool {
 func historicalRows(rows []listedTodo) map[string]Todo {
 	out := map[string]Todo{}
 	for _, r := range rows {
-		if r.historical != nil {
-			r.Agents = r.historical.agents
+		if r.Historical != nil {
+			r.Agents = r.Historical.Agents
 			out[r.ID] = r.Todo
 		}
 	}
@@ -111,7 +111,7 @@ func historicalRows(rows []listedTodo) map[string]Todo {
 }
 
 func (piece *listedTodo) needsPiecePrerequisites() bool {
-	return piece.PartOf != "" && !(piece.historical != nil && piece.closedForGood())
+	return piece.PartOf != "" && !(piece.Historical != nil && piece.ClosedForGood())
 }
 
 func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports, lifecycle bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
@@ -129,8 +129,10 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	}
 	hydrateTodoFreshness(ctx, cond(lifecycle, s.store(), nil), list, ids, s.viewBook.Now())
 	var links briefLinks
+	var history map[string]Todo
 	if briefs {
-		links = s.briefLinksWith(historicalRows(list)) // every lineage below is read from these, not from all the links each time
+		history = historicalRows(list)
+		links = s.briefLinksWith(history) // every lineage below is read from these, not from all the links each time
 		var err error
 		links.batch, err = s.tbriefs.Batch(ctx, s, links.Of(), ids)
 		if err != nil {
@@ -140,17 +142,23 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// The request-gated pieces' plans are read in one batch before the row pass, so a list never makes one plan query
 	// per piece. Storeless, each id still reads the in-memory plan; a missing plan maps to nil, as loadPlan's
 	// errPlanNotFound did, and another read error keeps failing the whole list.
-	history := historicalRows(list)
-	plans, err := s.planMapForPieces(ctx, list, history)
-	if err != nil {
-		return nil, err
+	var plans map[string]*TaskPlan
+	var saved taskapp.SavedPrerequisites
+	if slices.ContainsFunc(list, func(r listedTodo) bool { return r.needsPiecePrerequisites() }) {
+		if history == nil {
+			history = historicalRows(list)
+		}
+		var err error
+		if plans, err = s.planMapForPieces(ctx, list, history); err != nil {
+			return nil, err
+		}
+		saved = taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
+			return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
+		})
 	}
-	saved := taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
-		return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
-	})
 	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
-	var reports []*taskResultReport
+	var reports []*assistantwire.TaskResultReport
 	for i := range list {
 		piece := &list[i]
 		if resultReports {
@@ -191,8 +199,8 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		}
 	}
 	if len(reportIDs) != 0 {
-		observeTodoListInput(ctx, reports, func(ctx context.Context) []*taskResultReport {
-			current := make([]*taskResultReport, 0, len(reportIDs))
+		observeTodoListInput(ctx, reports, func(ctx context.Context) []*assistantwire.TaskResultReport {
+			current := make([]*assistantwire.TaskResultReport, 0, len(reportIDs))
 			for _, id := range reportIDs {
 				row, _ := s.todoNow(id)
 				current = append(current, s.taskResultReport(ctx, row))
@@ -201,9 +209,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		})
 	}
 	// Newest first; equal times by id, so unchanged state is the same bytes whatever order the map gave (the ETag).
-	slices.SortFunc(list, func(a, b listedTodo) int {
-		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), strings.Compare(a.ID, b.ID))
-	})
+	todolist.SortByCreatedDesc(list, func(t *listedTodo) (time.Time, string) { return t.CreatedAt, t.ID })
 	return list, nil
 }
 
@@ -273,6 +279,7 @@ type todoListSnapshot struct {
 	rows       []listedTodo
 	projection todoProjection
 	settings   Settings
+	directions map[string]string
 }
 
 func (s *Service) todoListSettings(ctx context.Context) Settings {
@@ -287,30 +294,30 @@ func (s *Service) todoListSettings(ctx context.Context) Settings {
 // readTodoList collects and projects every to-do with one settings snapshot. Keep those settings with the rows for
 // the board and revision. What each row is filed under is held against what the apps were told (todoViewsSeen).
 func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
-	gen, writes := s.viewBook.Gen(), s.revision.Writes()
-	sctx, read := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseSettings)
-	cfg := s.todoListSettings(sctx)
-	read(-1)
-	cctx, collected := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseCollect)
-	list, err := s.collectTodoRows(cctx, briefs, nil, cfg.Zone.Location())
-	collected(len(list))
+	gen, writes, moves := s.viewBook.Gen(), s.revision.Writes(), s.viewBook.Moves()
+	cfg := todolist.RunPhase(ctx, telemetry.ListTodos, telemetry.PhaseSettings, s.todoListSettings)
+	list, err := todolist.RunPhaseRows(ctx, telemetry.ListTodos, telemetry.PhaseCollect, func(ctx context.Context) ([]listedTodo, error) {
+		return s.collectTodoRows(ctx, briefs, nil, cfg.Zone.Location())
+	})
 	if err != nil {
 		return todoListSnapshot{}, err
 	}
 	pctx, projected := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseProject)
-	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(pctx, cfg)) // keep todoViewsSeen fingerprints equal to the Core list
+	directions := s.todoDirectionLabels(pctx, cfg)
+	observeTodoListInput(ctx, directions, func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, cfg) })
+	s.populateTodoEffectiveDirections(list, directions) // keep todoViewsSeen fingerprints equal to the Core list
 	p := s.viewedWithSettings(pctx, list, s.viewBook.Now(), cfg)
 	projected(len(list))
 	if p.err != nil {
 		return todoListSnapshot{}, p.err
 	}
-	if s.todoViewsSeen(gen, writes, p, nil) {
+	if s.todoViewsSeen(gen, writes, p, nil, moves) {
 		s.viewBook.Differ(s)
 	}
 	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
-		s.todosCounted(gen, writes, p, list)
+		s.todosCountedWith(gen, writes, p.counts(), p, list, s.viewBook.Now())
 	}
-	return todoListSnapshot{rows: list, projection: p, settings: cfg}, nil
+	return todoListSnapshot{rows: list, projection: p, settings: cfg, directions: directions}, nil
 }
 
 // todoItem is GET /api/v1/todos/{id}'s answer: the to-do's row, and beside it the paper's rounds, results and recap
@@ -386,32 +393,21 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 // todoDetailNeighborhood looks up the target's subtree and parent. Sibling metadata participates only in
 // legacy umbrella direction inheritance. The siblings' execution facts and sessions are never projected.
 func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string]bool, []listedTodo) {
-	b := &s.todos
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	t := b.todos[id]
-	if t == nil {
+	ids, rows := s.todos.detailNeighborhood(id, directions)
+	if ids == nil {
 		return nil, nil
 	}
-	ids := projection.StepSubtree(map[string]bool{id: true}, b.childrenByTodo)
-	if t.PartOf != "" && b.todos[t.PartOf] != nil {
-		ids[t.PartOf] = true
-	}
-	if !directions {
-		return ids, nil
-	}
-	hierarchy := make([]listedTodo, 0, len(ids))
-	for member := range ids {
-		hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[member])})
-	}
-	if !t.directionStored && t.DirectionID == "" {
-		for sibling := range b.childrenByTodo[t.PartOf] {
-			if !ids[sibling] {
-				hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[sibling])})
-			}
-		}
+	hierarchy := make([]listedTodo, 0, len(rows))
+	for _, row := range rows {
+		hierarchy = append(hierarchy, listedTodo{Todo: row})
 	}
 	return ids, hierarchy
+}
+
+func (b *todoBook) detailNeighborhood(id string, directions bool) (map[string]bool, []Todo) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DetailNeighborhood(b.todos, b.childrenByTodo, id, directions)
 }
 
 func (s *Service) todoViewRoutes() {
@@ -427,9 +423,7 @@ func (s *Service) todoViewRoutes() {
 		if !s.todosReadable(r.Context(), w) {
 			return
 		}
-		s.todos.mu.RLock()
-		_, known := s.todos.todos[id]
-		s.todos.mu.RUnlock()
+		known := s.todos.knownRow(id)
 		if !known {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return
@@ -516,54 +510,40 @@ func (s *Service) OverviewDigestInput(ctx context.Context) (assistantwire.Overvi
 	if err != nil {
 		return assistantwire.OverviewDigestInput{}, err
 	}
-	rows := snap.rows
-	s.decorateTodoCategories(ctx, rows)
-	categoryNames := map[string]string{}
+	s.decorateTodoCategories(ctx, snap.rows)
+	var categoryNames map[string]string
 	if cats, err := s.readTodoCategorySettings(ctx); err == nil {
-		for _, c := range cats.Categories {
-			categoryNames[string(c.ID)] = c.Name
-		}
+		categoryNames = overviewdigest.DigestCategoryNames(cats.Categories)
 	}
 	in := assistantwire.OverviewDigestInput{
-		Now:            s.viewBook.Now().UTC(),
-		CategoryNames:  categoryNames,
-		DirectionNames: s.todoDirectionLabels(ctx, snap.settings),
-		Items:          make([]assistantwire.OverviewDigestItem, 0, len(rows)),
+		Now: s.viewBook.Now().UTC(), CategoryNames: categoryNames,
+		DirectionNames: s.todoDirectionLabels(ctx, snap.settings), Items: make([]assistantwire.OverviewDigestItem, 0, len(snap.rows)),
 	}
-	for i := range rows {
-		t := &rows[i]
+	for i := range snap.rows {
+		t := &snap.rows[i]
 		section, _ := classifyBoardSection(*t)
 		item := assistantwire.OverviewDigestItem{
-			ID:    assistantwire.OverviewDigestID(t.ID),
-			Kind:  overviewdigest.KindForID(t.ID, t.Ask != nil),
-			Title: t.Title,
-			Open:  t.DoneAt == nil, Quiet: t.Quiet,
-			BoardBucket:    string(section),
-			CategoryID:     t.TodoCategoryAssignment.CategoryID,
-			DirectionID:    wireids.ConversationID(t.EffectiveDirectionID),
-			Project:        strings.TrimSpace(t.Project),
-			CreatedAt:      t.CreatedAt,
-			Priority:       t.Priority,
-			DueAt:          overviewdigest.TimeValue(t.DueAt),
-			RemindAt:       overviewdigest.TimeValue(t.RemindAt),
-			PartOf:         strings.TrimSpace(t.PartOf),
-			After:          slices.Clone(t.After),
-			ConversationID: wireids.ConversationID(t.ConversationID),
-			Origin:         t.Origin, MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt),
+			ID: assistantwire.OverviewDigestID(t.ID), Kind: overviewdigest.KindForID(t.ID, t.Ask != nil), Title: t.Title, Open: t.DoneAt == nil, Quiet: t.Quiet,
+			BoardBucket: string(section), CategoryID: t.TodoCategoryAssignment.CategoryID, DirectionID: wireids.ConversationID(t.EffectiveDirectionID), Project: strings.TrimSpace(t.Project),
+			CreatedAt: t.CreatedAt, Priority: t.Priority, DueAt: overviewdigest.TimeValue(t.DueAt), RemindAt: overviewdigest.TimeValue(t.RemindAt),
+			PartOf: strings.TrimSpace(t.PartOf), After: slices.Clone(t.After), ConversationID: wireids.ConversationID(t.ConversationID), Origin: t.Origin,
+			MergedInto: assistantwire.OverviewDigestID(t.MergedInto), ReopenedAt: overviewdigest.TimeValue(t.ReopenedAt), LifecycleState: assistantwire.OverviewLifecycleState(t.LifecycleState), ExpiresAt: t.ExpiresAt, ReviewAt: t.ReviewAt,
 		}
-		item.LifecycleState, item.ExpiresAt, item.ReviewAt = assistantwire.OverviewLifecycleState(t.LifecycleState), t.ExpiresAt, t.ReviewAt
 		if t.Ask != nil {
 			overviewdigest.ApplyAskHydration(&item, t.ID, t.Ask.TodoDecisionAsk)
 			item.SourceCheck = t.Ask.SourceCheck
-		} else if strings.HasPrefix(t.ID, "todo_od_") && s.accept.OutsideWaits(t.ID) {
-			// An outside decision's backing to-do may not carry the hydrated ask in this read; the accept book
-			// is the durable pending truth.
-			item.AskWaiting = true
-			item.WaitingKind = assistantwire.OverviewDigestWaitDecision
-			item.Kind = assistantwire.OverviewDigestKindDecision
-		} else if v := t.Supervision; v != nil && v.State == reviewPending && v.Progress != nil && v.Progress.Kind == "done" {
-			overviewdigest.ApplyStalledAcceptance(&item, v.Progress.At, v.Criteria, in.Now) // interrupted supervisor (#38708)
 		}
+		var supState, criteria, progressAt = "", []db.TodoCriterion(nil), time.Time{}
+		if v := t.Supervision; v != nil {
+			supState, criteria = v.State, v.Criteria
+			if v.Progress != nil {
+				progressAt = v.Progress.At
+			}
+		}
+		dueAutoOnly := t.cachedPlan != nil && slices.ContainsFunc(t.cachedPlan.Tasks, func(pt PlanTask) bool { return pt.TodoID == t.ID && pt.DueSource == dueAuto })
+		overviewdigest.ApplyDigestItemHydration(&item, section, t.StartWaiting, t.WaitingKind, supState, t.hasChildren, dueAutoOnly,
+			t.Ask != nil, strings.HasPrefix(t.ID, "todo_od_") && s.accept.OutsideWaits(t.ID),
+			t.Supervision != nil && t.Supervision.State == todobook.ReviewPending && t.Supervision.Progress != nil && t.Supervision.Progress.Kind == "done", progressAt, criteria, in.Now)
 		in.Items = append(in.Items, item)
 	}
 	in.Tasks = overviewdigest.TasksFrom(s.schedule().TasksView(ctx, nil))

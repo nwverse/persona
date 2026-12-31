@@ -74,22 +74,54 @@ def literal_end(text, match, language):
     raise ValueError('unterminated literal')
 
 
-def scan(text, language, offset=0, *, interpolated=False):
-    """Split code between literals, stopping at the matching delimiter inside an interpolation."""
+def _append_chunk(text, start, end, words, lines, cur_line):
+    if start >= end:
+        return cur_line
+    chunk = text[start:end]
+    if lines is None:
+        toks = TOKEN.findall(chunk)
+        if toks:
+            words.extend(toks)
+        return cur_line
+    if '\n' not in chunk:
+        toks = TOKEN.findall(chunk)
+        if toks:
+            words.extend(toks)
+            lines.extend([cur_line] * len(toks))
+        return cur_line
+    parts = chunk.split('\n')
+    for idx, part in enumerate(parts):
+        if part:
+            toks = TOKEN.findall(part)
+            if toks:
+                words.extend(toks)
+                lines.extend([cur_line + idx] * len(toks))
+    return cur_line + len(parts) - 1
+
+
+def _scan_tokens(text, language, offset=0, *, interpolated=False, line=1, track_lines=True):
+    """Split code between literals, tracking 1-based line numbers for Kotlin tokens."""
     words = []
+    lines = [] if track_lines else None
+    cur_line = line
     pattern = span_pattern(language, interpolated)
     nesting = 1
     while match := pattern.search(text, offset):
-        words.extend(TOKEN.findall(text, offset, match.start()))
+        cur_line = _append_chunk(text, offset, match.start(), words, lines, cur_line)
+        token_start = match.start()
+        token_line = cur_line
         offset = match.end()
-        if match[0].startswith('//'):
+        m0 = match[0]
+        if m0.startswith('//'):
             continue
-        if match[0] == '/*':
+        if m0 == '/*':
             if language in JS_LANGUAGES:
                 end = text.find('*/', offset)
                 if end < 0:
                     raise ValueError('unterminated comment')
                 offset = end + 2
+                if track_lines:
+                    cur_line += text.count('\n', token_start, offset)
                 continue
             depth = 1
             while depth:
@@ -98,39 +130,67 @@ def scan(text, language, offset=0, *, interpolated=False):
                     raise ValueError('unterminated comment')
                 depth += 1 if marker[0] == '/*' else -1
                 offset = marker.end()
+            if track_lines:
+                cur_line += text.count('\n', token_start, offset)
             continue
         if match['quote']:
             offset = literal_end(text, match, language)
-        elif match[0] == '/':
+        elif m0 == '/':
             # A slash after a value is division, even if another slash follows on this line.
             prefixes = JS_REGEX_PREFIX if language in JS_LANGUAGES else REGEX_PREFIX
             regex_pattern = JS_REGEX if language in JS_LANGUAGES else BARE_REGEX
             if (not words or words[-1] in prefixes) and (regex := regex_pattern.match(text, offset)):
                 offset = regex.end()
         elif match.lastgroup == 'regex':
-            delimiter = '/' + match[0][:-1]
+            delimiter = '/' + m0[:-1]
             end = text.find(delimiter, offset)
             if end < 0:
                 raise ValueError('unterminated regex literal')
             offset = end + len(delimiter)
-        elif match[0] in ('(', '{'):
+        elif m0 in ('(', '{'):
             nesting += 1
-        elif match[0] in (')', '}'):
+        elif m0 in (')', '}'):
             nesting -= 1
             if not nesting:
-                return words, offset
-        words.append(text[match.start():offset])
-    words.extend(TOKEN.findall(text, offset))
-    return words, len(text)
+                if track_lines:
+                    cur_line += text.count('\n', token_start, offset)
+                return words, lines, offset, cur_line
+        if track_lines:
+            cur_line += text.count('\n', token_start, offset)
+            lines.append(token_line)
+        words.append(text[token_start:offset])
+    cur_line = _append_chunk(text, offset, len(text), words, lines, cur_line)
+    return words, lines, len(text), cur_line
+
+
+def scan(text, language, offset=0, *, interpolated=False):
+    """Split code between literals, stopping at the matching delimiter inside an interpolation."""
+    words, _, end, _ = _scan_tokens(text, language, offset, interpolated=interpolated, track_lines=False)
+    return words, end
+
+
+def _closing_tokens_strict(words):
+    stack, ends = [], {}
+    pairs = {'(': ')', '[': ']', '{': '}'}
+    closers = frozenset({')', ']', '}'})
+    for i, word in enumerate(words):
+        if word in pairs:
+            stack.append(i)
+        elif word in closers:
+            if not stack or word != pairs[words[stack[-1]]]:
+                raise ValueError('unbalanced delimiters')
+            ends[stack.pop()] = i
+    if stack:
+        raise ValueError('unbalanced delimiters')
+    return ends
 
 
 class Source:
     def __init__(self, text, language):
         self.language = language
-        self.words, _ = scan(text, language)
-        self.ends = closing_tokens(self.words)
-        if 2 * len(self.ends) != sum(map(self.words.count, '()[]{}')):
-            raise ValueError('unbalanced delimiters')
+        # Only Kotlin branch-splitting inspects Source.lines.
+        self.words, self.lines, _, _ = _scan_tokens(text, language, track_lines=(language == 'kt'))
+        self.ends = _closing_tokens_strict(self.words)
 
     def direct(self, start):
         index = start + 1
@@ -267,11 +327,24 @@ def regions(path, source, builders):
             yield start + 1, source.ends[start], word + '.actions'
 
 
+_IDENT_RE = re.compile(r'[\w$]+')
+_IDENTITY_PART_RE = re.compile(r'[\w$]+|\.|::')
+_ORDERED_PRIOR_RE = re.compile(r'(?:nativeActionOrder|ordered|arranged|sorted\w*|pinnedDeviceEntries|order)')
+_DISPLAY_ASSIGN_RE = re.compile(r'(?:actions|menuItems|filters|options|tabs|shortcuts|tools)$', re.I)
+_DIRECT_PASS_COND_RE = re.compile(r'id===ID(?:\|\|id===ID)*')
+_LAYOUT_OR_PLACEMENT_RE = re.compile(r'Layout|Placement|^layout|^placement')
+_PLACEMENT_OR_LAYOUT_CI_RE = re.compile(r'placement|layout', re.I)
+_PREDICATE_VISIBILITY_RE = re.compile(r'placement|visibility|pinned|hidden|messageMore|visible', re.I)
+_EXTRA_CONTROL_RE = re.compile(
+    r'[A-Z]\w*(?:Button|Toggle|Shortcut|MenuItem|Badge|Widget|LiveActivity|Control|Complication)'
+)
+
+
 def identity(value):
     """A stable ID or named target, never a label, icon or callback implementation."""
     if len(value) > 2 and value[1] == '+' and literal(value[:1]):
         return literal(value[:1]) + '*'
-    return literal(value) or (''.join(value) if all(re.fullmatch(r'[\w$]+|\.|::', part) for part in value) else '')
+    return literal(value) or (''.join(value) if all(_IDENTITY_PART_RE.fullmatch(part) for part in value) else '')
 
 
 def jaction(source, start):
@@ -306,7 +379,7 @@ def _is_coordinate_tap(words, fields, target):
             param = body[cut - 2]
         else:
             param = body[cut - 1] if cut else ''
-        if param == '_' or not re.fullmatch(r'[\w$]+', param):
+        if param == '_' or not _IDENT_RE.fullmatch(param):
             return False
         tokens = body[cut + 1:]
         return any(tokens[k] == param and tokens[k + 1:k + 2] == ['.']
@@ -318,11 +391,398 @@ def _is_coordinate_tap(words, fields, target):
                for k in range(len(body) - 2))
 
 
+_KT_CONT_AFTER = frozenset({
+    '?', ':', '.', '::', ',', '=', '+', '-', '*', '/', '%', '&', '|', '!',
+    '==', '!=', '<', '>', 'else', 'if', 'when', 'is', 'in', 'as',
+})
+_KT_CONT_BEFORE = frozenset({'.', '::', '?', ':'})
+_JROW_TITLE_ONLY = frozenset({
+    'title', 'subtitle', 'leadingIcon', 'leading', 'value', 'destructive',
+    'subtitleLines', 'titleAccessory', 'changingValue', 'leadingIconTint',
+    'titleLead', 'subtitleMark', 'titleLines',
+})
+_JROW_CONTENT_ONLY = frozenset({'content', 'onClickLabel'})
+
+
+def _strip_outer_parens_span(source, start, end):
+    """Strip balanced outer parentheses enclosing the entire [start, end) token span."""
+    words = source.words
+    while start + 1 < end and words[start] == '(' and source.ends[start] == end - 1:
+        start += 1
+        end -= 1
+    return start, end
+
+
+def _split_top_elvis(source, start, end):
+    """Return the index of the first top-level Kotlin Elvis `?:` operator in [start, end), or None."""
+    words = source.words
+    pos = start
+    while pos < end:
+        if pos + 1 < end and words[pos:pos + 2] == ['?', ':']:
+            return pos
+        pos = source.ends.get(pos, pos) + 1
+    return None
+
+
+def _find_matching_else(source, then_pos, end):
+    """Find the `else` token paired with the `if` whose then-branch starts at `then_pos`."""
+    words = source.words
+    depth = 0
+    pos = then_pos
+    while pos < end:
+        word = words[pos]
+        if word == 'if':
+            depth += 1
+        elif word == 'else':
+            if depth == 0:
+                return pos
+            depth -= 1
+        pos = source.ends.get(pos, pos) + 1
+    return None
+
+
+def _when_branch_values(source, body, close):
+    """Yield (start, end) spans for branch value expressions in a Kotlin `when { ... }` body.
+
+    Uses top-level `->` anchors, `;` separators, and 1-based token line breaks so both dead and live
+    values separate cleanly from multi-token conditions on the following branch.
+    """
+    words = source.words
+    lines = source.lines
+    arrows = []
+    pos = body + 1
+    while pos < close:
+        if pos + 1 < close and words[pos:pos + 2] == ['-', '>']:
+            arrows.append(pos)
+            pos += 2
+            continue
+        pos = source.ends.get(pos, pos) + 1
+    for idx, arrow in enumerate(arrows):
+        val_start = arrow + 2
+        limit = arrows[idx + 1] if idx + 1 < len(arrows) else close
+        if idx == len(arrows) - 1:
+            val_end = close
+        else:
+            if_limit = limit - 1 if limit > val_start and words[limit - 1] == 'else' else limit
+            pos = val_start
+            open_ifs = 0
+            prev_end_tok = None
+            prev_word = None
+            val_end = None
+            while pos < limit:
+                word = words[pos]
+                if word == ';':
+                    val_end = pos
+                    break
+                if prev_end_tok is not None and open_ifs == 0 and lines[pos] > lines[prev_end_tok]:
+                    if prev_word not in _KT_CONT_AFTER and word not in _KT_CONT_BEFORE:
+                        val_end = pos
+                        break
+                if word == 'if' and pos + 1 < limit and words[pos + 1] == '(':
+                    then_pos = source.ends[pos + 1] + 1
+                    if _find_matching_else(source, then_pos, if_limit) is not None:
+                        open_ifs += 1
+                    prev_end_tok = source.ends[pos + 1]
+                    prev_word = ')'
+                    pos = prev_end_tok + 1
+                    continue
+                if word == 'when':
+                    after_subj = source.after(pos + 1, '(')
+                    if after_subj < limit and words[after_subj] == '{':
+                        end_tok = source.ends[after_subj]
+                        prev_end_tok = end_tok
+                        prev_word = '}'
+                        pos = end_tok + 1
+                        continue
+                if word == 'else' and open_ifs > 0:
+                    open_ifs -= 1
+                end_tok = source.ends.get(pos, pos)
+                prev_end_tok = end_tok
+                prev_word = words[end_tok]
+                pos = end_tok + 1
+            if val_end is None:
+                val_end = limit - 1 if limit > val_start + 1 else limit
+        while val_start < val_end and words[val_start] == ';':
+            val_start += 1
+        while val_end > val_start and words[val_end - 1] == ';':
+            val_end -= 1
+        yield val_start, val_end
+
+
+def _last_kotlin_statement(source, start, end):
+    """Return the (stmt_start, stmt_end) span of the last top-level statement in a Kotlin block."""
+    words = source.words
+    lines = source.lines
+    while start < end and words[start] == ';':
+        start += 1
+    while end > start and words[end - 1] == ';':
+        end -= 1
+    if start >= end:
+        return start, end
+    stmt_start = start
+    pos = start
+    open_ifs = 0
+    prev_end_tok = None
+    prev_word = None
+    while pos < end:
+        word = words[pos]
+        if word == ';':
+            pos += 1
+            while pos < end and words[pos] == ';':
+                pos += 1
+            if pos < end:
+                stmt_start = pos
+            open_ifs = 0
+            prev_end_tok = None
+            prev_word = None
+            continue
+        if prev_end_tok is not None and open_ifs == 0 and lines[pos] > lines[prev_end_tok]:
+            if prev_word not in _KT_CONT_AFTER and word not in _KT_CONT_BEFORE and word != 'else':
+                stmt_start = pos
+        if word == 'if' and pos + 1 < end and words[pos + 1] == '(':
+            then_pos = source.ends[pos + 1] + 1
+            if _find_matching_else(source, then_pos, end) is not None:
+                open_ifs += 1
+            prev_end_tok = source.ends[pos + 1]
+            prev_word = ')'
+            pos = prev_end_tok + 1
+            continue
+        if word == 'when':
+            after_subj = source.after(pos + 1, '(')
+            if after_subj < end and words[after_subj] == '{':
+                end_tok = source.ends[after_subj]
+                prev_end_tok = end_tok
+                prev_word = '}'
+                pos = end_tok + 1
+                continue
+        if word == 'else' and open_ifs > 0:
+            open_ifs -= 1
+        end_tok = source.ends.get(pos, pos)
+        prev_end_tok = end_tok
+        prev_word = words[end_tok]
+        pos = end_tok + 1
+    while stmt_start < end and words[stmt_start] == ';':
+        stmt_start += 1
+    while end > stmt_start and words[end - 1] == ';':
+        end -= 1
+    return stmt_start, end
+
+
+def _callback_branches(source, start, end, *, allow_block=False):
+    """Yield live (kind, start, end) callback branches for a Kotlin click/long-click expression.
+
+    `kind` is `'lambda'` for a click-executed `{ ... }` lambda literal and `'expr'` for a non-lambda
+    expression evaluating to `(() -> Unit)?`. Yields nothing if and only if the expression can never
+    execute anything beyond null, Unit, or empty/all-null branches.
+    """
+    words = source.words
+    while start < end and words[start] == ';':
+        start += 1
+    while end > start and words[end - 1] == ';':
+        end -= 1
+    had_parens = False
+    while start + 1 < end and words[start] == '(' and source.ends[start] == end - 1:
+        had_parens = True
+        start += 1
+        end -= 1
+    if had_parens:
+        allow_block = False
+    if start >= end:
+        return
+    if end == start + 1 and words[start] in ('null', 'Unit'):
+        return
+    if words[start] == 'if' and start + 1 < end and words[start + 1] == '(':
+        then_pos = source.ends[start + 1] + 1
+        else_pos = _find_matching_else(source, then_pos, end)
+        if else_pos is not None:
+            yield from _callback_branches(source, then_pos, else_pos, allow_block=True)
+            yield from _callback_branches(source, else_pos + 1, end, allow_block=True)
+            return
+        yield from _callback_branches(source, then_pos, end, allow_block=True)
+        return
+    if words[start] == 'when':
+        body = source.after(start + 1, '(')
+        if body < end and words[body] == '{' and source.ends[body] == end - 1:
+            for val_start, val_end in _when_branch_values(source, body, source.ends[body]):
+                yield from _callback_branches(source, val_start, val_end, allow_block=True)
+            return
+    elvis = _split_top_elvis(source, start, end)
+    if elvis is not None:
+        yield from _callback_branches(source, start, elvis, allow_block=False)
+        yield from _callback_branches(source, elvis + 2, end, allow_block=False)
+        return
+    if words[start] == '{' and source.ends[start] == end - 1:
+        inner = start + 1
+        inner_end = end - 1
+        while inner < inner_end and words[inner] == ';':
+            inner += 1
+        while inner_end > inner and words[inner_end - 1] == ';':
+            inner_end -= 1
+        if not allow_block or words[inner:inner + 2] == ['-', '>']:
+            if words[inner:inner + 2] == ['-', '>']:
+                inner += 2
+                while inner < inner_end and words[inner] == ';':
+                    inner += 1
+            if inner >= inner_end or all(w in (';', 'Unit', 'null', '(', ')') for w in words[inner:inner_end]):
+                return
+            yield 'lambda', start, end
+            return
+        if inner >= inner_end:
+            return
+        last_start, last_end = _last_kotlin_statement(source, inner, inner_end)
+        yield from _callback_branches(source, last_start, last_end, allow_block=False)
+        return
+    yield 'expr', start, end
+
+
+def _is_pure_atomic_branch(source, kind, start, end, atomic):
+    """Whether a live callback branch can only invoke a single atomic action with no extra work."""
+    words = source.words
+    if kind == 'expr':
+        direct = identity(words[start:end])
+        return bool(direct) and atomic(direct)
+    inner = start + 1
+    inner_end = end - 1
+    while inner < inner_end and words[inner] == ';':
+        inner += 1
+    if words[inner:inner + 2] == ['-', '>']:
+        inner += 2
+        while inner < inner_end and words[inner] == ';':
+            inner += 1
+    while inner_end > inner and words[inner_end - 1] == ';':
+        inner_end -= 1
+    if inner >= inner_end:
+        return False
+    pos = inner
+    if not _IDENT_RE.fullmatch(words[pos]):
+        return False
+    pos += 1
+    while pos + 1 < inner_end and words[pos] == '.' and _IDENT_RE.fullmatch(words[pos + 1]):
+        pos += 2
+    if pos >= inner_end or words[pos] != '(' or source.ends.get(pos) != inner_end - 1:
+        return False
+    if any(w in ('(', '{', '=') for w in words[pos + 1:inner_end - 1]):
+        return False
+    return atomic(''.join(words[inner:pos]))
+
+
+def _has_runnable_callback(source, start, end):
+    """Whether a Kotlin click callback token range can execute something beyond null, Unit or empty blocks."""
+    return any(True for _ in _callback_branches(source, start, end))
+
+
+def _kotlin_arg_span(source, start, name, position):
+    """Return the (first, end) token span for a named or positional Kotlin call argument."""
+    for number, (first, end) in enumerate(source.arguments(start)):
+        if first + 1 < end and source.words[first + 1] == '=':
+            if source.words[first] == name:
+                return first + 2, end
+        elif number == position:
+            return first, end
+    return None
+
+
+def _is_jrow_content_overload(source, start, after_paren, fields):
+    """Distinguish JRow's content overload (Lists.kt:509) from its title overload (Lists.kt:426)."""
+    words = source.words
+    if words[after_paren:after_paren + 1] == ['{'] or (fields.keys() & _JROW_CONTENT_ONLY):
+        return True
+    if fields.keys() & _JROW_TITLE_ONLY:
+        return False
+    pos_args = [
+        words[first:end]
+        for first, end in source.arguments(start)
+        if not (first + 1 < end and words[first + 1] == '=')
+    ]
+    if not pos_args:
+        return 'title' not in fields
+    # Without a trailing lambda or named `content`, the content overload requires all 10 positional
+    # arguments because `content` (pos 9) has no default value in Lists.kt:509.
+    if len(pos_args) != 10:
+        return False
+    is_bool = lambda a: a in (['true'], ['false'])
+    is_null = lambda a: a == ['null']
+    is_str = lambda a: bool(a) and bool(literal(a[:1]))
+    is_call = lambda a: bool(a) and (a[0] in ('{', '::') or (len(a) >= 2 and a[0] == '(' and a[1] == '{'))
+    is_mod = lambda a: bool(a) and a[0] in ('Modifier', 'modifier')
+    is_role = lambda a: bool(a) and a[0] == 'Role'
+    if (
+        is_mod(pos_args[0])
+        or is_null(pos_args[1]) or is_call(pos_args[1])
+        or is_call(pos_args[2]) or is_call(pos_args[3])
+        or is_str(pos_args[4])
+        or is_bool(pos_args[5]) or is_bool(pos_args[6]) or is_bool(pos_args[7])
+        or is_role(pos_args[8])
+        or is_call(pos_args[9])
+    ):
+        return True
+    if (
+        is_str(pos_args[0])
+        or is_mod(pos_args[1])
+        or is_str(pos_args[2])
+        or is_null(pos_args[5]) or is_str(pos_args[5])
+        or is_null(pos_args[6]) or is_call(pos_args[6])
+        or is_null(pos_args[7]) or is_call(pos_args[7])
+        or is_null(pos_args[8]) or is_call(pos_args[8])
+        or is_bool(pos_args[9])
+    ):
+        return False
+    joined = [''.join(arg).lower() for arg in pos_args]
+    content_hints = (
+        ('modifier' in joined[0])
+        + ('role' in joined[8])
+        + ('content' in joined[9] or 'slot' in joined[9])
+    )
+    title_hints = (
+        ('title' in joined[0])
+        + ('modifier' in joined[1])
+        + ('chevron' in joined[9])
+    )
+    return content_hints > title_hints
+
+
+def _jcontrol_actions(source, index, strict=False):
+    """Return one action label per non-atomic runnable gesture on Kotlin JSectionHeader / JRow."""
+    words = source.words
+    atomic = discovery.shell_atomic if strict else discovery.atomic
+    start = index + 1
+    after_paren = source.after(start, '(')
+    if source.language != 'kt' or after_paren == start:
+        return []
+    fields = source.fields(start)
+    if words[start:start + 2] == ['(', '{']:
+        fields.update(source.fields(start + 1))
+    name = identity(fields.get('identity') or fields.get('id') or fields.get('value') or fields.get('navKey') or [])
+    if words[index] == 'JSectionHeader':
+        specs = (('onClick', 5),)
+    elif _is_jrow_content_overload(source, start, after_paren, fields):
+        specs = (('onClick', 2), ('onLongClick', 3))
+    else:
+        specs = (('onClick', 7), ('onLongClick', 8))
+    results = []
+    for arg_name, pos in specs:
+        span = _kotlin_arg_span(source, start, arg_name, pos)
+        if span is None:
+            continue
+        branches = list(_callback_branches(source, *span))
+        if not branches:
+            continue
+        if all(_is_pure_atomic_branch(source, kind, b_start, b_end, atomic) for kind, b_start, b_end in branches):
+            continue
+        branch_ops = [operation(words[b_start:b_end]) for _, b_start, b_end in branches]
+        named = list(dict.fromkeys(op for op in branch_ops if op))
+        action = '+'.join(named)
+        parts = (name, 'onLongClick', action) if arg_name == 'onLongClick' else (name, action)
+        results.append(' '.join(filter(None, parts)))
+    return results
+
+
 def control(source, index, strict=False):
     words = source.words
     atomic = discovery.shell_atomic if strict else discovery.atomic
     start = index + 1
-    after = source.after(start, '(')
+    after_paren = source.after(start, '(')
+    after = after_paren
     fields = source.fields(start) if after != start else {}
     if words[start:start + 2] == ['(', '{']:
         fields.update(source.fields(start + 1))
@@ -352,6 +812,10 @@ def control(source, index, strict=False):
         if words[after + 1] == 'onClick':
             target = words[after + 3:end]
         after = end + 1
+    # JSectionHeader and JRow are display containers unless given a runnable click or long-click callback (#48819).
+    if words[index] in ('JSectionHeader', 'JRow'):
+        gestures = _jcontrol_actions(source, index, strict)
+        return after, (gestures[0] if gestures else None)
     # Coordinate picking is a canvas/chart/calendar gesture, not an optional page
     # control. Registered core shell hosts stay strict: never exempt them here.
     if (not strict and words[index] == 'onTapGesture'
@@ -380,6 +844,7 @@ COLLECTIONS = FILTERED | {'menus', 'destinationMenuItems', 'pinnedChatActions', 
 POSITIONAL_ACTIONS = {'hoverDeckPill': (2, 3), 'shortcut': (1, 4), 'setOnClickPendingIntent': (0, 1),
                       'CapsuleControl': (1, 2), 'AgentTreeHeader': (0, 2), 'AgentBotRow': (0, 4)}
 HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreToggleRow', 'JMenu',
+                 'JRow', 'JSectionHeader', 'combinedClickable',
                  'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
@@ -483,6 +948,9 @@ def actions(path, source, start, end, scope, binding='', strict=False):
             if name is not None:
                 yield scope, word, name, binding
             continue
+        elif word in ('JSectionHeader', 'JRow'):
+            for action_name in _jcontrol_actions(source, index, strict):
+                yield scope, word, action_name, binding
         elif word in HOST_CONTROLS or extra_control(word):
             _, name = control(source, index, strict)
             if name is not None:
@@ -517,7 +985,7 @@ def operation(words, *, multiple=False):
     if 'selector' in words and '#' in words:
         return ''.join(words)
     calls = [words[i - 1] for i, token in enumerate(words) if i and token == '(' and
-             re.fullmatch(r'[\w$]+', words[i - 1]) and words[i - 1] not in ('log', 'if')]
+             _IDENT_RE.fullmatch(words[i - 1]) and words[i - 1] not in ('log', 'if')]
     return '+'.join(calls) if multiple or len(calls) == 1 else ''
 
 
@@ -567,21 +1035,23 @@ DISPLAY_COLLECTION_RE = re.compile(
 def display_edges(source):
     """Inputs to visibility, ordering and direct-pass branches, including helpers outside the named slots."""
     w = source.words
-    starts = {end: start for start, end in source.ends.items()}
+    ends = source.ends
+    starts = None
     ordered = {}
+    special_words = frozenset({'+', 'concat', 'append', 'push', 'plus', 'addAll', 'to'})
     for i, word in enumerate(w[:-1]):
         following = w[i + 1]
-        if following not in ('(', '=') and word not in {'+', 'concat', 'append', 'push', 'plus', 'addAll', 'to'}:
+        if following != '(' and following != '=' and word not in special_words:
             continue
         if word == 'selector' and following == '(' and i and w[i - 1] == '#':
-            yield 'selector', ''.join(w[i + 2:source.ends[i + 1]])
+            yield 'selector', ''.join(w[i + 2:ends[i + 1]])
         if word == 'target' and following == '=' and w[i - 1] == '.':
             yield 'target', ''.join(w[i - 2:i + 3])
-        if word == 'to' and following == 'JAction' and w[i + 2:i + 3] == ['(']:
+        if word == 'to' and following == 'JAction' and i + 2 < len(w) and w[i + 2] == '(':
             yield w[i - 1] + ' to JAction', jaction(source, i + 2)
-        if (source.language == 'kt' and word in ('menu', 'order') and following == '(' and
+        if (source.language == 'kt' and (word == 'menu' or word == 'order') and following == '(' and
                 i >= 5 and w[i - 1] == '.' and w[i - 3] == '=' and w[i - 5] in ('val', 'var')):
-            ordered[w[i - 4]] = min((b for a, b in source.ends.items() if a < i < b and w[a] == '{'), default=len(w))
+            ordered[w[i - 4]] = min((b for a, b in ends.items() if a < i < b and w[a] == '{'), default=len(w))
         if word in ('push', 'append', 'add') and following == '(' and i >= 2 and w[i - 1] == '.':
             owner = w[i - 2]
             if DISPLAY_COLLECTION_RE.search(owner):
@@ -594,14 +1064,17 @@ def display_edges(source):
                         name = identity(w[first:end])
                     if name and not discovery.atomic(name):
                         yield owner, name
-        if word == 'if' and following == '(' and ('id' in w[i + 2:source.ends[i + 1]] or
-                                                  'identity' in w[i + 2:source.ends[i + 1]]):
-            end = source.ends[i + 1]
-            if w[end + 1:end + 3] == ['return', 'true'] or w[end + 1:end + 4] == ['{', 'return', 'true']:
-                for token in w[i + 2:end]:
-                    if literal([token]):
-                        yield 'direct pass', token
+        if word == 'if' and following == '(':
+            end = ends[i + 1]
+            cond = w[i + 2:end]
+            if 'id' in cond or 'identity' in cond:
+                if w[end + 1:end + 3] == ['return', 'true'] or w[end + 1:end + 4] == ['{', 'return', 'true']:
+                    for token in cond:
+                        if literal([token]):
+                            yield 'direct pass', token
         if word in ('+', 'concat', 'append', 'push', 'plus', 'addAll') and i:
+            if starts is None:
+                starts = {end: start for start, end in ends.items()}
             prior = i - 2 if w[i - 1] == '.' else i - 1
             while prior in starts:
                 prior = starts[prior] - 1
@@ -609,13 +1082,13 @@ def display_edges(source):
                     prior -= 2
             if (i < ordered.get(w[prior], 0) or
                     source.language == 'kt' and w[prior:prior + 2] == ['menu', '('] or
-                    re.fullmatch(r'(?:nativeActionOrder|ordered|arranged|sorted\w*|pinnedDeviceEntries|order)', w[prior])):
+                    _ORDERED_PRIOR_RE.fullmatch(w[prior])):
                 yield 'after ordering', ''.join(w[i:i + 3])
-        if following == '=' and re.search(r'(?:actions|menuItems|filters|options|tabs|shortcuts|tools)$', word, re.I):
+        if following == '=' and _DISPLAY_ASSIGN_RE.search(word):
             start = i + 2
-            if w[start:start + 1] in (['listOf'], ['arrayOf']):
+            if start < len(w) and w[start] in ('listOf', 'arrayOf'):
                 start += 1
-            if w[start:start + 1] in (['['], ['(']):
+            if start < len(w) and w[start] in ('[', '('):
                 for first, end in source.arguments(start):
                     if name := identity(w[first:end]):
                         yield word, name
@@ -629,7 +1102,7 @@ def message_filter(source, start):
         if w[index:index + 2] == ['if', '(']:
             body = source.ends[index + 1] + 1
             condition = ''.join('ID' if literal([t]) else t for t in w[index + 2:body - 1])
-            if re.fullmatch(r'id===ID(?:\|\|id===ID)*', condition):
+            if _DIRECT_PASS_COND_RE.fullmatch(condition):
                 end = source.after(body, '{')
                 branch = w[body + 1:end - 1] if end != body else w[body:body + 2]
                 if branch in (['return', 'true'], ['return', 'true', ';']):
@@ -750,7 +1223,7 @@ def _choice_lookup(w, index, end, starts):
             receiver = starts[receiver] - 1
         if receiver >= 3 and w[receiver] == '>' and w[receiver - 2] == '<':
             receiver -= 3
-        if receiver >= 0 and re.search('Layout|Placement|^layout|^placement', w[receiver]):
+        if receiver >= 0 and _LAYOUT_OR_PLACEMENT_RE.search(w[receiver]):
             return True
     if w[index + 1:index + 2] != ['(']:
         return False
@@ -846,14 +1319,14 @@ def projections(path, source, *, row_host=False):
                     'shows', 'headerVisibility', 'deviceVisibility', 'messageMore', 'nativeActionOrder',
                     'pinnedDeviceEntries', 'placedChatMenuActions', 'guardConversationLayoutActions') or (
                 word in ('order', 'menu', 'visibility', 'pinned', 'more') and i >= 2 and
-                w[i - 1] in ('.', '::') and re.search('placement|layout', w[i - 2], re.I)):
+                w[i - 1] in ('.', '::') and _PLACEMENT_OR_LAYOUT_CI_RE.search(w[i - 2])):
             value = w[i + 2:source.ends[i + 1]] if w[i + 1] == '(' else []
             yield word, identity(value)
         if word in ('filter', 'filterNot', 'takeIf', 'sortedBy', 'sorted') and w[i + 1] in ('(', '{'):
             predicate = w[i + 2:source.ends[i + 1]]
             if path == CONVERSATION and 'messageMore' in predicate:
                 predicate = list(message_filter(source, i + 1))
-            if (any(re.search(r'placement|visibility|pinned|hidden|messageMore|visible', t, re.I)
+            if (any(_PREDICATE_VISIBILITY_RE.search(t)
                     for t in predicate + w[max(0, i - 2):i]) or
                     any(pos in choices for pos in range(i + 2, source.ends[i + 1]))):
                 yield word, ''.join(predicate)
@@ -866,8 +1339,7 @@ EXTRA_CONTROLS = {'Link', 'Toggle', 'Switch', 'Badge', 'Picker', 'SegmentedButto
 
 @lru_cache(maxsize=4096)
 def extra_control(word):
-    return word in EXTRA_CONTROLS or re.fullmatch(
-        r'[A-Z]\w*(?:Button|Toggle|Shortcut|MenuItem|Badge|Widget|LiveActivity|Control|Complication)', word)
+    return word in EXTRA_CONTROLS or _EXTRA_CONTROL_RE.fullmatch(word)
 
 
 _TYPE_DECL_PREV = frozenset({'interface', 'type'})
@@ -1183,24 +1655,25 @@ def _page_action_entries(source, covered, strict=False):
     if source.language != 'ets':
         guards = []
         for i, word in enumerate(w[:-1]):
-            if word != 'if' and w[i + 1] not in ('(', '{'):
+            nxt = w[i + 1]
+            if word != 'if' and nxt != '(' and nxt != '{':
                 continue
             while guards and guards[-1][0] <= i:
                 guards.pop()
             if word == 'if':
                 body = source.after(i + 1, '(')
-                if body == i + 1 and w[body:body + 2] and w[body + 1:body + 2] == ['{']:
+                if body == i + 1 and body + 1 < len(w) and w[body + 1] == '{':
                     body += 1
-                if w[body:body + 1] == ['{']:
+                if body < len(w) and w[body] == '{':
                     guards.append((source.ends[body], ('if', tuple(w[i + 1:body]))))
-            if w[i + 1] not in ('(', '{') or w[i - 1] in ('fun', 'func', 'class', 'struct'):
-                continue
-            if source.language in JS_LANGUAGES and in_type_position(w, i):
+            if (nxt != '(' and nxt != '{') or w[i - 1] in ('fun', 'func', 'class', 'struct'):
                 continue
             if word in CONTROLS:
                 if i in covered:
                     continue
             elif not extra_control(word):
+                continue
+            if source.language in JS_LANGUAGES and in_type_position(w, i):
                 continue
             _, name = control(source, i, strict)
             if name is not None:
@@ -1213,26 +1686,30 @@ def _page_action_entries(source, covered, strict=False):
     branch_braces = set()
     else_chains = {}
     barrier_keywords = frozenset({'for', 'while', 'do', 'switch', 'try', 'catch', 'finally'})
+    ets_trigger_words = frozenset({'if', 'else', '{', '(', '[', 'function'}) | barrier_keywords | _ETS_LOOP_OR_CALLBACK_CALLS
+    ends = source.ends
+    member_depth = 0
     for i, word in enumerate(w[:-1]):
-        if (word not in ('if', 'else', '{', '(', '[', 'function') and word not in barrier_keywords
-                and word not in _ETS_LOOP_OR_CALLBACK_CALLS and w[i + 1] not in ('(', '{')):
+        nxt = w[i + 1]
+        if word not in ets_trigger_words and nxt != '(' and nxt != '{':
             continue
         while guards and guards[-1][0] <= i:
             guards.pop()
         while scopes and scopes[-1][0] <= i:
-            scopes.pop()
+            if scopes.pop()[1] == 'member':
+                member_depth -= 1
         while scope_blocks and scope_blocks[-1][0] <= i:
             scope_blocks.pop()
-        if word in ('(', '[') and i in source.ends:
-            if any(skind == 'member' for _, skind, _, _, _ in scopes):
-                end = source.ends[i]
+        if (word == '(' or word == '[') and i in ends:
+            if member_depth:
+                end = ends[i]
                 guards.append((end, ('scope', ()), -1))
                 scope_blocks.append((end, i))
             continue
         if word == '{':
-            if i in source.ends:
+            if i in ends:
                 if i > 0 and w[i - 1] in ('=>', '(', ',', '=', ':'):
-                    end = source.ends[i]
+                    end = ends[i]
                     guards.append((end, ('scope', ()), -1))
                     scope_blocks.append((end, i))
                     branch_braces.add(i)
@@ -1240,15 +1717,16 @@ def _page_action_entries(source, covered, strict=False):
                 if i not in branch_braces:
                     type_info = _ets_type_body_info(source, i)
                     if type_info is not None:
-                        if any(skind == 'member' for _, skind, _, _, _ in scopes):
-                            end = source.ends[i]
+                        if member_depth:
+                            end = ends[i]
                             guards.append((end, ('scope', ()), -1))
                             scope_blocks.append((end, i))
-                        scopes.append((source.ends[i], 'type', i, type_info[1], type_info[2]))
+                        scopes.append((ends[i], 'type', i, type_info[1], type_info[2]))
                     elif not scopes or scopes[-1][1] == 'type':
-                        scopes.append((source.ends[i], 'member', i, _ets_member_name(source, i), False))
+                        scopes.append((ends[i], 'member', i, _ets_member_name(source, i), False))
+                        member_depth += 1
                     elif _preceded_by_conditional_op(source, i, walk_call_head=True):
-                        end = source.ends[i]
+                        end = ends[i]
                         guards.append((end, ('scope', ()), -1))
                         scope_blocks.append((end, i))
                         branch_braces.add(i)
@@ -1257,13 +1735,13 @@ def _page_action_entries(source, covered, strict=False):
             pos = i + 1
             if pos < len(w) and _GUARD_IDENT.fullmatch(w[pos]):
                 pos += 1
-            if pos < len(w) and w[pos] == '(' and pos in source.ends:
-                pos = source.ends[pos] + 1
+            if pos < len(w) and w[pos] == '(' and pos in ends:
+                pos = ends[pos] + 1
                 while pos < len(w) and w[pos] not in ('{', ';', '}'):
-                    pos = source.ends.get(pos, pos) + 1
-                if pos < len(w) and w[pos] == '{' and pos in source.ends:
-                    if any(skind == 'member' for _, skind, _, _, _ in scopes):
-                        end = source.ends[pos]
+                    pos = ends.get(pos, pos) + 1
+                if pos < len(w) and w[pos] == '{' and pos in ends:
+                    if member_depth:
+                        end = ends[pos]
                         guards.append((end, ('scope', ()), -1))
                         scope_blocks.append((end, pos))
                         branch_braces.add(pos)
@@ -1337,14 +1815,14 @@ def _page_action_entries(source, covered, strict=False):
                 branch_braces.add(after)
                 guards.append((end, ('scope', ()), -1))
                 scope_blocks.append((end, after))
-        if w[i + 1] not in ('(', '{') or w[i - 1] in ('function', 'class', 'struct'):
-            continue
-        if in_type_position(w, i):
+        if (nxt != '(' and nxt != '{') or w[i - 1] in ('function', 'class', 'struct'):
             continue
         if word in CONTROLS:
             if i in covered:
                 continue
         elif not extra_control(word):
+            continue
+        if in_type_position(w, i):
             continue
         _, name = control(source, i, strict)
         if name is not None:

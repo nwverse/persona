@@ -4,12 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervision"
 )
 
 // The supervision digest policy's side of the root package (internal/assistant/task/supervision): the component and
-// its Host, the names the rest of the root calls the policy by, the settings it resolves, a superviseSignal as the
+// its Host, the names the rest of the root calls the policy by, the settings it resolves, a supervisequeue.Signal as the
 // policy reads it (digestSignal), and the parts that stay with the supervise book and the signal's own vocabulary.
 
 // taskSupervisionOf is the Service's digest policy (internal/assistant/task/supervision). It holds no state, so each
@@ -29,7 +31,7 @@ type supervisionDigestPolicy struct {
 	DedupWindow  time.Duration
 }
 
-// The urgency verdicts the enabled digest records on a signal (superviseSignal.digestUrgency).
+// The urgency verdicts the enabled digest records on a signal (supervisequeue.Signal.digestUrgency).
 const (
 	supervisionUrgencyRoutine   = supervision.UrgencyRoutine
 	supervisionUrgencyImmediate = supervision.UrgencyImmediate
@@ -72,7 +74,7 @@ func supervisionDedupWindowMinutesOf(v Settings) int {
 func (s *Service) refreshPendingDigestPriority() {
 	b := &s.supervise
 	b.mu.Lock()
-	list := make([]superviseSignal, 0, len(b.pending))
+	list := make([]supervisequeue.Signal, 0, len(b.pending))
 	for _, g := range b.pending {
 		list = append(list, g)
 	}
@@ -81,51 +83,51 @@ func (s *Service) refreshPendingDigestPriority() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, g := range list {
-		if g.digestUrgency != supervisionUrgencyImmediate {
+		if g.DigestUrgency != supervisionUrgencyImmediate {
 			continue
 		}
-		if cur, ok := b.pending[g.id()]; ok && cur.digestUrgency != supervisionUrgencyImmediate {
-			cur.digestUrgency = supervisionUrgencyImmediate
-			b.pending[g.id()] = cur
+		if cur, ok := b.pending[g.ID()]; ok && cur.DigestUrgency != supervisionUrgencyImmediate {
+			cur.DigestUrgency = supervisionUrgencyImmediate
+			b.pending[g.ID()] = cur
 		}
 	}
 }
 
 // digestWaitForPolicy is how long until the pending signals are due under the enabled digest
 // (supervision.WaitForPolicy).
-func digestWaitForPolicy(now time.Time, pending []superviseSignal, p superviseTimings) (time.Duration, bool) {
+func digestWaitForPolicy(now time.Time, pending []supervisequeue.Signal, p superviseTimings) (time.Duration, bool) {
 	return supervision.WaitForPolicy(now, digestNotices(pending), p.gather)
 }
 
 // supervisionDigestMustWake reports whether list must wake its recipient now (supervision's MustWake), and list with the
 // urgency verdicts the policy recorded; list itself is left as it is.
-func (s *Service) supervisionDigestMustWake(ctx context.Context, list []superviseSignal) (bool, []superviseSignal) {
-	next := make([]superviseSignal, len(list))
+func (s *Service) supervisionDigestMustWake(ctx context.Context, list []supervisequeue.Signal) (bool, []supervisequeue.Signal) {
+	next := make([]supervisequeue.Signal, len(list))
 	copy(next, list)
 	return taskSupervisionOf(s).MustWake(ctx, digestNotices(next)), next
 }
 
 // supervisionDigestKnownRoutine is the deterministic routine allowlist. Only notices outside it need the small model;
 // in particular a common no-progress sweep must not become immediate merely because no model is configured.
-func supervisionDigestKnownRoutine(g superviseSignal) bool {
+func supervisionDigestKnownRoutine(g supervisequeue.Signal) bool {
 	switch g.Kind {
-	case sigNoProgress, sigLoopNoop, sigParkedSummary:
+	case supervisequeue.SigNoProgress, supervisequeue.SigLoopNoop, supervisequeue.SigParkedSummary:
 		return true
-	case sigStalled:
-		return !g.reportedBlock()
-	case sigUnjudged:
+	case supervisequeue.SigStalled:
+		return !g.ReportedBlock()
+	case supervisequeue.SigUnjudged:
 		return g.JudgeDown
-	case sigCheck:
+	case supervisequeue.SigCheck:
 		return g.Report == checkNoProgressReport
 	}
 	return false
 }
 
-// digestSignal is a superviseSignal as the digest policy reads it (supervision.Notice); SetUrgency writes the signal.
-type digestSignal struct{ g *superviseSignal }
+// digestSignal is a supervisequeue.Signal as the digest policy reads it (supervision.Notice); SetUrgency writes the signal.
+type digestSignal struct{ g *supervisequeue.Signal }
 
 // digestNotices is list as the digest policy reads it, each entry the signal in list.
-func digestNotices(list []superviseSignal) []supervision.Notice {
+func digestNotices(list []supervisequeue.Signal) []supervision.Notice {
 	out := make([]supervision.Notice, len(list))
 	for i := range list {
 		out[i] = digestSignal{&list[i]}
@@ -139,16 +141,16 @@ func (n digestSignal) Report() string            { return n.g.Report }
 func (n digestSignal) Detail() string            { return n.g.Detail }
 func (n digestSignal) Ask() string               { return n.g.Ask }
 func (n digestSignal) Minutes() int              { return n.g.Minutes }
-func (n digestSignal) Immediate() bool           { return n.g.immediate() }
-func (n digestSignal) AtOnce() bool              { return n.g.digestAtOnce() }
+func (n digestSignal) Immediate() bool           { return relay.SignalClass(*n.g).AtOnce() }
+func (n digestSignal) AtOnce() bool              { return relay.DigestAtOnce(*n.g) }
 func (n digestSignal) KnownRoutine() bool        { return supervisionDigestKnownRoutine(*n.g) }
-func (n digestSignal) Urgency() string           { return n.g.digestUrgency }
-func (n digestSignal) SetUrgency(urgency string) { n.g.digestUrgency = urgency }
+func (n digestSignal) Urgency() string           { return n.g.DigestUrgency }
+func (n digestSignal) SetUrgency(urgency string) { n.g.DigestUrgency = urgency }
 func (n digestSignal) GatherAt(gather time.Duration) time.Time {
-	return superviseGatherAt(*n.g, gather)
+	return (*n.g).GatherAt(gather)
 }
-func (n digestSignal) NotBefore() time.Time  { return n.g.hold.Due(n.g.NotBefore) }
-func (n digestSignal) BatchUntil() time.Time { return n.g.batchUntil }
+func (n digestSignal) NotBefore() time.Time  { return n.g.RetryHold.Due(n.g.NotBefore) }
+func (n digestSignal) BatchUntil() time.Time { return n.g.BatchUntil }
 
 // supervisionHost is the digest policy's Host: the Service it forwards to, held in a field (platform_host.go says
 // why).

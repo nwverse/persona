@@ -23,7 +23,7 @@ type startLocal struct{ BridgeLocal }
 func (startLocal) BotQuestions() []orcawire.BotQuestion    { return nil }
 func (startLocal) KeepBotQuestions([]orcawire.BotQuestion) {}
 func (startLocal) StartID(id string) string                { return id }
-func (startLocal) BotsChanged()                            {}
+func (startLocal) BotsChanged(map[string]proto.BotRef)     {}
 func (startLocal) StartPrefix() string                     { return "persona-" }
 func (startLocal) Images([]proto.Image) ([]string, error)  { return nil, nil }
 func (startLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
@@ -75,7 +75,7 @@ func TestOrcaChatSubagentWaitingNeedsYou(t *testing.T) {
 				State string `json:"state"`
 			}{State: c.main}
 		}
-		if got := orcaChatStatus(row); got != c.want {
+		if got := orcaChatStatus(row); string(got) != c.want {
 			t.Errorf("chat: row %s, main %s: %s, want %s", c.row, c.main, got, c.want)
 		}
 	}

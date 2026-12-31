@@ -556,14 +556,6 @@ func inboxTraceReconcileDoneUndo(t *testing.T) *inboxTraceRecorder {
 			func() inboxreconcile.ParsedRequest { return req },
 			"owner response",
 		},
-		{
-			"owed_reply",
-			func() inboxreconcile.ItemSnapshot {
-				return baseSnap().WithReply(true, "dm", "lark", "action", false, false, false, false, "")
-			},
-			func() inboxreconcile.ParsedRequest { return req },
-			"owed-reply",
-		},
 	}
 	for _, tc := range refusals {
 		err := inboxreconcile.EvaluateDoneGuard(tc.req(), tc.snap())
@@ -572,7 +564,43 @@ func inboxTraceReconcileDoneUndo(t *testing.T) *inboxTraceRecorder {
 		}
 		inboxTraceGuardStep(r, "GuardDoneRefuse", "done", tc.name, tc.name,
 			true, "none", "none", 1)
+
+		enabled := tc.snap().WithOwnerOverride(true)
+		err = inboxreconcile.EvaluateDoneGuard(tc.req(), enabled)
+		switch tc.name {
+		case "suggestion", "owner_response":
+			if err != nil || !strings.HasPrefix(enabled.DoneDetail("reason"), "override=true") {
+				t.Fatalf("%s override: %v, detail %q", tc.name, err, enabled.DoneDetail("reason"))
+			}
+			inboxTraceGuardStep(r, "GuardDoneAllow", "done", "override_"+tc.name, "allow",
+				false, "manager", "r1", 1)
+			if err := inboxreconcile.EvaluateUndoGuard(undoWithID, undoSnap.WithOwnerOverride(true)); err != nil {
+				t.Fatal(err)
+			}
+			inboxTraceGuardStep(r, "GuardUndoAllowWithID", "undo", "undo_allow_with_id", "allow",
+				true, "none", "none", 1)
+		default:
+			if err == nil || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("%s with override: %v, want %q", tc.name, err, tc.substr)
+			}
+			inboxTraceGuardStep(r, "GuardDoneRefuse", "done", tc.name, tc.name,
+				true, "none", "none", 1)
+		}
 	}
+
+	// An owed external reply no longer refuses closure: it is allowed with a reminder recorded in detail.
+	owedSnap := baseSnap().WithReply(true, "dm", "lark", "action", false, false, false, false, "")
+	if err := inboxreconcile.EvaluateDoneGuard(req, owedSnap); err != nil {
+		t.Fatalf("owed reply should close with a reminder, got %v", err)
+	}
+	if !inboxreconcile.OwesExternalReply(owedSnap) {
+		t.Fatal("OwesExternalReply = false for an unanswered human DM")
+	}
+	if detail := owedSnap.DoneDetail("reason"); !strings.Contains(detail, "reply_owed=true") {
+		t.Fatalf("audit detail %q missing reply_owed reminder", detail)
+	}
+	inboxTraceGuardStep(r, "GuardDoneAllow", "done", "owed_reply", "allow",
+		false, "manager", "r1", 1)
 	return r
 }
 

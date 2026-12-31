@@ -73,9 +73,9 @@
     {"file": "server/internal/assistant/orchestration_policy.go", "match": "symbol", "value": "RetireStoredModelLed", "count": 1},
     {"file": "server/internal/assistant/settings/model_led_retired.go", "match": "symbol", "value": "RetireStoredModelLed", "count": 1},
     {"file": "server/internal/assistant/settings/model_led_retired.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
-    {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
-    {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "literal", "value": "+ OrchestrationGuided +", "count": 1},
-    {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "literal", "value": "\"model_led\"", "count": 1}
+    {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
+    {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "literal", "value": "+ OrchestrationGuided +", "count": 1},
+    {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "literal", "value": "\"model_led\"", "count": 1}
   ],
   "items": [
     {
@@ -322,7 +322,10 @@
       "kind": "api",
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
-        {"file": "server/internal/hub/push_grading.go", "match": "route", "value": "GET /api/v1/push/ln-mode"}
+        {
+          "file": "server/internal/hub/push_wiring.go", "match": "route", "value": "GET /api/v1/push/ln-mode",
+          "moved_from": {"file": "server/internal/hub/push/push_grading.go", "match": "route", "value": "GET /api/v1/push/ln-mode"}
+        }
       ],
       "consumers": [
         {"match": "route", "value": "GET /api/v1/push/ln-mode"}
@@ -336,7 +339,10 @@
       "kind": "api",
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
-        {"file": "server/internal/hub/push_grading.go", "match": "route", "value": "PUT /api/v1/push/ln-mode"}
+        {
+          "file": "server/internal/hub/push_wiring.go", "match": "route", "value": "PUT /api/v1/push/ln-mode",
+          "moved_from": {"file": "server/internal/hub/push/push_grading.go", "match": "route", "value": "PUT /api/v1/push/ln-mode"}
+        }
       ],
       "consumers": [
         {"match": "route", "value": "PUT /api/v1/push/ln-mode"}
@@ -426,9 +432,9 @@
         {"file": "server/internal/assistant/orchestration_policy.go", "match": "symbol", "value": "RetireStoredModelLed", "count": 1},
         {"file": "server/internal/assistant/settings/model_led_retired.go", "match": "symbol", "value": "RetireStoredModelLed", "count": 1},
         {"file": "server/internal/assistant/settings/model_led_retired.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
-        {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
-        {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "literal", "value": "+ OrchestrationGuided +", "count": 1},
-        {"file": "server/internal/assistant/settings/orchestration_policy.go", "match": "literal", "value": "\"model_led\"", "count": 1}
+        {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "symbol", "value": "RetireModelLedPolicy", "count": 1},
+        {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "literal", "value": "+ OrchestrationGuided +", "count": 1},
+        {"file": "server/internal/assistant/settings/permissions/orchestration_policy.go", "match": "literal", "value": "\"model_led\"", "count": 1}
       ],
       "consumers": [
         {"match": "literal", "value": "\"model_led\""},
@@ -2123,7 +2129,7 @@
       "requires": {"evidence": ["historical-versions", "external-consumers", "client-replacement"]},
       "providers": [
         {"file": "server/internal/compat/legacy.go", "match": "symbol", "value": "WakeField", "count": 1},
-        {"file": "server/internal/hub/push_send.go", "match": "symbol", "value": "WakeField", "count": 1}
+        {"file": "server/internal/hub/push/push_send.go", "match": "symbol", "value": "WakeField", "count": 1}
       ],
       "consumers": [
         {"match": "json-key", "value": "jarvis_wake"}
@@ -2183,6 +2189,44 @@
       ],
       "state": "removed",
       "removed_in": "v0.30.0"
+    },
+    {
+      "id": "assistant.legacy-quiet-relay-import",
+      "kind": "storage",
+      "requires": {"evidence": ["historical-versions", "external-consumers"]},
+      "providers": [
+        {"file": "server/internal/assistant/keptwatch/store.go", "match": "symbol", "value": "ImportLegacy", "count": 1},
+        {"file": "server/internal/assistant/keptwatch/store.go", "match": "symbol", "value": "LoadAndMigrate", "count": 1},
+        {"file": "server/internal/assistant/relay_later.go", "match": "symbol", "value": "importLegacyRelayLater", "count": 1},
+        {"file": "server/internal/db/assistant_relay_later.go", "match": "symbol", "value": "ImportLegacyRelayLater", "count": 1}
+      ],
+      "consumers": [
+        {"match": "symbol", "value": "ImportLegacyRelayLater"},
+        {"match": "symbol", "value": "importLegacyRelayLater"},
+        {"match": "symbol", "value": "LoadAndMigrate"}
+      ],
+      "evidence": [
+        {"check": "historical-versions", "url": "https://github.com/nwverse/persona/releases/tag/v0.10.1"},
+        {"check": "external-consumers", "url": "https://github.com/nwverse/persona/pull/50043"}
+      ],
+      "state": "removed",
+      "removed_in": "v0.31.0"
+    },
+    {
+      "id": "health.pre-0.1.22-workout-upload",
+      "kind": "api",
+      "requires": {"evidence": ["historical-versions", "external-consumers", "health-extension-before-0.1.22-unsupported"]},
+      "providers": [
+        {"file": "server/internal/healthhost/compat_workouts.go", "match": "symbol", "value": "pluginNeedsWorkoutTask", "count": 4},
+        {"file": "server/internal/healthhost/compat_workouts.go", "match": "symbol", "value": "submitWithWorkoutTask", "count": 2}
+      ],
+      "consumers": [
+        {"match": "symbol", "value": "pluginNeedsWorkoutTask"},
+        {"match": "symbol", "value": "submitWithWorkoutTask"}
+      ],
+      "evidence": [],
+      "state": "deprecated",
+      "removed_in": ""
     }
   ]
 }

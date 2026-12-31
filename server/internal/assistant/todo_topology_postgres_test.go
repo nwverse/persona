@@ -20,6 +20,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -557,8 +560,8 @@ func TestTodoTopologyPostgresCriticalPathIgnoresHierarchy(t *testing.T) {
 	e.s.todos.mu.Lock()
 	for i, task := range []Todo{old, step} {
 		at := now.Add(time.Duration(i-2) * time.Hour)
-		e.s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: reviewNeedsUser,
-			UpdatedAt: at, Reviews: []TaskReview{{At: at, Verdict: reviewNeedsUser, Reason: "Choose a release date"}}}
+		e.s.todos.todos[task.ID].Supervision = &Supervision{Supervisor: "conv1", State: todobook.ReviewNeedsUser,
+			UpdatedAt: at, Reviews: []TaskReview{{At: at, Verdict: todobook.ReviewNeedsUser, Reason: "Choose a release date"}}}
 	}
 	e.s.todos.mu.Unlock()
 
@@ -662,17 +665,17 @@ func TestMatterWatchPostgres(t *testing.T) {
 	}
 	old := now.Add(-time.Hour)
 	for _, v := range []*Supervision{
-		{State: reviewPending, PendingSince: &now},
-		{State: "", AutoReview: &AutoReview{State: autoRunning}},
-		{State: reviewRework, UpdatedAt: old, AutoReview: &AutoReview{State: autoRunning}},
-		{State: reviewRework, UpdatedAt: now},
+		{State: todobook.ReviewPending, PendingSince: &now},
+		{State: "", AutoReview: &AutoReview{State: todobook.AutoRunning}},
+		{State: todobook.ReviewRework, UpdatedAt: old, AutoReview: &AutoReview{State: todobook.AutoRunning}},
+		{State: todobook.ReviewRework, UpdatedAt: now},
 		{Waits: &OwnerWait{At: now}},
 		{Waits: &OwnerWait{InteractionID: "ask", At: old}},
 	} {
 		v.Supervisor, root.Supervision = "lead", v
 		check(now, "ok", nil)
 	}
-	root.Supervision = &Supervision{Supervisor: "lead", State: reviewParked, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkCoveredBy}}}
+	root.Supervision = &Supervision{Supervisor: "lead", State: todobook.ReviewParked, Reviews: []TaskReview{{Verdict: todobook.ReviewParked, WaitingOn: parkCoveredBy}}}
 	cover := Todo{ID: "cover", Agents: []TodoAgent{{MachineID: "server", SessionID: "new"}}}
 	root.CoveredBy = cover.ID
 	putTodo(s, cover)
@@ -680,7 +683,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	cover.DoneAt = &now
 	putTodo(s, cover)
 	failSupervisionIf(t, s.matterReviewActive(root, now), "closed coverage")
-	root.Supervision, root.Agents = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: old}, cover.Agents
+	root.Supervision, root.Agents = &Supervision{Supervisor: "lead", State: todobook.ReviewRework, UpdatedAt: old}, cover.Agents
 	check(now, "ok", machineSessions{"server": {list: []proto.Session{{MachineID: "server", SessionID: "new", Starting: true}}}})
 	check(now, "ok", machineSessions{"server": {err: context.DeadlineExceeded}})
 	e.f.mu.Lock()
@@ -692,24 +695,24 @@ func TestMatterWatchPostgres(t *testing.T) {
 	failSupervisionIf(t, len(cache) != 0, "short read leaked into shared cache")
 	root.Agents = nil
 	check(now, "violation", nil)
-	pending := func(to string) superviseSignal {
+	pending := func(to string) supervisequeue.Signal {
 		t.Helper()
 		for _, g := range storedSupervisePending(t, s) {
-			if g.matterWake() && g.To == to {
+			if g.MatterWake() && g.To == to {
 				return g
 			}
 		}
 		t.Fatalf("no wake for %s", to)
-		return superviseSignal{}
+		return supervisequeue.Signal{}
 	}
 	g := pending("lead")
 	entry, ok := s.digestEntry(ctx, g, "")
 	failSupervisionIf(t, !ok || entry.ID != root.ID, "entry=%+v g=%+v", entry, g)
 	s.supervise.dedupMu.Lock()
 	for i, want := range []int{1, 0} {
-		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now.Add(time.Duration(i)*time.Hour))
+		out, _, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []supervisequeue.Signal{g}, now.Add(time.Duration(i)*time.Hour))
 		failSupervisionIf(t, err != nil || len(out) != want, "reserve=%+v err=%v", out, err)
-		s.ackSupervisionDedupLocked(ctx, []superviseSignal{g})
+		s.ackSupervisionDedupLocked(ctx, []supervisequeue.Signal{g})
 	}
 	s.supervise.dedupMu.Unlock()
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
@@ -720,7 +723,7 @@ func TestMatterWatchPostgres(t *testing.T) {
 	failSupervisionIf(t, !ok || entry.ID != "" || main.Todo != "" || strings.Contains(entry.Title, root.ID), "entry=%+v main=%+v", entry, main)
 	_, ok = s.digestEntry(ctx, g, "")
 	failSupervisionIf(t, ok, "old incident still deliverable")
-	root.Supervision = &Supervision{Supervisor: "lead", State: reviewPending, PendingSince: &old}
+	root.Supervision = &Supervision{Supervisor: "lead", State: todobook.ReviewPending, PendingSince: &old}
 	check(now.Add(31*time.Minute), "escalated", nil)
 	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{InteractionID: "ask", CardlessToldAt: &now}}
 	check(now.Add(32*time.Minute), "escalated", nil)
@@ -730,15 +733,15 @@ func TestMatterWatchPostgres(t *testing.T) {
 	failSupervisionIf(t, ok, "recovered escalation still deliverable")
 	root.Supervision = &Supervision{Supervisor: "lead", Waits: &OwnerWait{At: old}}
 	putTodo(s, root)
-	s.signalAgain(ctx, superviseSignal{Todo: root.ID, Kind: sigOrphaned, Key: "wait-held"}, now.Add(34*time.Minute))
+	s.signalAgain(ctx, supervisequeue.Signal{Todo: root.ID, Kind: supervisequeue.SigOrphaned, Key: "wait-held"}, now.Add(34*time.Minute))
 	check(now.Add(34*time.Minute), "violation", nil)
 	// A signal held back only for recent owner input counts when raising it would add it to the outbox; wait-suppressed signals do not.
 	at := now.Add(time.Hour)
 	root.Agents, root.Supervision = []TodoAgent{{MachineID: "server", SessionID: "chat"}}, &Supervision{Supervisor: "lead"}
 	heldBack := func(kind, told string, want ...string) {
 		t.Helper()
-		g := superviseSignal{Todo: root.ID, Kind: kind, Key: "the stretch"}
-		s.supervise.sent = map[string]string{g.id(): told} // a restart knows of none
+		g := supervisequeue.Signal{Todo: root.ID, Kind: kind, Key: "the stretch"}
+		s.supervise.sent = map[string]string{g.ID(): told} // a restart knows of none
 		for _, state := range want {
 			at = at.Add(31 * time.Minute)
 			root.Supervision.OwnerWork = []ownerSessionWork{{MachineID: "server", SessionID: "chat", Instruction: &ownerInstruction{At: at}}}
@@ -747,21 +750,21 @@ func TestMatterWatchPostgres(t *testing.T) {
 			check(at, state, nil)
 		}
 	}
-	for _, kind := range []string{sigStalled, sigNoProgress, sigOrphaned} {
+	for _, kind := range []string{supervisequeue.SigStalled, supervisequeue.SigNoProgress, supervisequeue.SigOrphaned} {
 		heldBack(kind, "", "ok", "ok")
 		heldBack(kind, "the stretch", "violation", "escalated")
 		heldBack(kind, "", "ok") // told before a restart: raised again, as ever
 	}
 	setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes }) // drops stalled signals
-	heldBack(sigStalled, "", "violation", "escalated")
+	heldBack(supervisequeue.SigStalled, "", "violation", "escalated")
 	setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeAll })
-	heldBack(sigOrphaned, "", "ok")
+	heldBack(supervisequeue.SigOrphaned, "", "ok")
 	root.Supervision.Waits = &OwnerWait{At: old} // wait-suppressed signals do not mask unattended tasks even with recent owner input
-	heldBack(sigOrphaned, "", "violation", "escalated")
+	heldBack(supervisequeue.SigOrphaned, "", "violation", "escalated")
 	root.Supervision.Waits = nil
-	heldBack(sigOrphaned, "", "ok")
+	heldBack(supervisequeue.SigOrphaned, "", "ok")
 	s.reporters.loaded, s.reporters.m = true, map[string]reporter{root.Origin: {StoppedAt: &now}} // the owner's /stop
-	heldBack(sigOrphaned, "", "violation", "escalated")
+	heldBack(supervisequeue.SigOrphaned, "", "violation", "escalated")
 }
 
 func TestMatterAcceptancePostgres(t *testing.T) {
@@ -788,7 +791,7 @@ func TestMatterContextPostgres(t *testing.T) {
 	setSettings(t, s, func(v *Settings) {
 		v.Main = "main"
 		v.MachineID = "server"
-		v.OrchestrationPolicy = orchestrationAutonomous
+		v.Permissions = savedtest.Autonomous(v.Permissions)
 		v.Prompt.Turn(promptprofile.DirectKey, true)
 		v.AutoSupervisionMode = supervisionModeAll
 	})

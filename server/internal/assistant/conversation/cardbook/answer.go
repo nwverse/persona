@@ -154,6 +154,9 @@ func refused(err error) Answered { return Answered{outcome: AnswerRefused, err: 
 func (c *Card) admitLocked(ctx context.Context, r proto.Resolution, who Answerer) error {
 	ix := c.ix
 	assistant := r.AnsweredBy == proto.AnsweredByAssistant
+	if c.named.Blocked() && !cardanswer.HandsBack(ix, r) {
+		return cardanswer.ErrBotBlocked // whoever answers: a rule tells every card again before it stands (NoteNamed)
+	}
 	if (ix.TerminalOnly || c.nativeTerminalOnly) && !cardanswer.HandsBack(ix, r) {
 		return cardanswer.ReadOnly(ix)
 	}
@@ -236,7 +239,7 @@ func (c *Card) checkContentLocked(r proto.Resolution, facts string) error {
 
 // planModeLocked gives an approved plan the mode its session goes on in, read under the same hold as the claim: the
 // session's next list may change it.
-func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions Sessions) {
+func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions Plans) {
 	if c.ix.Kind != proto.IxPlan {
 		return
 	}
@@ -247,15 +250,13 @@ func (c *Card) planModeLocked(ctx context.Context, r *proto.Resolution, sessions
 	if r.Approve == nil || !*r.Approve {
 		return
 	}
-	sessions.Read(func(states SessionStates) {
-		readOnly, mode := states.PlanState(c.ix.MachineID, c.ix.SessionID)
-		r.Mode = cardanswer.ResolveActiveAnswerPlanMode(c.ix.PlanThen, mode, r.AnsweredBy, true, readOnly, r.Mode)
-	})
+	readOnly, mode := sessions.PlanState(c.ix.MachineID, c.ix.SessionID)
+	r.Mode = cardanswer.ResolveActiveAnswerPlanMode(c.ix.PlanThen, mode, r.AnsweredBy, true, readOnly, r.Mode)
 }
 
 // Answer takes r as card id's answer. A card with its own dialog leaves the book now; one a hook waits for stays
 // claimed until its answer is saved and told.
-func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who Answerer, sessions Sessions, store NativeStore) Answered {
+func (b *Book) Answer(ctx context.Context, id string, r proto.Resolution, who Answerer, sessions Plans, store NativeStore) Answered {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	c := b.cards[id]

@@ -449,7 +449,6 @@ func hostProcListerFrom(p map[int]proc) hostproc.Lister {
 }
 
 // bindPane is what a hook event (or a start) tells the node: this pane runs this session.
-func bindPane(n *Node, pane, id string) { n.bindPane(pane, id) }
 
 // seedAgents makes herdr report agents (and nothing else) and lets the node see them, then forgets those calls.
 func seedAgents(t *testing.T, n *Node, f *fakeHerdr, agents ...any) {
@@ -478,8 +477,10 @@ func herdrNode(t *testing.T, concurrent ...bool) (*Node, *fakeHerdr, string) {
 	f := newFakeHerdr(t, concurrent...)
 	n, home := testNode(t)
 	n.hosts, n.dir, n.bin = herdrHosts(&herdr.Client{Socket: f.sock}), filepath.Join(home, ".persona"), "/tmp/persona-test/personad"
-	n.panePIDs, n.modes, n.driving = map[string]panePID{}, map[string]sessionModes{}, map[string]bool{}
-	n.files, n.metas, n.bgScans = map[string]*transcript.File{}, map[string]quickMeta{}, map[string]*bgScan{}
+	n.panePIDs = map[string]panePID{}
+	resetSettingsBook(n)
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.transcriptMetaCache.ClearMetaAndScans()
 	for _, d := range []string{n.dir, filepath.Join(home, ".claude", "projects")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)

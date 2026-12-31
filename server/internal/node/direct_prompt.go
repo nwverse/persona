@@ -11,7 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The manager's direct prompt profile (assistant.orchestration_policy autonomous, docs/assistant/assistant.md "Prompt
+// The manager's direct prompt profile (assistant.prompt_direct = true, docs/assistant/assistant.md "Prompt
 // profiles") as this node applies it to the roles nodekit.DirectRole names: the complete supervision
 // policy is kept beside the instructions (nodekit.WriteSupervisionReference), their Claude process gets Claude Code's whole
 // built-in tool set and bundled skills (claudeAssistantMCPFlags, assistantCompactionSettings), and the command gate
@@ -67,7 +67,7 @@ func (n *Node) directSession(session string) bool {
 // gate leaves to the usual permission flow; under the direct launch the dynamic name is treated the same way. held
 // covers what always asks: a gate write, a call past its boundary, the gateway's owner approval, a space, remote or
 // guest conversation, and the Inbox.
-func directDynamicName(cfg proto.AssistantLark, v larkVerdict, command string, held bool) bool {
+func directDynamicName(cfg proto.AssistantLark, v larkgate.LarkVerdict, command string, held bool) bool {
 	return !held && v.Dynamic && v.Deny == "" && !v.Unparsed && !v.Unsure && !v.CliWrite && !v.SuspectOutbound &&
 		len(v.Calls) == 0 && len(v.Unread) == 0 && !v.NonCallMentionsGateOrCLI && !v.ExecutableEnv &&
 		!larkgate.TextMentionsGateOrCLI(cfg.Gates, command) && !shellDisallowsDirectDynamic(command)

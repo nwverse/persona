@@ -5,6 +5,8 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"io"
 	"log"
 	"os"
@@ -31,8 +33,7 @@ func TestCodexInventoryReportWaitsForTheHubsInventory(t *testing.T) {
 		n.codices.scan = func() []codexProcess { return nil }
 		n.codices.checked = nil
 		n.logger = log.New(io.Discard, "", 0)
-		n.metas = map[string]quickMeta{}
-		n.bgScans = map[string]*bgScan{}
+		n.transcriptMetaCache.ClearMetaAndScans()
 		n.dir = filepath.Join(home, ".persona")
 		reports := make(chan proto.CodexConfig, 64)
 		n.codices.report = func(c proto.CodexConfig) { reports <- c }
@@ -81,14 +82,6 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	ephemeralThread := "11111111-1111-4111-8111-111111111111"
 	workThread := "22222222-2222-4222-8222-222222222222"
 	ephemeralRollout, workRollout := codexapptest.SeedDirectoryScan(t, defaultCodex, ephemeral, workCodex, ephemeralThread, workThread)
-
-	origQuery := codexNativeQueueQuery
-	var sqliteQueried []string
-	codexNativeQueueQuery = func(_ context.Context, db, _ string, _ any) error {
-		sqliteQueried = append(sqliteQueried, db)
-		return nil
-	}
-	t.Cleanup(func() { codexNativeQueueQuery = origQuery })
 
 	n, err := New("test")
 	if err != nil {
@@ -164,10 +157,8 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	if len(rows) != 1 || rows[0].SessionID != workID {
 		t.Fatalf("codexSessions = %+v, want only %q", rows, workID)
 	}
-	for _, db := range sqliteQueried {
-		if filepath.Dir(db) == canonEphemeral {
-			t.Fatalf("codexNativeQueue queried sqlite inside blocked home: %s", db)
-		}
+	if codexNativeQueueCache.Has(ephemeral) || codexNativeQueueCache.Has(canonEphemeral) {
+		t.Fatal("read the queue inside a blocked home")
 	}
 
 	// 5. listCodexDirs reports default (never blocked), unblocked work home, and blocked running ephemeral home (Sessions: 0).
@@ -220,7 +211,7 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.allowTempCodexHomes = true
-	n.setKnownClaudeDirs([]string{claudeWork})
+	testSetKnown(n, []string{claudeWork})
 
 	// Initial configure with both codex_dirs_blocked and codex filters the blocked home before storing it.
 	raw, _ := json.Marshal(map[string]any{
@@ -234,8 +225,8 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal("blocked codex home survived node.configure")
 	}
 	// Partial update with codex_dirs_blocked must preserve known Claude config dirs.
-	if !slices.Contains(n.claudeConfigDirs(), claudeWork) {
-		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeConfigDirs())
+	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), claudeWork) {
+		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeDirsOwner().ConfigDirs())
 	}
 	res, err := n.handle(context.Background(), "codex.dirs.list", json.RawMessage(`{}`))
 	if err != nil {
@@ -434,10 +425,10 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	id := "c0de-thread"
 	r.threads[id] = codexSource{home: missing}
 	r.lastRows = map[string]proto.Session{id: {}}
-	r.appThreadsGen = map[string]codexAppThreadsCursor{missing: {}}
+	r.appThreadsGen = map[string]appdb.Cursor{missing: {}}
 	r.rolloutSnaps = map[string]*rolloutSnapshot{missing: {}}
-	r.index.homes = map[string]*codexHomeScan{missing: {}}
-	_, _, _, _ = codexNativeQueueCache.ReadDB(missing, filepath.Join(missing, "queue_1.sqlite"), time.Minute,
+	r.index = codexhome.NewHomeIndex(0, 0, 0)
+	_, _, _, _, _ = codexNativeQueueCache.ReadDB(missing, filepath.Join(missing, "queue_1.sqlite"), time.Minute,
 		func(string) string { return "stamp" }, func(context.Context, string, string, any) error { return nil })
 	t.Cleanup(func() { codexNativeQueueCache.Delete(missing) })
 	testhome.RequireTrue(t, n.pruneStaleCodexHomes(time.Now(), true), "missing home was not pruned")
@@ -451,7 +442,9 @@ func TestPruneStaleCodexHomesClosesRemoteAndClearsState(t *testing.T) {
 	testhome.RequireNoMapKey(t, r.appThreadsGen, missing)
 	testhome.RequireNoMapKey(t, r.rolloutSnaps, missing)
 	testhome.RequireNoMapKey(t, r.autoHomes, missing)
-	testhome.RequireNoMapKey(t, r.index.homes, missing)
+	if r.index.KnownAbsent(missing) {
+		t.Fatal("removed home still has fresh absent state")
+	}
 	testhome.RequireNotContains(t, r.foundHomes, missing)
 	if len(r.config.Joined)+len(r.config.Homes)+len(r.config.Servers) != 0 || codexNativeQueueCache.Has(missing) {
 		t.Fatal("inventory, joins or native queue cache still contain the pruned home")

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 )
 
 // Antigravity data directories besides the default (#17097).
@@ -86,18 +87,10 @@ func (n *Node) agyCandidateDataRoots() []string {
 	for _, h := range n.localAgyRuntimes() {
 		raw = append(raw, h.agyDataDir())
 	}
-	launcherCache.Lock()
-	for _, env := range launcherCache.agyEnvs {
+	for _, env := range mprobe.DefaultDiscovery.AgyEnvs() {
 		raw = append(raw, agyswarm.DataDirFromEnvMap(env))
 	}
-	launcherCache.Unlock()
-	n.managed.mu.Lock()
-	for _, l := range n.managed.byID {
-		if l.AgentType() == agyAgent {
-			raw = append(raw, agyswarm.DataDirFromEnvSlice(managedEnv(l)))
-		}
-	}
-	n.managed.mu.Unlock()
+	raw = append(raw, n.launcherConfig().AgyCatalogDirs()...)
 	if profiles, err := loadAgyProfiles(n.home); err == nil {
 		for _, p := range profiles {
 			if p.Enabled {

@@ -109,8 +109,6 @@ type Info struct {
 	ComposerActions []string `json:"composer_actions,omitempty"` // composer buttons and sources
 	ChatAccessories []string `json:"chat_accessories,omitempty"` // views around the chat
 	BackgroundJobs  []string `json:"background_jobs,omitempty"`  // loops the module runs
-	Schedules       []string `json:"schedules,omitempty"`        // scheduler contributions (#13402)
-	Events          []string `json:"events,omitempty"`           // internal event sources the module subscribes to
 	DBMigrations    []string `json:"db_migrations,omitempty"`    // migration file names the module owns
 	I18nNamespaces  []string `json:"i18n_namespaces,omitempty"`  // localization namespaces
 	NodePrograms    []string `json:"node_programs,omitempty"`    // programs the node runs for it
@@ -158,12 +156,6 @@ type Host interface {
 	Prompts() PromptPort
 	// OwnerUtterances is the queue of the owner's own words and its triage (owner_utterances.go): built-in modules only.
 	OwnerUtterances() OwnerUtterancePort
-	// Schedules serves the declared built-in schedules slot for this module:
-	// live consumer registration and manager/owner-scoped owned tasks.
-	Schedules() SchedulePort
-	// Events subscribes the module to declared internal event sources. The
-	// manager delivers a typed event only to a live registration.
-	Events() EventPort
 	// Records is the module's isolated structured-record store. It is always safe to call; every collection must
 	// be declared in Info.RecordCollections, and calls fail with ErrRecordCollectionDenied when none are declared.
 	Records() RecordsPort
@@ -309,15 +301,34 @@ type ExtensionModule struct {
 	ID            ModuleID
 	Contributions []string
 	RequiresHTTP  bool
+	// HelloCapabilities lists the manager hello capabilities this module owns. The Hub uses it to tell an explicit
+	// disablement report apart from a module still loading without naming the extension id in Core logic.
+	HelloCapabilities []string
+	// LegacyOptIn marks old settings switches that stay importable after
+	// their program retires. Only the host table sets it.
+	LegacyOptIn bool
 }
+
+// ModuleIDForHelloCapability returns the extension module that owns a manager hello capability, if any.
+func ModuleIDForHelloCapability(capability string) (ModuleID, bool) {
+	for _, m := range ExtensionModules() {
+		if slices.Contains(m.HelloCapabilities, capability) {
+			return m.ID, true
+		}
+	}
+	return "", false
+}
+
+// WeeklyReviewID is the host-owned legacy weekly review switch id.
+const WeeklyReviewID ModuleID = "weekly-review"
 
 // ExtensionAliases are the existing settings switches backed directly by an
 // installation. Unlike ExtensionModules they have no independent module flag.
 // Keep the host's required contributions available on builds without the programs.
 func ExtensionAliases() []ExtensionModule {
 	return []ExtensionModule{
-		{ID: "weekly-review", Contributions: []string{"ui/reviews"}, RequiresHTTP: true},
-		{ID: "cache-monitor", Contributions: []string{"ui/cache", "ui/summary"}},
+		{ID: "weekly-review", Contributions: []string{"ui/reviews"}, RequiresHTTP: true, LegacyOptIn: true},
+		{ID: "cache-monitor", Contributions: []string{"ui/cache", "ui/summary"}, LegacyOptIn: true},
 		{ID: "second-opinion", Contributions: []string{"mcp_tools/secondopinion_review"}, RequiresHTTP: true},
 		{ID: "web-publishing", Contributions: []string{"mcp_tools/webpublishing_publish", "mcp_tools/webpublishing_shares_list", "mcp_tools/webpublishing_comments_get"}, RequiresHTTP: true},
 		{ID: "knowledge-history", Contributions: []string{"api/knowledge-history"}, RequiresHTTP: true},
@@ -341,6 +352,17 @@ func ExtensionModules() []ExtensionModule {
 		{ID: "office", Contributions: []string{"skills/persona-office"}},
 		// Wave C7 (#36339): once installed from the official market, the standalone recording extension announces
 		// module.recording while its api/recording contribution is on and withdraws it when disabled or uninstalled.
-		{ID: "recording", Contributions: []string{"api/recording"}, RequiresHTTP: true},
+		{
+			ID:            "recording",
+			Contributions: []string{"api/recording"},
+			RequiresHTTP:  true,
+			HelloCapabilities: []string{
+				assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation,
+				assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
+				assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes,
+				assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription,
+				assistantwire.CapabilityMeetingSpeakers, assistantwire.CapabilityRecordingDay,
+			},
+		},
 	}
 }

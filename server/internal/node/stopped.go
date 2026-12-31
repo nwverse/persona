@@ -4,11 +4,11 @@ import (
 	"context"
 	"log"
 	"path/filepath"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/reclaim"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,7 +47,7 @@ func (n *Node) stoppedRefusal(id string) error {
 }
 
 // freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
-// kept in the session's state too (sessionState.FreshFork), which outlives a node restart (#23004).
+// kept in the session's state too (record.View.FreshFork), which outlives a node restart (#23004).
 func (n *Node) freshFork(id string) bool {
 	n.mu.Lock()
 	fresh := n.freshForks[id]
@@ -55,8 +55,8 @@ func (n *Node) freshFork(id string) bool {
 	if fresh || n.state == nil {
 		return fresh
 	}
-	st, ok := n.state.get(id)
-	return ok && st.FreshFork
+	st, ok := n.state.Get(id)
+	return ok && st.FreshFork()
 }
 
 // forkStarted: session id's branch has run, and is an agent like any other from now on.
@@ -65,13 +65,7 @@ func (n *Node) forkStarted(id string) {
 	delete(n.freshForks, id)
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.update(id, func(v *sessionState) bool {
-			if !v.FreshFork {
-				return false
-			}
-			v.FreshFork = false
-			return true
-		})
+		n.state.StartFreshFork(id)
 	}
 }
 
@@ -108,30 +102,6 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *listRound) {
 	s.ReadOnlyReason = stoppedReason
 }
 
-// keptPane is the pane session id's agent left behind: one Persona opened for it (personaTabToken, or the node's own
-// record on Orca: personaTabLocked), with no agent in it now. ok false when there is none (the user closed it, or a
-// herdr restart dropped its mark, or a node restart the node's record).
-func (n *Node) keptPane(id string) (p host.Agent, ok bool) {
-	if !validID(id) {
-		return p, false
-	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	v := n.panes.View()
-	inUse := map[string]bool{}
-	for _, a := range v.Agents() {
-		inUse[a.PaneID] = true
-	}
-	for _, l := range v.Layouts() {
-		for q := range l.Panes() {
-			if q.PaneID != "" && n.personaTabLocked(v, q) == id && q.Agent == "" && !inUse[q.PaneID] {
-				return q, true
-			}
-		}
-	}
-	return p, false
-}
-
 // inKeptTerminal has the resume of session id (the user's Resume) run in the shell its agent left behind, when that
 // shell is at rest in the session's directory cwd (claude --resume finds a session by its folder); otherwise ctx as
 // it was, and the resume opens a new tab. The pane is the user's from then on, as one picked for "Run Agent Here":
@@ -140,7 +110,7 @@ func (n *Node) inKeptTerminal(ctx context.Context, id, cwd string) context.Conte
 	if adoptedPane(ctx) != nil {
 		return ctx
 	}
-	p, ok := n.keptPane(id) // in the hosts' last snapshots, which every change in the engine refreshes
+	p, ok := n.reclaimer().KeptPane(id) // in the hosts' last snapshots, which every change in the engine refreshes
 	if !ok {
 		return ctx
 	}
@@ -160,7 +130,7 @@ func (n *Node) inKeptTerminal(ctx context.Context, id, cwd string) context.Conte
 		return ctx
 	}
 	names, err := f.PaneForeground(ctx, ref)
-	if err != nil || len(names) == 0 || !allShells(names) {
+	if err != nil || len(names) == 0 || !reclaim.AllShells(names) {
 		return ctx // something else is in front: someone is using it
 	}
 	if cwd != "" && !keptShellIn(launch, paneDir(p), cwd) {
@@ -179,142 +149,7 @@ func keptShellIn(launch host.Launcher, dir, cwd string) bool {
 		return false
 	}
 	if _, cds := launch.(*orcaHost); cds {
-		return isInsideOrEqual(orcaLaunchPath(cwd), orcaLaunchPath(dir))
+		return orcahost.IsInsideOrEqual(orcahost.LaunchPath(cwd), orcahost.LaunchPath(dir))
 	}
 	return filepath.Clean(dir) == filepath.Clean(cwd)
-}
-
-// allShells: every program in front of a pane is a shell.
-func allShells(names []string) bool {
-	for _, name := range names {
-		if !shellProgram(name) {
-			return false
-		}
-	}
-	return true
-}
-
-// finishedTerminal is a terminal a stopped agent left, as panes.close_finished lists it.
-type finishedTerminal struct {
-	Pane        string `json:"pane"`
-	SessionID   string `json:"session_id"`
-	TabID       string `json:"tab_id,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
-	Why         string `json:"why,omitempty"` // a kept one: why it was not closed
-}
-
-// closeFinished is the user's "Close finished terminals" (#4754): it closes the terminals stopped agents left — panes
-// Persona opened for a session (personaTabToken, or the node's record on Orca: personaTabLocked) with no agent in them
-// and only shells in front, looked at again now — only those in only (comma-separated pane ids, what the user
-// confirmed) when given. preview lists them and closes nothing. Nothing calls it on a timer.
-func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (map[string]any, error) {
-	want := map[string]bool{}
-	for _, p := range strings.Split(only, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			want[p] = true
-		}
-	}
-	type cand struct {
-		p  host.Agent
-		h  host.Host
-		id string // the session the pane's mark names (personaTabLocked)
-	}
-	var cands []cand
-	n.mu.Lock()
-	v := n.panes.View()
-	inUse := map[string]bool{}
-	for _, a := range v.Agents() {
-		inUse[a.PaneID] = true
-	}
-	for _, h := range n.hosts.All() {
-		l, _ := v.LayoutOf(h.Kind())
-		for p := range l.Panes() {
-			id := n.personaTabLocked(v, p)
-			if p.PaneID == "" || !validID(id) || p.Agent != "" || inUse[p.PaneID] || len(want) > 0 && !want[p.PaneID] {
-				continue
-			}
-			cands = append(cands, cand{p, h, id})
-		}
-	}
-	n.mu.Unlock()
-	closed, kept := []finishedTerminal{}, []finishedTerminal{}
-	for _, c := range cands {
-		func() {
-			t := finishedTerminal{Pane: c.p.PaneID, SessionID: c.id, TabID: c.p.TabID, WorkspaceID: c.p.WorkspaceID}
-			if !preview {
-				release := n.execution().Recovery().Take(t.SessionID)
-				defer release()
-			}
-			st, _ := n.state.get(t.SessionID)
-			if h, ok := c.h.(*orcaHost); ok && st.OrcaTerminal != nil {
-				var closedOrVerified bool
-				var err error
-				if preview {
-					target, _, checkErr := n.orcaStoppedTarget(ctx, h, t.SessionID, t.Pane, st)
-					closedOrVerified, err = target.Handle != "", checkErr
-				} else {
-					unlock := n.execution().Writes().Take(t.SessionID)
-					defer unlock()
-					closedOrVerified, err = n.closeStoppedOrca(ctx, h, t.SessionID, t.Pane, st, func() error {
-						return n.saveStopCause(ctx, t.SessionID, proto.StopUser)
-					})
-				}
-				if closedOrVerified {
-					closed = append(closed, t)
-					return
-				}
-				if err == nil {
-					err = orca.TerminalChangedRefusal()
-				}
-				t.Why = err.Error()
-				kept = append(kept, t)
-				return
-			}
-			org, ok2 := c.h.(host.Organizer)
-			if !ok2 {
-				t.Why = "this engine cannot close it from here"
-				kept = append(kept, t)
-				return
-			}
-			ref := n.hosts.Ref(c.p.PaneID)
-			var idle bool
-			switch h := c.h.(type) {
-			case restingShell:
-				rest, err := h.PaneShellAtRest(ctx, ref)
-				idle = err == nil && rest
-			case host.ForegroundNamer:
-				names, err := h.PaneForeground(ctx, ref)
-				idle = err == nil && len(names) > 0 && allShells(names)
-			default:
-				t.Why = "this engine cannot close it from here"
-				kept = append(kept, t)
-				return
-			}
-			if !idle {
-				t.Why = "something runs in it" // the user is using it
-				kept = append(kept, t)
-				return
-			}
-			if !preview {
-				if err := n.saveStopCause(ctx, t.SessionID, proto.StopUser); err != nil {
-					t.Why = err.Error()
-					kept = append(kept, t)
-					return
-				}
-				defer n.state.stopped(t.SessionID, proto.StopUser)
-				if err := org.Close(ctx, ref, c.p.WorkspaceID, c.p.TabID); err != nil {
-					t.Why = err.Error()
-					kept = append(kept, t)
-					return
-				}
-				log.Printf("finished terminal %s (session %s): closed by the user", c.p.PaneID, t.SessionID)
-			}
-			closed = append(closed, t)
-		}()
-	}
-	if !preview && len(closed) > 0 {
-		_ = n.refreshHosts(ctx)
-		n.notifySessions()
-	}
-	return map[string]any{"closed": closed, "kept": kept, "preview": preview}, nil
 }

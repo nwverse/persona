@@ -114,7 +114,7 @@ func (s *Service) reconcileSnapshot(ctx context.Context, row db.TodoRow) (reconc
 	for _, ref := range append(slices.Clone(t.PRs), t.PRURL) {
 		fact := reconcile.PRFact{URL: ref}
 		if cached, found := s.blockerReconcile.prs.lookup(normalizeTodoBlockerPRRef(ref), time.Now()); found {
-			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State), cached.merged(), cached.CheckedAt
+			fact.State, fact.Merged, fact.ObservedAt = assistantwire.ReconcilePRState(cached.State()), cached.IsMerged(), cached.CheckedAt()
 		}
 		out.PR = append(out.PR, fact)
 	}
@@ -142,13 +142,13 @@ func (s *Service) reportTodoRecipientInvalid(ctx context.Context, todoID string,
 
 // retryAcceptance posts unanswered ask cards and daily reminders. Save failures wait for the next tick; stale, ended, offline, quiet-held or expired rounds gain no card, and the existing round keys prevent duplicate sends.
 func (s *Service) retryAcceptance(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
 		due := s.accept.CardsDue(ctx)
 		if len(due) == 0 {
 			return // nothing waits: the bot's status is not even asked for
 		}
 		st, stErr := s.chat().Status(ctx)
-		quiet, policy := s.quietModeOn(ctx), s.settings(ctx).OrchestrationPolicy
+		quiet, policy := s.quietModeOn(ctx), s.settings(ctx).Permissions.SavedPolicy()
 		for _, id := range slices.Sorted(maps.Keys(due)) {
 			t, _, readErr := s.todo(ctx, id)
 			if readErr != nil {
@@ -183,7 +183,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 			turn.End()
 			if done != nil {
 				if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
-					s.tasks.turns.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
+					s.tasks.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
 				}
 			}
 		}
@@ -191,7 +191,7 @@ func (s *Service) retryAcceptance(now time.Time) {
 }
 
 func (s *Service) remindAcceptance(now time.Time) {
-	s.tasks.turns.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
+	s.tasks.judging.RunTimeout(context.Background(), "", time.Minute, func(ctx context.Context) {
 		loc := s.location(ctx)
 		local := now.In(loc)
 		hh, mm := s.briefingClock(ctx)
@@ -211,7 +211,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			s.logf("acceptance reminders: low-distraction mode, %d left to the briefing without a card", len(due))
 			return
 		}
-		policy := s.settings(ctx).OrchestrationPolicy
+		policy := s.settings(ctx).Permissions.SavedPolicy()
 		for _, id := range slices.Sorted(maps.Keys(due)) {
 			t, _, readErr := s.todo(ctx, id)
 			if readErr != nil {
@@ -235,7 +235,7 @@ func (s *Service) remindAcceptance(now time.Time) {
 			done := s.accept.ReminderPosted(ctx, id, &cp, mid, now)
 			if done != nil {
 				if err := s.chat().UpdateCard(ctx, mid, s.acceptCard(ctx, t, *done, false)); err != nil {
-					s.tasks.turns.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
+					s.tasks.judging.LogErr(err, s.logf, "task %s: acceptance card: %v", id)
 				}
 			}
 		}
@@ -266,7 +266,7 @@ func (s *Service) briefingClock(ctx context.Context) (int, int) {
 func (s *Service) snapshotUnaccepted(ctx context.Context, loc *time.Location) ([]prompts.SnapshotAccept, int) {
 	waiting, _ := s.accept.Waiting(ctx, nil, false)
 	list := slices.SortedFunc(maps.Keys(waiting), func(a, b string) int { return waiting[a].AskedAt.Compare(waiting[b].AskedAt) })
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	var out []prompts.SnapshotAccept
 	ended := map[string]time.Time{}
 	total := 0

@@ -19,7 +19,7 @@ type orcaHost struct {
 	*orcahost.Host
 	c                 *orcahost.Runtime
 	scan              func() (map[string][]orca.Proc, error)
-	inspectCloseShell func(context.Context, orcaTerminalOwner, int) (orcaShell, bool)
+	inspectCloseShell func(context.Context, orca.TerminalOwner, int) (orca.Shell, bool)
 	termSize          func(context.Context, int) (int, int, error)
 	mu                sync.Mutex
 	agentTabs         map[string]orcaStartTerminal
@@ -34,7 +34,7 @@ func newOrcaEngineHost(logf engineLog) host.Host {
 }
 
 func newOrcaHost(client *orcahost.Runtime) *orcaHost {
-	h := &orcaHost{c: client, scan: orcaScan, inspectCloseShell: inspectOrcaCloseShell}
+	h := &orcaHost{c: client, scan: orcaScan, inspectCloseShell: orcaCloseInspector().Inspect}
 	h.Host = orcahost.New(client, orcaLocal{h})
 	return h
 }

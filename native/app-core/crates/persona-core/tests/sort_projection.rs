@@ -622,6 +622,23 @@ fn since_query_filters_by_updated_at() {
 }
 
 #[test]
+fn since_and_row_order_use_instants_not_local_clock_times() {
+    let input: Input = serde_json::from_value(serde_json::json!({
+        "sessions": [
+            {"machine_id":"m", "session_id":"early", "state":"idle", "updated_at":"2026-01-01T08:00:00+08:00"},
+            {"machine_id":"m", "session_id":"later", "state":"idle", "updated_at":"2025-12-31T18:30:00.001-05:30"},
+            {"machine_id":"m", "session_id":"old", "state":"idle", "updated_at":"2025-12-31T23:59:59Z"},
+            {"machine_id":"m", "session_id":"invalid", "state":"idle", "updated_at":"2026-01-01T01:00:00+00:60"}
+        ],
+        "machines":[{"id":"m", "name":"Machine"}], "pins":{}, "mutes":{},
+        "settings":{"grouping":"state", "quick":"all", "query":"since:24h", "now":"2026-01-02T08:00:00+08:00"}
+    }))
+    .unwrap();
+    let result = persona_core::sort::project(&input);
+    assert_eq!(result.groups[0].rows, ["m/later", "m/early"]);
+}
+
+#[test]
 fn background_waiting_quick_filter_shows_only_rank_4() {
     // BackgroundWaiting quick filter should only show rank-4 (background waiting) section.
     let input: Input = serde_json::from_value(serde_json::json!({
@@ -872,6 +889,38 @@ fn nested_rows_and_folded_children_match_ios_counts() {
         actual["groups"][0]["spoken"],
         serde_json::json!("7 个工作中，1 个后台等待中")
     );
+}
+
+#[test]
+fn word_search_lowercases_whole_fields_without_joining_them() {
+    // Dotted capital I expands; final sigma depends on its context. A word can match either field but cannot
+    // span the boundary, and a later word must still be able to match the first field.
+    for title in ["İstanbul", "ΟΣ", "Café", "Rust"] {
+        for suffix in ["Branch", "ÉTÉ", "Project"] {
+            for query in [
+                format!("{suffix} {title}"),
+                format!("{title}{suffix}"),
+                "i\u{307}stan".into(),
+                "ος".into(),
+            ] {
+                let input: Input = serde_json::from_value(serde_json::json!({
+                    "sessions":[{"machine_id":"node","session_id":"one","title":title,"space_name":suffix,"state":"working"}],
+                    "machines":[], "pins":{}, "mutes":{},
+                    "settings":{"grouping":"state", "quick":"all", "search_scope":"title", "query":query, "inventory":true}
+                })).unwrap();
+                let wanted = query.split_whitespace().all(|word| {
+                    [title, suffix]
+                        .iter()
+                        .any(|field| field.to_lowercase().contains(&word.to_lowercase()))
+                });
+                assert_eq!(
+                    !persona_core::sort::project(&input).filtered.unwrap().is_empty(),
+                    wanted,
+                    "{query}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

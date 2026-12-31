@@ -846,6 +846,70 @@ func RelayRateDue(pairTs, fromTs []time.Time, window time.Duration, pairMax, fro
 	return due, count, limit, what
 }
 
+// RenderWorkerSupervise keeps task leader diagnostics within the legacy field limits.
+// Spend any remaining inline space on report text after reserving delivery evidence and instructions.
+func RenderWorkerSupervise(entries []prompts.SuperviseEntry, maxBytes int) string {
+	bounded := legacyEvidencePreviews(entries)
+	text := prompts.RenderWorkerSupervise(bounded)
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	const reportHeaderBytes = len("\n   It said:\n")
+	out, reports := slices.Clone(bounded), 0
+	for i, e := range bounded {
+		if e.Said != "" {
+			out[i].Said = ""
+			reports++
+		}
+	}
+	if reports == 0 {
+		return text
+	}
+	remaining := maxBytes - len(prompts.RenderWorkerSupervise(out))
+	if remaining <= 0 {
+		return text // Keep the bounded reports when protected content alone needs the relay's overflow handling.
+	}
+	for i, e := range bounded {
+		if e.Said == "" {
+			continue
+		}
+		room := remaining/reports - reportHeaderBytes
+		reports--
+		if evidenceBytes(e.Said) <= room {
+			out[i].Said = e.Said
+		} else {
+			out[i].Said = workerReportExcerpt(entries[i].Said, min(len(e.Said), room), room)
+		}
+		if out[i].Said == "" {
+			return text // Let the relay handle overflow with every report present.
+		}
+		remaining -= evidenceBytes(out[i].Said) + reportHeaderBytes
+	}
+	if preview := prompts.RenderWorkerSupervise(out); len(preview) <= maxBytes {
+		return preview
+	}
+	return text
+}
+
+func workerReportExcerpt(report string, maxBytes, room int) string {
+	var best string
+	for lo, hi := 1, maxBytes; lo <= hi; {
+		mid := lo + (hi-lo)/2
+		excerpt := legacyDiagnosticExcerpt(report, "agent report", mid)
+		if evidenceBytes(excerpt) > room {
+			hi = mid - 1
+			continue
+		}
+		lo = mid + 1
+		body := strings.TrimSpace(excerpt)
+		if body != "" && body != "…" &&
+			!(strings.HasPrefix(body, "… [agent report truncated: ") && !strings.Contains(body, "\n")) {
+			best = excerpt
+		}
+	}
+	return best
+}
+
 // RenderSuperviseDigest renders a sorted, coalesced supervision entry list with all kind-derived header flags populated.
 func RenderSuperviseDigest(
 	level string,
@@ -855,7 +919,7 @@ func RenderSuperviseDigest(
 	sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided,
 	sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox string,
 ) string {
-	return prompts.RenderSupervise(prompts.Supervise{
+	spec := prompts.Supervise{
 		Level: level, Entries: entries, Leader: leader, Background: background,
 		PromptContextDedup: promptContextDedup, Fresh: fresh, Side: side, Escalated: escalated,
 		BackgroundEscalated: slices.ContainsFunc(entries, func(e prompts.SuperviseEntry) bool { return e.Kind == sigEscalated && e.Background }),
@@ -870,16 +934,37 @@ func RenderSuperviseDigest(
 		Asked:       asked,
 		AskMinutes:  askMinutes,
 		PushGrading: asked && quietMode,
-	})
+	}
+	spec.Entries = legacyEvidencePreviews(entries)
+	base := prompts.RenderSupervise(spec)
+	if !side {
+		if preview := compactEvidencePreview(entries, promptContextDedup); preview != nil {
+			spec.Entries = preview
+			if text := prompts.RenderSupervise(spec); len(text) <= len(base) {
+				return text
+			}
+		}
+	}
+	return base
 }
 
 // MissingSupervisors distinguishes an absent conversation from a failed inventory read.
 // A logical conversation may move between its home and its current execution node.
 func MissingSupervisors(ctx context.Context, primary string, machines, ids []string, sessions func(context.Context, string) ([]proto.Session, error), canonical func(string) string, resolve func(string) (string, string)) ([]proto.Session, map[string]bool) {
+	list, missing, _ := SupervisorRows(ctx, primary, machines, ids, sessions, canonical, resolve)
+	return list, missing
+}
+
+// SupervisorRows resolves missing status and the authoritative proto.Session row for each id
+// by matching both canonical machine identity and session ID. It prefers the resolved execution
+// machine over the home machine and never lets an unrelated machine's same-ID row shadow it.
+func SupervisorRows(ctx context.Context, primary string, machines, ids []string, sessions func(context.Context, string) ([]proto.Session, error), canonical func(string) string, resolve func(string) (string, string)) ([]proto.Session, map[string]bool, map[string]proto.Session) {
 	list, err := sessions(ctx, primary)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
+	primaryKey := canonical(primary)
+	byMachine := map[string][]proto.Session{primaryKey: list}
 	listed := map[string]bool{}
 	for _, row := range list {
 		listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
@@ -897,7 +982,7 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 			machines = append(machines, execution)
 		}
 	}
-	seen := map[string]bool{canonical(primary): true}
+	seen := map[string]bool{primaryKey: true}
 	unknown := map[string]bool{}
 	for _, mid := range machines {
 		key := canonical(mid)
@@ -910,15 +995,34 @@ func MissingSupervisors(ctx context.Context, primary string, machines, ids []str
 			unknown[key] = !errors.Is(err, apierr.ErrOffline)
 			continue
 		}
+		byMachine[key] = rows
 		for _, row := range rows {
 			listed[row.SessionID] = listed[row.SessionID] || row.Status != proto.StatusOffline
 		}
 	}
-	missing := map[string]bool{}
-	for id, pair := range homes {
-		missing[id] = !listed[id] && !unknown[pair[0]] && !unknown[pair[1]]
+	findOnline := func(machineKey, id string) (proto.Session, bool) {
+		for _, row := range byMachine[machineKey] {
+			if row.SessionID == id && row.Status != proto.StatusOffline && (row.MachineID == "" || canonical(row.MachineID) == machineKey) {
+				return row, true
+			}
+		}
+		return proto.Session{}, false
 	}
-	return list, missing
+	missing := map[string]bool{}
+	authRows := map[string]proto.Session{}
+	for id, pair := range homes {
+		homeKey, execKey := pair[0], pair[1]
+		missing[id] = !listed[id] && !unknown[homeKey] && !unknown[execKey]
+		homeRow, hasHome := findOnline(homeKey, id)
+		if execKey != homeKey && hasHome && canonical(string(homeRow.ExecutionMachineID())) == execKey {
+			authRows[id] = homeRow
+		} else if row, ok := findOnline(execKey, id); ok {
+			authRows[id] = row
+		} else if hasHome {
+			authRows[id] = homeRow
+		}
+	}
+	return list, missing, authRows
 }
 
 // ReviewRefusalRetryable requires evidence about all attempts, including a

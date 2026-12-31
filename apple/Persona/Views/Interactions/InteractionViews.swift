@@ -29,7 +29,8 @@ extension Interaction {
         if kind == .elicitation {
             return elicitation?.isURL == true ? String(localized: "MCP Link Needs You") : String(localized: "MCP Form Needs You")
         }
-        if let name = agentName(session: session) {
+        // A bot asks under its own name, whichever agent it runs (#50237).
+        if let name = botName ?? session?.botName ?? agentName(session: session) {
             switch kind {
             case .question: return String(localized: "\(name) Has a Question")
             case .permission: return String(localized: "\(name) Is Waiting for Your Approval")
@@ -73,6 +74,7 @@ struct InteractionPreviewCard: View {
     var sessionTitleOverride: String? = nil
     /// Why this card cannot be answered from here (`Interaction.answerBlock`), when known by the caller.
     var blocked: AnswerBlock? = nil
+    @State var interruptingUID: String? = nil
     var open: () -> Void
 
     var body: some View {
@@ -91,8 +93,13 @@ struct InteractionPreviewCard: View {
                 QuestionContextEvidence(context: context).id(interaction.uid)
             }
             quickActions.disabled(interaction.answerDeliveryState?.blocksAnswer == true)
-            if let delivery = interaction.answerDeliveryState {
-                AnswerDeliveryRow(delivery: delivery)
+            if interaction.answerDeliveryState != nil {
+                AnswerDeliveryRow(
+                    interaction: interaction,
+                    canInterrupt: canInterruptQueuedAnswer,
+                    interrupting: isInterruptingQueuedAnswer,
+                    onSend: { sendQueuedInterrupt() }
+                )
             }
         }
         .modifier(PreviewChrome(on: !inCell))
@@ -249,6 +256,7 @@ struct InteractionPanel: View {
     @Environment(\.cardDock) var dock
     @State var handBackHeight: CGFloat = 0
     @State var handingBack = false
+    @State var interruptingUID: String? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -282,9 +290,14 @@ struct InteractionPanel: View {
                         .disabled(back.disabled || answerLocked || handingBack)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { handBackHeight = $0 }
                 }
-                if let delivery {
-                    AnswerDeliveryRow(delivery: delivery)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { deliveryHeight = $0 }
+                if delivery != nil {
+                    AnswerDeliveryRow(
+                        interaction: interaction,
+                        canInterrupt: canInterruptQueuedAnswer,
+                        interrupting: isInterruptingQueuedAnswer,
+                        onSend: { sendQueuedInterrupt() }
+                    )
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { deliveryHeight = $0 }
                 }
                 RuleSuggestionLine(suggestion: interaction.suggestion,
                                    card: .interaction(uid: interaction.uid, manager: interaction.manager),
@@ -781,6 +794,7 @@ struct PermissionForm: View {
     @State var answerState = InteractionAnswerState()
 
     @ViewBuilder var answers: some View {
+        let bodyBlocked = interaction.outboundMessageReview?.isBlocked == true
         HStack {
             Button { send(Resolution(allow: false)) } label: {
                 Text("Deny").lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
@@ -790,6 +804,7 @@ struct PermissionForm: View {
                 Text("Allow [Notification Actions ce7ef2]").lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
             }
             .themedButton(prominent: true)
+            .disabled(bodyBlocked)
         }
         .controlSize(.large)
         if let phrase = interaction.ownerApprovalPhrase {
@@ -802,6 +817,7 @@ struct PermissionForm: View {
                     .frame(maxWidth: .infinity)
             }
             .themedButton()
+            .disabled(bodyBlocked)
             .accessibilityIdentifier("owner-approval-exact-reply")
         }
         if interaction.offersAlways {
@@ -812,6 +828,7 @@ struct PermissionForm: View {
             .minimumScaleFactor(0.8)
             .font(Theme.Font.caption)
             .frame(maxWidth: .infinity)
+            .disabled(bodyBlocked)
             if let scope = interaction.alwaysScopeDetail {
                 Text(scope).font(Theme.Font.caption).foregroundStyle(.secondary)
             }
@@ -829,6 +846,7 @@ struct AgentPermissionForm: View {
     @FocusState var whyFocused: Bool
 
     @ViewBuilder var answers: some View {
+        let bodyBlocked = interaction.outboundMessageReview?.isBlocked == true
         HStack {
             Button { send(Resolution(allow: false)) } label: {
                 Text("Deny").lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
@@ -838,6 +856,7 @@ struct AgentPermissionForm: View {
                 Text("Approve [Interaction Views 905819]").lineLimit(1).minimumScaleFactor(0.8).frame(maxWidth: .infinity)
             }
             .themedButton(prominent: true)
+            .disabled(bodyBlocked)
         }
         .controlSize(.large)
         if interaction.offersAlways {
@@ -852,6 +871,7 @@ struct AgentPermissionForm: View {
             }
             .font(Theme.Font.caption)
             .frame(maxWidth: .infinity)
+            .disabled(bodyBlocked)
             .accessibilityIdentifier("codex-always")
             if (interaction.alwaysLabel ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                let scope = interaction.alwaysScopeDetail {

@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -62,11 +64,11 @@ func (s *Service) stalledCloseDue(ctx context.Context, t Todo, c proto.Session, 
 		return time.Time{}, false
 	}
 	if spinning {
-		if handled, known := s.stalledHandled(ctx, t.ID, sigNoProgress, c.SessionID, npSig.Key); !known || handled {
+		if handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigNoProgress, c.SessionID, npSig.Key); !known || handled {
 			return time.Time{}, false
 		}
 	} else {
-		if handled, known := s.stalledHandled(ctx, t.ID, sigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved)); !known || handled {
+		if handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved)); !known || handled {
 			return time.Time{}, false
 		}
 	}
@@ -84,14 +86,14 @@ func (s *Service) timeoutActivityAfter(ctx context.Context, t Todo, c proto.Sess
 	}
 	npSig, spinning := s.noProgressSignal(t, c, now)
 	if spinning {
-		handled, known := s.stalledHandled(ctx, t.ID, sigNoProgress, c.SessionID, npSig.Key)
+		handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigNoProgress, c.SessionID, npSig.Key)
 		return !known || handled
 	}
 	moved := taskprojection.LastSessionProgress(c)
 	if moved.After(intent) {
 		return true
 	}
-	handled, known := s.stalledHandled(ctx, t.ID, sigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved))
+	handled, known := s.stalledHandled(ctx, t.ID, supervisequeue.SigStalled, c.SessionID, stalledSignalKey(c.SessionID, moved))
 	return !known || handled
 }
 
@@ -102,17 +104,17 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 	if task.Supervision == nil || task.DoneAt != nil {
 		return
 	}
-	state := task.Supervision.state(task)
+	state := task.Supervision.StateOf(task)
 	switch state {
-	case reviewPending, reviewNeedsUser, reviewUserCheck, reviewParked, reviewTimedOut:
+	case todobook.ReviewPending, todobook.ReviewNeedsUser, todobook.ReviewUserCheck, todobook.ReviewParked, reviewTimedOut:
 		return
 	}
 	recovering := state == reviewClosing
-	superseded := supersededAgents(task, agents)
-	currentAgents := currentTaskAgents(agents, superseded)
+	superseded := todobook.SupersededAgents(task, agents)
+	currentAgents := todobook.CurrentTaskAgents(agents, superseded)
 	expected := 0
 	for _, a := range task.Agents {
-		if a.active() && !superseded[[2]string{a.MachineID, a.SessionID}] {
+		if a.Active() && !superseded[[2]string{a.MachineID, a.SessionID}] {
 			expected++
 		}
 	}
@@ -151,13 +153,13 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 	defer s.supervise.writeMu.Unlock()
 	current, ok := s.todoNow(task.ID)
 	if !ok || current.DoneAt != nil || current.Supervision == nil ||
-		!current.Supervision.UpdatedAt.Equal(task.Supervision.UpdatedAt) || current.Supervision.state(current) != state {
+		!current.Supervision.UpdatedAt.Equal(task.Supervision.UpdatedAt) || current.Supervision.StateOf(current) != state {
 		return
 	}
 	s.todos.mu.RLock()
 	owned := true
 	for _, a := range current.Agents {
-		if a.active() && s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] != task.ID {
+		if a.Active() && s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] != task.ID {
 			owned = false
 		}
 	}
@@ -172,7 +174,7 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 			}
 			v.State = ""
 			if v.Round > 0 {
-				v.State = reviewRework
+				v.State = todobook.ReviewRework
 			}
 			return true
 		}, nil)
@@ -263,7 +265,7 @@ func (s *Service) closeStalledTask(ctx context.Context, task Todo, agents []prot
 // user's explicit Continue. The node fills in the session's original launcher, transcript and workspace.
 func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMessage, error) {
 	current, ok := s.todoNow(task.ID)
-	if !ok || current.Supervision == nil || current.Supervision.state(current) != reviewTimedOut {
+	if !ok || current.Supervision == nil || current.Supervision.StateOf(current) != reviewTimedOut {
 		return s.todoView(ctx, task.ID)
 	}
 	agents := s.taskAgents(ctx, current)
@@ -281,7 +283,7 @@ func (s *Service) continueTimedOut(ctx context.Context, task Todo) (json.RawMess
 	}
 	defer func() { s.tasks.starts.Finish(st, proto.Session{}, false) }()
 	for _, a := range current.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
 		if c, found := byID[[2]string{a.MachineID, a.SessionID}]; found && !stoppedAgent(c) {
@@ -319,7 +321,7 @@ func (s *Service) clearTimedOut(ctx context.Context, id string) error {
 		}
 		v.State = ""
 		if v.Round > 0 {
-			v.State = reviewRework
+			v.State = todobook.ReviewRework
 		}
 		return true
 	})

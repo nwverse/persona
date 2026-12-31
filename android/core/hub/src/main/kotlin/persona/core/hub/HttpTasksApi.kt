@@ -146,6 +146,8 @@ private val PRE_HANDLER_WRITE_CODES = setOf("tasks_contracts_unavailable")
 
 /** The feature a feed read declares: the app clips the feed itself, so a read without since gets all of it (#23048). */
 internal const val FeedFullFeature = "feed_full"
+/** The timeline cards a tail read asks for: a few screens of a busy conversation (the hub allows 500). */
+private const val FeedTailItems = 200
 
 private val JsonMediaType = "application/json".toMediaType()
 
@@ -476,10 +478,15 @@ class HttpTasksApi internal constructor(
         return PushInterceptsResponse(rows)
     }
 
-    override suspend fun taskAgent(key: persona.core.contracts.SessionKey): persona.core.contracts.Session? {
+    override suspend fun taskAgent(key: persona.core.contracts.SessionKey) = exactRow(key, archived = false)
+
+    override suspend fun knownAgent(key: persona.core.contracts.SessionKey) =
+        exactRow(key, archived = features?.value?.contains(persona.core.contracts.api.AgentArchives.FEATURE) == true)
+
+    private suspend fun exactRow(key: persona.core.contracts.SessionKey, archived: Boolean): persona.core.contracts.Session? {
         if (features?.value?.contains("sessions_lookup") != true) return null
         val response = call(path("sessions", query = mapOf("summary" to "0", "limit" to "1",
-            "machine_id" to key.machineId, "session_id" to key.sessionId)))
+            "machine_id" to key.machineId, "session_id" to key.sessionId) + if (archived) mapOf("include_archived" to "1") else emptyMap()))
         return JsonCodec.decodeFromJsonElement<persona.core.contracts.SessionsResponse>(response)
             .sessions.firstOrNull { it.key == key }
     }
@@ -2515,14 +2522,54 @@ class HttpTasksApi internal constructor(
         readFeed(conversation, since, null, feedOwner(conversation), paginated = false)
 
     override fun feedPages(conversation: String): persona.core.contracts.api.FeedPageReader {
-        val owner = feedOwner(conversation)
-        var snapshotLoaded = false
-        return persona.core.contracts.api.FeedPageReader { since, cursor ->
-            val skipSnapshot = cursor != null && snapshotLoaded
-            readFeed(conversation, since, cursor, owner, paginated = true, skipSnapshot = skipSnapshot).also {
-                if (cursor == null) snapshotLoaded = true
+        val feedOwner = feedOwner(conversation)
+        return object : persona.core.contracts.api.FeedPageReader {
+            private var snapshotLoaded = false
+            override val owner = feedOwner
+
+            override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                val skipSnapshot = cursor != null && snapshotLoaded
+                return readFeed(conversation, since, cursor, owner, paginated = true, skipSnapshot = skipSnapshot).also {
+                    if (cursor == null) snapshotLoaded = true
+                }
             }
+
+            override suspend fun tail(cursor: String?) = feedTail(conversation, owner, cursor)
         }
+    }
+
+    /** Whether [owner] says it has tail reads. A start may ask before the roster is there: it is read first then. */
+    private suspend fun hasFeedTail(owner: String): Boolean {
+        val hub = AssistantManagerChoice.current.value.hubId
+        val roster = AssistantManagerChoice.roster(hub) ?: try {
+            JsonCodec.decodeFromJsonElement(ManagerRoster.serializer(), call(path("managers")))
+                .also { AssistantManagerChoice.noteRoster(it, hub) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null // A hub without managers, or none to be had now: the ordinary read goes everywhere.
+        }
+        return roster?.manager(owner)?.feedTail == true
+    }
+
+    private suspend fun feedTail(conversation: String, owner: String, cursor: String?): persona.core.contracts.api.FeedTail? {
+        if (!cursor.isNullOrEmpty()) return persona.core.contracts.api.FeedTail(readFeedTail(conversation, owner, "pending_cursor" to cursor), null)
+        if (!hasFeedTail(owner)) return null
+        val first = readFeedTail(conversation, owner, "tail" to FeedTailItems.toString())
+        // Rolled back since the roster was read: it ignores the parameter and answers with its ordinary window.
+        if (first.watermark.isNullOrEmpty()) return null
+        return persona.core.contracts.api.FeedTail(first, oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() })
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private suspend fun readFeedTail(conversation: String, owner: String, selector: Pair<String, String>): FeedResponse {
+        val (response, _) = streamGet(
+            path("assistant", "conversations", conversation, "feed", query = mapOf(ManagerQuery to owner, selector)),
+            FeedResponse.streamingSerializer(),
+        ) { FeedResponse() }
+        (response.items + response.pendingItems).forEach { feedOwners.putIfAbsent(it.id, owner) }
+        conversationOwners.putIfAbsent(conversation, owner)
+        return response
     }
 
     @OptIn(ExperimentalSerializationApi::class)

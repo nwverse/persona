@@ -9,6 +9,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -71,14 +72,13 @@ func TestPrivateApprovalQueuedResultRenewsJustMeAfterRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var queued relayMsg
+	var queued relay.Message
 	waitFor(t, "Private approval result in the durable queue", func() bool {
-		ft.s.relays.mu.Lock()
-		defer ft.s.relays.mu.Unlock()
-		if !ft.s.relayLocked(context.Background()) || len(ft.s.relays.st.Queue["s1"]) != 1 {
+		rs := relayNow(t, ft.s)
+		if !ft.s.relays.EnsureLoaded(context.Background()) || len(rs.Queue["s1"]) != 1 {
 			return false
 		}
-		queued = ft.s.relays.st.Queue["s1"][0]
+		queued = rs.Queue["s1"][0]
 		return true
 	})
 	if !queued.Private {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +14,7 @@ import (
 
 func TestEvaluateCallerThreeTierAndTrustMatrix(t *testing.T) {
 	// 1. Non-autonomous tiers always fail closed even for verified main conversation.
-	for _, policy := range []string{"", settings.OrchestrationGuided, settings.LegacyOrchestrationModelLed, "unknown_future_tier"} {
+	for _, policy := range []string{"", permissions.OrchestrationGuided, permissions.LegacyOrchestrationModelLed, "unknown_future_tier"} {
 		dec := EvaluateCaller(NewCallerContext(policy, "srv", "main-1").WithRoles(true, false, false, false))
 		if dec.Allowed() || dec.Reason() != "policy_not_autonomous" {
 			t.Fatalf("policy=%q: got allowed=%v reason=%q, want denied policy_not_autonomous", policy, dec.Allowed(), dec.Reason())
@@ -34,7 +35,7 @@ func TestEvaluateCallerThreeTierAndTrustMatrix(t *testing.T) {
 	}
 	for _, tc := range roleCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {
-			dec := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "sess-1").
+			dec := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "sess-1").
 				WithRoles(tc.main, tc.lead, tc.bg, tc.st))
 			if !dec.Allowed() || dec.Role() != tc.wantRole {
 				t.Fatalf("got allowed=%v role=%q reason=%q, want allowed=true role=%q", dec.Allowed(), dec.Role(), dec.Reason(), tc.wantRole)
@@ -50,52 +51,52 @@ func TestEvaluateCallerThreeTierAndTrustMatrix(t *testing.T) {
 	}{
 		{
 			name:   "missing_machine",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "", "main-1").WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "", "main-1").WithRoles(true, false, false, false),
 			reason: "unauthenticated_caller",
 		},
 		{
 			name:   "missing_session",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "").WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "").WithRoles(true, false, false, false),
 			reason: "unauthenticated_caller",
 		},
 		{
 			name:   "unauthenticated_flag",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithUnauthenticated(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithUnauthenticated(true).WithRoles(true, false, false, false),
 			reason: "unauthenticated_caller",
 		},
 		{
 			name:   "trust_verification_error_fail_closed",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithTrustVerificationError(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithTrustVerificationError(true).WithRoles(true, false, false, false),
 			reason: "trust_verification_unavailable",
 		},
 		{
 			name:   "web_bundle_review",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "web_bundle_review:1").WithWebBundleReview(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "web_bundle_review:1").WithWebBundleReview(true).WithRoles(true, false, false, false),
 			reason: "web_bundle_review_session",
 		},
 		{
 			name:   "guest_session",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false),
 			reason: "guest_session",
 		},
 		{
 			name:   "external_watch_wake_turn",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithExternalWatchWake(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithExternalWatchWake(true).WithRoles(true, false, false, false),
 			reason: "external_watch_wake_turn",
 		},
 		{
 			name:   "external_origin_inbox_or_ext",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithExternalOrigin(true).WithRoles(true, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithExternalOrigin(true).WithRoles(true, false, false, false),
 			reason: "external_origin_session",
 		},
 		{
 			name:   "external_data_turn",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "lead-1").WithExternalDataTurn(true).WithRoles(false, true, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "lead-1").WithExternalDataTurn(true).WithRoles(false, true, false, false),
 			reason: "external_data_turn",
 		},
 		{
 			name:   "ordinary_untrusted_role",
-			ctx:    NewCallerContext(settings.OrchestrationAutonomous, "srv", "standalone-agent").WithRoles(false, false, false, false),
+			ctx:    NewCallerContext(permissions.OrchestrationAutonomous, "srv", "standalone-agent").WithRoles(false, false, false, false),
 			reason: "untrusted_caller_role",
 		},
 	}
@@ -110,8 +111,8 @@ func TestEvaluateCallerThreeTierAndTrustMatrix(t *testing.T) {
 }
 
 func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	untrustedGuest := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	untrustedGuest := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
 
 	// Allowed PR-2 internal core tools.
@@ -502,7 +503,7 @@ func TestEvaluatePreparedCardCoreAllowlistAndRedlines(t *testing.T) {
 }
 
 func TestEvaluateAgentCardPermissionsPlanAndPhysicalBoundary(t *testing.T) {
-	trustedTask := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "worker-1").WithRoles(false, false, false, true))
+	trustedTask := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "worker-1").WithRoles(false, false, false, true))
 
 	// Local coding tools, plan cards, and PR-3 outward/extension/device tools are auto-approved with typed action kinds.
 	allowedAgentCases := []struct {
@@ -598,8 +599,8 @@ func TestAutonomousCardResolutionForMode(t *testing.T) {
 }
 
 func TestEvaluateTaskPlanParkWatchAndRoutineCheck(t *testing.T) {
-	trustedLeader := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
-	guidedLeader := EvaluateCaller(NewCallerContext(settings.OrchestrationGuided, "srv", "lead-1").WithRoles(false, true, false, false))
+	trustedLeader := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
+	guidedLeader := EvaluateCaller(NewCallerContext(permissions.OrchestrationGuided, "srv", "lead-1").WithRoles(false, true, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
 
 	// task_plan
@@ -612,11 +613,29 @@ func TestEvaluateTaskPlanParkWatchAndRoutineCheck(t *testing.T) {
 	if dec := EvaluateTaskPlan(trustedLeader, true, "", false); dec.Allowed() {
 		t.Fatal("confirmsOutbound privacy-space task_plan must remain gated")
 	}
-	if dec := EvaluateTaskPlan(trustedLeader, false, "outward", false); !dec.Allowed() || dec.Target() != "task_plan:outward" {
+	if dec := EvaluateTaskPlan(trustedLeader, false, "outward", false); !dec.Allowed() || dec.ActionKind() != assistantwire.AutonomousActionTaskPlan || dec.Target() != "task_plan:outward" || dec.Reason() != "autonomous_task_plan" {
 		t.Fatalf("outward owner_step task_plan must be allowed under PR-3 autonomous: %+v", dec)
 	}
-	if dec := EvaluateTaskPlan(trustedLeader, false, "irreversible", false); dec.Allowed() {
-		t.Fatal("an irreversible plan needs the owner's Start even in autonomous mode")
+	if dec := EvaluateTaskPlan(trustedLeader, false, "  OUTWARD  ", false); !dec.Allowed() || dec.Target() != "task_plan:outward" {
+		t.Fatalf("a padded mixed-case outward owner_step must be allowed: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, "irreversible", false); dec.Allowed() || dec.Reason() != "irreversible_plan_owner_start_required" {
+		t.Fatalf("an irreversible plan needs the owner's Start even in autonomous mode: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, "money", false); dec.Allowed() || dec.Reason() != "money_plan_owner_start_required" {
+		t.Fatalf("a money plan needs the owner's Start even in autonomous mode: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, " money ", false); dec.Allowed() || dec.Reason() != "money_plan_owner_start_required" {
+		t.Fatalf("a padded money owner_step must also need the owner's Start: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, " MONEY ", false); dec.Allowed() || dec.Reason() != "money_plan_owner_start_required" {
+		t.Fatalf("a padded mixed-case money owner_step must also need the owner's Start: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, "bribe", false); dec.Allowed() || dec.Reason() != "unknown_owner_step_owner_start_required" {
+		t.Fatalf("an unknown owner_step must fail closed: %+v", dec)
+	}
+	if dec := EvaluateTaskPlan(trustedLeader, false, "   ", false); !dec.Allowed() || dec.Target() != "task_plan" {
+		t.Fatalf("a blank owner_step counts as empty: %+v", dec)
 	}
 	if dec := EvaluateTaskPlan(trustedLeader, true, "outward", false); dec.Allowed() {
 		t.Fatal("privacy-space confirmsOutbound must still block outward owner_step task_plan")
@@ -645,9 +664,53 @@ func TestEvaluateTaskPlanParkWatchAndRoutineCheck(t *testing.T) {
 	}
 }
 
+func TestRecordTaskPlanAuditOnlyForOutward(t *testing.T) {
+	trustedLeader := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "lead-1").WithRoles(false, true, false, false))
+	for _, tc := range []struct {
+		step     string
+		allowed  bool
+		wantSize int
+	}{
+		{step: "outward", allowed: true, wantSize: 1},
+		{step: "money", allowed: false, wantSize: 0},
+		{step: "irreversible", allowed: false, wantSize: 0},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			engine, store := NewEngine(), newMemSettingStore()
+			if got := engine.RecordPlan(t.Context(), store, trustedLeader, false, tc.step, true, "plan_1", 2, false); got != tc.allowed {
+				t.Fatalf("RecordPlan(%s) = %v, want %v", tc.step, got, tc.allowed)
+			}
+			list, err := engine.List(t.Context(), store, NewListFilter(10))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list.Entries) != tc.wantSize || list.Total != tc.wantSize {
+				t.Fatalf("RecordPlan(%s) audit entries = %+v, want %d", tc.step, list, tc.wantSize)
+			}
+			if !tc.allowed {
+				return
+			}
+			row := list.Entries[0]
+			if row.ActionKind != assistantwire.AutonomousActionTaskPlan || row.ToolName != "task_plan" ||
+				row.Target != "plan_1" || row.Summary != "Authorize 2 tasks" || row.BeforeSummary != "" ||
+				row.CallerRole != assistantwire.AutonomousCallerDirectionLeader {
+				t.Fatalf("outward task_plan audit entry = %+v", row)
+			}
+		})
+	}
+	engine, store := NewEngine(), newMemSettingStore()
+	if engine.RecordPlan(t.Context(), store, trustedLeader, false, "outward", true, "plan_1", 1, false) == false {
+		t.Fatal("outward task_plan should be audited")
+	}
+	guided := EvaluateCaller(NewCallerContext(permissions.OrchestrationGuided, "srv", "lead-1").WithRoles(false, true, false, false))
+	if engine.RecordPlan(t.Context(), store, guided, false, "outward", false, "plan_2", 1, false) {
+		t.Fatal("guided task_plan must not be audited")
+	}
+}
+
 func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	untrusted := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "stranger").WithRoles(false, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	untrusted := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "stranger").WithRoles(false, false, false, false))
 
 	// EvaluateHubCard: allows non-secret device/extension/mail cards, blocks redlines & privacy spaces.
 	for _, tc := range []struct {
@@ -748,7 +811,7 @@ func TestEvaluateHubCardAndPhoneWriteMatrix(t *testing.T) {
 }
 
 func TestRedactedAuditMetadataNeverLeaksBodies(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	cases := []struct {
 		name        string
 		ix          proto.Interaction
@@ -834,7 +897,7 @@ func TestRedactedAuditMetadataNeverLeaksBodies(t *testing.T) {
 }
 
 func TestAutonomyGatesFailClosedHardening(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
 
 	deniedPrepared := []struct {
@@ -1034,7 +1097,7 @@ func TestAutonomyGatesFailClosedHardening(t *testing.T) {
 
 // A phone_* card the other gates hand on to EvaluatePhoneWrite asks the privacy-space question once (#26014).
 func TestDelegatedPhoneCardAsksPrivacyOnce(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	ix := proto.Interaction{Kind: proto.IxPermission, ToolName: "phone_calendar_create_event", ToolInput: json.RawMessage(`{"calendar":"Work","title":"Sync"}`)}
 	for name, gate := range map[string]func(func() bool) GateDecision{
 		"prepared": func(p func() bool) GateDecision { return EvaluatePreparedCard(trustedMain, ix, p, nil) },
@@ -1049,7 +1112,7 @@ func TestDelegatedPhoneCardAsksPrivacyOnce(t *testing.T) {
 }
 
 func TestAutonomyGatesDegradeVoiceLintHardBlocksToOwnerApproval(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	ix := proto.Interaction{
 		Kind:         proto.IxPermission,
 		ToolName:     "message_send",
@@ -1088,7 +1151,7 @@ func unasked(t *testing.T) func() bool {
 // The switch that lets the main conversation read a private space is not a secret (its card shows on or off), but under
 // Autonomous its card is never approved for the owner: alone, in a batch, or with the key's case changed.
 func TestCrossSpaceBorrowSwitchWaitsForTheOwner(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
 	if settings.SensitiveKey(settings.CrossSpaceBorrowKey) {
 		t.Fatalf("%s is classified as sensitive; its card would hide the on or off value", settings.CrossSpaceBorrowKey)
@@ -1107,10 +1170,10 @@ func TestCrossSpaceBorrowSwitchWaitsForTheOwner(t *testing.T) {
 }
 
 func TestAutonomousReversibleSettingsUnblockedAndRedlinesPreserved(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	trustedLead := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "conv_lead").WithRoles(false, true, false, false))
-	guidedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationGuided, "srv", "main-1").WithRoles(true, false, false, false))
-	untrustedGuest := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	trustedLead := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "conv_lead").WithRoles(false, true, false, false))
+	guidedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationGuided, "srv", "main-1").WithRoles(true, false, false, false))
+	untrustedGuest := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
 	riskFn := func(cmd string) string { r, _ := ClassifyParkWatchCommand(cmd); return r }
 
 	reversiblePayloads := []struct {
@@ -1201,9 +1264,9 @@ func TestAutonomousReversibleSettingsUnblockedAndRedlinesPreserved(t *testing.T)
 }
 
 func TestInternalMaintenanceApprovalAutonomousGate(t *testing.T) {
-	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
-	guidedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationGuided, "srv", "main-1").WithRoles(true, false, false, false))
-	untrustedGuest := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
+	trustedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	guidedMain := EvaluateCaller(NewCallerContext(permissions.OrchestrationGuided, "srv", "main-1").WithRoles(true, false, false, false))
+	untrustedGuest := EvaluateCaller(NewCallerContext(permissions.OrchestrationAutonomous, "srv", "guest-1").WithGuest(true).WithRoles(true, false, false, false))
 
 	maint := proto.Interaction{
 		Kind:      proto.IxPermission,

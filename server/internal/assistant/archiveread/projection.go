@@ -23,7 +23,8 @@ func RowOf(machine, sid string, records map[string]Record) (proto.Session, bool)
 // Row is a record's row in its machine's list: the stored identity/display snapshot with the archive marks and the
 // read-only closed overlay settled onto it.
 func Row(rec Record) proto.Session {
-	s := rec.Session
+	s := rec.Session.Expand()
+	s.SetBot(keptBot(s)) // an earlier version kept more of it
 	s.Archived = rec.Archived
 	s.ArchiveChangedAt = ChangedAt(rec.ChangedAt)
 	if rec.Archived {
@@ -124,12 +125,12 @@ func PlanRestores(machine string, list []proto.Session, records map[string]Recor
 						Kind:   proto.ArchiveSourceAutoActive,
 						Action: proto.ArchiveActionActivityRestore,
 					}
-					restored.Session = Snapshot(list[i])
+					restored.Session = KeepSession(Snapshot(list[i]))
 					restored.Session.MachineID, restored.Session.SessionID = machine, sid
 					if next == nil {
 						next = maps.Clone(records)
 					}
-					next[key] = restored
+					next[key] = restored.Continues(machine, list[i], records)
 					continue
 				}
 			}
@@ -228,12 +229,12 @@ func (p *Publication) ArchivedAtSession(machine, session string, aliases ...stri
 			if rec.Session.MachineID != machine {
 				continue
 			}
-			matched := session != "" && proto.SessionNamesID(rec.Session, session)
+			matched := session != "" && proto.SessionNamesID(rec.Session.Expand(), session)
 			for _, alias := range aliases {
 				if matched {
 					break
 				}
-				matched = alias != "" && proto.SessionNamesID(rec.Session, alias)
+				matched = alias != "" && proto.SessionNamesID(rec.Session.Expand(), alias)
 			}
 			if matched && (!ok || rec.ChangedAt.After(best.ChangedAt) || rec.ChangedAt.Equal(best.ChangedAt) && !rec.Archived && best.Archived) {
 				best, ok = rec, true

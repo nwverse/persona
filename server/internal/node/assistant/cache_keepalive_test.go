@@ -16,23 +16,60 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-type fakeCacheSettingsPort struct {
-	written int
+func TestCacheWarmChecksEffectiveOpening(t *testing.T) {
+	for field, changed := range map[string]record.OpeningInputs{
+		"supervision_instructions": record.NewOpeningInputs("", "next", "", "", ""),
+		"style_instructions":       record.NewOpeningInputs("", "", "", "next", ""),
+		"system_prompt":            record.NewOpeningInputs("", "", "", "", "next"),
+	} {
+		t.Run(field, func(t *testing.T) {
+			_, frozen := record.CaptureOpening(false, record.OpeningInputs{})
+			_, revised := record.CaptureOpening(false, changed)
+			state := recordtest.New(map[string]recordtest.Row{"first": {Opening: frozen}, "second": {Opening: revised}})
+			first, _ := state.Get("first")
+			second, _ := state.Get("second")
+			_, current, err := modelswitch.DecodeAssistantModel(json.RawMessage(`{"`+field+`":"next"}`), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var started modelswitch.Execution
+			if !ResolveWarmOpening(&current, first, false, false, nil) || !modelswitch.SameCacheWarmExecution(current, started) {
+				t.Fatal("a manager edit displaced a frozen opening")
+			}
+			// A new opening matters even if an older manager omits the field.
+			var omitted modelswitch.Execution
+			if !ResolveWarmOpening(&omitted, second, false, false, nil) || modelswitch.SameCacheWarmExecution(omitted, started) {
+				t.Fatal("a real opening change was ignored")
+			}
+		})
+	}
 }
 
-func (p *fakeCacheSettingsPort) SettingsArgIndex(argv []string) (string, int) {
-	for i := len(argv) - 1; i >= 0; i-- {
-		if strings.HasPrefix(argv[i], "--settings=") {
-			return strings.TrimPrefix(argv[i], "--settings="), i
+func TestCacheWarmLegacyRuntimeOpening(t *testing.T) {
+	cwd := t.TempDir()
+	state := recordtest.New(map[string]recordtest.Row{"legacy": {Cwd: cwd}})
+	st, _ := state.Get("legacy")
+	refs := func(string) (bool, string, string) { return false, "", "" }
+	started := modelswitch.Execution{FixedInstructions: "runtime instructions"}
+	for _, fixed := range []string{"runtime instructions", "changed"} {
+		if err := WritePreparedInstructions(cwd, "other instructions", fixed); err != nil {
+			t.Fatal(err)
 		}
-		if argv[i] == "--settings" && i+1 < len(argv) {
-			return argv[i+1], i + 1
+		var current modelswitch.Execution
+		if !ResolveWarmOpening(&current, st, true, true, refs) || modelswitch.SameCacheWarmExecution(current, started) != (fixed == "runtime instructions") {
+			t.Fatalf("wrong runtime opening for %q", fixed)
 		}
 	}
-	return "", -1
+}
+
+type fakeCacheSettingsPort struct {
+	written int
 }
 
 func (p *fakeCacheSettingsPort) ReadSettings(arg string) (CacheSettingsDoc, error) {
@@ -54,14 +91,6 @@ func (p *fakeCacheSettingsPort) WriteModelSettings(dir, kind string, out []byte)
 		return "", err
 	}
 	return path, nil
-}
-
-func (p *fakeCacheSettingsPort) AddNoProxy(ours string, lookup func(string) string) (string, string) {
-	return modelswitch.AddNoProxy(ours, lookup)
-}
-
-func (p *fakeCacheSettingsPort) MergeNoProxy(a, b string) string {
-	return modelswitch.MergeNoProxy(a, b)
 }
 
 func TestApplyCacheProxyNoProxyForManagedLaunch(t *testing.T) {
@@ -125,7 +154,7 @@ func TestApplyCacheProxyNoProxyForManagedLaunch(t *testing.T) {
 		if envVal(gotEnv, "NO_PROXY") != "127.0.0.1,localhost" || envVal(gotEnv, "no_proxy") != "127.0.0.1,localhost" {
 			t.Fatalf("process env NO_PROXY=%q no_proxy=%q", envVal(gotEnv, "NO_PROXY"), envVal(gotEnv, "no_proxy"))
 		}
-		gotSettings, _ := port.SettingsArgIndex(gotArgv)
+		gotSettings, _ := mprobe.SettingsArgIndex(gotArgv)
 		if gotSettings != settingsPath {
 			t.Fatalf("settings rewritten unexpectedly: %q", gotSettings)
 		}
@@ -153,7 +182,7 @@ func TestApplyCacheProxyNoProxyForManagedLaunch(t *testing.T) {
 		if envVal(gotEnv, "NO_PROXY") != want || envVal(gotEnv, "no_proxy") != want {
 			t.Fatalf("process env NO_PROXY=%q no_proxy=%q, want %q", envVal(gotEnv, "NO_PROXY"), envVal(gotEnv, "no_proxy"), want)
 		}
-		gotSettings, _ := port.SettingsArgIndex(gotArgv)
+		gotSettings, _ := mprobe.SettingsArgIndex(gotArgv)
 		uenv := readEnv(t, gotSettings)
 		if uenv["NO_PROXY"] != want || uenv["no_proxy"] != want {
 			t.Fatalf("updated settings NO_PROXY=%q no_proxy=%q, want %q", uenv["NO_PROXY"], uenv["no_proxy"], want)
@@ -172,7 +201,7 @@ func TestApplyCacheProxyNoProxyForManagedLaunch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotSettings, _ := port.SettingsArgIndex(gotArgv)
+		gotSettings, _ := mprobe.SettingsArgIndex(gotArgv)
 		if gotSettings != settingsPath {
 			t.Fatalf("user settings NO_PROXY overwritten by shell wildcard: %q", gotSettings)
 		}
@@ -263,13 +292,39 @@ func TestCacheWarmProxyFuncAndEnvLayers(t *testing.T) {
 		map[string]string{"HTTPS_PROXY": "http://shell-proxy.example:8080"},
 		[]string{"HTTPS_PROXY"},
 	)
-	deps := &fakeProxyEnv{home: home}
-	got := ClaudeEffectiveProxyEnv(deps, "custom", t.TempDir(), "", profile, NewCompaction(profile, "https://gateway.example", true, "", &pv))
+	deps := &fakeProxyEnv{}
+	in := NewProxyEnvInput(home, filepath.Join(home, ".claude"), nil, proto.ManagedLauncher{}, false, nil, nil)
+	got := ClaudeEffectiveProxyEnv(in, deps, "custom", t.TempDir(), "", profile, NewCompaction(profile, "https://gateway.example", true, "", &pv))
 	if u := resolveURL(t, got, "http://gateway.example/v1/messages"); u != "http://settings-proxy.example:8080" {
 		t.Fatalf("settings http_proxy = %q", u)
 	}
 	if u := resolveURL(t, got, "https://gateway.example/v1/messages"); u != "" {
 		t.Fatalf("unset HTTPS_PROXY = %q, want direct", u)
+	}
+
+	// Managed launcher merges user settings NO_PROXY with managed NO_PROXY inside assistant.
+	mHome := t.TempDir()
+	mProfile := filepath.Join(mHome, ".claude")
+	if err := os.MkdirAll(mProfile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mProfile, "settings.json"), []byte(`{"env":{"NO_PROXY":"corp.internal","HTTPS_PROXY":"http://settings-proxy.example:8080"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	managed := proto.ManagedLauncher{
+		Name:    "gw",
+		Kind:    "api",
+		BaseURL: "https://gateway.example/anthropic",
+		NoProxy: "gateway.example",
+	}
+	mIn := NewProxyEnvInput(
+		mHome, mProfile, nil, managed, true,
+		[]string{"NO_PROXY=gateway.example"},
+		map[string]string{"NO_PROXY": "gateway.example"},
+	)
+	mGot := ClaudeEffectiveProxyEnv(mIn, deps, "gw", t.TempDir(), "", mProfile, NewCompaction(mProfile, "https://gateway.example/anthropic", true, "", nil))
+	if !strings.Contains(mGot["NO_PROXY"], "gateway.example") || !strings.Contains(mGot["NO_PROXY"], "corp.internal") {
+		t.Fatalf("managed NO_PROXY = %q, want merged gateway.example and corp.internal", mGot["NO_PROXY"])
 	}
 }
 
@@ -344,37 +399,17 @@ func (p *fakeWarmProxy) Forget()         {}
 func (p *fakeWarmProxy) Close()          {}
 func (p *fakeWarmProxy) Discarded() bool { return p.discarded }
 
-// fakeProxyEnv is a home whose settings files are real and whose launchers are the shell's.
-type fakeProxyEnv struct{ home string }
+// fakeProxyEnv is a narrow 2-method test port for ClaudeEffectiveProxyEnv.
+type fakeProxyEnv struct {
+	keptProbe func(context.Context, string) (ProbeView, error)
+}
 
-func (d *fakeProxyEnv) Home() string { return d.home }
-func (d *fakeProxyEnv) ManagedLauncher(string) (proto.ManagedLauncher, bool) {
-	return proto.ManagedLauncher{}, false
-}
-func (d *fakeProxyEnv) ProviderEnv(proto.ManagedLauncher, string, string, bool) map[string]string {
-	return nil
-}
-func (d *fakeProxyEnv) DefaultClaudeDir() string { return filepath.Join(d.home, ".claude") }
-func (d *fakeProxyEnv) KeptProbe(context.Context, string) (ProbeView, error) {
+func (d *fakeProxyEnv) KeptProbe(ctx context.Context, launcher string) (ProbeView, error) {
+	if d.keptProbe != nil {
+		return d.keptProbe(ctx, launcher)
+	}
 	return ProbeView{}, nil
 }
-func (d *fakeProxyEnv) ManagedEnv(proto.ManagedLauncher) []string  { return nil }
-func (d *fakeProxyEnv) EnvClearFor(proto.ManagedLauncher) []string { return nil }
-func (d *fakeProxyEnv) MergesNoProxy(proto.ManagedLauncher) bool   { return false }
-func (d *fakeProxyEnv) UserNoProxy(proto.ManagedLauncher, string) map[string]string {
-	return nil
-}
-func (d *fakeProxyEnv) WithInheritedNoProxy(own []string, _ func(string) string) []string {
-	return own
-}
-func (d *fakeProxyEnv) EnvList(m map[string]string) []string {
-	out := make([]string, 0, len(m))
-	for k, v := range m {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-func (d *fakeProxyEnv) WithoutEnv(list, _ []string) []string { return list }
 func (d *fakeProxyEnv) ReadSettingsEnvMap(arg, _, _ string) map[string]string {
 	if arg == "" {
 		return nil
@@ -391,21 +426,6 @@ func (d *fakeProxyEnv) ReadSettingsEnvMap(arg, _, _ string) map[string]string {
 	}
 	return doc.Env
 }
-func (d *fakeProxyEnv) ManagedSettingsProxyLayer(proto.ManagedLauncher, string, string) map[string]string {
-	return nil
-}
-func (d *fakeProxyEnv) ClaudeManagedEnvLayers() []string { return nil }
-func (d *fakeProxyEnv) ClaudeEnvLayers(probe ProbeView, ownSettings, profileDir, cwd, home string) ([]map[string]string, map[string]string) {
-	read := func(arg, _, _ string) (map[string]string, error) {
-		m := d.ReadSettingsEnvMap(arg, cwd, home)
-		if m == nil {
-			return nil, os.ErrNotExist
-		}
-		return m, nil
-	}
-	return ClaudeEnvLayers(NewProbeEnv(nil, probe.Env(), probe.Shell(), probe.Unset()), ownSettings, profileDir, cwd, home, read, func() []string { return nil })
-}
-func (d *fakeProxyEnv) ProxyEnvKeys() []string { return ProxyEnvKeys() }
 
 func TestAgyWarmUpstreamPolicy(t *testing.T) {
 	for _, tc := range []struct {

@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -89,21 +91,11 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	plansDue := stuckToo || s.directions().PlansDue() // a plan waits rarely: the loop's, or right after task_plan made one
-	s.todos.mu.RLock()
-	todoGen := s.todos.gen.Load()
-	if !plansDue && b.gate.Unchanged(todoGen, leads) {
-		s.todos.mu.RUnlock()
+	cleanGen, clean := b.gate.CleanAt(leads)
+	tasks, todoGen, skipped := s.todos.leaderTasks(leads, stuckToo, from, clean && !plansDue, cleanGen)
+	if skipped {
 		return
 	}
-	var tasks []Todo
-	for _, t := range s.todos.todos {
-		if t.Supervision != nil && slices.Contains(leads, t.Supervision.Supervisor) {
-			if r := triageLatestReview(t.Supervision); stuckToo || r != nil && !r.At.Before(from) {
-				tasks = append(tasks, copyTodoLocked(t))
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
 	var plans []leaderPlan
 	if plansDue {
 		plans = s.leaderPlans(ctx, cfg.Main, leads, now)
@@ -177,9 +169,9 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		taskOf[t.ID] = t
 		if r := triageLatestReview(t.Supervision); r != nil {
 			switch {
-			case r.Verdict == reviewAccepted && t.Supervision.State == reviewAccepted:
+			case r.Verdict == todobook.ReviewAccepted && t.Supervision.State == todobook.ReviewAccepted:
 				found = append(found, directionowner.ReviewReport(assistantwire.LeaderReached, t.ID, r.At))
-			case r.Verdict == reviewNeedsUser && t.Supervision.State == reviewNeedsUser && t.DoneAt == nil:
+			case r.Verdict == todobook.ReviewNeedsUser && t.Supervision.State == todobook.ReviewNeedsUser && t.DoneAt == nil:
 				found = append(found, directionowner.ReviewReport(assistantwire.LeaderDecision, t.ID, r.At))
 			}
 		}
@@ -204,7 +196,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		return
 	}
 	out := make([]assistantwire.LeaderReportEvent, 0, len(news))
-	var stuckSigs []superviseSignal // the main conversation's one line for each (sigLeaderStuck)
+	var stuckSigs []supervisequeue.Signal // the main conversation's one line for each (supervisequeue.SigLeaderStuck)
 	for _, r := range news {
 		if p, ok := planOf[r.Plan()]; ok {
 			out = append(out, leaderPlanReport(l, r, p))
@@ -219,7 +211,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		out = append(out, assistantwire.LeaderReportEvent{ID: directionidle.ReportID(r.Key()), Leader: lead, Kind: r.Kind(), Todo: t.ID,
 			Text: clip(text, assistantwire.LeaderReportTextMost), Link: t.PRURL, At: r.At().UTC()})
 		if r.Kind() == assistantwire.LeaderStuck {
-			stuckSigs = append(stuckSigs, superviseSignal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: sigLeaderStuck, Key: r.Key(), Detail: text})
+			stuckSigs = append(stuckSigs, supervisequeue.Signal{To: cfg.Main, RaisedBy: lead, SpaceSlug: spaces[lead], Todo: t.ID, Kind: supervisequeue.SigLeaderStuck, Key: r.Key(), Detail: text})
 		}
 	}
 	var private directionidle.LazyLookup // so is a direction's space, read from its conversation (#34853)
@@ -246,7 +238,7 @@ func (s *Service) leaderReportsSync(ctx context.Context, now time.Time, stuckToo
 		names := s.leaderNames(ctx, leads) // outside the book's lock: it reads the titles and the knowledge base
 		for i := range stuckSigs {
 			// a direction's name is its conversation's title (leaderNames hides a space seat's only)
-			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, sigLeaderStuck, clip)
+			stuckSigs[i].Detail = directionidle.MaskStuckDetail(names[stuckSigs[i].RaisedBy], oneLine(stuckSigs[i].Detail), isPrivate(stuckSigs[i].RaisedBy), func() string { return s.privateSpaceName(ctx) }, supervisequeue.SigLeaderStuck, clip)
 		}
 		go func() { // not under the book's lock
 			for _, g := range stuckSigs {
@@ -303,17 +295,17 @@ func taskStuck(t Todo, tr todoTriage, reached bool, now time.Time) bool {
 	if notStarted(t) && tr.Section != triageWaiting {
 		return false
 	}
-	if t.Supervision != nil && t.Supervision.state(t) == reviewUserCheck {
+	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		// The supervisor accepted and handed the final check to the owner: this wait is the owner's, not stalled work
-		// a leader report or sigLeaderStuck should nag about.
+		// a leader report or supervisequeue.SigLeaderStuck should nag about.
 		return false
 	}
-	if t.Supervision != nil && t.Supervision.state(t) == reviewParked {
+	if t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewParked {
 		// Parked until a time still ahead: that explicit external wait owns its own wake-up (parkedDueSignal raises
 		// parked_due at Until), so before its deadline it is the recorded plan, not stalled work. Exempt only inside
 		// the window: a legacy park with no Until, and a park whose time came (its parked_due can go unanswered, and
 		// hand-off parks carry no parked_due at all), stay on this rule so a wait nobody returns from is still told.
-		if r := t.Supervision.parking(); r != nil && !r.Until.IsZero() && now.Before(r.Until) {
+		if r := t.Supervision.Parking(); r != nil && !r.Until.IsZero() && now.Before(r.Until) {
 			return false
 		}
 	}
@@ -337,7 +329,7 @@ func leaderTaskStuckAfter(t Todo) time.Duration {
 // is stuck only while it waits on the owner (taskStuck). A concern waits for the main conversation's answer
 // (concerns.go) and keeps the rules it had.
 func notStarted(t Todo) bool {
-	return len(t.Agents) == 0 && t.Responsible == nil && !t.isConcern()
+	return len(t.Agents) == 0 && t.Responsible == nil && !t.IsConcern()
 }
 
 // agentSessionLists are the session lists, by machine, of the machines the tasks' active agents are on, each asked
@@ -456,6 +448,6 @@ func (h *directionIdleHost) Seat(ctx context.Context, lead string) (string, stri
 }
 
 func (h *directionIdleHost) Raise(lead, space, key, detail string) {
-	h.s.signal(superviseSignal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
-		SpaceSlug: space, Kind: sigDirectionIdle, Key: key, Detail: detail})
+	h.s.signal(supervisequeue.Signal{To: h.s.settings(context.Background()).Main, RaisedBy: lead,
+		SpaceSlug: space, Kind: supervisequeue.SigDirectionIdle, Key: key, Detail: detail})
 }

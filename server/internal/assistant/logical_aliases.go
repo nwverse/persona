@@ -22,17 +22,13 @@ func (s *Service) physicalLogicalConversation(ctx context.Context, st logicalhis
 	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.physicalAliases(machine), session)
 }
 
-// historyLogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one
+// HistoryLogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one
 // or without a store that keeps them.
-func (s *Service) historyLogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+func (s *Service) HistoryLogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
 	if logical, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
 		return s.physicalLogicalConversation(ctx, logical, machine, sid)
 	}
 	return nil, nil
-}
-
-func (s *Service) physicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
-	return conversationhistory.IndexLookup(index, s.physicalAliases)(machine, session)
 }
 
 // rootMachine is the id conversation session is registered under when machine names the same computer by another id;
@@ -44,10 +40,6 @@ func (s *Service) rootMachine(machine, session string) string {
 
 func (s *Service) readRootMachine(machine, session string) (string, error) {
 	return s.logicalHistory().ReadRootMachine(machine, session)
-}
-
-func (s *Service) sameConversationMachine(session, a, b string) bool {
-	return s.logicalHistory().SameConversationMachine(session, a, b)
 }
 
 // logicalSessionRoot maps a physical segment to its public root for memory matching; ordinary or unreadable ids stay as-is.
@@ -67,7 +59,7 @@ func (s *Service) listsAssistantSession(machine, sid string) bool {
 	if machine == "" || sid == "" || s.devs == nil {
 		return false
 	}
-	m, ok := s.fleetMachine(machine)
+	m, ok := s.fleetMachineByID(machine, false)
 	if !ok {
 		return false
 	}
@@ -93,7 +85,7 @@ func (s *Service) shadowedAssistantKeys(cfg Settings, machine string, rows []pro
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
 		if c, ok := s.logicalHistory().PhysicalDevices().Session(machine, sid); ok {
-			if m, exists := s.fleetMachine(machine); exists {
+			if m, exists := s.fleetMachineByID(machine, false); exists {
 				c.Assistant = fleetIsAssistant(m, c)
 			}
 			return c, true
@@ -120,7 +112,7 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 		return c.Assistant && c.PaneID == ""
 	}
 	if c, ok := s.durableHistory().Quiet(machine, sid); ok { // its machine lists it no more: judged as a listed one
-		m, known := s.fleetMachine(machine)
+		m, known := s.fleetMachineByID(machine, false)
 		return c.PaneID == "" && (known && fleetIsAssistant(m, c) || !known && c.Assistant)
 	}
 	return sid == cfg.Main && machine == cfg.mainRouteMachine()

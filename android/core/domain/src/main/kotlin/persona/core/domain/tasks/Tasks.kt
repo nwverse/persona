@@ -53,7 +53,9 @@ enum class TaskState(val label: CoreText, val rank: Int) {
     /** An agent's turn was cut off by the model service (#1516): not done; "Continue" tells it to go on. */
     Interrupted(CoreText.of(Key.TaskInterrupted), 0),
     Working(CoreText.of(Key.TaskWorking), 1), NotStarted(CoreText.of(Key.TaskStarting), 1), Unread(CoreText.of(Key.TaskUnread), 2),
-    Followup(CoreText.of(Key.TaskStopped), 3), Done(CoreText.of(Key.TaskDone), 4),
+    Followup(CoreText.of(Key.TaskStopped), 3),
+    /** Nothing says whether an agent of it still works: its row could not be read. Neither working nor stopped. */
+    Unknown(CoreText.of(Key.StateUnknown), 3), Done(CoreText.of(Key.TaskDone), 4),
     /** Its agent did not start (#1077): the hub ended it with why; "Retry" starts it again (#1396). */
     Failed(CoreText.of(Key.TaskFailed), 4);
 
@@ -84,6 +86,7 @@ enum class TaskState(val label: CoreText, val rank: Int) {
             supervisorWork: Boolean = false,
             nowMs: Long = System.currentTimeMillis(),
             sessions: List<Session>? = null,
+            unconfirmed: Boolean = false,
         ): TaskState {
             val lookup: ((SessionKey) -> Session?)? = sessions?.let { loaded ->
                 val byKey = loaded.associateBy { session -> session.key }
@@ -98,6 +101,7 @@ enum class TaskState(val label: CoreText, val rank: Int) {
                 isInterrupted(todo, agents, interrupted, waiting, supervisorWork) -> Interrupted
                 AgentState.Unread in agents -> Unread
                 AgentState.Working in agents -> Working
+                unconfirmed -> Unknown
                 agents.isNotEmpty() -> Followup
                 todo.hasFollowUpStartDiagnostic(lookup) -> when (todo.view?.phase) {
                     persona.core.contracts.generated.TodoPhase.Working -> Working
@@ -269,7 +273,9 @@ object AssistantLines {
         if (fresh.isEmpty() && changed.isEmpty()) return list
         val kept = if (changed.isEmpty()) list else list.map { changed[it.id] ?: it }
         if (fresh.isEmpty()) return kept
-        return (kept + fresh).sortedWith(compareBy<FeedItem>({ time(it.at) ?: Instant.EPOCH }, { it.id }))
+        // Each time parsed once, not for every comparison.
+        return (kept + fresh).map { (time(it.at) ?: Instant.EPOCH) to it }
+            .sortedWith(compareBy({ it.first }, { it.second.id })).map { it.second }
     }
 
     /**

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -18,7 +19,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -114,7 +118,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 	if h == nil || !h.assistant() || session == "" {
 		return false
 	}
-	if isGuest, _, kind, tools, _ := n.guestSessionInfo(session, ""); isGuest {
+	if isGuest, _, kind, tools, _ := n.guests(nil).Resolve(session, ""); isGuest {
 		if !runtimeSessionID(session) {
 			return false
 		}
@@ -126,7 +130,7 @@ func (n *Node) runtimeWorkerBoundToSession(h *runtimeConn, session string) bool 
 		if known && owner != h {
 			return false
 		}
-		if checkGuestToolsForKind(kind, tools) == nil {
+		if sessionassistant.CheckGuestToolsForKind(kind, tools) == nil {
 			return owner == h && n.runtimeSupportsGuest(h)
 		}
 		return true
@@ -474,7 +478,7 @@ func (n *Node) runtimeMayName(h *runtimeConn, session string) bool {
 	if n.assistantSession(session) {
 		return false
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(session, ""); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(session, ""); isGuest {
 		return runtimeSessionID(session) && h != nil && n.runtimeSupportsGuest(h) && n.runtimes != nil && n.runtimes.owns(h, session)
 	}
 	if _, _, known := n.runtimes.belongs(session); known {
@@ -488,7 +492,7 @@ func (n *Node) runtimeAssistantChat(h *runtimeConn, session string) bool {
 	if h == nil || !h.assistant() || !n.runtimes.owns(h, session) || !n.runtimeAssistant(session) {
 		return false
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(session, ""); isGuest && !n.runtimeSupportsGuest(h) {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(session, ""); isGuest && !n.runtimeSupportsGuest(h) {
 		return false
 	}
 	return true
@@ -500,7 +504,6 @@ type assistantPrepareState struct {
 	workGuideFeatures nodeproto.WorkGuideFeatures
 	settingsSkill     bool
 	clis              map[string]string // command name → connector id
-	mcpMounts         assistantwire.AssistantMCPMounts
 	// trackKind is the kind of the directory's track as the manager last said it (assistant.prepare track_kind):
 	// its processes' PERSONA_TRACK_KIND; "" from a manager that does not say it.
 	trackKind string
@@ -618,7 +621,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		switch req.Name {
 		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
 			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
-				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max, 20 attempts per task). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"Why was rollout paused?"}' with one sentence (256 bytes max). Omit scope to search shared memory by meaning and get summary excerpts when enabled. For kb_agent_read, set path only to a value returned in paths. Ask your supervisor for missing material or updates.`
 			}
 		}
 		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
@@ -627,7 +630,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return toolVisibilityDenied()
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session)); isGuest {
+	if isGuest, _, _, _, _ := n.guests(nil).Resolve(session, n.mcpCallerCwd(c, session)); isGuest {
 		return toolVisibilityDenied()
 	}
 	ref, registered := n.Assistants().Current(session)
@@ -638,8 +641,8 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		}
 	}
 	if !registered {
-		if st, ok := n.state.get(session); ok && st.Cwd != "" {
-			cwd = st.Cwd
+		if st, ok := n.state.Get(session); ok && st.Cwd() != "" {
+			cwd = st.Cwd()
 		} else if s, _, ok := n.runtimes.rowOf(session); ok && s.Cwd != "" {
 			cwd = s.Cwd
 		} else if n.runtimeAssistant(session) {
@@ -676,7 +679,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 	if id, ok := n.assistantCaller(c); ok {
 		n.mu.Lock()
 		p := n.processes.Session(id)
-		round := p != nil && p.StartedWith().ToolSet == roundToolSet
+		round := p != nil && p.StartedWith().ToolSet == nodeassistant.W123RoundToolSet
 		n.mu.Unlock()
 		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false
@@ -752,7 +755,7 @@ func (n *Node) a2aAgentCallerCtx(ctx context.Context, pid int, parent func(int) 
 		if id := n.verifiedPaneAncestor(ancestor, req.Pane, claimed); id != "" {
 			return id
 		}
-		if id := readClaudeSessionID(n.claudeSessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
+		if id := readClaudeSessionID(n.claudeDirsOwner().SessionFile(ancestor)); id != "" && (claimed == "" || claimed == id) && !n.isAssistantSession(id) {
 			return id
 		}
 	}
@@ -810,14 +813,14 @@ func (n *Node) callCLISession(ctx context.Context, c net.Conn, req sockRequest, 
 		}
 	}
 	var res proto.ToolResult
-	isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
+	isGuest, _, guestKind, guestTools, _ := n.guests(nil).Resolve(session, n.mcpCallerCwd(c, session))
 	paneGuest := !desktop && !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || !assistantguest.ToolAllowed(guestKind, guestTools, req.Name)) {
 		return toolVisibilityDenied()
 	}
 	mcpSID := session
 	if isGuest {
-		mcpSID = n.guestMCPSessionID(session)
+		mcpSID = n.guests(nil).MCPSessionID(session)
 	}
 	params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
 	if !desktop {
@@ -946,7 +949,7 @@ func (n *Node) panesForKnownPID(pid int) []string {
 			}
 		}
 	}
-	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeSessionFile(pid)) != "" {
+	if len(claudePanes) > 0 && readClaudeSessionID(n.claudeDirsOwner().SessionFile(pid)) != "" {
 		for _, pane := range claudePanes {
 			add(pane)
 		}
@@ -1032,7 +1035,7 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 			if err != nil || !ok {
 				return false
 			}
-			return classic.MatchesShellLineage(lookup, ref.ID, line, nodeLineage(), agentExecutableOnDisk("codex"), processExecPath)
+			return classic.MatchesShellLineage(lookup, ref.ID, line, nodeLineage(), agentPrograms.OnDisk("codex"), processExecPath)
 		})
 	}
 	return ""
@@ -1150,7 +1153,7 @@ func (h *runtimeConn) isAgyRuntime() bool {
 }
 
 func (n *Node) runtimeAgySession(h *runtimeConn, raw string) string {
-	if !uuidRe.MatchString(raw) {
+	if !sessionassistant.UUIDPattern.MatchString(raw) {
 		return ""
 	}
 	if h.isAgyDesktopRuntime() {
@@ -1253,8 +1256,274 @@ func (n *Node) connectorCLIs(cwd string) map[string]string {
 // one manager cannot remove another's commands or change which connector a shared command name calls.
 func (n *Node) assistantBin(cwd string) string {
 	key := assistantPrepareDir(cwd)
-	if key == assistantPrepareDir(n.assistantDirOf(".persona/assistant")) {
+	if key == assistantPrepareDir(assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")) {
 		return filepath.Join(n.dir, "assistant-bin")
 	}
 	return filepath.Join(n.dir, "assistant-bins", fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
+}
+
+func (n *Node) skillMachineID() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.machineID
+}
+
+func skillRuntimeView(h *runtimeConn) localext.SkillRuntime {
+	if h == nil {
+		return localext.NewRuntimeView("", "", false, false)
+	}
+	view := localext.NewRuntimeView(h.id(), h.agent(), h.assistant(), true)
+	view.Serial = h.serial
+	return view
+}
+
+// skillBaseFacts reads identity and session state. The owner picks a branch
+// before profile selection, settings reads or a CLI probe.
+func (n *Node) skillBaseFacts(in localext.SkillRequest) localext.SkillFacts {
+	id := in.SessionID
+	var f localext.SkillFacts
+	f.Machine = in.Machine
+	isGuest, _, _, _, _ := n.guests(nil).Resolve(id, in.Cwd)
+	f.Guest = isGuest
+	f.RuntimeAssistant = n.runtimeAssistant(id)
+	f.RuntimeSessionID = runtimeSessionID(id)
+	if n.state != nil {
+		if st, ok := n.state.Get(id); ok {
+			f.Launcher, f.HasLauncher = st.Launcher(), true
+		}
+	}
+	if id != "" && n.runtimes != nil {
+		if h, _, _ := n.runtimes.belongs(id); h != nil {
+			f.OwnerRuntime = skillRuntimeView(h)
+		}
+	}
+	f.Home = n.home
+	return f
+}
+
+// fillSkillBranch resolves the effective target from plain facts and then
+// reads only that branch's external facts. The decision stays in localext;
+// the root performs the owner reads (profile selection, settings, shell and
+// live process) the resolved branch needs.
+func (n *Node) fillSkillBranch(ctx context.Context, in localext.SkillRequest, f localext.SkillFacts) (localext.SkillRequest, localext.SkillFacts, error) {
+	// These descriptors belong to the requested launcher or the saved
+	// candidate. Only the owner decides whether that candidate is usable.
+	candidate := cmp.Or(in.Launcher, f.Launcher)
+	f.AssistantRuntime = skillRuntimeView(n.assistantRuntime(candidate))
+	f.RuntimeOf = skillRuntimeView(n.runtimeOf(candidate))
+	if m, ok := n.managed.Launcher(candidate); ok {
+		f.ManagedAgent, f.ManagedFound = m.AgentType(), true
+	}
+	target, err := localext.ResolveTarget(in, f)
+	if err != nil {
+		return in, f, err
+	}
+	// Keep an omitted launcher distinct from an explicit one. A runtime
+	// known only by its session can supply the former but cannot vouch for
+	// the latter when the recorded launcher has been cleared.
+	f.Fingerprint = n.launcherConfig().CatalogFingerprint(target.Launcher)
+	if target.Agy {
+		// The sync is a filesystem side effect that must happen before
+		// discovery; inspection is read-only and never syncs.
+		f.PreparedDirectory = n.assistantDirectoryPrepared(in.Cwd)
+		if localext.ShouldSyncRuntimeSkills(in.ReadOnly, f.PreparedDirectory) {
+			n.assistantRuntimeSkills(in.Cwd)
+		}
+		return in, f, nil
+	}
+	f.AgentFamily, f.AgentError = n.assistantAgent(ctx, target.Launcher)
+	plan := localext.PlanKind(f.AgentFamily)
+	if f.AgentError == nil && plan.Claude {
+		selected, perr := n.selectProfile(ctx, in.SessionID, target.Launcher, in.ConfigDir, in.SessionID != "")
+		if perr != nil {
+			return in, f, perr
+		}
+		// The normalized profile selection is part of the historical scope
+		// identity, so it is written back to the request before Catalog binds
+		// skill IDs.
+		in.ConfigDir = selected
+		f.ProfileDir = n.profiles().ConfigDir(target.Launcher, selected)
+		f.OwnSettings = n.launcherConfig(ctx).LauncherOwnSettings(ctx, target.Launcher)
+		f.ManagedPaths = localext.NewManagedSettingsPaths(
+			claudeManagedSettings, claudeManagedSettingsDirs,
+			claudeLinuxManagedSettings, claudeLinuxManagedSettingsDirs)
+		f.UserOverrides = n.userSkillsOff(f.ProfileDir, in.Cwd)
+	} else if f.AgentError == nil && plan.Codex {
+		n.fillCodexSkillFacts(in.SessionID, in.Cwd, target.Launcher, &f)
+	}
+	return in, f, nil
+}
+
+func (n *Node) fillCodexSkillFacts(id, cwd, launcher string, f *localext.SkillFacts) {
+	n.mu.Lock()
+	p := n.processes.Session(id)
+	n.mu.Unlock()
+	if p != nil && p.Alive() && p.Codex() != nil {
+		start := p.StartedWith()
+		f.CodexLive, f.CodexLauncher, f.CodexCwd, f.CodexCaller = true, start.Launcher, start.Cwd, p.Codex()
+	}
+	f.RealCwd = n.realDir(cwd)
+	if f.HasLiveCodex(launcher, cwd) {
+		return
+	}
+	f.Shell, f.ShellError = interactiveShell()
+	if f.ShellError == nil {
+		f.ShellFlag = shellFlag(f.Shell)
+		f.LauncherCommand = n.launcherConfig().LauncherCommand(launcher)
+	}
+}
+
+// skillCatalogFor builds the request's base facts and fills the resolved
+// branch. It is the two-phase entry used by assistant selection and the
+// explicit skills.list/inspect catalog reads.
+func (n *Node) skillCatalogFor(ctx context.Context, in localext.SkillRequest) (localext.SkillRequest, localext.SkillFacts, error) {
+	f := n.skillBaseFacts(in)
+	return n.fillSkillBranch(ctx, in, f)
+}
+
+func (n *Node) selectedSkills(ctx context.Context, id, cwd, launcher, text string, execution modelExecution) ([]assistantskills.Entry, error) {
+	hasMentions, err := localext.HasMentions(text)
+	if err != nil {
+		return nil, localext.SelectionError(err)
+	}
+	if !hasMentions {
+		return nil, nil
+	}
+	owner := localext.OwnerFromContext(ctx)
+	in := localext.NewRequest(owner, n.skillMachineID(), id, cwd, launcher, execution.ConfigDir)
+	in, f, err := n.skillCatalogFor(ctx, in)
+	if err != nil {
+		return nil, localext.SelectionError(err)
+	}
+	return localext.SelectMentionsRequest(ctx, in, f, text)
+}
+
+func (n *Node) sessionSkillCatalog(ctx context.Context, owner, id string) (assistantskills.Catalog, error) {
+	f, err := n.prepareSessionFacts(ctx, owner, id)
+	if err != nil {
+		return assistantskills.Catalog{}, localext.SelectionError(err)
+	}
+	return localext.SessionCatalog(ctx, owner, id, f)
+}
+
+func (n *Node) sessionSelectedSkills(ctx context.Context, id, text string) ([]assistantskills.Entry, error) {
+	hasMentions, err := localext.HasMentions(text)
+	if err != nil {
+		return nil, localext.SelectionError(err)
+	}
+	if !hasMentions {
+		return nil, nil
+	}
+	owner := localext.OwnerFromContext(ctx)
+	f, err := n.prepareSessionFacts(ctx, owner, id)
+	if err != nil {
+		return nil, localext.SelectionError(err)
+	}
+	return localext.SelectSessionMentions(ctx, id, text, f)
+}
+
+// sessionBaseFacts reads the session/pane/thread identity facts without any
+// profile, settings or process probe.
+func (n *Node) sessionBaseFacts(ctx context.Context, owner, id string) localext.SkillFacts {
+	in := localext.NewRequest(owner, n.skillMachineID(), id, "", "", "")
+	f := n.skillBaseFacts(in)
+	f.AssistantSession = n.isAssistantSession(id)
+	if c, t, err := n.codexOwnerCtx(ctx, id); err == nil && c != nil {
+		f.ThreadOK, f.ThreadCwd, f.ThreadHome, f.ThreadGen, f.ThreadCaller =
+			true, t.cwd, c.spec.Home, c.generation, c.wire
+		return f
+	}
+	if a, ok := n.agent(id); ok {
+		f.PaneLive, f.PaneAgent, f.PaneCwd, f.PaneID = true, a.Agent, a.Cwd, a.PaneID
+	}
+	f.PendingSwitch = n.switching().Pending(id) != nil
+	if h, _, err := n.paneHost(f.PaneID); err == nil && h != nil {
+		f.PaneKind, f.PaneKindOK = h.Kind(), true
+	}
+	if f.PaneLive && f.Launcher == "" {
+		f.InferredLauncher = n.inferLauncher(id)
+	}
+	return f
+}
+
+// prepareSessionFacts decides the session source in memory and fills branch
+// facts only for the live Claude pane that asks for a catalog.
+func (n *Node) prepareSessionFacts(ctx context.Context, owner, id string) (localext.SkillFacts, error) {
+	f := n.sessionBaseFacts(ctx, owner, id)
+	plan := localext.PlanSession(owner, id, f)
+	if !plan.Pane {
+		return f, nil
+	}
+	// A live pane can be in a guest directory even when the saved row is not.
+	f.Guest, _, _, _, _ = n.guests(nil).Resolve(id, f.PaneCwd)
+	in := localext.NewRequest(owner, f.Machine, id, f.PaneCwd, plan.Launcher, "")
+	in, f, err := n.fillSkillBranch(ctx, in, f)
+	f.SelectedConfigDir = in.ConfigDir
+	return f, err
+}
+
+func (n *Node) skillsList(ctx context.Context, raw json.RawMessage) (any, error) {
+	var req struct {
+		localext.SkillRequest
+		Catalog bool `json:"catalog"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return nil, err
+	}
+	if req.Catalog {
+		in, f, err := n.skillCatalogFor(ctx, req.SkillRequest)
+		if err != nil {
+			return nil, err
+		}
+		return localext.Catalog(ctx, in, f)
+	}
+	cwd := req.Cwd
+	if cwd == "" {
+		cwd = assistantguest.AssistantDirOf(n.dir, n.home, ".persona/assistant")
+		key := assistantPrepareDir(cwd)
+		n.mu.Lock()
+		if _, prepared := n.assistantPrepared[key]; !prepared && len(n.assistantPrepared) == 1 {
+			for dir := range n.assistantPrepared {
+				cwd = dir
+			}
+		}
+		n.mu.Unlock()
+	}
+	return localext.ListSkills(n.skillSelection(cwd)), nil
+}
+
+func (n *Node) inspectSkillRPC(ctx context.Context, in assistantwire.SkillInspectRequest) (assistantwire.SkillInspection, error) {
+	req, refusal := localext.PlanInspection(in)
+	if refusal != nil {
+		return *refusal, nil
+	}
+	var f localext.SkillFacts
+	switch in.Scope {
+	case assistantwire.SkillInspectCLI:
+		var err error
+		req, f, err = n.skillCatalogFor(ctx, req)
+		if err != nil {
+			return localext.EmptyInspection(assistantwire.SkillInspectUnavailable), nil
+		}
+	case assistantwire.SkillInspectShared:
+		f.Selection = n.skillSelection(in.Cwd)
+	}
+	return localext.Inspect(ctx, in, req, f), nil
+}
+
+func (n *Node) applyAgentSkills(_ context.Context, p nodeproto.AgentSkillsApply) (nodeproto.AgentSkillsApplied, error) {
+	applied, skipped, err := localext.ApplyAgentSkills(p, n.pluginRoot())
+	if err != nil {
+		return nodeproto.AgentSkillsApplied{}, err
+	}
+	if skipped != nil {
+		n.logger.Printf("agent skills: %v", skipped)
+	}
+	return applied, nil
+}
+
+func init() {
+	nodeRequest("skills.list", (*Node).skillsList)
+	nodeRPC(assistantwire.DeviceSkillInspect, (*Node).inspectSkillRPC)
+	nodeRPC(nodeproto.MethodAgentSkillsApply, (*Node).applyAgentSkills)
 }

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
@@ -126,12 +128,38 @@ func kiroBridgeCommand(ctx context.Context, rh *RuntimeHost, kiroBin, instance s
 	}
 	args := light.KiroBridgeArgs(dir, rh.dialPath(), kiroBin, instance, ownProgram())
 	cmd := exec.Command(js.Path, args...)
-	cmd.Env = withOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
+	cmd.Env = secgate.WithOpGuardEnv(js.env(append(os.Environ(), "PERSONA_RUNTIME_SOCKET="+rh.dialPath())), rh.dataDir)
 	cmd.Dir = dir
 	return cmd, nil
 }
 
 func isKiroRuntimeHello(hello runtimeHello) bool { return hello.Runtime == kiroRuntimeID }
+
+// admit: an external Kiro companion takes over from the built-in one.
+func (b *kiroBridge) admit(ctx context.Context, rh *RuntimeHost, h *runtimeConn, hello runtimeHello) (a companionAdmission, err error) {
+	if h.isDaemon() || !isKiroRuntimeHello(hello) {
+		return a, nil
+	}
+	if instance := rh.builtinKiroInstance(); instance != "" && hello.Instance != instance {
+		a.replaces = replacesInstance(instance)
+		err = a.takeOver(ctx, "Kiro", &b.takeover, func() (*runtimeConn, bool) { return rh.kiroPeers(instance) }, cmp.Or(b.yieldGrace, kiroYieldGrace), (*runtimeConn).waitAgyIdle)
+	}
+	a.registered = func() []string {
+		rh.noteKiroHello(hello.Instance)
+		return nil
+	}
+	return a, err
+}
+
+func (b *kiroBridge) joined(rh *RuntimeHost, h *runtimeConn, _ runtimeHello) { b.left(rh, h) }
+
+func (b *kiroBridge) left(rh *RuntimeHost, h *runtimeConn) bool {
+	if !h.isKiroRuntime() {
+		return false
+	}
+	rh.wakeKiroBridge()
+	return true
+}
 
 func (h *runtimeConn) isKiroRuntime() bool {
 	h.mu.Lock()

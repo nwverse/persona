@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -55,20 +54,12 @@ var resumeGrace = 3 * time.Minute
 
 // hasHooks: Persona's hooks run in the session — it sent a hook event since the manager started, or Persona started
 // it (with its hooks) — so they ask for most dialogs themselves and a screen card waits for them a little.
-func (s *Service) hasHooks(machine string, sess proto.Session) bool {
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	return s.fleet.hooked[[2]string{machine, sess.SessionID}] || sess.StartedByPersona
-}
-
 // elicitationReachable: an MCP form or link ix can reach the user, as the hub says (fleet.clients): an app that takes
 // one is connected, or a phone that registered for them would be pushed one (#2433), and this card would be pushed (no
 // muted agent, no quiet task's). Otherwise nothing could show it and it goes back to the terminal at once.
 func (s *Service) elicitationReachable(ix proto.Interaction) bool {
-	s.fleet.mu.Lock()
-	c := s.fleet.clients
-	s.fleet.mu.Unlock()
-	return c.Elicitation || c.ElicitationPush && !s.quietSession(ix.MachineID, ix.SessionID) && !s.muted(ix.MachineID, ix.SessionID)
+	direct, push := s.fleet.list.ElicitationChannels()
+	return direct || push && !s.quietSession(ix.MachineID, ix.SessionID) && !s.muted(ix.MachineID, ix.SessionID)
 }
 
 // ---- telling ----
@@ -92,13 +83,10 @@ func (s *Service) announce(ix proto.Interaction) {
 }
 
 func (s *Service) cardBurstTracker() *cardburst.Tracker {
-	s.fleet.mu.Lock()
-	if s.fleet.cardBurst == nil {
+	s.fleet.cardBurstOnce.Do(func() {
 		s.fleet.cardBurst = cardburst.New()
-	}
-	t := s.fleet.cardBurst
-	s.fleet.mu.Unlock()
-	return t
+	})
+	return s.fleet.cardBurst
 }
 func (s *Service) cardBurstScope(ctx context.Context, ix proto.Interaction) string {
 	if ix.SessionID == "" {
@@ -201,7 +189,7 @@ func (s *Service) tellApps(ix proto.Interaction) proto.Interaction {
 // tellUser rings card ix, already on the apps: the push (push false: one of several going out as one push, ask_route.go)
 // and the topic of the agent's todo unless the agent is muted, and the Feishu bot and the channels.
 func (s *Service) tellUser(ix proto.Interaction, push bool) {
-	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) {
+	if s.directoryHiddenSession(ix.MachineID, ix.SessionID) || fleetinventory.InOrcaOnly(s.outgoing(ix)) {
 		return
 	}
 	if v, suppressed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); suppressed {
@@ -214,7 +202,7 @@ func (s *Service) tellUser(ix proto.Interaction, push bool) {
 			level, key, why := esc.Push()
 			s.notifyInteractionWithEscalation(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), true, level, key, why)
 		} else {
-			s.notifyInteraction(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
+			s.notifyInteractionAt(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), "", "", "")
 		}
 		s.armPendingReminder(ix)
 		go s.threadAgentAsks(ix) // and the topic of the todo this agent works on, if it has one
@@ -222,15 +210,10 @@ func (s *Service) tellUser(ix proto.Interaction, push bool) {
 	s.InteractionAnnounced(context.Background(), InteractionAnnounced{Interaction: ix}) // the Feishu bot, the channels
 }
 
-// reminderEligible reports whether an owner-facing card should receive one follow-up push when left unanswered (#16159).
-func reminderEligible(ix proto.Interaction) bool {
-	return ix.Kind == proto.IxPermission || ix.Kind == proto.IxQuestion || ix.Kind == proto.IxPlan
-}
-
 // armPendingReminder schedules at most one follow-up push after pendingReminderDelay for a pending, told
 // approval card whose remaining lifetime exceeds the delay (#16159).
 func (s *Service) armPendingReminder(ix proto.Interaction) {
-	if pendingReminderDelay > 0 && reminderEligible(ix) {
+	if pendingReminderDelay > 0 && cardpolicy.Reminds(ix) {
 		s.fleet.cards.Remind(ix, s.cardReminders(), time.Now())
 	}
 }
@@ -251,7 +234,7 @@ func canArmCardReminderTimer(s *Service) bool {
 }
 
 func applyRestoredCardReminder(s *Service, ix proto.Interaction) {
-	if pendingReminderDelay > 0 && reminderEligible(ix) {
+	if pendingReminderDelay > 0 && cardpolicy.Reminds(ix) {
 		s.fleet.cards.RestoreReminder(ix, s.cardReminders(), s.running.Load() != nil, time.Now())
 	}
 }
@@ -283,7 +266,7 @@ func (s *Service) firePendingReminder(card *cardbook.Card) {
 			return
 		}
 	}
-	s.notifyInteraction(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
+	s.notifyInteractionAt(ix, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix), "", "", "")
 }
 
 // show puts a card on every app without a push: one they were told about already (a way back), or one that is not the
@@ -314,6 +297,8 @@ func (s *Service) tellCard(ix proto.Interaction) {
 	if !screencard.CurrentOccurrence(ix, s.pendingIx) {
 		return // do not publish a late announcement for a withdrawn screen
 	}
+	ix, name := s.followRow(ix) // as it is now: of two that tell a card, the one that looked first may come last
+	s.fleet.cards.NoteNamed(ix, name)
 	if err := s.hub.Tell(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix, Titles: ix.Titles}); err != nil {
 		return // the hub did not get it: nothing of it to take back (its handshake gets the pending cards again)
 	}
@@ -549,6 +534,9 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		ix.NoExpiry = false
 	}
 	ix = s.bindInteractionTodo(ctx, ix)
+	if ix.Kind == proto.IxPermission {
+		ix.EnforceMessagePreviewReviewFloor()
+	}
 	freshLogical, err := s.logicalHistory().LogicalPublishInteraction(ctx, ix)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -567,7 +555,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			if joined.Expired() {
 				status = "expired"
 			}
-			return proto.Resolution{Dismiss: true, Reason: dismissedReason(status)}, nil
+			return proto.Resolution{Dismiss: true, Reason: fleetstate.DismissedReason(status)}, nil
 		case cardbook.JoinRecovered, cardbook.JoinWaits:
 			releaseAdmission()
 			if joined.Joining() == cardbook.JoinRecovered {
@@ -587,6 +575,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 			if registered != nil {
 				registered(joined.Card())
 			}
+			approvaldurable.NotifyOnRegistered(ctx)
 			// Resumable node cards reconnect through reporter-less interaction.create requests; MCP elicitation cards
 			// are not resumable, so this branch never has a wait reporter to restore.
 			return s.await(ctx, joined.Card())
@@ -752,7 +741,7 @@ awaitLoop:
 		<-wait.Resolved()
 		return answered()
 	case cardbook.LeftEnded:
-		return proto.Resolution{Dismiss: true, Reason: dismissedReason(status)}, nil
+		return proto.Resolution{Dismiss: true, Reason: fleetstate.DismissedReason(status)}, nil
 	case cardbook.LeftReplaced:
 		return proto.Resolution{Dismiss: true, Reason: proto.DismissedCleared}, nil
 	case cardbook.LeftPending:
@@ -767,7 +756,7 @@ awaitLoop:
 	s.recordEndBy(ix.ID, status, cardanswer.EndedBy(status, nil), nil)
 	// Why nobody answered it, so that whoever waits on it never takes the end for the user's decline: its time ran out,
 	// or the one waiting went away first.
-	r := proto.Resolution{Dismiss: true, Reason: dismissedReason(status)}
+	r := proto.Resolution{Dismiss: true, Reason: fleetstate.DismissedReason(status)}
 	s.observeRecoveryCard(context.WithoutCancel(ctx), ix, status, r, time.Time{})
 	s.finishPending(card)
 	return r, nil
@@ -796,14 +785,10 @@ func (s *Service) cardGraceOf(ix proto.Interaction) cardbook.Grace {
 func (s *Service) cardGraceEnding(status string) cardbook.Grace {
 	return cardbook.NewGrace(resumeGrace, func(card *cardbook.Card, ix proto.Interaction) {
 		s.recordEnd(ix.ID, status, nil)
-		s.observeRecoveryCard(context.Background(), ix, status, proto.Resolution{Dismiss: true, Reason: dismissedReason(status)}, time.Time{})
+		s.observeRecoveryCard(context.Background(), ix, status, proto.Resolution{Dismiss: true, Reason: fleetstate.DismissedReason(status)}, time.Time{})
 		s.finishPending(card)
 	})
 }
-
-// dismissedReason is the Reason of the Dismiss await hands back for a card that ended with status (its history's)
-// without an answer: its time ran out (expired), or the one waiting went away first (cancelled: withdrawn).
-func dismissedReason(status string) string { return fleetstate.DismissedReason(status) }
 
 // checkRecordedInteractionOccurrence keeps a runtime's reused id from taking
 // an earlier operation's pending state or answer. Ordinary zero creation times
@@ -893,6 +878,9 @@ func (s *Service) recordEndStrictBy(id, status, by string, r *proto.Resolution) 
 	if st == nil {
 		return nil
 	}
+	if r == nil && s.fleet.cards.InOrcaOnly(id) {
+		by = db.EndedByInOrca
+	}
 	ctx, cancel := context.WithTimeout(db.WithEndedBy(context.Background(), by), historyTimeout)
 	defer cancel()
 	return st.FinishInteraction(ctx, id, status, r)
@@ -910,6 +898,9 @@ func (s *Service) recordEndOccurrenceStrictBy(ix proto.Interaction, status, by s
 	st := s.fleetStore()
 	if st == nil {
 		return nil
+	}
+	if r == nil && fleetinventory.InOrcaOnly(s.outgoing(ix)) {
+		by = db.EndedByInOrca
 	}
 	ctx, cancel := context.WithTimeout(db.WithEndedBy(context.Background(), by), historyTimeout)
 	defer cancel()
@@ -1023,7 +1014,7 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 	if hasCard && ownerActionProposal(ix) {
 		err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, "app"), expectation)
 		if err == nil && engagedRef.MachineID != "" && engagedRef.SessionID != "" {
-			s.recordSessionUserMessage(ctx, engagedRef.MachineID, engagedRef.SessionID)
+			s.fleet.list.UserMessage(ctx, activityHost{s}, engagedRef.MachineID, engagedRef.SessionID, time.Now().UTC())
 		}
 		return err
 	}
@@ -1034,7 +1025,7 @@ func (s *Service) resolveApprovedAt(ctx context.Context, id string, r proto.Reso
 	}
 	err := s.resolveAnswerAt(ctx, id, r, true, nil, approver, expectation)
 	if err == nil && engagedRef.MachineID != "" && engagedRef.SessionID != "" {
-		s.recordSessionUserMessage(ctx, engagedRef.MachineID, engagedRef.SessionID)
+		s.fleet.list.UserMessage(ctx, activityHost{s}, engagedRef.MachineID, engagedRef.SessionID, time.Now().UTC())
 	}
 	return err
 }
@@ -1327,14 +1318,15 @@ func (s *Service) visiblePendingInteractions() []proto.Interaction {
 	return out
 }
 
-// refreshPendingCards replays actionable state after session visibility changes.
-// It neither marks a card as told nor sends pushes or delegates it again. The cards
-// are copies, told through tellCard without their lock: a write
-// that stalls on the hub's connection must not hold up pendingIx or resolve, and
-// tellCard tells a card that ended meanwhile ended again, so none is resurrected.
-func (s *Service) refreshPendingCards() {
+// refreshPendingCards replays actionable state after session visibility changes; with renamed, only the cards on those
+// computers that the hub still has under an old name (Book.Renamed). It neither marks a card as told nor sends pushes or
+// delegates it again. The cards are copies, told through tellCard without their lock: a write that stalls on the hub's connection
+// must not hold up pendingIx or resolve, and tellCard tells a card that ended meanwhile ended again, so none is resurrected.
+func (s *Service) refreshPendingCards(renamed ...string) {
 	for _, ix := range fleetstate.UnclaimedDisplayCards(s.fleet.cards.Views(), true) {
-		s.tellCard(s.withTask(ix))
+		if len(renamed) == 0 || slices.Contains(renamed, ix.MachineID) && slices.Contains(s.fleet.cards.Renamed(ix.MachineID, s.followRow), ix.ID) {
+			s.tellCard(s.withTask(ix))
+		}
 	}
 }
 
@@ -1358,26 +1350,7 @@ func (s *Service) heldOnlySessions() map[[2]string]bool {
 // cardStateChanged refreshes todo views and the direction tree when a card is routed, escalated, or resolved, even if
 // the machine's serialized session list did not change (for example, flipping Delegating on a pending card or updating
 // a cross-machine folded sub-agent's card).
-func (s *Service) cardStateChanged(ix proto.Interaction) {
-	mid := s.canonical(ix.MachineID)
-	underMid, under, _, _ := s.foldedUnderWithMachine(mid, ix.SessionID)
-	if under == "" && ix.FoldedUnder != "" {
-		under, underMid = ix.FoldedUnder, ix.FoldedUnderMachineID
-	}
-	notify := func(machine string) {
-		if machine == "" {
-			return
-		}
-		s.todoRunsChanged(machine, true)
-	}
-	notify(mid)
-	if under != "" {
-		parentMid := s.canonical(cmp.Or(underMid, mid))
-		if parentMid != mid {
-			notify(parentMid)
-		}
-	}
-}
+func (s *Service) cardStateChanged(ix proto.Interaction) { s.todoRunEvents().CardStateChanged(ix) }
 
 // pendingIx is one pending interaction; false when it is not pending.
 func (s *Service) pendingIx(id string) (proto.Interaction, bool) {
@@ -1457,7 +1430,7 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 	if ix.CreatedAt.IsZero() {
 		ix.CreatedAt = time.Now().UTC()
 	}
-	if m, ok := s.fleetMachine(ix.MachineID); ok {
+	if m, ok := s.fleetMachineByID(ix.MachineID, false); ok {
 		ix.MachineID = m.ID
 	}
 	// A group turn always needs its own device answer. Do not consume
@@ -1518,7 +1491,7 @@ func nodeCard(ix proto.Interaction, remembers, confirms, assistant bool) proto.I
 // ixInAssistant: ix is a card of one of this manager's assistant conversations (isAssistant), by the working directory
 // the node gave it, else the conversation's as the machine lists it.
 func (s *Service) ixInAssistant(ctx context.Context, ix proto.Interaction) bool {
-	m, ok := s.fleetMachine(ix.MachineID)
+	m, ok := s.fleetMachineByID(ix.MachineID, false)
 	if !ok || ix.SessionID == "" {
 		return false
 	}
@@ -1546,10 +1519,7 @@ func (s *Service) OwnCard(ctx context.Context, ix proto.Interaction) proto.Inter
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
-	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, false // only a node's shell card carries the manager's read-only proof
-	if priorReview && ix.IsOutwardCard() {
-		ix.RequiresReview = true
-	}
+	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, priorReview && ix.IsOutwardCard() // only a node's shell card carries the manager's read-only proof
 	ix.EnforceMessagePreviewReviewFloor()
 	if ix.Kind != proto.IxPermission {
 		return ix

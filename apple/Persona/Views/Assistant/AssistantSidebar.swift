@@ -252,19 +252,24 @@ struct AssistantSidebar: View {
         let rows = ui.feed.history(all, main: model.assistantMain, pins: model.pinnedConversationIDs,
                                    background: model.assistantConfig?.backgroundSupervisor,
                                    order: model.conversationOrder, tasks: taskChats.known(on: model.api),
-                                   includeTasks: model.recentTaskChats)
+                                   includeTasks: model.recentTaskChats,
+                                   groups: model.sidebarConversationGroups)
+        let hasAboveChats = !rows.pinned.isEmpty || !rows.groups.isEmpty
         if !rows.pinned.isEmpty {
-            historyHeading(Text("Pinned [Conversation Pins]"))
+            historyHeading(Text("Pinned [Conversation Pins]"), id: "sidebar-history-pinned")
             ForEach(rows.pinned) { row($0, historySection: .pinned) }
         }
+        if !rows.groups.isEmpty {
+            tagGroupsSection(rows.groups, inHistory: true, topGap: !rows.pinned.isEmpty).stackSegment()
+        }
         if !rows.recent.isEmpty {
-            historyHeading(Text("Chats [Phone Chat History]"))
-                .padding(.top, rows.pinned.isEmpty ? Theme.Space.flush : Theme.Space.section)
+            historyHeading(Text("Chats [Phone Chat History]"), id: "sidebar-history-chats")
+                .padding(.top, hasAboveChats ? Theme.Space.section : Theme.Space.flush)
             ForEach(rows.recent) { row($0, historySection: .chats) }
         }
     }
 
-    private func historyHeading(_ title: Text) -> some View {
+    private func historyHeading(_ title: Text, id: String) -> some View {
         title.font(Theme.Font.bodyStrong)
             .foregroundStyle(Color.primary)
             .padding(.horizontal, Theme.Space.m)
@@ -272,6 +277,7 @@ struct AssistantSidebar: View {
             .scaledFrame(maxWidth: .infinity, minHeight: Theme.Sidebar.row, alignment: .leading)
             .padding(.bottom, Theme.Space.xs)
             .accessibilityAddTraits(.isHeader)
+            .accessibilityIdentifier(id)
     }
 
     @ViewBuilder private var whole: some View {
@@ -585,7 +591,7 @@ extension AssistantSidebar {
     /// `leaderOrder`: the visible pinned direction ids (#26887): its menu moves it up and down among Directions.
     func row(_ s: Session, named: String? = nil, drawsShade: Bool = true, said: AssistantSearchAnswer.Hit? = nil,
                      among: [String]? = nil, leaderOrder: [String]? = nil,
-                     conversationNode: DirectionTree.Direction? = nil, historySection: HistorySection? = nil) -> some View {
+                     historySection: HistorySection? = nil) -> some View {
         let selected = s.key == current
         let isMain = s.key == model.assistantMain
         // The main conversation and the hub's built-in background supervisor (#5083) stay: no Archive, Pin or End.
@@ -596,7 +602,7 @@ extension AssistantSidebar {
         let target = kept && historySection != nil ? nil : commandTarget(s, in: historySection)
         let menuLayout = ConversationMenuLayout(model.hub)
         let archiveVisible = menuLayout.shows(.archive)
-        let hasTrailingSwipe = historySection == .pinned ? target != nil : archiveVisible
+        let hasTrailingSwipe = historySection == .pinned ? target != nil : archiveVisible && !isGroupedHistoryRow(historySection)
         let archive = Group {
             if !kept, let target, archiveVisible {
                 Self.row(for: .archive(model, current: target))
@@ -605,20 +611,19 @@ extension AssistantSidebar {
         let title = isMain ? String(localized: "Main Chat") : named ?? (s.title.isEmpty || s.title == "Claude Code" ? String(localized: "New Chat [Quick Actions ea4b29]") : s.title)
         let preview = s.lastText.map { Fmt.plain($0).replacingOccurrences(of: "\n", with: " ") } ?? ""
         let isDirection = model.assistantLeaderIDs.contains(s.sessionID)
-        let direction = isDirection ? model.directionTree?.leader(s.sessionID) : nil
-        let conversationCounts = conversationNode.map(SidebarConversationTaskPresentation.countsWithLooseRequests)
+        let direction = isDirection ? model.directionTree?.leader(s.sessionID)
+            : (isMain ? (model.directionTree?.secretary(s.sessionID) ?? model.directionTree?.secretary())
+                : model.directionTree?.conversation(s.sessionID))
         let regularDirectionCounts = (isDuoRegularSidebar && isDirection && !isMain)
             ? direction.flatMap { DirectionTreeRegularPresentation.countsSummary($0.counts) }
             : nil
-        let counts = conversationCounts.flatMap(SidebarConversationTaskPresentation.attentionLabel)
-            ?? regularDirectionCounts
-            ?? direction?.counts.label
-        // One activity mark for the whole row (#6230): it spins whether this conversation runs its own turn or anything
-        // under it runs (the tree's `running`, an Agent at work, #6626); the row's own needs-you / unread dot still takes
+        let counts = regularDirectionCounts ?? direction?.counts.labelWithDeferred
+        // One activity mark for the whole row (#6230, #51731): foreground replies spin amber while background-only work
+        // (finished turn with background tasks/workflows, or subordinate Agents under an idle row) shows a neutral
+        // pulsing waveform and pure background waiting shows the waiting clock; needs-you / unread dots still take
         // precedence. It is the only way the row says so: no "N working" beside it.
-        let leadWorking = conversationNode?.running ?? direction?.running ?? false
-        let backgroundActivity = conversationNode?.running == true && (s.state == .needsYou || s.state == .unread)
-            ? AgentState.working.label : nil
+        let leadWorking = direction?.running ?? false
+        let rowMarkKind = RowStateMark.resolve(s, working: leadWorking)
         // What opened it when Persona did (#5195): the rule All Chats' filters use, so its mark and its filter agree. One
         // an extension opened is marked with that extension's own icon when it can be (#10358).
         let source = isMain ? nil : AutoConversations.source(of: s, tasks: taskChats.known(on: model.api))
@@ -635,7 +640,7 @@ extension AssistantSidebar {
                         .scaledFrame(width: isShell ? Theme.Sidebar.glyphColumn : Theme.Sidebar.mark)
                 } else if isDuoRegularSidebar && isDirection {
                     Circle()
-                        .fill(leadWorking ? StatusPalette.working.dot : (s.state == .needsYou ? StatusPalette.needsYou.dot : Color.secondary.opacity(0.65)))
+                        .fill(Self.duoDirectionDotColor(for: rowMarkKind))
                         .frame(width: Theme.Size.dot, height: Theme.Size.dot)
                 } else if isShell {
                     EmptyView()
@@ -650,20 +655,14 @@ extension AssistantSidebar {
                     }
                 } else {
                     titleText(title, named: !isMain)
-                        .layoutPriority(conversationNode == nil ? 0 : 1)
                 }
                 ConversationSourceMark(source: source, channels: s.channels, opener: opener) // what opened it, or its latest message's channel
                 Spacer(minLength: Theme.Space.xs)
                 // What waits on you under a direction ("N need you", #4331); what runs is the mark after it (#6626).
-                if let conversationCounts {
-                    if let counts {
-                        SidebarConversationAttention(counts: conversationCounts, label: counts)
-                    }
-                    if leadWorking || s.state == .working { WorkingArc() }
-                    if RowStateMark.dot(s.state) != nil { RowStateMark(state: s.state) }
-                } else {
-                    directionStatus(counts, state: s.state, running: leadWorking)
-                }
+                directionStatus(counts, state: s.state, running: leadWorking,
+                                backgroundWorking: s.isBackgroundWorking,
+                                backgroundWaiting: s.waitsInBackground,
+                                deferredTitles: direction?.deferredTasks.map(\.title) ?? [])
                 if isDuoRegularSidebar && isDirection && !isMain {
                     ThemedIcon(Theme.Icon.more)
                         .font(Theme.Font.label)
@@ -685,19 +684,21 @@ extension AssistantSidebar {
         // a row a search found by a message says the manager's whole snippet in the last message's place (#6284)
         .sourceLabel([title,
                       counts, isMain && s.title != title ? s.title : nil], source: source, opener: opener,
-                     [stateWord(s, under: leadWorking), backgroundActivity, said?.snippet ?? (preview.isEmpty ? nil : preview)],
+                     [stateWord(s, under: leadWorking), said?.snippet ?? (preview.isEmpty ? nil : preview)],
                      separator: String(localized: ", ", comment: "Separator between parts of an accessibility label"))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(isMain ? "sidebar-main" : "sidebar-conversation")
         .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            // The section owns the swipe. A pin that cannot be changed must never expose Archive.
+            // The section owns the swipe. Pinned and grouped rows must never expose accidental Archive.
             if historySection == .pinned {
                 if let target {
                     let request = ConversationRoleMenuItems.PinRequest(wasPinned: true, unpinID: "sidebar-history-unpin", current: target)
                     ConversationRoleMenuItems(session: s, request: request).tint(Theme.accent)
                 }
             } else if archiveVisible {
-                archive.tint(Theme.accent)
+                if !isGroupedHistoryRow(historySection) {
+                    archive.tint(Theme.accent)
+                }
             }
         }
         .background { if !kept && hasTrailingSwipe { SwipeRowMark() } } // the drawer leaves a drag to the left on it to the row
@@ -750,7 +751,7 @@ extension AssistantSidebar {
             if s.status.isLive, !builtIn {
                 Button(role: .destructive) { ui.ending = s } label: { Label("End…", systemImage: Theme.Icon.end) }
             }
-            if menuLayout.shows(.delete, available: model.canDeleteAssistantConversation(s)) {
+            if menuLayout.shows(.delete, available: model.sidebarConversationRemoval().canDelete(s)) {
                 Button(role: .destructive) {
                     ui.deleting.requestConfirmation(for: s, canDelete: true)
                 } label: {
@@ -770,13 +771,30 @@ extension AssistantSidebar {
         }))
     }
 
+    /// Leading dot color for a regular Duo direction row, matching `RowStateMark.Kind` priority (#51731).
+    nonisolated static func duoDirectionDotColor(for kind: RowStateMark.Kind) -> Color {
+        switch kind {
+        case .needsYou: StatusPalette.needsYou.dot
+        case .unread: StatusPalette.unread.dot
+        case .foregroundWorking: StatusPalette.working.dot
+        case .backgroundWaiting: StatusPalette.backgroundWaiting.dot
+        case .backgroundWorking, .none: Color.secondary.opacity(0.65)
+        }
+    }
+
     /// The direction status shared by conversation-backed and outside rows. `state` is the row's own conversation state;
     /// an outside row passes idle so its bound Agent's state never replaces the tree's running value (#8236).
-    @ViewBuilder func directionStatus(_ counts: String?, state: AgentState, running: Bool) -> some View {
-        if let counts {
-            Text(counts).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+    @ViewBuilder func directionStatus(_ counts: String?, state: AgentState, running: Bool,
+                                      backgroundWorking: Bool = false, backgroundWaiting: Bool = false,
+                                      deferredTitles: [String] = []) -> some View {
+        Group {
+            if let counts {
+                Text(counts).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+            }
+            RowStateMark(state: state, working: running,
+                         backgroundWorking: backgroundWorking, backgroundWaiting: backgroundWaiting)
         }
-        RowStateMark(state: state, working: running)
+        .help(deferredTitles.filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
     // MARK: Foot: Persona, Settings
@@ -1088,6 +1106,10 @@ struct ConversationRoleMenuItems: View {
 /// Reminders and Files: the menu opens, and a finger that moves on drags the row instead. Its last message is then not
 /// shown in a preview of its own: with a custom preview the press stays in the menu once it has opened, and the row no
 /// longer drags. The other rows keep that preview.
+///
+/// `.contextMenu` runs its content when the view holding it runs its body, not when the menu opens
+/// (docs/lessons/ios.md, #10231): the menu and the preview are built by views of their own (`SidebarDeferredContent`), so
+/// drawing a row neither builds its menu nor follows what the menu reads.
 struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
     let arranges: Bool
     @ViewBuilder let menu: () -> Menu
@@ -1095,9 +1117,17 @@ struct SidebarRowMenu<Menu: View, Preview: View>: ViewModifier {
 
     @ViewBuilder func body(content: Content) -> some View {
         if arranges {
-            content.contextMenu { menu() }
+            content.contextMenu { SidebarDeferredContent(build: menu) }
         } else {
-            content.contextMenu { menu() } preview: { preview() }
+            content.contextMenu { SidebarDeferredContent(build: menu) } preview: { SidebarDeferredContent(build: preview) }
         }
     }
 }
+
+/// Builds `build`'s content in a body of its own: what it reads is followed by this view, not by the one holding it.
+struct SidebarDeferredContent<Content: View>: View {
+    let build: () -> Content
+
+    var body: some View { build() }
+}
+

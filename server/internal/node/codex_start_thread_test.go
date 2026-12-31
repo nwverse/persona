@@ -20,9 +20,11 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
@@ -117,7 +119,7 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 			e.CodexEffortFallback = proto.CodexFallbackNotify
 			prompt := ""
 			if tc.name == "shared model with prompt fallback" {
-				if err := os.WriteFile(n.codexConfigPath(), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
+				if err := os.WriteFile(codexhome.ConfigPath(n.codexHome()), []byte("developer_instructions = 'Configured policy.'\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				prompt = nodekit.TaskFallback("Review the change.", e.TaskInstructions)
@@ -140,13 +142,13 @@ func TestCodexStartSettingsWithoutEffortOnSharedDaemon(t *testing.T) {
 			if prompt != "" && (len(turns) != 1 || turns[0]["input"].([]any)[0].(map[string]any)["text"] != prompt) {
 				t.Fatalf("prompt fallback was not sent intact: %v", turns)
 			}
-			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+			if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 				t.Fatalf("shared start: session=%+v argv=%q", s, ran)
 			}
 			if tc.key != "developerInstructions" && starts[0]["developerInstructions"] != nil {
 				t.Fatalf("prompt fallback became a developer instruction: %v", starts)
 			}
-			st, _ := n.state.get(s.SessionID)
+			st, _ := recordtest.Get(n.state, s.SessionID)
 			wantChannel := ""
 			if tc.name == "matching instructions" {
 				wantChannel = "codex"
@@ -180,7 +182,7 @@ func TestCodexStartRemoteSettingsStayOnServer(t *testing.T) {
 	if len(turns) != 1 || turns[0]["threadId"] != remoteRaw || turns[0]["input"].([]any)[0].(map[string]any)["text"] != "Review this." {
 		t.Fatalf("first turn: %v", turns)
 	}
-	if session.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "--no-alt-screen", "resume", remoteRaw}) {
+	if session.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "--no-alt-screen", "resume", remoteRaw}) {
 		t.Fatalf("prepared session route=%s argv=%q", session.CodexRoute, ran)
 	}
 }
@@ -195,7 +197,7 @@ func TestCodexStartThreadInheritsConfiguredSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, _, cwd, rf, _ := codexStartSettingsFixture(t)
 			config := []byte("model_reasoning_effort = 'low'\ndeveloper_instructions = 'Configured policy.'\n")
-			if err := os.WriteFile(n.codexConfigPath(), config, 0o600); err != nil {
+			if err := os.WriteFile(codexhome.ConfigPath(n.codexHome()), config, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			e := modelExecution{Effort: tc.effort, TaskInstructions: tc.instructions, CodexEffortFallback: proto.CodexFallbackNotify}
@@ -259,7 +261,7 @@ func TestCodexStartPaginatedWithoutEffortMaterializesSettings(t *testing.T) {
 					return &nodekit.CodexError{Code: -32601, Message: "list_turns is not supported yet"}, true
 				}
 				if method == "thread/settings/update" {
-					if !codexRolloutExists(path) {
+					if !codexstart.RolloutExists(path) {
 						t.Error("settings were applied before the rollout was materialized")
 					}
 					if tc.rejectUpdate {
@@ -305,7 +307,7 @@ func TestCodexStartPaginatedWithoutEffortMaterializesSettings(t *testing.T) {
 				}
 				return
 			}
-			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
+			if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
 				t.Fatalf("shared start: session=%+v argv=%q", s, ran)
 			}
 		})
@@ -550,7 +552,7 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 					}
 					return &nodekit.CodexError{Code: -32601, Message: "list_turns is not supported yet"}, true
 				}
-				if tc.lazy && method == "thread/settings/update" && !codexRolloutExists(path) {
+				if tc.lazy && method == "thread/settings/update" && !codexstart.RolloutExists(path) {
 					t.Error("settings were applied before the rollout was materialized")
 				}
 				if method == "turn/start" {
@@ -672,7 +674,7 @@ func TestCodexStartsWithEffortOnSharedDaemon(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := decodeSessions(t, []any{result["session"]})[0]
-			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || !slices.Contains(s.Efforts, "high") || s.Effort != "high" || s.Capabilities == nil || s.Capabilities.Model == nil || !*s.Capabilities.Model {
+			if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || !slices.Contains(s.Efforts, "high") || s.Effort != "high" || s.Capabilities == nil || s.Capabilities.Model == nil || !*s.Capabilities.Model {
 				t.Fatalf("returned session %+v", s)
 			}
 			if !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {
@@ -720,7 +722,7 @@ func TestCodexEffortFallbackWaitsForTaskCard(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s := decodeSessions(t, []any{result["session"]})[0]; s.CodexRoute != codexRouteTerminal || !slices.Equal(ran, append(argv, "-c", "model_reasoning_effort=high")) {
+	if s := decodeSessions(t, []any{result["session"]})[0]; s.CodexRoute != codexdaemon.RouteTerminal || !slices.Equal(ran, append(argv, "-c", "model_reasoning_effort=high")) {
 		t.Fatalf("fallback %s %v", s.CodexRoute, ran)
 	}
 }
@@ -832,7 +834,7 @@ func TestCodexWebStartEffortOnSharedDaemon(t *testing.T) {
 				}
 				return
 			}
-			if s.SessionID != remoteRaw || s.CodexRoute != codexRouteAppServer || s.Effort != "high" || !slices.Contains(s.Efforts, "high") || s.Capabilities == nil || s.Capabilities.Model == nil || !*s.Capabilities.Model {
+			if s.SessionID != remoteRaw || s.CodexRoute != codexdaemon.RouteAppServer || s.Effort != "high" || !slices.Contains(s.Efforts, "high") || s.Capabilities == nil || s.Capabilities.Model == nil || !*s.Capabilities.Model {
 				t.Fatalf("returned session missing shared route or live controls: %+v", s)
 			}
 			if !slices.Equal(ran, []string{"codex", "--remote", endpoint, "resume", remoteRaw}) {

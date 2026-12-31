@@ -54,6 +54,14 @@ struct NotificationWithdrawalTests {
         #expect(NotificationWithdrawal.settledOccurrences(gone: gone, pending: [first.uid: first], delivered: [pushes[0]]).isEmpty)
     }
 
+    /// A card that waits on while its bot is blocked (#50237) loses the alert that says what it asks: that card's in that group alone.
+    @Test func aWithheldCardsAlertGoesAndNoOther() {
+        let pushes = [delivered("home", "ix1", at: 90), delivered("work", "ix1", group: "g2"), delivered("other", "ix2"), deliveredTodo("todo", "ix1")]
+        #expect(NotificationWithdrawal.withheld(["ix1"], delivered: pushes) == ["home"])
+        #expect(NotificationWithdrawal.withheld(["g2|ix1"], delivered: pushes) == ["work"])
+        #expect(NotificationWithdrawal.withheld([], delivered: pushes).isEmpty)
+    }
+
     @Test func aGroupsWholeListTakesBackWhatItNoLongerHas() {
         // Reconnected: the list says ix2 is still pending; ix1 was answered while the socket was down.
         let out = NotificationWithdrawal.stale(listedAt: ["": t0.addingTimeInterval(60)], pending: ["ix2"],

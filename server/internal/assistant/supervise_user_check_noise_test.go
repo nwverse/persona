@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -45,7 +47,7 @@ func TestTaskStuckSkipsOwnerUserCheck(t *testing.T) {
 	now := time.Now().UTC()
 	for _, roleCase := range userCheckRoleCases {
 		t.Run(roleCase, func(t *testing.T) {
-			task := Todo{Supervision: &Supervision{State: reviewUserCheck, ExpectMinutes: 30},
+			task := Todo{Supervision: &Supervision{State: todobook.ReviewUserCheck, ExpectMinutes: 30},
 				Agents: []TodoAgent{{SessionID: "worked"}}}
 			agedWaiting := todoTriage{Section: triageWaiting, Last: now.Add(-48 * time.Hour)}
 			if taskStuck(task, agedWaiting, true, now) {
@@ -53,7 +55,7 @@ func TestTaskStuckSkipsOwnerUserCheck(t *testing.T) {
 			}
 			// Control: the exact same aged waiting task under another owner-facing review state is still stuck, so the
 			// assertion above is the user_check exemption doing work, not a vacuous fixture.
-			task.Supervision.State = reviewNeedsUser
+			task.Supervision.State = todobook.ReviewNeedsUser
 			if !taskStuck(task, agedWaiting, true, now) {
 				t.Fatal("control: an aged review-needs-user wait still counts as stuck")
 			}
@@ -62,7 +64,7 @@ func TestTaskStuckSkipsOwnerUserCheck(t *testing.T) {
 }
 
 // TestLeaderReportsUserCheckIsNotStuckForAnyRole drives the real leader report sync: neither an ordinary to-do nor a
-// role=leader to-do in the owner's check may produce a stuck leader report or its sigLeaderStuck branch.
+// role=leader to-do in the owner's check may produce a stuck leader report or its supervisequeue.SigLeaderStuck branch.
 func TestLeaderReportsUserCheckIsNotStuckForAnyRole(t *testing.T) {
 	ctx := context.Background()
 	e := directionEnv(t, &memStore{})
@@ -74,8 +76,8 @@ func TestLeaderReportsUserCheckIsNotStuckForAnyRole(t *testing.T) {
 	for _, id := range []string{ordinary, leaderRole} {
 		if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
 			// The real transition appends an accepted review carrying UserCheck and moves the state to user_check.
-			v.State = reviewUserCheck
-			v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted, UserCheck: true})
+			v.State = todobook.ReviewUserCheck
+			v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted, UserCheck: true})
 			return true
 		}); err != nil {
 			t.Fatal(err)
@@ -100,8 +102,8 @@ func TestLeaderReportsUserCheckIsNotStuckForAnyRole(t *testing.T) {
 func putTodoInOwnerUserCheck(t *testing.T, s *Service, id string) {
 	t.Helper()
 	if _, _, err := s.updateSupervision(t.Context(), id, func(v *Supervision) bool {
-		v.State = reviewUserCheck
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted, UserCheck: true})
+		v.State = todobook.ReviewUserCheck
+		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: todobook.ReviewAccepted, UserCheck: true})
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -123,7 +125,7 @@ func TestEstimateDueSignalSkipsOwnerUserCheck(t *testing.T) {
 				t.Fatal("todo vanished")
 			}
 			s.estimateDueSignal(t.Context(), cur, brief.EstimateDueAt.Add(time.Minute))
-			if g, ok := pendingSuperviseSignal(s, todo.ID, sigEstimateDue); ok {
+			if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigEstimateDue); ok {
 				t.Fatalf("estimate_due raised while the owner's check stands: %+v", g)
 			}
 		})
@@ -146,7 +148,7 @@ func TestBriefClockSkipsOverdueInOwnerUserCheck(t *testing.T) {
 				t.Fatal("todo vanished")
 			}
 			s.briefClock(t.Context(), cur, brief.DueAt.Add(time.Minute))
-			if g, ok := pendingSuperviseSignal(s, todo.ID, sigOverdue); ok {
+			if g, ok := pendingSuperviseSignal(s, todo.ID, supervisequeue.SigOverdue); ok {
 				t.Fatalf("overdue raised while the owner's check stands: %+v", g)
 			}
 			if b, ok := s.tbriefs.OfTodo(s, todo.ID); ok && b.Overdue != nil {

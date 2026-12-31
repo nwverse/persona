@@ -2,7 +2,7 @@
   "feishu-oncall": {
     "en": {
       "name": "Feishu On-Call",
-      "description": "Route Feishu incidents to Persona, review evidence and deliver follow-up cards.",
+      "description": "Triage alerts and requests that mention the bot in Feishu groups. Track each incident and share findings and key evidence in a card in the original chat.",
       "tags": [
         "Feishu",
         "On-call",
@@ -11,7 +11,7 @@
     },
     "ja": {
       "name": "Feishu オンコール",
-      "description": "Feishu のアラートを Persona に送り、調査結果を確認してカードで返信します。",
+      "description": "Feishu グループのアラートやボット宛てのメンションを受け取り、問題ごとに調査の進捗を追跡します。調査結果と主な根拠は元のグループにカードで共有できます。",
       "tags": [
         "Feishu",
         "オンコール",
@@ -21,16 +21,16 @@
   },
   "rsi-collect": {
     "en": {
-      "name": "RSI Collect",
-      "description": "Archive troubleshooting logs from selected group chats after redacting credentials.",
+      "name": "Trace Collector",
+      "description": "Collect troubleshooting traces from selected group chats, including messages and tool calls. Redact detected credentials and archive traces on demand or on a schedule for later review.",
       "tags": [
         "Troubleshooting",
         "Archives"
       ]
     },
     "ja": {
-      "name": "RSI Collect",
-      "description": "選択したグループチャットの調査ログから認証情報を除いてアーカイブします。",
+      "name": "トレース収集ツール",
+      "description": "指定したグループの会話やツール呼び出しなど、調査の記録を収集します。検出した認証情報をマスクし、振り返りのために手動または定期的に保存できます。",
       "tags": [
         "トラブルシューティング",
         "アーカイブ"
@@ -3192,6 +3192,34 @@
         "音声",
         "文字起こし",
         "Doubao"
+      ]
+    }
+  },
+  "catbus": {
+    "en": {
+      "name": "catbus: Drive Any Platform",
+      "description": "Drive any platform from Persona or your agents with one CLI and unified JSON. Search, read, download, publish, comment, react, message, watch live chats, check tickets, and more across RedNote, Douyin, TikTok, Bilibili, Kuaishou, Weibo, Xianyu, Taobao, JD, X, YouTube, 12306, Maoyan, Jimeng, M-Team, Discord, and more as new platforms land. Install catbus-cli (https://github.com/cv-cat/catbus) and sign in locally (~/.catbus/ is never read); destructive CLI commands emit CONFIRM_REQUIRED unless -y is passed; most platforms use unofficial web protocols.",
+      "tags": [
+        "CLI",
+        "Every Platform",
+        "RedNote",
+        "Bilibili",
+        "Douyin",
+        "Search",
+        "Publish"
+      ]
+    },
+    "ja": {
+      "name": "catbus：あらゆるプラットフォームを操作",
+      "description": "1 つの CLI と統一 JSON であらゆるプラットフォームを操作。小紅書・Douyin・TikTok・Bilibili・快手・Weibo・閑魚・淘宝・京東・X・YouTube・12306・猫眼・即夢・M-Team・Discord などで、検索・閲覧・ダウンロード・投稿・コメント・いいね・DM・ライブ監視・チケット照会などを一貫して実行できます（対応プラットフォームは随時拡大）。端末に catbus-cli（https://github.com/cv-cat/catbus）を導入しローカル端末でログインして利用します（~/.catbus/ は読みません）。破壊的操作は CLI が CONFIRM_REQUIRED を返します。",
+      "tags": [
+        "CLI",
+        "全プラットフォーム",
+        "小紅書",
+        "Bilibili",
+        "Douyin",
+        "検索",
+        "投稿"
       ]
     }
   }

@@ -11,10 +11,12 @@ import { APP_SCHEMES } from "./compatibility";
 import { contextXML } from "./context-xml";
 import { safeWebURL } from "./format";
 import {
-  composers, CTRL, currentHubAddresses, isApiPath, linkRoute, matchHubPage, openLink, opensInApp, parse, safeSystemHref,
-  waiting, WHOLE, type ComposerHandle, type ContextRef,
+  composers, CTRL, currentHubAddresses, isApiPath, linkRoute, matchHubPage, openGesturePopup, openLink, opensInApp,
+  parse, safeSystemHref, waiting, WHOLE, type ComposerHandle, type ContextRef,
 } from "./links";
 import { defaultManager, otherManager, sameManager } from "./manager-choice";
+import type { LinkRoutingContext } from "./link-routing-engine";
+import { canShowLinkRoutingPicker } from "./link-routing-picker-state";
 import type { PortLink } from "./port-links";
 import { getState, rowHints, type State } from "./store";
 import type { Session } from "./types";
@@ -518,8 +520,24 @@ export function startPendingConversationActivation(
  * links wait for startup hydration and/or exact lookup before falling back to Persona so paged-out Agents open on
  * `/s/<machine>/<session>` for both plain and modifier clicks.
  */
-export function clickLink(e: React.MouseEvent, url: string | undefined, title?: string, manager?: string) {
-  if (!url || e.defaultPrevented || e.button !== 0 || e.altKey) return;
+export function clickLink(e: React.MouseEvent, url: string | undefined, title?: string, manager?: string, routingContext?: LinkRoutingContext) {
+  if (!url || e.defaultPrevented || e.button !== 0) return;
+  if (e.altKey) {
+    if (routingContext && linkRoute(url).kind === "web") {
+      e.preventDefault();
+      // Only the local fallback needs a placeholder to preserve activation across the async import.
+      const popup = canShowLinkRoutingPicker() ? null : openGesturePopup();
+      void import("./link-routing-interaction").then((interaction) => interaction.openLinkRoutingPicker({
+        url,
+        title,
+        manager,
+        context: { ...routingContext, gesture: "option" },
+        ...(popup ? { gesturePopup: popup } : {}),
+        openLocal: () => openLink(url, title, manager, undefined, popup),
+      }));
+    }
+    return;
+  }
   const openInTab = e.metaKey || e.ctrlKey || e.shiftKey;
   const convRef = parseConversationScheme(url);
   if (convRef) {
@@ -541,6 +559,21 @@ export function clickLink(e: React.MouseEvent, url: string | undefined, title?: 
     }
     e.preventDefault();
     startPendingConversationActivation(convRef, title, manager, openInTab);
+    return;
+  }
+  if (!openInTab && routingContext && linkRoute(url).kind === "web") {
+    e.preventDefault();
+    // Create the popup synchronously in the click handler; awaiting the config read would consume user activation.
+    const popup = openGesturePopup();
+    void import("./link-routing-interaction").then(async (interaction) => {
+      const claimed = await interaction.handleLinkRoutingClick({
+        url,
+        context: { ...routingContext, gesture: "left" },
+        gesturePopup: popup,
+        openLocal: () => openLink(url, title, manager, undefined, popup),
+      });
+      if (!claimed) openLink(url, title, manager, undefined, popup);
+    });
     return;
   }
   if (openInTab || !opensInApp(url)) return;

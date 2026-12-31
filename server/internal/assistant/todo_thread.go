@@ -13,9 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 )
 
-// The chat thread a todo is bound to (#5279, docs/assistant/todos.md "Chat thread").
-type TodoThread = db.TodoThread
-
 const threadFieldMax, threadTitleMax = threadguard.FieldMax, threadguard.TitleMax
 
 func cleanThread(th TodoThread) (TodoThread, error) { return threadguard.CleanThread(th) }
@@ -139,7 +136,7 @@ func (s *Service) todoThreadRoutes() {
 			threadErr(w, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": t})
+		apierr.WriteJSON(w, map[string]any{"todo": t.Told(r.Context(), s.taskRunLinks)})
 	})
 
 	// DELETE /api/v1/todos/{id}/thread: unbind it (a todo with no thread stays as it is).
@@ -153,7 +150,7 @@ func (s *Service) todoThreadRoutes() {
 			threadErr(w, err)
 			return
 		}
-		apierr.WriteJSON(w, map[string]any{"todo": t})
+		apierr.WriteJSON(w, map[string]any{"todo": t.Told(r.Context(), s.taskRunLinks)})
 	})
 }
 
@@ -204,7 +201,7 @@ func (s *Service) agentThreadTool(ctx context.Context, machine, session string, 
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
 	}
-	t, ok := s.openTodoOfAgent(machine, session)
+	t, ok := s.todos.activeTodo([2]string{machine, session})
 	if !ok {
 		return "You are not working on an open todo: there is nothing to bind a thread to.", nil
 	}

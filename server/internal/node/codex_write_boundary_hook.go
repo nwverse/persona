@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,10 +19,6 @@ func (n *Node) codexBoundaryCommand(key string) string {
 
 // Codex 0.177.4 only lists this as sessionFlags before thread creation with -c.
 // Thread config arrives too late to attest its hash; config.toml reports source user.
-func (n *Node) codexBoundaryArgs(key string) []string {
-	return codexhooks.BoundaryArgs(n.codexBoundaryCommand(key))
-}
-
 type codexBoundaryInput struct {
 	Session, Cwd, Tool, ToolUse, Turn string
 	Input                             json.RawMessage
@@ -34,10 +31,10 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	n.mu.Lock()
 	p := n.processes.Provisional(req.SessionID)
 	n.mu.Unlock()
-	if p == nil || p.StartedWith().Agent != "codex" || p.Codex() == nil {
+	c := p.NativeCodex()
+	if c == nil {
 		return reject(nodeclient.CodexBoundaryUnavailable)
 	}
-	c := p.Codex()
 	id, launchDir, model, origin := p.StartedAs()
 	thread, activeTurn, open := c.Usable()
 	var in codexBoundaryInput
@@ -61,7 +58,7 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	}
 	ctx = context.WithValue(ctx, codexApprovalOwner{}, c)
 	if !launched.IsZero() {
-		ctx = withWriteBoundaryVouched(ctx)
+		ctx = hooks.WithWriteBoundaryVouched(ctx)
 	}
 	now := time.Now()
 	ix := proto.Interaction{ID: codexInteractionID(id, "pre-tool", in.ToolUse, "", ""), SessionID: id,
@@ -76,7 +73,7 @@ func (n *Node) handleCodexBoundaryHook(ctx context.Context, req sockRequest) nod
 	// under: only when the node's policy is still the one read above, at the same generation (the check may have
 	// refreshed it, even back to the same value); otherwise that approval is checked afresh.
 	remember := func(command string, paths []string) {
-		if now, nowGeneration, current := n.currentWritePolicy(ctx); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
+		if now, nowGeneration, current := n.policySnapshot(ctx).Boundary(); current && nowGeneration == generation && now.Equal(cfg.WriteBoundary) {
 			c.RememberBoundaryApproval(in.ToolUse, in.Turn, in.Cwd, command, paths, cfg.WriteBoundary, generation)
 		}
 	}

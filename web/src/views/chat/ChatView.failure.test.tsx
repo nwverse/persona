@@ -1691,6 +1691,30 @@ describe("sending in order, and with no row yet", () => {
     expect(bodies).toEqual([]);
   });
 
+  it("exits the connecting placeholder into read-only mode for an embedded unlisted offline agy session", async () => {
+    captured.session = {
+      machine_id: "hub",
+      session_id: "agy-11111111-2222-4333-8444-555555555555",
+      agent: "agy",
+      title: "Historical Antigravity task",
+      archived: false,
+      unlisted: true,
+      status: "offline",
+      state: "offline",
+      can_fork: false,
+      capabilities: {
+        read: true, send: false, interrupt: false, approve: false, terminal: false, attach: false,
+        modes: false, model: false, close: false, rename: false, queue_edit: false, queue_send_now: false,
+        rewind: false, rewind_code: false,
+      },
+    } as Session;
+    captured.composer = undefined;
+    act(() => root.render(<ChatView mid="hub" sid="agy-11111111-2222-4333-8444-555555555555" embedded />));
+    await flush();
+    expect(captured.composer).toBeUndefined();
+    expect(host.textContent).not.toContain(t("chat-chatview.connecting_placeholder"));
+  });
+
   it("lets only the main conversation send before its row is here", async () => {
     captured.session = undefined;
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />));
@@ -1832,6 +1856,34 @@ describe("sending in order, and with no row yet", () => {
       act(() => back!.click());
       // the main chat (`/`), or Overview for an Agent's
       expect(location.pathname).toBe(assistant ? "/" : "/overview");
+    } finally {
+      captured.features = [];
+      history.replaceState(null, "", "/");
+    }
+  });
+
+  it.each(["embedded", "panel"])("offers only Retry without blaming a link when a conversation is missing (%s)", async (mode) => {
+    captured.session = undefined;
+    captured.features = [SESSIONS_LOOKUP_FEATURE];
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(json(String(input).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } : {}))));
+    try {
+      history.replaceState(null, "", "/persona/host-chat");
+      const hostUrl = location.href;
+      act(() => root.render(mode === "embedded"
+        ? <ChatView mid="hub" sid="missing-panel" embedded />
+        : <ChatView mid="hub" sid="missing-panel" panel={{ kind: "agent", onClose: vi.fn() }} />));
+      await vi.waitFor(async () => {
+        await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+        expect(host.querySelector("[data-chat-not-found]")).not.toBeNull();
+      }, { timeout: 5000, interval: 20 });
+      const notice = host.querySelector("[data-chat-not-found]")!;
+      expect.soft(notice.textContent).not.toMatch(/link|链接|リンク/i);
+      expect.soft(notice.textContent).toContain(t("chat-notfoundnotice.panel_body"));
+      const buttons = [...notice.querySelectorAll("button")];
+      expect(buttons.map((button) => button.textContent)).toEqual([t("sidebar.retry")]);
+      act(() => buttons[0].click());
+      await flush();
+      expect(location.href).toBe(hostUrl);
     } finally {
       captured.features = [];
       history.replaceState(null, "", "/");
@@ -2923,9 +2975,12 @@ describe("timeline placement of terminal failed Session.undelivered (#38509 Web 
   });
 
   it("interleaves local failed outbox and server failed undelivered chronologically before the same anchor turn", async () => {
+    // Keep both local failures inside the outbox retention window.
+    const start = Date.now() - 20 * 60_000;
+    const atMinute = (offset: number) => start + offset * 60_000;
     transcript.items = [
-      { id: "u1", seq: 1, role: "user", kind: "text", text: "Earlier turn", ts: "2026-12-24T10:00:00Z" },
-      { id: "u2", seq: 2, role: "user", kind: "text", text: "Later turn", ts: "2026-12-24T10:20:00Z" },
+      { id: "u1", seq: 1, role: "user", kind: "text", text: "Earlier turn", ts: new Date(start).toISOString() },
+      { id: "u2", seq: 2, role: "user", kind: "text", text: "Later turn", ts: new Date(atMinute(20)).toISOString() },
     ];
     captured.session = {
       machine_id: "hub",
@@ -2936,12 +2991,12 @@ describe("timeline placement of terminal failed Session.undelivered (#38509 Web 
       status: "idle",
       assistant: true,
       undelivered: [
-        { id: "u_mid", text: "Server failed middle", at: "2026-12-24T10:06:00Z", state: "failed", error: "server failed" },
+        { id: "u_mid", text: "Server failed middle", at: new Date(atMinute(6)).toISOString(), state: "failed", error: "server failed" },
       ],
     } as Session;
     setOutbox(outboxKey("hub", "c1"), [
-      { id: "o_first", text: "Local failed first", images: [], at: Date.parse("2026-12-24T10:04:00Z"), state: "failed", error: "offline" },
-      { id: "o_last", text: "Local failed third", images: [], at: Date.parse("2026-12-24T10:08:00Z"), state: "failed", error: "offline" },
+      { id: "o_first", text: "Local failed first", images: [], at: atMinute(4), state: "failed", error: "offline" },
+      { id: "o_last", text: "Local failed third", images: [], at: atMinute(8), state: "failed", error: "offline" },
     ]);
     await letKeptChunkIn();
     act(() => root.render(<ChatView mid="hub" sid="c1" assistant />)); await flush();

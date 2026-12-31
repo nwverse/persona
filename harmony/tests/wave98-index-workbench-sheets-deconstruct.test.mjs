@@ -70,7 +70,8 @@ test('Index is below 4,000 lines and delegates each V2 surface once with a singl
 test('Wave 97 action bindings, placement sources and all 118 hook expressions retain their owners', () => {
   // Sorted multisets anchored against origin/main (updated after #46775 projection scoping, PR-K1
   // pairing unification + locked worktree IDs + accessible shell.split.detail_empty, #48434 gap
-  // placement catalog registration, and #48534 / bbc44b490a complementary page-guard consolidation).
+  // placement catalog registration, #48534 / bbc44b490a complementary page-guard consolidation,
+  // #48974 rootModuleMenu host registration, and #49040 assistant-menu placement visibility guards).
   // No history required in a shallow checkout.
   const snapshot = JSON.parse(execFileSync('python3', ['-IB', '-c', `
 import hashlib, json, sys
@@ -92,7 +93,7 @@ def stamp(entries):
 print(json.dumps([stamp(actions.elements()), stamp(placements), stamp(hooks)]))
 `], { cwd: new URL('../scripts/', import.meta.url), encoding: 'utf8' }));
   assert.deepEqual(snapshot, [
-    [151, '6e37210936899b2f9445917e6f8ea053df9652ad66d4a478c6f5851d86ef2bad'],
+    [141, 'ed208c3ddf23175a13b8701dd90683e08db9c0e9e7f5899a96586d68048276ac'],
     [19, '79d26e126b314bb4513f3bc86342a4bfac82fc2cc31d66947fef3c7b454ba2b0'],
     [118, 'a93c2089ab5b55da9305d1c8950d8223f00ce91928ab53b8e6f101445b176868']
   ]);
@@ -315,7 +316,7 @@ test('scope and sheet replacement retire uploads and reconnect before advancing 
     const page = instance(scopeChange + '\n' + method(index, 'openSheet'), { deviceFeatures: shell });
     Object.assign(page, { model: owner, launch: form, sheetKind: 'newagent', showSheet: true, creatingAgent: true,
       workstation: shell, extensionConversation: shell, closeInChatScreen: noop, floatWindow: { reconcileScope: async () => {} },
-      sheets: {}, hoverDecisions: shell, routes: { navigationIntent: 0, resetInboxTabToInbox: noop, restoreScope: noop },
+      sheets: {}, hoverDecisions: shell, routes: { navigationIntent: 0, resetInboxTabToInbox: noop, restoreScope: noop, clearReader: noop },
       urgentCalls: { hasActiveCall: () => false }, chatForward: shell, projectCatalog: shell, agentWorkspace: shell,
       dismissChatActions: noop, detailModel: shell, bindDeviceOwner: noop, syncConversationRows: noop,
       notificationsStore: shell, activeRecordings: shell, settingsV2Store: shell });
@@ -645,7 +646,7 @@ test('opening a different sheet while the agent draft loads supersedes the pendi
   const { form, host, owner } = launchFixture(), draft = Promise.withResolvers();
   form.sheetKind = ''; form.showSheet = false;
   const page = instance(method(index, 'openSheet'), {});
-  page.routes = { navigationIntent: 0 };
+  page.routes = { navigationIntent: 0, clearReader: () => {} };
   host.navigationIntent = () => page.routes.navigationIntent;
   for (const key of ['sheetKind', 'showSheet']) {
     Object.defineProperty(page, key, { get: () => form[key], set: value => { form[key] = value; } });

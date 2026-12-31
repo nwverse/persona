@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -84,7 +85,7 @@ func TestSubscribeTurnoverRetriesAndClearWins(t *testing.T) {
 			go func() {
 				defer close(done)
 				id <- goroutineID()
-				h.toSubscribers("m", "s", deltaPush{"m", "s", "working", "delta"})
+				h.toSubscribers("m", "s", deltaPush{MachineID: "m", SessionID: "s", Text: "working", Type: "delta"})
 			}()
 			publisher := <-id
 			waitFor(t, "publisher on session order", func() bool { return goroutineWaitsOnLockIn(publisher, "lockSubscribers") })

@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -13,8 +14,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -31,6 +38,14 @@ func cursorToolLine(name string, input map[string]any) string {
 	b, _ := json.Marshal(map[string]any{"role": "assistant", "message": map[string]any{"content": []any{
 		map[string]any{"type": "tool_use", "name": name, "input": input}}}})
 	return string(b)
+}
+
+// testPlacement is an observePlacement that reports fixed book values for
+// state-only tests without a Node.
+func testPlacement(holder, at string, ran time.Time) record.ObservePlacement {
+	return func(_, _ string, _ func() time.Time, found func(string, string, time.Time)) {
+		found(holder, at, ran)
+	}
 }
 
 const cursorTurnEnded = `{"type":"turn_ended","status":"success"}`
@@ -190,7 +205,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	n.setCursorHistory(true)
 
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
-	n.state.put(fallback, sessionState{Pane: cursorPane, Launcher: cursorAgent, Cwd: cursorPaneCwd, StartedAt: time.Now().UTC()})
+	recordtest.Put(n.state, fallback, recordtest.Row{Pane: cursorPane, Launcher: cursorAgent, Cwd: cursorPaneCwd, StartedAt: time.Now().UTC()})
 	n.setAgents([]host.Agent{a})
 	if _, ok := n.agent(fallback); !ok {
 		t.Fatalf("unlinked pane not listed under fallback id %q", fallback)
@@ -206,7 +221,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	if got := n.resolveAlias(fallback); got != want {
 		t.Fatalf("resolveAlias(%q) = %q, want %q", fallback, got, want)
 	}
-	if st, ok := n.state.get(want); !ok || st.Pane != cursorPane {
+	if st, ok := recordtest.Get(n.state, want); !ok || st.Pane != cursorPane {
 		t.Fatalf("state not migrated to %q: %+v %v", want, st, ok)
 	}
 	if n.cursorStored("session.send", want) {
@@ -221,7 +236,7 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	}
 
 	// /new switches the pane to another conversation; only the Pane moves, not TaskID/Model/Launcher metadata.
-	n.state.update(want, func(v *sessionState) bool {
+	recordtest.Edit(n.state, want, func(v *recordtest.Row) bool {
 		v.TaskID, v.Model = "task-123", "gpt-5"
 		return true
 	})
@@ -233,10 +248,10 @@ func TestCursorPaneSingleIDFromHookAndAlias(t *testing.T) {
 	if n.panes.View().Agent(nextID).PaneID == "" || n.panes.View().Agent(want).PaneID != "" {
 		t.Fatalf("after /new listed as %v, want %q alone and not %q", n.panes.View().AgentsSnapshot(), nextID, want)
 	}
-	if st, ok := n.state.get(nextID); !ok || st.Pane != cursorPane || st.TaskID != "" || st.Model != "" || st.Launcher != "" {
+	if st, ok := recordtest.Get(n.state, nextID); !ok || st.Pane != cursorPane || st.TaskID != "" || st.Model != "" || st.Launcher != "" {
 		t.Fatalf("new conversation %q after /new should only carry Pane, got %+v %v", nextID, st, ok)
 	}
-	if st, ok := n.state.get(want); !ok || st.Pane != "" || st.TaskID != "task-123" || st.Model != "gpt-5" {
+	if st, ok := recordtest.Get(n.state, want); !ok || st.Pane != "" || st.TaskID != "task-123" || st.Model != "gpt-5" {
 		t.Fatalf("old conversation %q should keep its metadata with Pane cleared, got %+v %v", want, st, ok)
 	}
 }
@@ -288,7 +303,7 @@ func TestCursorPaneSingleIDRestoresFromPersistedBinding(t *testing.T) {
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
 	want := cursor.IDPrefix + cursorPaneConv
-	n.bindPane(cursorPane, want)
+	n.bindPaneSeen(cursorPane, want, time.Now)
 
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "Restored")
 	n.setAgents([]host.Agent{a})
@@ -312,27 +327,27 @@ func TestCursorScanYieldsToALaterBind(t *testing.T) {
 	n.setCursorHistory(true)
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	found, bound := cursor.IDPrefix+cursorPaneConv, cursor.IDPrefix+sidB
-	n.state.put(bound, sessionState{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
-	n.bindPane(cursorPane, bound)
+	recordtest.Put(n.state, bound, recordtest.Row{Cwd: home, StartedAt: time.Now().Add(-time.Hour)})
+	n.bindPaneSeen(cursorPane, bound, time.Now)
 	for _, tc := range [][2]string{{cursorPane, bound}, {cursorPane, sidC}, {"w9:p9", bound}} { // bound again, another's, or gone
 		relabelPane(n, cursorPane, found) // the scan's
-		n.bindPane(tc[0], tc[1])
-		n.savePaneMove(cursorPane, found, time.Now, nil, bound)
-		if _, wrote := n.state.get(found); n.state.Sessions[bound].Pane != tc[0] || wrote != (tc[0] != cursorPane) {
-			t.Fatalf("%s bound: %s recorded in %q, and what the scan found written: %v", tc, bound, n.state.Sessions[bound].Pane, wrote)
+		n.bindPaneSeen(tc[0], tc[1], time.Now)
+		n.state.RecordPaneMove(found, cursorPane, time.Now, n.observePlacement, bound)
+		if _, wrote := recordtest.Get(n.state, found); recordtest.Of(n.state, bound).Pane != tc[0] || wrote != (tc[0] != cursorPane) {
+			t.Fatalf("%s bound: %s recorded in %q, and what the scan found written: %v", tc, bound, recordtest.Of(n.state, bound).Pane, wrote)
 		}
 	}
-	n.state.persist = func(string, sessionState) { runtime.Gosched() }
+	recordtest.OnSave(n.state, func(string, recordtest.Row) { runtime.Gosched() })
 	for range 1000 {
-		n.bindPane(cursorPane, bound)
+		n.bindPaneSeen(cursorPane, bound, time.Now)
 		cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
 		var both sync.WaitGroup
 		both.Go(func() { n.setAgents([]host.Agent{a}) })
-		both.Go(func() { n.bindPane(cursorPane, bound) })
+		both.Go(func() { n.bindPaneSeen(cursorPane, bound, time.Now) })
 		both.Wait()
 		now := n.panes.View().Session(cursorPane)
-		if st, _ := n.state.get(now); st.Pane != cursorPane || n.state.panes()[cursorPane] != now {
-			t.Fatalf("the pane is %s's, whose record names %q; a restart restores %s (the scan found %s)", now, st.Pane, n.state.panes()[cursorPane], found)
+		if st, _ := recordtest.Get(n.state, now); st.Pane != cursorPane || n.state.Panes()[cursorPane] != now {
+			t.Fatalf("the pane is %s's, whose record names %q; a restart restores %s (the scan found %s)", now, st.Pane, n.state.Panes()[cursorPane], found)
 		}
 	}
 }
@@ -352,27 +367,27 @@ func TestCursorScanHandsTheStartRecordOver(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n, home := testNode(t)
 			t.Setenv("PERSONA_CURSOR_HOME", "")
-			start := sessionState{Launcher: cursorAgent, Cwd: home, Pane: cursorPane, StartedAt: now.Add(-time.Hour), DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
-			n.state.Sessions = map[string]sessionState{tc.old: start, sidB: {Pane: other, StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()}}
+			start := recordtest.Row{Launcher: cursorAgent, Cwd: home, Pane: cursorPane, StartedAt: now.Add(-time.Hour), DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
+			recordtest.Load(n.state, map[string]recordtest.Row{tc.old: start, sidB: {Pane: other, StartedAt: now.Add(-2 * time.Hour), RanAt: now.Add(-time.Minute).Unix()}})
 			n.panes.RestoreMissing(map[string]string{cursorPane: tc.old})
 			seedLiveAgents(n, map[string]host.Agent{tc.old: {Agent: cursorAgent, PaneID: cursorPane}})
 			cursorHook(t, n, cursorPane, "sessionStart", cursorPaneConv, nil)
-			n.state.persistMu.Lock() // the scan's write waits for it
+			release := recordtest.HoldWrites(n.state) // the scan's write waits for it
 			scanned := make(chan struct{})
 			go func() { n.setAgents([]host.Agent{a}); close(scanned) }()
 			waitFor(t, "the scan's binding", func() bool { n.mu.Lock(); defer n.mu.Unlock(); return n.panes.View().Session(cursorPane) == found })
 			n.mu.Lock()
 			n.panes.Bind(n.paneGrants(), tc.pane, tc.session)
 			n.mu.Unlock()
-			n.state.persistMu.Unlock()
+			release()
 			<-scanned
-			st, old, restored := n.state.Sessions[found], n.state.Sessions[tc.old], n.state.panes()[tc.pane]
+			st, old, restored := recordtest.Of(n.state, found), recordtest.Of(n.state, tc.old), n.state.Panes()[tc.pane]
 			if st.Pane != tc.want || (old.Pane == cursorPane) != (tc.session == tc.old) || st.Launcher != start.Launcher ||
 				tc.session != sidB && restored != tc.session { // sidB's own bind would have recorded it
 				t.Errorf("recorded in %q, want %q, started by %q; the start's record names %q; a restart restores %q", st.Pane, tc.want, st.Launcher, old.Pane, restored)
 			}
 			n.setAgents([]host.Agent{a})
-			if st = n.state.Sessions[found]; !st.DispatchReadonly || !st.BoundaryConstraints.Equal(start.BoundaryConstraints) {
+			if st = recordtest.Of(n.state, found); !st.DispatchReadonly || !st.BoundaryConstraints.Equal(start.BoundaryConstraints) {
 				t.Errorf("after the next scan: read-only %v, limits %+v", st.DispatchReadonly, st.BoundaryConstraints)
 			}
 		})
@@ -412,7 +427,7 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 						return
 					}
 					f.handle("session.snapshot", func(map[string]any) any {
-						if _, recorded := n.state.get(fallback); recorded && when == "after the record" {
+						if _, recorded := recordtest.Get(n.state, fallback); recorded && when == "after the record" {
 							once.Do(name) // the start's own look at the pane, for its answer, is the scan
 						}
 						return snapshot(nil, nil, []any{agentOf(kind, "", proto.StatusIdle, a.PaneID, "w1:t2", "w1", cwd, kind)}, nil)
@@ -427,16 +442,17 @@ func TestStartFollowsTheSessionAScanFinds(t *testing.T) {
 					"content_taint": &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}, "op_id": "op", "creation_id": "creation", "incarnation": "incarnation", "todo_creation_id": "todo_1", "is_subagent": true, "parent_session_id": sidB})
 				res, err := n.handle(ctx, "session.start", params)
 				mustNoErr(t, err)
-				if s := nodekit.StartResultSession(res, nil); s == nil || s.SessionID != real || n.launches[a.PaneID].ID != real {
-					t.Errorf("answered %+v, resumes %q, want %s", s, n.launches[a.PaneID].ID, real)
+				launch, _ := n.launches.Of(a.PaneID)
+				if s := nodekit.StartResultSession(res, nil); s == nil || s.SessionID != real || launch.ID != real {
+					t.Errorf("answered %+v, resumes %q, want %s", s, launch.ID, real)
 				}
 				once.Do(func() { t.Error("no scan came between the start's writes") })
 				mustNoErr(t, n.refreshHosts(context.Background()))
-				st, _ := n.state.get(real)
-				if old, _ := n.state.get(fallback); old.Pane != "" || old.StartOpID+old.CreationID+old.TodoCreationID+old.ParentSessionID != "" {
+				st, _ := recordtest.Get(n.state, real)
+				if old, _ := recordtest.Get(n.state, fallback); old.Pane != "" || old.StartOpID+old.CreationID+old.TodoCreationID+old.ParentSessionID != "" {
 					t.Errorf("%s still has %+v", fallback, old)
 				}
-				if st.Launcher != kind || st.Pane != a.PaneID || !n.isVisitorSession(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
+				if st.Launcher != kind || st.Pane != a.PaneID || !n.sessionFlags().Visitor(real) || !n.sessionBoundaryConstraints(real).Equal(limits) || !n.hasSessionContentTaint(real) ||
 					st.StartOpID != "op" || st.CreationID != "creation" || st.TodoCreationID != "todo_1" || st.ParentSessionID != sidB {
 					t.Errorf("%s: limits %+v, taint %+v, record %+v", real, st.BoundaryConstraints, st.ContentTaint, st)
 				}
@@ -457,12 +473,12 @@ func (c lookedUp) Value(key any) any { c.asked(key); return c.Context.Value(key)
 // does a start's request to clear the taint reach it.
 func TestStartLeavesAKnownSessionAlone(t *testing.T) {
 	n, _ := testNode(t)
-	n.state.put(sidA, sessionState{Launcher: ompAgent, ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: ompAgent, ContentTaint: &proto.ContentTaint{SourceClass: proto.TaintSourceWeb}})
 	seedAlias(n, "omp-w1-p2", sidA, "w1:p2")
 	err := n.noteUnisolatedVisitorStart(map[string]bool{sidA: true}, true, &proto.Session{SessionID: "omp-w1-p2"}, nil, ompAgent)
 	n.applySessionContentTaint("omp-w1-p2", nil, true)
-	if err == nil || n.isVisitorSession(sidA) || !n.hasSessionContentTaint(sidA) {
-		t.Errorf("err %v, marked %v, tainted %v", err, n.isVisitorSession(sidA), n.hasSessionContentTaint(sidA))
+	if err == nil || n.sessionFlags().Visitor(sidA) || !n.hasSessionContentTaint(sidA) {
+		t.Errorf("err %v, marked %v, tainted %v", err, n.sessionFlags().Visitor(sidA), n.hasSessionContentTaint(sidA))
 	}
 }
 
@@ -479,8 +495,8 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	n1.setCursorHistory(true)
 
 	// Capture every persisted session state write as the hub would store it.
-	saved := map[string]sessionState{}
-	n1.state.persist = func(id string, v sessionState) { saved[id] = v }
+	saved := map[string]recordtest.Row{}
+	recordtest.OnSave(n1.state, func(id string, v recordtest.Row) { saved[id] = v })
 
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	n1.setAgents([]host.Agent{a})
@@ -496,8 +512,8 @@ func TestCursorPaneManualHookPersistsAcrossRestart(t *testing.T) {
 	// restoring n.state and n.panes the same way fetchState does.
 	n2, _ := testNode(t)
 	n2.home = home
-	n2.state.merge(saved)
-	n2.panes.RestoreMissing(n2.state.panes())
+	recordtest.Load(n2.state, saved)
+	n2.panes.RestoreMissing(n2.state.Panes())
 	n2.setCursorHistory(true)
 	n2.setAgents([]host.Agent{a})
 
@@ -564,18 +580,18 @@ func TestCursorPanePersonaStartSurvivesRestartLink(t *testing.T) {
 	writeCursorPaneChat(t, filepath.Join(home, ".cursor"), cursorPaneCwd, cursorPaneConv, "Started", time.Now().Add(-time.Minute),
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorLine("assistant", "ok"), cursorTurnEnded)
 	fallback, a := cursorPaneAgent(proto.StatusIdle, "Started")
-	saved := map[string]sessionState{}
-	n1.state.persist = func(id string, v sessionState) { saved[id] = v }
-	n1.state.put(fallback, sessionState{Launcher: "cursor", Pane: cursorPane, Cwd: cursorPaneCwd})
+	saved := map[string]recordtest.Row{}
+	recordtest.OnSave(n1.state, func(id string, v recordtest.Row) { saved[id] = v })
+	recordtest.Put(n1.state, fallback, recordtest.Row{Launcher: "cursor", Pane: cursorPane, Cwd: cursorPaneCwd})
 	if !n1.startedByPersona(&proto.Session{SessionID: fallback}) {
 		t.Fatalf("setup: %q should be Persona's", fallback)
 	}
 
 	n2, _ := testNode(t)
 	n2.home = home
-	n2.state.merge(saved)
-	n2.state.persist = func(id string, v sessionState) { saved[id] = v }
-	n2.panes.RestoreMissing(n2.state.panes())
+	recordtest.Load(n2.state, saved)
+	recordtest.OnSave(n2.state, func(id string, v recordtest.Row) { saved[id] = v })
+	n2.panes.RestoreMissing(n2.state.Panes())
 	n2.setCursorHistory(true)
 	// The fresh node links the pane on its first listing (as the open-file probe does live), so it was never listed
 	// under the placeholder in this process.
@@ -729,7 +745,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 
 	const pane = "w1:p11"
 	fallback := otherSession(host.Agent{Agent: cursorAgent, PaneID: pane})
-	n.state.put(fallback, sessionState{Pane: pane, Launcher: cursorAgent, Cwd: cwd, Model: "gpt-5.3-codex", AppMode: proto.ModeBypass, StartedAt: time.Now().UTC()})
+	recordtest.Put(n.state, fallback, recordtest.Row{Pane: pane, Launcher: cursorAgent, Cwd: cwd, Model: "gpt-5.3-codex", AppMode: proto.ModeBypass, StartedAt: time.Now().UTC()})
 
 	// Initial holdResume registers the placeholder ID and reports without --resume.
 	n.holdResume(t.Context(), n.hosts.Get(host.Herdr).(host.Launcher), pane, fallback, agentLaunch{Agent: cursorAgent, Launcher: cursorAgent, Model: "gpt-5.3-codex", Mode: proto.ModeBypass})
@@ -750,9 +766,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 	n.setAgents([]host.Agent{a})
 	linkedID := cursor.IDPrefix + cursorPaneConv
 	waitFor(t, "linked cursor resume report", func() bool { return len(f.trace("pane.report_agent_session")) >= 2 })
-	n.mu.Lock()
-	launchAfterLink := n.launches[pane]
-	n.mu.Unlock()
+	launchAfterLink, _ := n.launches.Of(pane)
 	if launchAfterLink.ID != linkedID {
 		t.Fatalf("n.launches[%q].ID = %q, want %q", pane, launchAfterLink.ID, linkedID)
 	}
@@ -769,9 +783,7 @@ func TestCursorHoldResumeUpdatesOnLinkAndSwitch(t *testing.T) {
 	n.setAgents([]host.Agent{a})
 	switchedID := cursor.IDPrefix + cursorPaneOther
 	waitFor(t, "switched cursor resume report", func() bool { return len(f.trace("pane.report_agent_session")) >= 3 })
-	n.mu.Lock()
-	launchAfterSwitch := n.launches[pane]
-	n.mu.Unlock()
+	launchAfterSwitch, _ := n.launches.Of(pane)
 	if launchAfterSwitch.ID != switchedID {
 		t.Fatalf("n.launches[%q].ID after switch = %q, want %q", pane, launchAfterSwitch.ID, switchedID)
 	}
@@ -803,7 +815,7 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 	personaID := cursor.IDPrefix + cursorPaneConv
 	manualID := cursor.IDPrefix + cursorPaneOther
 
-	n.state.put(personaID, sessionState{
+	recordtest.Put(n.state, personaID, recordtest.Row{
 		Pane:      personaPane,
 		Launcher:  cursorAgent,
 		Cwd:       cwd,
@@ -812,7 +824,7 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 		StartedAt: time.Now().UTC(),
 	})
 	// Manual pane has no Launcher in state (only Pane binding).
-	n.state.put(manualID, sessionState{
+	recordtest.Put(n.state, manualID, recordtest.Row{
 		Pane:      manualPane,
 		Cwd:       cwd,
 		StartedAt: time.Now().UTC(),
@@ -839,8 +851,283 @@ func TestCursorBackfillResumeAfterRestart(t *testing.T) {
 	rep := parseCursorResumeReport(t, got[0])
 	wantCmd := withHerdrAgent(resumeHerdrAgent(cursorAgent), "cursor-agent --model gpt-5.3-codex --trust --force --resume "+cursorPaneConv)
 	wantArgv := inAgentEnv(n.dir, wantCmd, dquote)
-	if rep.PaneID != personaPane || rep.Source != resumeSource || rep.Agent != cursorAgent || rep.AgentSessionID != personaID ||
+	if rep.PaneID != personaPane || rep.Source != termherdr.ResumeSource || rep.Agent != cursorAgent || rep.AgentSessionID != personaID ||
 		len(rep.ResumeArgv) != 2 || rep.ResumeArgv[0] != "eval" || rep.ResumeArgv[1] != wantArgv {
 		t.Fatalf("backfill report:\ngot:  %+v\nwant: %s", rep, wantArgv)
+	}
+}
+
+// cursorStartScanNode seeds a node with a Cursor placeholder start record, the pane binding and its live agent.
+func cursorStartScanNode(t *testing.T, start recordtest.Row) (n *Node, fallback, found string, a host.Agent) {
+	t.Helper()
+	fallback, a = cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	found = cursor.IDPrefix + cursorPaneConv
+	n, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	if start.Cwd == "" {
+		start.Cwd = home
+	}
+	recordtest.Load(n.state, map[string]recordtest.Row{fallback: start})
+	n.panes.RestoreMissing(map[string]string{cursorPane: fallback})
+	seedLiveAgents(n, map[string]host.Agent{fallback: a})
+	return n, fallback, found, a
+}
+
+// cursorJudgeCommit runs one scan round against the current book and commits it, returning the deferred write closures
+// the caller runs after the node lock is released.
+func cursorJudgeCommit(t *testing.T, n *Node, agents map[string]host.Agent) []func() {
+	t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v := n.panes.View()
+	plan, moves, after := n.judgeScanLocked(v, v.Epoch(), 0, agents, nil, nil, nil)
+	if got := n.panes.CommitScan(seedGrants{n.paneGrants()}, plan); got != panes.ScanCommitted {
+		t.Fatalf("scan outcome = %v, want committed", got)
+	}
+	n.followScanLocked(slices.Collect(maps.Values(agents)), moves)
+	return after
+}
+
+// A Cursor scan that upgrades a placeholder to the real conversation must keep the placeholder record's restrictions
+// even when the pane is forgotten before the handover write runs: the scan-time match decides the transfer, and the
+// latest source row supplies the restrictions at write time.
+func TestCursorScanKeepsRestrictionsAfterForget(t *testing.T) {
+	now := time.Now()
+	start := recordtest.Row{Launcher: cursorAgent, Pane: cursorPane, StartedAt: now.Add(-time.Hour),
+		DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
+	n, fallback, found, a := cursorStartScanNode(t, start)
+	after := cursorJudgeCommit(t, n, map[string]host.Agent{found: a})
+	if got := n.panes.View().Session(cursorPane); got != found {
+		t.Fatalf("book bound to %q, want %q", got, found)
+	}
+
+	n.forgetPane(cursorPane)
+	if st, ok := recordtest.Get(n.state, fallback); !ok || st.Pane != "" {
+		t.Fatalf("forget did not clear the placeholder pane: %+v ok=%v", st, ok)
+	}
+	for _, fn := range after {
+		fn()
+	}
+
+	x, ok := recordtest.Get(n.state, found)
+	if !ok {
+		t.Fatal("the real conversation got no record")
+	}
+	if x.Launcher != cursorAgent || !x.DispatchReadonly || !x.BoundaryConstraints.Equal(start.BoundaryConstraints) {
+		t.Fatalf("restrictions lost in handover: %+v", x)
+	}
+	if st, _ := recordtest.Get(n.state, fallback); st.Pane != "" {
+		t.Fatalf("the placeholder got its pane back: %q", st.Pane)
+	}
+	if got := n.panes.View().Session(cursorPane); got != "" {
+		t.Fatalf("the handover rebound the pane in the book: %q", got)
+	}
+}
+
+// A scan judged before the placeholder's start record is written still hands that record over when it appears in the
+// same pane before the handover write: the write-time pane check catches the late start.
+func TestCursorScanFindsLateStart(t *testing.T) {
+	start := recordtest.Row{Launcher: cursorAgent, Pane: cursorPane, StartedAt: time.Now(),
+		DispatchReadonly: true, BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
+	n, fallback, found, a := cursorStartScanNode(t, start)
+
+	var order []string
+	var orderMu sync.Mutex
+	recordtest.OnSave(n.state, func(id string, _ recordtest.Row) {
+		orderMu.Lock()
+		order = append(order, id)
+		orderMu.Unlock()
+	})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	go func() {
+		n.state.StartClaude(fallback, func(id string) string {
+			resolved := n.resolveAlias(id)
+			once.Do(func() { close(entered) })
+			<-release
+			return resolved
+		}, record.NewStartPlace(recordwire.StartHost{Pane: cursorPane, Adopted: true}, nil, nil), start.Launcher, start.Cwd,
+			recordwire.TerminalExecution{}, modelhttp.Source{}, recordwire.ClaudeStart{Readonly: start.DispatchReadonly}, nil)
+	}()
+	<-entered
+
+	after := cursorJudgeCommit(t, n, map[string]host.Agent{found: a})
+	close(release)
+	waitFor(t, "the late start record", func() bool { _, ok := recordtest.Get(n.state, fallback); return ok })
+	for _, fn := range after {
+		fn()
+	}
+
+	x, ok := recordtest.Get(n.state, found)
+	if !ok {
+		t.Fatal("the late start did not hand over to the real conversation")
+	}
+	if !x.DispatchReadonly || !x.BoundaryConstraints.Equal(start.BoundaryConstraints) {
+		t.Fatalf("restrictions lost from the late start: %+v", x)
+	}
+	if st, _ := recordtest.Get(n.state, fallback); st.Pane != "" {
+		t.Fatalf("placeholder still names the pane: %q", st.Pane)
+	}
+	orderMu.Lock()
+	defer orderMu.Unlock()
+	if len(order) < 3 || order[len(order)-2] != found || order[len(order)-1] != fallback {
+		t.Fatalf("writes = %v, want the handover target then the cleared placeholder", order)
+	}
+}
+
+// cursorTaskStart is the placeholder start record carrying the task and restrictions a handover must keep.
+func cursorTaskStart(now time.Time) recordtest.Row {
+	return recordtest.Row{Launcher: cursorAgent, Pane: cursorPane, StartedAt: now.Add(-time.Hour),
+		TaskInstructions: "carry the task", Model: "cursor-model", DispatchReadonly: true,
+		BoundaryConstraints: &proto.BoundaryConstraints{NoOutwardSend: true}}
+}
+
+// Two committed scans can name different conversations on one placeholder before either deferred write runs. The
+// first conversation claimed the alias, so the second must not take the placeholder's start record; Cursor only records
+// the pane move.
+func TestCursorScanAliasClaimedByEarlierSession(t *testing.T) {
+	const task = "carry the task"
+	for _, tc := range []struct {
+		name        string
+		lateRecord  bool
+		writeYFirst bool
+	}{
+		{name: "record present, X then Y writes"},
+		{name: "record loaded after first judgment, Y then X writes", lateRecord: true, writeYFirst: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			n, fallback, x, a := cursorStartScanNode(t, cursorTaskStart(now))
+			y := cursor.IDPrefix + cursorPaneOther
+			if tc.lateRecord {
+				n.state.AbandonStart(fallback)
+			}
+			afterX := cursorJudgeCommit(t, n, map[string]host.Agent{x: a})
+			if tc.lateRecord {
+				recordtest.Put(n.state, fallback, cursorTaskStart(now))
+			}
+			// The host reports the placeholder again before the second conversation is judged.
+			seedLiveAgents(n, map[string]host.Agent{fallback: a})
+			afterY := cursorJudgeCommit(t, n, map[string]host.Agent{y: a})
+
+			if tc.writeYFirst {
+				afterX, afterY = afterY, afterX
+			}
+			for _, fn := range slices.Concat(afterX, afterY) {
+				fn()
+			}
+
+			got, ok := recordtest.Get(n.state, x)
+			if !ok || got.Launcher != cursorAgent || got.TaskInstructions != task || got.Model != "cursor-model" ||
+				!got.DispatchReadonly || !got.BoundaryConstraints.Equal(cursorTaskStart(now).BoundaryConstraints) {
+				t.Fatalf("the earlier conversation lost its start record: %+v ok=%v", got, ok)
+			}
+			moved, ok := recordtest.Get(n.state, y)
+			if !ok || moved.Launcher != "" || moved.TaskInstructions != "" || moved.Model != "" ||
+				moved.DispatchReadonly || moved.BoundaryConstraints != nil {
+				t.Fatalf("the second conversation inherited the start record: %+v ok=%v", moved, ok)
+			}
+			if _, owned := n.state.PersonaStart(y); owned {
+				t.Fatal("a manually observed conversation was marked Persona-started")
+			}
+			source, ok := recordtest.Get(n.state, fallback)
+			if !ok || source.Pane != "" {
+				t.Fatalf("placeholder still names the pane: %+v ok=%v", source, ok)
+			}
+		})
+	}
+}
+
+// A Pi pane whose start record is not the found session's to take still becomes that session's, and the session bound there
+// before lets go of it, so a restart cannot restore the old one. Without a start record nothing is written.
+func TestPiScanRejectedStartReleasesPane(t *testing.T) {
+	const pane, fallback = "w1:p2", "pi-w1-p2"
+	for name, tc := range map[string]struct {
+		claimed bool
+		source  *recordtest.Row
+		want    string
+	}{
+		"claimed by another": {claimed: true, source: &recordtest.Row{Launcher: "pi", Pane: pane, DispatchReadonly: true}, want: sidB},
+		"source left":        {source: &recordtest.Row{Launcher: "pi", DispatchReadonly: true}, want: sidB},
+		"no start record":    {want: sidA},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := host.Agent{Agent: "pi", PaneID: pane}
+			n := &Node{state: newRecords()}
+			recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "pi", Pane: pane, StartedAt: time.Now()})
+			if tc.source != nil {
+				recordtest.Put(n.state, fallback, *tc.source)
+			}
+			seedLiveAgents(n, map[string]host.Agent{fallback: a})
+			if tc.claimed {
+				n.panes.CommitScan(seedGrants{n.paneGrants()}, seedPlan(n, map[string]host.Agent{fallback: a}, map[string]bool{}).
+					WithAlias(fallback, panes.NewAlias(sidC, pane)))
+			}
+			relabelPane(n, pane, sidA)
+			for _, do := range cursorJudgeCommit(t, n, map[string]host.Agent{sidB: a}) {
+				do()
+			}
+			if got, _ := recordtest.Get(n.state, sidB); got.Launcher != "" || got.DispatchReadonly {
+				t.Fatalf("took over a start record that is not its own: %+v", got)
+			}
+			if got := n.state.Panes()[pane]; got != tc.want {
+				t.Fatalf("a restart restores %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A placeholder start hands its task to the real conversation once. The live window then disappears and the same
+// pane comes back as the placeholder before a manually started conversation is scanned there: the second scan sees a
+// source row that no longer names the pane, so it records only the new pane and run time.
+func TestScanMoveCannotInheritTask(t *testing.T) {
+	now := time.Now()
+	fallback, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
+	x := cursor.IDPrefix + cursorPaneConv
+	y := cursor.IDPrefix + cursorPaneOther
+	start := cursorTaskStart(now)
+	n, home := testNode(t)
+	t.Setenv("PERSONA_CURSOR_HOME", "")
+	start.Cwd = home
+	recordtest.Load(n.state, map[string]recordtest.Row{fallback: start})
+	n.panes.RestoreMissing(map[string]string{cursorPane: fallback})
+
+	afterX := cursorJudgeCommit(t, n, map[string]host.Agent{x: a})
+	for _, fn := range afterX {
+		fn()
+	}
+
+	// The live window is gone: the book drops the binding and its placeholder alias, and the records release the pane.
+	n.panes.EvictPane(n.paneGrants(), cursorPane)
+	n.state.ForgetTab(cursorPane)
+	// The same pane comes back reported as the placeholder.
+	seedLiveAgents(n, map[string]host.Agent{fallback: a})
+	afterY := cursorJudgeCommit(t, n, map[string]host.Agent{y: a})
+	for _, fn := range afterY {
+		fn()
+	}
+
+	got, ok := recordtest.Get(n.state, x)
+	if !ok || got.TaskInstructions != "carry the task" || got.Model != "cursor-model" ||
+		!got.DispatchReadonly || !got.BoundaryConstraints.Equal(start.BoundaryConstraints) {
+		t.Fatalf("the first handover lost the task: %+v ok=%v", got, ok)
+	}
+	source, ok := recordtest.Get(n.state, fallback)
+	if !ok || source.Pane != "" {
+		t.Fatalf("placeholder should remain without a pane: %+v ok=%v", source, ok)
+	}
+	moved, ok := recordtest.Get(n.state, y)
+	if !ok || moved.Pane != cursorPane || moved.RanAt == 0 || moved.Launcher != "" ||
+		moved.TaskInstructions != "" || moved.Model != "" || moved.DispatchReadonly || moved.BoundaryConstraints != nil {
+		t.Fatalf("manual conversation should get only its pane and run time: %+v ok=%v", moved, ok)
+	}
+	if _, owned := n.state.PersonaStart(y); owned {
+		t.Fatal("the manual conversation was treated as Persona-started")
+	}
+	var restored panes.PaneBook
+	restored.RestoreMissing(n.state.Panes())
+	if got := restored.View().Session(cursorPane); got != y {
+		t.Fatalf("restart restores %q on the pane, want %q", got, y)
 	}
 }

@@ -67,16 +67,20 @@ func codexPathArchived(home, path string, pass *listFS) bool {
 // codexSourceArchived reports whether Codex has archived src (rollout moved to archived_sessions,
 // state_*.sqlite archived != 0, or app-server thread/archived notification).
 func (n *Node) codexSourceArchived(id string, src codexSource, pass *codexRound) bool {
-	if codexPathArchived(src.home, src.path, pass.rolloutFacts().files()) {
+	files := pass.rolloutFacts().files()
+	if codexPathArchived(src.home, src.path, files) {
+		if pass != nil {
+			pass.questionArchives.Rollout(id, src.path, files.stat)
+		}
 		return true
 	}
-	if pass.archivedInDB(src.home, src.thread) {
+	if _, thread, err := n.codexOwner(id); err == nil && thread.archived {
+		if pass != nil {
+			pass.questionArchives.Confirm(id, thread.archivedAt)
+		}
 		return true
 	}
-	if _, t, err := n.codexOwner(id); err == nil && t.archived {
-		return true
-	}
-	return false
+	return pass.archivedInDB(src.home, src.thread)
 }
 
 // codexSessionArchived reports whether Codex has archived session id without blocking on unavailable homes.
@@ -84,12 +88,8 @@ func (n *Node) codexSessionArchived(id string, pass *codexRound) bool {
 	if _, t, err := n.codexOwner(id); err == nil && t.archived {
 		return true
 	}
-	var home, thread, path string
-	if n.codices != nil {
-		if src, known := n.codexSource(id); known {
-			home, thread, path = src.home, src.thread, src.path
-		}
-	}
+	src, _ := n.codexSource(id)
+	home, thread, path := src.home, src.thread, src.path
 	if home == "" {
 		home = canonicalCodexHomeIn(n.codexHome(), n.home, pass.rolloutFacts().files())
 		thread = id

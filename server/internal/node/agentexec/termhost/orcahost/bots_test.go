@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -309,5 +310,71 @@ func TestReadBotsPreservesMetaOnBotChatsError(t *testing.T) {
 	}
 	if meta := b.bots.botMeta(); !meta.isHome(orcaisotest.BotHome) || meta.isHome("orca_side_s1") {
 		t.Fatalf("the Home Chat after a bots.chats error: %v", meta.homes)
+	}
+}
+
+// A chat that is open is seen to be nobody's when Orca has just listed all chats of all its bots without it, and it is in no workspace of
+// a bot's. That is not said of any while the list of one bot is not read, nor of a chat that is not open.
+func TestWhichOpenChatsAreNobodys(t *testing.T) {
+	o := orcaisotest.NewBots(t)
+	var fails atomic.Bool
+	o.Fake.Handle("bots.roster", func(map[string]any) any {
+		return map[string]any{"bots": []any{map[string]any{"id": "b1", "name": "Helper"}, map[string]any{"id": "b2", "name": "Second"}}}
+	})
+	o.Fake.Handle("bots.chats", func(p map[string]any) any {
+		if p["botId"] == "b2" {
+			if fails.Load() {
+				return orcarttest.Fail{Code: "bot_busy"}
+			}
+			return map[string]any{"chats": []any{map[string]any{"id": "of second", "closed": true}}}
+		}
+		return map[string]any{"chats": []any{map[string]any{"id": "home", "title": "Home", "home": true}, map[string]any{"id": "run"}}}
+	})
+	o.Fake.Handle("bots.items.list", func(map[string]any) any { return map[string]any{"items": []any{}} })
+	open := func(id, path string, more orcart.Worktree) orcaChat {
+		more.Path = path
+		return orcaChat{orca: id, agent: "claude", tree: more}
+	}
+	chats := []orcaChat{open("home", "/bots/helper", orcart.Worktree{Bot: "Helper", BotHome: true}), open("run", "/work/site", orcart.Worktree{}),
+		open("of second", "/work/site", orcart.Worktree{}), open("plain", "/work/site", orcart.Worktree{}), open("in its folder", "/bots/helper/notes", orcart.Worktree{}),
+		open("in its workspace", "/work/tree", orcart.Worktree{Bot: "Helper"}), open("in a home", "/work/other", orcart.Worktree{BotHome: true}), open("nowhere", "", orcart.Worktree{})}
+	local := &listLocal{}
+	b := NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, local, t.Logf)
+	seen := func() (ids []string) {
+		for id, name := range chatNames(chats, nil, nil, b.bots.botMeta()) {
+			if name.nobodys {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	}
+	if got := seen(); len(got) != 0 {
+		t.Errorf("before the bots are read: %q", got)
+	}
+	fails.Store(true)
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); len(got) != 0 {
+		t.Errorf("without one bot's list: %q", got)
+	}
+	fails.Store(false)
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); !slices.Equal(got, []string{"plain"}) {
+		t.Errorf("with all lists: %q", got)
+	}
+	fails.Store(true)
+	chats = append(chats, open("later", "/work/site", orcart.Worktree{}))
+	b.readBots(t.Context(), chats, nil, nil)
+	if got := seen(); !slices.Equal(got, []string{"plain"}) { // what was seen of it before stands
+		t.Errorf("without one bot's list again: %q", got)
+	}
+
+	local.told = 0
+	for i, step := range []struct {
+		seen map[string]bool
+		told int
+	}{{map[string]bool{"p1": false}, 0}, {map[string]bool{"p1": true, "p2": false}, 1}, {map[string]bool{"p1": true}, 1}, {nil, 1}, {map[string]bool{"p1": true, "p2": true}, 2}, {map[string]bool{"p1": false}, 3}, {map[string]bool{"p1": false}, 3}} {
+		if b.tellNobodys(step.seen); local.told != step.told {
+			t.Errorf("step %d: the manager is told %d times, want %d", i, local.told, step.told)
+		}
 	}
 }

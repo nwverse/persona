@@ -7,9 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,7 +30,7 @@ const forkLines = `{"type":"user","uuid":"u1","sessionId":"S","message":{"role":
 func forkFixture(t *testing.T) (*Node, string, string) {
 	t.Helper()
 	n, home := testNode(t)
-	n.bgScans, n.metas = map[string]*bgScan{}, map[string]quickMeta{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(home, ".claude", "projects", "-work")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -206,5 +210,87 @@ func TestForkable(t *testing.T) {
 		if n.forkableIn(s, nil) {
 			t.Errorf("forkable(%+v)", s)
 		}
+	}
+}
+
+// TestForkRecordInheritance compares each fork write row as a whole: a branch carries exactly the fields its kind
+// inherits and never tasks, pane, pending edits, stop version or opening identity.
+func TestForkRecordInheritance(t *testing.T) {
+	const id = "11111111-2222-3333-4444-555555555555"
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	rich := recordtest.Row{
+		Launcher: "claude", Cwd: "/p", Model: "m", ModelFingerprint: "fp", ModelEffort: "high", ConfigDir: "/cfg",
+		Origin: "origin-x", OriginKnown: true, AppMode: proto.ModePlan, AppEffort: "low",
+		SupervisionInstructions: "sup", SupervisionRole: "leader", StyleInstructions: "style", FollowsSetting: true,
+		AppModeExplicit: true, DispatchReadonly: true, Guest: []string{"g"},
+	}
+	from := recordtest.View(t, "parent", rich).ForkSource()
+	bc := &proto.BoundaryConstraints{NoOutwardSend: true}
+	limits := recordwire.ForkLimits{Boundary: bc}
+	base := func() recordtest.Row {
+		return recordtest.Row{Launcher: "claude", Cwd: "/p", Model: "m", ModelFingerprint: "fp", ModelEffort: "high",
+			DispatchReadonly: true, BoundaryConstraints: bc}
+	}
+	wantRow := func(mutate func(*recordtest.Row)) recordtest.Row {
+		v := base()
+		mutate(&v)
+		return v
+	}
+	cases := []struct {
+		name string
+		run  func(*record.Store)
+		want recordtest.Row
+	}{
+		{"aside", func(s *record.Store) {
+			s.ForkAside(id, "parent", from, proto.ModeBypass, "high", limits, at)
+		}, wantRow(func(v *recordtest.Row) {
+			v.ConfigDir = "/cfg"
+			v.Origin, v.OriginKnown, v.SideOf = originAside, true, "parent"
+			v.AppMode, v.AppModeExplicit, v.AppEffort, v.StartedAt = proto.ModeBypass, true, "high", at
+		})},
+		{"local assistant", func(s *record.Store) {
+			s.ForkLocal(id, from, true, rich.Guest, limits, at)
+		}, wantRow(func(v *recordtest.Row) {
+			v.Guest, v.ConfigDir, v.StartedAt = rich.Guest, "/cfg", at
+			v.Origin, v.OriginKnown = "origin-x", true
+			v.SupervisionInstructions, v.SupervisionRole, v.StyleInstructions, v.FollowsSetting = "sup", "leader", "style", true
+		})},
+		{"local ordinary", func(s *record.Store) {
+			s.ForkLocal(id, from, false, rich.Guest, limits, at)
+		}, wantRow(func(v *recordtest.Row) {
+			v.Guest, v.ConfigDir, v.StartedAt = rich.Guest, "/cfg", at
+		})},
+		{"profile", func(s *record.Store) {
+			s.ForkProfile(id, from, recordwire.ForkProfile{Launcher: "claude-terminal", Cwd: "/cwd", Config: "/cfg2", Model: "m2", Mode: proto.ModeDefault}, rich.Guest, limits)
+		}, wantRow(func(v *recordtest.Row) {
+			v.Guest = rich.Guest
+			v.Launcher, v.Cwd, v.ConfigDir, v.Model = "claude-terminal", "/cwd", "/cfg2", "m2"
+			v.AppMode, v.AppModeExplicit = proto.ModeDefault, true
+		})},
+		{"runtime assistant", func(s *record.Store) {
+			s.ForkRuntimeAssistant(id, from, recordwire.RuntimeFork{Launcher: "claude", Cwd: "/cwd", Model: "m", Binding: "runtime-id", Enforced: true, Sandbox: true, Remote: true}, limits, at)
+		}, wantRow(func(v *recordtest.Row) {
+			v.Cwd, v.Launcher, v.Model = "/cwd", "claude", "m"
+			v.AppMode, v.AppModeExplicit, v.AppEffort = proto.ModePlan, true, "low"
+			v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox = "runtime-id", true
+			v.RuntimeAssistant, v.RemoteAgent = true, true
+			v.Origin, v.OriginKnown, v.StartedAt = "origin-x", true, at
+		})},
+		{"transcript", func(s *record.Store) {
+			s.ForkTranscript(id, "runtime-launcher", "/rcwd", "rmodel", true, limits)
+		}, recordtest.Row{Launcher: "runtime-launcher", Cwd: "/rcwd", Model: "rmodel", DispatchReadonly: true, BoundaryConstraints: bc}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRecords()
+			var got recordtest.Row
+			recordtest.OnSave(s, func(_ string, v recordtest.Row) { got = v })
+			tc.run(s)
+			wantJSON, _ := json.Marshal(tc.want)
+			gotJSON, _ := json.Marshal(got)
+			if string(gotJSON) != string(wantJSON) {
+				t.Fatalf("row mismatch:\n got %s\nwant %s", gotJSON, wantJSON)
+			}
+		})
 	}
 }

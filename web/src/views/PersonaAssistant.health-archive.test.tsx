@@ -10,8 +10,8 @@ import { resetManagerChoice, setRosterDefault } from "../lib/manager-choice";
 import { resetRoster, setRoster } from "../lib/managers";
 import { getState, reset, upsertSession } from "../lib/store";
 import type { Session } from "../lib/types";
-import { registerModule, resetModulesForTest } from "../core/module-host";
-import { setModuleSwitchedOff } from "../core/module-switch";
+import { connectModuleHub, resetModulesForTest } from "../core/module-host";
+import { forgetModuleSwitches } from "../core/module-switch";
 import { PersonaAssistant } from "./shell/overlays/PersonaAssistant";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -41,8 +41,7 @@ beforeEach(() => {
   reset();
   resetRoster();
   resetModulesForTest();
-  // an enabled Health descriptor (no hub feature gate), so the off cases exercise the browser switch alone
-  registerModule({ id: "health", title: () => "Health", description: () => "Health", load: async () => ({}) });
+  connectModuleHub(() => getState(), () => () => {});
   setToken("t");
   setRosterDefault("assistant");
   setRoster({ default: "assistant", managers: [{ id: "assistant", name: "Persona", online: true }] });
@@ -61,7 +60,6 @@ afterEach(() => {
   reset();
   resetRoster();
   resetManagerChoice();
-  setModuleSwitchedOff("health", false);
   resetModulesForTest();
   vi.unstubAllGlobals();
 });
@@ -92,7 +90,7 @@ describe("a Health conversation's /persona link with the module off", () => {
   });
 
   it("waits through a cold start without the writer chat, then moves to the archive keeping ?at=", async () => {
-    setModuleSwitchedOff("health", true);
+    Object.assign(getState(), { conn: "online", features: ["modules"] });
     await open("health-c1", "u1#0");
     expect(getState().loaded).toBe(false);
     expect(chat()).toBeNull();
@@ -106,8 +104,7 @@ describe("a Health conversation's /persona link with the module off", () => {
   });
 
   it("a paged hub's summary-only row is enough to choose the archive", async () => {
-    setModuleSwitchedOff("health", true);
-    Object.assign(getState(), { loaded: true, sessionSummaries: [healthRow] });
+    Object.assign(getState(), { conn: "online", features: ["modules"], loaded: true, sessionSummaries: [healthRow] });
     await open("health-c1", "item-1");
     expect(location.pathname).toBe("/tracks/health/health-c1");
     expect(location.search).toBe("?at=item-1");
@@ -115,8 +112,9 @@ describe("a Health conversation's /persona link with the module off", () => {
   });
 
   it("an ordinary conversation's link is not moved", async () => {
-    setModuleSwitchedOff("health", true);
     Object.assign(getState(), {
+      conn: "online",
+      features: ["modules"],
       loaded: true,
       sessions: { hub: [plainRow] },
       assistant: { machine_id: "hub", main: "main-a", conversations: [plainRow] },
@@ -129,8 +127,9 @@ describe("a Health conversation's /persona link with the module off", () => {
 
   it("moves a Health conversation known only from the assistant payload", async () => {
     // b6d3a81fda lists conversations on the assistant too; a row that reached no list still names its space.
-    setModuleSwitchedOff("health", true);
     Object.assign(getState(), {
+      conn: "online",
+      features: ["modules"],
       loaded: true,
       sessions: {},
       sessionSummaries: [],
@@ -144,9 +143,10 @@ describe("a Health conversation's /persona link with the module off", () => {
 
   it("moves a Health conversation stored on another computer to the archive, target kept", async () => {
     // b6d3a81fda: a conversation runs on its own computer, not the assistant's; the archive redirect must still win.
-    setModuleSwitchedOff("health", true);
     const remote = { ...healthRow, machine_id: "mac" };
     Object.assign(getState(), {
+      conn: "online",
+      features: ["modules"],
       loaded: true,
       sessions: { mac: [remote] },
       assistant: { machine_id: "hub", main: "main-a", conversations: [remote] },
@@ -161,6 +161,8 @@ describe("a Health conversation's /persona link with the module off", () => {
 describe("the same link with the module on", () => {
   it("opens the writer chat at the message, no archive redirect", async () => {
     Object.assign(getState(), {
+      conn: "online",
+      features: ["modules", "module.health"],
       loaded: true,
       sessions: { hub: [healthRow] },
       assistant: { machine_id: "hub", main: "main-a", conversations: [healthRow] },
@@ -171,10 +173,27 @@ describe("the same link with the module on", () => {
     expect(chat()?.dataset.at).toBe("item-1");
   });
 
+  it("ignores a stale browser switch listing health while the hub serves it", async () => {
+    localStorage.setItem("persona.modules.off", JSON.stringify(["health"]));
+    forgetModuleSwitches();
+    Object.assign(getState(), {
+      conn: "online",
+      features: ["modules", "module.health"],
+      loaded: true,
+      sessions: { hub: [healthRow] },
+      assistant: { machine_id: "hub", main: "main-a", conversations: [healthRow] },
+    });
+    await open("health-c1", "item-1");
+    expect(location.pathname).toBe("/persona/health-c1");
+    expect(chat()?.dataset.chat).toBe("hub/health-c1");
+  });
+
   it("opens an ordinary conversation stored on another computer, on that computer", async () => {
     // b6d3a81fda: the row's own machine_id names the chat's computer when it differs from the assistant's.
     const remote = { ...plainRow, machine_id: "mac" };
     Object.assign(getState(), {
+      conn: "online",
+      features: ["modules", "module.health"],
       loaded: true,
       sessions: { mac: [remote] },
       assistant: { machine_id: "hub", main: "main-a", conversations: [remote] },

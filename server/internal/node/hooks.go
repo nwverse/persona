@@ -16,19 +16,23 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/ultracode"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/node/secgate/taskboundary"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/toolfold"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -63,7 +67,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if req.ReadonlyOnly {
 		return nil, nil
 	}
-	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid) {
 		n.noteHerdrSessionID(sid, sess)
 		return nil, nil // a blocked named herdr session (herdrsessions.go): nothing reported, no card; Claude Code asks itself
 	}
@@ -73,8 +77,11 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if req.ReportOnly && !n.takesReport(in) {
 		return nil, nil // before the counters: a session the plugin reports for would count each prompt twice
 	}
-	n.ultracodeHook(req, in)
-	if repair := n.assistantViewStop(ctx, req, in); repair != nil {
+	if ultracode.StartsProcess(in, req.Resume) {
+		n.rememberTranscript(in)
+		n.ultraSwitches().Hooked(in)
+	}
+	if repair := nodeassistant.ViewStopCheck(ctx, n.peer, n.isAssistantSession, req.ReportOnly, in.HookEventName, string(in.AgentID), in.StopHookActive, sid, in.LastAssistantMessage); repair != nil {
 		return repair, nil
 	}
 	if hold := n.closeoutStop(ctx, req, in); hold != nil {
@@ -90,9 +97,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			scan, cancel := context.WithTimeout(ctx, 1300*time.Millisecond)
 			defer cancel()
 			if !req.Resume && in.AgentID == "" && validID(sid) && n.awaitStateLoaded(scan) == nil {
-				if st, ok := n.state.get(sid); n.isAssistantSession(sid) {
-					if guest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); ok && !guest && (st.CompactProfile != compaction.Discussion() || owns != nil && owns(sid)) {
-						return n.preCompact(scan, sid, st), nil
+				if st, ok := n.state.Get(sid); n.isAssistantSession(sid) {
+					if guest, _, _, _, _ := n.guests(nil).Resolve(sid, in.Cwd); ok && !guest {
+						checkpoints := nodeassistant.NewCheckpoints(n.state, n.dir, n.logger)
+						return checkpoints.PreCompact(scan, sid, st, owns, n.checkpointPath), nil
 					}
 				} else if !n.claudeTranscriptOpen(sid, in.TranscriptPath, nil) && n.hooks.BeginIdleCompact(sid, time.Now()) {
 					n.notifySessions()
@@ -120,9 +128,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 			out := n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
 			if !req.Resume && in.HookEventName == "PostToolUse" {
-				n.mu.Lock()
-				rows, at := n.sessionProbeList, n.sessionProbeAt
-				n.mu.Unlock()
+				rows, at := n.inventory.Probe()
 				if time.Since(at) > sessionProbeInventoryMaxAge {
 					rows = nil
 				}
@@ -131,7 +137,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					if len(events) > 0 {
 						gp := n.gates()
 						for _, sent := range events {
-							go gp.reportSent(n, sent, nil, false, nil)
+							go gp.ReportSent(gateHost{n}, sent)
 						}
 					}
 					if noRef {
@@ -162,7 +168,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// An Orca pane is bound only on a machine that enables Orca: elsewhere nothing could drive it, and the hook
 	// reported no pane for it before Orca was a host (a herdr machine behaves as it did).
 	if paneKindOK(n, req.Pane) {
-		n.bindPane(req.Pane, sid)
+		n.bindPaneSeen(req.Pane, sid, time.Now)
 		if in.HookEventName == "SessionStart" {
 			n.noteSessionStart(req.Pane, sid) // rule 2 of a session's owner (ownership.go)
 		}
@@ -173,7 +179,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if !req.ReportOnly && in.PermissionMode != "" {
 		n.followClaudeResumeMode(sid, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
 		if in.PermissionMode != proto.ModePlan {
-			n.clearPlanSelfEntered(sid)
+			n.state.ClearPlanSelfEntered(sid)
 		}
 	}
 	n.rememberTranscript(in)
@@ -188,7 +194,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", reason), nil
 		}
 		if in.ToolName == "EnterPlanMode" {
-			n.enterPlanMode(sid, in.PermissionMode)
+			n.state.EnterPlanMode(sid, in.PermissionMode)
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
 			return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
@@ -198,8 +204,8 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// needs only the cua-driver and op checks below: one that names neither goes on here, before the card's title is
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest or router session.
-	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isRouterSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) && !n.hasSessionBoundaryConstraints(sid) {
+	isGuestEarly, _, _, _, _ := n.guests(nil).Lookup(sid, in.Cwd, false)
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && !larkgateport.MaybeContainsCLIDocWrite(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.sessionFlags().Visitor(sid) && !n.sessionFlags().Router(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) && !n.hasSessionBoundaryConstraints(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 	createdAt := time.Now().UTC() // legacy client without occurrence transport
@@ -208,7 +214,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	}
 	ix := proto.Interaction{
 		ID: hooks.InteractionID(in, req.Attempt), SessionID: sid, Cwd: in.Cwd, CreatedAt: createdAt, ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: string(in.ToolUseID),
-		ToolInput: toolInput, Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest", AgentID: string(in.AgentID), AgentType: string(in.AgentType), MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource, ContextText: approvalContextText(in.LastAssistantMessage),
+		ToolInput: toolInput, Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest", AgentID: string(in.AgentID), AgentType: string(in.AgentType), MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource, ContextText: hooks.ApprovalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
@@ -234,7 +240,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	switch {
 	case in.HookEventName == "SessionStart":
 		if in.Source == "compact" {
-			if st, _ := n.state.get(sid); st.CompactProfile == compaction.Discussion() && (owns == nil || !owns(sid)) {
+			if st, _ := n.state.Get(sid); st.CompactProfile() == compaction.Discussion() && (owns == nil || !owns(sid)) {
 				return nil, nil
 			}
 		}
@@ -257,9 +263,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		return elicitationOutput(ix, res), nil
 
-	case (in.HookEventName == "PreToolUse" || in.HookEventName == "PermissionRequest") && !nodekit.VisitorHookAllowsTool(in.ToolName) && (n.isVisitorSession(sid) || n.isRouterSession(sid)):
+	case (in.HookEventName == "PreToolUse" || in.HookEventName == "PermissionRequest") && !nodekit.VisitorHookAllowsTool(in.ToolName) && (n.sessionFlags().Visitor(sid) || n.sessionFlags().Router(sid)):
 		msg := nodekit.VisitorToolDeniedMessage
-		if !n.isVisitorSession(sid) {
+		if !n.sessionFlags().Visitor(sid) {
 			msg = nodekit.RouterToolDeniedMessage
 		}
 		if in.HookEventName == "PreToolUse" {
@@ -306,7 +312,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Session state unavailable."}), nil
 		}
-		if isGuest, _, _, _, _ := n.guestSessionInfo(sid, in.Cwd); isGuest {
+		if isGuest, _, _, _, _ := n.guests(nil).Resolve(sid, in.Cwd); isGuest {
 			return permissionDecision(map[string]any{"behavior": "deny", "message": "Guest sessions cannot change permission mode."}), nil
 		}
 		n.prepareExitPlan(sid, in.ToolInput, &ix)
@@ -317,10 +323,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if n.decided.Grace(ctx, answered) {
 			return nil, nil
 		}
-		decided := &terminalDecided{}
-		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, terminalDecidedKey{}, decided))
+		decided := &hooks.TerminalDecision{}
+		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, hooks.TerminalKey{}, decided))
 		defer endAsk()
-		stopWatch := n.planAfterTerminal(sid, func() {
+		stopWatch := n.watchPlan(sid, planThenWatch, planThenEvery, func() {
 			decided.Store(true) // the card is withdrawn as decided on the computer, not as a hook that went away
 			endAsk()
 		})
@@ -375,16 +381,20 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
-		n.clearPlanSelfEntered(sid)
+		n.state.ClearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
 	case in.HookEventName == "PermissionRequest":
 		g := permissionGate{bashGate{n}, req}
-		return permissionOutput(hooks.DecidePermission(ctx, &n.decided, g, g, g, in, ix))
+		return hooks.PermissionOutput(hooks.DecidePermission(ctx, &n.decided, g, g, g, in, ix))
 	}
 	return nil, nil
+}
+
+func permissionDecision(d map[string]any) any {
+	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": d}}
 }
 
 // rememberTranscript keeps the transcript path a hook names for its session.
@@ -392,7 +402,7 @@ func (n *Node) rememberTranscript(in hookInput) {
 	if in.TranscriptPath == "" || !validID(string(in.SessionID)) {
 		return
 	}
-	n.setPath(string(in.SessionID), in.TranscriptPath)
+	n.localTranscripts.Paths().SetNow(string(in.SessionID), in.TranscriptPath)
 }
 
 func (n *Node) notifyHookEvent(ctx context.Context, req sockRequest, in hookInput, stopSig string) {
@@ -430,12 +440,12 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd == "lark-cli" {
-			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLI().RiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 		}
 		if !valid {
 			return false, false
 		}
-		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args, localProgram)
+		return secgate.MatchDispatchReadonlyPolicy(cfg.Policy, cmd, args, launchers.LocalProgram)
 	}
 }
 
@@ -443,9 +453,9 @@ func (n *Node) dispatchReadonlyDecision(ctx context.Context, req sockRequest, in
 	sid, stCwd := string(in.SessionID), ""
 	classify := n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd })
 	lookup := func() (string, bool, bool) {
-		st, ok := n.state.get(sid)
-		stCwd = st.Cwd
-		return st.Cwd, st.DispatchReadonly, ok
+		st, ok := n.state.Get(sid)
+		stCwd = st.Cwd()
+		return st.Cwd(), st.DispatchReadonly(), ok
 	}
 	mcpServer := in.MCPServerName
 	if in.MCPServer != nil && in.MCPServer.Name != "" {
@@ -469,12 +479,12 @@ func (n *Node) dispatchBoundaryDecision(ctx context.Context, req sockRequest, in
 	if !bc.Active() {
 		return nil, false
 	}
-	st, _ := n.state.get(sid)
+	st, _ := n.state.Get(sid)
 	mcpServer := in.MCPServerName
 	if in.MCPServer != nil && in.MCPServer.Name != "" {
 		mcpServer = in.MCPServer.Name
 	}
-	dec := taskboundary.Evaluate(bc, n.home, st.Cwd, in.Cwd, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), nil, n.dispatchReadonlyClassifier(ctx, sid, func() string { return st.Cwd }), n.dir, identity.DataDir(n.home))
+	dec := taskboundary.Evaluate(bc, n.home, st.Cwd(), in.Cwd, in.ToolName, mcpServer, json.RawMessage(in.ToolInput), nil, n.dispatchReadonlyClassifier(ctx, sid, func() string { return st.Cwd() }), n.dir, identity.DataDir(n.home))
 	if !dec.Denied() {
 		return nil, false
 	}
@@ -490,12 +500,8 @@ func (n *Node) takesReport(in hookInput) bool {
 	if !validID(sid) || !hooks.ReportedEvent(in) {
 		return false
 	}
-	_, ours := n.state.get(sid)
+	_, ours := n.state.Get(sid)
 	return !ours && !n.isAssistantSession(sid)
-}
-
-func permissionDecision(d map[string]any) any {
-	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": d}}
 }
 
 // duplicateQuestionReason goes back to the model when two questions share one text, telling it how to ask again.
@@ -510,7 +516,7 @@ var agentGone = procGone
 
 func bashNamesCua(input json.RawMessage) bool {
 	cmd, ok := nodekit.BashCommandFromInput(input)
-	return ok && shellWordsMention(cmd, "cua-driver")
+	return ok && shellcmd.MentionsWord(cmd, "cua-driver")
 }
 
 func bashNamesOp(input json.RawMessage) bool {
@@ -518,8 +524,7 @@ func bashNamesOp(input json.RawMessage) bool {
 	if !ok {
 		return false
 	}
-	calls, parsed := opCalls(cmd)
-	return len(calls) > 0 || !parsed
+	return secrets.RunsOp(cmd)
 }
 
 func (n *Node) watchAgent(ctx context.Context, req sockRequest) (context.Context, func()) {
@@ -558,20 +563,17 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	id := ix.SessionID
 	first, leave := n.activeAskTable().Enter(ctx, ix)
 	if first && n.isOutsideListed(id) {
-		n.outsideListGen.Add(1)
+		n.inventory.BumpGeneration(&n.outsideListGen)
 		n.flushOutsideSessions(ctx)
 	}
 	return func() {
 		if leave() && n.isOutsideListed(id) {
-			n.outsideListGen.Add(1)
+			n.inventory.BumpGeneration(&n.outsideListGen)
 			n.pokeOutsideSessionsAsync()
 		}
 	}
 }
 
-func fileRuleScope(name string, input json.RawMessage) string {
-	return hooks.FileRuleScope(name, input)
-}
 func toolSummary(name string, input json.RawMessage) string { return hooks.ToolSummary(name, input) }
 
 var onePasswordReadTools = nodekit.OnePasswordReadTools
@@ -617,7 +619,7 @@ func (n *Node) replaySpool(ctx context.Context, sp *hooks.Spool) bool {
 
 func (n *Node) observeReplay(req sockRequest, in hookInput, at time.Time) (string, bool) {
 	sid := string(in.SessionID)
-	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.keptSessions()[sid] {
+	if sess := n.paneHerdrSession(req.Pane); n.herdrSessionBlocked(sess) && !n.isAssistantSession(sid) && !n.listPolicy.KeepHas(sid) {
 		n.noteHerdrSessionID(sid, sess)
 		return "", false // a blocked named herdr session (herdrsessions.go): kept while the hub was away, never sent
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -370,7 +371,7 @@ func TestDetachedTerminalPollKeepsResultForReleasedHooks(t *testing.T) {
 				if err != nil || poll.Pending || poll.UserAllowed() || poll.Reason == proto.ReasonDetachedApproved {
 					t.Fatalf("terminal poll = %+v, %v", poll, err)
 				}
-				if got := ft.s.queuedFor(ix.SessionID); got != 1 {
+				if got := ft.s.relays.QueueCount(ix.SessionID); got != 1 {
 					t.Fatalf("poll left %d queued notices, want 1 for hook recovery", got)
 				}
 				idle := setDetachedTestSession(ft, proto.StatusIdle)
@@ -1455,7 +1456,7 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 		if queued {
 			setDetachedTestSession(ft, status)
 			ft.s.approvals.DeliverResults(journalPort(ft.s))
-			if n := ft.s.queuedFor(ix.SessionID); n != 1 {
+			if n := ft.s.relays.QueueCount(ix.SessionID); n != 1 {
 				t.Fatalf("queued results = %d, want 1", n)
 			}
 		}
@@ -1484,7 +1485,7 @@ func testMissingContinuation(t *testing.T, status string, replace, legacy bool) 
 			!strings.Contains(result, "Do not retry") || strings.Contains(result, "Retry the same tool now") {
 			t.Fatalf("consumed continuation result = %q (%+v)", result, in)
 		}
-		waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return ft.s.queuedFor(ix.SessionID) == 0 })
+		waitFor(t, "the delivered continuation to leave the durable queue", func() bool { return ft.s.relays.QueueCount(ix.SessionID) == 0 })
 	})
 }
 
@@ -1511,7 +1512,7 @@ func TestInlineDetachedContinuationRetiresQueuedResult(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if n := ft.s.queuedFor(ix.SessionID); n != 1 {
+		if n := ft.s.relays.QueueCount(ix.SessionID); n != 1 {
 			t.Fatalf("queued results before the inline retry = %d, want 1", n)
 		}
 		if got, err := ft.s.nodeInteraction(t.Context(), ix); err != nil || !got.Dismiss || got.Reason != proto.ReasonDetachedApproved {
@@ -1532,8 +1533,8 @@ func TestInlineDetachedContinuationRetiresQueuedResult(t *testing.T) {
 		if sends != 0 {
 			t.Fatalf("the completed turn received %d extraneous approval result(s)", sends)
 		}
-		var saved relayState
-		if _, err := ft.st.Setting(t.Context(), relayKey, &saved); err != nil || len(saved.Queue[ix.SessionID]) != 0 {
+		var saved savedRelay
+		if _, err := ft.st.Setting(t.Context(), relayStateKey, &saved); err != nil || len(saved.Queue[ix.SessionID]) != 0 {
 			t.Fatalf("persisted queue after inline retry = %+v, %v", saved.Queue[ix.SessionID], err)
 		}
 	})
@@ -1573,7 +1574,7 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 		ft.f.mu.Lock()
 		sends := len(ft.f.sends)
 		ft.f.mu.Unlock()
-		if n := ft.s.queuedFor(ix.SessionID); sends != 1 || n != 0 {
+		if n := ft.s.relays.QueueCount(ix.SessionID); sends != 1 || n != 0 {
 			t.Fatalf("sent %d results and queued %d, want only the earlier result sent", sends, n)
 		}
 		if slices.ContainsFunc(journal, func(a approvaldurable.JournalEntry) bool { return a.ID == ix.ID }) {
@@ -1584,11 +1585,11 @@ func TestInlineDetachedContinuationRetiresDeliverySnapshot(t *testing.T) {
 
 func TestContinuationRelayIdentitySurvivesTextRewrite(t *testing.T) {
 	at := time.Now().UTC()
-	msg := relayMsg{From: approvalResultFrom + "ix_continuation_identity", Tool: askAnswerTool,
+	msg := relay.Message{From: relay.ApprovalResultFrom + "ix_continuation_identity", Tool: relay.AskAnswerTool,
 		Text: "Retry the same tool now", At: at, Continuation: true}
 	rewritten := msg
 	rewritten.Text = approvaldurable.ConsumedContinuationText("ix_continuation_identity")
-	if relayMsgID("s1", msg) != relayMsgID("s1", rewritten) {
+	if relay.MessageID("s1", msg) != relay.MessageID("s1", rewritten) {
 		t.Fatal("a continuation text rewrite changed its durable delivery identity")
 	}
 
@@ -1600,7 +1601,7 @@ func TestContinuationRelayIdentitySurvivesTextRewrite(t *testing.T) {
 	if !ft.s.queueRelaySaved("s1", msg) || !ft.s.queueRelaySaved("s1", rewritten) {
 		t.Fatal("not queued")
 	}
-	if got := ft.s.queuedFor("s1"); got != 1 {
+	if got := ft.s.relays.QueueCount("s1"); got != 1 {
 		t.Fatalf("the original and rewritten continuation queued %d deliveries, want one", got)
 	}
 }
@@ -1611,30 +1612,28 @@ func TestQueuedLegacyContinuationKeepsItsSentIdentity(t *testing.T) {
 	setDetachedTestSession(ft, proto.StatusWorking)
 	at := time.Date(2026, 11, 21, 2, 3, 4, 5, time.UTC)
 	id := "ix_legacy_continuation"
-	msg := relayMsg{From: approvalResultFrom + id, Tool: askAnswerTool,
+	msg := relay.Message{From: relay.ApprovalResultFrom + id, Tool: relay.AskAnswerTool,
 		Text: "Retry the same tool now", At: at, Continuation: true}
-	want := legacyRelayMsgID("s1", msg)
-	if err := ft.st.PutSetting(t.Context(), relayKey, relayState{Queue: map[string][]relayMsg{"s1": {msg}}}); err != nil {
+	want := relay.LegacyMessageID("s1", msg)
+	if err := ft.st.PutSetting(t.Context(), relayStateKey, savedRelay{Queue: map[string][]relay.Message{"s1": {msg}}}); err != nil {
 		t.Fatal(err)
 	}
-	ft.s.relays.mu.Lock()
-	ft.s.relays.loaded = false
-	loaded := ft.s.relayLocked(t.Context())
-	queued := ft.s.relays.st.Queue["s1"]
-	ft.s.relays.mu.Unlock()
-	if !loaded || len(queued) != 1 || relayMsgID("s1", queued[0]) != want {
+	rereadRelay(ft.s)
+	loaded := ft.s.relays.EnsureLoaded(t.Context())
+	queued := queuedRelays(ft.s, "s1")
+	if !loaded || len(queued) != 1 || relay.MessageID("s1", queued[0]) != want {
 		t.Fatalf("loaded legacy queue = %v, %+v, want one result with identity %q", loaded, queued, want)
 	}
 	rewritten := queued[0]
 	rewritten.Text = approvaldurable.ConsumedContinuationText(id)
-	if got := relayMsgID("s1", rewritten); got != want {
+	if got := relay.MessageID("s1", rewritten); got != want {
 		t.Fatalf("rewriting the upgraded continuation changed its ID: got %q want %q", got, want)
 	}
 	entry := approvaldurable.JournalEntry{ID: id, MachineID: "mac", SessionID: "s1", Status: "approved",
 		Result: msg.Text, Continuation: true, UpdatedAt: at, Finalized: true}
 	putApprovalJournal(t, ft, entry)
 	ft.s.approvals.DeliverResults(journalPort(ft.s))
-	if got := ft.s.queuedFor("s1"); got != 1 {
+	if got := ft.s.relays.QueueCount("s1"); got != 1 {
 		t.Fatalf("journal redelivery duplicated its legacy continuation: queue depth %d, want 1", got)
 	}
 }
@@ -1642,7 +1641,7 @@ func TestQueuedLegacyContinuationKeepsItsSentIdentity(t *testing.T) {
 func TestFailedRelayWriteKeepsContinuationForRestart(t *testing.T) {
 	ft := newFleetTest(t)
 	preparedTestConversation(ft)
-	st, fail := settingWriteFail(ft.st, relayKey, "synthetic relay queue write failure")
+	st, fail := settingWriteFail(ft.st, relayStateKey, "synthetic relay queue write failure")
 	fail.Store(true)
 	ft.s.setStore(func() Store { return st })
 	ix := detachedTestCard("ix_relay_write_failure")

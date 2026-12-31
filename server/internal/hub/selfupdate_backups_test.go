@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -82,7 +83,7 @@ func TestDevelopmentBackupBrowseRoutesRequireCredentialsAndAvailableConfig(t *te
 	handler := h.auth(mux)
 	for _, path := range []string{"/api/v1/hub/update/backup-scope", "/api/v1/hub/update/backups/" + browseBackupID + "/entries"} {
 		for _, p := range []principal{{Role: roleAnswer}, {Role: roleLink}} {
-			if allowed(p, http.MethodGet, path) {
+			if httpauth.Allowed(p.Role, http.MethodGet, path) {
 				t.Fatalf("%s can read %s", p.Role, path)
 			}
 		}

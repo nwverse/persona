@@ -9,20 +9,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // #7391: a relay hop is a request; the first message back, its answer, keeps the hop.
 
 // relayChain is a Service whose conversations message each other as conversation_send does: checked and counted
-// (relayAllowed), then delivered at once (relayDelivered). send returns the hop the message went at.
+// (relayAllowed), then sent at once (tryDirectRelay). send returns the hop the message went at.
 func relayChain(t *testing.T) (*Service, func(from, to string) (int, error)) {
 	t.Helper()
-	s := newTestService(t, newFakeHub())
+	s, f := newQuietService(t)
 	send := func(from, to string) (int, error) {
-		hop, answer, err := s.relayAllowed(from, to, time.Now())
-		if err == nil {
-			s.relayDelivered(context.Background(), to, relayMsg{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
+		hop, answer, err := allowRelay(s, relay.Route{}, from, to, time.Now())
+		if f.setKnown(to); err == nil {
+			err = s.deliverRelay(context.Background(), "server", to, relay.Message{From: from, Tool: "conversation_send", Hop: hop, Answer: answer, At: time.Now().UTC()})
 		}
 		return hop, err
 	}
@@ -30,10 +32,9 @@ func relayChain(t *testing.T) (*Service, func(from, to string) (int, error)) {
 }
 
 // forgetRate drops the per-pair and per-sender counts, as ten minutes going by does.
-func forgetRate(s *Service) {
-	s.relays.mu.Lock()
-	s.relays.sent = map[[2]string][]time.Time{}
-	s.relays.mu.Unlock()
+func forgetRate(t testing.TB, s *Service) {
+	t.Helper()
+	editRelayMemory(t, s, func(m *relayMemory) { m.Sent = nil })
 }
 
 // A conversation and the one it asked go back and forth relayMaxHops times; the next request is past the limit.
@@ -62,7 +63,7 @@ func TestRelayPingPongCutAtTwiceTheHops(t *testing.T) {
 		if hop, err := send("a", "b"); err != nil || hop != limit+1 {
 			t.Fatalf("after raising limit: hop %d, %v", hop, err)
 		}
-		if got := relayText(relayMsg{Hop: 1}, service.quoteWords(t.Context(), nil)); got != prompts.RenderRelay(prompts.Relay{Hop: 1, MaxHops: limit + 1}) {
+		if got := relayText(relay.Message{Hop: 1}, service.quoteWords(t.Context(), nil)); got != prompts.RenderRelay(prompts.Relay{Hop: 1, MaxHops: limit + 1}) {
 			t.Fatalf("wrong relay limit after update: %s", got)
 		}
 	}
@@ -71,13 +72,13 @@ func TestRelayPingPongCutAtTwiceTheHops(t *testing.T) {
 func checkRelayExchanges(t *testing.T, service *Service, send func(string, string) (int, error), from, to string, limit int) {
 	t.Helper()
 	for index := range 2 * limit {
-		forgetRate(service)
+		forgetRate(t, service)
 		if hop, err := send(from, to); err != nil || hop != index/2+1 {
 			t.Fatalf("message %d: hop %d, %v", index+1, hop, err)
 		}
 		from, to = to, from
 	}
-	forgetRate(service)
+	forgetRate(t, service)
 	if _, err := send(from, to); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("hop %d from the user's own message (at most %d)", limit+1, limit)) {
 		t.Fatalf("expected refusal after %d exchanges, got %v", limit, err)
 	}
@@ -99,12 +100,12 @@ func TestRelayOnlyTheFirstAnswerIsFree(t *testing.T) {
 		{"c", "a", 3, "c answers a"},
 		{"a", "b", 3, "a still owes b its answer"},
 	} {
-		forgetRate(s)
+		forgetRate(t, s)
 		if hop, err := send(st.from, st.to); err != nil || hop != st.hop {
 			t.Fatalf("step %d (%s), %s → %s: hop %d, %v (want hop %d)", i+1, st.why, st.from, st.to, hop, err, st.hop)
 		}
 	}
-	forgetRate(s)
+	forgetRate(t, s)
 	if _, err := send("b", "a"); err == nil || !strings.Contains(err.Error(), "hop 4") {
 		t.Fatalf("b's next request went: %v", err)
 	}
@@ -116,14 +117,12 @@ func TestRelayUserSpokeDropsTheAnswerOwed(t *testing.T) {
 	if _, err := send("a", "b"); err != nil {
 		t.Fatal(err)
 	}
-	s.userSpoke("b")
+	s.relays.OwnerSpoke("b")
 	if hop, err := send("b", "a"); err != nil || hop != 1 {
 		t.Fatalf("after the user spoke: hop %d, %v", hop, err)
 	}
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if hp := b.st.Hops["a"]; hp.From != "b" {
+	rs := relayNow(t, s)
+	if hp := rs.Hops["a"]; hp.From != "b" {
 		t.Fatalf("b's message after the user spoke is a request a owes an answer to: %+v", hp)
 	}
 }
@@ -132,24 +131,23 @@ func TestRelayUserSpokeDropsTheAnswerOwed(t *testing.T) {
 // conversation next writes nor once an answer to a question of its own comes in.
 func TestRelayStaleRequestOwesNoAnswer(t *testing.T) {
 	s, send := relayChain(t)
-	set := func(id string, hp relayHop) {
-		b := &s.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if !s.relayLocked(context.Background()) {
-			t.Fatal("relay state")
-		}
-		b.st.Hops[id] = hp
+	set := func(id string, hp savedHop) {
+		editRelay(t, s, func(rs *savedRelay) {
+			if !s.relays.EnsureLoaded(context.Background()) {
+				t.Fatal("relay state")
+			}
+			rs.Hops[id] = hp
+		})
 	}
-	stale := time.Now().Add(-relayHopMemory - time.Minute).UTC()
-	set("b", relayHop{Hop: relayMaxHops, At: stale, From: "a"})
+	stale := time.Now().Add(-relay.HopMemory - time.Minute).UTC()
+	set("b", savedHop{Hop: autonomy.DefaultRelayMaxHops, At: stale, From: "a"})
 	if hop, err := send("b", "a"); err != nil || hop != 1 {
 		t.Fatalf("b's message after the stale request: hop %d, %v (want a new request at hop 1)", hop, err)
 	}
 	// a's answer to b's question waited in b's queue while b's request from c went stale: it does not come back
 	// with the answer.
-	set("b", relayHop{Hop: relayMaxHops, At: stale, From: "c"})
-	s.relayDelivered(context.Background(), "b", relayMsg{From: "a", Tool: "conversation_send", Hop: 1, Answer: true, At: time.Now().UTC()})
+	set("b", savedHop{Hop: autonomy.DefaultRelayMaxHops, At: stale, From: "c"})
+	s.relayDelivered(context.Background(), "b", relay.Message{From: "a", Tool: "conversation_send", Hop: 1, Answer: true, At: time.Now().UTC()})
 	if hop, err := send("b", "c"); err != nil || hop != 2 {
 		t.Fatalf("b's message to c: hop %d, %v (want a new request at hop 2)", hop, err)
 	}

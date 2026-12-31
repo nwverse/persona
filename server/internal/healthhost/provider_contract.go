@@ -67,7 +67,7 @@ func (m claimedModule) ModuleOwnershipSnapshot(ctx context.Context) (modapi.Modu
 		return modapi.ModuleOwnership{}, err
 	}
 	return modapi.ModuleOwnership{
-		State: authority.State,
+		State: modapi.ModuleOwnershipState(authority.State),
 		Epoch: authority.Epoch,
 		Target: modapi.ClaimedInstallationTarget{
 			Extension:              modapi.ModuleID(authority.Target.Extension),
@@ -95,4 +95,10 @@ func (m claimedModule) RefreshClaimEvidence(ctx context.Context, ownership modap
 		SpaceID:                string(ownership.Target.SpaceID),
 		InstallationGeneration: ownership.Target.InstallationGeneration,
 	}, evidence.PackageVersion, evidence.PackageDigest, actor)
+}
+
+// WorkspaceSpace uses the same verified claim as the builtin space policy.
+func (claimedModule) WorkspaceSpace(status modapi.InstallationProviderStatus) (string, bool) {
+	binding, ok := Binding(status)
+	return binding.Space(), ok && status.Writes()
 }

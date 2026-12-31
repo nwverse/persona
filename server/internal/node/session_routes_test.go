@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -264,7 +265,7 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 	if n.doctorOptions().SessionRoutes == nil {
 		t.Fatal("n.doctorOptions() did not wire SessionRoutes")
 	}
-	fastOpts := DoctorOptions{
+	fastOpts := doctor.Options{
 		Dir:             n.dir,
 		Bin:             n.bin,
 		NodeSock:        filepath.Join(n.dir, "n.sock"),
@@ -273,7 +274,7 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 		ClaudeProbe:     func(context.Context) (string, bool) { return "2.1.5", false },
 		SessionRoutes:   n.sessionRoutesCheckIn,
 	}
-	n.doctorAt = func() DoctorOptions { return fastOpts }
+	n.doctorAt = func() doctor.Options { return fastOpts }
 
 	// With only one route, node.doctor does not emit session-routes.
 	out, err := n.handle(context.Background(), "node.doctor", json.RawMessage(`{"preflight":false,"locale":"en"}`))
@@ -281,11 +282,11 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	b, _ := json.Marshal(out)
-	var rep DoctorReport
+	var rep doctor.Report
 	if err := json.Unmarshal(b, &rep); err != nil {
 		t.Fatal(err)
 	}
-	if slices.ContainsFunc(rep.Checks, func(c DoctorCheck) bool { return c.Name == "session-routes" }) {
+	if slices.ContainsFunc(rep.Checks, func(c doctor.Check) bool { return c.Name == "session-routes" }) {
 		t.Fatalf("single-route node emitted session-routes check: %+v", rep.Checks)
 	}
 
@@ -310,12 +311,12 @@ func TestDoctorListsMultiRouteSessions(t *testing.T) {
 			t.Fatal(err)
 		}
 		b, _ = json.Marshal(out)
-		var locRep DoctorReport
+		var locRep doctor.Report
 		if err := json.Unmarshal(b, &locRep); err != nil {
 			t.Fatal(err)
 		}
 		c := doctorCheckNamed(t, locRep, "session-routes")
-		if c.Status != DoctorOK || c.State != "" {
+		if c.Status != doctor.DoctorOK || c.State != "" {
 			t.Errorf("locale %s: status=%q state=%q, want ok and empty state", tc.locale, c.Status, c.State)
 		}
 		if !strings.Contains(c.Detail, tc.substr) {

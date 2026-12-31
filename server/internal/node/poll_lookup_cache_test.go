@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -436,12 +438,15 @@ func TestAgyMetaCacheRejectsEscapingLogsLink(t *testing.T) {
 func codexDirBlockedBeforePollCache(n *Node, home string) bool {
 	n.codices.mu.Lock()
 	patterns := slices.Clone(n.codices.blockedDirs)
-	def, legacy := n.defaultCodexHomesLocked(nil)
+	def := canonicalCodexHome(n.codexHome(), n.home)
+	legacy := n.codices.config.LegacyHome
 	n.codices.mu.Unlock()
 	if len(patterns) == 0 {
 		return false
 	}
-	return n.codexDirBlockedBy(home, canonicalCodexHome(home, n.home), def, legacy, patterns, nil)
+	return codexhome.BlockedCanonical(n.home, home, canonicalCodexHome(home, n.home), def, legacy, patterns, func(raw string) string {
+		return canonicalCodexHome(raw, n.home)
+	})
 }
 
 func BenchmarkCodexPollDirectoryFilter(b *testing.B) {
@@ -546,12 +551,12 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		id := "agy-" + conversation
 		room := filepath.Join(roomRoot, conversation)
 		mkdir(room)
-		n.state.put(id, sessionState{Cwd: room, Launcher: agyAgent})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: room, Launcher: agyAgent})
 		fixture[i] = proto.Session{SessionID: id, Cwd: room, Agent: agyAgent, SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: now}
 	}
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
-	h.ready, h.hello.Runtime = true, agyRuntimeID
+	readyAs(h, agyRuntimeID, "")
 	n.runtimes.setSessions(h, fixture[:runtimeCount])
 	for i := range stoppedCount {
 		id := fmt.Sprintf("22222222-2222-4222-8222-%012d", i)
@@ -563,8 +568,8 @@ func BenchmarkListAssistantChecks(b *testing.B) {
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			b.Fatal(err)
 		}
-		n.setPath(id, path)
-		n.state.put(id, sessionState{Cwd: cwd})
+		n.localTranscripts.Paths().SetNow(id, path)
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd})
 		fixture[runtimeCount+i] = proto.Session{SessionID: id, Cwd: cwd, Agent: "claude", Status: proto.StatusOffline}
 	}
 

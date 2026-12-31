@@ -15,7 +15,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -24,10 +23,15 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/switchflow"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -47,70 +51,7 @@ const (
 	cursorAgent             = "cursor"
 	agyAgent                = "agy"
 	workAgentPaneLockPrefix = "run-agent-in-pane:"
-	// agyRemoteCLILauncher runs the interactive Antigravity CLI with `--remote-agent` in a herdr pane: the
-	// conversations run in a hosted remote project (agy's own default; a wrapper or alias names another with --project).
-	// It is not the ACP companion's `agy-remote` launcher (integrations/antigravity/lib/remote-agent.js), which stays
-	// fail-closed until `agy acp` takes --remote-agent; the two never share a name, a process or a config directory.
-	agyRemoteCLILauncher    = "agy-remote-cli"
-	agyRemoteCLIDisplayName = "Antigravity CLI (remote)"
-	agyRemoteAgentFlag      = "--remote-agent"
 )
-
-func isAgyRemoteCLIRow(l proto.Launcher) bool {
-	return runtimeextras.IsAgyRemoteCLIRow(l, agyRemoteCLILauncher, agyAgent, agyRemoteCLIDisplayName)
-}
-
-// isAgyRemoteCLI: name runs as the built-in remote row. Never for a managed or external launcher of that name, nor
-// when the listed row of that name is the user's own. Before the first listing (a herdr resume right after the node
-// started) a pane line (discover) reads the list first, so a user's own launcher of that name keeps its words; when
-// the list cannot be read, the name is the built-in row's, the only one Persona lists by default.
-func (n *Node) isAgyRemoteCLI(name string, discover bool) bool {
-	if name != agyRemoteCLILauncher || proto.IsExternalLauncher(name) {
-		return false
-	}
-	if _, ok := n.managedLauncher(name); ok {
-		return false
-	}
-	launcherCache.Lock()
-	list := launcherCache.list
-	launcherCache.Unlock()
-	if list == nil {
-		if !discover {
-			return false
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		read, err := n.launchers(ctx)
-		if err != nil {
-			return true
-		}
-		list = read
-	}
-	return slices.ContainsFunc(list, isAgyRemoteCLIRow)
-}
-
-// launcherRemoteAgent: the listed launcher name runs agy on remote agents (proto.Launcher.RemoteAgent). A launcher
-// managed in Persona is listed by the hub, not this discovery, and is never one, whatever a row of its name says.
-func (n *Node) launcherRemoteAgent(name string) bool {
-	if _, ok := n.managedLauncher(name); ok {
-		return false
-	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	return slices.ContainsFunc(launcherCache.list, func(l proto.Launcher) bool { return l.Name == name && l.RemoteAgent })
-}
-
-// agyPaneLauncherQ is what an agy pane's start and herdr resume line begins with: `agy --remote-agent` for the
-// built-in remote row, else the launcher's own command (launcherCommandQ). The row is no command of its own, so model
-// lists and sign-in checks run plain agy for it (launcherCommandQ); agy 1.5.22 lists the same models either way.
-func (n *Node) agyPaneLauncherQ(name string, q func(string) string) string {
-	if n.isAgyRemoteCLI(name, true) {
-		return agyAgent + " " + agyRemoteAgentFlag
-	}
-	return n.launcherCommandQ(name, q)
-}
-
-var agyRemoteProjectRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
 // The closed family rule lives in agentexec so the start path and the read-only resolver share one classification.
@@ -163,7 +104,7 @@ func agyEffortModel(model, effort string) string {
 func (n *Node) agyPaneStartModel(ctx context.Context, launcher, model, effort string) (string, error) {
 	managedModel := ""
 	if !shellLauncherNames()[launcher] {
-		if managed, ok := n.managedLauncher(launcher); ok {
+		if managed, ok := n.managed.Launcher(launcher); ok {
 			managedModel = managed.Model
 		}
 	}
@@ -180,10 +121,8 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 		return "", nil
 	}
 	name := cmp.Or(launcher, cursorAgent)
-	key := n.home + "\x00" + name + "\x00" + cursorAgent + "\x00" + n.catalogFingerprint(name)
-	launcherModelsCache.Lock()
-	cached, ok := launcherModelsCache.got[key]
-	launcherModelsCache.Unlock()
+	key := n.home + "\x00" + name + "\x00" + cursorAgent + "\x00" + n.launcherConfig().CatalogFingerprint(name)
+	cached, _, ok := launchers.CachedModels(key)
 	if !ok {
 		c, err := n.launcherModels(ctx, name, cursorAgent, false)
 		if err != nil {
@@ -194,24 +133,7 @@ func (n *Node) cursorPaneStartModel(ctx context.Context, launcher, model, effort
 		}
 		cached = c
 	}
-	for _, m := range cached.Models {
-		if m.ID != model || (len(m.EffortOptions) == 0 && len(m.EffortModels) == 0) {
-			continue
-		}
-		want := cmp.Or(effort, m.DefaultEffort)
-		if concrete := agentexec.CursorEffortModel(m, want); concrete != "" {
-			return concrete, nil
-		}
-		if effort != "" {
-			return "", fmt.Errorf("Cursor model %q does not offer effort %q", model, effort)
-		}
-		for _, level := range []string{"high", "medium", "xhigh", "max", "low", "minimal", "none"} {
-			if concrete := agentexec.CursorEffortModel(m, level); concrete != "" {
-				return concrete, nil
-			}
-		}
-	}
-	return model, nil
+	return launchers.CursorModel(cached, model, effort)
 }
 
 // cursorStartMode is the permission mode a Cursor start runs in: the one it names, else Allow all, as Persona starts
@@ -251,8 +173,8 @@ func workAgentResume(kind, cmd, id string) string {
 	if kind == piAgent && id != "" {
 		return cmd + " --session " + dquote(id)
 	}
-	if kind == agyAgent && uuidRe.MatchString(id) {
-		return cmd + " --conversation " + id
+	if kind == agyAgent {
+		return launchers.AgyResumeCommand(cmd, id)
 	}
 	if kind == cursorAgent {
 		if native, ok := cursor.ECursorNativeID(id); ok {
@@ -274,7 +196,7 @@ func (n *Node) startWorkAgent(ctx context.Context, launch host.Launcher, cwd, la
 }
 
 // startWorkAgentWithResume is startWorkAgent with an optional native Antigravity conversation UUID to resume
-// (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (engine_switch.go).
+// (`agy --conversation <uuid>`), used when switching back to a parked Antigravity stretch (sessionexec/switchflow/move.go).
 func (n *Node) startWorkAgentWithResume(ctx context.Context, launch host.Launcher, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv string) (*proto.Session, error) {
 	return n.startWorkAgentWithConfig(ctx, launch, cwd, launcher, kind, model, effort, mode, prompt, ws, tabName, resumeConv, nil)
 }
@@ -329,7 +251,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	cmd = start.commandEnv(ctx, cmd, shells...)
 	cmd = n.workAgentStartCommand(ctx, launch, kind, command, cmd, shells...)
-	if cdFirst(ctx) {
+	if switchflow.CdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}
 	if mark := start.startingMark(pane); mark != nil {
@@ -378,10 +300,12 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		start.beforeFirstMessage(ctx, pane)
 		// Typed once, then checked in the background until the agent is seen taking it (workagent_first.go, #11345).
 		if err := n.workAgentFirst(ctx, pane, id, herdrName, prompt); err != nil {
-			if _, ok := modelswitch.EngineHistoryOf(ctx); ok && !maybeDelivered(err) {
-				n.state.transferEngineHistory(id, nil)
+			err = fmt.Errorf("send first message: %w", err)
+			if adoptedPane(ctx) != nil && !errors.Is(err, host.ErrNotDelivered) && !errors.Is(err, host.ErrNoAgent) {
+				// A switch's message (sessionexec/switchflow/move.go) may be in the agent: the session it is for goes with it.
+				return &proto.Session{SessionID: id}, modelswitch.UnconfirmedStart(err)
 			}
-			return nil, fmt.Errorf("send first message: %w", err)
+			return nil, err
 		}
 	}
 	var session *proto.Session
@@ -434,7 +358,7 @@ func (n *Node) finishPiStart(ctx context.Context, launch host.Launcher, created 
 		if !live || owner.agent() != piAgent || owner.remoteAgent() || owner.isDaemon() {
 			return nil, nodekit.ErrVisitorMismatch
 		}
-		if err := n.claimVisitor(before, id, sessionState{}); err != nil {
+		if err := assistantguest.ClaimVisitor(n.state, id, before, recordwire.VisitorStart{}, runtimeIDRe.MatchString(id)); err != nil {
 			return nil, err
 		}
 	}
@@ -464,9 +388,9 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	id = n.state.startWorkAgent(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
-	n.bindPane(pane, id)
-	n.namePersonaTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
+	id = n.state.StartWorkAgent(id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, model, effort, mode, title, sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)))
+	n.bindPaneSeen(pane, id, time.Now)
+	n.reclaimer().NameTab(ctx, pane, id) // the tab was marked before the session was known (personatab.go)
 	return panes.WriteCurrent(id, n.resolveAlias, func(id string) {
 		n.holdResume(ctx, launch, pane, id, agentLaunch{Agent: kind, Launcher: launcher, Model: model, Effort: effort, Mode: mode, ID: id})
 	})
@@ -476,7 +400,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 // cold start still registers within it; when the agy runtime package is missing or the companion never comes up, the
 // wait must end as a failed start instead of polling forever: the hub deadline does not cancel the node handler for
 // session.start, so an unbounded loop pinned the RPC, held the reload active slot and blocked node drain, and left the
-// task dispatching with no failed start for task_retry (#24107). A variable so tests shorten the bound.
+// task dispatching with no failed start for task_retry (#24107). A variable so tests doctor.Shorten the bound.
 var workAgentRegisterWait = 90 * time.Second
 
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
@@ -541,7 +465,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 }
 
 // abandonStartWait is how long each cleanup discovery window waits for herdr to report a slow-starting agent.
-// It is a variable so tests can shorten the no-agent path.
+// It is a variable so tests can doctor.Shorten the no-agent path.
 var abandonStartWait = time.Second
 
 func (n *Node) abandonStartAfterDone(ctx context.Context, created *host.Created, kind string, done func(), err error) error {
@@ -684,57 +608,61 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		if host.ParsePane(a.PaneID).Kind == host.Botmux { // it takes this as its owner's: the checks of the common send (node.go) first
-			guest, room, _, _, _ := n.guestSessionInfo(id, "")
-			if err := nodekit.OwnerSendOnly(params, n.isVisitorSession(id), guest, room, errGuestAgent, errRoomRecord); err != nil {
+			guest, room, _, _, _ := n.guests(nil).Resolve(id, "")
+			if err := nodekit.OwnerSendOnly(params, n.sessionFlags().Visitor(id), guest, room, assistantguest.ErrAgent, assistantguest.ErrRoomRecord); err != nil {
 				return nil, err, true
 			}
 		}
 		owner, hasOwner := n.workAgentPaneOwner(a)
-		var timing telemetry.NodeSendTiming
-		var sendErr error
-		if hasOwner {
-			ctx, timing = runtimeextras.BeginNodeSend(ctx, n.logf, opts.ClientMsgID, "terminal")
-			defer func() { timing.End(sendErr) }()
-		}
-		// After the check of a start's first message (workAgentFirst): a message typed meanwhile could meet the first
-		// one typed again.
-		unlock := n.execution().Writes().Take(id)
-		defer unlock()
-		timing.Mark("typing_locked", true)
-		if err := opts.checkTerminalCompact(ctx); err != nil {
-			sendErr = err
-			return nil, err, true
-		}
 		if !hasOwner {
 			return nil, nil, false
 		}
-		if sw, isSwitcher := owner.(workAgentSwitchOwner); isSwitcher && opts.ApplySwitch {
-			handled, err := sw.ApplySwitch(ctx, id, opts, msg)
-			if handled {
+		var timing telemetry.NodeSendTiming
+		var sendErr error
+		ctx, timing = runtimeextras.BeginNodeSend(ctx, n.logf, opts.ClientMsgID, "terminal")
+		defer func() { timing.End(sendErr) }()
+		// The common delivery receipt types the same message number once and replays its queued flag on a retry.
+		queued, err := n.execution().Deliveries().OnceQueuedFlag(opts.ClientMsgID, func() (bool, error) {
+			// A message typed meanwhile could meet the first one typed again (workAgentFirst).
+			unlock := n.execution().Writes().Take(id)
+			defer unlock()
+			timing.Mark("typing_locked", true)
+			if err := opts.checkTerminalCompact(ctx); err != nil {
 				sendErr = err
-				timing.Handed(err)
-				return okResult(nil), err, true
+				return false, err
 			}
-		}
-		answer, err := owner.Send(ctx, agentexec.SessionBinding(id), agentexec.SendRequest{
-			Delivery: agentexec.Delivery{
-				ClientMsgID: wireids.ClientMsgID(opts.ClientMsgID),
-				Text:        msg.Text,
-				Images:      msg.Images,
-			},
-			OnceID:      opts.OnceID,
-			Steer:       opts.Steer,
-			EchoSession: wireids.SessionID(msg.EchoSession),
-			Source:      msg.Source,
+			if sw, isSwitcher := owner.(workAgentSwitchOwner); isSwitcher && opts.ApplySwitch {
+				handled, err := sw.ApplySwitch(ctx, id, opts, msg)
+				if handled {
+					sendErr = err
+					timing.Handed(err)
+					return false, err
+				}
+			}
+			answer, err := owner.Send(ctx, agentexec.SessionBinding(id), agentexec.SendRequest{
+				Delivery: agentexec.Delivery{
+					ClientMsgID: wireids.ClientMsgID(opts.ClientMsgID),
+					Text:        msg.Text,
+					Images:      msg.Images,
+				},
+				OnceID:      opts.OnceID,
+				Steer:       opts.Steer,
+				EchoSession: wireids.SessionID(msg.EchoSession),
+				Source:      msg.Source,
+			})
+			if err != nil {
+				sendErr = err
+				return false, err
+			}
+			timing.Handed(nil)
+			n.finishWorkAgentSend(id, a.PaneID, opts, answer.Queued())
+			return answer.Queued(), nil
 		})
 		if err != nil {
-			sendErr = err
 			return nil, err, true
 		}
-		timing.Handed(nil)
-		n.finishWorkAgentSend(id, a.PaneID, opts, answer.Queued())
 		res := map[string]any{"ok": true}
-		if answer.Queued() {
+		if queued {
 			res["queued"] = true
 		}
 		return res, nil, true
@@ -854,12 +782,12 @@ func (o agyPaneOwner) Interrupt(ctx context.Context, _ agentexec.Binding, _ agen
 }
 
 func (o agyPaneOwner) ApplySwitch(ctx context.Context, id string, opts sendOpts, msg paneMessage) (bool, error) {
-	_ = o.n.state.loaded(ctx)
-	ps := o.n.pendingSwitch(id)
+	_ = o.n.state.Loaded(ctx)
+	ps := o.n.switching().Pending(id)
 	if ps == nil || ps.Agent == "" {
 		return false, nil
 	}
-	return o.n.applyEngineSwitch(ctx, id, o.agent.PaneID, agyAgent, *ps, msg.Text, msg.Images, opts)
+	return o.n.switchingFor(opts).Move(ctx, id, o.agent.PaneID, agyAgent, *ps, msg.Text, len(msg.Images) > 0)
 }
 
 func (o agyPaneOwner) Modes(ctx context.Context, id string, a host.Agent, params json.RawMessage) (any, error) {
@@ -1083,10 +1011,10 @@ func (o agyWorkAgentStartOwner) prepare(ctx context.Context, launcher, model, ef
 	return workAgentStartSettings{model: resolved, effort: effort, mode: mode, settingsJSON: settingsJSON, autoDegraded: autoDegraded}, nil
 }
 func (o agyWorkAgentStartOwner) baseCommand(launcher string) string {
-	return o.n.agyPaneLauncherQ(launcher, localShellQuote)
+	return o.n.launcherConfig().AgyPaneCommand(launcher, localShellQuote)
 }
 func (o agyWorkAgentStartOwner) resumeCommand(pane, resumeConv, rawCmd string) string {
-	if !uuidRe.MatchString(resumeConv) {
+	if !sessionassistant.UUIDPattern.MatchString(resumeConv) {
 		return rawCmd
 	}
 	o.n.panes.UnclearAgy(pane, resumeConv)

@@ -158,6 +158,9 @@ type Host interface {
 	// Conversation is the computer conversation id is on ("" for an unknown one) and the words that describe it (its
 	// title and tags); an error when it can't be bound now. The words come even with an error.
 	Conversation(ctx context.Context, id string) (string, []string, error)
+	// ProjectChanged is called after id's binding changed to slug ("" took it out), including the write paths above;
+	// the host synchronizes its own per-conversation records. Best effort: a failure inside is logged by the host.
+	ProjectChanged(ctx context.Context, id, slug string)
 }
 
 // ErrNoConversation: the conversation to bind is not known.
@@ -219,7 +222,13 @@ func (b *Book) Bind(ctx context.Context, h Host, machine, id, project, by string
 		return "", false, err
 	}
 	changed, err := b.Set(ctx, h.Store(), machine, id, slug, by, time.Now())
-	return slug, changed, err
+	if err != nil {
+		return slug, false, err
+	}
+	// Always tell the host: an unchanged book value can still be an explicit choice the direction record lacks
+	// (e.g. an unbind that must stop task inference refilling it).
+	h.ProjectChanged(ctx, id, slug)
+	return slug, changed, nil
 }
 
 // View is what the apps show of conversation id's project: the binding and its name, or, while it has none, the

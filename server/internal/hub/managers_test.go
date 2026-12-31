@@ -128,7 +128,7 @@ func TestManagersRosterAndInstall(t *testing.T) {
 		t.Fatalf("make: %d", code)
 	}
 	id := made.Manager.ID
-	if !installCodeShape.MatchString(made.Code) || time.Until(made.ExpiresAt) > installCodeTTL+time.Minute || time.Until(made.ExpiresAt) < 9*time.Minute {
+	if !federation.ValidInstallCode(made.Code) || time.Until(made.ExpiresAt) > federation.InstallCodeTTL+time.Minute || time.Until(made.ExpiresAt) < 9*time.Minute {
 		t.Fatalf("code %q until %v", made.Code, made.ExpiresAt)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
@@ -508,7 +508,7 @@ func TestManagersExpiredInstallIsRenewed(t *testing.T) {
 		Code      string    `json:"code"`
 		ExpiresAt time.Time `json:"expires_at"`
 	}
-	if code := managersDo(t, h, srv, "POST", "/api/v1/managers/"+id+"/code", nil, &renewed); code != 200 || !installCodeShape.MatchString(renewed.Code) {
+	if code := managersDo(t, h, srv, "POST", "/api/v1/managers/"+id+"/code", nil, &renewed); code != 200 || !federation.ValidInstallCode(renewed.Code) {
 		t.Fatalf("a new code for the expired install: %d %+v", code, renewed)
 	}
 	managersDo(t, h, srv, "GET", "/api/v1/managers", nil, &list)
@@ -1040,7 +1040,7 @@ func TestManagerJoinBlockedDuringDRQuarantine(t *testing.T) {
 	h := newTestHub(t)
 	store := newDRJoinManagerStore()
 	h.bus.idents = store
-	code := installCodePrefix + strings.Repeat("a", 32)
+	code := federation.InstallCodePrefix + strings.Repeat("a", 32)
 	if err := store.AddManagerInstallCode(context.Background(), hashToken(code), db.ManagerInstallCode{
 		ManagerID: "m-123456",
 		Name:      "Worker",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the packaged Android variants' DEBUG-only sort and answer JNI boundaries, without a device."""
+"""Check that Android Release variants exclude debug/test projections without a device."""
 from __future__ import annotations
 
 import argparse
@@ -8,6 +8,10 @@ from pathlib import Path
 
 SHADOW_SYMBOLS = {
     "Java_persona_core_rustcore_NativeBridge_projectSort": "sort shadow",
+    "Java_persona_core_rustcore_NativeBridge_projectNeedsYou": "Needs You replay",
+    "Java_persona_core_rustcore_NativeBridge_projectState": "state replay",
+    "Java_persona_core_rustcore_NativeBridge_projectEntries": "Assistant entries replay",
+    "persona_core_project_entries": "Assistant entries C replay",
     "Java_persona_core_rustcore_NativeBridge_projectAnswer": "answer shadow",
     "Java_persona_core_rustcore_NativeBridge_displayAnswer": "answer shadow",
 }
@@ -28,8 +32,8 @@ def main() -> None:
         print(f"{library}: DEBUG-only exports={exported or 'none'}")
         found |= bool(exported)
     if found:
-        raise SystemExit("Release Android native libraries must not export DEBUG-only sort or answer shadows")
-    print("PASS: Release Android native libraries have no sort or answer shadow JNI exports")
+        raise SystemExit("Release Android native libraries must not export debug/test projections")
+    print("PASS: Release Android native libraries have no debug/test projection exports")
 
 
 if __name__ == "__main__":

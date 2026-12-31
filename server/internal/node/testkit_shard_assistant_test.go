@@ -4,12 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit"
-	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
-	"github.com/nwverse/persona/server/internal/transcript"
 	"io"
 	"log"
 	"os"
@@ -23,6 +17,14 @@ import (
 	"testing"
 	"time"
 	"weak"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 // Universal assistant helpers for every node compile shard. Mechanically split from the former
@@ -228,7 +230,7 @@ func controlTranscript(t *testing.T, f *cliFixture, id string) {
 		t.Fatal(err)
 	}
 	f.n.mu.Lock()
-	f.n.paths[id] = path
+	f.n.localTranscripts.Paths().SetNow(id, path)
 	f.n.mu.Unlock()
 }
 
@@ -417,7 +419,7 @@ func (f *cliFixture) idle(t *testing.T, id string) {
 // turnOver: conversation id has a registered process that is not busy, and no recovery holds its turn.
 func (f *cliFixture) turnOver(id string) bool {
 	f.n.mu.Lock()
-	p, recovering := f.n.processes.Session(id), f.n.recoveryReg().Lookup(id) != nil
+	p, recovering := f.n.processes.Session(id), f.n.recoveries().Of(id) != nil
 	f.n.mu.Unlock()
 	if p == nil || recovering {
 		return false
@@ -521,11 +523,11 @@ func queueTestProcAs(t *testing.T, started func(*procNow), texts ...string) (*No
 	return n, p, f
 }
 
-// writeQueued writes text as assistantSend does and has claude queue it, through its stdout.
+// writeQueued writes text as admitAssistant does and has claude queue it, through its stdout.
 func writeQueued(t *testing.T, n *Node, p *nodeassistant.Process, f *fakeClaudeIn, text string) {
 	t.Helper()
 	in := agentexec.ProcessInput{Text: text, Content: contentOf([]map[string]any{{"type": "text", "text": "<snapshot>"}, {"type": "text", "text": text}})}
-	if err := p.WriteInput(in); err != nil {
+	if err := tellClaude(p, in); err != nil {
 		t.Fatal(err)
 	}
 	lines := f.userLines()
@@ -576,7 +578,7 @@ func reapTestProc(id string, idleFor time.Duration, started ...func(*procNow)) (
 // holdsInput has Claude Code hold a message written to p: one it said it queued, or one it has said nothing of yet.
 func holdsInput(t *testing.T, p *nodeassistant.Process, queued bool, in agentexec.ProcessInput) (id string) {
 	t.Helper()
-	if err := p.WriteInput(in); err != nil {
+	if err := tellClaude(p, in); err != nil {
 		t.Fatal(err)
 	}
 	held := unanswered(p)
@@ -611,8 +613,8 @@ func feedAssistant(n *Node, p *nodeassistant.Process, lines ...string) {
 	n.readAssistant(p, strings.NewReader(strings.Join(lines, "\n")+"\n"))
 }
 
-func compactsNow(p *nodeassistant.Process) bool { asked, _, _ := p.TurnAsked(); return asked.Compacts }
-func chainNow(p *nodeassistant.Process) any     { _, _, chain := p.TurnAsked(); return chain }
+func compactsNow(p *nodeassistant.Process) bool                 { asked, _, _ := p.TurnAsked(); return asked.Compacts }
+func chainNow(p *nodeassistant.Process) *nodeassistant.Recovery { _, _, r := p.TurnAsked(); return r }
 
 // beginsIdleCompaction has p compact as the sweep has it before letting it go.
 func beginsIdleCompaction(t *testing.T, p *nodeassistant.Process) {
@@ -739,7 +741,7 @@ func writeRefusalTranscript(t *testing.T, n *Node, id string, lines ...string) s
 	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[id] = path
+	n.localTranscripts.Paths().SetNow(id, path)
 	return path
 }
 
@@ -823,16 +825,14 @@ const testToneCard = "<tone-card name=\"Short\">\nKey points first, no greetings
 
 func assistantNode(t *testing.T) *Node {
 	t.Helper()
-	return &Node{home: t.TempDir(), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: boundPanes(nil), state: &stateFile{Sessions: map[string]sessionState{}}, logger: log.New(io.Discard, "", 0),
-		metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}} // a model recovery reads the transcript's meta (#10277)
+	return &Node{home: t.TempDir(), panes: boundPanes(nil), state: newRecords(), logger: log.New(io.Discard, "", 0)} // a model recovery reads the transcript's meta (#10277)
 }
 
 // tasksHub stands in for the hub's copy of the session state: what a node writes (state.put) is what the next
 // connection's node loads (state.load).
-func tasksHub(t *testing.T, n *Node, hub map[string]sessionState) {
+func tasksHub(t *testing.T, n *Node, hub map[string]recordtest.Row) {
 	t.Helper()
-	n.state.persist = func(id string, v sessionState) { hub[id] = v }
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { hub[id] = v })
 }
 
 // userSetupNode is a node whose home is home and whose own default Claude profile is ~/.claude.
@@ -852,7 +852,7 @@ func writtenSettings(t *testing.T, n *Node, cwd, settings, profile string) map[s
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := readLauncherSettings(path, cwd, n.home)
+	s, err := launchers.ReadSettings(path, cwd, n.home)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -906,7 +906,7 @@ func scopedTestNode(t *testing.T) *Node {
 	n, home := testNode(t)
 	n.dir = filepath.Join(home, "work-node")
 	n.logger = log.New(io.Discard, "", 0)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	scope := filepath.Join(n.dir, "assistant-m-work")
 	claude, codex := filepath.Join(n.dir, "claude"), filepath.Join(n.dir, "codex")
 	for _, p := range []string{scope, claude, codex} {
@@ -923,9 +923,9 @@ func scopedTestNode(t *testing.T) *Node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	n.cdirs, n.codices = newClaudeDirs(), newCodexRegistry()
+	n.claudeDirs, n.codices = newTestClaudeDirs(n), newCodexRegistry()
 	n.configureCodex(proto.CodexConfig{})
-	n.cdirs.scan = func() map[int]procEnv { t.Fatal("scoped node scanned the user's Claude processes"); return nil }
+	setFatalClaudeScan(n, t)
 	n.codices.scan = func() []codexProcess { t.Fatal("scoped node scanned the user's Codex processes"); return nil }
 	return n
 }
@@ -935,7 +935,7 @@ func scopedTestNode(t *testing.T) *Node {
 // running Claude Code on its own model), bare (one that names no model), cx (Codex) and elsewhere (another Claude
 // profile), no shell launchers, a login shell with no $CLAUDE_CONFIG_DIR and an empty input box on the pane. persisted
 // collects what the record writes through.
-func switchNode(t *testing.T, status string, transcript func(cwd string) []string) (n *Node, f *fakeHerdr, home, cwd string, persisted func() []sessionState) {
+func switchNode(t *testing.T, status string, transcript func(cwd string) []string) (n *Node, f *fakeHerdr, home, cwd string, persisted func() []recordtest.Row) {
 	t.Helper()
 	n, f, home = herdrNode(t)
 	withLoginShellConfigDir(t, "", true)
@@ -945,16 +945,8 @@ func switchNode(t *testing.T, status string, transcript func(cwd string) []strin
 		transcript = finishedTurn
 	}
 	writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), transcript(cwd)...)
-	var mu sync.Mutex
-	var puts []sessionState
-	n.state.persist = func(id string, v sessionState) {
-		if id == sidA {
-			mu.Lock()
-			puts = append(puts, v)
-			mu.Unlock()
-		}
-	}
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
+	persisted = recordtest.Saves(n.state, sidA)
+	recordtest.Put(n.state, sidA, recordtest.Row{Launcher: "claude", Cwd: cwd, StartedAt: time.Now().Add(-2 * time.Hour).UTC()})
 	knownProbes(t, "work", "bare", "elsewhere")
 	n.setManaged([]proto.ManagedLauncher{
 		{Name: "work", BaseURL: "https://gateway.example.com", Model: "glm-5"},
@@ -970,11 +962,7 @@ func switchNode(t *testing.T, status string, transcript func(cwd string) []strin
 	// Persona started it: the refresh gives herdr its resume command in the background, once (backfillResume).
 	waitCalls(t, f, "pane.report_agent_session", 1)
 	f.reset()
-	return n, f, home, cwd, func() []sessionState {
-		mu.Lock()
-		defer mu.Unlock()
-		return append([]sessionState(nil), puts...)
-	}
+	return n, f, home, cwd, persisted
 }
 
 // pick is POST …/modes with params for sidA.

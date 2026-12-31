@@ -304,6 +304,7 @@ see [Extensions](#extensions).
 ### Device control
 
 - [`docs/extensions/computer-use.md`](extensions/computer-use.md) Computer control
+- [`docs/extensions/skydive.md`](extensions/skydive.md) Skydive real-time co-pilot
 - [`docs/extensions/iphone.md`](extensions/iphone.md) iPhone control overview
 - [`docs/extensions/iphone-bridge.md`](extensions/iphone-bridge.md) Node bridge
 - [`docs/extensions/iphone-pairing.md`](extensions/iphone-pairing.md) Pairing and sessions
@@ -462,7 +463,6 @@ Check the corresponding guide and source to see which phases have shipped.
 - [`docs/plans/plan-tmux-support.md`](plans/plan-tmux-support.md) tmux
 - [`docs/plans/plan-persona-screen-delivery.md`](plans/plan-persona-screen-delivery.md) Windows live-screen helper delivery
 - [`docs/plans/plan-persona-screen-delivery-implementation.md`](plans/plan-persona-screen-delivery-implementation.md) Windows helper implementation steps
-- [`docs/plans/plan-refract-settings-pilot.md`](plans/plan-refract-settings-pilot.md) Refract settings pilot
 - [`docs/plans/plan-rust-core.md`](plans/plan-rust-core.md) Shared Rust core
 - [`docs/plans/plan-rust-core-sync.md`](plans/plan-rust-core-sync.md) Sync driver
 - [`docs/plans/plan-rust-core-phase4-storage.md`](plans/plan-rust-core-phase4-storage.md) Local caches
@@ -484,7 +484,7 @@ Check the corresponding guide and source to see which phases have shipped.
   in backticks as its label. Keep each entry on its own line and update incoming links when a file moves.
 - Record pitfalls in the [lessons index](lessons/README.md) by topic. Keep design trade-offs in the module guide.
   Keep [dated evidence](archive/README.md) only for unique measurements, unresolved checks or decisions missing from a guide.
-- Keep verification media outside the checkout and attach it to the PR. Only production media belongs in Git.
+- Keep images and verification media out of `docs/` and attach review screenshots to the PR.
   See [README assets](lessons/readme-assets.md), [the asset generator](../scripts/assets/make_readme_assets.py) and its [tests](../scripts/assets/test_readme_assets.py).
 - Run the [documentation checks](operations/development-workflow.md#build-and-verify), including [index checks](../scripts/test/test_doc_paths.py). For document or asset moves,
   also run `python3 scripts/test/test_readme_languages.py`. Check [tracker numbering](operations/collaboration.md#rules)

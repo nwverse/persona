@@ -72,8 +72,8 @@ func TestInAppBundleDetection(t *testing.T) {
 		{"/Applications/Outer.app/Contents/Applications/Inner.app/Contents/MacOS/persona-node", true},
 	}
 	for _, tc := range cases {
-		if got := InAppBundle(tc.path); got != tc.want {
-			t.Errorf("InAppBundle(%q) = %v, want %v", tc.path, got, tc.want)
+		if got := inAppBundle(tc.path); got != tc.want {
+			t.Errorf("inAppBundle(%q) = %v, want %v", tc.path, got, tc.want)
 		}
 	}
 }

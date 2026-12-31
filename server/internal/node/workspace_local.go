@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
@@ -48,7 +51,9 @@ func (n *Node) WorktreeReclaimRPC(ctx context.Context, p worktreeReclaimParams) 
 }
 
 func (n *Node) localWorkspace() *localws.Service {
-	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, localWorkspaceHost{n})
+	wd, err := n.workRoots.Dir(n.home, n.dir)
+	legTW, legRepos := n.workRoots.LegacyControls(n.home, n.dir)
+	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, localWorkspaceHost{n}).WithWorkDirResolved(wd, err, legTW, legRepos)
 }
 
 type localWorkspaceHost struct{ n *Node }
@@ -57,11 +62,20 @@ func (h localWorkspaceHost) RealPath(path string) (string, error) { return h.n.r
 func (h localWorkspaceHost) VisiblePath(path string) string       { return h.n.visiblePath(path) }
 func (h localWorkspaceHost) OffLimits(path string) error          { return h.n.offLimits(path) }
 func (h localWorkspaceHost) OffLimitsResolved(path string) error  { return h.n.offLimitsResolved(path) }
+func (h localWorkspaceHost) SessionScopeAllows(path string) bool  { return h.n.sessionScopeAllows(path) }
+func (h localWorkspaceHost) GuardAgentDirectory(ctx context.Context, path string) error {
+	return h.n.guardAgentDirectory(ctx, path)
+}
+func (h localWorkspaceHost) HomeSpelling(path string) string { return homeSpelling(path, h.n.home) }
+func (h localWorkspaceHost) ResolvePath(path string) string  { return h.n.resolvePath(path, "") }
+func (h localWorkspaceHost) FolderKey(path string) string {
+	return codexdesktop.FolderKey(nodeassistant.ScopePath(path))
+}
 func (h localWorkspaceHost) GuardRepoPath(root, path string) error {
 	return gitopsDeps{n: h.n}.GuardRepoPath(root, path)
 }
 func (h localWorkspaceHost) GitIdentity(ctx context.Context, path string) (proto.RepositoryIdentity, error) {
-	return h.n.gitIdentity(ctx, path)
+	return gitopsService(h.n).GitIdentity(ctx, path)
 }
 func (h localWorkspaceHost) ProcessBusy(ctx context.Context, path string) (bool, error) {
 	return processCwdsIn(ctx, path)
@@ -74,7 +88,7 @@ func (h localWorkspaceHost) WorkspaceTerminalIn(path string) bool {
 }
 func (h localWorkspaceHost) CheckoutOwner(path string) string { return h.n.checkoutOwner(path) }
 func (h localWorkspaceHost) Refresh(ctx context.Context) error {
-	return h.n.refreshHostInventory(ctx, true)
+	return h.n.RefreshHostInventory(ctx, true)
 }
 func (h localWorkspaceHost) RuntimeSessions() []proto.Session {
 	return h.n.runtimes.appendSessions(nil)
@@ -95,13 +109,20 @@ func (localWorkspaceHost) DesktopLauncher(launcher string) bool {
 	return isDesktopLauncher(launcher) || isCodexAppLauncher(launcher)
 }
 
-func (localWorkspaceHost) StartFailed(err error) bool { return startFailedForSure(err) }
+func (localWorkspaceHost) StartFailed(err error) bool { return sessionexec.StartFailedForSure(err) }
 func (h localWorkspaceHost) LaunchStopped(ctx context.Context, root, id string, confirmed, releasingTask bool) bool {
 	return h.n.workspaceLaunchStopped(ctx, root, id, confirmed, releasingTask)
 }
 
 func (h localWorkspaceHost) GitCall(ctx context.Context, verb string, params json.RawMessage) (any, error) {
-	return h.n.handleMethod(ctx, "git."+verb, params)
+	method := "git." + verb
+	// The git.backend.<verb> call has already passed handleMethod's shared admission, and BackendGit holds the
+	// workspace lock. Look the registered git.<verb> handler up directly instead of re-entering dispatch.
+	fn, ok := h.n.methods().request(method)
+	if !ok {
+		return nil, fmt.Errorf("unknown method %s", method)
+	}
+	return fn(ctx, params)
 }
 
 // Keep the complete session.start reply for the caller. Receipt checks need only the session.
@@ -137,24 +158,18 @@ func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host
 func (localWorkspaceHost) Unsupported(h host.Host) error { return unsupported(h) }
 func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
 
-func within(path, dir string) bool { return localws.Within(path, dir) }
-
 // Restore directory reporting from the node's existing index, independently
 // of the hub version. The index is only needed here, away from inventory polling.
-func (n *Node) restoreBackendOrcaStarts(sessions map[string]sessionState) {
-	for id, state := range sessions {
-		if host.ParsePane(state.Pane).Kind != host.Orca {
-			continue
-		}
-		index, err := n.localWorkspace().BackendSessionIndex(id)
-		if err != nil {
-			continue
-		}
-		if info, err := os.Lstat(index); err == nil && info.Mode().IsRegular() {
-			state.OrcaBackendWorkspace = true
-			sessions[id] = state
-		}
+func (n *Node) backendOrcaStart(id, pane string) bool {
+	if host.ParsePane(pane).Kind != host.Orca {
+		return false
 	}
+	index, err := n.localWorkspace().BackendSessionIndex(id)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(index)
+	return err == nil && info.Mode().IsRegular()
 }
 
 type launchInventory struct {
@@ -168,7 +183,7 @@ func (n *Node) workspaceLaunchStopped(ctx context.Context, root, id string, conf
 	if !known && !runtimeSessionID(id) {
 		return e.terminalLaunchStopped(ctx, id, confirmedStarted, releasingTask)
 	}
-	if err := n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
 		return false
 	}
 	if _, live := n.agent(id); live || n.runtimeSessionLocallyHeld(id) {
@@ -226,7 +241,7 @@ func (e launchInventory) unregisteredRuntimeLaunchStopped(ctx context.Context, i
 }
 
 func (n *Node) refreshStrictOrNoHost(ctx context.Context) error {
-	if err := n.refreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
+	if err := n.RefreshHostInventory(ctx, true); err != nil && !errors.Is(err, errNoHost) {
 		return err
 	}
 	return nil
@@ -236,8 +251,8 @@ func (n *Node) launchStateStamp(id string) localws.LaunchStateStamp {
 	if n.state == nil {
 		return localws.LaunchStateStamp{}
 	}
-	st, ok := n.state.get(id)
-	return localws.NewLaunchStateStamp(ok, st.Cwd, st.StartedAt, st.StopCause, st.StopCauseAt)
+	st, ok := n.state.Get(id)
+	return localws.NewLaunchStateStamp(ok, st.Cwd(), st.StartedAt(), st.StopCause(), st.StopCauseAt())
 }
 
 func (n *Node) codexRolloutFresh(path string) bool {
@@ -252,14 +267,14 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 	n := e.n
 	return localws.EvaluateTerminalLaunchStopped(ctx, localws.NewTerminalStopProbe(
 		e.root, id, confirmedStarted, releasingTask, stoppedReason, n.refreshStrictOrNoHost,
-		func() bool { return n.restarting(id) }, func() localws.LaunchStateStamp { return n.launchStateStamp(id) },
+		func() bool { return n.switching().UnderWay(id) }, func() localws.LaunchStateStamp { return n.launchStateStamp(id) },
 		func(at int64) bool { return n.startingSessionHoldAfter(id, at) }, func(at int64) bool { return n.withinStartWindowAfter(id, at) },
 		func() bool { return n.codexLoaded(id) }, func() bool { return n.codexAppServerActive(id) },
 		func(ctx context.Context, at int64) bool { return n.codexStopProof(ctx, id, true, at, false) },
 		func(ctx context.Context) []proto.Session { return n.sessionList(ctx, false) },
 		func(ctx context.Context, inWin bool) bool { return n.codexStopProof(ctx, id, false, 0, inWin) },
 		func() bool {
-			return confirmedStarted && n.recordsLoaded() && !n.startingSession(id) && n.runtimes.transcriptOf(id) == "" && !n.desktopSession(id)
+			return confirmedStarted && n.recordsLoaded() && !n.StartingSession(id) && n.runtimes.TranscriptOf(id) == "" && !n.desktopSession(id)
 		},
 		func() (string, error) {
 			f, err := n.file(id)
@@ -329,8 +344,8 @@ func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, s
 		if !idleDaemon {
 			return n.stopBaseClear(ctx, id, inWindow)
 		}
-		return !n.restarting(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
-			!n.resumePending(id) && !n.uncertainResumes.settling(id, time.Now()) && !n.codexAppServerActive(id)
+		return !n.switching().UnderWay(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
+			!n.resumePending(id) && !n.uncertainResumes.Settling(id, time.Now()) && !n.codexAppServerActive(id)
 	}
 	observe := func(ctx context.Context, fn func(context.Context) bool) bool {
 		return n.execution().ObserveIdle(ctx, id, fn)

@@ -5,7 +5,33 @@ import json
 from pathlib import Path
 import sys
 
-LANES = ("lint-build-test-0", "test-1")
+LANES = (
+    "lint-core-module",
+    "lint-feature-chat",
+    "lint-feature-settings",
+    "lint-feature-other",
+    "lint-app",
+    "lint-platform",
+    "lint-spacepro",
+    "build-apk",
+    "build-guards",
+    "test-feature-chat-shots",
+    "test-feature-chat-core",
+    "test-feature-settings",
+    "test-feature-assistant",
+    "test-feature-agents",
+    "test-feature-other",
+    "test-core-hub",
+    "test-core-other",
+    "test-modules",
+    "test-app-debug",
+    "test-app-release",
+    "test-platform-spacepro",
+    "core-alone-test",
+    "core-alone-lint",
+    "hub-edition-core-only",
+    "hub-edition-full",
+)
 SCHEMA = 1
 
 

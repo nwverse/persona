@@ -11,6 +11,8 @@ import (
 	"time"
 
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,13 +49,13 @@ func TestClaudeDesktopExplicitEnvironmentRefusesBeforeCreationOrResume(t *testin
 	fakeClaudeOnPath(t)
 	shellLaunchers(t)
 	id, current := newUUID(), t.TempDir()
-	n.state.put(id, sessionState{Launcher: claudeDesktopLauncher, Cwd: current})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: claudeDesktopLauncher, Cwd: current})
 	for _, projectID := range []string{
 		"claude-environment:profile:aaaaaaaa-0000-4000-8000-000000000001",
 		"claude-environment:other-profile:aaaaaaaa-0000-4000-8000-000000000001",
 		"codex-project:profile:project-id",
 		"unknown-project",
-		"claude-project:" + folderKey(t.TempDir()),
+		"claude-project:" + codexdesktop.FolderKey(t.TempDir()),
 	} {
 		for _, resume := range []string{"", id} {
 			dir := filepath.Join(t.TempDir(), "must-not-be-created")
@@ -82,7 +84,7 @@ func TestClaudeDesktopLegacyDirectoryProjectMatchesActualSessionDirectory(t *tes
 	shellLaunchers(t)
 	root := t.TempDir()
 	dir := filepath.Join(root, "child")
-	projectID := "claude-project:" + folderKey(root)
+	projectID := "claude-project:" + codexdesktop.FolderKey(root)
 	s, err := startDesktop(t, n, map[string]any{"cwd": dir, "launcher": claudeDesktopLauncher, "desktop_project_id": projectID})
 	if err != nil || s.Cwd != dir || len(app.seeded()) != 1 {
 		t.Fatalf("matching legacy directory project: %+v, %v", s, err)
@@ -135,14 +137,14 @@ func TestDesktopFirstMessageFailurePreservesCreatedSession(t *testing.T) {
 		t.Fatalf("created %d sessions", len(seeds))
 	}
 	checkDesktopCreationError(t, err, seeds[0].id)
-	if state, ok := n.state.get(seeds[0].id); !ok || state.Launcher != claudeDesktopLauncher {
+	if state, ok := recordtest.Get(n.state, seeds[0].id); !ok || state.Launcher != claudeDesktopLauncher {
 		t.Fatal("native ownership was not retained for retry")
 	}
 }
 
 func TestCodexAppFirstMessageFailurePreservesCreatedSession(t *testing.T) {
 	n, _, seed, _ := codexAppNode(t)
-	openCodexThread = func(string) error { return errors.New("desktop window unavailable") }
+	codexdesktop.OpenCodexThread = func(string) error { return errors.New("desktop window unavailable") }
 	_, err := startCodexApp(t, n, map[string]any{"cwd": t.TempDir(), "launcher": codexAppLauncher, "prompt": "hello"})
 	seeds := seed.seeded()
 	if len(seeds) != 1 {

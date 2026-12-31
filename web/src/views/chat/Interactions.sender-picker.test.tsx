@@ -4,8 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { setConfirmationEnabled } from "../../lib/approval-confirmation";
+import { resetCardDraftsForTests } from "../../lib/card-drafts";
 import { cardTapKey } from "../../lib/card-tap-key";
 import { loadPages } from "../../lib/lazy-page";
+import { sha256HexSync } from "../../lib/sha256";
 import { getState } from "../../lib/store";
 import type { Interaction, SenderOption, Session } from "../../lib/types";
 import { useApprovalReview } from "./ApprovalReview";
@@ -77,6 +79,7 @@ let root: Root;
 beforeEach(() => {
   calls.length = 0;
   apiState.gate = null;
+  resetCardDraftsForTests();
   setConfirmationEnabled(true);
   Object.assign(getState(), {
     sessions: { m: [{ machine_id: "m", session_id: "s" } as Session] },
@@ -90,6 +93,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  resetCardDraftsForTests();
   setConfirmationEnabled(true);
   host.remove();
 });
@@ -329,7 +333,10 @@ describe("PermissionCard in-card sender picker", () => {
     expect(calls).toEqual([
       {
         path: "/interactions/p_send/resolve",
-        body: { allow: true, edited_text: "Updated outbound copy", selected_sender: "ext_personal:user" },
+        body: {
+          allow: true, edited_text: "Updated outbound copy", approved_text_sha256: sha256HexSync("Updated outbound copy"),
+          selected_sender: "ext_personal:user",
+        },
       },
     ]);
 
@@ -349,8 +356,8 @@ describe("PermissionCard in-card sender picker", () => {
     act(() => button(t("chat-interactions.deny_note"))!.click());
     await flush();
 
-    setValue(host.querySelector("textarea")!, "Edited body");
-    setValue(host.querySelector<HTMLInputElement>("input")!, "Wrong channel");
+    setValue(host.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${t("chat-interactions.edit_text_label")}"]`)!, "Edited body");
+    setValue(host.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${t("chat-interactions.deny_note_label")}"]`)!, "Wrong channel");
     await flush();
 
     expect(button(t("chat-interactions.allow"))!.disabled).toBe(true);
@@ -377,7 +384,10 @@ describe("PermissionCard in-card sender picker", () => {
     expect(calls).toEqual([
       {
         path: "/interactions/p_send/resolve",
-        body: { allow: true, edited_text: "Edited body", selected_sender: "ext_personal:user" },
+        body: {
+          allow: true, edited_text: "Edited body", approved_text_sha256: sha256HexSync("Edited body"),
+          selected_sender: "ext_personal:user",
+        },
       },
     ]);
   });
@@ -590,7 +600,11 @@ describe("PermissionCard in-card sender picker", () => {
     expect(calls).toEqual([
       {
         path: `/interactions/${ix.id}/resolve`,
-        body: { allow: true, edited_text: "请@Alice Chen今天确认一下", selected_sender: "larkcli:user" },
+        body: {
+          allow: true, edited_text: "\u8bf7@Alice Chen\u4eca\u5929\u786e\u8ba4\u4e00\u4e0b",
+          approved_text_sha256: sha256HexSync("\u8bf7@Alice Chen\u4eca\u5929\u786e\u8ba4\u4e00\u4e0b"),
+          selected_sender: "larkcli:user",
+        },
       },
     ]);
   });

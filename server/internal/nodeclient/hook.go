@@ -144,7 +144,7 @@ func RunHook(ctx context.Context, args []string, stdin io.Reader, stdout io.Writ
 }
 
 // GateWordsFlag marks the Bash hook of the Agents Persona starts on a Mac (node/generated.go): only a Bash command
-// that mentions one of its words (comma-separated) goes to the node's gates (node/cua_gate.go, node/op_gate.go); any
+// that mentions one of its words (comma-separated) goes to the node's gates (node/cua_gate.go, node/secgate/secrets/op_gate.go); any
 // other returns at once, so the Agent's Bash never waits on the node, not even while it restarts. The words are
 // matched as whole words, so "open" and "grep op" do not count as an `op` call.
 const GateWordsFlag = "--gate-words"
@@ -535,4 +535,10 @@ func ReadClaudeSessionID(path string) string {
 		return ""
 	}
 	return f.SessionID
+}
+
+// IsGlobalHookCommand reports whether cmd is one of Persona's report-only global hook entries.
+func IsGlobalHookCommand(cmd string) bool {
+	f := strings.Fields(cmd)
+	return len(f) >= 3 && f[len(f)-2] == "hook" && f[len(f)-1] == GlobalHookFlag
 }

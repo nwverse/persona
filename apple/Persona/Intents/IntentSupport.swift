@@ -120,6 +120,7 @@ nonisolated enum IntentFailure: LocalizedError {
     static func sentence(for error: Error, host: String? = nil) -> String {
         if let failure = error as? IntentFailure { return failure.sentence }
         if let senderMessage = OutboundSenderError.localizedMessage(for: error) { return senderMessage }
+        if BotBlocked.refused(error) { return BotBlocked.words } // a 403 that is no matter of the pairing's
         if let api = error as? APIError {
             switch api.status {
             case 401, 403: return String(localized: "The pairing has expired. Open Persona to pair again.")

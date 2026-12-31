@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"maps"
 	"net/http"
 	"slices"
@@ -371,22 +373,20 @@ func (s *Service) deleteConversationWithOptions(ctx context.Context, machine, id
 			c = row
 		}
 	}
-	waiting, readable := s.relayWaitingFor(id)
+	waiting, readable := s.relays.WaitingFor(id)
 	if !readable {
 		return false, i18n.Err("assistant-conversation_delete.queue_unavailable")
 	}
-	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || backgroundRunning(c) ||
-		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || len(c.Queued) > 0 || waiting {
+	if c.Starting || c.Status == proto.StatusWorking || c.Status == proto.StatusBlocked || c.PendingInteractions > 0 || todoruntime.BackgroundRunning(c) ||
+		(c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) || proto.HasQueuedInput(c) || waiting {
 		return false, &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
 	}
 	visitOpenTodos := func(yield func(origin, supervisor string) bool) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		for _, task := range s.todos.todos {
-			if task.DoneAt == nil && !task.Cancelled() && !yield(task.Origin, supervisorOf(*task)) {
+		for _, p := range s.todos.parties() {
+			if p.open && !p.cancelled && !yield(p.origin, p.supervisor) {
 				return
 			}
 		}
@@ -640,7 +640,7 @@ func (s *Service) writeConversationJSON(ctx context.Context, w http.ResponseWrit
 }
 
 func conversationWrite(method string) bool {
-	if a2aDeliveryMethod(method) {
+	if a2ahop.DeliveryMethod(method) {
 		return true
 	}
 	switch method {

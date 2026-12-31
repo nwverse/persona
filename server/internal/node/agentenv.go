@@ -10,6 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
+// envValue is k's value in env as a process sees it: syscall.Exec passes env as it is, and getenv takes the first.
+func envValue(env []string, k string) string {
+	for _, kv := range env {
+		if strings.HasPrefix(kv, k+"=") {
+			return kv[len(k)+1:]
+		}
+	}
+	return ""
+}
+
 // An Agent the node starts runs in a pane, with its engine's environment and not the node's: herdr's server keeps the
 // node's PERSONA_HOME only when the node started it (herdrServerKeep), and Orca's app runs with whatever environment
 // it was started from. So what the node types into a pane says itself which data directory, and so which node, the
@@ -19,7 +29,7 @@ import (
 // neither.
 
 // assistantOnlyEnv is what an Agent never takes over from its pane: what the node gives the assistant's processes alone
-// (assistant_start.go, assistant_codex_spawn.go, assistant_mcp.go, assistant_guest.go, larkgate_env.go), and what a
+// (assistant_start.go, assistant_codex_spawn.go, assistant_mcp.go, assistant/guest, larkgate_env.go), and what a
 // running Claude Code sets for every program it runs, marking it as that Claude's. The older spelling of each Persona
 // variable goes too (assistantOnlyEnvNames). An Agent that wants CLAUDE_CODE_AUTO_COMPACT_WINDOW or ENABLE_TOOL_SEARCH
 // gets them from its launcher or Claude Code's settings, not from the pane.

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"net/http"
 	"slices"
 	"sort"
@@ -15,7 +16,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -380,18 +384,6 @@ func (d *fleetDevs) SetAttention(a link.Attention) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.attention = append(d.attention, a)
-}
-
-// confirmCards: the Persona Link desktop's app confirms it handed these cards' notifications to Notification Center.
-func confirmCards(d *fleetDevs, cards ...string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.confirmed == nil {
-		d.confirmed = map[string]bool{}
-	}
-	for _, c := range cards {
-		d.confirmed[c] = true
-	}
 }
 
 // LinkRang is the devices' (internal/devices LinkRang): true once the desktop's app confirmed card, false at once
@@ -1379,8 +1371,8 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 	settleService(t, s)
 	// lead1 is at work: the moved task's report waits in its queue.
 	e.conversations(proto.StatusWorking)
-	s.signal(superviseSignal{Todo: e.transferred.ID, Kind: sigReport, Report: upReportQuestion, Key: "unpin-report", Detail: unpinReport})
-	waitFor(t, "lead1's queued report", func() bool { return s.queuedFor("lead1") == 1 })
+	s.signal(supervisequeue.Signal{Todo: e.transferred.ID, Kind: supervisequeue.SigReport, Report: supervisequeue.UpReportQuestion, Key: "unpin-report", Detail: unpinReport})
+	waitFor(t, "lead1's queued report", func() bool { return s.relays.QueueCount("lead1") == 1 })
 	settleService(t, s)
 
 	e.failed, e.cancelled, e.worker = todoNow(s, failed.ID), todoNow(s, e.cancelled.ID), todoNow(s, worker.ID)
@@ -1390,7 +1382,7 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 			t.Fatalf("%q is not lead1's to begin with: %+v", task.Title, task.Supervision)
 		}
 	}
-	if !e.failed.failedStart() || !e.cancelled.closedForGood() {
+	if !e.failed.FailedStart() || !e.cancelled.ClosedForGood() {
 		t.Fatal("the failed start and the cancelled task are not what they should be")
 	}
 	e.leadNotices = len(f.noticesTo("lead1"))
@@ -1414,8 +1406,8 @@ func (e *unpinEnv) handedBack(s *Service) {
 		if v == nil || v.Supervisor != "conv1" || v.SupervisorSource != "explicit" {
 			e.t.Errorf("%q was not handed to main: %+v", task.Title, v)
 		}
-		for _, kind := range []string{sigReport, sigIdle, sigReview, sigFailed, sigStarted, sigAllStopped} {
-			if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: task.ID, Kind: kind}); got != "conv1" {
+		for _, kind := range []string{supervisequeue.SigReport, supervisequeue.SigIdle, supervisequeue.SigReview, supervisequeue.SigFailed, supervisequeue.SigStarted, supervisequeue.SigAllStopped} {
+			if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: task.ID, Kind: kind}); got != "conv1" {
 				e.t.Errorf("%q's %s goes to %s", task.Title, kind, got)
 			}
 		}
@@ -1426,10 +1418,10 @@ func (e *unpinEnv) handedBack(s *Service) {
 			e.t.Errorf("%q changed supervisor: %+v, was %+v", task.Title, got, want)
 		}
 	}
-	if got := s.digestTo(e.t.Context(), cfg, superviseSignal{Todo: e.other.ID, Kind: sigIdle}); got != "lead2" {
+	if got := s.digestTo(e.t.Context(), cfg, supervisequeue.Signal{Todo: e.other.ID, Kind: supervisequeue.SigIdle}); got != "lead2" {
 		e.t.Errorf("the other lead's task goes to %s", got)
 	}
-	if s.queuedFor("lead1") != 0 {
+	if s.relays.QueueCount("lead1") != 0 {
 		e.t.Error("lead1's queue kept the moved task's report")
 	}
 }
@@ -1569,4 +1561,17 @@ func newSupervisedEnvWith(t *testing.T, background bool, agentDirs *memAgentDirs
 		}
 	})
 	return e
+}
+
+func switchComponent(ft *fleetTest) *agentswitch.Component {
+	return agentswitch.New(agentSwitchHost{ft.s}, &ft.s.switchQ)
+}
+
+func listRows(s *Service, machine string, rows []proto.Session) {
+	s.setSessionsFromNode(machine, rows, logicalhistory.FullProjection())
+}
+
+// keepRows runs the card idle recheck and swaps the session list snapshot under the card lock.
+func keepRows(s *Service, machine string, rows []proto.Session) {
+	s.fleet.cards.RecheckIdle(fleetinventory.Observe(machine, rows, time.Time{}, nil, fleetinventory.Previous{}, false), &s.fleet.list)
 }

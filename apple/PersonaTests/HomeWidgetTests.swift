@@ -101,6 +101,18 @@ struct HomeWidgetTests {
         #expect(HomeAttention.build(HomeSnapshot(agents: full), now: now).l1.map(\.id) == ["agent/m/new-done", "agent/m/old-done"])
     }
 
+    /// A row that waits on a bot's card is called what the card may say, and never by its session's title (#50596).
+    @Test func aBotsCardIsNotCalledByItsSessionsTitle() throws {
+        func title(_ card: String, bot: String = #","bot":{"id":"b-1","name":"Helper"}"#) throws -> String? {
+            let row = try JSON.decoder.decode(Session.self, from: Data((#"{"machine_id":"m","session_id":"s","title":"Blank sign-in page","cwd":"/tmp/p","status":"idle","state":"needs_you""# + bot + "}").utf8))
+            let ix = try JSON.decoder.decode(Interaction.self, from: Data((#"{"id":"i","machine_id":"m","session_id":"s","session_title":"\#(card)","kind":"question","questions":[]"# + bot + "}").utf8))
+            return HomeAgents.build(needsYou: AgentsNeedsYou.rows(cards: [ix], waiting: [row]), sessions: [row], place: { _ in .agents },
+                                    session: { _ in row }, machineName: { _ in nil }, isTask: { _ in false }).rows.first?.title
+        }
+        #expect(try title("") == "另一个聊天" && title("Claude Code") == "另一个聊天" && title("Paint") == "Paint")
+        #expect(try title("", bot: "") == "Blank sign-in page", "any other session as before")
+    }
+
     @Test func summaryOnlyAgentWidgetOpensTheAgentsList() {
         let agents = HomeSnapshot.Agents(rows: [.init(id: "m/session", title: "Review", state: .needsYou)])
         let context = HomeContext(snapshot: HomeSnapshot(paired: true, agents: agents), date: .now)

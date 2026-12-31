@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -17,6 +18,8 @@ type ReceiveBook interface {
 	// AnswerAsk takes the message as the answer to what waits in the channel (AnswerAsk).
 	AnswerAsk(ctx context.Context, binding Binding, m channel.Message, text, action string, reply func(string)) (bool, error)
 	CommandPort
+	// SetProgressNotes stages the owner's preference with this delivery.
+	SetProgressNotes(on bool)
 	// PluginView loads the channel plugin view once for this message (the root caches the error alongside).
 	PluginView(ctx context.Context, id string) (channel.View, bool, error)
 }
@@ -85,12 +88,49 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 		run, err := hooks.forward(m, plugin())
 		return run, false, err
 	}
+	group := (m.ChatKind == channel.ChatKindGroup || m.ChatKind == channel.ChatKindTopic) && botport.ChannelHold(id, 0) != nil
 	text := strings.TrimSpace(m.Text)
+	if group {
+		if !binding.IsThread() || m.TargetOverride != nil {
+			return nil, false, ErrAdmissionChanged
+		}
+		if strings.HasPrefix(text, "/") {
+			switch strings.ToLower(strings.Fields(text)[0]) {
+			case "/new", "/stop", "/status", "/help":
+			default:
+				hooks.commandReply(i18n.T(b.BotLang(ctx), "http-status.unavailable"))
+				return nil, true, nil
+			}
+		}
+	}
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {
 		cmd := &pluginMessage{p: b, binding: binding, message: m, hooks: hooks, plugin: func() (channel.View, error) { return plugin(), pluginErr }}
+		if name, arg, _ := botcard.ParseCommand(text); name == "/progress" {
+			v := plugin()
+			if pluginErr != nil {
+				return nil, false, NewRetry(pluginErr)
+			}
+			l := b.BotLang(ctx)
+			switch {
+			case !hooks.inDelivery || !cmd.privateBoard(v) || v.Capabilities.Progress:
+				hooks.commandReply(i18n.T(l, "http-status.unavailable"))
+			case arg == "on":
+				b.SetProgressNotes(true)
+				hooks.commandReply(i18n.T(l, "assistant-channels_plugin.progress_on"))
+			case arg == "off":
+				b.SetProgressNotes(false)
+				hooks.commandReply(i18n.T(l, "assistant-channels_plugin.progress_off"))
+			default:
+				hooks.commandReply(i18n.T(l, "assistant-channels_plugin.progress_usage"))
+			}
+			return nil, true, nil
+		}
 		cmdHandled, rest, cmdErr := botcard.RunCommand(ctx, b.BotLang(ctx), pluginCommands, data, cmd, m.ID, text)
 		binding = cmd.binding
 		if cmdHandled {
+			if pluginErr != nil && cmdErr == nil {
+				return nil, false, NewRetry(pluginErr)
+			}
 			var retry *Retry
 			if errors.As(cmdErr, &retry) {
 				return nil, false, cmdErr
@@ -106,12 +146,14 @@ func Receive(ctx context.Context, b ReceiveBook, data botcard.CommandData, bindi
 	if !b.ThreadBindingCurrent(binding) {
 		return nil, false, ErrAdmissionChanged
 	}
-	answered, aerr := b.AnswerAsk(ctx, binding, m, text, action, hooks.reply)
-	if aerr != nil {
-		return nil, false, aerr
-	}
-	if answered {
-		return nil, true, nil
+	if !group {
+		answered, aerr := b.AnswerAsk(ctx, binding, m, text, action, hooks.reply)
+		if aerr != nil {
+			return nil, false, aerr
+		}
+		if answered {
+			return nil, true, nil
+		}
 	}
 	v := plugin()
 	if pluginErr != nil {

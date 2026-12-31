@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models/probeutil"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -51,6 +52,10 @@ type ProbeInput struct {
 	Preset string `json:"preset"`
 	// ViaMachine: the computer the requests go through (models_via.go); nil keeps the stored one, "" this manager.
 	ViaMachine *string `json:"via_machine"`
+	// Proxy and NoProxy override the stored routing for an unsaved draft; nil keeps the saved value, while an explicit
+	// empty string clears it for this probe. They are never echoed in a probe result.
+	Proxy   *string `json:"proxy"`
+	NoProxy *string `json:"no_proxy"`
 	// Agent: the agent the provider runs as the form has it (claude, codex, …; "" for a direct API connection), so
 	// discovery asks a gateway's capability report about the protocol it goes on (capabilityProtocol); nil (an app
 	// that doesn't send it) keeps a stored provider's own.
@@ -123,6 +128,10 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		if in.ViaMachine != nil {
 			via = *in.ViaMachine // the form's destination wins, including an explicit empty manager-only probe
 		}
+		base, err := c.directBase(ctx, l, via)
+		if err != nil {
+			return t, err
+		}
 		key, sealed, via, err := c.openRoutedManagedKey(ctx, l, via)
 		if err != nil {
 			if _, ref := c.KeyReference(sealed); ref {
@@ -144,6 +153,7 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 			(in.Agent == nil || strings.TrimSpace(*in.Agent) == l.Agent)
 		t = probeTarget{base: l.BaseURL, storedBase: l.BaseURL, Key: key, Headers: headers, model: l.Model, effort: l.Effort, proxy: l.Proxy, noProxy: l.NoProxy, Api: l.API, Kind: l.Kind, Via: via,
 			models: l.Models, storedRefresh: storedRefresh, Agent: l.AgentType()}
+		t.base = base
 		if l.Kind == "api" && l.API == "chat" {
 			t.chatAlias = &l
 		}
@@ -161,10 +171,11 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	}
 	if b := strings.TrimSpace(in.BaseURL); b != "" {
 		// The stored key and headers only go to the stored gateway: another address gets just what the request brings.
-		if stored != nil && !sameProbeGateway(*stored, b, in.API, in.Agent) {
+		// An editor echoing the stored address still uses the selected machine's route.
+		if stored == nil || !sameProbeGateway(*stored, b, in.API, in.Agent) {
 			t.Key, t.Headers = "", ""
+			t.base = b
 		}
-		t.base = b
 	}
 	if k := strings.TrimSpace(in.APIKey); k != "" {
 		t.Key = k
@@ -174,6 +185,12 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	}
 	if in.ViaMachine != nil {
 		t.Via = strings.TrimSpace(*in.ViaMachine)
+	}
+	if in.Proxy != nil {
+		t.proxy = strings.TrimSpace(*in.Proxy)
+	}
+	if in.NoProxy != nil {
+		t.noProxy = strings.TrimSpace(*in.NoProxy)
 	}
 	if m := strings.TrimSpace(in.Model); m != "" {
 		t.model = m
@@ -222,6 +239,9 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 	if err := checkAPITransport(t.Kind, t.Api, t.proxy, t.noProxy, strings.TrimSpace(t.Headers) != ""); err != nil {
 		return t, err
 	}
+	if err := checkViaProxy(t.Via, t.proxy, t.noProxy); err != nil {
+		return t, err
+	}
 	// Responses and Chat Completions calls send Bearer alone (ai.respond, ai.chatCompletions), whatever auth says. A
 	// client naming no method, no stored provider and no preset gets both headers, as before auth was read.
 	t.auth = auth
@@ -248,6 +268,12 @@ func (c *Component) ProbeTarget(ctx context.Context, in ProbeInput) (probeTarget
 		t.base = proto.APIBaseURL(t.base, t.Api)
 	} else {
 		t.base = strings.TrimRight(strings.TrimSpace(t.base), "/")
+	}
+	if stored != nil && strings.TrimSpace(in.BaseURL) != "" {
+		t.noProxy = followGatewayHostChange(t.noProxy, t.base, t.storedBase, true)
+	}
+	if err := checkGatewayKey(t.base, t.Key); err != nil {
+		return probeTarget{}, err
 	}
 	t.sessionID = modelhttp.OpenCodeSessionID("")
 	if t.Via != "" {
@@ -343,6 +369,9 @@ func (t probeTarget) sendsAnthropicVersion(method string) bool {
 // do sends one request with the custom headers first, then the Anthropic version (for Messages requests) and the
 // credential header(s) t.auth names (send resolves auto before calling it).
 func (t probeTarget) do(ctx context.Context, method, endpoint string, body []byte) (*http.Response, error) {
+	if err := checkGatewayKey(endpoint, t.Key); err != nil {
+		return nil, err
+	}
 	var reader io.Reader
 	if body != nil {
 		reader = bytes.NewReader(body)
@@ -401,6 +430,7 @@ func parseHeaders(raw string) [][2]string {
 // redact takes the key and every header value out of a message about the gateway.
 func (t probeTarget) redact(s string) string {
 	secrets := []string{t.Key}
+	secrets = append(secrets, netproxy.ProxySecrets(t.proxy)...)
 	for _, hd := range parseHeaders(t.Headers) {
 		secrets = append(secrets, hd[1])
 	}
@@ -436,6 +466,9 @@ func (t probeTarget) failure(ctx context.Context, res *http.Response, err error)
 		return textfmt.Clip(textfmt.OneLine(t.redact(pt(l, "unreachable", i18n.Args{"error": err.Error()}))), 300), ""
 	}
 	raw, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
+	// Redact before gatewayMessage clips the body: truncating a credential can leave a plaintext prefix that an
+	// exact full-secret replacement would no longer recognize.
+	raw = []byte(t.redact(string(raw)))
 	if res.StatusCode == http.StatusForbidden && regionBlocked(raw, t.atAnthropic()) {
 		// The gateway's own words ("Request not allowed") only mislead here, so they are left out.
 		return pt(l, "region_blocked", i18n.Args{"vendors": regionOpenVendors(l)}), ProbeCodeRegionBlocked

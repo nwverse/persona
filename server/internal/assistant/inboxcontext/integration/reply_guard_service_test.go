@@ -255,6 +255,37 @@ func TestReplyGuardRefusesMovedTarget(t *testing.T) {
 	})
 }
 
+func TestSuggestionStaleTargetAckHTTP(t *testing.T) {
+	f := newGuardFixture(t, w.InboxConfig{}, func(it *record.InboxItem) { it.Last = "m2" })
+	// Unacknowledged confirm stays fail-closed and exposes target_token (never source_of).
+	code, out := f.post("/suggestion", `{"version":1,"action":"confirm"}`, guardOwner)
+	if code != http.StatusConflict || out["code"] != "reply_target_changed" || out["delivered"] != "none" || f.hub.sent() != 0 {
+		t.Fatalf("unacknowledged stale confirm = %d %v sent=%d", code, out, f.hub.sent())
+	}
+	itemMap := out["item"].(map[string]any)
+	sugMap := itemMap["suggestion"].(map[string]any)
+	token, _ := sugMap["target_token"].(string)
+	if sugMap["target_stale"] != true || token == "" {
+		t.Fatalf("stale suggestion missing target_stale/target_token: %v", sugMap)
+	}
+	if _, leaked := sugMap["source_of"]; leaked {
+		t.Fatalf("public suggestion leaked source_of: %v", sugMap)
+	}
+	// Answer-only device (watch) cannot acknowledge target drift.
+	watchHeaders := map[string]string{"X-Persona-Role": "answer_only"}
+	if code, out := f.post("/suggestion", `{"version":1,"action":"confirm","acknowledge_target":"`+token+`"}`, watchHeaders); code != http.StatusForbidden || f.hub.sent() != 0 {
+		t.Fatalf("watch ack = %d %v sent=%d, want 403", code, out, f.hub.sent())
+	}
+	// Wrong or stale token still fails closed.
+	if code, out := f.post("/suggestion", `{"version":1,"action":"confirm","acknowledge_target":"stale-token"}`, guardOwner); code != http.StatusConflict || out["code"] != "reply_target_changed" || f.hub.sent() != 0 {
+		t.Fatalf("wrong token ack = %d %v sent=%d, want 409 reply_target_changed", code, out, f.hub.sent())
+	}
+	// Exact current token confirms and sends once.
+	if code, out := f.post("/suggestion", `{"version":1,"action":"confirm","text":"Reviewed, sending anyway.","acknowledge_target":"`+token+`"}`, guardOwner); code != http.StatusOK || f.hub.sent() != 1 {
+		t.Fatalf("matching token ack = %d %v sent=%d, want 200 and 1 send", code, out, f.hub.sent())
+	}
+}
+
 func TestReplyGuardVisibility(t *testing.T) {
 	hidden := &w.InboxVisibilityConfig{Sources: []string{"example"}, DirectChats: true}
 	f := newGuardFixture(t, w.InboxConfig{Visibility: hidden}, nil)
@@ -268,7 +299,9 @@ func TestReplyGuardVisibility(t *testing.T) {
 func waitForSendLock(t *testing.T) {
 	t.Helper()
 	buf := make([]byte, 1<<20)
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); <-tick.C {
 		for _, g := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
 			if strings.Contains(g, "inboxsend.(*Lease).Acquire") && strings.Contains(g, "sync.(*Mutex).Lock") {
 				return

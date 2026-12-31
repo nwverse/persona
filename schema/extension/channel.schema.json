@@ -87,26 +87,36 @@
         "channel": {"type": "string", "maxLength": 64}
       }
     },
+    "ChannelTargetOverrideKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["main", "new", "conversation"],
+      "description": "How a per-message channel target override routes the message."
+    },
+    "ChannelSessionID": {"type": "string", "x-id": "ChannelSessionID", "maxLength": 128, "description": "Opaque target session identifier for a channel target override."},
     "ChannelTargetOverride": {
       "type": "object",
       "description": "Optional per-message destination override for a channel message.",
       "properties": {
-        "kind": {"type": "string", "enum": ["main", "new", "conversation"]},
+        "kind": {"$ref": "#/$defs/ChannelTargetOverrideKind"},
         "machine_id": {"type": "string", "x-id": "ChannelMachineID"},
-        "session_id": {"type": "string", "maxLength": 128},
+        "session_id": {"type": "string", "x-id": "ChannelSessionID", "maxLength": 128},
         "title": {"type": "string"}
       },
       "required": ["kind"]
     },
+    "ChannelGuestSenderID": {"type": "string", "x-id": "ChannelGuestSenderID", "description": "Opaque sender identifier for an opt-in private-DM visitor."},
+    "ChannelGuestChatID": {"type": "string", "x-id": "ChannelGuestChatID", "description": "Opaque chat identifier for an opt-in private-DM visitor."},
+    "ChannelGuestRequestID": {"type": "string", "x-id": "ChannelGuestRequestID", "description": "Opaque request identifier for an opt-in private-DM visitor message."},
     "ChannelGuestIdentity": {
       "type": "object",
       "description": "An opt-in private-DM visitor identity reported by larkx. The manager verifies it against saved policy; it grants no owner authority on the ordinary receive path.",
       "properties": {
         "version": {"type": "integer", "minimum": 1},
-        "sender_id": {"type": "string"},
-        "chat_id": {"type": "string"},
+        "sender_id": {"type": "string", "x-id": "ChannelGuestSenderID"},
+        "chat_id": {"type": "string", "x-id": "ChannelGuestChatID"},
         "trigger": {"type": "string", "enum": ["agent", "mention", "plain"], "description": "How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the plain-DM opt-in enabled) an ordinary direct message."},
-        "request_id": {"type": "string"}
+        "request_id": {"type": "string", "x-id": "ChannelGuestRequestID"}
       },
       "required": ["version", "sender_id", "chat_id", "trigger", "request_id"]
     },
@@ -151,6 +161,7 @@
         "reply_to": {"type": "string", "description": "The owner's message it answers (ChannelMessage.id)."},
         "work_pending": {"type": "boolean", "description": "Experimental. This answer reports progress while the conversation still supervises open work."},
         "images": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ChannelBlob"}, "description": "Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB each. text may then be empty. They belong to this ref: sent once with it, like the text."},
+        "files": {"type": "array", "maxItems": 4, "items": {"$ref": "#/$defs/ChannelBlob"}, "description": "Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the text."},
         "ask": {"$ref": "#/$defs/ChannelAsk", "description": "The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question in full, so it still reads without them."}
       },
       "required": ["contribution", "ref", "text", "kind"]

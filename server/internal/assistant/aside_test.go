@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/aside"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -204,9 +205,8 @@ func TestAsideCanWakeSource(t *testing.T) {
 			if res.IsError {
 				t.Fatalf("side send: %+v", res)
 			}
-			s.relays.mu.Lock()
-			q := append([]relayMsg(nil), s.relays.st.Queue["main1"]...)
-			s.relays.mu.Unlock()
+			rs := relayNow(t, s)
+			q := append([]relay.Message(nil), rs.Queue["main1"]...)
 			if len(q) != 1 || q[0].From != "side1" || q[0].Text != "please take over" {
 				t.Fatalf("source queue = %+v", q)
 			}

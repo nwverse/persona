@@ -9,14 +9,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestSendCodexDesktopRunsTurnInOwningWindow(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
-	if !codexDesktopAvailable(home) {
+	if !codexdesktop.CodexDesktopAvailable(home) {
 		t.Fatal("the bus socket is not seen")
 	}
 	n := &Node{dir: t.TempDir()}
@@ -39,9 +39,9 @@ func TestSendCodexDesktopRunsTurnInOwningWindow(t *testing.T) {
 func TestSendCodexDesktopOpensAThreadTheAppHasNotLoaded(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
 	bus.later = "thread-new"
-	defer func(f func(string) error) { openCodexThread = f }(openCodexThread)
+	defer func(f func(string) error) { codexdesktop.OpenCodexThread = f }(codexdesktop.OpenCodexThread)
 	var asked string
-	openCodexThread = func(thread string) error { asked = thread; bus.opened.Store(true); return nil }
+	codexdesktop.OpenCodexThread = func(thread string) error { asked = thread; bus.opened.Store(true); return nil }
 	n := &Node{dir: t.TempDir()}
 	if err := n.sendCodexDesktop(context.Background(), codexSource{home: home, thread: "thread-new"}, "hi", nil); err != nil {
 		t.Fatal(err)
@@ -56,9 +56,11 @@ func TestSendCodexDesktopOpensAThreadTheAppHasNotLoaded(t *testing.T) {
 
 func TestSendCodexDesktopRefusesThreadTheAppHasNotLoaded(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
-	defer func(f func(string) error, w time.Duration) { openCodexThread, codexDesktopLoadWait = f, w }(openCodexThread, codexDesktopLoadWait)
-	openCodexThread = func(string) error { return nil } // the App never loads it
-	codexDesktopLoadWait = 2 * time.Second
+	defer func(f func(string) error, w time.Duration) {
+		codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait = f, w
+	}(codexdesktop.OpenCodexThread, codexdesktop.CodexDesktopLoadWait)
+	codexdesktop.OpenCodexThread = func(string) error { return nil } // the App never loads it
+	codexdesktop.CodexDesktopLoadWait = 2 * time.Second
 	n := &Node{dir: t.TempDir()}
 	err := n.sendCodexDesktop(context.Background(), codexSource{home: home, thread: "thread-b"}, "hello", nil)
 	if code, data := refusalOf(t, err); code != "codex_desktop_not_loaded" || data["delivered"] != deliveredNone {
@@ -73,7 +75,7 @@ func TestSendCodexDesktopRefusesThreadTheAppHasNotLoaded(t *testing.T) {
 
 func TestCodexDesktopAvailableNeedsTheSocket(t *testing.T) {
 	noFakeCodexBus(t)
-	if codexDesktopAvailable(t.TempDir()) || codexDesktopAvailable("") {
+	if codexdesktop.CodexDesktopAvailable(t.TempDir()) || codexdesktop.CodexDesktopAvailable("") {
 		t.Fatal("no App bus here")
 	}
 }
@@ -89,15 +91,15 @@ func TestCodexDesktopTurnFromRolloutTail(t *testing.T) {
 		f.Close()
 	}
 	write(`{"type":"session_meta","payload":{}}`, `{"type":"event_msg","payload":{"type":"task_started"}}`)
-	if got, intr := n.codexDesktopTurnInfo(p); got != proto.StatusWorking || intr {
+	if got, intr, _ := n.codexDesktopTurnInfo(p); got != proto.StatusWorking || intr {
 		t.Fatalf("running turn = (%s, %v)", got, intr)
 	}
 	write(`{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}`)
-	if got, intr := n.codexDesktopTurnInfo(p); got != proto.StatusDone || !intr {
+	if got, intr, _ := n.codexDesktopTurnInfo(p); got != proto.StatusDone || !intr {
 		t.Fatalf("interrupted turn = (%s, %v)", got, intr)
 	}
 	write(`{"type":"event_msg","payload":{"type":"task_started"}}`, `{"type":"event_msg","payload":{"type":"task_complete"}}`)
-	if got, intr := n.codexDesktopTurnInfo(p); got != proto.StatusDone || intr {
+	if got, intr, _ := n.codexDesktopTurnInfo(p); got != proto.StatusDone || intr {
 		t.Fatalf("finished turn = (%s, %v)", got, intr)
 	}
 }
@@ -124,7 +126,7 @@ func TestCodexDesktopFollowsTheAppsSidebar(t *testing.T) {
 	for i := range list {
 		n.placeCodexDesktopIn(&list[i], codexSource{home: home, thread: list[i].SessionID, path: done}, list[i].SessionID, false, nil)
 	}
-	slotCodexDesktop(list)
+	codexdesktop.SlotSessions(list)
 	names := []string{list[0].SpaceName, list[1].SpaceName, list[2].SpaceName, list[3].SpaceName}
 	if names[0] != "Alpha" || names[1] != "Codex 对话" || names[2] != "Beta" || names[3] != "Beta" {
 		t.Fatalf("spaces = %v", names)
@@ -155,13 +157,13 @@ func TestCodexOriginTellsAppChatsFromCLIAndSubagents(t *testing.T) {
 	if !codexDesktopChat(app) || !codexDesktopChat(work) || codexDesktopChat(cli) || codexDesktopChat(sub) || codexDesktopChat(workSub) || codexDesktopChat(tool) || codexDesktopChat(workTool) {
 		t.Fatal("only a chat the App lists goes through its bus")
 	}
-	if o := readCodexOriginIn(cli.path, nil); !o.cli || o.desktop {
+	if o := readCodexOriginIn(cli.path, nil); !o.CLI() || o.Desktop() {
 		t.Fatalf("cli origin = %+v", o)
 	}
-	if o := readCodexOriginIn(sub.path, nil); o.parent != "app" || !o.desktop {
+	if o := readCodexOriginIn(sub.path, nil); o.Parent() != "app" || !o.Desktop() {
 		t.Fatalf("subagent origin = %+v", o)
 	}
-	if o := readCodexOriginIn(workSub.path, nil); o.parent != "work" || !o.desktop {
+	if o := readCodexOriginIn(workSub.path, nil); o.Parent() != "work" || !o.Desktop() {
 		t.Fatalf("work subagent origin = %+v", o)
 	}
 }
@@ -239,13 +241,13 @@ func TestFileFollowsAMovedTranscript(t *testing.T) {
 	id := "0e000000-0000-4000-8000-000000000001"
 	a, b := filepath.Join(home, "a.jsonl"), filepath.Join(home, "b.jsonl")
 	os.WriteFile(a, []byte(`{"type":"session_meta","payload":{}}`+"\n"), 0o600)
-	n.paths[id] = a
+	n.localTranscripts.Paths().SetNow(id, a)
 	f, err := n.file(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.Rename(a, b)
-	n.paths[id] = b
+	n.localTranscripts.Paths().SetNow(id, b)
 	if g, _ := n.file(id); g != f || g.Where() != b {
 		t.Fatalf("still reading %s", f.Where())
 	}
@@ -255,7 +257,7 @@ func TestFileFollowsAMovedTranscript(t *testing.T) {
 func TestInterruptCodexDesktopStopsTheTurnInTheOwningWindow(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
 	n := &Node{dir: t.TempDir()}
-	if err := n.interruptCodexDesktop(context.Background(), codexSource{home: home, thread: "thread-a"}); err != nil {
+	if err := n.cdxDriver().InterruptCodexDesktop(context.Background(), toCdxSource(codexSource{home: home, thread: "thread-a"})); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -271,10 +273,10 @@ func TestInterruptCodexDesktopStopsTheTurnInTheOwningWindow(t *testing.T) {
 // A thread no App window has loaded runs no turn there: refused, and not opened in the App to be stopped.
 func TestInterruptCodexDesktopRefusesAThreadTheAppHasNotLoaded(t *testing.T) {
 	home, bus := startFakeCodexBus(t, "thread-a")
-	defer func(f func(string) error) { openCodexThread = f }(openCodexThread)
-	openCodexThread = func(thread string) error { t.Errorf("opened %s in the App", thread); return nil }
+	defer func(f func(string) error) { codexdesktop.OpenCodexThread = f }(codexdesktop.OpenCodexThread)
+	codexdesktop.OpenCodexThread = func(thread string) error { t.Errorf("opened %s in the App", thread); return nil }
 	n := &Node{dir: t.TempDir()}
-	err := n.interruptCodexDesktop(context.Background(), codexSource{home: home, thread: "thread-b"})
+	err := n.cdxDriver().InterruptCodexDesktop(context.Background(), toCdxSource(codexSource{home: home, thread: "thread-b"}))
 	if code, _ := refusalOf(t, err); code != "codex_read_only" {
 		t.Fatalf("refusal = %s (%v)", code, err)
 	}
@@ -335,22 +337,34 @@ func TestInterruptCodexSendsAnAppChatsStopToTheApp(t *testing.T) {
 		t.Fatal("no interrupt reached the App")
 	}
 }
-func TestPrivateOutboxDisabled(t *testing.T) {
-	if focusbox.Available {
-		t.Skip("requires a build without private outbox support")
-	}
+
+func TestSessionFocusReturnsUnboundStatusAndRefusesMutations(t *testing.T) {
 	n := &Node{}
-	t.Setenv("PERSONA_FOCUS_LAB_DIR", "")
-	if _, handled, err := n.focusHold("session.send", "s", "x", sendOpts{}, false, nil); handled || err != nil {
-		t.Fatal("ordinary send intercepted without a binding")
+	res, err := request(t, n, "session.focus", map[string]any{"session_id": "s1", "action": "status"})
+	if err != nil {
+		t.Fatalf("status request failed: %v", err)
 	}
-	t.Setenv("PERSONA_FOCUS_LAB_DIR", t.TempDir())
-	if _, handled, err := n.focusHold("session.send", "s", "x", sendOpts{}, false, nil); !handled || err == nil {
-		t.Fatal("configured privacy fell through to ordinary send")
+	if res["session"] != "s1" || res["revision"] != "unbound" || res["enabled"] != false || res["bound"] != false {
+		t.Fatalf("unexpected unbound status response: %v", res)
 	}
-	if _, err := request(t, n, "session.focus", map[string]any{"session_id": "s", "action": "status"}); err == nil {
-		t.Fatal("unsupported control reported success")
+	rows, ok := res["rows"].([]any)
+	if !ok || len(rows) != 0 {
+		t.Fatalf("expected empty rows array, got %T %v", res["rows"], res["rows"])
 	}
+	if _, err := request(t, n, "session.focus", map[string]any{"session_id": "s1", "action": "hold", "id": "m1", "text": "hi", "revision": "0"}); err == nil {
+		t.Fatal("mutation control unexpectedly succeeded")
+	}
+	if _, err := request(t, n, "session.focus", map[string]any{"action": "status"}); err == nil {
+		t.Fatal("status without session_id unexpectedly succeeded")
+	}
+}
+
+// useCodexQueueCLI makes cli what finds the CLI of the App's own queue for a home, for the test.
+func useCodexQueueCLI(t *testing.T, cli func(home string) string) {
+	t.Helper()
+	old := codexdesktop.CodexDesktopQueueCLI
+	codexdesktop.CodexDesktopQueueCLI = cli
+	t.Cleanup(func() { codexdesktop.CodexDesktopQueueCLI = old })
 }
 
 // fakeCodexBus plays the Codex App's IPC bus: it answers initialize, asks the new client a discovery question (as the

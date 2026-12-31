@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,17 +37,17 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 				proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 			updated := time.Now().UTC()
 			putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-				Supervisor: "side1", SupervisorSource: "plan", State: reviewPending, UpdatedAt: updated,
+				Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending, UpdatedAt: updated,
 			}})
-			for _, kind := range []string{sigReview, sigAllStopped, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigAllStopped, supervisequeue.SigOwnerPresent} {
 				key := "pending-" + kind
-				if kind == sigReview {
+				if kind == supervisequeue.SigReview {
 					key = reviewKey(todoNow(s, "todo_side").Supervision)
 				}
-				s.signal(superviseSignal{Todo: "todo_side", Kind: kind, Key: key, At: updated})
+				s.signal(supervisequeue.Signal{Todo: "todo_side", Kind: kind, Key: key, At: updated})
 			}
-			queued := superviseSignal{Todo: "todo_side", Kind: sigOverdue, Key: "queued-overdue", At: updated}
-			if !s.queueDigest("side1", relayMsg{From: superviseTool, Tool: superviseTool, At: updated}, []superviseSignal{queued}, updated, time.Time{}) {
+			queued := supervisequeue.Signal{Todo: "todo_side", Kind: supervisequeue.SigOverdue, Key: "queued-overdue", At: updated}
+			if !s.queueDigest("side1", relay.Message{From: relay.SuperviseTool, Tool: relay.SuperviseTool, At: updated}, []supervisequeue.Signal{queued}, updated, time.Time{}) {
 				t.Fatal("the historical queued signal was not admitted")
 			}
 
@@ -69,11 +72,11 @@ func TestIneligibleSideSupervisionHandsOverPendingWorkToMain(t *testing.T) {
 			if cur.Supervision == nil || cur.Supervision.Supervisor != "conv1" || cur.Supervision.SupervisorSource != "explicit" {
 				t.Fatalf("handover ledger = %+v, want main with explicit ownership", cur.Supervision)
 			}
-			if got := s.queuedFor("side1"); got != 0 {
+			if got := s.relays.QueueCount("side1"); got != 0 {
 				t.Fatalf("the old supervisor still has %d queued message(s)", got)
 			}
 			pending := storedSupervisePending(t, s)
-			for _, kind := range []string{sigReview, sigAllStopped, sigOverdue, sigOwnerPresent} {
+			for _, kind := range []string{supervisequeue.SigReview, supervisequeue.SigAllStopped, supervisequeue.SigOverdue, supervisequeue.SigOwnerPresent} {
 				if _, ok := pending["todo_side|"+kind]; !ok {
 					t.Errorf("handover lost pending %s: %+v", kind, pending)
 				}
@@ -150,7 +153,7 @@ func TestInboxSupervisionHandoverRecoversAfterOriginStoreReturns(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}, c)
 	putTodo(s, Todo{ID: "todo_side", Origin: "side1", Supervision: &Supervision{
-		Supervisor: "side1", SupervisorSource: "plan", State: reviewPending,
+		Supervisor: "side1", SupervisorSource: "plan", State: todobook.ReviewPending,
 		UpdatedAt: time.Now().UTC().Add(-sideReviewAfter - time.Minute),
 	}})
 

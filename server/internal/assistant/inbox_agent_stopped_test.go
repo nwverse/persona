@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -148,7 +149,7 @@ func TestInboxAgentStoppedWaitsForMoreWork(t *testing.T) {
 		{"pending interaction", func(_ *inboxHub, s *proto.Session) { s.PendingInteractions = 1 }},
 		{"blocked", func(_ *inboxHub, s *proto.Session) { s.Status = proto.StatusBlocked }},
 		{"queued input", func(_ *inboxHub, s *proto.Session) { s.Queued = []string{"continue"} }},
-		{"queued relay", func(h *inboxHub, _ *proto.Session) { h.Service.queueRelay("s-sub", relayMsg{From: "another"}) }},
+		{"queued relay", func(h *inboxHub, _ *proto.Session) { h.Service.queueRelay("s-sub", relay.Message{From: "another"}) }},
 		{"background", func(_ *inboxHub, s *proto.Session) { s.Background = []proto.BackgroundTask{{}} }},
 	}
 	for _, tc := range tests {
@@ -347,7 +348,7 @@ func TestInboxAgentSweepRetriesAnUndoneStop(t *testing.T) {
 	previousStore := h.Service.storeAccessor()
 	h.Service.setStore(func() Store { return store })
 	t.Cleanup(func() {
-		h.Service.deliverNotes(context.Background(), it) // finish tellSoon's save before restoring the store it reads
+		h.Service.deliverNotes(context.Background(), h.Service.inbox.inboxRef(it)) // finish tellSoon's save before restoring the store it reads
 		h.Service.setStore(previousStore)
 	})
 	h.Service.sweepInboxAgents(context.Background(), InboxAgentConfig{Enabled: true}, time.Now())
@@ -380,7 +381,7 @@ func wakeSlotsAgentTestBusy(t *testing.T, h *inboxHub) *record.InboxItem {
 	h.Service.inbox.look().Items()[busy.ID] = busy
 	busy.SetHandling(record.HandlingLooking, "", now)
 	h.Service.inbox.Release()
-	if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{busy}); failed[busy.ID] {
+	if failed := h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{busy})); failed[busy.ID] {
 		t.Fatal("the busy conversation was not persisted")
 	}
 	return busy
@@ -473,7 +474,7 @@ func wakeSlotsAgentTestRelease(t *testing.T, h *inboxHub, busy *record.InboxItem
 	h.Service.inbox.Hold()
 	busy.SetHandling(record.HandlingWaiting, "", time.Now().UTC())
 	h.Service.inbox.Release()
-	if failed := h.Service.inbox.Save(context.Background(), []*record.InboxItem{busy}); failed[busy.ID] {
+	if failed := h.Service.inbox.Save(context.Background(), h.Service.inbox.inboxRefs([]*record.InboxItem{busy})); failed[busy.ID] {
 		t.Fatal("the released conversation was not persisted")
 	}
 }

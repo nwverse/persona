@@ -11,8 +11,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,7 +104,7 @@ func TestStageTaskRuntimeLandedDoesNotWaitForDeploy(t *testing.T) {
 		t.Fatalf("projection work=%q requires deployment=%t", fact.WorkModeNow, fact.RequiresDeployment)
 	}
 	setDeliveryGate(t, s, deliveryGateLive)
-	if got := todoNow(s, task.ID); !got.observedDeploymentWait() {
+	if got := todoNow(s, task.ID); !got.ObservedDeploymentWait() {
 		t.Fatalf("landed bypassed the live floor: %+v", got.Delivery)
 	}
 }
@@ -116,13 +119,13 @@ func TestRuntimeDeliveryEventOrder(t *testing.T) {
 		_, _, err := store.ImportTodoRepositoryLinkDetails(ctx, task.ID, []repository.LinkInput{{URL: first, Role: repository.LinkRoleDelivery}, {URL: second, Role: repository.LinkRoleDelivery}}, "explicit")
 		mustDo(t, err)
 		service.setTaskStage(ctx, task.ID, "review", first)
-		mustDo(t, service.recordTaskRuntimeReport(ctx, todoNow(service, task.ID), agent.MachineID, agent.SessionID, upReportProgress, assistantwire.TaskPhaseReviewing, nil, second, nil, time.Now()))
+		mustDo(t, service.recordTaskRuntimeReport(ctx, todoNow(service, task.ID), agent.MachineID, agent.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseReviewing, nil, second, nil, time.Now()))
 		at := time.Now().UTC()
 		for _, event := range strings.Fields(order) {
 			current := todoNow(service, task.ID)
 			switch event {
 			case "report":
-				mustDo(t, service.recordTaskRuntimeReport(ctx, current, agent.MachineID, agent.SessionID, upReportProgress, assistantwire.TaskPhaseReviewing, nil, first, nil, at.Add(time.Second)))
+				mustDo(t, service.recordTaskRuntimeReport(ctx, current, agent.MachineID, agent.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseReviewing, nil, first, nil, at.Add(time.Second)))
 			case "mergeA", "mergeB":
 				mustDo(t, service.applyPRStatus(ctx, current, stages.TodoPRStatus{URL: map[string]string{"mergeA": first, "mergeB": second}[event], State: "merged", CheckedAt: at}))
 			case "inA":
@@ -131,7 +134,7 @@ func TestRuntimeDeliveryEventOrder(t *testing.T) {
 				mustDo(t, service.applyRuntimeDeploy(ctx, current, second, deployResult{State: stages.DeployNotIn, Hub: oldHub}, at))
 			}
 		}
-		if got := todoNow(service, task.ID); !got.observedDeploymentWait() || got.WaitState.Target.Ref != second || got.Delivery.Gate == "" || got.DoneAt != nil {
+		if got := todoNow(service, task.ID); !got.ObservedDeploymentWait() || got.WaitState.Target.Ref != second || got.Delivery.Gate == "" || got.DoneAt != nil {
 			t.Fatalf("%s: phase=%s wait=%+v delivery=%+v", order, got.Phase, got.WaitState, got.Delivery)
 		}
 	}
@@ -259,7 +262,7 @@ func TestCloseoutParkUsesReportedWait(t *testing.T) {
 		t.Fatal("owner-only decision was automatically parked")
 	}
 	got, err := s.judgeTaskDone(t.Context(), task)
-	if err != nil || got.Verdict != verdictNeedsUser || got.Reason != wait.Reason {
+	if err != nil || got.Verdict != turns.VerdictNeedsUser || got.Reason != wait.Reason {
 		t.Fatalf("done judge ignored the reported owner wait: %+v, %v", got, err)
 	}
 	wait.WaitingOn, wait.Target.Ref, wait.Reason = assistantwire.WaitDate, "Publishing window", "The window opens in an hour"
@@ -267,7 +270,7 @@ func TestCloseoutParkUsesReportedWait(t *testing.T) {
 	if !s.parkCloseout(t.Context(), task, c, now) {
 		t.Fatal("structured date did not park without a prose closeout")
 	}
-	p := todoNow(s, task.ID).Supervision.parking()
+	p := todoNow(s, task.ID).Supervision.Parking()
 	if p == nil || p.WaitingOn != parkDate || p.Reason != wait.Reason || p.Evidence.Target != wait.Target.Ref {
 		t.Fatalf("park did not use the reported wait: %+v", p)
 	}
@@ -294,7 +297,7 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	mustDo(t, s.putTriageSwitches(ctx, TriageSwitches{Enabled: true, Wake: true}))
 	s.setTaskStage(ctx, task.ID, "review", pr)
 	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: pr, State: "open", HeadOID: "head1", Checks: "pending", CheckedAt: now}))
-	mustDo(t, s.recordTaskRuntimeReport(ctx, todoNow(s, task.ID), a.MachineID, a.SessionID, upReportProgress, assistantwire.TaskPhaseWaiting,
+	mustDo(t, s.recordTaskRuntimeReport(ctx, todoNow(s, task.ID), a.MachineID, a.SessionID, supervisequeue.UpReportProgress, assistantwire.TaskPhaseWaiting,
 		&assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: pr}, Reason: "PR checks pending"}, pr, nil, now))
 	c := proto.Session{MachineID: a.MachineID, SessionID: a.SessionID, Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now}
 	f.setSessions(a.MachineID, c)
@@ -305,7 +308,7 @@ func TestStaleRuntimeExternalWaitClearedOnParkMergeAndReload(t *testing.T) {
 	startRuntimeCIWatch(todoNow(s, task.ID), &e, now, now.Add(10*time.Minute))
 	s.putWork(ctx, e)
 	_, _, err := s.updateSupervision(ctx, task.ID, func(v *Supervision) bool {
-		v.State, v.Reviews = reviewParked, append(v.Reviews, TaskReview{At: now, Verdict: reviewParked, Reason: "PR checks pending"})
+		v.State, v.Reviews = todobook.ReviewParked, append(v.Reviews, TaskReview{At: now, Verdict: todobook.ReviewParked, Reason: "PR checks pending"})
 		return true
 	})
 	mustDo(t, err)

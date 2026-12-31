@@ -329,6 +329,46 @@ mod apple_source_regressions {
     }
 
     #[test]
+    fn last_matching_result_in_each_visible_prefix_owns_the_end() {
+        let call = "2026-01-01T00:00:01Z";
+        let finish = "2026-01-01T00:00:02Z";
+        for first in [None, Some("a"), Some("b")] {
+            for last in [None, Some("a"), Some("b")] {
+                for last_time in [Some(finish), Some("invalid"), None] {
+                    let mut input: Input = serde_json::from_value(json!({"items":[
+                        {"id":"t","seq":1,"role":"assistant","kind":"tool_use","tool_use_id":"a","ts":call},
+                        {"id":"r1","seq":2,"role":"user","kind":"tool_result","tool_use_id":first,"ts":finish},
+                        {"id":"r2","seq":3,"role":"user","kind":"tool_result","tool_use_id":last,"ts":last_time}
+                    ]}))
+                    .unwrap();
+                    let mut expected = call;
+                    for seq in 1..=3 {
+                        if seq == 2 && first == Some("a") {
+                            expected = finish;
+                        }
+                        if seq == 3 && last == Some("a") {
+                            expected = if last_time == Some(finish) { finish } else { call };
+                        }
+                        input.frozen = Some(persona_core::turns::Frozen { seq, part: 0 });
+                        assert_eq!(persona_core::turns::project(&input)[0]["end"], expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn turn_times_normalize_offsets_and_skip_malformed_results() {
+        let turns = project(json!([
+            {"id":"u1#0","seq":1,"role":"user","kind":"text","ts":"2024-03-01T07:59:59.123+08:00"},
+            {"id":"t2#0","seq":2,"role":"assistant","kind":"tool_use","tool_use_id":"call","ts":"2024-02-29T18:30:00.123456-05:30"},
+            {"id":"r3#0","seq":3,"role":"user","kind":"tool_result","tool_use_id":"call","ts":"2024-03-01T00:00:01+24:00"}
+        ]));
+        assert_eq!(turns[0]["start"], "2024-02-29T23:59:59.123Z");
+        assert_eq!(turns[0]["end"], "2024-03-01T00:00:00.123456Z");
+    }
+
+    #[test]
     fn latest_untimestamped_result_falls_back_to_the_call_time() {
         let turns = project(json!([
             {"id":"u1#0","seq":1,"role":"user","kind":"text"},

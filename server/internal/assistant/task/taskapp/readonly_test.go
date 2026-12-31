@@ -35,7 +35,7 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 func TestOwnerReadonlyApproval(t *testing.T) {
 	at := time.Now().UTC()
 	scoped := db.TodoDecisionRow{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at, false); ok {
 		t.Fatal("a scoped permission cannot authorize an unrelated writable assignment")
 	}
 	for _, tc := range []struct {
@@ -63,14 +63,14 @@ func TestOwnerReadonlyApproval(t *testing.T) {
 				created = at
 			}
 			_, got := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: tc.source, Question: tc.question, Choice: tc.choice,
-				Reason: tc.reason, GrantsExecute: tc.grants, CreatedAt: created}}, at)
+				Reason: tc.reason, GrantsExecute: tc.grants, CreatedAt: created}}, at, false)
 			if got != tc.want {
 				t.Fatalf("approved = %v, want %v", got, tc.want)
 			}
 		})
 	}
 	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Approve writable Agent",
-		CreatedAt: at.Add(time.Minute)}}, time.Time{}); ok {
+		CreatedAt: at.Add(time.Minute)}}, time.Time{}, false); ok {
 		t.Fatal("legacy read-only start without a timestamp must fail closed")
 	}
 }
@@ -102,7 +102,7 @@ func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
 	if !got.Equal(start) {
 		t.Fatalf("readonly fallback = %v, want %v (answer_resume must not advance readonlyAt)", got, start)
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: approved}}, got); !ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Apply fix", GrantsExecute: true, CreatedAt: approved}}, got, false); !ok {
 		t.Fatal("owner decision after original start must approve writable continuation after answer_resume relink")
 	}
 
@@ -112,10 +112,10 @@ func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
 	if !onlyGot.Equal(resumed) {
 		t.Fatalf("resume-only readonly fallback = %v, want %v", onlyGot, resumed)
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Stale choice", GrantsExecute: true, CreatedAt: approved}}, onlyGot); ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Stale choice", GrantsExecute: true, CreatedAt: approved}}, onlyGot, false); ok {
 		t.Fatal("decision before answer_resume lower bound must not approve legacy resume-only task")
 	}
-	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Post-resume approval", GrantsExecute: true, CreatedAt: resumed.Add(time.Second)}}, onlyGot); !ok {
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionCard, Choice: "Post-resume approval", GrantsExecute: true, CreatedAt: resumed.Add(time.Second)}}, onlyGot, false); !ok {
 		t.Fatal("decision after answer_resume lower bound must approve legacy resume-only task")
 	}
 
@@ -244,6 +244,46 @@ func TestRecordAndCheckNoReportChannel(t *testing.T) {
 	}
 	if empty := RecordNoReportChannel(cleared, "box", "s2", true); empty != nil {
 		t.Fatalf("removing last session = %v, want nil", empty)
+	}
+}
+
+func TestRecordAndHasVerifiedReportChannel(t *testing.T) {
+	if HasVerifiedReportChannel(nil, nil, "box", "s1") {
+		t.Fatal("nil lists must stay unverified (fail-closed)")
+	}
+	if got := RecordVerifiedReportChannel(nil, "", "s1", true); len(got) != 0 {
+		t.Fatalf("empty machine should be ignored: %v", got)
+	}
+	if got := RecordVerifiedReportChannel(nil, "box", "", true); len(got) != 0 {
+		t.Fatalf("empty session should be ignored: %v", got)
+	}
+
+	verified := RecordVerifiedReportChannel(nil, "box", "s1", true)
+	if len(verified) != 1 || verified[0] != "box/s1" {
+		t.Fatalf("RecordVerifiedReportChannel add = %v, want [box/s1]", verified)
+	}
+	if again := RecordVerifiedReportChannel(verified, "box", "s1", true); len(again) != 1 {
+		t.Fatalf("duplicate add grew slice: %v", again)
+	}
+	verified2 := RecordVerifiedReportChannel(verified, "box", "s2", true)
+	if len(verified) != 1 {
+		t.Fatalf("RecordVerifiedReportChannel mutated caller slice: %v", verified)
+	}
+	if !HasVerifiedReportChannel(verified2, nil, "box", "s1") || !HasVerifiedReportChannel(verified2, nil, "box", "s2") {
+		t.Fatalf("positively recorded sessions should verify: %v", verified2)
+	}
+	if HasVerifiedReportChannel(verified2, nil, "box", "s3") {
+		t.Fatal("unmarked session must remain unverified (fail-closed)")
+	}
+	if HasVerifiedReportChannel(verified2, []string{"box/s1"}, "box", "s1") {
+		t.Fatal("negative no-report record must override contradictory positive record")
+	}
+	cleared := RecordVerifiedReportChannel(verified2, "box", "s1", false)
+	if len(cleared) != 1 || cleared[0] != "box/s2" {
+		t.Fatalf("removing s1 = %v, want [box/s2]", cleared)
+	}
+	if empty := RecordVerifiedReportChannel(cleared, "box", "s2", false); empty != nil {
+		t.Fatalf("removing last verified session = %v, want nil", empty)
 	}
 }
 

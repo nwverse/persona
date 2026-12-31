@@ -14,8 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -52,17 +54,13 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 		return false // acceptReply refuses the option; a question must repeat the displayed label verbatim
 	}
 	if !question {
+		if ask.IsDecision() {
+			if _, status := decisionformat.MatchExplicitOptionStatus(text, ask.Options); status != decisionformat.MatchNone || ask.Check != "" {
+				return false
+			}
+		}
 		if passWords.MatchString(text) && (!ask.IsDecision() || ask.Recommend != "") {
 			return false
-		}
-		if ask.IsDecision() {
-			if option := exactDecisionOption(text, ask.Options); option != "" {
-				content.Text = option
-				return false
-			}
-			if ask.Check != "" {
-				return false
-			}
 		}
 	}
 	if !ok {
@@ -133,8 +131,11 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
 		return true
 	}
-	// "OK" to a decision with nothing recommended takes nothing: it is their answer, and goes on as one.
-	if passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
+	explicitIdx, explicitStatus := -1, decisionformat.MatchNone
+	if ask.IsDecision() {
+		explicitIdx, explicitStatus = decisionformat.MatchExplicitOptionStatus(text, ask.Options)
+	}
+	if explicitStatus == decisionformat.MatchNone && passWords.MatchString(text) && !(ask.IsDecision() && ask.Recommend == "") {
 		// Approval on a pre-reopen card is answered but neither accepts nor reopens; a gone todo keeps old behavior.
 		if ok {
 			if a, asks := s.accept.Ask(id); asks && a.Stale(taskFacts(t)) { // CardTask read the asks
@@ -142,11 +143,11 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 				return true
 			}
 		}
-		// Free-text pass words ("ok"/"好的"/thumbs-up) do not inspect a button's
-		// outbound preview; fail closed and never mint a composite one-shot grant.
-		if result, err := s.acceptTry(ownerPassContext(s, approvaldurable.WithoutCompositeOneShot(ctx), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
+		if result, err := s.acceptTry(ownerPassContext(s, decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ids[card], ""), id, ids[card]); errors.Is(err, acceptance.ErrStore) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
-		} else if errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
+		} else if errors.Is(err, acceptance.ErrRoundOver) {
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+		} else if errors.Is(err, decisionformat.ErrConfirmInApp) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
 		} else if note := inDoubtNote(l, err); note != "" { // it may be with the agent already: look before saying it again
 			s.chat().Note(ctx, larkhost.Target{}, messageID, note)
@@ -162,29 +163,38 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		return true
 	}
-	if ask.IsDecision() && ask.Check != "" {
-		if option := exactDecisionOption(text, ask.Options); option != "" {
-			// Chat-text option replies do not inspect a card's outbound preview; fail closed.
-			result, err := s.chooseOption(approvaldurable.WithoutCompositeOneShot(ctx), id, ask.AskedAt.UTC().Format(timeKeyLayout), option)
-			switch {
-			case errors.Is(err, acceptance.ErrStore):
-				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
-			case err != nil:
-				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
-			case !result.taken:
-				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
-			default:
-				if option != ask.Recommend {
-					ask.Chosen, ask.OptionTaken = option, true
-				}
-				s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, acceptedNote(l, &ask), media))
+	if ask.IsDecision() && ask.Check != "" && explicitStatus == decisionformat.MatchUnique {
+		explicitOpt := ask.Options[explicitIdx].Label
+		result, err := s.chooseOption(decisionformat.WithConfirmInAppOnly(approvaldurable.WithoutCompositeOneShot(ctx)), id, ask.AskedAt.UTC().Format(timeKeyLayout), explicitOpt)
+		switch {
+		case errors.Is(err, acceptance.ErrStore):
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		case errors.Is(err, decisionformat.ErrConfirmInApp):
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+		case errors.Is(err, acceptance.ErrRoundOver):
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+		case err != nil:
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
+		case !result.taken:
+			s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+		default:
+			if explicitOpt != ask.Recommend {
+				ask.Chosen, ask.OptionTaken = explicitOpt, true
 			}
+			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, acceptedNote(l, &ask), media))
+		}
+		return true
+	}
+	if ask.IsDecision() && (ask.OutsideID != "" || ask.Check != "") {
+		if explicitStatus == decisionformat.MatchAmbiguous {
+			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.verdict_decide_hint_none"))
 			return true
 		}
-	}
-	// The shared text path locks the task and records replies that need no Agent relay.
-	if ask.IsDecision() && (ask.OutsideID != "" || ask.Check != "") {
-		result, err := s.answerDecisionText(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), text)
+		replyText := text
+		if ask.OutsideID != "" && explicitStatus == decisionformat.MatchUnique && !decisionformat.OptionNeedsInAppConfirm(ask.Options[explicitIdx]) {
+			replyText = ask.Options[explicitIdx].Label
+		}
+		result, err := s.answerDecisionText(ctx, id, ask.AskedAt.UTC().Format(timeKeyLayout), replyText)
 		switch {
 		case errors.Is(err, acceptance.ErrStore):
 			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
@@ -201,13 +211,23 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		return true
 	}
 	turn := s.accept.BeginTurn(id)
-	t, ok = s.todoNow(id)
+	t, ok, loadErr := s.todo(ctx, id)
+	if loadErr != nil {
+		turn.End()
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		return true
+	}
 	if !ok {
 		turn.End()
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_gone"))
 		return true
 	}
-	current, present := s.accept.Ask(id)
+	current, readable, present := s.accept.Read(id)
+	if !readable {
+		turn.End()
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
+		return true
+	}
 	if !present || !current.AskedAt.Equal(ask.AskedAt) || current.Stale(taskFacts(t)) ||
 		current.IsDecision() && (!current.AcceptedAt.IsZero() || current.Ended(taskFacts(t), "") || !current.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision)) {
 		turn.End()
@@ -221,8 +241,20 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 		}
 		if err != nil {
 			turn.End()
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			if errors.Is(err, acceptance.ErrRoundOver) {
+				s.noteAlreadyHandled(ctx, messageID, l, id, ids...)
+			} else {
+				s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(err, l))
+			}
 			return true
+		}
+		if matchedText, refuse, matched := decisionformat.ResolveCardReply(l, text, current.Options); matched {
+			if refuse != "" {
+				turn.End()
+				s.chat().Note(ctx, larkhost.Target{}, messageID, refuse)
+				return true
+			}
+			text = matchedText
 		}
 	}
 	if manualTerminalAnswer(&current, text, t.Agents) {
@@ -250,7 +282,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	rerouted := feedback != nil
 	if t.StartError == "" {
 		now := time.Now()
-		if feedback == nil && t.Supervision.state(t) == reviewUserCheck {
+		if feedback == nil && t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 			rerouted, reopenErr = s.preflightUserCheckFeedbackPipeline(ctx, t, text, now)
 			if reopenErr == nil && rerouted {
 				feedback, reopenErr = s.accept.BeginFeedback(ctx, id, current.AskedAt, acceptfeedback.Round{At: now.UTC(), Text: text, FeedText: msg, Relay: routedRelay, Answer: text})
@@ -339,7 +371,7 @@ func (s *Service) resumeUserCheckFeedbackRound(ctx context.Context, t Todo, conv
 	if latest, ok := s.todoNow(t.ID); ok {
 		cur = latest
 	}
-	res, err := s.syncRolePipelineTaskReviewRequest(ctx, cur, reviewRework, round.Text, nil, key, round.At)
+	res, err := s.syncRolePipelineTaskReviewRequest(ctx, cur, todobook.ReviewRework, round.Text, nil, key, round.At)
 	if err != nil {
 		return assistantwire.FeedItem{}, err
 	}
@@ -411,7 +443,7 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 // did not reach the Agent, or was not seen to (cause: why).
 func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice string, cause error, hasImages ...bool) bool {
 	l := s.botLang(ctx)
-	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
+	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
 		Detail: i18n.T(l, agentdelivery.HandoffText(cause), i18n.Args{"decision": clip(oneLine(choice), 200), "error": decisionNotDeliveredReason(cause, l)})}
 	if len(hasImages) > 0 && hasImages[0] {
 		g.DecisionImageAskKey = taskapp.DecisionReplyAskKey(askedAt)
@@ -422,15 +454,15 @@ func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedA
 }
 
 // queueHandoff reports that the supervisor was told of g, will be told of it, also after a restart, or is not to be.
-func (s *Service) queueHandoff(ctx context.Context, g superviseSignal) bool {
+func (s *Service) queueHandoff(ctx context.Context, g supervisequeue.Signal) bool {
 	return s.handoffSuppressedOrTold(ctx, g) || s.signalReplacing(nil, g) ||
-		s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) || s.handoffSuppressedOrTold(ctx, g)
+		s.store() != nil && s.supervisePendingDurably([]supervisequeue.Signal{g}) || s.handoffSuppressedOrTold(ctx, g)
 }
 
 // withdrawDecisionHandoff takes back an unconfirmed answer handed to the supervisor: its Agent has it after all. One
 // the supervisor was told of already is followed by a word saying so. False: it could not be saved, try again later.
 func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedAt time.Time, choice string) bool {
-	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
+	g := supervisequeue.Signal{Todo: id, Kind: supervisequeue.SigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true}
 	if !s.handoffSuppressedOrTold(ctx, g) {
 		return s.retractSuperviseSignal(g)
 	}
@@ -439,14 +471,14 @@ func (s *Service) withdrawDecisionHandoff(ctx context.Context, id string, askedA
 	return s.queueHandoff(ctx, g)
 }
 
-func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {
+func (s *Service) handoffSuppressedOrTold(ctx context.Context, g supervisequeue.Signal) bool {
 	t, known := s.todoNow(g.Todo)
 	if !s.supervisionAllowed(ctx, g) || known && s.reporterStopped(ctx, t.Origin) {
 		return true
 	}
 	b := &s.supervise
 	b.mu.Lock()
-	told := b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key
+	told := b.sent[g.ID()] == g.Key || b.taken[g.ID()] == g.Key
 	b.mu.Unlock()
 	if told {
 		return true
@@ -484,7 +516,7 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	return result, err
 }
 func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
-	if !byDefault && !askedAt.IsZero() {
+	if !byDefault && !askedAt.IsZero() && !decisionformat.ConfirmInAppOnly(ctx) {
 		if result, found, err := s.replayDecisionAnswer(ctx, id, askedAt.Format(timeKeyLayout), ""); found {
 			return result, err
 		}
@@ -500,8 +532,8 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 	}
 	// A finding can refer to another card from the same acceptance book.
 	var findingErr error
-	if t.Supervision != nil && (t.Supervision.State == reviewUserCheck ||
-		t.Supervision.State == reviewAccepted && t.DoneAt != nil && !t.stageVerified) {
+	if t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck ||
+		t.Supervision.State == todobook.ReviewAccepted && t.DoneAt != nil && !t.StageVerified) {
 		findingErr = s.investigationCloseError(ctx, t)
 	}
 	a, ok, err := s.accept.Passable(ctx, id, askedAt, card, byDefault, taskFacts(t))
@@ -509,11 +541,11 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		return acceptResult{}, err
 	}
 	verifying := func() bool {
-		return t.Supervision != nil && (t.Supervision.State == reviewUserCheck || a.PassPending(taskFacts(t)))
+		return t.Supervision != nil && (t.Supervision.State == todobook.ReviewUserCheck || a.PassPending(taskFacts(t)))
 	}
 	ownerCheck := func() bool { return verifying() && !a.Conclusion } // the owner's Pass is what accepts the task
 	deliverable := func() *TaskReview {                               // the delivery the Pass is for; nil: it cannot be passed as it is
-		if r := ownerDeliveryReview(t.Supervision); r != nil && !r.Cannot && a.Outcome != acceptance.OutcomeCannot && r.DeliveryRecheck == nil {
+		if r := todobook.OwnerDeliveryReview(t.Supervision); r != nil && !r.Cannot && a.Outcome != acceptance.OutcomeCannot && r.DeliveryRecheck == nil {
 			return r
 		}
 		return nil
@@ -550,6 +582,9 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		if err := s.checkDecisionID(ctx, id, a); err != nil {
 			return acceptResult{}, err
 		}
+		if decisionformat.ConfirmInAppOnly(ctx) && grantsByPress(a.Options, a.Recommend) {
+			return acceptResult{}, decisionformat.ErrConfirmInApp
+		}
 	}
 	if manualTerminalRecommendation(&a, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
@@ -562,7 +597,7 @@ func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, as
 		if option := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == a.Recommend }); option >= 0 {
 			leadsTo = fullOptionLeadsTo(&a, option)
 		}
-		return s.settleFindingDrop(ctx, t, &a, a.Recommend, leadsTo)
+		return s.settleFindingDrop(ctx, t, &a, a.Recommend, leadsTo, false)
 	}
 	if a.PassPending(taskFacts(t)) {
 		// The accepted ask already records the owner's approval. Recovery may
@@ -641,7 +676,7 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 		closed := false
 		if t.DoneAt == nil {
 			close := &taskReviewClose{reason: acceptedNote(s.botLang(ctx), &a), accepted: true,
-				expected: delivery.guard(db.TodoReviewGuard{OwnerPassAt: &a.AskedAt})}
+				expected: reviewDeliveryGuard(delivery, db.TodoReviewGuard{OwnerPassAt: &a.AskedAt})}
 			err := s.checkLocalDelivery(ctx, id, delivery)
 			if err == nil {
 				var row *db.TodoRow
@@ -670,10 +705,10 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 			}
 		}
 		v, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-			if v.State != reviewUserCheck {
+			if v.State != todobook.ReviewUserCheck {
 				return false
 			}
-			v.State = reviewAccepted
+			v.State = todobook.ReviewAccepted
 			return true
 		})
 		if err != nil {
@@ -688,14 +723,14 @@ func (s *Service) passRound(ctx context.Context, id string, t Todo, a acceptance
 			}
 		}
 		if closed || changed {
-			s.taskReviewed(ctx, v.Supervisor, id, reviewAccepted, "", v)
+			s.taskReviewed(ctx, v.Supervisor, id, todobook.ReviewAccepted, "", v)
 			// The owner's Pass is the acceptance task_review(user_check) deferred: the terminal cleanup the owner
 			// opted into at Start follows it, under the same checks as a direct acceptance (#16948).
 			s.goFinishTaskTerminal(ctx, t)
 		}
 	}
 	completeDismissal()
-	if !ownerCheck || !t.stageVerified {
+	if !ownerCheck || !t.StageVerified {
 		s.taskVerified(ctx, id, a)
 	}
 	return acceptSucceeded(), nil
@@ -706,7 +741,7 @@ func (s *Service) syncOwnerPassPipeline(ctx context.Context, t Todo) error {
 	if !s.rolePipelineOn(ctx) {
 		return nil
 	}
-	_, err := s.syncRolePipelineTaskReviewRequest(ctx, t, reviewAccepted, "", nil, "", time.Now().UTC())
+	_, err := s.syncRolePipelineTaskReviewRequest(ctx, t, todobook.ReviewAccepted, "", nil, "", time.Now().UTC())
 	return err
 }
 

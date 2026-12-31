@@ -14,13 +14,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
-
-const sigTopicFollowup = "topic_followup"
 
 type topicFollowupBook struct {
 	running sync.Mutex
@@ -65,15 +64,7 @@ func (s *Service) sweepTopicFollowupsBounded(now time.Time) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
-	var tasks []Todo
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if taskOpen(*t) && t.Thread != nil && t.Thread.Channel == "feishu" &&
-			parkReplyID(t.Thread.ChatID) && parkReplyID(t.Thread.ThreadID) {
-			tasks = append(tasks, copyTodoLocked(t))
-		}
-	}
-	s.todos.mu.RUnlock()
+	tasks := s.todos.topicTasks()
 	if b.asked == nil {
 		b.asked = map[string]time.Time{}
 	}
@@ -291,7 +282,7 @@ func (s *Service) deliverTopicFollowup(ctx context.Context, st topicFollowupStor
 	if !s.topicStillOpen(t) {
 		return nil
 	}
-	g := superviseSignal{Todo: t.ID, Kind: sigTopicFollowup, Thread: t.Thread,
+	g := supervisequeue.Signal{Todo: t.ID, Kind: supervisequeue.SigTopicFollowup, Thread: t.Thread,
 		Key:    topicFollowupKey(t, state),
 		Detail: topicFollowupNote(t, state, delivery)}
 	if p.SupervisorTold {
@@ -308,7 +299,7 @@ func topicFollowupKey(t Todo, state topicFollowupState) string {
 		t.Thread.ChatID, t.Thread.ThreadID, state.Pending.Message.ID, state.Pending.AgentSent)
 }
 
-func (s *Service) topicFollowupDigestEntry(ctx context.Context, g superviseSignal, web string) (prompts.SuperviseEntry, bool, bool) {
+func (s *Service) topicFollowupDigestEntry(ctx context.Context, g supervisequeue.Signal, web string) (prompts.SuperviseEntry, bool, bool) {
 	t, ok := s.todoNow(g.Todo)
 	if !ok {
 		return prompts.SuperviseEntry{}, false, false
@@ -322,7 +313,7 @@ func (s *Service) topicFollowupDigestEntry(ctx context.Context, g superviseSigna
 	}, true, false
 }
 
-func (s *Service) topicFollowupSignalHolds(ctx context.Context, t Todo, g superviseSignal) (bool, error) {
+func (s *Service) topicFollowupSignalHolds(ctx context.Context, t Todo, g supervisequeue.Signal) (bool, error) {
 	st, ok := s.store().(topicFollowupStore)
 	if !ok || !taskOpen(t) || t.Thread == nil || g.Thread == nil || !sameThread(*t.Thread, *g.Thread) {
 		return false, nil
@@ -341,18 +332,18 @@ func (s *Service) topicFollowupSignalHolds(ctx context.Context, t Todo, g superv
 	p := record.Followups.Pending // none once the queue's copy is marked: the topic then still knows its message, unless bound anew
 	known := func(id string) bool { return strings.HasSuffix(g.Key, "/"+id+"/true") }
 	before := t.ReopenedAt != nil && t.ReopenedAt.After(record.Followups.Since) // of the round before: the next read of the topic starts anew
-	return !before && sameThread(record.TodoThread, *t.Thread) && (p == nil && g.queuedCopy && slices.ContainsFunc(record.Followups.Seen, known) ||
-		p != nil && (g.queuedCopy || !p.SupervisorTold) && topicFollowupKey(t, record.Followups) == g.Key), nil
+	return !before && sameThread(record.TodoThread, *t.Thread) && (p == nil && g.QueuedCopy && slices.ContainsFunc(record.Followups.Seen, known) ||
+		p != nil && (g.QueuedCopy || !p.SupervisorTold) && topicFollowupKey(t, record.Followups) == g.Key), nil
 }
 
 // A digest's provisional "sent" reservation is not delivery. Only its accepted/told callback commits this receipt.
-func (s *Service) topicFollowupsTold(ctx context.Context, list []superviseSignal) {
+func (s *Service) topicFollowupsTold(ctx context.Context, list []supervisequeue.Signal) {
 	st, ok := s.store().(topicFollowupStore)
 	if !ok {
 		return
 	}
 	for _, g := range list {
-		if g.Kind != sigTopicFollowup {
+		if g.Kind != supervisequeue.SigTopicFollowup {
 			continue
 		}
 		t, exists := s.todoNow(g.Todo)
@@ -373,7 +364,7 @@ func (s *Service) topicFollowupsTold(ctx context.Context, list []superviseSignal
 		cancel()
 		if err != nil {
 			s.logf("task %s: keep linked-topic supervisor receipt: %v", t.ID, err)
-			s.restoreDigest([]superviseSignal{g}, time.Time{}, time.Time{})
+			s.restoreDigest([]supervisequeue.Signal{g}, time.Time{}, time.Time{})
 		}
 	}
 }

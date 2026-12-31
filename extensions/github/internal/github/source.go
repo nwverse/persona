@@ -86,6 +86,16 @@ func (c *Connector) kickCheck() {
 	}
 }
 
+func (c *Connector) kickWatch() {
+	if c.watchPoke == nil {
+		return
+	}
+	select {
+	case c.watchPoke <- struct{}{}:
+	default:
+	}
+}
+
 // RequiredScope is a scope the connector needs and what does not work without it.
 type RequiredScope struct {
 	Scope   string   `json:"scope"`

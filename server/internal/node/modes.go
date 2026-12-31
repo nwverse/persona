@@ -1,20 +1,30 @@
 package node
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	assistantguest "github.com/nwverse/persona/server/internal/node/assistant/guest"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
+	"github.com/nwverse/persona/server/internal/node/machineops/launchers"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -22,23 +32,9 @@ import (
 
 const effortAuto = modelpool.EffortAuto
 
-var processArgv = updateProcessArgv
+var processArgv = doctor.ProcessArgv
 
 func claudeCanBypass(pid int) bool { return modelpool.ProcessCanBypass(pid, processArgv) }
-
-type sessionModes struct {
-	Mode, Effort     string
-	ModeAt, EffortAt time.Time
-	agyEffortModel   string
-	ack              runtimeModeAck
-	AutoDegraded     bool
-	AutoDegradedSet  bool
-	Codex            *codexPending
-	App              *codexAppPick
-	Model            *pendingModel
-	Awaited          *awaitedModel
-	Ultracode        *ultracodeState // independent, session-only workflow switch (ultracode.go)
-}
 
 func validModes(mode, effort string) error {
 	if err := modelpool.ValidateModeEffort(mode, effort); err != nil {
@@ -75,90 +71,85 @@ func (p assistantValidationPort) StateLauncher(id string) string {
 	if p.n.state == nil {
 		return ""
 	}
-	if st, ok := p.n.state.get(id); ok {
-		return st.Launcher
+	if st, ok := p.n.state.Get(id); ok {
+		return st.Launcher()
 	}
 	return ""
 }
 func (p assistantValidationPort) ConversationAgent(id string) string {
 	return p.n.conversationAgent(id)
 }
-func (n *Node) setProcModelEffort(p *nodeassistant.Process, effort string, setProcEffort bool) {
-	if p == nil {
-		return
-	}
-	if launcher, model, stale := p.EffortChanged(effort, setProcEffort); stale {
-		p.EffortFingerprinted(effort, n.executionFingerprint(launcher, executionOf(p, model)))
-	}
-}
 
+// claudeGatewayDefaultMode returns proto.ModeDefault when a fresh Claude Code start with no explicit permission mode
+// talks to a non-Anthropic gateway without a configured auto-mode classifier server and without a non-auto
+// permissions.defaultMode. Newer Claude Code releases otherwise default to auto mode, where every tool call fails with
+// no classifier verdict behind a model gateway.
 func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir string, managed proto.ManagedLauncher, managedHere bool) string {
-	return modelpool.ClaudeGatewayDefaultMode(ctx, launcher, cwd, configDir, managed, managedHere, gatewayPort{n})
+	if dir := n.claudeStartDir.Load(); configDir == "" && dir != nil && *dir != "" {
+		configDir = proto.ExpandHome(*dir, n.home)
+	}
+	var probe mprobe.Probe
+	var args []string
+	if managedHere {
+		if !agentexec.IsClaudeAgentType(managed.AgentType()) {
+			return ""
+		}
+		args, configDir = managed.Args, cmp.Or(configDir, launchers.ManagedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"])
+	} else {
+		if launcher != "" && !agentexec.IsClaudeAgentType(launcher) {
+			if agent := launcherAgentType(launcher); agent != "" && !agentexec.IsClaudeAgentType(agent) {
+				return ""
+			}
+			if p, err := n.keptProbe(ctx, launcher); err == nil {
+				probe, args, configDir = p, p.Args, cmp.Or(configDir, p.Env["CLAUDE_CONFIG_DIR"])
+			}
+		}
+		configDir = cmp.Or(configDir, os.Getenv("CLAUDE_CONFIG_DIR"))
+	}
+	if claude.ArgsPermissionMode(args) != "" {
+		return ""
+	}
+	if configDir == "" && n.home != "" {
+		configDir = filepath.Join(n.home, ".claude")
+	}
+	own := launchers.SettingsArg(args)
+	endpoint := modelswitch.ManagedBaseURL(managed)
+	if !managedHere {
+		endpoint, _ = claudeEndpoint(probe, own, configDir, cwd, n.home)
+	}
+	anthropic := modelswitch.AnthropicEndpoint(endpoint)
+	classifier, mode := "", ""
+	if !anthropic {
+		set := false
+		if managedHere {
+			for _, kv := range modelswitch.LauncherEnvVars(managed.Env) {
+				if kv[0] == modelpool.AutoModeServerEnv {
+					classifier, set = kv[1], true
+				}
+			}
+		}
+		if !set {
+			classifier = claudeEffectiveEnv(probe, own, configDir, cwd, n.home, modelpool.AutoModeServerEnv)
+		}
+		mode = n.claudeSettingsDefaultMode(args, cwd, configDir)
+	}
+	return modelpool.GatewayDefaultMode(anthropic, classifier, mode)
 }
 
-type gatewayPort struct{ n *Node }
-
-func (g gatewayPort) Home() string { return g.n.home }
-func (g gatewayPort) StartDirRaw() string {
-	if dir := g.n.claudeStartDir.Load(); dir != nil {
-		return *dir
-	}
-	return ""
+// claudeSettingsDefaultMode reads permissions.defaultMode from the settings a Claude Code started with args takes.
+func (n *Node) claudeSettingsDefaultMode(args []string, cwd, configDir string) string {
+	return claude.SettingsDefaultMode(claudeManagedSettingsFiles(),
+		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs}, args, cwd, configDir, n.home)
 }
-func (g gatewayPort) KeptProbe(ctx context.Context, launcher string) (any, []string, string, bool) {
-	p, err := g.n.keptProbe(ctx, launcher)
-	if err != nil {
-		return nil, nil, "", false
-	}
-	return p, p.Args, p.Env["CLAUDE_CONFIG_DIR"], true
-}
-func (g gatewayPort) ManagedBaseURL(managed proto.ManagedLauncher) string {
-	return managedBaseURL(managed)
-}
-func (g gatewayPort) AnthropicEndpoint(endpoint string) bool { return anthropicEndpoint(endpoint) }
-func (g gatewayPort) SettingsArg(args []string) string       { return settingsArg(args) }
-func (g gatewayPort) ManagedConfigDir(managed proto.ManagedLauncher) string {
-	return managedSettingsEnv(managed)["CLAUDE_CONFIG_DIR"]
-}
-func (g gatewayPort) LauncherEnvVars(raw string) [][2]string { return launcherEnvVars(raw) }
-func (g gatewayPort) EffectiveEnv(probe any, ownSettings, configDir, cwd, home, key string) string {
-	p, _ := probe.(Probe)
-	return claudeEffectiveEnv(p, ownSettings, configDir, cwd, home, key)
-}
-func (g gatewayPort) Endpoint(probe any, ownSettings, configDir, cwd, home string) string {
-	p, _ := probe.(Probe)
-	endpoint, _ := claudeEndpoint(p, ownSettings, configDir, cwd, home)
-	return endpoint
-}
-func (g gatewayPort) SettingsDefaultMode(args []string, cwd, configDir, home string) string {
-	return claude.SettingsDefaultMode(
-		claudeManagedSettingsFiles(),
-		[][]string{claudeManagedSettingsDirs, claudeLinuxManagedSettingsDirs},
-		args, cwd, configDir, home,
-	)
-}
-func (g gatewayPort) AgentType(launcher string) string { return launcherAgentType(launcher) }
-func (g gatewayPort) Getenv(key string) string         { return os.Getenv(key) }
 func (n *Node) setAutoDegraded(id string, degraded bool) {
 	if id == "" {
 		return
 	}
 	n.mu.Lock()
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
-	}
-	m := n.modes[id]
-	m.AutoDegraded, m.AutoDegradedSet = degraded, true
-	n.modes[id] = m
+	n.settings.SetDegraded(id, degraded)
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.update(id, func(st *sessionState) bool {
-			if st.AutoDegraded == degraded {
-				return false
-			}
-			st.AutoDegraded = degraded
-			return true
-		})
+		n.state.SetAutoDegraded(id, degraded)
 	}
 }
 func (n *Node) autoDegradedOf(id string) bool {
@@ -166,79 +157,52 @@ func (n *Node) autoDegradedOf(id string) bool {
 		return false
 	}
 	n.mu.Lock()
-	m, ok := n.modes[id]
+	on, set := n.settings.Degraded(id)
 	n.mu.Unlock()
-	if ok && m.AutoDegradedSet {
-		return m.AutoDegraded
+	if set {
+		return on
 	}
 	if n.state != nil {
-		if st, found := n.state.get(id); found {
-			return st.AutoDegraded
+		if st, found := n.state.Get(id); found {
+			return st.AutoDegraded()
 		}
 	}
 	return false
 }
 
-type runtimeModeAck struct {
-	mode string
-	host *runtimeConn
-}
-
+// setRuntimeModeAck records the mode runtime connection h confirmed for a session, "" for none. The late word of a
+// connection the session no longer belongs to cannot take back what another one confirmed; a reconnected runtime's new
+// connection can, before it lists the session too.
 func (n *Node) setRuntimeModeAck(id string, h *runtimeConn, mode string) {
+	seen := n.runtimeModeAckOf(id)
+	if mode == "" && !seen.By(nil) && !seen.By(h) {
+		if current, _, _ := n.runtimes.belongs(id); current != nil && current != h {
+			return
+		}
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
-	}
-	m := n.modes[id]
-	m.ack = runtimeModeAck{}
-	if mode != "" && h != nil {
-		m.ack = runtimeModeAck{mode: mode, host: h}
-	}
-	n.modes[id] = m
+	n.settings.SettleAck(id, seen, modelpool.NewConfirmation(mode, h))
 }
-func (n *Node) runtimeModeAckOf(id string) runtimeModeAck {
+func (n *Node) runtimeModeAckOf(id string) modelpool.Confirmation {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.modes[id].ack
+	return n.settings.Ack(id)
 }
 
 // clearModesOnReadonlyBind drops stale mode ack/cache after a bind so a delayed event cannot resurrect bypass.
 func (n *Node) clearModesOnReadonlyBind(id string, h *runtimeConn) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
-	}
-	m := n.modes[id]
-	m.ack = runtimeModeAck{}
-	m.Mode = runtimeextras.ClearWritableMode(m.Mode)
-	n.modes[id] = m
+	n.settings.ClearOnReadonlyBind(id, runtimeextras.ClearWritableMode)
 }
 func (n *Node) noteModes(id, mode, effort string) {
-	now := time.Now()
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.modes == nil {
-		n.modes = map[string]sessionModes{}
-	}
-	m := n.modes[id]
-	if mode != "" {
-		m.Mode, m.ModeAt = mode, now
-	}
-	if effort != "" {
-		m.Effort, m.EffortAt = effort, now
-	}
-	n.modes[id] = m
+	n.noteModesLocked(id, mode, effort)
 }
-func (n *Node) persistModes(id, mode, effort string, explicit ...bool) {
-	n.persistModesIn(id, "", mode, effort, explicit...)
-}
-func (n *Node) persistModesIn(id, cwd, mode, effort string, explicit ...bool) {
-	n.writeModes(id, cwd, mode, effort, len(explicit) > 0 && explicit[0], false)
-}
-func (n *Node) persistModesWithModelEffort(id, cwd, mode, effort string, explicit bool) {
-	n.writeModes(id, cwd, mode, effort, explicit, true)
+func (n *Node) noteModesLocked(id, mode, effort string) {
+	n.settings.Note(id, mode, effort, time.Now())
 }
 func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bool) {
 	if n.state == nil || id == "" || (mode == "" && effort == "") {
@@ -249,37 +213,14 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 		prevMode, _ = n.modesOf(id)
 	}
 	if cwd == "" {
-		if _, ok := n.state.get(id); !ok {
+		if _, ok := n.state.Get(id); !ok {
 			cwd = n.sessionCwd(id)
 		}
 	}
-	n.state.updateOrCreate(id, sessionState{Cwd: cwd}, func(st *sessionState) bool {
-		mode = runtimeextras.ReadonlyWriteMode(st.DispatchReadonly, st.EnforceReadonlyRuntime != "", mode)
-		patch := modelpool.PlanModesWrite(st.Cwd, st.AppMode, st.AppModeExplicit, st.AppEffort, st.ModelEffort, cwd, mode, effort, explicit, modelEffort)
-		changed := patch.Changed()
-		if patch.SetCwd() {
-			st.Cwd = patch.Cwd()
-		}
-		if preserveOrClearPlanThen(st, prevMode, mode, false) {
-			changed = true
-		}
-		if patch.SetAppMode() {
-			st.AppMode = patch.AppMode()
-		}
-		if patch.SetExplicit() {
-			st.AppModeExplicit = true
-		}
-		if patch.SetAppEffort() {
-			st.AppEffort = patch.AppEffort()
-		}
-		if patch.SetModelEffort() {
-			st.ModelEffort = patch.ModelEffort()
-		}
-		return changed
-	})
+	n.state.SaveModes(id, cwd, mode, effort, prevMode, explicit, modelEffort)
 }
-func claudeResumeRecord(st sessionState) bool {
-	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit, st.Pane, st.Launcher, launcherAgentType(st.Launcher), st.ExternalResume)
+func claudeResumeRecord(st record.View) bool {
+	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit(), st.Pane(), st.Launcher(), launcherAgentType(st.Launcher()), st.ExternalResume())
 }
 func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
 	return n.currentModesWithEffort(id, m, "", time.Time{})
@@ -288,19 +229,16 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	appMode, appEffort := "", ""
 	resumeRecord, appModeAfterTranscript := false, false
 	if n.state != nil {
-		if st, ok := n.state.get(id); ok {
-			appMode, appEffort = st.AppMode, st.AppEffort
+		if st, ok := n.state.Get(id); ok {
+			appMode, appEffort = st.AppMode(), st.AppEffort()
 			resumeRecord = claudeResumeRecord(st)
-			appModeAfterTranscript = st.AppModeAt > 0 && time.Unix(0, st.AppModeAt).After(m.modeAt)
+			appModeAfterTranscript = st.AppModeAt() > 0 && time.Unix(0, st.AppModeAt()).After(m.modeAt)
 		}
 	}
 	var memoryMode, memoryEffort string
 	var memoryModeAt, memoryEffortAt time.Time
 	n.mu.Lock()
-	if set, ok := n.modes[id]; ok {
-		memoryMode, memoryEffort = set.Mode, set.Effort
-		memoryModeAt, memoryEffortAt = set.ModeAt, set.EffortAt
-	}
+	memoryMode, memoryEffort, memoryModeAt, memoryEffortAt = n.settings.ModeEffort(id)
 	n.mu.Unlock()
 	return modelpool.MergeModes(modelpool.NewModeMerge(
 		m.mode, m.effort, m.sandbox, m.modeAt, m.effortAt, n.isAssistantSession(id),
@@ -310,15 +248,9 @@ func (n *Node) currentModesWithEffort(id string, m quickMeta, confirmed string, 
 	))
 }
 func (n *Node) modesOf(id string) (mode, effort string) {
-	var m quickMeta
-	if p := n.transcriptPath(id); p != "" {
-		if st, err := os.Stat(p); err == nil {
-			m = n.meta(p, st)
-		}
-	}
-	a := n.panes.View().Agent(id)
+	m, a := n.metaOf(id), n.panes.View().Agent(id)
 	if a.Agent == "claude" && a.PaneID != "" {
-		confirmed, at := n.switches().EffortSnapshot(id, a.PaneID)
+		confirmed, at := n.books().Picks().EffortSnapshot(id, a.PaneID)
 		if !at.IsZero() {
 			return n.currentModesWithEffort(id, m, confirmed, at)
 		}
@@ -337,35 +269,25 @@ func (n *Node) setModes(ctx context.Context, id, mode, effort string) error {
 func (n *Node) updateModes(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string) error {
 	return n.updateModesWithInput(ctx, id, mode, effort, pending, changed, appliedKind, nil)
 }
-func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued *recordwire.QueuedModel) error {
-	var q any
-	if queued != nil {
-		q = queued
-	}
-	return modelpool.UpdateModes(ctx, id, mode, effort, pending, changed, appliedKind, q, updateDeps{n})
-}
 
-type updateDeps struct{ n *Node }
+// conversationEditor is this node to the assistant's pending setting edits (sessionexec/assistant).
+type conversationEditor struct{ n *Node }
 
-func (d updateDeps) EditAgent(ctx context.Context, id string) string {
-	st, _ := d.n.state.get(id)
-	return d.n.assistantConversationAgent(ctx, id, st)
+func (e conversationEditor) EditAgent(ctx context.Context, id string) string {
+	st, _ := e.n.state.Get(id)
+	return e.n.assistantConversationAgent(ctx, id, st)
 }
-
-func (d updateDeps) ReportModeRestart(id, mode, outcome, reason string) {
-	d.n.reportModeRestart(id, mode, outcome, reason)
+func (e conversationEditor) ReportModeRestart(id, mode, outcome, reason string) {
+	e.n.reportModeRestart(id, mode, outcome, reason)
 }
-
-func (d updateDeps) EditConversationModes(ctx context.Context, id, mode, effort string) (string, error) {
-	return d.n.assistantExec().EditConversationModes(ctx, d, id, mode, effort)
-}
+func (e conversationEditor) NotifySessions() { e.n.notifySessions() }
 
 func (n *Node) flushConversationEdit(ctx context.Context, id string) error {
-	return n.assistantExec().FlushConversationEdit(ctx, updateDeps{n}, id)
+	return n.assistantExec().FlushConversationEdit(ctx, conversationEditor{n}, id)
 }
 
 func (n *Node) settleConversationEdit(p *nodeassistant.Process) {
-	if err := n.assistantExec().SettleConversationEdit(updateDeps{n}, p.ID(), func() { n.settleSoon(p) }); err != nil {
+	if err := n.assistantExec().SettleConversationEdit(conversationEditor{n}, p.ID(), func() { n.settleSoon(p) }); err != nil {
 		n.logf("assistant %s: deferred settings refused: %v", short(p.ID()), err)
 	}
 }
@@ -375,7 +297,7 @@ func (n *Node) conversationEditBlocked(id string, p *nodeassistant.Process) bool
 		return true
 	}
 	n.mu.Lock()
-	blocked := n.hookFlights.active(id) || n.recoveryReg().Lookup(id) != nil
+	blocked := n.hookFlights.active(id) || n.recoveries().Of(id) != nil
 	n.mu.Unlock()
 	if blocked || p == nil {
 		return blocked
@@ -386,49 +308,35 @@ func (n *Node) conversationEditBlocked(id string, p *nodeassistant.Process) bool
 
 // Called with Writes held. Never put a future mode into AppMode: approval,
 // source authority and write-boundary checks read it during the current turn.
-func (d updateDeps) ApplyConversationEdit(ctx context.Context, id, mode, effort string) (string, error) {
-	n := d.n
-	st, _ := n.state.get(id)
-	if st.SegmentRetired || st.IsSubagent || st.Guest != nil || st.GuestKind != "" || st.RuntimeAssistant || st.Origin == originInbox || st.DispatchReadonly && mode != "" || n.assistantOrigin(id) == originInbox {
+func (c conversationEditor) ApplyConversationEdit(ctx context.Context, id, mode, effort string) (string, error) {
+	n := c.n
+	st, _ := n.state.Get(id)
+	if st.SegmentRetired() || st.IsSubagent() || st.Guest() != nil || st.GuestKind() != "" || st.RuntimeAssistant() || st.Origin() == originInbox || st.DispatchReadonly() && mode != "" || n.assistantOrigin(id) == originInbox {
 		return "", refusal(proto.CodeModesUnsupported, i18n.T(i18n.From(ctx), "rpc-errors.session_modes_unavailable"), map[string]any{"delivered": "none"})
 	}
 	if err := n.validAssistantSessionModes(ctx, id, mode, effort); err != nil {
 		return "", err
 	}
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	if p != nil {
-		if err := checkFixedAssistantEffort(p.StartedWith().FixedEffort, effort); err != nil {
-			return "", err
-		}
-		defer p.HoldSettings()()
-	}
-	// checkCodexAssistantPick may write live thread settings. Only its pure
-	// admission checks are safe before the current turn and asks have ended.
-	codex := n.conversationAgent(id) == "codex"
-	if codex && p != nil && p.Codex() != nil {
-		execution := p.Runs()
-		if err := p.Codex().CheckModelEffort(execution.Model, effort); err != nil {
-			return "", err
-		}
-		if mode != "" && (p.StartedWith().Guest || p.Origin() == originInbox || mode == proto.ModeBypass && codexModeIsReadOnly(st.AppMode) || (execution.IsMain || st.IsMain) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)) {
-			return "", nodeassistant.CodexPermissionUnavailable(ctx)
-		}
-	}
-	return n.assistantExec().ApplyAtBoundary(ctx, conversationRuntime{d, p, mode}, id, mode, effort, codex)
+	p := n.localSessionProc(id)
+	edit := nodeassistant.NewSettingsEdit(id, p, mode, effort, n.conversationAgent(id))
+	return edit.AtBoundary(ctx, c, n.assistantExec().Life(), conversationRuntime{n, p, mode, st})
 }
 
 // conversationRuntime pins the process selected under the settings lock.
 // A replacement cannot inherit a control request sent to the previous process.
 type conversationRuntime struct {
-	updateDeps
+	n    *Node
 	proc *nodeassistant.Process
 	mode string // the permission mode the edit asks for, "" for none
+	st   record.View
+}
+
+func (r conversationRuntime) BarsCodexMode(ctx context.Context, execution modelswitch.Execution) bool {
+	return r.mode == proto.ModeBypass && codexModeIsReadOnly(r.st.AppMode()) || r.n.codexMainBarred(ctx, execution, r.st, r.proc)
 }
 
 // EditBlocked does not count Codex's background terminals as work, unless the mode needs a new process: that one
-// would kill them, and until then every send would be refused (errAssistantOriginBusy).
+// would kill them, and until then every send would be refused (nodeassistant.ErrOriginBusy).
 func (r conversationRuntime) EditBlocked(id string) bool {
 	p := r.proc
 	r.n.mu.Lock()
@@ -449,314 +357,537 @@ func (r conversationRuntime) RetryEdit() {
 	}
 }
 
-func (r conversationRuntime) ApplyCodexPick(ctx context.Context, id, mode, effort string) error {
-	return r.n.checkCodexAssistantPick(ctx, id, mode, effort)
-}
+// The rest is this node to a change of an assistant conversation's settings (nodeassistant.SettingsHost).
 
-func (r conversationRuntime) LiveAgent() string {
-	if r.proc == nil || !r.proc.Alive() {
-		return ""
+func (c conversationEditor) WantedModes(id string, p *nodeassistant.Process) (mode, effort string) {
+	n := c.n
+	if p != nil {
+		n = ownerOf(p, n)
 	}
-	return r.proc.StartedWith().Agent
+	mode, effort = n.modesOf(id)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.settings.Effort(id) == effortAuto {
+		effort = effortAuto // the level in the transcript is what auto came to, not a new choice
+	}
+	return mode, effort
 }
 
-func (r conversationRuntime) EditNeedsRestart(mode, effort string) bool {
-	return r.proc.EditNeedsRestart(mode, effort)
+func (c conversationEditor) CheckGuest(p *nodeassistant.Process, mode string) (bool, error) {
+	guest, _, _, _, _ := ownerOf(p, c.n).guests(nil).Resolve(p.ID(), p.StartedWith().Cwd)
+	if guest && mode != "" && mode != proto.ModeDefault {
+		return true, assistantguest.ErrAgent
+	}
+	return guest, nil
 }
 
-func (r conversationRuntime) ApplyLive(ctx context.Context, mode, effort string) error {
-	return r.n.setAssistantModes(ctx, r.proc, mode, effort, true)
-}
-
-func (r conversationRuntime) StopIdle(id string) bool {
-	if !r.n.stopIdleAssistant(id, r.proc) {
+func (c conversationEditor) KeepConfirmed(p *nodeassistant.Process, mode, effort string, explicit bool) bool {
+	n, id := ownerOf(p, c.n), p.ID()
+	n.mu.Lock()
+	if now := n.processes.Session(id); now != nil && now != p {
+		n.mu.Unlock()
 		return false
 	}
-	r.n.forgetCacheWarm(id)
+	n.noteModesLocked(id, mode, effort)
+	n.mu.Unlock()
+	n.writeModes(id, p.StartedWith().Cwd, mode, effort, explicit, true)
 	return true
 }
 
-func (r conversationRuntime) RecordEffort(effort string) {
-	r.n.setProcModelEffort(r.proc, effort, false)
+func (c conversationEditor) KeepModes(id, mode, effort string, explicit bool) {
+	c.n.noteModes(id, mode, effort)
+	c.n.writeModes(id, "", mode, effort, explicit, true)
 }
 
-func (d updateDeps) AwaitStateLoaded(ctx context.Context) error { return d.n.awaitStateLoaded(ctx) }
-func (d updateDeps) GuestInfo(id string) modelpool.GuestInfo {
-	g, room, kind, tools, cwd := d.n.guestSessionInfo(id, "")
-	return modelpool.NewGuestInfo(g, room, kind, tools, cwd)
+func (c conversationEditor) PreservePlanThen(id, before, mode string) {
+	c.n.state.PreservePlanThen(id, before, mode)
 }
-func (d updateDeps) IsSubagentID(id string) bool { return strings.Contains(id, subagentSep) }
-func (d updateDeps) GuestToolsRefusal(kind string, tools []string, isRoom bool) error {
-	if checkGuestToolsForKind(kind, tools) == nil {
-		return nil
-	}
-	if isRoom {
-		return errRoomRecord
-	}
-	return errGuestAgent
+
+func (c conversationEditor) SetAutoDegraded(id string, degraded bool) {
+	c.n.setAutoDegraded(id, degraded)
 }
-func (d updateDeps) IsAssistantSession(id string) bool { return d.n.isAssistantSession(id) }
-func (d updateDeps) SwitchingRefusal(id string) error  { return d.n.switchingRefusal(id) }
-func (d updateDeps) TryCodexEffort(ctx context.Context, id, mode, effort string) (bool, bool, error) {
-	if d.n.isAssistantSession(id) {
-		if err := d.n.checkCodexAssistantPick(ctx, id, mode, effort); err != nil {
-			return true, false, err
+
+func (c conversationEditor) ApplyCodexPick(ctx context.Context, id, mode, effort string) error {
+	return c.n.checkCodexAssistantPick(ctx, id, mode, effort)
+}
+
+func (c conversationEditor) StopIdle(id string, p *nodeassistant.Process, inLife bool) (stopped, replaced bool) {
+	if !inLife {
+		unlock, ok := c.n.assistantExec().Life().TryTake(id)
+		if !ok {
+			return false, c.n.localSessionProc(id) != p
 		}
-		return false, false, nil
+		defer unlock()
 	}
-	c, t, ok := d.n.codexEffortThreadCtx(ctx, id)
-	if !ok {
-		return false, false, nil
+	if c.n.stopIdleAssistant(id, p) {
+		c.n.forgetCacheWarm(id)
+		return true, false
 	}
-	wait, err := d.n.setCodexSettings(ctx, id, c, t, "", mode, effort)
-	return true, err == nil && !wait, err
+	return false, c.n.localSessionProc(id) != p
 }
-func (d updateDeps) ValidAssistantSessionModes(ctx context.Context, id, mode, effort string) error {
-	return d.n.validAssistantSessionModes(ctx, id, mode, effort)
+
+func (c conversationEditor) EffortFingerprint(p *nodeassistant.Process, launcher string, model modelswitch.Execution) string {
+	return ownerOf(p, c.n).executionFingerprint(launcher, executionOf(p, model))
 }
-func (d updateDeps) AssistantOrigin(id string) string   { return d.n.assistantOrigin(id) }
-func (d updateDeps) ConversationAgent(id string) string { return d.n.conversationAgent(id) }
-func (d updateDeps) RuntimeAssistant(id string) bool    { return d.n.runtimeAssistant(id) }
-func (d updateDeps) IsDispatchReadonly(id string) bool {
-	return d.n.isReadonlyProtected(nil, id)
-}
-func (d updateDeps) ValidModes(mode, effort string) error { return validModes(mode, effort) }
-func (d updateDeps) HasCodexPath(id string) bool          { return d.n.codexPath(id) != "" }
-func (d updateDeps) HasTraexPath(id string) bool          { return d.n.traexPath(id) != "" }
-func (d updateDeps) Refuse(code, message string, data json.RawMessage) error {
-	return refusal(code, message, rawMap(data))
-}
-func (d updateDeps) RefuseI18n(ctx context.Context, code, key string, data json.RawMessage) error {
-	return refusal(code, i18n.T(i18n.From(ctx), key), rawMap(data))
-}
-func (d updateDeps) PartialErr(err error) error        { return partialModesErr(err) }
-func (d updateDeps) NoPaneForModes(id string) error    { return d.n.noPaneForModes(id) }
-func (d updateDeps) DialogMessage() string             { return dialogMessage }
-func (d updateDeps) GuestAgentError() error            { return errGuestAgent }
-func (d updateDeps) NoteModes(id, mode, effort string) { d.n.noteModes(id, mode, effort) }
-func (d updateDeps) PersistModes(id, mode, effort string, explicit bool) {
-	d.n.persistModes(id, mode, effort, explicit)
-}
-func (d updateDeps) PersistModesWithModelEffort(id, cwd, mode, effort string, explicit bool) {
-	d.n.persistModesWithModelEffort(id, cwd, mode, effort, explicit)
-}
-func (d updateDeps) NotifySessions()                          { d.n.notifySessions() }
-func (d updateDeps) SetAutoDegraded(id string, degraded bool) { d.n.setAutoDegraded(id, degraded) }
-func (d updateDeps) SetRuntimeModeAck(id string, h any, mode string) {
-	d.n.setRuntimeModeAck(id, h.(*runtimeConn), mode)
-}
-func (d updateDeps) SetProcModelEffort(proc any, effort string, set bool) {
-	d.n.setProcModelEffort(proc.(*nodeassistant.Process), effort, set)
-}
-func (d updateDeps) RevokeGuest(id, kind string) { d.n.state.revokeGuest(id, kind) }
-func (d updateDeps) SessionProc(id string) any {
-	d.n.mu.Lock()
-	p := d.n.processes.Session(id)
-	d.n.mu.Unlock()
+
+func (c conversationEditor) NotifySettings(p *nodeassistant.Process) {
 	if p == nil {
+		c.n.notifySessions()
+		return
+	}
+	ownerOf(p, c.n).notifySessions()
+}
+
+// modesEdit is one request to change session id's mode, effort or both, and where its caller learns the outcome.
+type modesEdit struct {
+	id, mode, effort string
+	pending, changed *bool
+	applied          *string // when the pick takes effect: "restart", "resume", "queued" ("" for now)
+	queued           *recordwire.QueuedModel
+}
+
+func (e *modesEdit) markChanged() {
+	if e.changed != nil {
+		*e.changed = true
+	}
+}
+func (e *modesEdit) appliedAs(kind string) {
+	if e.applied != nil {
+		*e.applied = kind
+	}
+}
+
+func (n *Node) updateModesWithInput(ctx context.Context, id, mode, effort string, pending, changed *bool, appliedKind *string, queued *recordwire.QueuedModel) error {
+	if mode == "" && effort == "" {
 		return nil
 	}
-	return p
-}
-func (d updateDeps) ProcAlive(proc any) bool { return proc.(*nodeassistant.Process).Alive() }
-func (d updateDeps) ProcAgent(proc any) string {
-	return proc.(*nodeassistant.Process).StartedWith().Agent
-}
-func (d updateDeps) HoldProcSettings(proc any) (release func()) {
-	return proc.(*nodeassistant.Process).HoldSettings()
-}
-func (d updateDeps) ProcEffortRestart(proc any, effort string) bool {
-	return proc.(*nodeassistant.Process).EffortNeedsRestart(effort)
-}
-func (d updateDeps) ProcNeedsRestart(proc any, mode string) bool {
-	return proc.(*nodeassistant.Process).NeedsRestartFor(mode)
-}
-func (d updateDeps) ProcTuiOnly(proc any) bool {
-	return proc.(*nodeassistant.Process).Interactive()
-}
-func (d updateDeps) StopIdleForModeRestart(id string, proc any) (bool, bool) {
-	return d.n.stopIdleForModeRestart(id, proc.(*nodeassistant.Process))
-}
-func (d updateDeps) ApplyAssistantModes(ctx context.Context, proc any, mode, effort string) error {
-	return d.n.applyAssistantModes(ctx, proc.(*nodeassistant.Process), mode, effort)
-}
-func (d updateDeps) CcPluginSetSettings(ctx context.Context, id, model, effort string) (bool, error) {
-	return d.n.ccPluginSetSettings(ctx, id, model, effort)
-}
-func (d updateDeps) CanBypassKnown(ctx context.Context, id string) (bool, bool) {
-	return d.n.canBypassKnownIn(ctx, id, nil)
-}
-func (d updateDeps) Restartable(ctx context.Context, id string) error {
-	return d.n.restartable(ctx, id)
-}
-func (d updateDeps) QueueModeRestart(ctx context.Context, id, mode string) error {
-	return d.n.queueModeRestart(ctx, id, mode)
-}
-func (d updateDeps) IsRestartProcessUnknown(err error) bool {
-	return errors.Is(err, errRestartProcessUnknown)
-}
-func (d updateDeps) PaneFor(ctx context.Context, id string) (string, error) {
-	return d.n.paneFor(ctx, id)
-}
-func (d updateDeps) PaneProcessStopped(ctx context.Context, id, pane string) bool {
-	return d.n.paneProcessStopped(ctx, id, pane)
-}
-func (d updateDeps) SaveStopped(ctx context.Context, id, model, mode, effort string) (bool, bool, error) {
-	return d.n.saveStoppedClaudeSettings(ctx, id, model, mode, effort)
-}
-func (d updateDeps) DropModeRestart(id, mode string) bool { return d.n.dropModeRestart(id, mode) }
-func (d updateDeps) InputTurn(ctx context.Context, id string) (func(), error) {
-	return d.n.inputTurn(ctx, id)
-}
-func (d updateDeps) TakeModesInput(id string) func() { return d.n.switches().modesInput.Take(id) }
-func (d updateDeps) DriveModes(id string) func()     { return d.n.driveModes(id) }
-func (d updateDeps) TuiSetMode(ctx context.Context, id, pane, mode string) (bool, error) {
-	return d.n.terminalEdits().DriveMode(ctx, modesPaneDriver{d.n}, id, pane, mode)
-}
-func (d updateDeps) ModesOf(id string) (string, string) { return d.n.modesOf(id) }
-func (d updateDeps) PreservePlanThen(id, prevMode, newMode string) {
-	d.n.preserveSessionPlanThen(id, prevMode, newMode)
-}
-func (d updateDeps) FollowResumeMode(id, mode string) { d.n.followClaudeResumeMode(id, mode, true) }
-func (d updateDeps) QueuedModelInputReady(ctx context.Context, id, pane string, queued any) error {
-	_, err := d.n.terminalEdits().InputReady(ctx, id, pane, queued.(*recordwire.QueuedModel))
-	return err
-}
-func (d updateDeps) OutsideStatus(id string) (string, bool) {
-	c, ok := d.n.outsideClaude(id)
-	return c.Status, ok
-}
-func (d updateDeps) SetTerminalEffort(ctx context.Context, id, pane, effort string, pending *bool, queued bool) error {
-	return d.n.terminalEdits().SetTerminalEffort(ctx, id, pane, effort, pending, queued)
-}
-func (d updateDeps) Belongs(id string) (any, string) {
-	h, label, _ := d.n.runtimes.belongs(id)
-	if h == nil {
-		return nil, label
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
 	}
-	return h, label
-}
-func (d updateDeps) RuntimeSessionFields(id string) modelpool.RuntimeSession {
-	var st sessionState
-	if d.n.state != nil {
-		st, _ = d.n.state.get(id)
+	e := &modesEdit{id, mode, effort, pending, changed, appliedKind, queued}
+	guest, room, kind, tools, cwd := n.guests(nil).Resolve(id, "")
+	if guest {
+		if strings.Contains(id, subagentSep) {
+			return fmt.Errorf("guest subagent sessions do not support mode changes")
+		}
+		if sessionassistant.CheckGuestToolsForKind(kind, tools) != nil {
+			if room {
+				return assistantguest.ErrRoomRecord
+			}
+			return assistantguest.ErrAgent
+		}
+		if mode != "" && mode != "default" {
+			return fmt.Errorf("guest sessions only support default permission mode")
+		}
+		policy := assistantguest.Policy(kind, tools, cwd)
+		return n.updateAssistantModes(ctx, e, &policy, room)
 	}
-	return modelpool.NewRuntimeSession(st.Launcher, st.GuestRoomID)
-}
-func (d updateDeps) OwnerOf(id string) any {
-	h := d.n.runtimes.ownerOf(id)
-	if h == nil {
-		return nil
+	if n.isAssistantSession(id) {
+		return n.updateAssistantModes(ctx, e, nil, false)
 	}
-	return h
-}
-func (d updateDeps) RuntimeSessionID(id string) bool { return runtimeSessionID(id) }
-func (d updateDeps) RuntimeSupportsGuest(h any) bool {
-	return d.n.runtimeSupportsGuest(h.(*runtimeConn))
-}
-func (d updateDeps) RuntimeSupportsInbox(h any) bool {
-	return d.n.runtimeSupportsInbox(h.(*runtimeConn))
-}
-func (d updateDeps) ValidateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error {
-	return d.n.validateGuestRuntimePolicy(isRoom, kind, tools, cwd)
-}
-func (d updateDeps) GuestRuntimeKind(kind string) string { return guestRuntimeKind(kind) }
-func (d updateDeps) RuntimeAssistantCwd(id string) string {
-	var st sessionState
-	if d.n.state != nil {
-		st, _ = d.n.state.get(id)
+	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
+		return err
 	}
-	return d.n.runtimeAssistantCwd(id, "", st)
-}
-func (d updateDeps) GuestEnv(h any) any {
-	env := d.n.guestEnvForRuntime(h.(*runtimeConn))
-	if env == nil {
-		return nil
+	// A Codex thread on its app-server takes Codex's efforts, checked against its model (codex_effort.go).
+	if c, t, ok := n.codexEffortThreadCtx(ctx, id); ok {
+		wait, err := n.setCodexSettings(ctx, id, c, t, "", mode, effort)
+		if err == nil && !wait {
+			e.markChanged()
+		}
+		return err
 	}
-	return env
+	return n.updateTerminalModes(ctx, e)
 }
-func (d updateDeps) AssistantEnv(h any, cwd, id string) any {
-	env := d.n.assistantEnvForRuntime(h.(*runtimeConn), cwd, id)
-	if env == nil {
-		return nil
+
+// inboxModes is a CLI with modes an Inbox conversation may not run in.
+type inboxModes interface {
+	refuseInboxMode(mode string) error
+}
+
+func (traexCLI) refuseInboxMode(mode string) error {
+	if mode == proto.ModePlan {
+		return refusal(proto.CodeModesUnsupported, "TRAE CLI Inbox does not support plan mode", nil)
 	}
-	return env
+	return nil
 }
-func (d updateDeps) RuntimeAgent(h any) string { return h.(*runtimeConn).agent() }
-func (d updateDeps) ApplyAgySessionParams(ctx context.Context, h any, id, launcher string, params json.RawMessage) (json.RawMessage, error) {
-	data := rawMap(params)
-	rc := h.(*runtimeConn)
-	sendMode, _ := data["permission_mode"].(string)
-	_, enforceRO, _, gateErr := d.n.readonlyCallGate(ctx, rc, id, sessionState{}, rc.currentProfileGen(), rc.currentCapGen(), false, sendMode, false, true)
-	if gateErr != nil {
-		return nil, gateErr
+func (agyCLI) refuseInboxMode(mode string) error {
+	if mode == proto.ModePlan || mode == "auto" {
+		return fmt.Errorf("Antigravity Inbox does not support %s mode", mode)
 	}
-	if enforceRO && rc.agent() != agyAgent {
-		data["enforce_readonly"] = true
+	return nil
+}
+
+// updateAssistantModes changes the settings of an assistant conversation, or of a guest's (guest is its policy).
+func (n *Node) updateAssistantModes(ctx context.Context, e *modesEdit, guest *agentexec.GuestPolicy, room bool) error {
+	id, mode, effort := e.id, e.mode, e.effort
+	if err := n.validAssistantSessionModes(ctx, id, mode, effort); err != nil {
+		return err
 	}
-	if err := d.n.applyAgySessionParams(ctx, rc, id, launcher, data, enforceRO, true); err != nil {
-		return nil, err
+	inbox := guest == nil && n.assistantOrigin(id) == originInbox
+	// User edits share the input queue with headless sends. Internal launcher
+	// restoration already owns its lifecycle and has no delivery receipt.
+	if e.applied != nil && guest == nil && !inbox && !n.runtimeAssistant(id) {
+		kind, err := n.assistantExec().EditConversationModes(ctx, conversationEditor{n}, id, mode, effort)
+		if err != nil {
+			return err
+		}
+		if kind != "" {
+			e.appliedAs(kind)
+			if e.pending != nil && kind == "queued" && effort != "" {
+				*e.pending = true
+			}
+			e.markChanged()
+			return nil
+		}
 	}
-	b, err := json.Marshal(data)
-	return b, err
-}
-func (d updateDeps) BeginOrigin(h any, token, origin, launcher, cwd, id string) any {
-	return d.n.runtimes.beginOriginStart(h.(*runtimeConn), token, origin, launcher, cwd, id)
-}
-func (d updateDeps) AbortOrigin(rec any) { d.n.runtimes.abortOriginStart(rec.(*pendingOriginStart)) }
-func (d updateDeps) BeginGuest(h any, token, kind string, tools []string, launcher, cwd, roomID, id string) any {
-	return d.n.runtimes.beginGuestStart(h.(*runtimeConn), token, kind, tools, launcher, cwd, roomID, id)
-}
-func (d updateDeps) AbortGuest(rec any) { d.n.runtimes.abortGuestStart(rec.(*pendingGuestStart)) }
-func (d updateDeps) AbortGuestIfUnattested(rec any) (string, bool) {
-	return d.n.runtimes.abortGuestStartIfUnattested(rec.(*pendingGuestStart))
-}
-func (d updateDeps) CloseUnattested(ctx context.Context, h any, id string) {
-	d.n.closeUnattestedRuntimeSession(ctx, h.(*runtimeConn), id)
-}
-func (d updateDeps) CallSessionModes(ctx context.Context, h any, params json.RawMessage) (string, string, error) {
-	rc := h.(*runtimeConn)
-	data := rawMap(params)
-	sid, _ := data["session_id"].(string)
-	mode, _ := data["permission_mode"].(string)
-	prevEnforce, _ := data["enforce_readonly"].(bool)
-	if sb, ok := data["readonly_sandbox"].([]any); ok && len(sb) > 0 {
-		prevEnforce = true
+	agent := n.conversationAgent(id)
+	if c, ok := n.cli(agent).(inboxModes); ok && inbox {
+		if err := c.refuseInboxMode(mode); err != nil {
+			return err
+		}
 	}
-	_, enforce, st, err := d.n.readonlyCallGate(ctx, rc, sid, sessionState{}, 0, 0, prevEnforce, mode, true, true)
+	if inbox && n.runtimeAssistant(id) {
+		if err := (agyCLI{}).refuseInboxMode(mode); err != nil {
+			return err
+		}
+	}
+	hosted := n.runtimeAssistant(id) || guest != nil && (runtimeSessionID(id) || n.runtimes.ownerOf(id) != nil)
+	if p := n.localSessionProc(id); !hosted || p.TakesSettings() {
+		if guest != nil {
+			agent = ""
+		}
+		// The caller has the conversation to itself, as a launcher switch does.
+		err := nodeassistant.NewSettingsEdit(id, p, mode, effort, agent).AtOnce(ctx, conversationEditor{n})
+		if err == nil {
+			e.markChanged()
+		}
+		return err
+	}
+	prevMode := n.modeBeforePlan(id, mode)
+	mode, autoDegraded, err := n.updateRuntimeModes(ctx, id, mode, effort, guest, room, inbox)
+	if err != nil {
+		return err
+	}
+	n.state.PreservePlanThen(id, prevMode, mode)
+	n.noteModes(id, mode, effort)
+	n.writeModes(id, "", mode, effort, true, true)
+	if autoDegraded || e.mode != "" {
+		n.setAutoDegraded(id, autoDegraded)
+	}
+	n.notifySessions()
+	e.markChanged()
+	return nil
+}
+
+// modeBeforePlan is the mode a pick of plan mode leaves, "" for any other pick.
+func (n *Node) modeBeforePlan(id, mode string) (prev string) {
+	if mode == proto.ModePlan {
+		prev, _ = n.modesOf(id)
+	}
+	return prev
+}
+
+// updateRuntimeModes asks the runtime that hosts session id for the change. It returns the mode to record, "" for
+// none, and whether the runtime took Full access in place of auto. A runtime that is away or did not answer changes
+// nothing about an ordinary conversation's pick: its next message carries it.
+func (n *Node) updateRuntimeModes(ctx context.Context, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
+	readonly := func() bool { return guest == nil && n.isReadonlyProtected(nil, id) }
+	requested := mode
+	h, label, _ := n.runtimes.belongs(id)
+	var st record.View
+	if n.state != nil {
+		st, _ = n.state.Get(id)
+	}
+	if h == nil && (inbox || guest != nil) {
+		return "", false, n.runtimeAway(ctx, cmp.Or(label, st.Launcher()))
+	}
+	if mode != "" && readonly() {
+		return "", false, modelpool.ReadonlyModesRefused(ctx)
+	}
+	if h != nil {
+		if mode, degraded, err = n.askRuntimeModes(ctx, h, st, id, mode, effort, guest, room, inbox); err != nil {
+			return "", false, err
+		}
+	}
+	if (requested != "" || mode != "" && mode != proto.ModeDefault) && readonly() {
+		return "", false, modelpool.ReadonlyModesRefused(ctx)
+	}
+	return mode, degraded, nil
+}
+
+func (n *Node) askRuntimeModes(ctx context.Context, h *runtimeConn, st record.View, id, mode, effort string, guest *agentexec.GuestPolicy, room, inbox bool) (applied string, degraded bool, err error) {
+	if guest != nil && !n.runtimeSupportsGuest(h) {
+		return "", false, assistantguest.ErrAgent
+	}
+	if inbox && !n.runtimeSupportsInbox(h) {
+		return "", false, refusal("launcher_incompatible", i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
+			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"})
+	}
+	params := map[string]any{"session_id": id, "permission_mode": mode, "effort": effort, "assistant": true}
+	var cwd string
+	if guest != nil {
+		if err := n.guestPaths(nil).ValidateRuntimePolicy(room, string(guest.Kind), guest.Tools, guest.Cwd); err != nil {
+			return "", false, err
+		}
+		guest.Kind, cwd = agentexec.GuestPolicyKind(sessionassistant.GuestRuntimeKind(string(guest.Kind))), guest.Cwd
+		params["permission_mode"] = "default"
+		if env := n.guestEnvForRuntime(h); env != nil {
+			params["env"] = env
+		}
+	} else {
+		cwd = n.runtimeAssistantCwd(id, "", st)
+		if env := n.assistantEnvForRuntime(h, cwd, id); env != nil {
+			params["env"] = env
+		}
+	}
+	_, enforceRO, _, err := n.readonlyCallGate(ctx, h, id, record.View{}, h.currentProfileGen(), h.currentCapGen(), false, params["permission_mode"].(string), false, true)
+	if err != nil {
+		return "", false, err
+	}
+	if err := n.limitTurnParams(ctx, h, id, st.Launcher(), params, enforceRO, true); err != nil {
+		return "", false, err
+	}
+	if inbox {
+		token := randHex(16)
+		defer n.runtimes.abortOriginStart(n.runtimes.beginOriginStart(h, token, originInbox, st.Launcher(), cwd, id))
+		params["origin"], params["origin_token"], params["inbox_policy"] = originInbox, token, n.inboxRuntimePolicy(cwd)
+	}
+	var started *runtimereg.PendingToken[*runtimeConn]
+	if guest != nil {
+		token := randHex(16)
+		started = n.runtimes.beginGuestStart(h, token, string(guest.Kind), guest.Tools, st.Launcher(), cwd, st.GuestRoomID(), id)
+		defer n.runtimes.abortGuestStart(started)
+		params["guest_policy"], params["guest_token"] = guest, token
+	}
+	if mode != "" {
+		n.setRuntimeModeAck(id, h, "") // a switch in flight confirms nothing until the runtime answers (#25843)
+	}
+	reply, enforced, err := n.callSessionModes(ctx, h, params)
+	if err != nil && !inbox && guest == nil && mode == "auto" && h.traits().autoMayBypass && h.runs().refusedAuto(err) {
+		params["permission_mode"] = proto.ModeBypass
+		if reply, enforced, err = n.callSessionModes(ctx, h, params); err == nil {
+			reply = cmp.Or(reply, proto.ModeBypass)
+		}
+	}
+	if guest != nil && err != nil {
+		if attested, ok := n.runtimes.AbortGuestStartIfUnattested(started); ok && attested != "" {
+			n.closeUnattestedRuntimeSession(ctx, h, attested)
+		}
+		return "", false, err
+	}
+	if err != nil && (inbox || rpcCode(err) == "readonly_unsupported" || rpcCode(err) == proto.CodeModesUnsupported) {
+		return "", false, err
+	}
+	if guest != nil && modelpool.GuestModeEscalation(reply) {
+		n.state.RevokeGuest(id, string(guest.Kind), "")
+		n.closeUnattestedRuntimeSession(ctx, h, id)
+		return "", false, errors.New("guest runtime session escalated permission mode")
+	}
+	if guest == nil && n.isReadonlyProtected(nil, id) {
+		// An unchanged reply confirms the lock. Never cache it as a new mode.
+		h.clearPendingPlanMode(id)
+		n.setRuntimeModeAck(id, h, "")
+		if !modelpool.ReadonlyModesReplyAllowed(mode, reply, enforced) {
+			return "", false, modelpool.ReadonlyModesRefused(ctx)
+		}
+		return "", false, nil
+	}
+	if err != nil {
+		return mode, false, nil
+	}
+	mode, degraded = modelpool.ReconcileRuntimeMode(reply, mode, mode, inbox, guest != nil)
+	if mode != "" {
+		h.clearPendingPlanMode(id)
+		if guest == nil {
+			n.setRuntimeModeAck(id, h, mode) // what the runtime answered it applies (#25843)
+		}
+	}
+	return mode, degraded, nil
+}
+
+func (n *Node) callSessionModes(ctx context.Context, h *runtimeConn, params map[string]any) (reply, enforced string, err error) {
+	id, mode := params["session_id"].(string), params["permission_mode"].(string)
+	wire := rawMap(rawJSON(params))
+	enforce, _ := wire["enforce_readonly"].(bool)
+	sandbox, _ := wire["readonly_sandbox"].([]any)
+	_, enforce, st, err := n.readonlyCallGate(ctx, h, id, record.View{}, 0, 0, enforce || len(sandbox) > 0, mode, true, true)
 	if err != nil {
 		return "", "", err
 	}
-	if enforce && d.n.runtimes != nil && d.n.runtimes.ownerOf(sid) != nil && d.n.runtimes.ownerOf(sid) != rc {
+	if owner := n.runtimes.ownerOf(id); enforce && owner != nil && owner != h {
 		return "", "", readonlyStartUnsupported()
 	}
-	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(rc))
+	ctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 	defer cancel()
 	var res struct {
 		PermissionMode string `json:"permission_mode"`
 	}
-	enforcedMode := rc.enforcedReadonlyMode(st.Launcher)
-	err = rc.peer.Call(cctx, "session.modes", params, &res)
-	return res.PermissionMode, enforcedMode, err
+	enforced = h.enforcedReadonlyMode(st.Launcher())
+	err = h.peer.Call(ctx, "session.modes", params, &res)
+	return res.PermissionMode, enforced, err
 }
-func (d updateDeps) IsAgyAutoUnavailable(err error) bool {
-	return runtimeextras.IsAgyAutoModeUnavailableErr(err)
-}
-func (d updateDeps) ClearPendingPlan(h any, id string) { h.(*runtimeConn).clearPendingPlanMode(id) }
-func (d updateDeps) InboxRuntimePolicy(cwd string) any { return d.n.inboxRuntimePolicy(cwd) }
-func (d updateDeps) GuestPolicy(kind string, tools []string, cwd string) any {
-	return guestRuntimePolicy{
-		Kind:              kind,
-		Tools:             tools,
-		Cwd:               cwd,
-		StripBuiltinTools: true,
-		IsolateOwnerSetup: true,
+
+// updateTerminalModes changes the settings of an ordinary session: a Claude Code in a terminal, a plugin's session or
+// one that has stopped.
+func (n *Node) updateTerminalModes(ctx context.Context, e *modesEdit) error {
+	id, mode, effort := e.id, e.mode, e.effort
+	if err := validModes(mode, effort); err != nil {
+		return err
 	}
+	if mode != "" && n.isReadonlyProtected(nil, id) {
+		return modelpool.ReadonlyModesRefused(ctx)
+	}
+	if n.codexPath(id) != "" || n.traexPath(id) != "" { // not driven through an app-server: no way to set either
+		return refusal("modes_unsupported", "Codex / TRAE CLI 的会话不支持在手机上改权限模式和思考强度", nil)
+	}
+	if e.queued == nil && mode == "" {
+		if handled, err := n.ccPluginSetSettings(ctx, id, "", effort); handled {
+			if err == nil {
+				n.noteModes(id, "", effort)
+				n.notifySessions()
+				e.markChanged()
+			}
+			return err
+		}
+	}
+	if e.queued == nil {
+		unlock, err := n.inputTurn(ctx, id)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		defer n.books().Picks().Input().Take(id)()
+	}
+	applied := false // an earlier part of the request took effect: a later failure is a partial one
+	fail := func(err error) error {
+		if applied {
+			return partialModesErr(err)
+		}
+		return err
+	}
+	if mode == proto.ModeBypass {
+		restarts, answered, err := n.bypassByRestart(ctx, e)
+		if err != nil || answered {
+			return err
+		}
+		if restarts {
+			applied, mode = true, ""
+			if effort == "" {
+				e.markChanged()
+				return nil
+			}
+		}
+	} else if mode != "" {
+		now, _ := n.modesOf(id)
+		applied = n.switching().CallOffRestart(id, mode, now)
+	}
+	pane, err := n.paneFor(ctx, id)
+	if !applied && (err != nil || n.paneProcessStopped(ctx, id, pane)) {
+		if answered, err := n.saveForResume(ctx, e); err != nil || answered {
+			return err
+		}
+	}
+	if err != nil {
+		return fail(n.noPaneForModes(id))
+	}
+	if mode != "" && e.queued == nil {
+		kind, err := n.terminalEdits().DeferTerminalMode(ctx, id, pane, mode, applied)
+		if err != nil {
+			return err
+		}
+		if kind != "" {
+			e.appliedAs(kind)
+			applied, mode = true, ""
+		}
+	}
+	if mode != "" {
+		prevMode := n.modeBeforePlan(id, mode)
+		stopDriving := n.driveModes(id)
+		pressed, err := n.drivePermission(ctx, id, pane, mode)
+		stopDriving()
+		applied = applied || pressed
+		if err != nil {
+			return fail(err)
+		}
+		n.state.PreservePlanThen(id, prevMode, mode)
+		n.noteModes(id, mode, "")
+		n.followClaudeResumeMode(id, mode, true) // a herdr restore resumes it in the owner's pick (#18250)
+	}
+	if effort != "" {
+		if e.queued != nil {
+			if _, err := n.terminalEdits().InputReady(ctx, id, pane, e.queued); err != nil {
+				return err
+			}
+		}
+		if c, ok := n.outsideClaude(id); ok && c.Status == "waiting" { // a dialog holds it, not a turn (as a send to it is refused)
+			return fail(refusal(screen.DialogOpen, dialogMessage, nil))
+		} else if ok && c.Status == "busy" {
+			return fail(refusal("agent_busy", "Agent 正在工作，这一轮结束后再改思考强度", nil))
+		}
+		if err := n.terminalEdits().SetTerminalEffort(ctx, id, pane, effort, e.pending, e.queued != nil); err != nil {
+			return fail(err)
+		}
+		applied = true
+	}
+	if applied {
+		e.markChanged()
+	}
+	if e.queued == nil {
+		n.notifySessions()
+	}
+	return nil
 }
-func (d updateDeps) RandHex(n int) string { return randHex(n) }
-func (d updateDeps) RuntimeAwayError(ctx context.Context, label string) error {
-	return d.n.runtimeAway(ctx, label)
+
+// bypassByRestart takes a pick of Allow All for a claude that has no bypass flag: no key reaches it, so it is
+// restarted in it once its turn is over (sessionexec/switchflow, #6476). With restarts and answered false the pick goes on
+// as any other; answered says the session had stopped and keeps it for its next Resume.
+func (n *Node) bypassByRestart(ctx context.Context, e *modesEdit) (restarts, answered bool, err error) {
+	canBypass, known := n.canBypassKnownIn(nil, e.id, nil)
+	if canBypass {
+		return false, false, nil
+	}
+	if err := n.switching().Restartable(ctx, e.id); err != nil {
+		switch code := rpcCode(err); {
+		case code == proto.CodeModesOnComputer:
+			return false, false, err
+		case known && code != proto.CodeModesNotRunning:
+			// We confirmed the running claude process has no bypass flag and cannot be restarted automatically;
+			// do not press shift+tab blindly through the cycle.
+			return false, false, refusal(proto.CodeModesBypassUnavailable, "「全部放行」只能在新开 Agent 时选，运行中切不过去", nil)
+		}
+		return false, false, nil // not running: kept for its next Resume, or refused with modes_not_running
+	}
+	if !known {
+		if canBypass, _ = n.canBypassKnownIn(ctx, e.id, nil); canBypass {
+			return false, false, nil
+		}
+	}
+	if err := n.switching().QueueRestart(ctx, e.id, e.mode, errRestartProcessUnknown); err != nil {
+		if errors.Is(err, errRestartProcessUnknown) {
+			if pane, paneErr := n.paneFor(ctx, e.id); paneErr == nil && n.paneProcessStopped(ctx, e.id, pane) {
+				if answered, saveErr := n.saveForResume(ctx, e); saveErr != nil || answered {
+					return false, answered, saveErr
+				}
+			}
+		}
+		return false, false, err
+	}
+	e.appliedAs("restart")
+	return true, false, nil
 }
+
+// saveForResume keeps the request for the next Resume of a Claude Code that has stopped, and says whether it did.
+func (n *Node) saveForResume(ctx context.Context, e *modesEdit) (bool, error) {
+	saved, changed, err := n.saveStoppedClaudeSettings(ctx, e.id, "", e.mode, e.effort)
+	if saved && err == nil {
+		e.appliedAs("resume")
+		if changed {
+			e.markChanged()
+		}
+	}
+	return saved, err
+}
+
 func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 	if launcher == "" {
 		return true
@@ -767,111 +898,99 @@ func (n *Node) stoppedClaudeLauncherOK(launcher string) bool {
 	if h, _ := n.startRuntime(launcher); h != nil {
 		return false
 	}
-	if l, ok := n.managedLauncher(launcher); ok {
+	if l, ok := n.managed.Launcher(launcher); ok {
 		a := l.AgentType()
 		return a == "" || a == "claude"
 	}
 	return launcherAgentType(launcher) == "claude"
 }
+
+// saveStoppedClaudeSettings records permission_mode, model and/or effort picks on a stopped Claude Code terminal
+// session so they take effect on its next Resume or send-triggered start.
 func (n *Node) saveStoppedClaudeSettings(ctx context.Context, id, model, mode, effort string) (saved, changed bool, err error) {
-	return modelpool.SaveStoppedSettings(ctx, stoppedSettingsPort{n}, id, model, mode, effort)
-}
-func applyStoppedSettingsPatch(v *sessionState, patch modelpool.StoppedSettingsPatch) {
-	if patch.SetMode() {
-		preserveOrClearPlanThen(v, patch.PrevMode(), patch.Mode(), false)
-		v.AppMode, v.AppModeExplicit, v.AppModeAt = patch.Mode(), true, patch.ModeAt()
+	model = strings.TrimSpace(model)
+	notOrdinary := func() bool {
+		guest, _, _, _, _ := n.guests(nil).Resolve(id, "")
+		return guest || n.isAssistantSession(id) || n.runtimeAssistant(id)
 	}
-	if patch.SetEffort() {
-		v.AppEffort, v.ModelEffort = patch.Effort(), patch.Effort()
+	if !validID(id) || model == "" && mode == "" && effort == "" || notOrdinary() {
+		return false, false, nil
 	}
-	if patch.SetModel() {
-		v.Model, v.ModelFingerprint = patch.Model(), ""
+	if _, outside := n.outsideClaude(id); outside || n.externalCodex(id) || n.codexPath(id) != "" || n.traexPath(id) != "" {
+		return false, false, nil
 	}
-}
-
-type stoppedSettingsPort struct{ n *Node }
-
-func (p stoppedSettingsPort) ValidID(id string) bool            { return validID(id) }
-func (p stoppedSettingsPort) IsAssistantSession(id string) bool { return p.n.isAssistantSession(id) }
-func (p stoppedSettingsPort) IsRuntimeAssistant(id string) bool { return p.n.runtimeAssistant(id) }
-func (p stoppedSettingsPort) IsGuest(id string) bool {
-	g, _, _, _, _ := p.n.guestSessionInfo(id, "")
-	return g
-}
-func (p stoppedSettingsPort) OutsideClaude(id string) bool {
-	_, outside := p.n.outsideClaude(id)
-	return outside
-}
-func (p stoppedSettingsPort) ExternalCodex(id string) bool { return p.n.externalCodex(id) }
-func (p stoppedSettingsPort) HasCodexPath(id string) bool  { return p.n.codexPath(id) != "" }
-func (p stoppedSettingsPort) HasTraexPath(id string) bool  { return p.n.traexPath(id) != "" }
-func (p stoppedSettingsPort) RuntimeBelongsOrKnown(id string) bool {
-	h, _, known := p.n.runtimes.belongs(id)
-	return h != nil || known
-}
-func (p stoppedSettingsPort) SwitchingRefusal(id string) error { return p.n.switchingRefusal(id) }
-func (p stoppedSettingsPort) StateAvailable() bool             { return p.n.state != nil }
-func (p stoppedSettingsPort) AwaitStateLoaded(ctx context.Context) error {
-	return p.n.awaitStateLoaded(ctx)
-}
-func (p stoppedSettingsPort) StateGet(id string) (modelpool.StoppedState, bool) {
-	st, ok := p.n.state.get(id)
-	return modelpool.NewStoppedState(st.Launcher, st.Model), ok
-}
-func (p stoppedSettingsPort) StoppedLauncherOK(launcher string) bool {
-	return p.n.stoppedClaudeLauncherOK(launcher)
-}
-func (p stoppedSettingsPort) TranscriptPath(id string) string { return p.n.transcriptPath(id) }
-func (p stoppedSettingsPort) TranscriptCwd(path string) string {
-	fi, err := os.Stat(path)
+	if h, _, known := n.runtimes.belongs(id); h != nil || known {
+		return false, false, nil
+	}
+	if err := n.switching().Refusal(id); err != nil || n.state == nil {
+		return false, false, err
+	}
+	if err := n.awaitStateLoaded(ctx); err != nil || notOrdinary() {
+		return false, false, err
+	}
+	st, had := n.state.Get(id)
+	if had && !n.stoppedClaudeLauncherOK(st.Launcher()) || st.Launcher() == "" && n.transcriptPath(id) == "" {
+		return false, false, nil
+	}
+	if mode != "" || effort != "" {
+		if err := validModes(mode, effort); err != nil {
+			return false, false, err
+		}
+	}
+	storedModel, err := n.stoppedModel(ctx, st.Launcher(), model)
 	if err != nil {
-		return ""
+		return false, false, err
 	}
-	return p.n.meta(path, fi).cwd
-}
-func (p stoppedSettingsPort) SessionCwd(id string) string { return p.n.sessionCwd(id) }
-func (p stoppedSettingsPort) ValidateModes(mode, effort string) error {
-	return validModes(mode, effort)
-}
-func (p stoppedSettingsPort) ModelCommand(model string) error {
-	_, err := modelCommand(model)
-	return err
-}
-func (p stoppedSettingsPort) IsDefaultAlias(model string) bool { return isDefaultAlias(model) }
-func (p stoppedSettingsPort) ResolveModel(ctx context.Context, launcher, model string) (string, error) {
-	return p.n.resolveClaudeModelArg(ctx, launcher, model)
-}
-func (p stoppedSettingsPort) ModesOf(id string) (string, string) { return p.n.modesOf(id) }
-func (p stoppedSettingsPort) PickedModel(id string) string       { return p.n.pickedModel(id) }
-func (p stoppedSettingsPort) NowNano() int64                     { return time.Now().UnixNano() }
-func (p stoppedSettingsPort) UpdateExisting(id string, patch modelpool.StoppedSettingsPatch) bool {
-	return p.n.state.update(id, func(v *sessionState) bool { applyStoppedSettingsPatch(v, patch); return true })
-}
-func (p stoppedSettingsPort) CreateExternal(id, cwd string, patch modelpool.StoppedSettingsPatch) {
-	p.n.state.updateOrCreate(id, sessionState{Cwd: cwd, ExternalResume: true},
-		func(v *sessionState) bool { applyStoppedSettingsPatch(v, patch); return true })
-}
-func (p stoppedSettingsPort) SetRestartCleared(id string) {
-	p.n.switches().setRestart(id, "", time.Time{}, 0, "")
-}
-func (p stoppedSettingsPort) NoteModes(id, mode, effort string) { p.n.noteModes(id, mode, effort) }
-func (p stoppedSettingsPort) ClearMemoryModel(id string) {
-	p.n.mu.Lock()
-	if m, ok := p.n.modes[id]; ok {
-		m.Model, m.Awaited = nil, nil
-		p.n.modes[id] = m
+	prevMode, prevEffort := n.modesOf(id)
+	changed = modelpool.NewStoppedChoice(prevMode, prevEffort, n.pickedModel(id), st.Model()).ChangedBy(mode, effort, model, storedModel)
+	modeAt, cwd := time.Now().UnixNano(), ""
+	if !had {
+		if cwd = n.sessionCwd(id); cwd == "" {
+			cwd = n.metaOf(id).cwd
+		}
 	}
-	p.n.mu.Unlock()
+	if !n.state.SaveStoppedChoice(id, cwd, had, recordwire.StoppedChoice{Mode: mode, PrevMode: prevMode, Effort: effort, RequestedModel: model, StoredModel: storedModel, ModeAt: modeAt}) && had {
+		return false, false, nil
+	}
+	n.books().Switches().Restarts().Drop(id)
+	if mode != "" || effort != "" {
+		n.noteModes(id, mode, effort)
+	}
+	if storedModel != "" {
+		n.noteModel(id, storedModel, n.transcriptModel(id))
+	} else if model != "" {
+		n.mu.Lock()
+		n.settings.ClearModelPick(id)
+		n.mu.Unlock()
+	}
+	if mode != "" && had {
+		n.followClaudeResumeMode(id, mode, true)
+	}
+	forgetOfflineScan()
+	n.notifySessions()
+	n.logf("session %s: not running; recorded mode=%q effort=%q model=%q to apply on next start", id, mode, effort, model)
+	return true, changed, nil
 }
-func (p stoppedSettingsPort) NoteModel(id, model string) {
-	p.n.noteModel(id, model, p.n.transcriptModel(id))
+
+// stoppedModel is the model to record for a pick on a stopped session of launcher, "" for the launcher's default.
+func (n *Node) stoppedModel(ctx context.Context, launcher, model string) (string, error) {
+	if model == "" {
+		return "", nil
+	}
+	if _, err := modelswitch.ModelCommand(model); err != nil || modelswitch.IsDefaultAlias(model) {
+		return "", err
+	}
+	if launcher == "" {
+		return model, nil
+	}
+	resolved, err := n.launcherConfig().ResolveClaudeModelArg(ctx, launcher, model)
+	if err != nil || resolved == "" {
+		return "", err
+	}
+	_, err = modelswitch.ModelCommand(resolved)
+	return resolved, err
 }
-func (p stoppedSettingsPort) FollowResumeMode(id, mode string) {
-	p.n.followClaudeResumeMode(id, mode, true)
-}
-func (p stoppedSettingsPort) ForgetOfflineScan()              { forgetOfflineScan() }
-func (p stoppedSettingsPort) NotifySessions()                 { p.n.notifySessions() }
-func (p stoppedSettingsPort) Logf(format string, args ...any) { p.n.logf(format, args...) }
+
 func partialModesErr(err error) error {
 	return modelpool.PartialModesErr(err, deliveredUnknown, notDelivered)
 }
@@ -902,8 +1021,8 @@ func (n *Node) claudeBox(ctx context.Context, pane string, probe bool) (boxState
 	if err != nil {
 		return boxState{}, err
 	}
-	text, _ := modelpool.TuiPromptText(plain)
-	if modelpool.TuiPromptEmpty(plain) {
+	text, shown := inputbox.Text(plain)
+	if shown && inputbox.Empty(text) {
 		return boxState{text: text}, nil
 	}
 	if !probe || !n.plainScreen(pane) { // a herdr box is probed for a message only (checkPaneReady)
@@ -918,196 +1037,17 @@ func (n *Node) probedBox(ctx context.Context, pane, text string) (boxState, erro
 		return boxState{text: text, draft: true, plain: true}, nil
 	case err != nil:
 		return boxState{text: text, draft: true, unclear: true}, err
-	case v == boxSuggestion():
+	case v == inputbox.Suggestion():
 		return boxState{text: text}, nil
-	case v == boxDraft():
+	case v == inputbox.Draft():
 		return boxState{text: text, draft: true}, nil
 	}
 	return boxState{text: text, draft: true, unclear: true}, nil
 }
-func inputDraftRefusal(what string, b boxState) error {
-	if b.unclear {
-		return unclearBoxRefusal(b.text)
-	}
-	key := modelpool.InputDraftRefusalKey(what, b.plain)
-	text := modelpool.ClipDraft(b.text)
-	return refusal(screen.InputDraft, i18n.T(i18n.Default, key, i18n.Args{"draft": text}), map[string]any{"draft": text})
-}
-func unclearBoxRefusal(text string) error {
-	text = modelpool.ClipDraft(text)
-	return refusal(screen.InputDraft, i18n.T(i18n.Default, "rpc-errors.input_box_unclear", i18n.Args{"draft": text}),
-		map[string]any{"draft": text})
-}
-func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
-	return modelpool.DriveEffort(ctx, modesPaneDriver{n}, pane, effort)
-}
-
-type modesPaneDriver struct{ n *Node }
-
-func (d modesPaneDriver) ReadPane(ctx context.Context, pane string) (string, error) {
-	return d.n.readPane(ctx, pane, "visible", 60)
-}
-func (d modesPaneDriver) SendKeys(ctx context.Context, pane string, keys ...string) error {
-	return d.n.sendKeys(ctx, pane, keys...)
-}
-func (d modesPaneDriver) SendText(ctx context.Context, pane, text string) error {
-	return d.n.sendText(ctx, pane, text)
-}
-func (d modesPaneDriver) HostPrompt(ctx context.Context, pane, text string) error {
-	return d.n.hostPrompt(ctx, pane, text)
-}
-func (d modesPaneDriver) CanTypeText(pane string) bool { return d.n.canTypeText(pane) }
-func (d modesPaneDriver) StrayPicker(ctx context.Context, pane string) (bool, error) {
-	return d.n.strayEffortPicker(ctx, pane)
-}
-func (d modesPaneDriver) ClosePicker(ctx context.Context, pane string) error {
-	return d.n.closeEffortPicker(ctx, pane)
-}
-func (d modesPaneDriver) ReadBox(ctx context.Context, pane string) (modelpool.Box, error) {
-	b, err := d.n.claudeBox(ctx, pane, true)
-	return modelpool.NewBox(b.text, b.draft, b.seen, b.plain, b.unclear), err
-}
-func (d modesPaneDriver) DraftRefusal(b modelpool.Box) error {
-	return inputDraftRefusal("effort", boxState{text: b.Text(), draft: b.Draft(), seen: b.Seen(), plain: b.Plain(), unclear: b.Unclear()})
-}
-func (d modesPaneDriver) Wait(dur time.Duration) { time.Sleep(dur) }
-func (d modesPaneDriver) PaneGone(err error) bool {
-	return herdr.IsPaneNotFound(err) || errors.Is(err, errTerminalFinished) || errors.Is(err, host.ErrNotRunning)
-}
-func (d modesPaneDriver) DeliveryRefusal(err error) error { return deliveryRefusal(err) }
-func (d modesPaneDriver) NoPaneForModes(id string) error  { return d.n.noPaneForModes(id) }
-func (d modesPaneDriver) Refuse(code, message string, data json.RawMessage) error {
-	return refusal(code, message, rawMap(data))
-}
-func (d modesPaneDriver) Logf(format string, args ...any) { d.n.logf(format, args...) }
-
-func (n *Node) syncAssistantModes(ctx context.Context, p *nodeassistant.Process) error {
-	return modelpool.SyncAssistantModes(ctx, p, assistantModesPort{ownerOf(p, n)})
-}
-func (n *Node) stopIdleForModeRestart(id string, p *nodeassistant.Process) (stopped, replaced bool) {
-	unlock, ok := n.assistantExec().Life().TryTake(id)
-	if !ok {
-		n.mu.Lock()
-		replaced = n.processes.Session(id) != p
-		n.mu.Unlock()
-		return false, replaced
-	}
-	defer unlock()
-	if n.stopIdleAssistant(id, p) {
-		n.forgetCacheWarm(id)
-		return true, false
-	}
-	n.mu.Lock()
-	replaced = n.processes.Session(id) != p
-	n.mu.Unlock()
-	return false, replaced
-}
-func (n *Node) applyAssistantModes(ctx context.Context, p *nodeassistant.Process, mode, effort string) error {
-	defer func() { ownerOf(p, n).notifySessions() }()
-	return n.setAssistantModes(ctx, p, mode, effort, true)
-}
-func (n *Node) setAssistantModes(ctx context.Context, p *nodeassistant.Process, mode, effort string, explicit ...bool) error {
-	exp := len(explicit) > 0 && explicit[0]
-	return modelpool.SetAssistantModes(ctx, p, mode, effort, exp, assistantModesPort{n})
-}
-
-type assistantModesPort struct{ n *Node }
-
-func (a assistantModesPort) proc(proc any) *nodeassistant.Process {
-	return proc.(*nodeassistant.Process)
-}
-func (a assistantModesPort) owner(proc any) *Node        { return ownerOf(a.proc(proc), a.n) }
-func (a assistantModesPort) ProcAppServer(proc any) bool { return a.proc(proc).Codex() != nil }
-func (a assistantModesPort) HoldSettings(proc any) (release func()) {
-	return a.proc(proc).HoldSettings()
-}
-func (a assistantModesPort) ModesOf(proc any) (string, string) {
-	p := a.proc(proc)
-	return a.owner(proc).modesOf(p.ID())
-}
-func (a assistantModesPort) IsGuest(proc any) bool {
-	p := a.proc(proc)
-	isGuest, _, _, _, _ := a.owner(proc).guestSessionInfo(p.ID(), p.StartedWith().Cwd)
-	return isGuest
-}
-func (a assistantModesPort) ProcMode(proc any) string {
-	mode, _ := a.proc(proc).Acknowledged()
-	return mode
-}
-func (a assistantModesPort) ProcEffort(proc any) string {
-	_, effort := a.proc(proc).Acknowledged()
-	return effort
-}
-func (a assistantModesPort) MemoryEffortAuto(proc any) bool {
-	p := a.proc(proc)
-	n := a.owner(proc)
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.modes[p.ID()].Effort == effortAuto
-}
-func (a assistantModesPort) ProcEffortResolution(proc any) (bool, string, string, string) {
-	return a.proc(proc).EffortResolution()
-}
-func (a assistantModesPort) ProcField(proc any, field, want string) (string, bool) {
-	return a.proc(proc).Setting(field, want)
-}
-func (a assistantModesPort) ProcControl(ctx context.Context, proc any, req json.RawMessage) error {
-	return a.proc(proc).Control(ctx, rawMap(req))
-}
-func (a assistantModesPort) RecordAssistantMode(proc any, field, value string, explicit bool) {
-	a.n.recordAssistantMode(a.proc(proc), field, value, explicit)
-}
-func (a assistantModesPort) GuestAgentError() error { return errGuestAgent }
-func (a assistantModesPort) ControlTimeout(err error) (string, time.Duration, bool) {
-	var timeout *nodeassistant.ControlTimeoutError
-	if errors.As(err, &timeout) {
-		stage, wait := timeout.Waited()
-		return stage, wait, true
-	}
-	return "", 0, false
-}
-func (a assistantModesPort) ShortID(proc any) string { return short(a.proc(proc).ID()) }
-func (a assistantModesPort) ProcBornAgeMS(proc any) int64 {
-	return time.Since(a.proc(proc).StartedWith().Born).Milliseconds()
-}
-func (a assistantModesPort) Logf(format string, args ...any) { a.n.logf(format, args...) }
-func (a assistantModesPort) MarkStopReason(proc any, reason string) {
-	a.proc(proc).StoppedBecause(reason)
-}
-func (a assistantModesPort) StopProc(proc any) { a.proc(proc).Stop() }
-func (a assistantModesPort) UnconfirmedError(err error) error {
-	message := i18n.T(i18n.Default, "node-assistant-start.stopped_by_node", i18n.Args{"reason": err.Error()})
-	return &assistantControlUnconfirmed{error: refusal("assistant_control_failed", message, nil), cause: err}
-}
-func (n *Node) recordAssistantMode(p *nodeassistant.Process, field, value string, explicit ...bool) {
-	if value == "" {
-		value = "default"
-		if field == "effort" {
-			value = effortAuto
-		}
-	}
-	isExplicit := len(explicit) > 0 && explicit[0]
-	n = ownerOf(p, n)
-	if field == "mode" {
-		p.ModeAcknowledged(value)
-		n.noteModes(p.ID(), value, "")
-		n.persistModesIn(p.ID(), p.StartedWith().Cwd, value, "", isExplicit)
-	} else {
-		n.setProcModelEffort(p, value, true)
-		n.noteModes(p.ID(), "", value)
-		n.persistModesWithModelEffort(p.ID(), p.StartedWith().Cwd, "", value, false)
-	}
+func (b boxState) box() modelpool.Box {
+	return modelpool.NewBox(b.text, b.draft, b.seen, b.plain, b.unclear)
 }
 
 func (n *Node) terminalAwaitingInput(id string) bool {
 	return n.waitsForInput(id) || n.hasPendingInteraction(id)
-}
-
-func (d modesPaneDriver) AwaitingInput(pane string) bool {
-	id := d.n.panes.View().Session(pane)
-	return id != "" && d.n.terminalAwaitingInput(id)
-}
-
-func (d updateDeps) DeferTerminalMode(ctx context.Context, id, pane, mode string, cancelled bool) (string, error) {
-	return d.n.terminalEdits().DeferTerminalMode(ctx, id, pane, mode, cancelled)
 }

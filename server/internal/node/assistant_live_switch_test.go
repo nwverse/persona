@@ -13,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 	"pgregory.net/rapid"
@@ -27,7 +29,7 @@ func liveSwitchStart(t *testing.T) (*cliFixture, string, *nodeassistant.Process)
 		modelProbeCache.results[f.n.home+"\x00claude\x00"+m] = modelProbeResult{at: time.Now(), agent: "claude"}
 	}
 	modelProbeCache.Unlock()
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "default", "", modelExecution{Model: "m1", Fingerprint: "fp-m1", ProcFingerprint: "proc"})
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello", mode: "default"}, modelExecution{Model: "m1", Fingerprint: "fp-m1", ProcFingerprint: "proc"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +85,7 @@ func conversationControls(t *testing.T, f *cliFixture, id string, p *nodeassista
 		Wait: cliWait,
 		Row:  func() testkit.ClaudeModeRow { return observedModes(f.session(t, id)) },
 		State: func() testkit.ClaudeState {
-			st, _ := n.state.get(id)
+			st, _ := recordtest.Get(n.state, id)
 			return testkit.ClaudeState{
 				Model: st.Model, AppMode: st.AppMode,
 				AppEffort: st.AppEffort, AppModeExplicit: st.AppModeExplicit,
@@ -105,7 +107,7 @@ func conversationControls(t *testing.T, f *cliFixture, id string, p *nodeassista
 					Fingerprint: opt.Fingerprint, ProcFingerprint: opt.ProcFingerprint,
 				})
 			}
-			_, err := n.assistantSend(ctx, id, cwd, "claude", text, nil, mode, effort, options...)
+			_, err := n.admitAssistant(ctx, assistantMessage{id: id, cwd: cwd, launcher: "claude", text: text, mode: mode, effort: effort}, options...)
 			return err
 		},
 	}
@@ -196,13 +198,13 @@ func TestModelStartKeyKeepsConfiguredSmallModelRouteAndLiveSwitches(t *testing.T
 
 	// End-to-end live switch: claude-sonnet-5-5 -> claude-haiku-5-5 -> launcher default "" stays in 1 process.
 	cwd := t.TempDir()
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "gw", "turn 1", nil, "default", "", modelExecution{Model: "claude-sonnet-5-5", Fingerprint: "fp-s", ProcFingerprint: "proc"})
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "gw", text: "turn 1", mode: "default"}, modelExecution{Model: "claude-sonnet-5-5", Fingerprint: "fp-s", ProcFingerprint: "proc"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	p := f.proc(id)
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "gw", "turn 2", nil, "", "", modelExecution{Model: "claude-haiku-5-5", Fingerprint: "fp-h", ProcFingerprint: "proc"}); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "gw", text: "turn 2"}, modelExecution{Model: "claude-haiku-5-5", Fingerprint: "fp-h", ProcFingerprint: "proc"}); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -210,7 +212,7 @@ func TestModelStartKeyKeepsConfiguredSmallModelRouteAndLiveSwitches(t *testing.T
 		t.Fatalf("sonnet -> haiku (small_model) restarted process (%d starts)", f.starts())
 	}
 	// Returning to launcher default "" resolves gw.Model and switches live too.
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "gw", "turn 3", nil, "", "", modelExecution{Model: "", Fingerprint: "fp-def", ProcFingerprint: "proc"}); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "gw", text: "turn 3"}, modelExecution{Model: "", Fingerprint: "fp-def", ProcFingerprint: "proc"}); err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
@@ -238,7 +240,7 @@ func foldedEffortFixture(t *testing.T, models []string) testkit.FoldedEffortHarn
 			if specEffort != "" {
 				exec = exec.withExec(&proto.ExecTurn{Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: specEffort}, WireModel: model})
 			}
-			gotID, err := f.n.assistantSend(context.Background(), id, cwd, "claude", text, nil, mode, effort, exec)
+			gotID, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: text, mode: mode, effort: effort}, exec)
 			if err != nil {
 				return err
 			}
@@ -294,7 +296,7 @@ func TestLiveSwitchClearsEffortBackToAuto(t *testing.T) {
 func TestConversationModesRespectPendingApproval(t *testing.T) {
 	f := cliTestBash(t)
 	n := f.n
-	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "one", nil, proto.ModeDefault, "medium", cliExec())
+	id, err := n.admitAssistant(t.Context(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "one", mode: proto.ModeDefault, effort: "medium"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +317,7 @@ func codexModesFixture(t *testing.T, started ...func(*procNow)) (*Node, *nodeass
 		v.Model = modelExecution{Model: "selected", UseEffort: true, Effort: "low"}
 	}}, started...)...)
 	listModels(t, n, c, f, map[string][]string{"selected": {"low", "high"}})
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true, AppMode: proto.ModeDefault})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: p.StartedWith().Cwd, OriginKnown: true, AppMode: proto.ModeDefault})
 	n.processes.Register(testThread, "", p)
 	return n, p, c, f
 }
@@ -335,7 +337,7 @@ func TestConversationModesCodexActiveTurn(t *testing.T) {
 	waitFor(t, "the approval to be answered", func() bool { _, _, asks, _ := c.Inventory(); return asks == 0 })
 	codexEvent(t, c, "turn/completed", map[string]any{"threadId": testThread, "turn": map[string]string{"id": "active", "status": "completed"}})
 	n.settleConversationEdit(p)
-	if err := n.deliverCodex(t.Context(), c, "", "next", nil); err != nil {
+	if err := askCodex(t.Context(), n, c, "", "next", nil); err != nil {
 		t.Fatal(err)
 	}
 	turns := f.sent("turn/start")
@@ -389,7 +391,7 @@ func TestConversationModesCodexOnlyTerminalLeft(t *testing.T) {
 			if mode, effort, failed := n.assistantExec().PendingModes(testThread); mode+effort != "" || failed || len(f.sent("thread/settings/update")) != probes+1 {
 				t.Fatalf("still pending after the turn settled: %q %q failed=%t", mode, effort, failed)
 			}
-			if _, err := n.assistantSend(t.Context(), testThread, p.StartedWith().Cwd, "codex", "next", nil, "", "", nowOf(p).Model); err != nil {
+			if _, err := n.admitAssistant(t.Context(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "codex", text: "next"}, nowOf(p).Model); err != nil {
 				t.Fatal(err)
 			}
 			var turn struct{ ApprovalPolicy, Effort string }
@@ -401,6 +403,48 @@ func TestConversationModesCodexOnlyTerminalLeft(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A read-only conversation gets no other mode: not at once, not queued, and not from an edit queued before it became so.
+func TestConversationModesReadonly(t *testing.T) {
+	dispatched := func(st *recordtest.Row) bool { st.DispatchReadonly = true; return true }
+	check := func(t *testing.T, n *Node, id, mode string, failed bool) {
+		t.Helper()
+		pending, _, gone := n.assistantExec().PendingModes(id)
+		if st, _ := recordtest.Get(n.state, id); st.AppMode != mode || gone != failed || !failed && pending != "" {
+			t.Fatalf("saved %q, want %q; pending %q failed=%t", st.AppMode, mode, pending, gone)
+		}
+	}
+	t.Run("queued before", func(t *testing.T) {
+		f, id, p := liveSwitchStart(t)
+		mode := nowOf(p).Mode
+		saved, _ := recordtest.Get(f.n.state, id)
+		p.HoldTurn()
+		queueConversationEdit(t, f.n, id, "acceptEdits", "")
+		recordtest.Edit(f.n.state, id, dispatched)
+		p.ReleaseTurn()
+		f.n.settleConversationEdit(p)
+		if check(t, f.n, id, saved.AppMode, true); nowOf(p).Mode != mode || strings.Contains(f.file("stdin.jsonl"), `"mode":"acceptEdits"`) {
+			t.Fatalf("the process went from %q to %q", mode, nowOf(p).Mode)
+		}
+	})
+	t.Run("codex bypass from plan", func(t *testing.T) {
+		n, _, _, _ := codexModesFixture(t)
+		recordtest.Edit(n.state, testThread, func(st *recordtest.Row) bool { st.AppMode = proto.ModePlan; return true })
+		if _, _, kind, err := n.setModelAndModes(t.Context(), testThread, "", proto.ModeBypass, "", false, nil); err == nil {
+			t.Fatalf("answered %q", kind)
+		}
+		check(t, n, testThread, proto.ModePlan, false)
+	})
+	t.Run("codex at once", func(t *testing.T) {
+		n, _, _, f := codexTerminalFixture(t)
+		recordtest.Edit(n.state, testThread, dispatched)
+		probes := len(f.sent("thread/settings/update"))
+		if err := n.setModes(t.Context(), testThread, proto.ModeBypass, ""); err == nil || len(f.sent("thread/settings/update")) != probes {
+			t.Fatalf("Codex was asked for bypass: %v", err)
+		}
+		check(t, n, testThread, proto.ModeDefault, false)
+	})
 }
 
 // conversationHolds turns on and off what else than its process holds a conversation, as codexapptest.EditWaits names it.
@@ -416,7 +460,11 @@ func conversationHolds(n *Node) map[string]func(on bool) {
 		"recovery": func(on bool) {
 			n.mu.Lock()
 			defer n.mu.Unlock()
-			n.recoveryReg().Replace(map[bool]map[string]*assistantTurnRecovery{true: {testThread: {}}}[on])
+			if on {
+				n.retried(testProc(agentexec.ProcessStart{ID: testThread, Agent: "codex"}))
+			} else {
+				n.recoveries().Drop(testThread)
+			}
 		},
 		"hook": codexapptest.Lasting(func() func() { return n.hookFlights.enter(testThread) }),
 		"live question": codexapptest.Lasting(func() func() {
@@ -458,7 +506,7 @@ func holdProcess(t *testing.T, p *nodeassistant.Process, name string) (end func(
 		answer := pendingAsk(p.Codex(), "q")
 		return func() {
 			answer()
-			cliWait(t, "the question is answered", func() bool { _, _, asks, _ := p.Codex().Inventory(); return asks == 0 })
+			waitClosely(t, 10*time.Second, "the question is answered", func() bool { _, _, asks, _ := p.Codex().Inventory(); return asks == 0 })
 		}
 	}
 	t.Fatalf("no such hold: %s", name)
@@ -539,7 +587,7 @@ func checkEditWaits(t rapid.TB, tb *testing.T, w codexapptest.EditWaits, steps [
 			hold(w.On(name))
 		}
 		p, end := processDoing(tb, n, w)
-		got := [3]bool{conversationRuntime{updateDeps{n}, p, w.Mode}.EditBlocked(testThread), n.conversationEditBlocked(testThread, p), n.conversationEditBlocked(testThread, nil)}
+		got := [3]bool{conversationRuntime{n, p, w.Mode, record.View{}}.EditBlocked(testThread), n.conversationEditBlocked(testThread, p), n.conversationEditBlocked(testThread, nil)}
 		end()
 		if want := [3]bool{w.Deferred(), w.Working(true), w.Working(false)}; got != want {
 			t.Fatalf("after %q: edit deferred, working, working without its process = %v, want %v", steps[:i], got, want)
@@ -556,8 +604,8 @@ func processDoing(t *testing.T, n *Node, w codexapptest.EditWaits) (p *nodeassis
 	p = start.proc()
 	doing := []string{"release", "terminal", "compaction", "manual", "busy", "held message", "control"}
 	if w.Codex {
-		n.bindOwner(p)
-		nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil, nil, nil)
+		n.seat().Connects(p)
+		nodeassistant.NewCodexConn(p, agentexec.CodexLink{}, nil)
 		doing = append(doing, "turn", "question")
 	}
 	var ends []func()
@@ -615,7 +663,7 @@ func TestConversationEffortProcessEnvironment(t *testing.T) {
 		f := cliTestHome(t, func(t *testing.T, script string) { fakeClaudeHomeBash(t, edit(script)) })
 		return testkit.ClaudeStart{
 			Send: func(cwd, text, mode, effort string) (string, error) {
-				return f.n.assistantSend(t.Context(), "", cwd, "claude", text, nil, mode, effort, cliExec())
+				return f.n.admitAssistant(t.Context(), assistantMessage{cwd: cwd, launcher: "claude", text: text, mode: mode, effort: effort}, cliExec())
 			},
 			Idle: func(id string) { f.idle(t, id) }, File: f.file,
 		}

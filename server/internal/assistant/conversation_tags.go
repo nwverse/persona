@@ -100,18 +100,20 @@ func (h tagsHost) GroupsChanged(ctx context.Context) {
 	h.s.settingsChanged(ctx)
 }
 
-func (h tagsHost) SyncResidents(ctx context.Context, profile *storedSettings, prevGroups, nextGroups []assistantwire.ConversationGroup, prevRecords, nextRecords convtags.Records, touchedIDs []string) (convtags.ResidentTransition, error) {
+func (h tagsHost) SyncResidents(ctx context.Context, profile *storedSettings, prevGroups, nextGroups []assistantwire.ConversationGroup, prevRecords, nextRecords convtags.Records, touchedIDs []string, readGuarded func(context.Context, string, any) error) (convtags.ResidentTransition, error) {
 	v := profile.Value()
-	tr, err := h.s.syncResidentsInMemory(ctx, &v, prevGroups, nextGroups, prevRecords, nextRecords, touchedIDs)
+	tr, err := h.s.syncResidentsInMemory(ctx, &v, prevGroups, nextGroups, prevRecords, nextRecords, touchedIDs, readGuarded)
 	if err == nil && tr.ProfileChanged() {
 		*profile = profile.With(v)
 	}
 	return tr, err
 }
 
-func (s *Service) syncResidentsInMemory(ctx context.Context, v *Settings, prevGroups, nextGroups []assistantwire.ConversationGroup, prevRecords, nextRecords convtags.Records, touchedIDs []string) (convtags.ResidentTransition, error) {
+func (s *Service) syncResidentsInMemory(ctx context.Context, v *Settings, prevGroups, nextGroups []assistantwire.ConversationGroup, prevRecords, nextRecords convtags.Records, touchedIDs []string, readGuarded func(context.Context, string, any) error) (convtags.ResidentTransition, error) {
 	v.Lists.SetPins(v.normalizedPins())
+	v.Lists.NormalizeGroupPinOrigins(v.Main, v.BackgroundSupervisor, validSessionID)
 	isOutside := convtags.NewOutsideChecker(ctx, s.store(), func(id string) bool { d := s.directions().Of(id); return d != nil && d.Outside != nil })
+	canRestoreOrigin := convpins.NewOriginRestoreChecker(ctx, s.store(), readGuarded, s.sameMachine)
 	var tr convtags.ResidentTransition
 	_, err := s.updateProfile(ctx, nil, profileEditOptions{
 		inMemory: v,
@@ -121,11 +123,38 @@ func (s *Service) syncResidentsInMemory(ctx context.Context, v *Settings, prevGr
 			tr, err = convtags.SyncResidentSeats(ctx, v.Main, v.BackgroundSupervisor, prevGroups, nextGroups, prevRecords, nextRecords, touchedIDs,
 				seats, &lists, leadersMost, convpins.End,
 				func(id string) (string, bool, error) {
-					if s.archive().Has(id) || isRouterSessionRestricted(ctx, s, id) {
+					if s.archive().Has(id) {
+						return "", false, nil
+					}
+					isRouter, routerErr := s.startingAssistants.Profiles().IsRouterSession(ctx, s.store(), id, s.queryStartOpStatus)
+					if routerErr != nil {
+						return "", false, convtags.ErrResidentUnavailable
+					}
+					if isRouter {
 						return "", false, nil
 					}
 					machine, _, _, err := resolveEditableConversation(ctx, s, *v, id, convpins.ErrRole, convpins.ErrMissing)
 					return convtags.ClassifyPromoteResult(machine, err, convpins.ErrRole, convpins.ErrMissing, convpins.ErrUnavailable)
+				},
+				func(id string) (bool, error) {
+					if s.archive().Has(id) {
+						return false, nil
+					}
+					isRouter, routerErr := s.startingAssistants.Profiles().IsRouterSession(ctx, s.store(), id, s.queryStartOpStatus)
+					if routerErr != nil {
+						return false, convtags.ErrResidentUnavailable
+					}
+					if isRouter {
+						return false, nil
+					}
+					ok, err := canRestoreOrigin(lists, id)
+					if err != nil {
+						if errors.Is(err, convtags.ErrGroupsChanged) || errors.Is(err, settings.ErrProfileConflict) {
+							return false, err
+						}
+						return false, convtags.ErrResidentUnavailable
+					}
+					return ok, nil
 				},
 				isOutside, func(limit int) error {
 					return convpins.WrapLocalized(convtags.ErrResidentLimit, convpins.DirectionLimitError(limit))
@@ -231,6 +260,20 @@ func (h convProjectHost) Conversation(ctx context.Context, id string) (string, [
 	}
 	machine := h.s.directionMachineNow(ctx, id)
 	return machine, words, h.s.conversationAvailable(ctx, machine, id)
+}
+
+// ProjectChanged synchronizes the direction record for id when one exists (#32649): the conversation-project book is
+// the explicit binding, and direction.Project is its projection for policy/memory reads. A conversation without a
+// direction record is left alone.
+func (h convProjectHost) ProjectChanged(ctx context.Context, id, slug string) {
+	if h.s.directions().Of(id) == nil {
+		return
+	}
+	if _, err := h.s.directions().SetProject(ctx, id, slug); err != nil {
+		h.s.logf("sync direction project for %s: %v", id, err)
+		return
+	}
+	h.s.directionsSoon()
 }
 
 // A space default applies only after an explicit or conversation project.

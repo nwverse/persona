@@ -202,6 +202,7 @@ final class ChatSubscriptionManager {
             return
         }
         clearMissingSessionDetail(key)
+        model.askedFor(key)
         if let revealKey {
             revealToken += 1
             revealChild = ChildReveal(key: revealKey, token: revealToken)
@@ -245,6 +246,7 @@ final class ChatSubscriptionManager {
             revealChild = nil
         }
         clearMissingSessionDetail(target)
+        model.askedFor(target)
         push(target)
         if model.sessionIndex[target] == nil { Task { await self.refreshSessionDetail(target, in: model) } }
     }
@@ -425,6 +427,7 @@ final class ChatSubscriptionManager {
         #else
         let switchEpoch: UInt64 = 0
         #endif
+        let asked = model.botBlocks.ask()
         do {
             let answer = try await api.sessionListDetailAnswer(key, title: model.latest(key)?.title ?? "", includingArchived: true)
             guard current() else { return }
@@ -441,6 +444,7 @@ final class ChatSubscriptionManager {
                 #endif
                 return
             }
+            model.botBlocks.hear(sessions: [full], group: key.group, asked: asked)
             if full.unlisted {
                 if retainedSessionKeys.contains(key) { dropRetainedSessionRow(key, in: model) }
                 if isSubscribed(key) || model.openChat == key || model.visibleSession == key || model.currentStore == key {
@@ -631,7 +635,7 @@ final class ChatSubscriptionManager {
     }
 
     func subscribe(_ key: SessionKey, by owner: UUID, in model: AppModel) {
-        guard !model.isDeletedConversation(key) else { return }
+        guard !model.isDeletedConversation(key), !model.botBlocks.shuts(chat: key) else { return }
         let first = subscribers[key, default: []].isEmpty
         subscribers[key, default: []].insert(owner)
         guard first else { return }
@@ -672,6 +676,13 @@ final class ChatSubscriptionManager {
             publishSessionDetail(nil, for: key, in: model)
         }
         model.socket(key.group)?.send(["type": "unsubscribe", "machine_id": key.machineID, "session_id": key.sessionID])
+    }
+
+    /// Whoever has a blocked bot's chat open, nothing of it is read any more. What was loaded stays, and no page shows it.
+    func stopReading(_ key: SessionKey, in model: AppModel) {
+        for owner in subscribers[key] ?? [] { unsubscribe(key, by: owner, in: model) }
+        cancelItemsAutoRetry(key, invalidateGeneration: true)
+        model.connection.caughtUp(AppModel.catchUpPart(key))
     }
 
     func forgetAgentLive(_ key: SessionKey, in model: AppModel) {
@@ -865,7 +876,7 @@ final class ChatSubscriptionManager {
     }
 
     func loadInitial(_ key: SessionKey, isAutoRetry: Bool = false, expectedGeneration: Int? = nil, retryTaskID: UUID? = nil, in model: AppModel) async {
-        guard !model.isDeletedConversation(key) else { return }
+        guard !model.isDeletedConversation(key), !model.botBlocks.shuts(chat: key) else { return }
         guard let api = model.api(key.group) else {
             existingChat(key)?.setRetryingItems(false)
             return
@@ -1113,7 +1124,7 @@ final class ChatSubscriptionManager {
     }
 
     func fillCheckingFallback(_ key: SessionKey, startingAfter: Int? = nil, shouldApply: (@MainActor () -> Bool)? = nil, in model: AppModel) async -> Bool {
-        guard shouldApply?() ?? true, let api = model.api(key.group), !filling.contains(key) else { return false }
+        guard shouldApply?() ?? true, !model.botBlocks.shuts(chat: key), let api = model.api(key.group), !filling.contains(key) else { return false }
         filling.insert(key)
         let store = chat(key, in: model)
         var completed = false
@@ -1261,8 +1272,13 @@ final class ChatSubscriptionManager {
             if shouldApply?() ?? true {
                 let store = chat(key, in: model)
                 if error.isHistoryNotFound {
-                    store.error = error.shown
-                    store.historyNotFound = true
+                    if let failure = ItemsLoadErrorClassifier.classify(error) {
+                        store.recordItemsLoadError(failure, historyNotFound: true)
+                    } else {
+                        store.error = error.shown
+                        store.historyNotFound = true
+                    }
+                    cancelItemsAutoRetry(key, invalidateGeneration: false)
                 } else if (store.items.isEmpty || !store.anchored), let failure = ItemsLoadErrorClassifier.classify(error) {
                     store.recordItemsLoadError(failure, historyNotFound: false)
                     if failure.retryable && isSubscribed(key) {

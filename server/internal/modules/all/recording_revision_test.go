@@ -97,7 +97,13 @@ func recordingProgram(tb testing.TB, e *kb.Engine, model summarywriter.ModelComp
 func recordingBridge(tb testing.TB, e *kb.Engine) *kbport.Client {
 	tb.Helper()
 	adapter := kbdocadapt.New(e)
-	ln, err := net.Listen("unix", filepath.Join(tb.TempDir(), "kb.sock"))
+	// Use a short directory name for the Unix socket so long test names + custom TMPDIR never exceed Linux's 108-byte sun_path limit.
+	sockDir, err := os.MkdirTemp("", "rec-")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	ln, err := net.Listen("unix", filepath.Join(sockDir, "kb.sock"))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -232,6 +238,7 @@ func TestRecordingLeftBehindGetsItsMinutesOnce(t *testing.T) {
 // Minutes that are saved are never paid for again, whatever comes after them: rounds, restarts, names, the same text
 // sent once more, a disk that takes no writes. Only new text or a new request asks the model, and once each.
 func TestRecordingMinutesAreWrittenOncePerText(t *testing.T) {
+	t.Parallel()
 	if os.Geteuid() == 0 {
 		t.Skip("a read-only folder does not stop root")
 	}

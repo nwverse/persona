@@ -42,8 +42,12 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extmgr/moduleslot"
+	"github.com/nwverse/persona/server/internal/extmgr/outwardwrite"
 	"github.com/nwverse/persona/server/internal/extmgr/owneraction"
+	"github.com/nwverse/persona/server/internal/extmgr/peoplelookup"
+	"github.com/nwverse/persona/server/internal/extmgr/skydive"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/syncsucc"
 	"github.com/nwverse/persona/server/internal/extmgr/xcall"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -110,6 +114,11 @@ type Options struct {
 	Build      update.Build
 	Hub        Host
 	Devices    Devices
+	// KeepsChatTitle is the title policy for the Orca bots' chats (agents.HeldBots); nil keeps every title back.
+	KeepsChatTitle agents.KeepsChatTitle
+	// BlocksAgentSession is the block of a computer's Agent folder rules, for its Orca bots; nil blocks nothing (tests).
+	BlocksAgentSession agents.BlocksSession
+	BlocksAgentFolder  agents.BlocksFolder // the same of a folder alone: a bot that lives there is refused
 	// ManagerID is the manager's id ("" is the built-in one's, the assistant).
 	ManagerID string
 	// HubURL and HubClient are how the manager reaches the hub (its manager.json's hub, and the client that pins the
@@ -269,7 +278,7 @@ type Manager struct {
 	logger        *log.Logger
 	store         Store
 	kbHealth      kbHealthCache
-	voiceModels   xcall.VoiceModelCache
+	voiceModels   xcall.PluginModelCache
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
@@ -285,7 +294,8 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	larkDocs                 larkDocsProbe // whether lark-cli runs here, for the document reader (lark_docs.go)
+	feeds                    syncsucc.Feeds // the extension connectors that only feed one of the hub's
+	larkDocs                 larkDocsProbe  // whether lark-cli runs here, for the document reader (lark_docs.go)
 	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. The documented
 	// lock order for the Messages switch machinery is:
 	//
@@ -362,6 +372,7 @@ type Manager struct {
 	// a fresh channel action, never reusable approval capabilities.
 	clarificationProofs clarificationProofBook
 	inbox               inboxSources
+	peopleLookup        *peoplelookup.Service
 	larkDefault         larkDefault
 	admin               struct {
 		extensions extensionGate
@@ -370,11 +381,9 @@ type Manager struct {
 	// The lease round's clock (nil: time.Now; tests move it).
 	extensionLeaseNow func() time.Time
 
-	// memorySourcesChangedCb notifies downstream memory caches of live memory.changed events (memory_sources.go).
-	memorySourcesChangedCb atomic.Pointer[func(context.Context)]
-	purgeMu                sync.Mutex
-	purgeOnce              sync.Once
-	purgeWake              chan struct{}
+	purgeMu   sync.Mutex
+	purgeOnce sync.Once
+	purgeWake chan struct{}
 
 	// kbPostsMu drains admitted connector posts before disabling ingestion and deleting saved content.
 	kbPostsMu sync.RWMutex
@@ -394,6 +403,10 @@ type Manager struct {
 
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
+
+	// skydive is the Skydive control plane (skydive_host.go).
+	skydiveOnce sync.Once
+	skydiveSvc  *skydive.Service
 
 	starting atomic.Bool
 	started  chan struct{} // closed once Run started everything
@@ -540,7 +553,11 @@ func (h *Manager) ownerName() string {
 
 // isMember: this hub is a member of a mesh group (its center runs what runs once),
 // or DR quarantine safe mode is active (suppressing autonomous loops/bots until unquarantined).
-func (h *Manager) isMember() bool { return h.isMemberNow.Load() || h.drQuarantined() }
+// It stays one until followRole has applied the change, whichever flag turned first.
+func (h *Manager) isMember() bool { return h.roleMemberApplied.Load() || h.memberNow() }
+
+// memberNow is what the hub and the quarantine say, before the manager follows it.
+func (h *Manager) memberNow() bool { return h.isMemberNow.Load() || h.drQuarantined() }
 
 type drQuarantineReader interface {
 	GetManagerDRQuarantine(ctx context.Context) (db.DRQuarantine, error)
@@ -745,20 +762,24 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 	// behavior. The production assistant supplies AskPrepared for clarification.
 	r, err := h.opts.Ask(ctx, ix)
 	if err != nil {
-		// The legacy wait never entered Apply. Keep the original error while making
-		// that definite outcome distinguishable from an uncertain Apply failure.
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		// The legacy wait never entered Apply, and the embedder does not report whether a card was shown.
+		return approval.Outcome{CardRegistrationUnknown: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		return approval.Outcome{CardRegistered: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
 		return approval.Outcome{Text: op.Unanswered}, nil
 	}
+	ownerOnly := op.OwnerOnly && !(op.OutwardUserConfirmable && ix.OutwardWrite && outwardwrite.CanAutoApprove(ctx, h.store))
+	autoIx := ix
+	if !ownerOnly && op.OutwardUserConfirmable {
+		autoIx = outwardwrite.AutonomousCard(ix)
+	}
 	switch {
-	case r.UserAllowed() || !op.OwnerOnly && proto.AutonomousAllowed(ix, r, time.Now()): // an OwnerOnly write takes the owner's own answer
+	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(autoIx, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
-		return approval.Outcome{Text: text}, err
+		return approval.Outcome{Text: text, CardRegistered: true}, err
 	case r.UserDenied():
 		text := op.Denied
 		if text == "" {
