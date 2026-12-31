@@ -856,6 +856,7 @@ go server/internal/extmgr/autohandoff core
 go server/internal/extmgr/botguard core
 go server/internal/extmgr/botlink core
 go server/internal/extmgr/channelcall core
+go server/internal/extmgr/computerpersona core
 go server/internal/extmgr/eventbus core
 go server/internal/extmgr/guestdm core
 go server/internal/extmgr/healthclaim core
@@ -1160,6 +1161,7 @@ go server/internal/node/orcachattest core
 go server/internal/node/peerrelaytest core
 go server/internal/node/planstarttest core
 go server/internal/node/preview/local core
+go server/internal/node/preview/linkbrowser core
 go server/internal/node/resident core
 go server/internal/node/resident/listpush core
 go server/internal/node/resident/sessionlist core
@@ -1397,6 +1399,7 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaAssistant core
 apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core

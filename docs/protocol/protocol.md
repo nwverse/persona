@@ -4509,11 +4509,11 @@ while stored conversations remain readable. Strength report assembly and its tra
 
 ## Ongoing Health conversation
 
-The assistant profile can include `health_main_chat`. New managers return `null` until
-the owner saves a boolean with `PUT /api/v1/assistant`. That request may include
-`expected_ui_labs: {"health_main_chat": <last value>}` to detect a concurrent change.
-Older managers omit the field. The default is off; without a saved choice the manager's feature channel decides
-([feature channels](../architecture/feature-channels.md#api)).
+The Health extension stores the ongoing conversation preference. The legacy `health_main_chat` profile
+field still round-trips through `GET` and `PUT /api/v1/assistant` for older clients, including the
+`expected_ui_labs` precondition. Health initializes its preference once from the saved legacy boolean,
+or from the former channel default when the value is unset (on for Beta and Dev, off for Stable).
+`feature_overrides` writes for this retired key return `409 feature_removed`.
 
 For full-access reads of `GET /api/v1/assistant?space=health`, the optional
 `main_session_id` names the current ongoing Health conversation when the switch is on
@@ -4869,6 +4869,7 @@ Server → client:
 | `read_settings` | `manual`: Manual mark as read was turned on or off (`PUT /api/v1/read-settings`, #7356); clients stop or resume marking what they open as seen |
 | `navigation` | `start`, `pages`, `overview` and / or `tabs`, whichever changed (`PUT /api/v1/navigation`, "Navigation"): clients keep the start page for their next opening and draw the sidebar's arrangement, Overview's cards and sections and a phone's pinned tabs |
 | `ui_placements_changed` | `owner`, `revision`, `scopes` from `UIPlacementInvalidation` after a committed placement edit. Clients with full access opt in with `ui_placements_v1` and reread the named owner, including when a different assistant is displayed. A global edit can affect both form factors. |
+| `link_routing.changed` | `type` (`"link_routing.changed"`); optional `machine_id` on a per-computer change. The owner-wide cross-machine link-routing configuration was saved (`PUT /api/v1/link-routing/config`); clients re-read `GET /api/v1/link-routing/config`. Sent to full-role connections; not in the event log |
 | `urgent_call` | `{id, state, conversation}`: an urgent call moved on (answered, declined, missed, ended, cancelled when its card was answered elsewhere); a phone still ringing for it ends the call (`docs/assistant/urgent-call.md`) |
 | `live_calls` | `end?`: the calls going on now changed (a call started, ended, moved to another conversation or is being ended; never on a heartbeat); clients re-read `GET /api/v1/assistant/live-calls`. `end` names the calls another device asked to end: the device or the voice extension carrying one hangs up (#21320). An older hub drops the type and the apps show no call elsewhere |
 | `kb_selection` | —: the knowledge base's selection was saved (`PUT /api/v1/kb/selection`, or a per-item change from the assistant); clients re-read `GET /api/v1/kb/selection` |
