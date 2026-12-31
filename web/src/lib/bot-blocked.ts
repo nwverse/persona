@@ -210,16 +210,24 @@ function waitForRow(ix: Interaction) {
   if (!waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne() && (stillShut(ix) || !inList(mid, sid))) waits.set(id, CHANGES);
   if (waits.get(id)) askOpened(ix);
 }
-/** The list of chats changed, and says nothing of those that still wait. */
-function listChanged() {
+/** The list of chats changed, and says nothing of those that still wait. It counts for a card once the hub has answered that it has no row
+ *  of its chat, not while that is asked. A chat that was said to be blocked since its card came has no row read: then the cards are read
+ *  once more, in case their answer was lost. Returns whether they are to be. */
+function listChanged(): boolean {
+  const unanswered = new Set([...out.keys(), ...toRead.keys()]);
+  let read = false;
   for (const [id, left] of waits) {
     const ix = interactionByID(id);
     if (!left || (ix && !stillShut(ix))) continue;
-    waits.set(id, left - 1);
-    if (ix && left > 1 && !voided.has(chatOfCard(ix))) toRead.set(chatOfCard(ix), ix);
+    const chat = ix ? chatOfCard(ix) : "", lost = voided.has(chat), early = unanswered.has(chat);
+    if (ix && !lost && (left > 1 || early)) toRead.set(chat, ix);
+    if (early) continue;
+    waits.set(id, lost && left === 1 ? CHANGES : left - 1);
+    read ||= lost && left === 1;
   }
   // after lib/store.ts has taken the change in: it voids what was asked for before that
   queueMicrotask(readChat);
+  return read;
 }
 
 /** The bot is open again: its rows, and the chats that a list had before that. Its other chats wait for a list that has them. */
@@ -414,10 +422,10 @@ hearBotNews((news) => {
   if ("rows" in news ? noteRows(news.rows) : "chats" in news ? noteChats(news.chats) : "cards" in news ? noteCards(news.cards, news.since) : noteRefused(news.refused)) save("cards" in news ? news.cards : []);
   if ("rows" in news && news.change) told();
   if ("cards" in news) asked.clear(); // an answer that did not come is asked for again
-  const read = askCards() && !("cards" in news);
+  let read = askCards() && !("cards" in news);
   readChat(); // a read that is void left its place to the next chat, or was the last that others waited for
   if (takeRows()) save();
-  if ("chats" in news && news.change) listChanged();
+  if ("chats" in news && news.change) read = listChanged() || read;
   closeKept();
   reopenCards(read);
 });

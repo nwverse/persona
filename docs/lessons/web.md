@@ -2898,6 +2898,11 @@ had the chat, so it opened, asked again and was refused again: 300 requests a se
 that, but each list set it back. The test of it had a hub whose list lacks the chat, so it passed. Give such a test a hub that
 answers everything else as a real one does, and count the requests in the built app as well.
 
+A review then asked for random orders (#51690). The order it was worried about was right already, but within 150 seeds the model had one
+that nobody had thought of: a wait of "three changes at most" ran out while the hub had not answered at all. Count answers for
+such a limit, not events that happen to pass by. Let the made-up hub contradict itself, be late and lose answers, and check that
+the model fails when each rule is taken out (`bot-blocked.refused.model.test.ts`).
+
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
 The hover card looked its row up in the whole list of Bots. By account each section reads by itself, so the whole list can

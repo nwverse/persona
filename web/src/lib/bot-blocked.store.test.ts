@@ -452,7 +452,7 @@ describe("the end of a block, with the row of the chat from before", () => {
     cards.open();
     await wait();
     for (let i = 0; i < 3; i++) { expect(asks).toBe(0); botNews({ chats: [], change: true }); await wait(); }
-    expect(asks).toBe(1);
+    expect([asks, cards.words()]).toEqual([1, 4]);
   });
 
   /** Many waiting cards, blocked and open again: `chats` of them, `each` with as many cards. */
@@ -882,6 +882,60 @@ describe("the end of a block, with the row of the chat from before", () => {
     botNews({ chats: list });
     await wait();
     expect([(await listed()).includes(card.id), question(card.id), shut("side"), asks < 3, sent]).toEqual([true, true, false, true, []]);
+  });
+
+  it("closes a card that is open past the three times with its chat, here and in what is stored, and asks for nothing", async () => {
+    const twin = { ...card, id: "ix twin", machine_id: "m2" } as Interaction;
+    exact = async () => rowsOf(chat("side"));
+    pending = [card, twin];
+    for (const interaction of pending) push({ type: "interaction", interaction });
+    await wait();
+    for (let i = 0; i < 5; i++) { botNews({ refused: "/sessions/m1/side/items" }); await wait(); }
+    for (const tell of [() => botNews({ refused: "/sessions/m1/side/items" }), () => push({ type: "error", machine_id: "m1", session_id: "side", code: "bot_blocked", retryable: false, delivered: "none" })]) {
+      botNews({ chats: [chat("side")], change: true });
+      await wait();
+      expect([now().questions, now().bot?.blocked, shut("side")]).toEqual([card.questions, undefined, false]);
+      reads = asks = 0;
+      tell();
+      expect([now().questions, now().bot?.blocked, shut("side")]).toEqual([undefined, true, true]); // at once
+      await wait();
+      expect([now().questions, shut("side"), (await listed()).includes(card.id), asks, reads]).toEqual([undefined, true, true, 0, 0]);
+      expect(JSON.stringify({ ...localStorage })).not.toMatch(/Which one|"A"/);
+      expect([getState().interactions.find((ix) => ix.id === twin.id)?.questions, shut("side", "m2")]).toEqual([card.questions, false]);
+    }
+    expect(sent).toEqual([]);
+  });
+
+  // the least orders that bot-blocked.refused.model.test.ts found: the list changes three times and more, while nobody has said that the hub has no row
+  for (const [what, refused] of [["its row is asked for", false], ["the chat is refused, and the cards are asked for", true]] as const) it(`opens no card of a shut chat for changes of the list while ${what}`, async () => {
+    const lists = cardsByHand(), read = byHand();
+    pending = [card];
+    push({ type: "interaction", interaction: card });
+    if (refused) botNews({ refused: "/sessions/m1/side/items" });
+    for (let i = 0; i < 5; i++) { botNews({ chats: [], change: true }); await wait(); }
+    for (const answer of lists.splice(0)) answer();
+    await wait();
+    expect([await listed(), says(), shut("side")]).toEqual([[card.id], false, true]);
+    await answerAll(read, () => chat("side"));
+    for (const answer of lists.splice(0)) answer();
+    await wait();
+    expect([await listed(), says(), shut("side")]).toEqual([[card.id], true, false]);
+  });
+
+  it("asks for the cards again after three changes of the list when their answer was lost", async () => {
+    const read = byHand();
+    let away = true, asked = 0;
+    answers = (path) => { if (path !== "/interactions") return undefined; asked++; return away ? json(502, { error: "away" }) : json(200, { interactions: [card] }); };
+    push({ type: "interaction", interaction: card });
+    botNews({ refused: "/sessions/m1/side/items" });
+    await wait();
+    away = false;
+    for (let i = 0; i < 2; i++) { botNews({ chats: [], change: true }); await wait(); expect([asked, says()]).toEqual([1, false]); }
+    botNews({ chats: [], change: true });
+    await wait();
+    expect([asked, says(), shut("side")]).toEqual([2, false, true]);
+    await answerAll(read, () => chat("side"));
+    expect([await listed(), says(), shut("side")]).toEqual([[card.id], true, false]);
   });
 
   it("stays without a word when that is a new block, and asks once", async () => {
