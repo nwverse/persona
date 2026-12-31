@@ -18,6 +18,34 @@ RUNNER.loader.exec_module(runner)
 
 
 class AndroidPackageReportTests(unittest.TestCase):
+    def test_release_guard_rejects_sync_exports_in_either_abi_and_missing_abi(self):
+        guard = ROOT / 'native/app-core/scripts/check-android-sort-shadow.py'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            readelf = root / 'readelf'
+            readelf.write_text('#!/bin/sh\nwhile IFS= read -r line; do printf "%s\\n" "$line"; done < "$2"\n')
+            readelf.chmod(0o700)
+            libs = [root / abi / 'libpersona_core.so' for abi in report.ABIS]
+
+            def run():
+                return subprocess.run(['python3', '-I', str(guard), str(root), str(readelf)], capture_output=True, text=True)
+
+            for lib in libs:
+                lib.parent.mkdir()
+                lib.write_text('Java_persona_core_rustcore_NativeBridge_create\n')
+            self.assertEqual(run().returncode, 0)
+            for lib in libs:
+                for symbol in ('Java_persona_core_rustcore_NativeBridge_sync', 'persona_core_sync',
+                               'Java_persona_core_rustcore_NativeBridge_projectSessionSearch',
+                               'persona_core_project_session_search'):
+                    lib.write_text(symbol + '\n')
+                    result = run()
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(symbol, result.stdout)
+                lib.write_text('')
+            libs[0].unlink()
+            self.assertNotEqual(run().returncode, 0)
+
     def test_elf_machine_and_every_load_alignment_are_required(self):
         data = bytearray(0x100)
         data[:8] = b'\x7fELF\x02\x01\x01\x00'

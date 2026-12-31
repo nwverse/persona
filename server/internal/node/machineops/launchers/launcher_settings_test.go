@@ -164,6 +164,26 @@ func TestDispatchClaudeEnvNeverInheritsNativeAliases(t *testing.T) {
 	}
 }
 
+// A Claude dispatch also turns the same-model retry of a structured refusal off (#51986); a value the settings env
+// already names, such as the launcher's own environment override, is kept.
+func TestDispatchClaudeEnvSetsRefusalRetryOffUnlessExplicit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]any
+		want string
+	}{
+		{"absent", map[string]any{}, "1"},
+		{"explicit opt-out kept", map[string]any{"CLAUDE_CODE_DISABLE_REFUSAL_RETRY": "0"}, "0"},
+		{"explicit empty kept", map[string]any{"CLAUDE_CODE_DISABLE_REFUSAL_RETRY": ""}, ""},
+	} {
+		dispatchClaudeEnv(tc.env, proto.ModelAliases{}, "vendor/main", "", nil)
+		got, set := tc.env["CLAUDE_CODE_DISABLE_REFUSAL_RETRY"]
+		if !set || got != tc.want {
+			t.Errorf("%s: CLAUDE_CODE_DISABLE_REFUSAL_RETRY=%q (set %v), want %q", tc.name, got, set, tc.want)
+		}
+	}
+}
+
 // An alias's own --settings is found as the shell would pass it: either form, the last of several, ~ and $HOME
 // left for the node to expand. One without, or a function, has none.
 func TestAliasOwnSettings(t *testing.T) {

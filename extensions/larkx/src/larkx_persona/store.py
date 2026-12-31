@@ -764,7 +764,12 @@ class Store:
                 self._db.execute(_FORGET)
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
             # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
-            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
+            # Keep one whose send still has no result: after a restart or a cross-day re-entry the same ref must not
+            # be handed to the sender again, even past the one-day window. The sends row is the associated channel claim.
+            self._db.execute(
+                "DELETE FROM outbound_deliveries WHERE deadline < ?"
+                " AND NOT EXISTS (SELECT 1 FROM sends WHERE key = outbound_deliveries.ref AND result IS NULL)",
+                (time.time() - 86400,))
             self._db.execute("DELETE FROM outbound_echoes WHERE ref NOT IN (SELECT ref FROM outbound_deliveries)")
             self._db.execute(
                 "DELETE FROM pending_reactions WHERE COALESCE(NULLIF(target, ''), request) NOT IN (SELECT id FROM messages)"

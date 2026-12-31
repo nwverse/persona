@@ -98,6 +98,7 @@ func RegisterRoutes(api *http.ServeMux, deps Deps) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/servers", deps.WithMachine(previewServers(deps)))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/start", deps.WithMachine(previewStart(deps)))
 	api.HandleFunc("GET /api/v1/machines/{mid}/preview/connect", deps.WithMachine(previewConnect(deps)))
+	api.HandleFunc("POST /api/v1/machines/{mid}/preview/rtc/signal", deps.WithMachine(previewRTCSignal(deps)))
 	api.HandleFunc("POST /api/v1/machines/{mid}/preview/grant", deps.Grant)
 }
 

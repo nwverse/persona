@@ -549,6 +549,57 @@ func TestBackfillRetiredBuiltinAccountTableEvidence(t *testing.T) {
 	}
 }
 
+// TestBackfillRetiredBuiltinRecordingSpaceRecordingsEvidence covers Recording:
+// active rows in assistant_space_recordings prove prior use transactionally,
+// while deleted rows or an empty table prove nothing on a fresh server.
+func TestBackfillRetiredBuiltinRecordingSpaceRecordingsEvidence(t *testing.T) {
+	d := retiredBackfillDB(t)
+	ctx := t.Context()
+	recordingManifest := retiredFrozenManifest(t, "recording")
+	evidence := []extension.RetiredEvidence{
+		extension.NewRetiredEvidence(extension.RetiredEvidenceAccountTable, "assistant_space_recordings"),
+	}
+	if _, err := d.PutSpaceRecording(ctx, SpaceRecording{
+		ID: "6f1c2a3b-0000-4000-8000-00000000aaaa", Slug: "track", FileName: "rec.md",
+		Revision: 1, StartedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("seed space recording: %v", err)
+	}
+	written, err := d.BackfillRetiredBuiltin(ctx, "recording", recordingManifest, evidence, false)
+	if err != nil {
+		t.Fatalf("backfill: %v", err)
+	}
+	if !written {
+		t.Fatal("active assistant_space_recordings row must prove prior recording use")
+	}
+	if n := countRetiredRows(t, d, "recording"); n != 1 {
+		t.Fatalf("plugin rows = %d, want 1", n)
+	}
+
+	deleted := retiredBackfillDB(t)
+	if _, err := deleted.pool.Exec(ctx,
+		`INSERT INTO assistant_space_recordings (id, slug, file_name, revision, started_at, deleted_at)
+		 VALUES ('6f1c2a3b-0000-4000-8000-00000000bbbb', 'track', 'rec.md', 1, now(), now())`); err != nil {
+		t.Fatalf("seed deleted space recording: %v", err)
+	}
+	written, err = deleted.BackfillRetiredBuiltin(ctx, "recording", recordingManifest, evidence, false)
+	if err != nil {
+		t.Fatalf("deleted space recording backfill: %v", err)
+	}
+	if written {
+		t.Fatal("deleted assistant_space_recordings row must not prove prior use")
+	}
+
+	empty := retiredBackfillDB(t)
+	written, err = empty.BackfillRetiredBuiltin(ctx, "recording", recordingManifest, evidence, false)
+	if err != nil {
+		t.Fatalf("empty space recordings backfill: %v", err)
+	}
+	if written {
+		t.Fatal("empty assistant_space_recordings must not prove prior use")
+	}
+}
+
 // TestBackfillRetiredBuiltinSettingKeyEvidence covers GitHub's github_auth
 // settings row; only existence is checked, the value is never read.
 func TestBackfillRetiredBuiltinSettingKeyEvidence(t *testing.T) {

@@ -441,6 +441,9 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 		!bytes.Contains(line, []byte(`"thread_settings_applied"`)) {
 		return
 	}
+	if isPureRequestMetaLine(line) {
+		return
+	}
 	var e struct {
 		Type        string    `json:"type"`
 		Subtype     string    `json:"subtype"`
@@ -626,6 +629,9 @@ const (
 
 // ParseLine converts one JSONL line (1-based seq) into items, updating meta.
 func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
+	if !meta.Codex && tryParsePureRequestMeta(seq, line, meta) {
+		return nil
+	}
 	var items []proto.Item
 	if meta.Codex || isCodexLine(line) {
 		meta.Codex = true

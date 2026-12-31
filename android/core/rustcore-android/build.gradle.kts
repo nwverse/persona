@@ -93,7 +93,7 @@ abstract class BuildAndroidCore : Exec() {
             val output = process.inputStream.bufferedReader().readText()
             val exit = process.waitFor()
             output.lineSequence().filter { it.isNotEmpty() }.forEach(logger::lifecycle)
-            check(exit == 0) { "Release debug-only JNI export check failed\n$output" }
+            check(exit == 0) { "Release native export check failed\n$output" }
         }
     }
 }
@@ -128,7 +128,7 @@ tasks.withType<BuildAndroidCore>().configureEach {
 }
 
 val buildAndroidReleaseCore by tasks.registering(BuildAndroidCore::class) {
-    description = "Builds Release native libraries without the DEBUG-only Agents-list sort JNI export."
+    description = "Builds both Release ABIs without DEBUG-only comparison exports."
     cargoFeatures.set("release-android")
     cargoProfile.set("release")
     abis.set(allAbis)
@@ -222,20 +222,32 @@ abstract class PrepareCoreLicenses : Exec() {
     @get:OutputDirectory abstract val outputDirectory: DirectoryProperty
     // Cargo.lock pins every crate's version and checksum, so the registry's location is not an input.
     @get:Internal abstract val registrySource: Property<String>
+    @get:Input abstract val release: Property<Boolean>
 
     override fun exec() {
         commandLine("python3", "-I", workingDir.resolve("scripts/android-licenses.py").absolutePath,
             "--workspace", workingDir.absolutePath, "--registry-src", registrySource.get(),
             "--output", outputDirectory.get().asFile.absolutePath)
+        if (release.get()) args("--no-default-features", "--features", "release-android")
         super.exec()
     }
 }
 val prepareCoreLicenses by tasks.registering(PrepareCoreLicenses::class) {
-    description = "Collects every locked public Cargo dependency's license notices into the Android assets."
-    inputs.files(coreWorkspace.file("Cargo.lock"), coreWorkspace.file("scripts/android-licenses.py"),
+    release.set(false)
+    outputDirectory.set(layout.buildDirectory.dir("generated/notices"))
+}
+val prepareReleaseCoreLicenses by tasks.registering(PrepareCoreLicenses::class) {
+    release.set(true)
+    outputDirectory.set(layout.buildDirectory.dir("generated/releaseNotices"))
+}
+tasks.withType<PrepareCoreLicenses>().configureEach {
+    description = "Collects notices for the dependencies built into this variant of the Android core."
+    // Changing the features of a locked dependency need not change Cargo.lock.
+    inputs.files(coreWorkspace.file("Cargo.lock"), coreWorkspace.file("Cargo.toml"),
+        fileTree(coreWorkspace.dir("crates")) { include("**/Cargo.toml") },
+        coreWorkspace.file("scripts/android-licenses.py"), coreWorkspace.file("scripts/build-android.sh"),
         rootProject.file("LICENSE"), fileTree(coreWorkspace.dir("licenses")) { include("**/*") })
         .withPropertyName("licenseSources").withPathSensitivity(PathSensitivity.RELATIVE)
-    outputDirectory.set(layout.buildDirectory.dir("generated/notices"))
     registrySource.set(providers.environmentVariable("CARGO_HOME").map { "$it/registry/src" }
         .orElse(providers.systemProperty("user.home").map { "$it/.cargo/registry/src" }))
     workingDir(coreWorkspace)
@@ -251,7 +263,9 @@ androidComponents {
         variant.sources.jniLibs?.addGeneratedSourceDirectory(
             if (variant.name == "release") buildAndroidReleaseCore else buildAndroidCore,
         ) { task -> task.jniDirectory }
-        variant.sources.assets?.addGeneratedSourceDirectory(prepareCoreLicenses) { it.outputDirectory }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            if (variant.name == "release") prepareReleaseCoreLicenses else prepareCoreLicenses,
+        ) { it.outputDirectory }
         if (variant is HasAndroidTest) {
             variant.androidTest?.proguardFiles?.add(layout.projectDirectory.file("proguard-androidTest.pro"))
             variant.androidTest?.sources?.java?.addGeneratedSourceDirectory(prepareDeviceReplay) { it.outputDirectory }

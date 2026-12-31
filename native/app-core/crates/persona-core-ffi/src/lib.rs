@@ -281,6 +281,7 @@ pub unsafe extern "C" fn persona_core_drain_launch(
 /// Send one SyncCommand to the worker and wait for the matching SyncReply. See `persona_core.h`.
 /// # Safety
 /// `core` is an opaque runtime ID or null. `command` is valid for `length` bytes during this call.
+#[cfg(not(all(target_os = "android", feature = "release-android")))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn persona_core_sync(
     core: *mut PersonaCore,
@@ -407,6 +408,21 @@ pub unsafe extern "C" fn persona_core_project_entries(input: *const u8, length: 
     catch_unwind(AssertUnwindSafe(|| {
         let projection = json_input(input, length).and_then(|input| persona_core_domain::entries::project(&input).ok());
         projection.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
+    }))
+    .unwrap_or_else(|_| PersonaCoreBytes::empty())
+}
+
+/// Searches a caller-timed session snapshot. A successful query with no hits returns `[]`.
+///
+/// # Safety
+/// `input` is valid for `length` bytes, or null with length zero.
+#[cfg(all(feature = "session-search", not(feature = "release-android")))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn persona_core_project_session_search(input: *const u8, length: usize) -> PersonaCoreBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let hits =
+            json_input(input, length).and_then(|input| persona_core_domain::session_search::project(&input).ok());
+        hits.as_ref().map_or_else(PersonaCoreBytes::empty, json_output)
     }))
     .unwrap_or_else(|_| PersonaCoreBytes::empty())
 }

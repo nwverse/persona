@@ -1,4 +1,9 @@
 import native from 'libpersona_core_ohos.so';
+import { systemDateTime } from '@kit.BasicServicesKit';
+import { taskpool } from '@kit.ArkTS';
+import { registerSyncCoreFactory } from '../core/CoreSyncDriver';
+import type { SyncCoreClient } from '../core/CoreSyncDriver';
+import type { SyncCommand, SyncReply } from '../core/rustcore/WireTypes';
 import {
   hasContinuityCoreFactory,
   registerContinuityCoreFactory
@@ -109,13 +114,22 @@ function buildNativeCoreHooks(): CoreProjectionHooks {
     if (typeof native.coreProjectMarkdown === 'function') {
       hooks.coreProjectMarkdown = (input: string): string => native.coreProjectMarkdown(input);
     }
-    // Probe last so an older module cannot prevent other hooks from binding. An unavailable result is
-    // distinct from a successful empty tray; never replace the existing reader with a zero count.
+    // Probe optional replays last. A failed call must not replace a valid result with a zero tray.
     if (typeof native.coreProjectEntries === 'function') {
       hooks.coreProjectEntries = (input: string): string => {
         try {
           return native.coreProjectEntries(input);
         } catch (_) {
+          return '';
+        }
+      };
+    }
+    if (typeof native.coreProjectSessionSearch === 'function') {
+      hooks.coreProjectSessionSearch = (input: string): string => {
+        try {
+          return native.coreProjectSessionSearch(input);
+        } catch (_) {
+          // A missing module or rejected snapshot is not a successful search with no hits.
           return '';
         }
       };
@@ -158,6 +172,7 @@ export function nativeCoreExportNames(hooks: CoreProjectionHooks = buildNativeCo
   if (hooks.coreProjectAgentViews) names.push('coreProjectAgentViews');
   if (hooks.coreProjectNeedsYou) names.push('coreProjectNeedsYou');
   if (hooks.coreProjectEntries) names.push('coreProjectEntries');
+  if (hooks.coreProjectSessionSearch) names.push('coreProjectSessionSearch');
   if (hooks.coreProjectAnswer) names.push('coreProjectAnswer');
   if (hooks.coreDisplayAnswer) names.push('coreDisplayAnswer');
   if (hooks.coreProjectStreamChunks) names.push('coreProjectStreamChunks');
@@ -197,4 +212,39 @@ export function resetNativeCoreContinuity(): void {
 
 export function nativeCoreContinuityAvailable(): boolean {
   return hasContinuityCoreFactory();
+}
+
+// Only the handle and owned command bytes cross isolates. The runtime registry is process-wide.
+@Concurrent
+function runSync(handle: number, bytes: Uint8Array): Uint8Array {
+  return native.coreSync(handle, bytes);
+}
+
+async function executeSync(handle: number, bytes: Uint8Array): Promise<Uint8Array> {
+  return await taskpool.execute(new taskpool.Task(runSync, handle, bytes)) as Uint8Array;
+}
+
+class NativeSyncClient implements SyncCoreClient {
+  private readonly core = new PersonaCore();
+
+  open(): void {
+    // A sync-only runtime never dispatches chat actions or receives wakes.
+    this.core.open({ changed: (): void => {}, run: (): void => {} });
+  }
+
+  now(): number { return systemDateTime.getUptime(systemDateTime.TimeType.STARTUP); }
+  sync(command: SyncCommand): Promise<SyncReply> { return this.core.sync(command, executeSync); }
+  close(): void { this.core.close(); }
+}
+
+export function registerNativeCoreSync(): boolean {
+  registerSyncCoreFactory(null);
+  try {
+    if (typeof native.coreSync !== 'function' || typeof native.coreCreate !== 'function' ||
+      typeof native.coreConfig !== 'function' || typeof native.coreClose !== 'function') return false;
+    registerSyncCoreFactory((): SyncCoreClient => new NativeSyncClient());
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
