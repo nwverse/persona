@@ -78,7 +78,7 @@ func (h *Hub) selfSettings() []selfSetting {
 	if h.store != nil {
 		out = append(out, h.blockedClaudeDirsSetting(), h.blockedCodexDirsSetting())
 	}
-	out = h.appendScalarSelfSettings(out, h.store != nil, h.push != nil && h.push.store != nil)
+	out = h.appendScalarSelfSettings(out, h.store != nil, h.push.Stored())
 	sort.Slice(out, func(i, j int) bool { return out[i].key < out[j].key })
 	return out
 }

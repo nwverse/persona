@@ -376,11 +376,11 @@ func (h *Hub) pairContext(parent context.Context, p principal) (context.Context,
 
 // notifyPairing tells the devices a new credential was made; credential is its id (what "Revoke" revokes).
 func (h *Hub) notifyPairing(name, credential string) {
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("new device paired: %q (push unavailable)", name)
 		return
 	}
-	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
+	h.push.SendLocalized(func(l i18n.Lang) map[string]any {
 		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }

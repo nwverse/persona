@@ -34,11 +34,11 @@ type fakeReviewHubStore struct {
 func newTestReviewHub(t *testing.T) (*Hub, reviewtest.Fixture) {
 	t.Helper()
 	mem := reviewtest.NewMemory()
-	h := withLive(&Hub{
+	h := testPush(withLive(&Hub{
 		cfg:    &Config{dir: reviewtest.SiteDir(t), PublicURL: "https://hub.example.test", Token: "master-secret-token"},
 		store:  &fakeReviewHubStore{Memory: mem},
 		logger: log.New(io.Discard, "", 0),
-	})
+	}))
 	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	return h, reviewtest.Fixture{
 		Handler: withProtocol2(h.routes()), Token: h.cfg.Token, Store: mem,
@@ -74,7 +74,7 @@ func TestReviewOwnerRejectsPairedAndExtensionCredentials(t *testing.T) {
 }
 
 func reviewNotifications(t *testing.T, hub *Hub) <-chan []byte {
-	hub.push = newPusher(t.TempDir(), nil, t.Logf)
+	testPush(hub)
 	disablePushGradingForTest(t, hub.push)
 	phone := &client{device: "phone", out: make(chan []byte, 8), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
 	hub.clients = map[*client]struct{}{phone: {}}

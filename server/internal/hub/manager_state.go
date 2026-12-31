@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/personas"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -142,7 +143,7 @@ func (h *Hub) isMainForManager(manager, machine, session string) bool {
 	if session == "" || machine == "" {
 		return false
 	}
-	mgr := normalizeGradingManager(manager)
+	mgr := push.NormalizeManager(manager)
 	var p *assistantwire.Profile
 	if mgr == assistantwire.AssistantID {
 		prof := h.assistantProfile()

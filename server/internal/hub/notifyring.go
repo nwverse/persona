@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -14,9 +15,9 @@ import (
 // Devices without a push route keep their selected notifications until a legacy socket takes them or a replay-capable
 // device acknowledges them. The ring is in memory and bounded by device count, age and number of subsequent deliveries.
 const (
-	notifyRingMax     = 50               // events kept per device; the oldest goes first
-	notifyRingMaxAge  = 30 * time.Minute // an older one is news no more: its card is in the lists
-	notifyRingDevices = 32               // devices remembered; the one whose last client_hello is oldest goes first
+	notifyRingMax     = 50           // events kept per device; the oldest goes first
+	notifyRingMaxAge  = push.AwayFor // an older one is news no more: its card is in the lists
+	notifyRingDevices = 32           // devices remembered; the one whose last client_hello is oldest goes first
 )
 
 // notifyRings are the devices whose last client_hello declared ws_notify, by device credential, with what is kept for
@@ -207,15 +208,8 @@ func (h *Hub) notifyRingCandidates(capability string, replaySockets map[string]b
 		if capability != "" && !d.features[capability] && !replaySockets[device] {
 			continue
 		}
-		if p := h.push; p != nil && routed == nil {
-			routed = make(map[string]bool)
-			p.mu.Lock()
-			for _, route := range p.devices {
-				if p.reachable(route) {
-					routed[route.DeviceID], routed[route.CredentialID] = true, true
-				}
-			}
-			p.mu.Unlock()
+		if routed == nil {
+			routed = h.push.RoutedIDs()
 		}
 		if device != "" && routed[device] {
 			continue
