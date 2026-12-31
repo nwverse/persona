@@ -31,3 +31,17 @@ export function textScale() {
   };
 }
 textScale.postcss = true;
+
+/** A pixel size in --text-scale, for sizes the build never sees: inline styles, CSS-in-JS (CodeMirror themes) and
+ *  SVG text. An SVG `fontSize` attribute takes no calc(), so pass this through `style` instead. */
+export function scaledPx(px: number): string {
+  return `calc(${px}px * var(--text-scale, 1))`;
+}
+
+/** The page's text-size choice (ui/look.ts) as a number, for text measured in script (a canvas, SVG layout); 1 at
+ *  "Standard". */
+export function textScaleNow(): number {
+  if (typeof window === "undefined") return 1;
+  const n = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--text-scale"));
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}

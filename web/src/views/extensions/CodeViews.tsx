@@ -26,6 +26,7 @@ import { useImage } from "./ViewBody6";
 import { nativeIcon } from "../../ui/ExtensionNative";
 import { scopeLocal, useNativeState, type NativeLocal } from "./native-state";
 import "./code-view.css";
+import { scaledPx } from "../../lib/text-scale";
 
 /** What a code component needs from the page: to send an action with values, and which one is under way. */
 export interface CodeHandlers {
@@ -65,7 +66,7 @@ export function Avatar({ avatar, name, size = 28 }: { avatar?: WireAvatar; name:
   return (
     <span
       className="flex shrink-0 items-center justify-center overflow-hidden rounded-full bg-accent-tint font-medium text-accent-ink"
-      style={{ width: size, height: size, fontSize: Math.round(size * 0.42) }}
+      style={{ width: size, height: size, fontSize: scaledPx(Math.round(size * 0.42)) }}
     >
       {signedUrl && !failed ? <img src={signedUrl} alt="" referrerPolicy="no-referrer" loading="lazy" onError={() => setFailed(true)} className="size-full object-cover" /> : initials(avatar?.text, name)}
     </span>

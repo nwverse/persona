@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { scaledValue } from "./text-scale";
+import { scaledPx, scaledValue } from "./text-scale";
 
 describe("text scale", () => {
   it("scales font sizes in px, rem and tokens, and px line heights", () => {
@@ -15,5 +15,13 @@ describe("text scale", () => {
     for (const [p, v] of [["font-size", "1.3em"], ["font-size", "inherit"], ["font-size", "90%"], ["line-height", "1.55"], ["font-size", "calc(12px * var(--text-scale, 1))"], ["padding", "12px"], ["font-size", "var(--a, 12px)"]]) {
       expect(scaledValue(p, v)).toBeNull();
     }
+  });
+});
+
+describe("scaledPx", () => {
+  it("writes a pixel size the build never sees in the text scale", () => {
+    expect(scaledPx(10.5)).toBe("calc(10.5px * var(--text-scale, 1))");
+    // Already in the scale, so the build's rewrite leaves it as it is.
+    expect(scaledValue("font-size", scaledPx(12))).toBeNull();
   });
 });

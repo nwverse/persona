@@ -19,6 +19,7 @@ import { exportName, topicTreeMarkdown } from "../../lib/kb-map-export";
 import { navigate } from "../../lib/router";
 import { onHubEvent } from "../../lib/store";
 import { kbTopicTree, subscribeKbTopicTree } from "../../lib/labs-kb-topic-tree-store";
+import { scaledPx, textScaleNow } from "../../lib/text-scale";
 import { Button, copyText, cx, IconButton, Menu, PageLoading } from "../../ui/atoms";
 import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
@@ -37,16 +38,20 @@ const EASE = "cubic-bezier(.2,.7,.2,1)";
 const MOVE: CSSProperties = { transition: `transform .32s ${EASE}` };
 
 // ── text measuring ──────────────────────────────────────
+/** An SVG label's size in the page's text size; the fontSize attribute takes no calc(), so it goes in style. */
+const fs = (px: number): CSSProperties => ({ fontSize: scaledPx(px) });
 const ctx = typeof document !== "undefined" ? document.createElement("canvas").getContext("2d") : null;
 const widths = new Map<string, number>();
 let family = "";
 function tw(s: string, px: number, weight = 400): number {
   if (!family && typeof document !== "undefined") family = getComputedStyle(document.body).fontFamily || "sans-serif";
-  const k = `${px}|${weight}|${s}`;
+  // Measured at the size it is drawn: the text follows the page's text size (scaledPx below), so the boxes do too.
+  const size = px * textScaleNow();
+  const k = `${size}|${weight}|${s}`;
   let w = widths.get(k);
   if (w === undefined) {
-    if (ctx) ctx.font = `${weight} ${px}px ${family}`;
-    w = ctx ? ctx.measureText(s).width : s.length * px;
+    if (ctx) ctx.font = `${weight} ${size}px ${family}`;
+    w = ctx ? ctx.measureText(s).width : s.length * size;
     widths.set(k, w);
   }
   return w;
@@ -511,7 +516,7 @@ export function KnowledgeMap({ onToggleSidebar }: { onToggleSidebar: () => void 
       <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("knowledge-knowledgemap.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <IconButton icon="chevronLeft" label={t("knowledge-knowledgemap.back")} onClick={() => navigate({ name: "kb", kind: "topics" })} />
-        <h1 className="truncate text-[14px] font-semibold text-ink">{t("knowledge-knowledgemap.title")}</h1>
+        <h1 className="truncate text-card-title font-semibold text-ink">{t("knowledge-knowledgemap.title")}</h1>
         <span className="hidden min-w-0 truncate text-[12px] text-ink-3 md:inline">{t(SUBTITLE[view])}</span>
         <div className="flex-1" />
         {view === "tree" && arrange("hidden md:inline-flex")}
@@ -718,11 +723,11 @@ function MapCanvas({ L, shift, title, sel, zoom, start, onFit, onSelect, onToggl
         {dragging && (
           <g style={{ pointerEvents: "none" }} transform={`translate(${dragging.x + 12},${dragging.y - 14})`} data-drag-ghost="">
             <rect width={tw(dragging.src.title, 12.5, 600) + 24} height={28} rx={14} fill="var(--surface)" stroke="var(--accent)" strokeWidth={1.5} style={{ filter: "drop-shadow(0 4px 10px rgb(0 0 0 / 30%))" }} />
-            <text x={12} y={18.5} fontSize={12.5} fontWeight={600} fill="var(--ink)">{dragging.src.title}</text>
+            <text x={12} y={18.5} style={fs(12.5)} fontWeight={600} fill="var(--ink)">{dragging.src.title}</text>
           </g>
         )}
         {dragging && (
-          <text x={drawn.cx} y={drawn.cy + 82} textAnchor="middle" fontSize={11.5} fontWeight={600} fill="var(--accent)" paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3} style={{ pointerEvents: "none" }}>
+          <text x={drawn.cx} y={drawn.cy + 82} textAnchor="middle" fontWeight={600} fill="var(--accent)" paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3} style={{ ...fs(11.5), pointerEvents: "none" }}>
             {t("knowledge-knowledgemap.drop_top")}
           </text>
         )}
@@ -778,7 +783,7 @@ function draw(L: Layout, sel: string, onSelect: (n: MapNode) => void, onToggle: 
         {over && <rect x={-5} y={-5} width={p.box.w + 10} height={p.box.h + 10} rx={p.box.h / 2 + 5} fill="none" stroke="var(--accent)" strokeWidth={2.5} />}
         <g style={{ opacity: isSrc ? 0.35 : v && !v.ok ? 0.3 : 1, transition: "opacity .15s" }}><NodeShape n={n} p={p} selected={n.id === sel} /></g>
         {v && (!v.ok ? v.why : v.warn) && (over || !v.ok) && (
-          <text x={L2 ? -8 : p.box.w + 26} y={p.box.h / 2 + 4} textAnchor={L2 ? "end" : "start"} fontSize={11} fontWeight={600}
+          <text x={L2 ? -8 : p.box.w + 26} y={p.box.h / 2 + 4} textAnchor={L2 ? "end" : "start"} style={fs(11)} fontWeight={600}
             fill={v.ok ? "var(--attention)" : "var(--ink-3)"} paintOrder="stroke" stroke="var(--canvas)" strokeWidth={3}>{v.ok ? v.warn : v.why}</text>
         )}
       </g>,
@@ -792,7 +797,7 @@ function draw(L: Layout, sel: string, onSelect: (n: MapNode) => void, onToggle: 
           style={{ ...MOVE, transform: `translate(${tx}px,${p.y}px)`, cursor: "pointer" }} onClick={() => onToggle(n)}>
           <rect x={-r - 6} y={-15} width={2 * r + 12} height={30} fill="transparent" />
           <rect x={-r} y={-9} width={2 * r} height={18} rx={9} fill={n.collapsed ? TONE[n.tone] : "var(--surface)"} stroke={TONE[n.tone]} strokeWidth={1.3} />
-          <text y={3.6} textAnchor="middle" fontSize={10} fontWeight={650} fill={n.collapsed ? "var(--surface)" : TONE[n.tone]}>{lab}</text>
+          <text y={3.6} textAnchor="middle" style={fs(10)} fontWeight={650} fill={n.collapsed ? "var(--surface)" : TONE[n.tone]}>{lab}</text>
         </g>,
       );
     }
@@ -815,8 +820,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
           <circle cx={w / 2} cy={h / 2} r={62} fill="none" stroke="var(--ink)" strokeOpacity={0.1} strokeWidth={8} />
           <circle cx={w / 2} cy={h / 2} r={54} fill="var(--ink)" />
           <g transform={`translate(${w / 2 - 11},${h / 2 - 36})`} color="var(--surface)"><Icon name={n.view === "topics" ? "light" : n.view === "tree" ? "branch" : "layers"} size={22} stroke={2} /></g>
-          <text x={w / 2} y={h / 2 + 7} textAnchor="middle" fontSize={17} fontWeight={650} fill="var(--surface)">{clip(n.title, 17, 650, 96)}</text>
-          <text x={w / 2} y={h / 2 + 25} textAnchor="middle" fontSize={11} fill="var(--surface)" fillOpacity={0.7}>{n.meta}</text>
+          <text x={w / 2} y={h / 2 + 7} textAnchor="middle" style={fs(17)} fontWeight={650} fill="var(--surface)">{clip(n.title, 17, 650, 96)}</text>
+          <text x={w / 2} y={h / 2 + 25} textAnchor="middle" style={fs(11)} fill="var(--surface)" fillOpacity={0.7}>{n.meta}</text>
           {selected && <circle cx={w / 2} cy={h / 2} r={58} fill="none" stroke="var(--accent)" strokeWidth={2.2} />}
         </g>
       );
@@ -826,8 +831,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
           <rect width={w} height={h} rx={22} fill={c} />
           <circle cx={22} cy={h / 2} r={14} fill="var(--surface)" fillOpacity={0.22} />
           <g transform={`translate(13,${h / 2 - 9})`} color="var(--surface)"><Icon name={n.view === "tree" ? "tag" : n.isTopic ? "light" : n.tone === "green" ? "check" : n.tone === "orange" ? "pause" : "folder"} size={18} stroke={2.2} /></g>
-          <text x={44} y={h / 2 + 5.5} fontSize={15} fontWeight={650} fill="var(--surface)">{p.box.lines[0]}</text>
-          <text x={w - 16} y={h / 2 + 4.5} textAnchor="end" fontSize={12} fontWeight={600} fill="var(--surface)" fillOpacity={0.85}>{n.meta}</text>
+          <text x={44} y={h / 2 + 5.5} style={fs(15)} fontWeight={650} fill="var(--surface)">{p.box.lines[0]}</text>
+          <text x={w - 16} y={h / 2 + 4.5} textAnchor="end" style={fs(12)} fontWeight={600} fill="var(--surface)" fillOpacity={0.85}>{n.meta}</text>
           {ring}
         </g>
       );
@@ -836,8 +841,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={15} fill={tint(c, 14)} />
           <rect x={8} y={8} width={14} height={14} rx={4} fill={tint(c, IMP_SHADE[n.title] ?? 18)} />
-          <text x={30} y={h / 2 + 4.5} fontSize={13} fontWeight={650} fill="var(--ink)">{n.title}</text>
-          <text x={w - 10} y={h / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>
+          <text x={30} y={h / 2 + 4.5} style={fs(13)} fontWeight={650} fill="var(--ink)">{n.title}</text>
+          <text x={w - 10} y={h / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>
           {ring}
         </g>
       );
@@ -852,8 +857,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={12} fill="var(--surface)" style={{ filter: "drop-shadow(0 1px 2px rgb(16 24 40 / 6%)) drop-shadow(0 3px 8px rgb(16 24 40 / 7%))" }} />
           <rect x={0} y={10} width={4} height={h - 20} rx={2} fill={n.importance && IMP_SHADE[n.importance] ? tint("var(--accent)", IMP_SHADE[n.importance]) : "var(--line-strong)"} />
-          <text x={16} y={h / 2 - 5} fontSize={13.5} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
-          <text x={16} y={h / 2 + 14} fontSize={11} fill="var(--ink-3)">{clip(sub, 11, 400, bx - 24)}</text>
+          <text x={16} y={h / 2 - 5} style={fs(13.5)} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
+          <text x={16} y={h / 2 + 14} style={fs(11)} fill="var(--ink-3)">{clip(sub, 11, 400, bx - 24)}</text>
           {series.map(([d, v], i) => {
             const bh = Math.max(2, (v / mx) * 24);
             return <rect key={d} x={bx + i * (bw + gap)} y={h / 2 + 14 - bh} width={bw} height={bh} rx={1.5} fill={done ? "var(--ink-3)" : TONE[n.tone]} fillOpacity={i === series.length - 1 ? 1 : 0.5} />;
@@ -867,8 +872,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={14} fill={tint(c, 13)} />
           <g transform={`translate(9,${h / 2 - 7})`} color={c}><Icon name={n.icon ?? (n.isTopic ? "book" : "chat")} size={14} stroke={2} /></g>
-          <text x={28} y={h / 2 + 4.3} fontSize={12.5} fontWeight={600} fill="var(--ink)">{p.box.lines[0]}</text>
-          {n.meta && <text x={w - 12} y={h / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>}
+          <text x={28} y={h / 2 + 4.3} style={fs(12.5)} fontWeight={600} fill="var(--ink)">{p.box.lines[0]}</text>
+          {n.meta && <text x={w - 12} y={h / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>}
           {ring}
         </g>
       );
@@ -878,8 +883,8 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" stroke="var(--line)" />
           <rect x={8} y={6} width={tag} height={16} rx={8} fill={warn ? "var(--orange-tint)" : tint(c, 14)} />
-          <text x={8 + tag / 2} y={17.6} textAnchor="middle" fontSize={11} fontWeight={600} fill={warn ? "var(--orange)" : "var(--ink-2)"}>{label}</text>
-          {p.box.lines.map((l, i) => <text key={i} x={8 + tag + 8} y={18.5 + i * 17} fontSize={12} fill="var(--ink)">{l}</text>)}
+          <text x={8 + tag / 2} y={17.6} textAnchor="middle" style={fs(11)} fontWeight={600} fill={warn ? "var(--orange)" : "var(--ink-2)"}>{label}</text>
+          {p.box.lines.map((l, i) => <text key={i} x={8 + tag + 8} y={18.5 + i * 17} style={fs(12)} fill="var(--ink)">{l}</text>)}
           {ring}
         </g>
       );
@@ -892,16 +897,16 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={14} fill={tint(c, n.depth === 1 ? 20 : 12)} />
           <g transform={`translate(9,${mh / 2 - 7})`} color={c}><Icon name="folder" size={14} stroke={2} /></g>
-          <text x={28} y={mh / 2 + 4.3} fontSize={12.5} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
+          <text x={28} y={mh / 2 + 4.3} style={fs(12.5)} fontWeight={600} fill={done ? "var(--ink-3)" : "var(--ink)"}>{p.box.lines[0]}</text>
           {f && (
             <g transform={`translate(${tx},${mh / 2 - 9})`} data-flag={f.state}>
               <rect width={tw(f.text, 11, 600) + 26} height={18} rx={9} fill={tint(fc, 20)} />
               <g transform="translate(6,3)" color={fc}><Icon name="flag" size={12} stroke={2.2} /></g>
-              <text x={21} y={12.6} fontSize={11} fontWeight={600} fill={fc}>{f.text}</text>
+              <text x={21} y={12.6} style={fs(11)} fontWeight={600} fill={fc}>{f.text}</text>
             </g>
           )}
-          {n.meta && <text x={w - 12} y={mh / 2 + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">{n.meta}</text>}
-          {n.where && <text x={28} y={36} fontSize={11} fill="var(--ink-3)">{clip(n.where, 11, 400, 260)}</text>}
+          {n.meta && <text x={w - 12} y={mh / 2 + 4} textAnchor="end" style={fs(11)} fill="var(--ink-3)">{n.meta}</text>}
+          {n.where && <text x={28} y={36} style={fs(11)} fill="var(--ink-3)">{clip(n.where, 11, 400, 260)}</text>}
           {ring}
         </g>
       );
@@ -911,7 +916,7 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" stroke="var(--line)" />
           <g transform={`translate(9,${h / 2 - 7.5})`} color={c}><Icon name="link" size={15} stroke={2} /></g>
-          <text x={30} y={h / 2 + 4.3} fontSize={12.5} fill="var(--ink)">{p.box.lines[0]}</text>
+          <text x={30} y={h / 2 + 4.3} style={fs(12.5)} fill="var(--ink)">{p.box.lines[0]}</text>
           {ring}
         </g>
       );
@@ -919,7 +924,7 @@ function NodeShape({ n, p, selected }: { n: MapNode; p: Placed; selected: boolea
       return (
         <g>
           <rect width={w} height={h} rx={8} fill="var(--surface)" fillOpacity={0.8} />
-          {p.box.lines.map((l, i) => <text key={i} x={10} y={18 + i * 17} fontSize={12} fill="var(--ink-2)">{l}</text>)}
+          {p.box.lines.map((l, i) => <text key={i} x={10} y={18 + i * 17} style={fs(12)} fill="var(--ink-2)">{l}</text>)}
           {ring}
         </g>
       );

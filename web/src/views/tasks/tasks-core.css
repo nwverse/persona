@@ -174,7 +174,7 @@
 .tasks-view-switcher {
   display: inline-flex;
   align-items: center;
-  height: 30px;
+  min-height: 30px;
   padding: 2px;
   border-radius: var(--radius-control);
   box-shadow: var(--shadow-hairline);
@@ -191,7 +191,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  min-height: 26px;
   padding: 0 7px;
   border-radius: var(--radius-chip);
   font-size: var(--text-submeta);
@@ -514,7 +514,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 30px;
+  min-height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-control);
   border: 1px solid var(--line);
@@ -620,15 +620,16 @@
   min-width: 0;
 }
 
+/* A section's heading sits a step above the 13 px rows under it (the 14 px body size, semibold). */
 .tasks-core-section-heading {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: var(--text-submeta);
+  font-size: var(--text-body);
   font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--ink-3);
+  letter-spacing: var(--text-body--letter-spacing);
+  color: var(--ink-2);
 }
 
 .tasks-core-item-row {
@@ -720,7 +721,7 @@
 
 .tasks-core-card {
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-card);
   background: var(--surface);
   padding: 16px;
   min-width: 0;
@@ -766,8 +767,8 @@
   border-radius: var(--radius-control);
   background: transparent;
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
   padding: 2px 6px;
   margin: -2px -6px;
@@ -787,8 +788,8 @@
 
 .tasks-core-title-readonly {
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
 }
 
@@ -800,8 +801,8 @@
   border-radius: 0;
   background: transparent;
   color: var(--ink);
-  font-size: 1.375rem;
-  font-weight: 700;
+  font-size: var(--text-xl);
+  font-weight: 600;
   line-height: 1.35;
   padding: 2px 4px;
   margin: -2px -4px;
@@ -817,9 +818,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: var(--text-label);
+  font-size: var(--text-body);
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: var(--text-body--letter-spacing);
   color: var(--ink-2);
   margin-bottom: 10px;
 }

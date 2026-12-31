@@ -65,7 +65,7 @@ export function ExtensionNavPage({ extension, ui, state, onToggleSidebar }: { ex
           const discussionPlacement = header.discussionPlacement;
           const conversationBindingReady = header.conversationBindingReady;
           const showDiscussionClose = discussionPlacement === "pinned" && conversationBindingReady && discussionOpen;
-          const heading = <h1 className="min-w-0 truncate text-[14px] font-semibold text-ink">{title}</h1>;
+          const heading = <h1 className="min-w-0 truncate text-card-title font-semibold text-ink">{title}</h1>;
           return (
             <div className="flex h-full flex-col">
               <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">

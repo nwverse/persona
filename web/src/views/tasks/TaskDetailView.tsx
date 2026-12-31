@@ -2442,18 +2442,19 @@ export function TaskDetailView({
                     />
                   ) : canWrite ? (
                     // inline title click-to-edit control in task detail body
-                    <button
-                      type="button"
-                      data-testid="task-title-display"
-                      aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
-                      title={t("tasks-core.click_to_edit_title")}
-                      onClick={startEditTitle}
-                      className="tasks-core-title-display min-w-0 flex-1"
-                    >
-                      <h1 className="m-0 text-inherit font-inherit leading-inherit [overflow-wrap:anywhere]">
+                    // The heading holds the button (a button may hold no heading), so the title stays the page's h1.
+                    <h1 className="m-0 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        data-testid="task-title-display"
+                        aria-label={`${t("tasks-core.title_label")}: ${task.title}`}
+                        title={t("tasks-core.click_to_edit_title")}
+                        onClick={startEditTitle}
+                        className="tasks-core-title-display [overflow-wrap:anywhere]"
+                      >
                         {task.title}
-                      </h1>
-                    </button>
+                      </button>
+                    </h1>
                   ) : (
                     <h1
                       data-testid="task-title-display"

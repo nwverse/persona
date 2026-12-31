@@ -10,6 +10,7 @@ import { useEffect, useRef } from "react";
 import { t } from "../../../i18n";
 import { lexLine, type Lang, type LexState, type TokenKind } from "../../../lib/files-syntax";
 import { TOKEN_CLASS } from "./file-data";
+import { scaledPx } from "../../../lib/text-scale";
 
 const marks = Object.fromEntries(Object.entries(TOKEN_CLASS).map(([kind, cls]) => [kind, Decoration.mark({ class: cls })])) as Record<TokenKind, Decoration>;
 
@@ -55,11 +56,13 @@ function lexed(lang: Lang) {
   );
 }
 
-/** In the app's look: its fonts, colors and fields (index.css variables), in light and dark alike. */
+/** In the app's look: its fonts, colors and fields (index.css variables), in light and dark alike. CodeMirror writes this
+ *  theme at runtime, past the build's text-scale rewrite, so its sizes carry --text-scale themselves. */
+const editorFont = "calc(var(--text-xs) * var(--text-scale, 1))";
 const look = EditorView.theme({
-  "&": { height: "100%", fontSize: "var(--text-xs)", backgroundColor: "var(--page)", color: "var(--ink)" },
+  "&": { height: "100%", fontSize: editorFont, backgroundColor: "var(--page)", color: "var(--ink)" },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)", lineHeight: "19px" },
+  ".cm-scroller": { fontFamily: "var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace)", lineHeight: scaledPx(19) },
   ".cm-gutters": { backgroundColor: "var(--page)", color: "var(--ink-3)", border: "none" },
   ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--hover)" },
   ".cm-cursor": { borderLeftColor: "var(--accent)" },
@@ -67,8 +70,8 @@ const look = EditorView.theme({
   ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, #ffcc00 40%, transparent)" },
   ".cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, #ff9500 60%, transparent)" },
   ".cm-panels": { backgroundColor: "var(--inset)", color: "var(--ink)", borderColor: "var(--line)" },
-  ".cm-panel.cm-search": { padding: "6px 8px", fontSize: "var(--text-xs)" },
-  ".cm-panel.cm-search input, .cm-panel.cm-search button": { fontSize: "var(--text-xs)", borderRadius: "6px" },
+  ".cm-panel.cm-search": { padding: "6px 8px", fontSize: editorFont },
+  ".cm-panel.cm-search input, .cm-panel.cm-search button": { fontSize: editorFont, borderRadius: "6px" },
   ".cm-textfield": { backgroundColor: "var(--field)", border: "1px solid var(--line)", color: "var(--ink)" },
   ".cm-button": { backgroundImage: "none", backgroundColor: "var(--page)", border: "1px solid var(--line)", color: "var(--ink)" },
 });
