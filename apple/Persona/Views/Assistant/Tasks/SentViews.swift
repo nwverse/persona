@@ -50,7 +50,7 @@ struct AgentSentLine: View {
             ThemedIcon(item.interrupted ? Theme.Icon.interrupt : Theme.Icon.routeToTask).font(Theme.Font.labelStrong)
             HStack(spacing: Theme.Space.xs) {
                 if let id = item.ref, store.todos[id] != nil {
-                    Button { TaskNavigationRouter.shared.openTask(id) } label: { Text(title).lineLimit(1) }
+                    Button { TaskNavigationRouter.shared.detailTask = id } label: { Text(title).lineLimit(1) }
                         .buttonStyle(.plain)
                 } else {
                     Text(title).lineLimit(1)

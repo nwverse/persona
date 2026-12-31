@@ -362,6 +362,14 @@ final class TasksStore {
         navigation.takeDetail()
     }
 
+    func openTaskDetailDirectly(_ id: String, agent: SessionKey? = nil) {
+        navigation.openTaskDetailDirectly(id, agent: agent)
+    }
+
+    func openAgentDetailDirectly(_ key: SessionKey) {
+        navigation.openAgentDetailDirectly(key)
+    }
+
     // MARK: Loading
 
     func reloadTodos(api: APIClient? = nil) {

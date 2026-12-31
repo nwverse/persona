@@ -57,11 +57,30 @@ struct TaskNavigationRouterTests {
         #expect(router.detailAgent == nil)
         #expect(!router.hasPendingDetail)
 
+        // Direct property assignment from conversation views (`detailTask = id`) also routes through `openTask`.
+        router.detailTask = "todo-active"
+        #expect(router.fullAgent == agent)
+        #expect(router.detailTask == nil)
+        #expect(!router.hasPendingDetail)
+
+        // Direct property assignment (`detailAgent = key`) also routes through `openAgent` on iOS.
+        let standalone = SessionKey(group: "hub", machineID: "m1", sessionID: "s-direct-prop")
+        router.detailAgent = standalone
+        #expect(router.fullAgent == standalone)
+        #expect(router.detailAgent == nil)
+        #expect(!router.hasPendingDetail)
+
         // Task without eligible Agent (user_check, starting, failed start, manual) falls back to detailTask.
         router.openTask("todo-fallback")
         #expect(router.fullAgent == nil)
         #expect(router.detailTask == "todo-fallback")
         #expect(router.detailAgent == nil)
+        #expect(router.hasPendingDetail)
+
+        // DEBUG `-showTaskDetail` bypasses direct-Agent promotion via `openTaskDetailDirectly`.
+        router.openTaskDetailDirectly("todo-active")
+        #expect(router.fullAgent == nil)
+        #expect(router.detailTask == "todo-active")
         #expect(router.hasPendingDetail)
     }
 

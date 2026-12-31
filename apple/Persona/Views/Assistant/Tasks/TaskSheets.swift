@@ -436,7 +436,8 @@ struct TaskBoardSheet: View {
                         }, openedChat: { TaskNavigationRouter.shared.closeBoard() })
                     } else {
                         Button {
-                            TaskNavigationRouter.shared.deferTaskAfterBoard(row.todo.id) // opened once the board is down (one sheet at a time)
+                            TaskNavigationRouter.shared.openAfterBoard = row.todo.id // opened once the board is down (one sheet at a time)
+                            TaskNavigationRouter.shared.showBoard = false
                         } label: {
                             HStack(spacing: Theme.Space.m) {
                                 TaskMark(state: row.state).scaledFrame(width: Theme.Size.markM)
@@ -471,7 +472,8 @@ struct TaskBoardSheet: View {
 
     private func agentRow(_ agent: DockAgent) -> some View {
         Button {
-            TaskNavigationRouter.shared.deferAgentAfterBoard(agent.key) // opened once the board is down (one sheet at a time)
+            TaskNavigationRouter.shared.openAgentAfterBoard = agent.key // opened once the board is down (one sheet at a time)
+            TaskNavigationRouter.shared.showBoard = false
         } label: {
             HStack(spacing: Theme.Space.m) {
                 StatusDot(state: agent.state, size: Theme.Size.dotL).scaledFrame(width: Theme.Size.markM)

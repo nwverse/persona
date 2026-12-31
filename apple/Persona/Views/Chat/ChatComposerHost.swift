@@ -1589,7 +1589,7 @@ private struct ComposerConfirmationDialogsHost: ViewModifier {
                 Button("Open Chat") {
                     guard let pending = routeAttachment else { return }
                     routeAttachment = nil
-                    TaskNavigationRouter.shared.openTask(pending.todoID)
+                    TasksStore.shared.detailTask = pending.todoID
                 }
             } message: {
                 Text("Send through Persona to forward, or open the task chat and attach them there.")

@@ -1525,7 +1525,7 @@ struct AnsweredLine: View {
             ThemedIcon(Theme.Icon.done).font(Theme.Font.labelStrong)
             HStack(spacing: Theme.Space.xs) {
                 if let id = item.ref, store.todos[id] != nil {
-                    Button { TaskNavigationRouter.shared.openTask(id) } label: { Text(taskTitle).lineLimit(1) }
+                    Button { TaskNavigationRouter.shared.detailTask = id } label: { Text(taskTitle).lineLimit(1) }
                         .buttonStyle(.plain)
                 } else {
                     Text(taskTitle).lineLimit(1)
@@ -1601,7 +1601,7 @@ struct MessageCard: View {
                 .overlay(alignment: .leading) { Capsule().fill(Theme.loop).frame(width: Theme.Size.bar) }
             if let id = item.todoID, let todo = store.todos[id] {
                 let state = store.state(todo)
-                Button { TaskNavigationRouter.shared.openTask(id) } label: {
+                Button { TaskNavigationRouter.shared.detailTask = id } label: {
                     HStack(spacing: Theme.Space.s) {
                         TaskMark(state: state).scaledFrame(width: Theme.Size.markM)
                         Text(todo.title).font(Theme.Font.captionStrong).lineLimit(1)

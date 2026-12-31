@@ -675,7 +675,7 @@ private struct ActionTrayFinishedRowView: View {
         if case .task(let id, _, _) = item.row, let todo = store.todos[id] {
             Button {
                 open = nil
-                TaskNavigationRouter.shared.openTask(id)
+                TaskNavigationRouter.shared.detailTask = id
                 if item.fresh { ActionTrayFormatting.see(todo, store: store) }
             } label: {
                 ActionTrayLineView(
@@ -1095,7 +1095,7 @@ private struct ActionTrayInProgressTaskRowView: View {
             VStack(alignment: .leading, spacing: 0) {
                 Button {
                     open = nil
-                    TaskNavigationRouter.shared.openTask(todo.id)
+                    TaskNavigationRouter.shared.detailTask = todo.id
                 } label: {
                     ActionTrayLineView(
                         title: todo.title,
@@ -1126,7 +1126,7 @@ private struct ActionTrayAgentRowView: View {
     var body: some View {
         Button {
             open = nil
-            TaskNavigationRouter.shared.openAgent(agent.key)
+            TaskNavigationRouter.shared.detailAgent = agent.key
         } label: {
             ActionTrayLineView(
                 title: agent.title,
