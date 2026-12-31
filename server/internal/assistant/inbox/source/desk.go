@@ -1,8 +1,8 @@
 package source
 
 import (
-	"context"
 	"cmp"
+	"context"
 	"maps"
 	"sync"
 	"time"

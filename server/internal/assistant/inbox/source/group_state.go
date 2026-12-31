@@ -141,7 +141,6 @@ func SelfReplied(it *record.InboxItem, last string) bool {
 		})
 }
 
-
 // ApplyGroupStates applies the source's state reports. Normal batches are returned untouched for relating.
 func (d *Desk) ApplyGroupStates(ctx context.Context, src assistantwire.InboxSource, things []connector.InboxThing) ([]connector.InboxThing, []ledger.Ref) {
 	rest, reports := Reports(things)
