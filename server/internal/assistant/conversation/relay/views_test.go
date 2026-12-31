@@ -87,7 +87,7 @@ func TestLedgerViewsAndRecovery(t *testing.T) {
 			b := ledgerOf(t, h, state{})
 			b.ArmDrain("server", "side", time.Hour)
 			b.ArmDrain("server", "side", time.Minute) // the last one counts
-			time.Sleep(time.Minute + time.Second)
+			time.Sleep(time.Minute + time.Second)     // sleep-ok: on the bubble's clock, past the armed drain timer
 			synctest.Wait()
 			failIf(t, len(h.drained) != 1 || <-h.drained != "side", "the last timer did not fire, or the first did")
 			var arming sync.WaitGroup
@@ -98,7 +98,7 @@ func TestLedgerViewsAndRecovery(t *testing.T) {
 			h.stopping = true
 			b.StopHolds()
 			b.ArmDrain("server", "other", time.Minute)
-			time.Sleep(time.Hour + time.Minute)
+			time.Sleep(time.Hour + time.Minute) // sleep-ok: on the bubble's clock, past any stopped timer to prove none fires
 			synctest.Wait()
 			failIf(t, len(h.drained) != 0 || len(b.holds) != 0, "%d drains after the stop", len(h.drained))
 		})

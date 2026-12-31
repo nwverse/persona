@@ -86,11 +86,11 @@ func TestEventRetry(t *testing.T) {
 				failIf(t, err != nil || delivery != assistantwire.EventQueued || drain != tc.drain, "%s, drain %v, %v", delivery, drain, err)
 				failIf(t, (b.timed("main")) != (tc.after > 0), "a timer waits: %v", b.timed("main"))
 				if tc.after > 0 {
-					time.Sleep(tc.after - time.Second)
+					time.Sleep(tc.after - time.Second) // sleep-ok: on the bubble's clock, just before the retry timer fires
 					synctest.Wait()
 					failIf(t, len(h.drained) != 0, "looked at before the gap")
 				}
-				time.Sleep(2 * time.Second)
+				time.Sleep(2 * time.Second) // sleep-ok: on the bubble's clock, past the retry timer deadline
 				synctest.Wait()
 				failIf(t, (len(h.drained) == 1) != (tc.after > 0), "looked at %d times", len(h.drained))
 				b.Drained([]string{"main"}, time.Now())

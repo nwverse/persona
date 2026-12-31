@@ -67,7 +67,7 @@ func TestLedgerAdmissionAndRestore(t *testing.T) {
 			h.onWrite(func(state) (bool, error) { return false, context.DeadlineExceeded })
 			failIf(t, b.Enqueue("main", Message{Tool: NoticeTool, Text: "note", At: time.Now()}) != 1, "a notice was lost with its save")
 			h.onWrite(nil)
-			time.Sleep(ResaveAfter + time.Second)
+			time.Sleep(ResaveAfter + time.Second) // sleep-ok: on the bubble's clock, past the deferred resave timer
 			synctest.Wait()
 			wantTexts(t, "saved later", h.saved(t).Queue.Of("main"), "note")
 		})
