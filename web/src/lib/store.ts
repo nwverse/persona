@@ -665,7 +665,7 @@ onRuntimeAgentChanges((upsert) => {
   keepTaskRows(upsert);
 });
 onRuntimeChanges((upsert, remove) => {
-  botNews({ chats: upsert });
+  botNews({ chats: upsert, change: true });
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
   const summary = runtimeSessions.isSummary();
@@ -1013,10 +1013,15 @@ function listedRows(): Map<string, Session> {
   return listedIndex;
 }
 
-/** The row that says whether a card's session is hidden (#8584). On a paging hub a chat detail kept from an opened chat
- *  is not refreshed by summary deltas: the list's row decides, else the card's exact lookup, and only then any row. */
+/** The newest row this page has of a card's session. On a paging hub a chat detail kept from an opened chat is not
+ *  refreshed by summary deltas: the list's row decides, else the card's exact lookup, and only then any row. */
+export function lastCardRow(mid: string, sid: string): Session | undefined {
+  const id = cardIdentity(mid, sid);
+  return (state.features.includes(SESSIONS_LIST_FEATURE) && (listedRows().get(id) ?? cardRows.get(id)?.row)) || getSession(mid, sid);
+}
+/** The row that says whether a card's session is hidden (#8584). */
 export function cardSessionRow(mid: string, sid: string): Session | undefined {
-  const id = cardIdentity(mid, sid), row = (state.features.includes(SESSIONS_LIST_FEATURE) && (listedRows().get(id) ?? cardRows.get(id)?.row)) || getSession(mid, sid);
+  const id = cardIdentity(mid, sid), row = lastCardRow(mid, sid);
   // The rule that keeps a bot to Orca has its chat leave every list, and the last row of it, read as the rule is set, say
   // hidden by a directory (#51164). That is no rule that hides, so it is not this card's row: the hub counts the card on.
   return row?.hidden_by_directory && !row.session_hidden && state.interactions.some((ix) => ix.bot?.blocked && cardIdentity(ix.machine_id, ix.session_id) === id) ? undefined : row;
@@ -1095,14 +1100,23 @@ function lookUpCardSessions(force = false) {
   cardRetryTimer = nextRetry === Infinity ? undefined : setTimeout(() => { cardRetryTimer = undefined; lookUpCardSessions(true); }, nextRetry - now);
 }
 
-async function lookUpCardSession(id: string, mid: string, sid: string) {
+/** The row of a waiting card's chat, read now: what this page has of it, or has asked for, is from before (lib/bot-blocked.ts).
+ *  Undefined when the hub has none, when the read failed, and when a list said something newer meanwhile. */
+export function readCardRow(mid: string, sid: string): Promise<Session | undefined> {
+  const id = cardIdentity(mid, sid);
+  cardRowVersions.set(id, (cardRowVersions.get(id) ?? 0) + 1);
+  return lookUpCardSession(id, mid, sid);
+}
+
+async function lookUpCardSession(id: string, mid: string, sid: string): Promise<Session | undefined> {
   const generation = cardGeneration;
   const version = cardRowVersions.get(id) ?? 0;
   const current = () => generation === cardGeneration && version === (cardRowVersions.get(id) ?? 0);
   cardInFlight.add(id);
   const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
   try {
-    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
+    // never the answer of an older lookup that is still out: that one is from before
+    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`, { dedupe: false });
     if (!current()) return;
     const found = page?.sessions?.[0];
     const row = found && runtimeIdentity(found) === id ? found : undefined;
@@ -1111,6 +1125,7 @@ async function lookUpCardSession(id: string, mid: string, sid: string) {
     if (row) {
       rememberSessionRow(row);
     }
+    return row;
   } catch {
     if (!current()) return;
     const tries = (cardRetries.get(id)?.tries ?? 0) + 1;
