@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -165,7 +166,7 @@ func TestAssistantBypassPreservesRuntimeSelection(t *testing.T) {
 		t.Fatalf("runtime selection overwritten: %s, %v", sends[len(sends)-1], err)
 	}
 	n.mu.Lock()
-	delete(n.modes, sid)
+	n.settings.Delete(sid)
 	n.mu.Unlock()
 	if _, err := nodeCall(t, n, "assistant.send", map[string]any{"session_id": sid, "text": "after restart"}); err != nil {
 		t.Fatal(err)
@@ -181,7 +182,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 	n.configureCodex(proto.CodexConfig{})
 	cwd := t.TempDir()
 	writeOfflineAssistantHeader(t, n.home, testThread, cwd, nil)
-	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd})
+	recordtest.Put(n.state, testThread, recordtest.Row{Launcher: "codex", Cwd: cwd})
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	defer n.stopAtConnectionEnd([]string{testThread}, nil)
@@ -189,7 +190,7 @@ func TestAssistantBypassResumePersistsDefault(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireOfflineCodexFrame(t, trace, "thread-resume", map[string]string{"threadId": testThread})
-	st, _ := n.state.get(testThread)
+	st, _ := recordtest.Get(n.state, testThread)
 	if st.AppMode != proto.ModeBypass {
 		t.Fatalf("resumed AppMode = %q, want bypassPermissions", st.AppMode)
 	}
@@ -234,11 +235,11 @@ func TestAssistantBypassNewCodexThreadPolicy(t *testing.T) {
 func TestAssistantBypassGateReportsPermissionMode(t *testing.T) {
 	api := newFakeAPI(t)
 	n, hub, _ := ledgerNode(t, api.URL)
-	n.state = newState()
+	n.state = newRecords()
 	const sid = "11111111-1111-4111-8111-111111111111"
 	n.mu.Lock()
 	n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude"}))
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	n.mu.Unlock()
 	n.noteModes(sid, proto.ModeBypass, "")
 	base, release, err := openGate(n, "ex", sid)

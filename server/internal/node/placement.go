@@ -768,17 +768,17 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	n.mu.Lock()
 	outcome := panes.ScanStale
 	for outcome == panes.ScanStale { // a hook, a start or a promotion came meanwhile: judge again
-		plan, launches, then := n.judgeScanLocked(n.panes.View(), epoch, gen, m, onList, manual, heard)
+		plan, moves, then := n.judgeScanLocked(n.panes.View(), epoch, gen, m, onList, manual, heard)
 		for w, look := range named {
 			plan = plan.WithHeard(w, look.named, look.titled)
 		}
 		if outcome = n.panes.CommitScan(grants, plan); outcome == panes.ScanCommitted {
-			n.launches, after = launches, then
-			n.followScanLocked(agents)
+			after = then
+			n.followScanLocked(agents, moves)
 		}
 	}
 	n.mu.Unlock()
-	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (stateFile.persist).
+	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (record.Store.Connect).
 	for _, do := range after {
 		do()
 	}
@@ -787,9 +787,9 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 
 // judgeScanLocked holds what a scan found against v, who runs where: found has a row for each session, onList marks the
 // parked ones on Claude's agents list, manual are the Codex of the user's that no session is known for, and heard is as
-// setAgentsAt has it. It returns the plan to commit and, for once it is, how the panes' agents were started and what to do
+// setAgentsAt has it. It returns the plan to commit and, for once it is, whose launch records move and what to do
 // after n.mu is released.
-func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool) (plan panes.ScanPlan, launches map[string]claudeLaunch, after []func()) {
+func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool) (plan panes.ScanPlan, moves []launchMove, after []func()) {
 	m := maps.Clone(found)
 	for id, a := range found {
 		if isCodexWaitID(id) && v.Session(a.PaneID) != id {
@@ -805,7 +805,7 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 		if waits[a.PaneID] != nil {
 			continue // its host listed the pane twice
 		}
-		if v.Starting(a.PaneID) || n.state.isLoading() {
+		if v.Starting(a.PaneID) || n.state.IsLoading() {
 			continue // the app's start, or the manager's stored binding, has the identity for this pane
 		}
 		if bound := v.Session(a.PaneID); bound != "" {
@@ -822,7 +822,7 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			n.mu.Lock()
 			n.lookForWaitsLocked()
 			n.mu.Unlock()
-			n.state.recordManualWait(w, time.Now, n.observePlacement)
+			n.state.RecordManualWait(w, time.Now, n.observePlacement)
 		})
 	}
 	// A pane that now runs another session than it did: rare, and the first thing to look at when a session drops off
@@ -844,14 +844,6 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 	for _, w := range waits {
 		plan = plan.WithManualWait(w)
 	}
-	launches = n.launches
-	copied := false
-	relaunch := func(pane string, l claudeLaunch) {
-		if !copied {
-			launches, copied = maps.Clone(launches), true
-		}
-		launches[pane] = l
-	}
 	for id, a := range m {
 		if a.PaneID == "" {
 			continue
@@ -866,8 +858,8 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			// The pane is the session's now: herdr's restore and a later send find the real id (herdrresume.go stays
 			// out of a fallback id it cannot resume).
 			prevBound := v.Session(a.PaneID)
-			source, sourceExists := n.state.get(old)
-			matchedAtScan := sourceExists && source.Pane == a.PaneID
+			source, sourceExists := n.state.Get(old)
+			matchedAtScan := sourceExists && source.Pane() == a.PaneID
 			// The placeholder may already have been claimed by the session an earlier committed scan found, whose
 			// deferred write has not run yet. A second session on the same pane must not take that start record.
 			claimed, claimedByOther := v.Alias(old)
@@ -877,58 +869,52 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			// still leaves id the pane, and the session bound there before without it.
 			after = append(after, func() {
 				if (!claimedByOther || claimed == id) &&
-					n.state.transferPaneStart(id, a.PaneID, old, matchedAtScan, time.Now, n.observePlacement, prevBound) {
+					n.state.TransferPaneStart(id, a.PaneID, old, matchedAtScan, time.Now, n.observePlacement, prevBound) {
 					return
 				}
-				if _, started := n.state.get(old); started || cursorUpgrade {
-					n.state.recordPaneMove(id, a.PaneID, time.Now, n.observePlacement, prevBound)
+				if _, started := n.state.Get(old); started || cursorUpgrade {
+					n.state.RecordPaneMove(id, a.PaneID, time.Now, n.observePlacement, prevBound)
 				}
 			})
-			if l, ok := launches[a.PaneID]; ok && l.ID == old {
-				l.ID = id
-				if a.Agent == cursorAgent {
-					l.Server = ""
-					movedLaunch, launchPane, launchPrevID, launchID := l, a.PaneID, old, id
-					after = append(after, func() {
-						n.reportCursorResumeMove(launchPane, launchPrevID, launchID, movedLaunch)
-					})
+			if l, ok := n.launches.Of(a.PaneID); ok && l.ID == old {
+				move := launchMove{a.PaneID, old, id, a.Agent == cursorAgent}
+				moves = append(moves, move)
+				if move.again {
+					after = append(after, func() { n.reportCursorResumeMove(move, l) })
 				}
-				relaunch(a.PaneID, l)
 			}
 		} else if cursorRebind {
 			// Keep n.panes and persisted pane binding pointing at the pane's current Cursor conversation (first link
 			// or /new / /resume). Never carry over task/model/history metadata from a different prior conversation.
 			prevBound := v.Session(a.PaneID)
 			plan = plan.WithRelabel(a.PaneID, id)
-			if l, ok := launches[a.PaneID]; ok && l.Agent == cursorAgent && l.ID != id {
-				prevLaunchID := l.ID
-				l.ID = id
-				l.Server = ""
-				relaunch(a.PaneID, l)
-				movedLaunch := l
-				after = append(after, func() {
-					n.reportCursorResumeMove(a.PaneID, prevLaunchID, id, movedLaunch)
-				})
+			if l, ok := n.launches.Of(a.PaneID); ok && l.Agent == cursorAgent && l.ID != id {
+				move := launchMove{a.PaneID, l.ID, id, true}
+				moves = append(moves, move)
+				after = append(after, func() { n.reportCursorResumeMove(move, l) })
 			}
 			// After a node restart the pane may be linked on its first listing, so it never passes through the
 			// placeholder branch above: a start record still under the pane's own placeholder (cursor-<pane>) is the
 			// same pane's, and moves to the conversation so a Persona start stays Persona's.
 			if prevBound != "" && prevBound == otherSession(a) {
-				_, linked := n.state.get(id)
-				if st, ok := n.state.get(prevBound); ok && !linked && st.Pane == a.PaneID {
+				_, linked := n.state.Get(id)
+				if st, ok := n.state.Get(prevBound); ok && !linked && st.Pane() == a.PaneID {
 					plan = plan.WithAlias(prevBound, panes.NewAlias(id, a.PaneID))
-					after = append(after, func() { n.state.transferPaneStart(id, a.PaneID, prevBound, true, time.Now, n.observePlacement) })
+					after = append(after, func() { n.state.TransferPaneStart(id, a.PaneID, prevBound, true, time.Now, n.observePlacement) })
 					continue
 				}
 			}
-			after = append(after, func() { n.state.recordPaneMove(id, a.PaneID, time.Now, n.observePlacement, was[a.PaneID], prevBound) })
+			after = append(after, func() { n.state.RecordPaneMove(id, a.PaneID, time.Now, n.observePlacement, was[a.PaneID], prevBound) })
 		}
 	}
-	return plan, launches, after
+	return plan, moves, after
 }
 
-// followScanLocked is what goes with a committed scan of agents.
-func (n *Node) followScanLocked(agents []host.Agent) {
+// followScanLocked is what goes with a committed scan of agents: the launch records move with their panes' sessions.
+func (n *Node) followScanLocked(agents []host.Agent, moves []launchMove) {
+	for _, m := range moves {
+		n.launches.Move(m.pane, m.from, m.to, m.again)
+	}
 	// herdr's omp integration reports the session file: what resuming a stopped one needs (ompresume.go).
 	if n.ompFiles == nil {
 		n.ompFiles = map[string]string{}

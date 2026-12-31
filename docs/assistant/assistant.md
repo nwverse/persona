@@ -3416,7 +3416,7 @@ An ordinary extension conversation is an assistant conversation (the assistant d
   The manager registers the guest's session id and tools before starting the node, as it does for a meeting's room:
   Claude Code lists the Persona MCP server's tools as it starts, and a first list asked for before the registration
   would be empty. A start that fails drops that registration.
-  The guest flag and tools live in its session state (`sessionState.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
+  The guest flag and tools live in its session state (`record.View.Guest`) and follow a fork; a later message naming another launcher or runtime is ignored and it runs on what it started on. It gets no live snapshot and no gate proxy addresses. The node relays its MCP calls with `guest: true`.
 - **Hub** (`assistant/guest.go`, setting `assistant.guests`, kept 30 days): `mcp.tools` lists and `mcp.call` runs only its tools; `assistant.context` gives it an empty snapshot; `SendParams` drops a launcher, model, runtime or permission mode picked for a message.
   While the record can't be read, every tool call is refused (the user's own conversations keep their snapshot and picks: the node enforces those for a guest itself), and a conversation the node calls a guest but the hub doesn't know gets no tools.
 
@@ -3901,9 +3901,15 @@ The model consolidates durable preferences and explicit corrections into `dreami
 visible and editable in the app. It may return no change. The node updates the dedicated note and its index link only if
 the note and index still match the version reviewed by the model. The assistant stores the last attempt time and checkpoints processed messages so they survive a restart. If the transcript is replaced, the new history starts a fresh checkpoint.
 
-The same switch also allows Persona to learn how the owner writes from eligible edits made before sending a message. This
-pass has its own daily limit and only updates existing contact or conversation styles after enough examples pass the
-personal-space and visibility checks. Finished-task lessons have their own switch and history.
+Setting `assistant.auto_memory` to `false` skips background preference consolidation from the main conversation and any
+enabled direction-lead sources. Once the manager reads the setting, it stops starting preference reads, model requests,
+and writes. It can still settle a write that already reached the node and honor Undo for earlier changes. With
+`assistant.auto_memory` set to `true` or omitted, `assistant.memory_dreaming` controls whether preference consolidation runs.
+
+`assistant.memory_dreaming` also allows Persona to learn how the owner writes from eligible edits made before sending a message.
+Those style proposals remain available with `assistant.auto_memory` off. The style pass has its own daily limit and only
+updates existing contact or conversation styles after enough examples pass the personal-space and visibility checks.
+Finished-task lessons have their own switch and history.
 
 The **Memory** settings page shows whether automatic organization is off, waiting or running, with the last result and
 recent history alongside it. A completed review records whether it changed a memory, found no change or failed. Changes

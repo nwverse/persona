@@ -63,8 +63,7 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
-	// with no fake lock held.
+	// beforeSessionGetCall runs before every session.get for the requested machine/session, without the fake lock.
 	beforeSessionGetCall func(machine, sessionID string)
 	beforeNodeCalls      map[string]func(context.Context, DeviceCall) error
 	afterList            map[string]func()
@@ -986,6 +985,10 @@ func (f *fakeHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 	}
 	defer f.mu.Unlock()
 	switch p.AppID + " " + p.Method {
+	case AppChannels + " " + ChannelsList:
+		if f.apps[p.AppID+" "+p.Method] == nil && f.apps[AppFeishu+" "+FeishuStatusGet] != nil {
+			return json.Marshal(channelTransportList{Channels: []channel.View{{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true}}})
+		}
 	case AppConnectors + " " + ConnectorsSignedIn:
 		return json.Marshal(map[string]any{"connectors": []string{}, "clis": map[string]string{}, "lark_cli": f.larkCLI})
 	case AppPlugins + " " + PluginsAssistant:
@@ -1544,12 +1547,12 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	// And they start the main conversation's plans from their cards: that a supervisor's plan starts at once is
 	// plan_owner_step_test.go's, which turns this off.
 	s.mainPlansWait = true
-	// And about one start attempt (with its one quick retry after a dropped link): the hub's own automatic retries of a
-	// passing failure are stuck_watch_test.go's, which turns them on.
+	// One start attempt with a quick retry after a dropped link; stuck_watch_test.go enables the hub's own retries.
 	s.startAutoRetry = []time.Duration{}
-	// And about what a supervisor does with its tasks, told to the main conversation: the background supervisor that
-	// takes them by default is supervise_background_test.go's, which turns this off.
+	// The background supervisor that takes tasks by default is off here (supervise_background_test.go enables it).
 	s.noBackground = true
+	s.devicesList.SetEventDriven(f.hello.CacheInvalidationEvents)
+	s.phoneKept.SetEventDriven(f.hello.CacheInvalidationEvents)
 	// And with each report told at once, not held for its Agent's stop (reportStopHold): supervise_slim_test.go's.
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;

@@ -1089,6 +1089,7 @@ go server/internal/node/agentexec/termhost/orca core
 go server/internal/node/agentexec/termhost/orcahost core
 go server/internal/node/agentexec/termhost/orcahost/orcaisotest core
 go server/internal/node/agentexec/termhost/orcahost/orcawire core
+go server/internal/node/agentexec/termhost/xtermkeys core
 go server/internal/node/agentexec/terminaldetectors core
 go server/internal/node/agentexec/usageledger core
 go server/internal/node/agentexec/usagequota core
@@ -1396,6 +1397,7 @@ apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
 apple apple/Packages/PersonaAppCore core
+apple apple/Packages/PersonaChat core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core

@@ -193,8 +193,17 @@ func AgentCardAllowsOwnerChannelAppTurn(ix proto.Interaction, outboundUserConfir
 }
 
 func itemHasNonOwnerProvenance(it proto.Item) bool {
-	if it.Wake || it.Task != nil || it.Source != nil || it.Injected != nil || it.From != "" {
+	if it.Wake || it.Source != nil || it.Injected != nil || it.From != "" {
 		return true
+	}
+	if it.Task != nil {
+		// Only verified synchronous foreground subagent tool_results (Task.SyncResult == true, set solely by
+		// transcript.Meta.agentResult for non-async completions) are allowed. Async launch receipts, queued
+		// background-agent peer/notification deliveries (agentPeer/agentNotification), non-tool-result task
+		// notices, and older-node items without SyncResult all fail closed.
+		if !(it.Role == "user" && it.Kind == proto.KindToolResult && it.ToolUseID != "" && it.Task.SyncResult) {
+			return true
+		}
 	}
 	if prompts.ItemSource(it) != nil {
 		return true
@@ -215,18 +224,25 @@ func itemHasNonOwnerProvenance(it proto.Item) bool {
 // TurnOriginPageHumanItems selects the authoritative latest-turn items to pass to sharedelegation.IsHumanTurn
 // from a latest turns=1 session.items response. It fails closed (returns nil, false) on partial/fallback
 // pages, incomplete or inconsistent TurnOrigin summaries, empty item lists, capped pages without a complete
-// TurnOrigin, non-interactive openings, or any item in the turn (regardless of Role) carrying Wake, Task,
-// Source, Injected, From, prompts.ItemSource, or hub-dispatched ClientMsgID provenance — scanning both
-// TurnOrigin.UserItems and the latest turn of page.Items so older nodes whose TurnOrigin omits non-user
-// task/source/injected notices still fail closed.
+// TurnOrigin carrying AllRoleProvenance, non-interactive openings, or any item in the turn (regardless of Role)
+// carrying Wake, Source, Injected, From, prompts.ItemSource, hub-dispatched ClientMsgID, or Task provenance
+// other than a verified synchronous foreground subagent tool_result (Role=="user", Kind==KindToolResult,
+// ToolUseID!="", Task.SyncResult==true, Wake==false, no Source/Injected/From).
 func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.Item, bool) {
 	if page.Partial || page.Fallback || len(page.Items) == 0 {
 		return nil, false
 	}
+	capped := maxItems > 0 && len(page.Items) >= maxItems
 	_, pageTurn := turnread.SplitLastTurn(page.Items)
 	var turn []proto.Item
 	if page.TurnOrigin != nil {
 		if !page.TurnOrigin.Complete || page.TurnOrigin.Opening == nil || len(page.TurnOrigin.UserItems) == 0 {
+			return nil, false
+		}
+		// Older nodes emit TurnOrigin without AllRoleProvenance and omit non-user Task/Source/Injected/From
+		// notices from UserItems; when the page is also capped, earlier notices in the turn could be hidden
+		// before page.Items, so fail closed on rolling upgrades.
+		if capped && !page.TurnOrigin.AllRoleProvenance {
 			return nil, false
 		}
 		opening, first := page.TurnOrigin.Opening, page.TurnOrigin.UserItems[0]
@@ -245,7 +261,7 @@ func TurnOriginPageHumanItems(page proto.TurnOriginPage, maxItems int) ([]proto.
 		}
 		turn = page.TurnOrigin.UserItems
 	} else {
-		if maxItems > 0 && len(page.Items) >= maxItems {
+		if capped {
 			return nil, false
 		}
 		turn = pageTurn

@@ -702,7 +702,7 @@ engine: the same pick, the same message that carries it out, the same time bound
   typed nothing counts as one that did not come up. The typing lock is not
   what holds it: the claude start's first prompt takes that lock itself.
 - **Fallbacks**: a parked session that does not come up gives way to a fresh one once (its record put back,
-  `stateFile.putBack`); a fresh one that does not come up loses the history it was given, the pane is cleared and the
+  `record.Store.UndoEngineSwitch`); a fresh one that does not come up loses the history it was given, the pane is cleared and the
   agent resumed on its own launcher (`comeBack`: Claude Code as above; Codex `codex resume <id>` with its record's
   model and mode), `switch_failed`, or `switch_failed_stopped` when that does not come up either. A start in the adopted
   pane never closes it (`closeNewTab`, `closeCodexStart`).
@@ -1738,7 +1738,7 @@ Claude Code has Allow All (`bypassPermissions`) in its Shift+Tab cycle only when
   stopped (`switch_failed_stopped`).
 - **What the apps see**: `bypass_pending: true` on the row while the restart waits, with `permission_mode` still the mode
   it runs in. Picking any other mode first drops the restart (picking the mode it still runs in withdraws it: recorded as
-  called off, not as a change of mode, #11089), and so does a pick older than two hours (`modeRestartMaxAge`).
+  called off, not as a change of mode, #11089), and so does a pick older than two hours (`claude.ModeRestartMaxAge`).
 - **Clients**: the web (#6476), iOS and Android (#6513) offer the pick wherever their mode menu is, with the note
   "Restarts the session to apply it once this turn ends" under it and in its confirmation, and `/permissions` in the
   composer's "/" list opening that menu with all five modes. While `bypass_pending` is set, their mode buttons keep the mode

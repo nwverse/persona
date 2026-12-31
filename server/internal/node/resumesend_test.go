@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -79,9 +80,9 @@ func TestResumedSessionWithADialogIsNotTypedInto(t *testing.T) {
 	n, home := testNode(t)
 	n.hosts, n.dir = herdrHosts(h), filepath.Join(home, ".persona")
 	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
-	n.modes = map[string]sessionModes{}
+	resetSettingsBook(n)
 	n.transcriptMetaCache.ClearMetaAndScans()
-	n.state.put(id, sessionState{Cwd: home, Launcher: "claude"})
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: home, Launcher: "claude"})
 	n.freshForks = map[string]bool{id: true}
 	err := n.send(context.Background(), id, "部署到线上", nil, sendOpts{})
 	if code, _ := refusalOf(t, err); code != "dialog_open" {

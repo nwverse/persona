@@ -901,6 +901,11 @@ tests load all catalogs and cannot see it, and the main thread is idle meanwhile
 hub shows it as a gap with no requests; wrapping `globalThis.__personaI18nRest` to log each caller's stack names the
 held import.
 
+The first cache read also waits for every import in `useTranscript.ts`'s `loadReconcile()`, including the helper that
+keeps a reader's place across history changes (#51004). Even a helper with no strings waits for a catalog in production.
+`main-i18n-order.test.ts` checks each import against the build's gate. Keep the browser check too, since it covers
+waits outside that loader.
+
 ## A dynamic import of a first-screen module keeps all of its exports there (#34631)
 
 #34361 bound the recorder's triage loader in `App.tsx` with `const m = await import("./lib/todo-triage")` and read three
@@ -2841,6 +2846,11 @@ you split small helpers: moving a few hundred bytes of code measured anywhere fr
 blocks elsewhere, and words weigh most in Japanese. The UI governance counts a control that moves to a lazy file as new,
 so the frame with the button stayed where it was and what it says moved.
 
+Look for words too (#50952): the text of a model error's fix and of a `/loop` draft came with every cold start, because
+their namespaces were listed whole. The functions that read them moved to files of their own, and the words went along.
+What waits for such a chunk must not offer the wrong thing meanwhile: the error card holds its Retry back until
+it knows the fix. A further divider of 2.4 KB freed 39 B, as its lazy frame costs as much, so it stayed.
+
 ## A missing field can be an answer, not a gap (#50607)
 
 Cards had a chain of stand-ins for an empty or generic title: direction, session row, to-do, folder. For a bot's card the
@@ -2848,6 +2858,12 @@ hub leaves the title out on purpose, and each stand-in put it back. Before you f
 it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
 the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
 missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## A rule the first screen must know can keep its answer there and its reasoning elsewhere (#51013)
+
+A blocked bot has to be known from the first frame, or its cached chat shows for a moment after a reload. The code that
+works it out cost 630 B of the first screen, most of the room left. Only the kept answer and a short queue stayed there
+(`lib/bot-shut.ts`, 260 B with the calls). The rest loads after the first render and reads what the queue held, in order.
 
 ## Ask the list a row is drawn from, and let the newest read win (#50839)
 
