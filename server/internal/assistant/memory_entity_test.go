@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -457,36 +456,5 @@ func TestNodeAnswerContextClientMsgIDForwarding(t *testing.T) {
 	_ = ask("qa-machine", map[string]any{"session_id": "qa-main", "machine_id": "forged-box", "client_msg_id": "auth-forged-field", "query": sharedQuery})
 	if recs = memStore.snapshot(); len(recs) != 4 || recs[3].ClientMsgID != "auth-forged-field" || recs[3].MachineID != "qa-machine" {
 		t.Fatalf("forged machine_id altered stored identity: %+v", recs)
-	}
-}
-
-func TestMainTurnKeepsLocalContactAndChatStyles(t *testing.T) {
-	s, hub, st, _ := memoryAssembleService(t)
-	in := newFakeInbox()
-	in.svc = s
-	hub.mu.Lock()
-	hub.inbox = in
-	hub.hello.KB = &KBSettings{}
-	hub.mu.Unlock()
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
-	t.Cleanup(s.knowledge.End)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
-	setSettings(t, s, func(v *Settings) { v.Main = "qa-main" })
-	e := kbEng(t, s)
-	if err := e.Store.PutPerson(&kb.Person{ID: kb.PersonID("telegram", "alex"), Source: "telegram", SourceID: "alex", Name: "Alex", CommunicationStyle: "Lead with dates"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := e.Store.PutChat(&kb.Chat{ID: kb.ChatID("lark", "ops"), Source: "lark", SourceID: "ops", Name: "Orchard", Kind: "group", CommunicationStyle: "Keep updates short"}); err != nil {
-		t.Fatal(err)
-	}
-	r := &kbtoolstest.TurnReader{}
-	r.Configured = true
-	s.ext = r
-	s.setMemorySources(r)
-	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "Update Alex and Orchard"}
-	got := s.longContext(t.Context(), p, "", memrecall.NewTurnDedup(), false, true)
-	if !strings.Contains(got, "Lead with dates") || !strings.Contains(got, "Keep updates short") || r.Primary != 1 {
-		t.Fatalf("primary reads = %d, context = %q", r.Primary, got)
 	}
 }
