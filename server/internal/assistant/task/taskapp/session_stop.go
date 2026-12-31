@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -297,17 +298,31 @@ func AgentRowDone(stopped func(proto.Session) bool, forHandoff bool) func(proto.
 
 // HandoffPresenceRow is StopPresenceRowBy with AgentRowDone(stopped, forHandoff). A handoff (forHandoff) keeps a runtime
 // row live on any cached status, except when every row naming id would be done on its cached words and its node itself
-// confirms it lists none (nodeUnlisted, asked only then): such rows are the hub archive's alone, appended after the
-// node's own (archivedSessions), so id is not listed and the node's authoritative absence may settle the link (#12475).
-func HandoffPresenceRow(list []proto.Session, id string, stopped func(proto.Session) bool, forHandoff bool, nodeUnlisted func() bool) (row proto.Session, done, listed bool) {
+// confirms it lists none of their names (nodeUnlisted, asked only then, for each of SessionNames until one is listed or
+// unknown): such rows are the hub archive's alone, appended after the node's own (archivedSessions), so the node's
+// authoritative absence may settle the link (#12475). A node that lists the conversation under another of its names
+// (a primary id whose newer aliases dropped id) keeps it listed. The unlisted row it then returns carries every one of
+// those names as aliases, so the stop holds them all (HeldNames).
+func HandoffPresenceRow(list []proto.Session, id string, stopped func(proto.Session) bool, forHandoff bool, nodeUnlisted func(name string) bool) (row proto.Session, done, listed bool) {
 	row, done, listed = StopPresenceRowBy(list, id, AgentRowDone(stopped, forHandoff))
 	if !forHandoff || done || !listed {
 		return row, done, listed
 	}
-	if _, cachedDone, _ := StopPresenceRowBy(list, id, AgentRowDone(stopped, false)); cachedDone && nodeUnlisted() {
-		return proto.Session{}, false, false
+	if _, cachedDone, _ := StopPresenceRowBy(list, id, AgentRowDone(stopped, false)); !cachedDone {
+		return row, done, listed
 	}
-	return row, done, listed
+	names := SortedSessionNames(list, id)
+	if slices.ContainsFunc(names, func(n string) bool { return !nodeUnlisted(n) }) {
+		return row, done, listed
+	}
+	row.SetAliases(slices.DeleteFunc(slices.Clone(names), func(n string) bool { return n == row.SessionID }))
+	return row, false, false
+}
+
+// SortedSessionNames is SessionNames in a fixed order: id first, then the others sorted.
+func SortedSessionNames(list []proto.Session, id string) []string {
+	names := slices.Sorted(maps.Keys(SessionNames(list, id)))
+	return append([]string{id}, slices.DeleteFunc(names, func(n string) bool { return n == id })...)
 }
 
 // ErrAgentChangedHands refuses to stop a predecessor whose session another open to-do owns now, or whose link its own
@@ -692,7 +707,7 @@ func StopContinuedTaskAgent(
 	}
 	if (!isStopped || isCompanion) && !confirmedMissing {
 		target := sess
-		if listed {
+		if listed || liveRow.SessionID != "" { // unlisted, a row only HandoffPresenceRow keeps: every name the list knows
 			target = liveRow
 		}
 		err := stopAgent(target, listed, listErr)

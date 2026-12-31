@@ -948,8 +948,8 @@ func (s *Service) todoAgentStopPresenceRow(ctx context.Context, a TodoAgent, for
 	if err != nil {
 		return proto.Session{}, false, false, err
 	}
-	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func() bool {
-		return s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) == sessionPresenceMissing // asked only then
+	row, stopped, listed = taskapp.HandoffPresenceRow(list, a.SessionID, switchStopped, forHandoff, func(name string) bool {
+		return s.probeUnlistedSession(ctx, a.MachineID, name, false) == sessionPresenceMissing // each of its names, only then
 	})
 	return row, stopped, listed, nil
 }
