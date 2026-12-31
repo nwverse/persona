@@ -50,7 +50,7 @@ func TestReplayKeepsTheNewAgentOfItsClaim(t *testing.T) {
 						OnFn: func(context.Context) bool { return true }, LangFn: func(context.Context) string { return "en" },
 						TitleFn: func(string) string { return "Test" }, NotesFn: func(string) string { return "" },
 						UnknownFn: func(error) bool { return false }, LogfFn: t.Logf, DeliveryFn: func(string) DeliveryHost { return h },
-						StartWorkerFn: func(_ context.Context, _ string, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
+						StartWorkerFn: func(_ context.Context, _ string, _ assistantwire.RolePipelineStage, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, _ proto.StartIdempotencyKey) (proto.Session, error) {
 							starts <- launch.ReadonlyMode
 							return proto.Session{MachineID: "box", SessionID: "s2", Agent: "claude"}, nil
 						},

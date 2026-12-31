@@ -52,6 +52,7 @@ export interface OutboxEntry {
   /** The code its failed send was refused with (dialog_open: a dialog had the terminal, #7343). Kept across a reload
    *  (keepOutgoing); cleared once it is sent, retried or settled by a Check. */
   code?: string;
+  autoRetryBlocked?: true;
   dialog?: string;
   dialogMachine?: string;
   dialogSession?: string;
@@ -567,7 +568,7 @@ export function degradePendingToUnconfirmed(
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 
-export const clearFailure = { error: undefined, code: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
+export const clearFailure = { error: undefined, code: undefined, autoRetryBlocked: undefined, dialog: undefined, dialogMachine: undefined, dialogSession: undefined };
 export const clearAutoCheck = { autoCheckStopped: undefined, autoCheckCount: undefined, nextAutoCheckAt: undefined };
 type FailureDetails = Pick<OutboxEntry, keyof typeof clearFailure>;
 
@@ -577,6 +578,7 @@ export function failureDetails(err: unknown): FailureDetails {
   return {
     error: failureText(err),
     code: apiError?.code,
+    autoRetryBlocked: apiError?.body.retryable === false ? true : undefined,
     dialog: nonEmptyString(body?.dialog),
     dialogMachine: nonEmptyString(body?.machine_id),
     dialogSession: nonEmptyString(body?.session_id),
@@ -754,7 +756,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       checkFailed: e.checkFailed, autoCheckStopped: e.autoCheckStopped, autoCheckCount: e.autoCheckCount, nextAutoCheckAt: e.nextAutoCheckAt,
       unconfirmedEcho: e.unconfirmedEcho, lostImages: e.lostImages,
-      error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
+      error: e.error, code: e.code, autoRetryBlocked: e.autoRetryBlocked, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
       ...queuedFields,
@@ -1312,8 +1314,8 @@ export function startOutboxRechecks(): () => void {
 
 /** A send the conversation refused only because it was compacting its context (code compacting, nothing typed): it
  *  waits in the bubble as queued and goes again by itself once compaction ends (#25317), never as a failed send. */
-export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt">): boolean {
-  return e.state === "failed" && !e.inDoubt && e.code === "compacting";
+export function waitsForCompaction(e: Pick<OutboxEntry, "state" | "code" | "inDoubt" | "autoRetryBlocked">): boolean {
+  return e.state === "failed" && !e.inDoubt && e.code === "compacting" && !e.autoRetryBlocked;
 }
 
 /** Sends again every message of this conversation that waits for its compaction (waitsForCompaction). */

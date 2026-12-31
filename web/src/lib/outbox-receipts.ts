@@ -253,6 +253,7 @@ export function judge(op: ClientOperation | undefined, missing: boolean, entry: 
   }
   if (entry.state === "sent" && !entry.queued) return undefined;
   if (receipt?.state === "failed" || delivered === "none") {
+    if (outcome?.code === "compacting" && (entry.code === "safeguards_refusal" || entry.code === "account_hold")) return undefined;
     const failure = outcome ? failureDetails(outcome) : { ...clearFailure, error: t("lib-outbox.delivery_failed") };
     return { result: "not_applied", patch: { ...failure, ...clearAutoCheck, queued: undefined, queuedScope: undefined, restoredAt: undefined, state: "failed", inDoubt: false, newId: true, checkFailed: undefined, unconfirmedEcho: undefined, inChat: undefined } };
   }

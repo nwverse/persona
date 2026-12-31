@@ -105,10 +105,11 @@ The hub control plane exposes `GET /api/v1/skydive/state`, `POST /api/v1/skydive
 `POST /api/v1/skydive/emergency-stop` and the owner-only `POST /api/v1/skydive/reset`; the voice extension mirrors
 the state locally and polls the authoritative hub state on a bounded cadence independent of video input, so
 Emergency Stop, human preemption and ordinary mode changes reach an active call even when video is off, idle or
-unavailable, canceling in-flight work and interrupting the upstream model turn. Machine identifiers are validated
-(1-128 characters of letters, digits, dot, underscore, colon, at or dash); an identifier, name or ssh alias resolves
-to one canonical machine id, and reading the state of an unknown machine returns `machine_not_found` (HTTP 404)
-without creating a controller entry.
+unavailable, canceling in-flight work and interrupting the upstream model turn. Machine inputs are bounded to 1-128
+characters with no ASCII control character, so display names, identifiers and ssh aliases resolve to one canonical
+machine id; the canonical id must still be 1-128 characters of letters, digits, dot, underscore, colon, at or dash
+before any controller entry is created, and reading the state of an unknown machine returns `machine_not_found`
+(HTTP 404) without creating a controller entry.
 
 ## Capability negotiation and rolling upgrades
 

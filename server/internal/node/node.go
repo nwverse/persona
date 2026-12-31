@@ -582,7 +582,6 @@ type assistantState struct {
 	assistantCategories map[string]agentexec.CategoriesState // session id -> last manager-attested categories
 	recoveries          *nodeassistant.Recoveries            // shared by generations/keeper
 	recoveryClosed      bool                                 // the ending Node halted recovery attempts
-	profileSeedMu       sync.Mutex                           // orders assistant profile hook-seed across starts
 	assistantSkillsMu   sync.Mutex                           // native skill dirs/instructions across concurrent prepares
 	resumeSignIn        resumeSignInCache                    // launcher sign-in per profile for resume
 	ctxOpenTodoIndex    map[string]string                    // last raw Todo index across compaction (baseline only)

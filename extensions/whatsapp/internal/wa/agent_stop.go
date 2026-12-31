@@ -234,26 +234,40 @@ func (a *agentRunner) stopAtHub(ctx context.Context, machine, session string) (s
 	if he == nil || he.status != http.StatusNotFound || (he.code != "" && he.code != "not_found") || machine == "" || session == "" {
 		return res, err
 	}
-	// A missing or idle snapshot cannot prove the turn ended. Only use
-	// the exact lookup to select a single active target for an interrupt.
+	// Older Hubs can ignore session_id. Require exactly one matching pair
+	// on the returned page, even when unrelated rows or more pages exist.
+	type stopSession struct {
+		hubSession
+		SessionHidden     bool `json:"session_hidden"`
+		HiddenByDirectory bool `json:"hidden_by_directory"`
+		Archived          bool `json:"archived"`
+	}
 	var list struct {
-		Sessions []struct {
-			hubSession
-			SessionHidden     bool `json:"session_hidden"`
-			HiddenByDirectory bool `json:"hidden_by_directory"`
-		} `json:"sessions"`
-		HasMore bool `json:"has_more"`
-		Total   int  `json:"total"`
+		Sessions []stopSession `json:"sessions"`
 	}
 	q := url.Values{"machine_id": {machine}, "session_id": {session}}
 	if err := a.hub.call(cctx, http.MethodGet, "/api/v1/sessions", q, &list); err != nil {
 		return res, err
 	}
-	if len(list.Sessions) != 1 || list.HasMore || list.Total > 1 {
+	var match *stopSession
+	for i := range list.Sessions {
+		s := &list.Sessions[i]
+		if s.MachineID != machine || s.SessionID != session {
+			continue
+		}
+		if match != nil {
+			return res, errStopUnconfirmed
+		}
+		match = s
+	}
+	// A missing, stale or inactive row cannot prove the turn ended.
+	// A resumed runtime may carry an earlier turn's updated_at.
+	if match == nil || match.SessionHidden || match.HiddenByDirectory || match.Archived ||
+		match.statusUnknown() || match.State == "offline" {
 		return res, errStopUnconfirmed
 	}
-	s := list.Sessions[0]
-	if s.MachineID != machine || s.SessionID != session || s.SessionHidden || s.HiddenByDirectory || (s.Status != "working" && !s.Starting) {
+	starting := match.Starting && (match.Status == "" || match.Status == "idle")
+	if match.Status != "working" && !starting {
 		return res, errStopUnconfirmed
 	}
 	// An owner may acknowledge the interrupt while cancellation is still in progress.
