@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
@@ -43,6 +44,8 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 		t.Fatalf("initial drain: %v", err)
 	}
 	const text = "Close the reply after delivering the result."
+	clock := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
+	c.Now = func() time.Time { return clock }
 	oldID := entryIDByText(st.S, text)
 	if oldID == "" {
 		t.Fatal("initial entry missing")
@@ -78,6 +81,7 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	}
 
 	appendOwnerLine("A later direct statement after the mark should be kept.")
+	clock = clock.Add(time.Minute)
 	st.Lock()
 	st.BeginTxn()
 	st.Unlock()
@@ -107,6 +111,7 @@ func TestRunFastRestatementKeepsOneReleasedEntryAcrossDrain(t *testing.T) {
 	}
 
 	appendOwnerLine("Another direct statement lands on the same requirement.")
+	clock = clock.Add(time.Minute)
 	st.Lock()
 	st.BeginTxn()
 	st.Unlock()

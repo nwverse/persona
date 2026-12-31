@@ -2256,7 +2256,7 @@ func (c *Curator) create(e *entry.Entry, run string) *entry.Entry {
 	if e.Origin == "" {
 		e.Origin = entry.Behavior
 	}
-	if e.ID == "" {
+	if !entry.HasOwnerRelease(e) {
 		e.ID = EntryID(e.Facet, e.Grain, e.Text, e.Person)
 	}
 	if old := s.Entries[e.ID]; old != nil {

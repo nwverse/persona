@@ -71,7 +71,7 @@ func (s *State) EventWrongLineages(ev LiveDeltaEvent) []entry.LineageTombstone {
 func (s *State) ClearWrongLineages(ts entry.LineageTombstone) []entry.LineageTombstone {
 	var removed, kept []entry.LineageTombstone
 	for _, existing := range s.WrongLineages {
-		if existing.MatchesLineage(ts.LedgerRef, ts.EvidenceIDs) || ts.MatchesLineage(existing.LedgerRef, existing.EvidenceIDs) {
+		if tombstonesOverlap(existing, ts) {
 			removed = append(removed, existing)
 		} else {
 			kept = append(kept, existing)

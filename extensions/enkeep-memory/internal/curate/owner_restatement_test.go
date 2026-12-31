@@ -19,6 +19,7 @@ type ownerRestatementHarness struct {
 	logs   []string
 	oldID  string
 	markAt time.Time
+	now    time.Time
 	oldDay string
 	newDay string
 	quote  string
@@ -32,13 +33,13 @@ func newOwnerRestatementHarness(t *testing.T, loc *time.Location) *ownerRestatem
 		t.Fatalf("store.Open: %v", err)
 	}
 	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	h := &ownerRestatementHarness{t: t, st: st, markAt: now, oldDay: "2026-12-01", newDay: "2026-12-02", quote: "Keep the release notes short and factual"}
+	h := &ownerRestatementHarness{t: t, st: st, markAt: now, now: now, oldDay: "2026-12-01", newDay: "2026-12-02", quote: "Keep the release notes short and factual"}
 	h.oldID = EntryID(entry.Interaction, entry.Action, h.quote, "")
 	h.c = &Curator{
 		St:   st,
 		Cfg:  Defaults(),
 		Loc:  loc,
-		Now:  func() time.Time { return now },
+		Now:  func() time.Time { return h.now },
 		Live: &Live{},
 		Logf: func(format string, args ...any) { h.logs = append(h.logs, fmt.Sprintf(format, args...)) },
 	}
@@ -98,6 +99,7 @@ func (h *ownerRestatementHarness) markWrong(drain bool) string {
 
 func (h *ownerRestatementHarness) observe(day string, n int, quote string, ref string) string {
 	h.t.Helper()
+	h.now = h.now.Add(time.Minute)
 	in := &entry.Entry{
 		Facet: entry.Interaction, Grain: entry.Action, Text: h.quote,
 		Status: entry.Candidate, Origin: entry.Behavior,
@@ -408,6 +410,7 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	h := newOwnerRestatementHarness(t, time.UTC)
 	h.seedOld(1)
 	h.markWrong(false)
+	_, _, _ = h.c.EffectiveState(h.st.S) // Prime the overlay cache before in-place writes.
 	first := h.observe("2026-12-03", 2, h.quote, "chats/persona-main")
 	if first == "" || first == h.oldID {
 		t.Fatalf("first restatement=%q old=%q", first, h.oldID)
@@ -415,8 +418,8 @@ func TestDailyTwoSegmentsReusePendingRestatement(t *testing.T) {
 	probe := &entry.Entry{Facet: entry.Interaction, Grain: entry.Action, Text: h.quote, Status: entry.Candidate,
 		Evidence: []entry.Evidence{ownerEvidence("chats/persona-main", "2026-12-03", 3, h.quote+" another", entry.WhoSelf)}}
 	decision := h.c.wrongLineageDecision(probe, EntryID(probe.Facet, probe.Grain, probe.Text, ""), true)
-	if decision.Blocked || decision.NewID != first {
-		t.Fatalf("same-pass landing decision=%+v want R=%s", decision, first)
+	if decision.Blocked || decision.NewID != first || decision.ReleaseAt != "" {
+		t.Fatalf("same-pass landing decision=%+v want existing R=%s without a new release", decision, first)
 	}
 	second := h.observe("2026-12-03", 3, h.quote, "chats/persona-main")
 	if second != first {

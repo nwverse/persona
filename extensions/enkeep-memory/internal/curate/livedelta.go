@@ -814,7 +814,7 @@ func (c *Curator) applyLiveDeltaRestoreLocked(ev store.LiveDeltaEvent) error {
 			})
 			changed = true
 		}
-		if markedWrong(e) && e.MergedInto == "" && !store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
+		if markedWrong(e) && !store.IsEntrySuppressedByTombstones(e, id, c.St.S.WrongLineages) {
 			e = c.mutateEntry(id)
 			changed = e.RestoreWrong(verdict) || changed
 		}
