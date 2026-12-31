@@ -13,7 +13,7 @@ import { removeStoredValue, storeValue } from "./compatibility";
 import { SESSIONS_LOOKUP_FEATURE } from "./runtime-list";
 import { SESSIONS_LIST_FEATURE } from "./session-list";
 import { changeInteraction, getSession, getState, interactionByID, listenedChats, readCardRow, refresh } from "./store";
-import type { Interaction } from "./types";
+import type { Interaction, Session } from "./types";
 
 /** Shut chats a list had again, without the mark, while their bot's row still had it: they open with the bot. */
 const back = new Set<string>();
@@ -71,32 +71,60 @@ function closeCards(of: (ix: Interaction) => boolean) {
   for (const ix of getState().interactions) {
     if ((ix.bot?.blocked && (ix.bot.name || !closedCards.has(ix.id) || !saidOf.has(chatOfCard(ix)))) || !of(ix)) continue;
     closedCards.add(ix.id);
+    waits.delete(ix.id);
     changeInteraction(ix.id, { ...ix, bot: keptBot(ix) });
   }
 }
 /** Whether the hub answers for the row of one chat, beside a list with pages. */
 const answersForOne = () => [SESSIONS_LIST_FEATURE, SESSIONS_LOOKUP_FEATURE].every((feature) => getState().features.includes(feature));
-/** The chats whose row was asked for, as a card of theirs is closed here and their bot is open again. */
-const asked = new Set<string>();
-/** Such a chat waits for a row of its own. No page of the list may have it, and where it is not open nobody else asks (BlockedBot). */
-async function readChat(ix: Interaction) {
-  const chat = chatOfCard(ix), mine = seen;
-  if (asked.has(chat) || !answersForOne()) return;
-  asked.add(chat);
-  const row = await readCardRow(ix.machine_id, ix.session_id);
-  if (row && mine === seen && again.has(chat)) botNews({ chats: [row] });
+/** The chats whose own row is to be read for a card here, by one of its cards; those that are out; and the rows that came. One read at a
+ *  time for a chat, however many cards it has, and as many at once as lib/store.ts has. What came is told with the last of them. */
+const toRead = new Map<string, Interaction>();
+const out = new Set<string>();
+let came: Session[] = [];
+const AT_ONCE = 4;
+function readChat(ix?: Interaction) {
+  if (ix) toRead.set(chatOfCard(ix), ix);
+  for (const [chat, card] of toRead) {
+    if (out.size >= AT_ONCE) return;
+    if (out.has(chat)) continue; // what is out can be from before this: once more after it, unless it has the row
+    const mine = seen;
+    toRead.delete(chat);
+    out.add(chat);
+    void readCardRow(card.machine_id, card.session_id).then((row) => {
+      if (mine !== seen) return; // somebody else signed in
+      out.delete(chat);
+      if (row) {
+        toRead.delete(chat);
+        came.push(row);
+      }
+      readChat();
+      if (out.size || !came.length) return;
+      const rows = came, chats = new Set(rows.map((s) => keyOf(s.machine_id, s.session_id)));
+      came = [];
+      for (const ix of getState().interactions) if (waits.get(ix.id) && chats.has(chatOfCard(ix))) waits.set(ix.id, 0);
+      botNews({ chats: rows.filter((s) => again.has(keyOf(s.machine_id, s.session_id))) });
+    });
+  }
 }
+/** The chats whose row was asked for, as a card of theirs is closed here and their bot is open again: such a chat waits for a row of its
+ *  own. No page of the list may have it, and where it is not open nobody else asks (BlockedBot). */
+const asked = new Set<string>();
 /** An older hub's card whose chat is shut here, whatever shut it and whichever came first. */
 const closeKept = () => shut.size > 0 && closeCards((ix) => !ix.bot && shut.has(chatOfCard(ix)));
+const stillShut = (ix: Interaction) => shut.has(chatOfCard(ix)) || bots.has(botOfCard(ix));
 /** What such a card asks is gone from this page. Once its bot and its chat are open again and the hub has not told the card anew,
- *  the waiting cards are read. */
+ *  the waiting cards are read. So they are when a card has waited for its chat's row (waitForRow). */
 function reopenCards() {
   let read = false;
   for (const chat of asked) if (!again.has(chat)) asked.delete(chat);
   for (const id of closedCards) {
     const ix = interactionByID(id), still = ix?.bot?.blocked;
-    if (still && (shut.has(chatOfCard(ix)) || bots.has(botOfCard(ix)))) {
-      if (again.has(chatOfCard(ix))) void readChat(ix);
+    if (still && waits.get(id) !== 0 && stillShut(ix)) {
+      const chat = chatOfCard(ix);
+      if (!again.has(chat) || asked.has(chat) || !answersForOne()) continue;
+      asked.add(chat);
+      readChat(ix);
       continue;
     }
     closedCards.delete(id);
@@ -111,25 +139,20 @@ const CHANGES = 3;
  *  whose rule can have it say hidden (lib/store.ts cardSessionRow), or have no row at all: only the next one says whether a rule hides
  *  the folder as well. Until then the card stays as it is, counted and without a word: opened at once it would leave the lists and come
  *  back, or show what is hidden. The hub has no row for the first moment, so none is no answer: it is read again when the card comes
- *  once more, and with each change of the list. */
-async function settle(ix: Interaction) {
-  const mine = seen, row = await readCardRow(ix.machine_id, ix.session_id);
-  if (row && mine === seen && waits.get(ix.id)) settled(ix.id);
-}
-/** The waiting cards are read, and not what came before: that can be a copy from before the block, in an answer that was late. */
-function settled(id: string) {
-  waits.set(id, 0);
-  closedCards.delete(id);
-  void refresh();
+ *  once more, and with each change of the list. Then the cards are read, not taken from what came before: that can be a copy from
+ *  before the block, in an answer that was late. */
+function waitForRow(ix: Interaction) {
+  const { id, machine_id: mid, session_id: sid } = ix;
+  if (!waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne() && !getState().sessionSummaries.some((s) => s.session_id === sid && s.machine_id === mid)) waits.set(id, CHANGES);
+  if (waits.get(id)) readChat(ix);
 }
 /** The list of chats changed, and says nothing of those that still wait. */
 function listChanged() {
   for (const [id, left] of waits) {
     const ix = left ? interactionByID(id) : undefined;
-    if (!ix) continue;
+    if (!ix || !stillShut(ix)) continue;
     waits.set(id, left - 1);
-    if (left > 1) void settle(ix);
-    else settled(id);
+    if (left > 1) readChat(ix);
   }
 }
 
@@ -215,16 +238,12 @@ const closeChat = (mid: string, sid: string, bot = "") => close(keyOf(mid, sid),
 function noteCards(cards: readonly Interaction[]) {
   let changed = false;
   for (const ix of cards) {
-    const { id, bot, machine_id: mid, session_id: sid } = ix;
-    if (bot?.blocked) {
-      waits.delete(id);
-      changed = closeChat(mid, sid, bot.id) || changed;
-    } else if (bot && !waits.has(id) && interactionByID(id)?.bot?.blocked && answersForOne()) {
-      if (!getState().sessionSummaries.some((s) => s.session_id === sid && s.machine_id === mid)) waits.set(id, CHANGES);
-    }
-    if (waits.get(id)) void settle(ix);
+    if (ix.bot?.blocked) {
+      waits.delete(ix.id);
+      changed = closeChat(ix.machine_id, ix.session_id, ix.bot.id) || changed;
+    } else if (ix.bot) waitForRow(ix);
   }
-  return changed;
+  return changed || (shut.size > KEPT && cards.some((ix) => shut.has(chatOfCard(ix)))); // which of them are kept can be another matter now
 }
 
 function noteRefused(path: string) {
@@ -282,10 +301,11 @@ async function readRows(page: readonly { id: string }[]) {
 }
 personalSessions.setBaselineListener((rows) => void readRows(rows));
 
-function save() {
+/** `cards`: those that are only on their way into the page. */
+function save(cards: readonly Interaction[] = []) {
   try {
     // where there are more than are kept, a chat with a waiting card is: an older hub's card has nothing else to go by
-    const waiting = new Set(getState().interactions.map(chatOfCard)), kept = [...shut].sort(([a], [b]) => Number(waiting.has(a)) - Number(waiting.has(b)));
+    const waiting = new Set([...getState().interactions, ...cards].map(chatOfCard)), kept = [...shut].sort(([a], [b]) => Number(waiting.has(a)) - Number(waiting.has(b)));
     if (bots.size + shut.size) storeValue(shutKey(), JSON.stringify([[...bots].slice(-KEPT), kept.slice(-KEPT), [...again].slice(-KEPT)]));
     else removeStoredValue(shutKey());
   } catch {
@@ -302,6 +322,9 @@ function start() {
   closedCards.clear();
   waits.clear();
   asked.clear();
+  toRead.clear();
+  out.clear();
+  came = [];
   botOf.clear();
   saidOf.clear();
   seen = new WeakSet();
@@ -312,12 +335,12 @@ export const resetBotBlockedForTests = () => { start(); restoreShut(); };
 // the sign-in can have changed since the page read what was kept
 restoreShut();
 hearBotNews((news) => {
-  if ("rows" in news ? noteRows(news.rows) : "chats" in news ? noteChats(news.chats) : "cards" in news ? noteCards(news.cards) : noteRefused(news.refused)) save();
+  if ("rows" in news ? noteRows(news.rows) : "chats" in news ? noteChats(news.chats) : "cards" in news ? noteCards(news.cards) : noteRefused(news.refused)) save("cards" in news ? news.cards : []);
   if ("rows" in news && news.change) told();
   if ("cards" in news) asked.clear(); // an answer that did not come is asked for again
+  if ("chats" in news && news.change) listChanged();
   closeKept();
   reopenCards();
-  if ("chats" in news && news.change) listChanged();
 });
 closeKept();
 // the list can have been read before this file was here

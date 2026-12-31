@@ -312,6 +312,20 @@ describe("a card without a bot after a reload", () => {
     expect(says()).toBe(false);
   });
 
+  it("is known over a reload also when it came to a shut chat later, among more than are kept", () => {
+    push({ type: "interaction_resolved", id: "ix 2" });
+    reload();
+    botNews({ rows: row(false) });
+    push({ type: "sessions", machine_id: "m1", sessions: [chat("side"), ...Array.from({ length: 300 }, (_, i) => chat(`c${i}`))] });
+    botNews({ rows: row(true) });
+    push({ type: "sessions", machine_id: "m1", sessions: [] });
+    push({ type: "interaction", interaction: { ...bare, id: "ix late" } });
+    expect(says("ix late")).toBe(false);
+    reload();
+    push({ type: "interaction", interaction: { ...bare, id: "ix late" } });
+    expect(says("ix late")).toBe(false);
+  });
+
   it("stays closed when a chat was told of alone, until a list has it", async () => {
     botNews({ refused: "/sessions/m1/side/items" });
     botNews({ rows: row(false) });
@@ -331,16 +345,16 @@ describe("the end of a block, with the row of the chat from before", () => {
   const blocked = { ...card, terminal_only: true, answer_in: "orca", bot: { ...bot, blocked: true } } as Interaction;
   const listed = async () => (await import("./sessions")).directoryVisibleCards(getState().interactions).map((ix) => ix.id);
   const says = () => JSON.stringify(getState().interactions).includes("Which one?");
-  let exact: () => Promise<Response>, pending: Interaction[], reads: number, list: Session[];
+  let exact: (sid: string) => Promise<Response>, pending: Interaction[], reads: number, asks: number, list: Session[];
   const rowsOf = (...rows: Session[]) => json(200, { sessions: rows, remove: [], has_more: false, total: rows.length, revision: "s1" });
 
   beforeEach(async () => {
     [exact, pending, reads, list] = [async () => rowsOf(old()), [blocked], 0, []];
-    answers = (path) => (path === "/interactions" ? json(200, { interactions: pending }) : undefined);
+    answers = (path) => { if (path !== "/interactions") return undefined; asks++; return json(200, { interactions: pending }); };
     const other = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (url, init) => {
       const at = new URL(String(url), "http://demo");
-      if (at.searchParams.has("session_id")) { reads++; return exact(); }
+      if (at.searchParams.has("session_id")) { reads++; return exact(at.searchParams.get("session_id")!); }
       return at.pathname.endsWith("/sessions") ? json(200, { sessions: list, remove: [], added: [], has_more: false, total: list.length, revision: `s${list.length}` }) : other(url, init);
     });
     reset();
@@ -351,7 +365,7 @@ describe("the end of a block, with the row of the chat from before", () => {
     push({ type: "interaction", interaction: blocked });
     await wait();
     expect(await listed()).toEqual([card.id]);
-    reads = 0;
+    reads = asks = 0;
     pending = [card];
   });
   /** The card comes without the mark, twice as the hub does it: it is still counted, and says nothing yet. */
@@ -364,7 +378,7 @@ describe("the end of a block, with the row of the chat from before", () => {
     exact = async () => rowsOf(chat("side"));
     await lift();
     await wait();
-    expect([await listed(), says(), reads]).toEqual([[card.id], true, 2]); // with each copy of the card
+    expect([await listed(), says(), reads, asks]).toEqual([[card.id], true, 1, 1]);
     expect(now()).toMatchObject({ questions: card.questions, bot });
     expect(sent).toEqual([]);
   });
@@ -377,7 +391,7 @@ describe("the end of a block, with the row of the chat from before", () => {
     expect([await listed(), says()]).toEqual([[card.id], false]);
     answer();
     await wait();
-    expect([await listed(), reads]).toEqual([[], 2]);
+    expect([await listed(), reads]).toEqual([[], 1]);
   });
 
   // the server has no row for the first moment after it says that the card is open
@@ -391,6 +405,41 @@ describe("the end of a block, with the row of the chat from before", () => {
     push({ type: "interaction", interaction: card });
     await wait();
     expect([await listed(), says()]).toEqual([[card.id], true]);
+  });
+
+  /** Many waiting cards, blocked and open again: `chats` of them, `each` with as many cards. */
+  const many = async (chats: number, each: number) => {
+    const open = Array.from({ length: chats * each }, (_, i) => ({ ...card, id: `ix m${i}`, session_id: `m${i % chats}` })), shut = open.map((ix) => ({ ...blocked, id: ix.id, session_id: ix.session_id }) as Interaction);
+    exact = async () => rowsOf();
+    for (const interaction of shut) push({ type: "interaction", interaction });
+    await wait();
+    return { open: () => { [pending, reads, asks] = [[blocked, ...open], 0, 0]; for (const interaction of open) push({ type: "interaction", interaction }); }, words: () => open.filter((ix) => JSON.stringify(getState().interactions.find((x) => x.id === ix.id)).includes("Which one?")).length };
+  };
+
+  it("reads the row of a chat once for all its cards, and the waiting cards once", async () => {
+    const cards = await many(1, 5);
+    exact = async (sid) => rowsOf(chat(sid));
+    cards.open();
+    expect(cards.words()).toBe(0);
+    await wait();
+    expect([cards.words(), reads, asks]).toEqual([5, 1, 1]);
+  });
+
+  it("has four such reads out at most, and reads the waiting cards once for all of them", async () => {
+    const cards = await many(9, 1), answer: (() => void)[] = [];
+    let most = 0;
+    exact = (sid) => new Promise((r) => { most = Math.max(most, answer.push(() => r(rowsOf(chat(sid))))); });
+    cards.open();
+    while (answer.length) { answer.shift()!(); await wait(); }
+    expect([cards.words(), reads, most, asks]).toEqual([9, 9, 4, 1]);
+  });
+
+  it("reads the waiting cards once when several give up together", async () => {
+    const cards = await many(1, 4);
+    cards.open();
+    await wait();
+    for (let i = 0; i < 3; i++) { expect(asks).toBe(0); botNews({ chats: [], change: true }); await wait(); }
+    expect(asks).toBe(1);
   });
 
   it("waits for three changes of the list at most, and goes by the row it has then", async () => {
@@ -468,7 +517,7 @@ describe("the end of a block, with the row of the chat from before", () => {
       [pending, reads] = [[card], 0];
       await lift();
       await wait();
-      expect([await listed(), reads], `end ${end}`).toEqual([[], 2]);
+      expect([await listed(), reads], `end ${end}`).toEqual([[], 1]);
     }
   });
 
