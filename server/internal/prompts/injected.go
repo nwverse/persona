@@ -444,8 +444,8 @@ func ParseAskLaterAnswers(text string) []AskTodoChoice {
 func ParseAskTodoAnswers(text string) []AskTodoChoice {
 	lines := strings.Split(text, "\n")
 	for i, l := range lines {
-		if !strings.HasPrefix(l, "用户在这条待办里记下了决定：") &&
-			!strings.HasPrefix(l, "用户在这条待办绑定的飞书话题里回复了：") {
+		thread := strings.HasPrefix(l, "用户在这条待办绑定的飞书话题里回复了：")
+		if !thread && !strings.HasPrefix(l, "用户在这条待办里记下了决定：") {
 			continue
 		}
 		raw := parseAskLaterBullets(lines[i+1:])
@@ -456,7 +456,12 @@ func ParseAskTodoAnswers(text string) []AskTodoChoice {
 				reason = strings.TrimSuffix(entry[j+len("（理由："):], "）")
 				entry = entry[:j]
 			}
-			if choice, ok := splitAskLaterAnswer(entry, nil); ok {
+			choice, ok := splitAskLaterAnswer(entry, nil)
+			// A Lark topic reply carries only the choice, no question prefix; the to-do branch still needs " → ".
+			if !ok && thread {
+				choice, ok = AskTodoChoice{Choice: entry}, entry != ""
+			}
+			if ok {
 				choice.Reason = reason
 				out = append(out, choice)
 			}
