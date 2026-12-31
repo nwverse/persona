@@ -2377,30 +2377,118 @@ class CoreUIGovernanceTests(CommandCase):
         self.assertEqual(code, 1, error)
         self.assertIn("liveTool", error)
 
-        # Missing file at head cannot prove a symbol is stale.
-        self.write(slots.PATH, json.dumps(updated))
-        (self.repo / path).unlink()
-        self.commit("Delete tool host while dropping stale symbol")
-        code, _, error = self.ui()
-        self.assertEqual(code, 1, error)
-        self.assertIn("missing or empty slot source", error)
-
-        # Dropping the entire row when head is a symlink (git 120000) cannot prove staleness.
+        # Dropping the entire row when head is missing exercises losses() missing-file rejection.
         dropped = json.loads(json.dumps(base_catalog))
         dropped["slots"] = [s for s in dropped["slots"] if path not in s.get("binding", {})]
         self.write(slots.PATH, json.dumps(dropped))
+        (self.repo / path).unlink()
+        self.commit("Delete tool host while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Head-only symlink (base is still an ordinary file) cannot prove staleness.
         (self.repo / path).symlink_to("RealTools.swift")
         self.commit("Replace tool host with symlink while dropping row")
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         self.assertIn("goneTool", error)
 
-        # Symlink at both base and head (git 120000) must not prove staleness either.
+        # Head-only dangling symlink cannot prove staleness either.
+        (self.repo / path).unlink()
+        (self.repo / path).symlink_to("DoesNotExist.swift")
+        self.commit("Replace tool host with dangling symlink while dropping row")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+        # Base-only symlink (head is an ordinary file) cannot prove staleness.
         self.on_main(lambda: (
             (self.repo / path).unlink(),
             (self.repo / path).symlink_to("RealTools.swift"),
         ))
-        self.git("merge", "-q", "-X", "theirs", "main")
+        self.git("merge", "-q", "-X", "ours", "main")
+        (self.repo / path).unlink()
+        self.write(path, "struct Tools { func liveTool() {} }\n")
+        self.commit("Restore ordinary file on head while base is symlink")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("goneTool", error)
+
+    def test_retirement_rejects_directory_and_symlink_parent(self):
+        path = "apple/PersonaWatch/RetireHost.swift"
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"containers": ["RetireHost"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(path, "struct RetireHost {}\n"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+        retired = json.loads(json.dumps(base_catalog))
+        retired["slots"] = [s for s in retired["slots"] if path not in s.get("binding", {})]
+        retired["retirements"] = [dict(
+            path=path, issue="#1", reason="Remove retired watch host.",
+            slots=[dict(client="watchos", surface="tools", adapter="swiftui",
+                        role="containers", symbol="RetireHost")])]
+        self.write(slots.PATH, json.dumps(retired))
+
+        # Replacing the file with a directory must block retirement.
+        target = self.repo / path
+        target.unlink()
+        (target / "placeholder.txt").parent.mkdir(parents=True)
+        (target / "placeholder.txt").write_text("occupied\n", encoding="utf-8")
+        self.commit("Replace retired host with directory")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+        # Replacing the parent directory with a symlink must block retirement.
+        (target / "placeholder.txt").unlink()
+        target.rmdir()
+        self.write("apple/RealWatch/Other.swift", "struct Other {}\n")
+        self.git("rm", "-rfq", "apple/PersonaWatch")
+        watch_dir = self.repo / "apple/PersonaWatch"
+        if watch_dir.exists():
+            shutil.rmtree(watch_dir)
+        watch_dir.symlink_to("RealWatch")
+        self.commit("Replace parent directory with symlink")
+        code, _, error = self.ui()
+        self.assertEqual(code, 1, error)
+        self.assertIn("source still exists in the merge", error)
+
+    def test_three_way_merge_uses_merged_mode_for_stale_cleanup(self):
+        path = "apple/PersonaWatch/FlipHost.swift"
+        real = "apple/PersonaWatch/RealFlip.swift"
+        # Direction A: ancestor symlink -> main restores ordinary file, head untouched -> passes.
+        base_catalog = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        row = dict(client="watchos", surface="tools", adapter="swiftui",
+                   binding={path: {"builders": ["liveTool", "goneTool"]}})
+        base_catalog["slots"].append(row)
+        self.on_main(lambda: (
+            self.write(real, "struct Other {}\n"),
+            (self.repo / path).symlink_to("RealFlip.swift"),
+            self.write(slots.PATH, json.dumps(base_catalog)),
+        ))
+        self.git("merge", "-q", "main")
+        updated = json.loads(json.dumps(base_catalog))
+        updated["slots"][-1]["binding"][path]["builders"] = ["liveTool"]
+        self.write(slots.PATH, json.dumps(updated))
+        self.commit("Drop stale tool while head leaves symlink untouched")
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            self.write(path, "struct FlipHost { func liveTool() {} }\n"),
+        ))
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+
+        # Direction B: ancestor ordinary file -> main replaces with symlink, head untouched -> rejected.
+        self.git("merge", "-q", "main")
+        self.on_main(lambda: (
+            (self.repo / path).unlink(),
+            (self.repo / path).symlink_to("RealFlip.swift"),
+        ))
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         self.assertIn("goneTool", error)

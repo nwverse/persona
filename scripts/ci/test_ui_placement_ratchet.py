@@ -209,6 +209,43 @@ class GuardTests(unittest.TestCase):
         self.assertIn("removed managed slot watchos / tools / swiftui / apple/PersonaWatch/Tools.swift / builders / goneTool",
                       output)
 
+    def test_apple_conversation_tools_and_header_registrations_stay_intact(self):
+        from ui_governance import native_host_guard
+        catalog = slots.Catalog((ROOT / slots.PATH).read_bytes())
+        expected_host = {
+            "builders": {"moduleMenuItems", "extensionPrompts", "quickCommands", "phoneEffort"},
+            "bindings": {"voiceMenuItem", "mentionMenuItem", "composerNotes", "StarterPhoneEffort", "PhoneEffortMenu"},
+        }
+        host_path = "apple/Persona/Views/Chat/ChatComposerHost.swift"
+        self.assertEqual(catalog.roles.get(host_path), expected_host)
+        self.assertEqual(sum(len(names) for names in expected_host.values()), 9)
+        # The 3 helper declarations split out in #49769 emit zero actions and zero display_edges,
+        # so registering them in slots.json would violate test_declared_native_hosts_supply_actions_without_page_discovery.
+        split_helpers = {
+            "apple/Persona/Views/Chat/ComposerSupportingViews.swift": {"PhoneEffortSource"},
+            "apple/Persona/Views/Chat/ComposerMenusAndPrompts.swift": {"phoneEffortSource", "applyPhoneEffort"},
+        }
+        for path, names in split_helpers.items():
+            self.assertNotIn(path, catalog.roles)
+            src = native_host_guard.Source((ROOT / path).read_text(encoding="utf-8"), "swift")
+            regs = list(native_host_guard.regions(path, src, names))
+            self.assertEqual({scope for _, _, scope in regs}, names)
+            found_actions = [a for start, end, scope in regs
+                             for a in native_host_guard.actions(path, src, start, end, scope, strict=True)]
+            self.assertEqual(found_actions, [])
+            self.assertEqual(list(native_host_guard.display_edges(src)), [])
+        header_roles = catalog.roles["apple/Persona/Views/Chat/ChatView.swift"]
+        self.assertEqual(sum(len(names) for names in header_roles.values()), 18)
+        self.assertEqual(header_roles, {
+            "containers": {"devChrome", "headerRowOne", "sideHeader", "sideHeaderRows", "toolbar"},
+            "builders": {"hostedMenuActions", "legacyMoreMenuItems", "moreMenuItems", "sideButtons"},
+            "bindings": {
+                "headerBack", "headerBackButton", "hostedMenuItems", "infoTitleButton",
+                "moreMenu", "pinnedAgentShortcut", "sessionTitleControl", "sideBarItems",
+                "workspaceShortcuts",
+            },
+        })
+
     def test_base_symlink_is_rejected_as_stale_move_and_retirement_evidence(self):
         real = "apple/PersonaWatch/Target.swift"
         old = "apple/PersonaWatch/LinkedTools.swift"
@@ -220,7 +257,9 @@ class GuardTests(unittest.TestCase):
         base = self.commit("Register symlinked watch host")
         self.git("switch", "-qc", "change")
 
-        # Stale cleanup: base symlink target text must not prove goneTool is absent.
+        # Replace worktree symlink with an ordinary file so only base is a symlink.
+        (self.root / old).unlink()
+        self.write(old, "struct LinkedTools {}\n")
         data["slots"].remove(row)
         self.write(slots.PATH, json.dumps(data))
         status, output = self.run_guard("--base", base)
@@ -248,6 +287,30 @@ class GuardTests(unittest.TestCase):
         status, output = self.run_guard("--base", base)
         self.assertEqual(status, 1, output)
         self.assertIn("requires both live sources", output)
+
+    def test_move_rejects_preexisting_base_symlink_destination(self):
+        real = "apple/PersonaWatch/RealDest.swift"
+        old = "apple/PersonaWatch/Panel.swift"
+        new = "apple/PersonaWatch/Shell/Panel.swift"
+        source = "struct Panel {}\n"
+        self.write(old, source)
+        self.write(real, "struct RealDest {}\n")
+        (self.root / new).parent.mkdir(parents=True, exist_ok=True)
+        (self.root / new).symlink_to("../RealDest.swift")
+        data, _ = self._register_watch_slots(old, ["Panel"])
+        self.git("init", "-qb", "main")
+        base = self.commit("Register watch host and pre-existing symlink destination")
+        self.git("switch", "-qc", "change")
+        binding = data["slots"][-1]["binding"]
+        binding[new] = binding.pop(old)
+        data["migrations"] = [{"from": old, "to": new}]
+        self.write(slots.PATH, json.dumps(data))
+        (self.root / old).unlink()
+        (self.root / new).unlink()
+        self.write(new, source)
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("expected a source move to a new file", output)
 
     def test_move_rejects_worktree_symlink_destination(self):
         old, new = "apple/PersonaWatch/Panel.swift", "apple/PersonaWatch/Shell/Panel.swift"
@@ -293,6 +356,50 @@ class GuardTests(unittest.TestCase):
         status, output = self.run_guard("--base", base)
         self.assertEqual(status, 1, output)
         self.assertIn("expected a source move to a new file", output)
+
+        # Dangling symlink left at old path must also be rejected.
+        (self.root / old).unlink()
+        (self.root / old).symlink_to("Missing.swift")
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("expected a source move to a new file", output)
+
+    def test_retirement_rejects_directory_symlink_parent_and_unreadable_path(self):
+        path, base = self.retire_a_host()
+        target = self.root / path
+        target.unlink()
+        target.mkdir()
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("source still exists in the merge", output)
+
+        # Symlinked parent directory must also block retirement.
+        target.rmdir()
+        real_dir = self.root / "apple/RealWatch"
+        real_dir.mkdir(parents=True)
+        link_path = self.root / "apple/PersonaWatch"
+        backup_dir = self.root / "apple/PersonaWatchBackup"
+        link_path.rename(backup_dir)
+        link_path.symlink_to("RealWatch")
+        status, output = self.run_guard("--base", base)
+        self.assertEqual(status, 1, output)
+        self.assertIn("source still exists in the merge", output)
+        link_path.unlink()
+        backup_dir.rename(link_path)
+
+        # Non-ENOENT OSError (e.g. EACCES) must fail closed (exit 2), never prove deletion.
+        import os
+        from unittest import mock
+        real_lstat = os.lstat
+
+        def deny_target(p, *args, **kwargs):
+            if Path(p) == target:
+                raise PermissionError(13, "Permission denied", str(p))
+            return real_lstat(p, *args, **kwargs)
+
+        with mock.patch("os.lstat", side_effect=deny_target):
+            with self.assertRaises(PermissionError):
+                ratchet.check(self.root, base)
 
     def test_stale_name_cleanup_rejects_symlinked_parent_directory(self):
         real_dir = self.root / "apple/PersonaWatch/RealDir"
