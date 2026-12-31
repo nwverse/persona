@@ -13,7 +13,7 @@ Persona obtains quota windows through local agent output, without making authent
 | --- | --- | --- |
 | Codex app-server | In a bounded background poll, the node asks the official local Codex app-server for `account/rateLimits/read`. Codex makes the authenticated usage read and can return `accountId` with the same snapshot. Persona sends only a digest of a personal account ID to the usage manager | Preferred |
 | Codex rollout | `token_count` events in `~/.codex/sessions/…/rollout-*.jsonl` carry `rate_limits`: `primary` / `secondary` with `used_percent`, `window_minutes`, `resets_at` (seconds), plus `plan_type`, `limit_id`. The node reads the tail (512 KB) of the most recent few rollouts and takes the last event whose `limit_id` is `codex` (or unset). This sample identifies its reporting source only | Fallback |
-| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`readAssistant`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
+| Claude Code stream (#12855) | After a model reply, Claude Code's stream-json output carries a `rate_limit_event` whose `rate_limit_info.unifiedWindows` holds `five_hour` / `seven_day`, each with `utilization` (a fraction) and `resetsAt` (seconds). The node reads it in the Claude assistant conversations it runs (`AssistantLine`) and keeps the newest per launcher and config directory choice; an event without `unifiedWindows` (an API key or a gateway) adds nothing. When available, the node enriches the account's plan tier and hashes non-secret `oauthAccount` UUID metadata (`accountUuid`, optional `organizationUuid`) into an opaque SHA-256 `account_key` from that profile's local `.claude.json` (`~/.claude.json` for the default profile, or `$CLAUDE_CONFIG_DIR/.claude.json`), never reading credentials, tokens, or emails (#26051, #31008) | Yes, for the conversations Persona runs: no setup, no extra process or request |
 | Claude Code CLI (`get_usage` / `/usage`, #12412) | In a bounded background poll (`usagewindows_claude.go`), the node invokes each local Claude Code config directory through the computer's built-in `claude` launcher in the login shell (matching shell functions, aliases, and PATH wrappers), reading subscription windows via the stream-json `get_usage` control request (falling back to `claude -p /usage --output-format json --verbose` when `get_usage` is unsupported or returns no windows). No login credentials are read and no model request is started; the probe ends its claude by closing its input, so Claude Code removes its own `sessions/<pid>.json`, and kills it only when it has not exited within 5 seconds (an immediate kill left one behind per probe, #19447). That claude is started with a private 0600 `--settings` file carrying the sign-in keys of that directory's own `settings.json` (`env`, the login keys and the model, never the file's hooks, plugins, permissions or status line) and hooks off, so a launcher that keeps its gateway, proxy, certificates or credential there is probed with them instead of falling back to the default credential store (#25907). After the first poll, each directory is re-read only after Claude Code activity since the last probe finished (the probe's own writes are not activity) or a window reset (at most once every 5 minutes); a directory that answered no windows is re-read at most every 30 minutes even while it is active, since activity there cannot make a probe that cannot sign in succeed (#25907). Complements the stream source for computers without active Persona conversations and also supplies plan names (enriched from the directory's non-secret `.claude.json` `oauthAccount` tier metadata when available, #26051) and per-model windows | Preferred (complements stream) |
 | Claude Code status line | Claude Code puts `rate_limits` (`five_hour` / `seven_day`, each with `used_percentage`, `resets_at`) in the **JSON input of the status line command** (see its changelog), and writes it to neither the transcript nor any other file. A wrapper dropping it into `~/.persona/usage/claude*.json` still works and wins over the CLI probe when fresh (within 15 minutes) | Optional override |
 | Local usage snapshot | A local collector writes one account per file under the node's `usage/sources/` directory. The node reads quota windows or a prepaid balance from the file. See [Local usage snapshots](#local-usage-snapshots) | Optional |
@@ -44,7 +44,7 @@ A computer can be signed in to several Antigravity accounts: agy's own sign-in a
 (docs/integrations/runtimes.md "Multiple Antigravity CLI accounts"). The node reads every enabled, signed-in profile on
 its own schedule, whether or not an agent works on it, so each account appears as its own row with its own 5h and 7d
 windows. The companion's after-turn quota read skips profiles, so the node also reads a profile one minute after it was
-used: a turn of one of its sessions that the node saw end, or a model request on it (`server/internal/node/usagewindows_agy_afteruse.go`).
+used: a turn of one of its sessions that the node saw end, or a model request on it (`server/internal/node/agentexec/usagequota/orchestrator/windows_afteruse.go`).
 Uses within that minute share one read; the read never runs during a polling round, during the account's 30-minute
 error backoff, or less than two minutes after the account's last read, and it sets the account's next scheduled read as
 a polling round does. A busy account is therefore read at most every two minutes, an idle one exactly as before. On the way out, after same-account rows are folded and each row's launchers are known, the hub sets `use` on
@@ -178,7 +178,7 @@ passes them to the manager on the node RPC only (`UsageNodeAccount.persona_accou
 
 ## Collection and merging
 
-- **node** (`server/internal/node/usagewindows.go`, `usagewindows_codex.go`, `usagewindows_claude.go`, `usagewindows_claudestream.go`, `usagewindows_cursor.go`): refreshes every 5 minutes (the first time 20 seconds after connecting to the hub, so the hub's `node.configure` delivers the switch first).
+- **node** (`server/internal/node/agentexec/usagequota/orchestrator/windows.go`, `windows_codex.go`, `windows_claude.go`, `windows_stream.go`, `../cursor.go`): refreshes every 5 minutes (the first time 20 seconds after connecting to the hub, so the hub's `node.configure` delivers the switch first).
   Each source keeps its last sample even when it goes quiet. This includes a Codex home, a Claude config directory, a `claude*.json` drop, a local usage snapshot, a local runtime ID, or the Claude conversations of one launcher and config directory choice. Samples expire after 3 days.
   The node saves these samples in `usage/windows.json` under its state directory and restores them after a restart within 3 days of sampling (turning off usage windows on the hub deletes the file).
   Windows whose `resets_at` has passed are dropped (those numbers belong to the previous period);
@@ -383,6 +383,88 @@ The same read round (above) keeps a list on the side, stored in the manager's me
 - At most 2000 accounts; when the limit is hit, the gateway returns a page cursor already used, or a page after the first fails, `complete` is `false` (a failure on the first page fails the whole round).
 - The sidebar samples (`GET /api/v1/usage/windows`) are as before: disabled accounts and those with no drawable window are still not listed, and length-less kinds like `kiro_bonus` are still not drawn.
 
+### Seats of an account pool
+
+A client that shows one session's quota has to know whose quota it is and what its gateway can still use. The manager
+says both, so no client works them out from launcher names, addresses or percentages (#50088). All of it comes from
+what was last read: no request asks a gateway, and nothing is stored. Every field is optional and absent from an older
+manager.
+
+- **Whose quota**: each launcher of `GET /api/v1/machines/{mid}/launchers`, and an `unavailable` one that is unhealthy, carries
+  `quota_route`, resolved by the binding dispatch reads headroom with (`GatewayPoolFor`). `source` is the token of
+  the usage source that reads its gateway, `provider` whose accounts serve it (`auto`: the launcher's own), and
+  `model_pools` the models counted under another name there (`""`: under a name that is not sent out). `local: true` means the accounts the computer is signed in
+  to. `{}` means neither: a provider's paid API, or a gateway that no source reads, or that several could be.
+- **Which seats**: a gateway account in `GET /api/v1/usage/windows` carries `seats` `[{source, state?, recovers_at?, models?}]`, one for
+  each source it was read from (a merged account can have several). `state` projects the gateway's account list above
+  with dispatch's rules: `available`, `cooling` (back on its own, at `recovers_at` when known), `paused` (it does not
+  schedule it, whatever is left), `disabled` (taken out of the pool) or `unknown` (the list or the account's numbers
+  are out of date). `models` `[{names, state, recovers_at?}]` is the answer per model, by its ID and its
+  public aliases; a model that is under none of the names is not known to be offered. A source without an account list sends no `state`: its windows are quota readings only.
+- **Seats without a reading**: `unread_seats` `[{provider, source, state, …}]` next to `accounts` lists the Claude, Codex and
+  Antigravity seats that have no row there, so that a pool's total is right. They carry neither a name nor an account
+  ID. Disabled seats and hidden providers are left out.
+- **What stays inside**: `source` is `proto.PublicUsageSource`, one stable token for a source on both answers. The ID
+  behind it never leaves, because that of a source an extension contributes is made of the extension's and the
+  contribution's IDs. The names of models and model pools go through `proto.PublicModelName`: a host in front of a
+  model is cut off, and an address (a URL, an IP, a host with a port), a path, an email or an internal ID is not sent.
+- **Which models**: an Antigravity window carries `model_scope`, `gemini` or `claude/gpt`, also where the source names
+  the group only in the window's group or in the account's name.
+
+The web's quota ring in the message box draws from these (`web/src/lib/composer-quota-target.ts`):
+
+- **Whose first, then how old.** The account is settled over all of them, old readings included: one the hub bound to
+  the launcher on this computer is never replaced by another that happens to be fresher, and one read only on another
+  computer is never taken. Then the windows of the session's model are picked, and only what is left is judged by age.
+- **Available** takes both the gateway's yes and quota above the protection reserve. With a roster, the model must be in
+  it under its ID or a public alias, whatever else the seat has.
+- **The total** counts every seat but the disabled ones. An out-of-date one is not available. One without a reading is
+  when the gateway says so, but the average leaves it out. Where a source sends no `state`, the average is of what is
+  left and is called that, because nothing says what can be scheduled.
+- **A resting seat is back** at the latest known end of its holds: its cooldown, the model's own and each window that is
+  used up. If any of them gives no time, that is only the earliest it can be. If none does, the time is unknown.
+- **`hide_stale_windows`** holds in a pool as it does for one account: an out-of-date seat keeps its name, its age and the
+  gateway's word on it (a cooling or paused one shows both), but its windows and the resets they gave are gone.
+
+Without a certain match it draws nothing.
+
+The strip at the bottom of the web's sidebar draws a pool as one item from the same rules
+(`web/src/lib/usage-pools.ts`, which both use). It has no model in hand, so it judges a seat like an account of its own:
+by its plan windows, or by its healthiest model group when it has no others. Where the gateway answers per model, each
+model is judged by that answer together with the windows that measure it, and the most able one counts. Quota left for a
+model that is not scheduled is no use, and neither is a yes for a model with nothing left. A listed model that no current
+window measures is passed over while another one is measured. When none is, the seat has no reading: it still counts as
+the gateway says, but adds nothing to the average. The windows of models that it does not list are never used instead.
+
+- **A pool** is two or more seats in use of one source and one provider, those without a reading included. Disabled seats
+  do not count: one seat next to a disabled one is drawn as the account it is, and an account that every gateway took out
+  of its pool, with no computer signed in to it, neither alerts nor takes a place while there is anything else to show.
+  Samples over three days old are no seats either, as they are not listed.
+- **The item** reads "3/4 · 70%": the available seats and their equal-weight average, as in the ring. On the Used scale
+  the percentage is what those seats have used. With no seat available it is "0/4" alone, which a screen reader hears as
+  the count and not as a percentage, and "—" while every reading is out of date. It takes one of the strip's two places
+  by its average, never by its lowest seat.
+- **It stands for** the accounts that work only through pools. One that a computer is signed in to, or that another
+  gateway serves alone, can run out on that route whatever the pool has left, so it also alerts and ranks by itself. It
+  still counts in the pool. An account that several gateways pool counts in each one's.
+- **It asks for attention** when the pool as a whole is short: no seat available, or an average below the alert level,
+  which with one seat left is that seat's. It does too when a seat was read with a problem and no available seat has a
+  current reading without one. A seat without a reading counts as available when the gateway says so, but proves nothing
+  about the quota. A cooling, paused, disabled or used-up seat next to healthy ones does not ask for it.
+- **When the gateway's list says nothing of now** for a seat (it is out of date, or the key may not read it), the seat is
+  not available, as in the ring. Its quota reading can be current all the same, and is used in two cases, where low quota
+  still alerts:
+  - The list says nothing of any seat. The pool is judged by the current readings as one whose source sends no `state`:
+    "Seats with quota left" and "left", never what can be scheduled.
+  - The list does name available seats, but none of them has a reading. The count stays the gateway's, "Seats available:
+    1/2". The percentage is what the current readings of the other seats have left, and is called that: "current readings:
+    5% left". Those seats are not added to the count, and the available ones are not said to have quota left. At 0% the
+    item is red and asks for attention.
+- **A pin wins**: a pinned seat or window is drawn as itself, whatever its pool is like.
+
+The popover lists every account either way. A pool that has none there, because no seat of it was read, gets a line with
+its name and its count.
+
 ### Generic format (`type: "generic"`)
 
 Any account-pool gateway that wants to feed usage into the sidebar implements one GET: the manager reads this full address with `Authorization: Bearer <key>` (omitted if no key is set) and expects JSON back (the same as the answer of `GET /api/v1/usage/windows`, so one Persona hub can feed another):
@@ -436,13 +518,20 @@ User decision: the hub is only a communication center, and computers belong to t
 
 ## UI (web)
 
-- **Bottom of the sidebar**: one thin bar each for the two accounts with the least headroom (`h = r − R`, below), each filled to what is left and labelled "N% left" in its `remainingTone` colour; out-of-date ones fade; the hover tooltip shows the source. **With no data the whole block is not drawn**, and the sidebar looks as before. Users can optionally pin one or more live accounts or individual usage windows (such as a specific per-model `7d` window) from the popover to stay visible in the collapsed strip in pinned order (browser-local `localStorage` under `persona.usage.pinnedAccounts`, display-only, with session-stable in-memory fallback when storage is unavailable, one-click **Reset to automatic**, and automatic fallback when all pinned items are unavailable; #12418, #13870).
+- **Bottom of the sidebar**: one thin bar each for the two accounts, or gateway pools ("Seats of an account pool" above), with the least headroom (`h = r − R`, below), each filled to what is left and labelled "N% left" in its `remainingTone` colour; out-of-date ones fade; the hover tooltip shows the source. **With no data the whole block is not drawn**, and the sidebar looks as before. Users can optionally pin one or more live accounts or individual usage windows (such as a specific per-model `7d` window) from the popover to stay visible in the collapsed strip in pinned order (browser-local `localStorage` under `persona.usage.pinnedAccounts`, display-only, with session-stable in-memory fallback when storage is unavailable, one-click **Reset to automatic**, and automatic fallback when all pinned items are unavailable; #12418, #13870).
   Accounts tied at the displayed whole headroom are ordered by what is left, then provider ID, then row ID.
   When the block shows is a browser-local choice (Settings › Appearance › Icons & Navigation, `lib/sidebar-usage.ts`): by default
-  only while something needs attention (an account or pinned window below the alert level, a pin, an empty or unreadable
+  only while something needs attention (an account or a pool as a whole below the alert level, a pin, an empty or unreadable
   balance, a problem or notice); **Always** whenever there is a reading; **Off** never. The **alert level**
   (`persona.sidebar-usage-alert`, 10 to 90 in steps of 5, 20 by default) is the headroom `h` (below) under which a quota
   turns orange (red under 5 as before) and, in the default choice, the block appears; the strip and the popover alike.
+  An out-of-date row of words alone ("No current quota reading") stays out of the strip, and does not make it appear,
+  while a current quota or balance reading of the same provider is there, or when nothing runs on the account; the
+  popover keeps it (#50088). Seats without a reading and saved Codex readings replace nothing. A row of words that is
+  current ("Not visible to this key") stays, next to a healthy pool too, unless the gateway itself says the account is
+  only cooling and its pool's item counts it.
+  A failed source with an out-of-date reading gives way to a healthy current account of the provider. Pinning an account
+  brings its words back.
 - **Opened**: one row per window per account: window length (5h / 7d), percent left, a bar, the reset countdown, a pace hint; the sample time ("12 seconds ago") sits right of the account title.
   The line under the account title gives the plan and sources ("MacBook · Relay"); per-model windows show the model name next to the length; when the gateway cannot read, a one-line explanation (see "Account-pool gateways"). Esc or clicking elsewhere closes it, whether the strip or Settings › Appearance › Icons & Navigation › Subscription limits opened it; Escape closes only the topmost overlay.
 - **Reset countdown**: under 1 hour reads `Resets in 45m`; within today, the time `Resets at 13:05`; longer, `Resets in 2d 3h`, or `Resets in 5d` when no hours are left over (never `5d 0h`). Each language writes its own units: Chinese and Japanese spell out minutes, hours and days as words rather than the letters m / h / d.

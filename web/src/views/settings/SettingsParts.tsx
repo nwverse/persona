@@ -144,7 +144,7 @@ export function Group({
       {(title || right) && (
         <div className="mb-1.5 flex items-end gap-2 px-1">
           {collapsible ? (
-            <h2 ref={titleRef} data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">
+            <h2 ref={titleRef} data-group-title="" className="flex-1 text-label font-medium text-ink-3">
               <DisclosureHeader
                 open={open}
                 onToggle={toggleExpanded}
@@ -156,7 +156,7 @@ export function Group({
               </DisclosureHeader>
             </h2>
           ) : (
-            <h2 ref={titleRef} data-group-title="" className="flex-1 text-[12px] font-medium text-ink-3">{title}</h2>
+            <h2 ref={titleRef} data-group-title="" className="flex-1 text-label font-medium text-ink-3">{title}</h2>
           )}
           {right}
         </div>

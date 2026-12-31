@@ -34,6 +34,7 @@
 | [progressive-context-inspector](#progressive-context-inspector) | `P2` | `feature` | `gap` | `experiment` | `gap` | `gap` | `experiment` |
 | [persona-chat-total](#persona-chat-total) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [subscription-quota-account-label](#subscription-quota-account-label) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
+| [verified-queue-handoff](#verified-queue-handoff) | `P1` | `sync-fix` | `experiment` | `experiment` | `gap` | `gap` | `gap` |
 | [quiet-relay-deliver-now](#quiet-relay-deliver-now) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [park-watch-auto-approve](#park-watch-auto-approve) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [task-dependencies-and-one-todo-home](#task-dependencies-and-one-todo-home) | `P1` | `sync-fix` | `gap` | `gap` | `gap` | `gap` | `experiment` |
@@ -102,6 +103,7 @@
 | [partial-plan-dismissal](#partial-plan-dismissal) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [assistant-computer-migration](#assistant-computer-migration) | `P1` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `gap` |
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
+| [machine-work-dir](#machine-work-dir) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -203,7 +205,7 @@
    - **Server** (`shipped`): Rows, order, counts, chat list and one chat per request, measured on an isolated Orca 1.4.327 (#50238).
    - **Web** (`gap`): In review as #50325 (#50239).
    - **iOS** (`gap`): In review as #50297 (#50237).
-   - **Android** (`gap`): In review as #50313 (#50240).
+   - **Android** (`gap`): Merged in #50313, with #50642, #50652 and #50724 (#50240). The chat switcher is off by default. Not verified on a phone yet.
    - **Harmony** (`gap`): No Bots list yet.
 5. **Exit bar**: Every client that lists bots reaches a question in the Home Chat, a side chat and a closed chat, and a new chat asked for twice or without an answer is one chat.
 6. **Evidence**:
@@ -411,7 +413,27 @@
 5. **Exit bar**: Verify and ship the server and Web change; add native secondary-label rendering or record a product decision.
 6. **Evidence**:
    - Issues: [#28999](https://github.com/nwverse/persona/issues/28999), [#30829](https://github.com/nwverse/persona/issues/30829)
-   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/usagewindows_codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+   - Paths: `server/internal/proto/usagewindows.go`, `server/internal/node/agentexec/usagequota/codex.go`, `integrations/antigravity/src/usage.ts`, `web/src/views/UsagePopover.tsx`, `harmony/entry/src/main/ets/core/SubscriptionQuota.ts`, `harmony/entry/src/main/ets/components/FoldInspectorPanel.ets`, `harmony/entry/src/main/ets/models/ResourcesModel.ets`, `harmony/entry/src/main/ets/models/MachineSubscriptionUsage.ets`, `harmony/entry/src/main/ets/components/MachineSubscriptionCards.ets`, `harmony/entry/src/main/ets/core/ResourcesCore.ts`, `harmony/entry/src/main/ets/components/ResourcesPage.ets`, `harmony/tests/subscription-usage.test.mjs`, `harmony/tests/overview-resources.test.mjs`, `docs/server/usage-windows.md`
+
+### verified-queue-handoff
+
+**Title:** Keep queued follow-ups through a temporary read failure · **Priority:** `P1` · **Kind:** `sync-fix`
+
+1. **Client changes** (`sync-fix`):
+   - Retain claimed queue receipts when capabilities.queue_unverified is true and hide stale actions until the next verified snapshot.
+   - Pass the displayed queue_revision as expected_queue_revision on Send now, including confirmation retries.
+2. **Impact**: A long turn can outlive the queue projection. A later submission can carry the same text as the one the owner saw.
+3. **Rollout**: Update Web and the node together. A guarded Codex node refreshes and refuses an unversioned Send now request.
+4. **Client status**:
+   - **Server** (`experiment`): Renew live projections, report uncertainty and compare a click with the ordered submission IDs under the write lock.
+   - **Web** (`experiment`): Preserve the displayed revision and keep claimed rows through an unverified full snapshot.
+   - **iOS** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Android** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+   - **Harmony** (`gap`): Verify native queue handoff and forward the displayed revision for Codex Send now.
+5. **Exit bar**: Verify that each client retains queued evidence through a failed read and refuses a changed head.
+6. **Evidence**:
+   - Issues: [#21867](https://github.com/nwverse/persona/issues/21867), [#40262](https://github.com/nwverse/persona/issues/40262)
+   - Paths: `server/internal/proto/codex.go`, `server/internal/node/codexqueue/renewal_test.go`, `web/src/views/chat/ChatView.queue-restore.test.tsx`, `web/src/views/chat/QueuePanel.send-now-background.test.tsx`
 
 ### quiet-relay-deliver-now
 
@@ -1385,7 +1407,7 @@
 5. **Exit bar**: An update shows an owner version, keeps its original link and allows a restore while the page is active.
 6. **Evidence**:
    - Issues: [#26440](https://github.com/nwverse/persona/issues/26440), [#26444](https://github.com/nwverse/persona/issues/26444), [#26825](https://github.com/nwverse/persona/issues/26825)
-   - Paths: `server/internal/hub/artifacts_http.go`, `server/internal/hub/artifacts_test.go`, `web/src/views/artifacts/PublishedPages.tsx`, `apple/Persona/Views/WebPublishing/UploadArtifactModel.swift`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/tests/web-publish-versions.test.mjs`
+   - Paths: `server/internal/hub/artifacts/artifacts_http.go`, `server/internal/hub/artifacts_test.go`, `web/src/views/artifacts/PublishedPages.tsx`, `apple/Persona/Views/WebPublishing/UploadArtifactModel.swift`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/tests/web-publish-versions.test.mjs`
 
 ### published-pages-owner-device-enrollment
 
@@ -1404,7 +1426,7 @@
 5. **Exit bar**: Every client with a Published pages screen explains `owner_enrollment_required` with who can allow the device and a Retry, in its own localized text.
 6. **Evidence**:
    - Issues: [#27892](https://github.com/nwverse/persona/issues/27892), [#27909](https://github.com/nwverse/persona/issues/27909)
-   - Paths: `server/internal/db/owner_subjects.go`, `server/internal/hub/artifacts_http.go`, `web/src/views/artifacts/PublishedPages.tsx`, `web/src/views/artifacts/ArtifactSignIn.tsx`, `docs/server/web-publishing.md`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/tests/wave47-automation-guards-enrollment.test.mjs`
+   - Paths: `server/internal/db/owner_subjects.go`, `server/internal/hub/artifacts/artifacts_http.go`, `web/src/views/artifacts/PublishedPages.tsx`, `web/src/views/artifacts/ArtifactSignIn.tsx`, `docs/server/web-publishing.md`, `harmony/entry/src/main/ets/core/WebPublish.ts`, `harmony/entry/src/main/ets/components/WebPublishPage.ets`, `harmony/tests/wave47-automation-guards-enrollment.test.mjs`
 
 ### meeting-bot-attendance-switch
 
@@ -1816,3 +1838,25 @@
 6. **Evidence**:
    - Issues: [#49160](https://github.com/nwverse/persona/issues/49160)
    - Paths: `spec/fixtures/passed-up-cards/cases.json`, `web/src/lib/main-chat-cards.ts`, `android/core/domain/src/main/kotlin/persona/core/domain/tasks/TrayNeedsYou.kt`
+
+### machine-work-dir
+
+**Title:** Per-computer work folder setting · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Show the computer's active work folder, source badge (default, custom, environment override, or degraded), and any pending restart change inside a collapsed Advanced group in the computer's Configuration section.
+   - Call `GET`/`PUT /api/v1/machines/{mid}/work-dir` (capability `work_dir_v1`) with `{"path": "<absolute path>"}` to save or `{"path": ""}` to reset to default; never switch live and explain that existing files are not moved automatically.
+   - Disable editing with a clear reason when offline, unsupported (`node_outdated` / missing route), read-only, or overridden by `PERSONA_WORK_DIR`, and map structured error codes cleanly.
+2. **Impact**: People on multi-drive computers can keep large rebuildable work trees (`scratch/`, `task-workspaces/`, `repos/`) outside the Persona state directory and recover remotely from a degraded config.
+3. **Rollout**: Opt-in per-computer setting under Configuration › Advanced (collapsed by default); untouched installs keep the default state directory with no behavior change.
+4. **Client status**:
+   - **Server** (`shipped`): PR 1 (#51165) and PR 2a (#51272) add `machine.work_dir.get`/`set` (`work_dir_v1`), manager relay `GET`/`PUT /api/v1/machines/{mid}/work-dir`, strict path/junction validation, and recoverable degraded startup.
+   - **Web** (`shipped`): Collapsed Advanced disclosure on MachineDetail Configuration tab with `WorkDirSetting`, `useWorkDir` request fencing, localized error mapping (`en`/`zh-Hans`/`ja`), and full unit/fencing tests.
+   - **iOS** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Android** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Harmony** (`gap`): Follow-up slice will expose the per-computer work folder setting in native machine configuration.
+   - **Desktop**: Web client covers desktop usage inside MachineDetail; native follow-up is not yet scheduled.
+5. **Exit bar**: Clients read and write `/api/v1/machines/{mid}/work-dir` with restart-deferred semantics, degraded recovery, and clear offline/unsupported/env-override states.
+6. **Evidence**:
+   - Issues: [#51147](https://github.com/nwverse/persona/issues/51147), [#51165](https://github.com/nwverse/persona/issues/51165), [#51272](https://github.com/nwverse/persona/issues/51272)
+   - Paths: `server/internal/proto/machine_work_dir.go`, `server/internal/devices/work_dir.go`, `server/internal/node/machineops/work_dir_setting.go`, `web/src/views/machines/WorkDirSetting.tsx`, `web/src/views/machines/useWorkDir.ts`, `web/src/views/machines/MachineDetail.tsx`

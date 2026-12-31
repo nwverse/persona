@@ -139,7 +139,7 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe string
 		}
 		cmd.Dir = daemonDir
 		env := append(append(cmd.Environ(), pane...), codexStartMarker, "CODEX_HOME="+home)
-		env = withOpGuardEnv(env, n.dir)
+		env = secgate.WithOpGuardEnv(env, n.dir)
 		cmd.Env = append(env, daemonExtraEnv...)
 		cmd.WaitDelay = time.Second
 		if err := cmd.Run(); err != nil {
@@ -195,6 +195,7 @@ func (t *codexPreparedThread) discard() {
 		c.discardedStarts = map[string]time.Time{}
 	}
 	c.discardedStarts[t.raw] = time.Now()
+	c.queues.Forget(c.threads[t.raw].publicID)
 	delete(c.threads, t.raw)
 	c.mu.Unlock()
 	r := c.n.codices
@@ -350,9 +351,13 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		reply.Observe(&thread.permissions)
 	}
 	thread.created = time.Now()
+	c.queues.BeginThread(t.public, false)
 	thread.revision++
 	if thread.files == nil {
 		thread.files = map[string][]string{}
+	}
+	if thread.queueEpoch == nil {
+		thread.queueEpoch = new(byte)
 	}
 	c.threads[t.raw] = thread
 	c.mu.Unlock()

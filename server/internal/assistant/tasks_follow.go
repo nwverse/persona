@@ -68,10 +68,10 @@ func (s *Service) taskAgentsIn(ctx context.Context, t Todo, lists machineSession
 			active = append(active, [2]string{a.MachineID, a.SessionID})
 		}
 	}
-	return taskapp.TaskAgentsIn(ctx, active,
+	return s.taskVisibility().Rows(taskapp.TaskAgentsIn(ctx, active,
 		func(m string) ([]proto.Session, error, bool) { l, ok := lists[m]; return l.list, l.err, ok },
 		func(m string, list []proto.Session, err error) { lists[m] = machineList{list: list, err: err} },
-		s.sessions)
+		s.sessions))
 }
 
 // sessionsReachedState lists machine's sessions, retrying a dropped or offline link a bounded number of times within
@@ -696,7 +696,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 				s.logf(droppedClosedEnd, closed.ID, machine, short(sid))
 			}
 		} else if unheard == "" {
-			if open, found := s.openTodoOfAgent(machine, sid); found && open.Origin == "" && taskReportedDoneProgress(open) {
+			if open, found := s.todos.activeTodo([2]string{machine, sid}); found && open.Origin == "" && taskReportedDoneProgress(open) {
 				s.logf("task %s: settle skipped for %s/%s: origin empty", open.ID, machine, short(sid))
 			}
 		}

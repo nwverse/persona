@@ -485,6 +485,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         icon: "plus",
         defaultVisibility: "hidden",
       },
+      {
+        id: "core/navigation.conversation-direction-todo-tree",
+        titleKey: "settings-ui-layout.item_sidebar_conv_direction_todo_tree",
+        descKey: "settings-ui-layout.item_sidebar_conv_direction_todo_tree_desc",
+        icon: "todo",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {
@@ -679,6 +686,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/navigation.sidebar-agents-archives", titleKey: "settings-ui-layout.item_sidebar_agents_archives", descKey: "settings-ui-layout.item_sidebar_agents_archives_desc", icon: "archive", defaultVisibility: "hidden" },
       { id: "core/navigation.sidebar-agents-mark-all-seen", titleKey: "lib-state-labels.mark_all_seen", descKey: "settings-ui-layout.item_sidebar_agents_mark_all_seen_desc", icon: "check", defaultVisibility: "hidden" },
       { id: "core/navigation.sidebar-agents-snoozed", titleKey: "settings-ui-layout.item_sidebar_agents_snoozed", descKey: "settings-ui-layout.item_sidebar_agents_snoozed_desc", icon: "clock", defaultVisibility: "hidden" },
+      { id: "core/navigation.sidebar-agents-hidden", titleKey: "settings-ui-layout.item_sidebar_agents_hidden", descKey: "settings-ui-layout.item_sidebar_agents_hidden_desc", icon: "eye", defaultVisibility: "hidden" },
     ],
   },
   {
@@ -1109,6 +1117,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         titleKey: "settings-ui-layout.item_header_rewind",
         descKey: "settings-ui-layout.item_header_rewind_desc",
         icon: "undo",
+        defaultVisibility: "hidden",
+      },
+      {
+        id: "core/conversation.extension-panels",
+        titleKey: "settings-ui-layout.item_header_extension_panels",
+        descKey: "settings-ui-layout.item_header_extension_panels_desc",
+        icon: "extension",
         defaultVisibility: "hidden",
       },
       {
@@ -2598,19 +2613,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
           assistantScoped: true,
         },
       },
-      {
-        id: "module/task-workspace/direction-okr-collection",
-        titleKey: "settings-ui-layout.item_tasks_direction_okr_collection",
-        descKey: "settings-ui-layout.item_tasks_direction_okr_collection_desc",
-        icon: "play",
-        defaultVisibility: "hidden",
-        management: {
-          labelKey: "settings-ui-layout.link_task_workspace_module",
-          targetNameKey: "settings-ui-layout.item_tasks_direction_okr",
-          route: { category: "integrations", integrationSub: "builtin_module:task-workspace" },
-          assistantScoped: true,
-        },
-      },
     ],
   },
   {
@@ -2900,7 +2902,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [],
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(7),
+      options: actionLimitOptions(8),
     },
     items: [
       { id: "core/devices.view-mode", titleKey: "settings-ui-layout.item_devices_view_mode", descKey: "settings-ui-layout.item_devices_view_mode_desc", icon: "layers", defaultVisibility: "pinned", common: true },
@@ -2918,6 +2920,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "pinned",
         management: registryLink("core/devices.paired-devices", { labelKey: "settings-ui-layout.link_devices" }),
       },
+      { id: "core/devices.work-dir", titleKey: "settings-ui-layout.item_devices_work_dir", descKey: "settings-ui-layout.item_devices_work_dir_desc", icon: "folder", defaultVisibility: "hidden" },
     ],
   },
   {

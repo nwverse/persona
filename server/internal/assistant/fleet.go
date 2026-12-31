@@ -97,14 +97,9 @@ type fleetBook struct {
 	finishedDue map[string]time.Time
 	// asks: what each session's last words ask, while they stay the same (fleet_asks.go).
 	asks fleetstate.AsksMemo
-	// folds: what each machine's last complete list folded its children under (fleet_fold.go), for the rows and
-	// cards sent without the rest of the list. foldMeta / crossParents / crossChildren track only machines
-	// participating in cross-machine subagent hierarchies so unrelated machines stay on the local fast path.
-	foldMu        sync.Mutex
-	folds         map[string]fleetinventory.Fold
-	foldMeta      map[string][]fleetinventory.Entry
-	crossParents  map[string]map[string]bool // childMachine -> referenced parentMachines
-	crossChildren map[string]map[string]bool // parentMachine -> referencing childMachines
+	// foldBook owns the folds, fold metadata and cross-machine parent/child index under its own lock
+	// (fleetinventory/foldbook.go), for the rows and cards sent without the rest of the list.
+	foldBook fleetinventory.FoldBook
 
 	// subagents: durable child (machine, session) -> parent/task provenance restored on demand by visible
 	// target identity from a2a_tasks, legacy dispatches, and task_spawn todo agents (subagent_index.go). It has its
@@ -390,17 +385,7 @@ func (s *Service) supersededCutoffs(opts ...inventoryOption) map[[2]string]time.
 			return opt.round.m
 		}
 	}
-	return s.todos.cutoffs.Read(s.todos.gen.Load(), time.Now(), func(read func(uint64, map[string]*Todo)) {
-		s.todos.mu.RLock()
-		defer s.todos.mu.RUnlock()
-		read(s.todos.gen.Load(), s.todos.todos)
-	}, func(t *Todo) fleetstate.OwnedTask {
-		agents := make([]fleetstate.OwnedAgent, len(t.Agents))
-		for i, a := range t.Agents {
-			agents[i] = fleetstate.NewOwnedAgentAt(a.MachineID, a.SessionID, a.ReleasedAt, a.DismissedAt)
-		}
-		return fleetstate.NewOwnedTaskAt(t.ClosedForGood(), t.DoneAt, agents)
-	})
+	return s.todos.supersededCutoffs(time.Now())
 }
 
 func (s *Service) supervisedWorkerLauncherFailure(ctx context.Context, sess proto.Session) bool {

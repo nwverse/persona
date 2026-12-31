@@ -56,20 +56,17 @@ func (n *Node) applyHubModules(features []string) {
 		default:
 		}
 	}
-	n.finishTermStreams(terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
+	n.terms.End(n.peer, terms, "the machine's terminal engine is unavailable: module engines-extra is switched off")
 	if changed && !n.sessionListingPending.Load() {
 		n.publishSessionsSoon()
 	}
 }
 
+func screenLinksOn() bool { return screenport.On(nodeModules()) }
+
 // screenLinks are the screen-share module's sessions (screenport), nil when this build has none or the hub switched
 // the module off: a live screen is then the plain relayed stream, as in a build without it.
-func (n *Node) screenLinks() screenport.Links {
-	if n.links == nil || !screenport.On(nodeModules()) {
-		return nil
-	}
-	return n.links
-}
+func (n *Node) screenLinks() screenport.Links { return n.links.Active(screenLinksOn()) }
 
 func (n *Node) screenSession(pair string) screenport.Session {
 	if links := n.screenLinks(); links != nil {
@@ -78,13 +75,7 @@ func (n *Node) screenSession(pair string) screenport.Session {
 	return nil
 }
 
-func (n *Node) endScreenLinks() {
-	n.linksMu.Lock()
-	defer n.linksMu.Unlock()
-	if n.links != nil {
-		n.links.EndAll()
-	}
-}
+func (n *Node) endScreenLinks() { n.links.EndAll() }
 
 // nodeScreenHost adapts the live Node to screenport.Host for the screen-share module's per-node service. Every method
 // reads n lazily: n.streams is created when the node starts serving, after New builds the media service.
@@ -128,7 +119,7 @@ func init() {
 }
 
 // screenVideoStatus is the computer/browser screen_video status through the module's Status port; nil when the
-// screen-share module is absent or switched off. screen_input stays a core status (inputhelper.go).
+// screen-share module is absent or switched off. screen_input stays a core status (machineops/inputhelper).
 func screenVideoStatus(ctx context.Context) *proto.ScreenVideo {
 	st := screenport.StatusFor(nodeModules())
 	if st == nil {

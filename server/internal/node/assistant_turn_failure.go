@@ -71,7 +71,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodea
 
 	n.mu.Lock()
 	// A newer process or recovery started while stderr drained: don't attach this stale exit error to it.
-	if current := n.processes.Session(id); (current != nil && current != retiring) || n.recoveryReg().Lookup(id) != nil {
+	if current := n.processes.Session(id); (current != nil && current != retiring) || n.recoveries().Of(id) != nil {
 		n.mu.Unlock()
 		return
 	}
@@ -101,12 +101,14 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *nodea
 	n.mu.Unlock()
 	if retiring == nil && n.peer != nil && !n.botmuxPending() && n.canPublishSessionList() {
 		n.sent.SendExit(n.peer, func() []proto.Session {
+			probe, at := n.inventory.Probe()
 			n.mu.Lock()
-			defer n.mu.Unlock()
-			if n.sessionProbeAt.IsZero() || n.exitErrors[id].text != text || n.processes.Session(id) != nil || n.recoveryReg().Lookup(id) != nil {
+			same := n.exitErrors[id].text == text
+			n.mu.Unlock()
+			if at.IsZero() || !same || n.processes.Session(id) != nil || n.recoveries().Of(id) != nil {
 				return nil
 			}
-			return n.sessionProbeList
+			return probe
 		}, id, text, kind)
 	}
 }

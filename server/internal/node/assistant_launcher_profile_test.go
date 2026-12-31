@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -45,7 +46,7 @@ func TestAssistantLauncherSwitchRefusesAnotherPrivateProfile(t *testing.T) {
 				}
 				f.idle(t, id)
 			}
-			before, _ := n.state.get(id)
+			before, _ := recordtest.Get(n.state, id)
 			old := f.proc(id)
 			input, launches := f.file("stdin.jsonl"), f.file("cli-argv")
 			for _, model := range []string{"", "gateway-model"} {
@@ -55,7 +56,7 @@ func TestAssistantLauncherSwitchRefusesAnotherPrivateProfile(t *testing.T) {
 					t.Fatalf("model %q: got %v, want actionable profile refusal", model, err)
 				}
 			}
-			after, _ := n.state.get(id)
+			after, _ := recordtest.Get(n.state, id)
 			if after.Launcher != before.Launcher || after.ConfigDir != before.ConfigDir || after.Model != before.Model {
 				t.Fatal("refusal changed saved selection")
 			}
@@ -87,8 +88,8 @@ func TestAssistantLauncherProfileSwitchBoundaries(t *testing.T) {
 	ageTranscript(t, private, id)
 	writeProfileTranscript(t, filepath.Join(n.home, ".claude"), cwd, id)
 	n.mu.Lock()
-	delete(n.pathsAt, id)
-	delete(n.paths, id)
+	n.localTranscripts.Paths().ForgetFresh(id)
+	n.localTranscripts.Paths().Delete(id)
 	n.mu.Unlock()
 	if got, err := n.assistantProfileSelection(context.Background(), id, "claude", "", true); err != nil || got != "default" {
 		t.Fatalf("moved transcript: %q %v", got, err)
@@ -160,7 +161,7 @@ func TestAssistantLauncherSwitchAllowsSameProtocolManagedAPIKeyChannels(t *testi
 		t.Fatalf("assistant.send across same-protocol managed API-key channels failed: %v", err)
 	}
 	f.idle(t, id)
-	if st, ok := n.state.get(id); !ok || st.Launcher != "gw-b" || !sameScopePath(st.ConfigDir, profileA) {
+	if st, ok := recordtest.Get(n.state, id); !ok || st.Launcher != "gw-b" || !sameScopePath(st.ConfigDir, profileA) {
 		t.Fatalf("state after cross-channel resume = %+v (want launcher=gw-b, config_dir=%q)", st, profileA)
 	}
 

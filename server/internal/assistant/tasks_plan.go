@@ -111,7 +111,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			result += "\n" + string(raw)
 		}
 		if returnErr != nil && scope == nil {
-			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
+			s.schedule().NoteRoundOverlap(ctx, machine, sessionID, returnErr)
 		}
 	}()
 	wait, err := agentwait.WaitDuration(args)
@@ -354,7 +354,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			t.DueSource = dueExplicit
 		}
 		if t.Title == "" || t.Prompt == "" || t.Cwd == "" && !t.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *t) && !t.scratchWorkspace() && !t.spaceWorkspace() {
-			return "", fmt.Errorf("task %d: title, prompt and cwd are required", i+1)
+			return "", fmt.Errorf("task %d: title, prompt and cwd are required (or set workspace: \"scratch\")", i+1)
 		}
 		t.Brief = nil // the hub's (planBriefs below), never the tool call's
 		t.Goal, t.OutOfBounds = clip(oneLine(t.Goal), 300), cleanDoneWhen(t.OutOfBounds)
@@ -755,7 +755,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			cp.ID = pending.ID
 			auditPlan = &cp
 		}
-		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, confirmOutbound, step, auditPlan, eligible) {
+		if taskapp.ReadonlyPlanAutoStartAllowed(readonlyChange, eligible, hardGate, fresh, s.autonomousCaller(ctx, machine, sessionID).Allowed() && !s.sessionSpacePolicyBlocked(ctx, machine, sessionID)) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, confirmOutbound, step, auditPlan, eligible) {
 			automatic, auditedFleet = true, eligible
 			if readonlyChange {
 				ctx = taskapp.WithAuditedStart(ctx, machine)

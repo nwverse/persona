@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"log"
 	"time"
 
@@ -71,7 +72,7 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 			// Opt-in urgent interrupt on a busy Antigravity runtime assistant cleanly reuses native
 			// runtime Interject preemption (steer: true + wrapped interject context, #22534).
 			if opt.Interrupt && n.runtimeAssistant(id) {
-				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.agent() == agyAgent {
+				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.traits().companionSteer {
 					return nil
 				}
 			}
@@ -134,7 +135,7 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 	if n.isAssistantSession(id) {
 		return n.interruptAssistantTarget(id)
 	}
-	if (kind == "claude" || kind == "") && !n.canSteerClaude(id) {
+	if !n.cli(kind).steerGate(id) {
 		return a2aBusy()
 	}
 	if _, live := n.agent(id); !live {
@@ -193,7 +194,7 @@ func (n *Node) paneFor(ctx context.Context, id string) (string, error) {
 func (n *Node) send(ctx context.Context, id, text string, images []proto.Image, opts sendOpts) error {
 	// A new turn must not start while the previous turn's checkpoint is still reading the working tree: otherwise
 	// edits made by this turn would be attributed to the previous one (#12533).
-	if err := n.waitCheckpoint(ctx, id); err != nil {
+	if err := n.checkpoints.Wait(ctx, id); err != nil {
 		return err
 	}
 	telemetry.NodeSendOf(ctx).Mark("checkpoint_waited", true)
@@ -233,9 +234,9 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	}
 	if opts.SwitchNow {
 		// The assistant's agent_switch (#5973): the switch it picked goes with this message now, or nothing does
-		// (launcher_switch.go switchNowRefusal). Anything but a running Claude Code agent with that switch waiting is
+		// (switchflow.Flow.ReadyNow). Anything but a running Claude Code agent with that switch waiting is
 		// refused here, before a path below could type the message on the launcher the agent runs on.
-		if err := n.switchNowReady(ctx, id); err != nil {
+		if _, err := n.switching().ReadyNow(ctx, id); err != nil {
 			return err
 		}
 		opts.ApplySwitch = true
@@ -277,7 +278,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			}
 		}
 	}
-	n.suggests.Drop(id)
+	n.listPolicy.Suggestions().Drop(id)
 	if sessionexec.IsExitCommand(text) && len(images) == 0 && !n.isAssistantSession(id) && !n.runtimeAssistant(id) {
 		return n.exitAgent(ctx, id)
 	}
@@ -293,11 +294,11 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	}
 	m := paneSend{n: n, id: id, msg: msg, opts: opts}
 	if len(selected) > 0 {
-		m.skills = selectedSkillInstructions(selected)
+		m.skills = localext.Instructions(selected)
 	}
 	if err != nil {
-		if opts.SwitchNow { // gone since switchNowReady: nothing below would carry the switch out
-			return n.switchNowDropped(id, refusal(proto.CodeSwitchUnsupported, fmt.Sprintf("session %s is not running in one of Persona's terminals: there is no agent to switch (%v)", id, err), nil))
+		if opts.SwitchNow { // gone since ReadyNow: nothing below would carry the switch out
+			return n.switching().Dropped(id, refusal(proto.CodeSwitchUnsupported, fmt.Sprintf("session %s is not running in one of Persona's terminals: there is no agent to switch (%v)", id, err), nil))
 		}
 		// A transcript a session of the desktop app went on from: the message goes on in that session (#14394).
 		if cur := n.desktopWentOn(ctx, id); cur != "" {
@@ -400,26 +401,17 @@ func (p paneSend) send(ctx context.Context, pane string) error {
 // escStops: an agent whose turn is not judged here always gets the Esc (#10827).
 func (paneSend) escStops(context.Context, string, host.Agent, bool) bool { return true }
 
-// engineSwitchFirst reads the switch the user picked, which their own message carries out (launcher_switch.go,
-// engine_switch.go), once for the turn. One kept with the record waits for the hub's copy of it after a node restart.
-// A switch to the other engine is carried out here: the agent in pane, a kind, is quit and the other engine started in
-// the same terminal with the message behind a handoff, before a Codex's app-server would take the message; handled says
-// the message went that way, or was refused with nothing typed. While the agent is busy the message goes to it as always
-// and the switch waits; a failed switch is dropped with nothing typed. ps is a switch to another launcher of the same
-// engine, nil when none waits.
+// engineSwitchFirst has the user's own message msg to session id's agent in pane, a kind, carry out the switch it waits
+// with (switchflow.Flow.First), before a Codex's app-server would take the message. handled says the message went that
+// way, or was refused with nothing typed; ps is a switch to another launcher of the same engine, nil when none waits.
 func (n *Node) engineSwitchFirst(ctx context.Context, id, pane, kind string, msg agentexec.Delivery, opts sendOpts) (ps *proto.PendingSwitch, handled bool, err error) {
 	if !opts.ApplySwitch {
 		return nil, false, nil
 	}
-	_ = n.state.loaded(ctx)
-	ps = n.pendingSwitch(id)
-	if ps == nil || ps.Agent == "" {
-		return ps, false, nil
-	}
-	if handled, err = n.applyEngineSwitch(ctx, id, pane, kind, *ps, msg.Text, msg.Images, opts); handled {
+	if ps, handled, err = n.switchingFor(opts).First(ctx, id, pane, kind, msg.Text, len(msg.Images) > 0); handled {
 		err = telemetry.NodeSendOf(ctx).Via("terminal").Handed(err)
 	}
-	return nil, handled, err
+	return ps, handled, err
 }
 
 // enterPane checks that pane takes a message for its agent, a kind, and interrupts the running turn first for a message
@@ -434,7 +426,7 @@ func (n *Node) enterPane(ctx context.Context, id, pane, kind string, opts sendOp
 	opts.lockedSession = id
 	if err := n.checkPaneFor(ctx, pane, kind, opts); err != nil {
 		if opts.SwitchNow {
-			n.dropSwitchNow(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
+			n.switching().Drop(id, err) // a draft or a dialog: nothing typed, and no switch left waiting for the user
 		}
 		return err
 	}
@@ -571,25 +563,24 @@ func (n *Node) saveImages(images []proto.Image) ([]string, error) {
 	return workspace.SaveMessageImages(n.dir, time.Now(), newUUID, images)
 }
 
-// imagePathLine starts the line that repeats a photo's path in an <attached_images> block as text (keepImagePaths).
-// No space after the colon: older Claude Code (2.1.296) cuts a pasted line at every space before "/" and attaches each
-// piece that is an image path, so "path: <path>" attached the picture a second time (#4361). Messages sent before
-// still have "path: <path>"; the apps read both.
+// attachOriginalImageNotes and keepImagePaths delegate to workspace.OriginalImageValidator;
+// no space after ":" so older Claude Code never splits pasted lines into duplicate attachments (#4361).
 const imagePathLine = "path:"
 
-// keepImagePaths gives each path in the <attached_images> block that ends text (the node's own, or one a client wrote
-// after uploading the photos itself, as Android's composer does) a second line, "path:<path>". Claude Code's paste
-// turns a line that is only a path to a readable image into an `[Image #n]` and drops it. The path: line stays text on
-// Claude Code 2.1.316 and later, so the agent keeps the path; older versions drop it without attaching anything (they
-// tell the model the picture's source path themselves). The apps take only lines starting with "/" or "~" as photos. A
-// block with any other line (prose that ends in the tag, or path: lines already added) is left as it is. With words
-// before it, the block makes Claude fold the paste into a `[Pasted text #n]` placeholder (longPaste).
 func (n *Node) originalImages() workspace.OriginalImageValidator {
 	return workspace.NewOriginalImageValidator(n.dir, n.home, n.resolvePath, n.realPath)
 }
 
 func (n *Node) attachOriginalImageNotes(text string, images []proto.Image) string {
 	return n.originalImages().AttachOriginalImageNotes(text, images)
+}
+
+func (n *Node) ensureOriginalImageNotes(text string, persist bool, images []proto.Image) (string, []proto.Image) {
+	return n.originalImages().AttachEnsuredOriginalImageNotes(text, persist, time.Now(), newUUID, images)
+}
+
+func (n *Node) attachSavedOriginalImageNotes(text string, savedPaths []string, images []proto.Image, allowFallback bool) string {
+	return n.originalImages().AttachSavedOriginalImageNotes(text, savedPaths, images, allowFallback)
 }
 
 func (n *Node) attachSavedImages(text string, paths []string, images []proto.Image) string {
@@ -599,10 +590,10 @@ func (n *Node) attachSavedImages(text string, paths []string, images []proto.Ima
 func keepImagePaths(text string) string { return workspace.KeepImagePaths(text, imagePathLine) }
 
 func (n *Node) keys(ctx context.Context, id string, keys []string, text string) error {
-	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
+	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return err
 	}
-	n.suggests.Drop(id) // whatever goes in replaces or sends it
+	n.listPolicy.Suggestions().Drop(id) // whatever goes in replaces or sends it
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		return err

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -77,7 +78,7 @@ func TestAssistantLeadCompactWindowRPC(t *testing.T) {
 		t.Fatalf("a leader conversation's start: AUTO %q MAX %q, idle %d", envValue(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
 			envValue(env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"), nowOf(first).CompactIdleAt)
 	}
-	if st, _ := f.n.state.get(id); st.IsMain || st.MainCompactWindow != 400_000 {
+	if st, _ := recordtest.Get(f.n.state, id); st.IsMain || st.MainCompactWindow != 400_000 {
 		t.Fatalf("recorded IsMain %v, window %d", st.IsMain, st.MainCompactWindow)
 	}
 	if got := f.n.sessionAutoCompactThreshold(id, "gw", 1_000_000); got != 400_000 {
@@ -89,7 +90,7 @@ func TestAssistantLeadCompactWindowRPC(t *testing.T) {
 		t.Fatal("session.send with the same window restarted the leader conversation")
 	}
 	f.idle(t, id)
-	if _, err := f.n.assistantSend(context.Background(), id, "", "", "again", nil, "", ""); err != nil {
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, text: "again"}); err != nil {
 		t.Fatal(err)
 	}
 	if f.proc(id) != first {
@@ -100,13 +101,13 @@ func TestAssistantLeadCompactWindowRPC(t *testing.T) {
 	if p := f.proc(id); p == first || nowOf(p).CompactIdleAt != 750_000 {
 		t.Fatalf("session.send without a window: same process %v, idle %d", p == first, nowOf(p).CompactIdleAt)
 	}
-	if st, _ := f.n.state.get(id); st.MainCompactWindow != 0 {
+	if st, _ := recordtest.Get(f.n.state, id); st.MainCompactWindow != 0 {
 		t.Fatalf("recorded window %d after a message without one", st.MainCompactWindow)
 	}
 }
 
 // A guest conversation (a Lark guest, a meeting's room) never takes the window, even when one comes with its start:
-// the node applies whatever window the manager sends with a conversation, so assistantSend keeps it from a guest. Here
+// the node applies whatever window the manager sends with a conversation, so admitAssistant keeps it from a guest. Here
 // a guest started on a managed 1M launcher with a 400000 window runs on the launcher's window and records none.
 func TestAssistantGuestTakesNoCompactWindow(t *testing.T) {
 	f := cliTestBash(t) // runs without zsh too
@@ -114,7 +115,7 @@ func TestAssistantGuestTakesNoCompactWindow(t *testing.T) {
 	f.n.setManaged([]proto.ManagedLauncher{{Name: "gw", Model: "big", Models: []proto.ProviderModel{{ID: "big", ContextWindow: 1_000_000}}}})
 	execution := cliExec()
 	execution.UseEffort, execution.MainCompactWindow = true, 400_000
-	id, err := f.n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), "", t.TempDir(), "gw", "someone asks", nil, "", "", execution)
+	id, err := f.n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"lark_agent_reply"}, "", nil), assistantMessage{cwd: t.TempDir(), launcher: "gw", text: "someone asks"}, execution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,7 @@ func TestAssistantGuestTakesNoCompactWindow(t *testing.T) {
 		t.Fatalf("a guest started with a window: AUTO %q, idle %d; want the launcher's 1000000 and 750000",
 			envValue(env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW"), nowOf(p).CompactIdleAt)
 	}
-	if st, _ := f.n.state.get(id); st.Guest == nil || st.MainCompactWindow != 0 {
+	if st, _ := recordtest.Get(f.n.state, id); st.Guest == nil || st.MainCompactWindow != 0 {
 		t.Fatalf("recorded guest %v, window %d; want a guest with no window", st.Guest != nil, st.MainCompactWindow)
 	}
 }
@@ -136,11 +137,11 @@ func TestAssistantGuestTakesNoCompactWindow(t *testing.T) {
 func TestAssistantLeadCompactWindowThresholdWithoutProcess(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-4333-8444-555555555555"
-	n.state.put(id, sessionState{Launcher: "claude", MainCompactWindow: 400_000})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude", MainCompactWindow: 400_000})
 	if got := n.sessionAutoCompactThreshold(id, "", 1_000_000); got != 400_000 {
 		t.Fatalf("threshold %d, want 400000", got)
 	}
-	n.state.put(id, sessionState{Launcher: "claude"})
+	recordtest.Put(n.state, id, recordtest.Row{Launcher: "claude"})
 	if got := n.sessionAutoCompactThreshold(id, "", 1_000_000); got != 0 {
 		t.Fatalf("threshold %d with no window, want 0 (not known)", got)
 	}

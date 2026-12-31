@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"context"
 	"encoding/json"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -23,10 +26,24 @@ import (
 // never enter the fingerprint JSON.
 type modelExecution struct {
 	modelswitch.Execution
-	startEcho       *echoRecord
+	startEcho       *transcriptindex.EchoRecord
 	taskSpace       *taskSpace
 	opening         *record.OpeningRecord
 	launcherGuessed bool
+}
+
+// terminal is what the record of a terminal start keeps of m.
+func (m modelExecution) terminal() recordwire.TerminalExecution {
+	return recordwire.TerminalExecution{Model: m.Model, Effort: m.Effort, Fingerprint: m.Fingerprint, ServiceTier: m.ServiceTier, ConfigDir: m.ConfigDir,
+		TaskInstructions: m.TaskInstructions, Visitor: m.Visitor, Readonly: m.EnforceReadonly}
+}
+
+// sent is what the record of an assistant conversation keeps of the execution its process runs with.
+func (m modelExecution) sent() recordwire.SendExecution {
+	return recordwire.SendExecution{Model: m.Model, Fingerprint: m.Fingerprint, Effort: m.Effort, ConfigDir: m.ConfigDir,
+		Origin: m.Origin, OriginKnown: m.OriginKnown, Visitor: m.Visitor, Router: m.IsRouter(), Supervision: m.Supervision,
+		IsMain: m.IsMain, IsLeader: m.IsLeader, FollowsSetting: m.FollowsSetting, Strict: m.Strict, PersistedModel: m.PersistedModel,
+		MainCompactWindow: m.MainCompactWindow, Policy: m.SupervisionInstructions, Style: m.StyleInstructions, Prompt: m.SystemPrompt, Role: m.SupervisionRole}
 }
 
 // executionOf is e, which p runs or ran, as a send takes it: on the opening record p was started on.
@@ -39,7 +56,7 @@ func executionOf(p *nodeassistant.Process, e modelswitch.Execution) modelExecuti
 // leave a supervisor unsupervised; anything else (a person's message the hub could not tell was for a runtime
 // conversation) goes through without the policy rather than shutting that conversation's owner out.
 func (n *Node) runtimePolicyDropped(ctx context.Context, id string) error {
-	_, preparing := ctx.Value(segmentTitleKey{}).(string)
+	_, preparing := ctx.Value(nodeassistant.SegmentTitleKey{}).(string)
 	if preparing || sessionassistant.IsSupervision(ctx) {
 		return n.supervisionRuntimeRefusal(ctx)
 	}
@@ -152,11 +169,6 @@ func (n *Node) assistantModelDecision(ctx context.Context, id string) (string, m
 	return launcher, modelExecution{Execution: exec}, true
 }
 
-// strictProtectedExecution identifies owner-facing conversations without changing worker/task retry policy.
-func strictProtectedExecution(m modelExecution) bool {
-	return m.Supervision || modelswitch.StrictProtectedExecution(m.Execution)
-}
-
 // --- modelswitch compatibility aliases ---
 // Compatibility aliases for the model-switch rule core moved to
 // node/agentexec/modelswitch. White-box tests and the remaining Node orchestration
@@ -169,6 +181,6 @@ type (
 
 const pendingModelTTL = modelswitch.PendingModelTTL
 
-// modelLook stays root-owned because white-box tests shorten the same variable
+// modelLook stays root-owned because white-box tests doctor.Shorten the same variable
 // the setModel poll loop reads.
 var modelLook = 200 * time.Millisecond

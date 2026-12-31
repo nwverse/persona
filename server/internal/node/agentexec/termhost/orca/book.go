@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The Orca bridge's book of chats: each chat it listed, under the Persona session id it gave it, with what a row of it
@@ -166,7 +167,7 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 			e.BotID, e.Bot, e.Home = old.BotID, old.Bot, old.Home
 		} else {
 			if e.BotID == "" { // worktree.ps may know the name before the bots' list supplies the id and authoritative Home
-				e.BotID = old.BotID
+				e.BotID, e.Untitled = old.BotID, old.Untitled && e.Title == old.Title && e.Named == old.Named
 				if !e.Home {
 					e.Home = old.Home
 				}
@@ -180,11 +181,18 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 			e.Updated = now.UnixMilli()
 		}
 	}
+	// Whose chat it was stands: that Orca names no bot for it now does not make it nobody's.
+	wasNobody := old != nil && old.Nobodys
+	e.Nobodys = (e.Nobodys || wasNobody && !e.OwnershipChecked) && e.BotID == "" && e.Bot == ""
+	e.OwnershipChecked = false
+	if e.Nobodys != wasNobody || e.BotID != "" && (old == nil || old.BotID != e.BotID) {
+		b.savedAt = time.Time{} // written with the next Flush: the manager is told then to ask (chatsOfBots)
+	}
 	e.Seen = now.UnixMilli()
 	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
 		for _, o := range b.byOrca {
 			if o.Home && o.Orca != e.Orca && ((o.Space == e.Space && (e.Space != "" || e.BotID == "")) || (e.BotID != "" && o.BotID == e.BotID)) {
-				o.Home, b.dirty = false, true
+				*o, b.dirty = orcahost.NoLongerHome(*o), true
 			}
 		}
 	}
@@ -197,6 +205,25 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		b.byOrca[e.Orca] = &c
 	}
 	return e
+}
+
+// OfBots takes back that a chat was seen to be nobody's when it is one of chats, those that Orca lists of its bots, by its Orca session: one
+// can be given to a bot after it was closed too, and Note does not see it then. Any other entry stays. It calls tell when there was one, once
+// that is written, and at once when no chats are given.
+func (b *Book) OfBots(chats map[string]proto.BotRef, tell func()) {
+	taken := chats == nil
+	b.mu.Lock()
+	for orca, e := range b.byOrca {
+		if bot, ok := chats[orca]; ok && e.Nobodys {
+			e.BotID, e.Bot, e.Nobodys = orcawire.BotID(bot.ID), bot.Name, false
+			b.dirty, b.savedAt, taken = true, time.Time{}, true
+		}
+	}
+	b.mu.Unlock()
+	if taken {
+		b.Flush(time.Now(), false)
+		tell()
+	}
 }
 
 // Name records the name somebody gave a chat in Persona. It stays the chat's after Orca has its title from it, so a

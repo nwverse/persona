@@ -1,10 +1,11 @@
 // Settings v2 › Interface Layout Workbench (#28869 Phase 10-5 / 12-2 / 12-3 / 12-6).
 // Thin lazy-loaded composition shell backed by layout-workbench controller hooks, modular views,
 // scene-lazy preview canvas, unified canvas drag context, single-edit undo toast, and modular stylesheets.
-import { Suspense, useCallback, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { lazyPage } from "../../lib/lazy-page";
 import { useTheme } from "../theme";
+import { requiredFormFactorForTarget, resolveInterfaceLayoutAnchor } from "./interface-layout-search";
 import { ControlFloatBar } from "./layout-workbench/ControlFloatBar";
 import type { LayoutTransferMode } from "./layout-workbench/LayoutTransferDialog";
 import { RegionQuickPopover } from "./layout-workbench/RegionQuickPopover";
@@ -44,7 +45,7 @@ const BackgroundTakeoverDialog = lazyPage(() =>
 
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
-export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
+export function InterfaceLayoutPage({ onNavigate, targetAnchor }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
   const [transferMode, setTransferMode] = useState<LayoutTransferMode | null>(null);
   const [templateDiffOpen, setTemplateDiffOpen] = useState(false);
@@ -60,12 +61,57 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
     setFloatBar,
     setRegionPopover,
     workbenchRef,
+    locateTarget,
     handleSelectZone,
     handleSelectItem,
   } = navigation;
-  const { assistantName, regionsById, shownRegionsById, previewPinnedSavedPrompts } = layout;
+  const { snapshot, assistantName, regionsById, shownRegionsById, previewPinnedSavedPrompts } = layout;
   const { navArrangement } = sidebar;
   const { canWritePlacements } = status;
+
+  const lastLocatedRef = useRef<{ anchor: string; snapshotLoaded: boolean } | null>(null);
+  useEffect(() => {
+    if (!targetAnchor) {
+      lastLocatedRef.current = null;
+      return;
+    }
+    const snapshotLoaded = Boolean(snapshot);
+    if (
+      lastLocatedRef.current?.anchor === targetAnchor &&
+      (lastLocatedRef.current.snapshotLoaded || !snapshotLoaded)
+    ) {
+      return;
+    }
+    const resolved = resolveInterfaceLayoutAnchor(targetAnchor, regionsById);
+    if (!resolved) return;
+
+    if (resolved.itemId) {
+      const requiredFormFactor = requiredFormFactorForTarget(resolved.regionId, resolved.itemId);
+      if (requiredFormFactor && requiredFormFactor !== formFactor) {
+        // Switch form factor first and wait for the next projection where the item resolves
+        // so hidden controls get showHidden=true and ControlFloatBar opens cleanly.
+        locateTarget({ regionId: resolved.regionId, itemId: resolved.itemId });
+        return;
+      }
+      const matchedEntry = regionsById
+        .get(resolved.regionId)
+        ?.items.find((entry) => entry.item.id === resolved.itemId);
+      if (!matchedEntry) {
+        lastLocatedRef.current = { anchor: targetAnchor, snapshotLoaded };
+        return;
+      }
+      lastLocatedRef.current = { anchor: targetAnchor, snapshotLoaded };
+      locateTarget({
+        regionId: resolved.regionId,
+        itemId: resolved.itemId,
+        isHidden: matchedEntry.visibility === "hidden",
+      });
+      return;
+    }
+
+    lastLocatedRef.current = { anchor: targetAnchor, snapshotLoaded };
+    locateTarget({ regionId: resolved.regionId });
+  }, [formFactor, locateTarget, regionsById, snapshot, targetAnchor]);
 
   const liveTheme = useTheme();
   const previewDark =

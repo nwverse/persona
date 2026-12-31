@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/resident/update"
@@ -94,6 +95,12 @@ func (n *Node) drivenAgentsWhileDown(kind string) []host.Agent {
 }
 
 func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool, failed map[string]bool, proof *func() bool, only ...host.Host) error {
+	return n.panes.RefreshGate().RunRefresh(ctx, strict, proof != nil, func() error {
+		return n.refreshHostInventoryOnce(ctx, strict, failed, proof, only...)
+	})
+}
+
+func (n *Node) refreshHostInventoryOnce(ctx context.Context, strict bool, failed map[string]bool, proof *func() bool, only ...host.Host) error {
 	if n.sessionScope != nil {
 		if strict {
 			return errors.New("scoped node cannot attest complete host inventory")
@@ -107,14 +114,14 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 	targets := only
 	if len(targets) == 0 {
 		targets = all
+	} else if strict && !n.hosts.SameHostSet(targets) {
+		return panes.ErrHostSetChanged
 	}
-	// Capture engine epoch and per-host snapshot sequence numbers before querying hosts
-	// so a delayed older snapshot cannot overwrite a newer live snapshot (#2133).
 	kinds := make([]string, len(targets))
 	for i, h := range targets {
 		kinds[i] = h.Kind()
 	}
-	epoch, seqs := n.panes.BeginRefresh(kinds...) // a refresh that outlives an engine switch must not bring the old engine's agents back
+	epoch, seqs := n.panes.BeginRefresh(kinds...) // fence against engine switch and older snapshots (#2133)
 	type outcome struct {
 		host   host.Host
 		kind   string
@@ -138,8 +145,6 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 		}(i, h, seqs[i])
 	}
 	wg.Wait()
-	// A display refresh keeps a claude row whose process still names the pane. A strict inventory (update evidence)
-	// does not: it must not attest a pane it could not read.
 	keptDown := map[string][]host.Agent{}
 	if !strict {
 		for _, o := range outs {
@@ -160,21 +165,21 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			}
 		}
 	}
-	errSuperseded := errors.New("incomplete or superseded host inventory")
 	v := n.panes.View()
-	if strict && !n.hosts.SameInventory(targets, seqs, v.SnapSeq) {
-		return errSuperseded
-	}
-	if v.Epoch() != epoch {
+	if strict {
+		if err := panes.CheckStrictInventory(v, epoch, n.hosts.SameHostSet(targets), n.hosts.SameInventory(targets, seqs, v.SnapSeq)); err != nil {
+			return err
+		}
+	} else if v.Epoch() != epoch {
 		return panes.ErrEngineChanged
 	}
 	var answers []panes.HostAnswer
 	answered, snapped, firstErr := false, false, error(nil)
-	heard := map[string]bool{} // the hosts that answered: the merge asks only their panes what they run (setAgentsAt)
+	heard := map[string]bool{}
 	for _, o := range outs {
 		if errors.Is(o.err, errHostGone) || !n.hostCurrent(o.host) {
 			if strict {
-				return errors.New("host inventory target set differs from configured hosts")
+				return panes.ErrHostSetChanged
 			}
 			continue // the host left the registry meanwhile: its answer is not written back (#20028)
 		}
@@ -183,11 +188,7 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			continue // the check only looks: the rows, and what they say of a session cut off, stay as they are
 		}
 		if o.err != nil && errors.Is(o.err, host.ErrNotRunning) {
-			if kept := keptDown[o.kind]; len(kept) > 0 {
-				o.err, o.agents = nil, kept // the process is still in the pane; the socket is not
-			} else {
-				o.err, o.agents = nil, nil // an answer: nothing runs there
-			}
+			o.err, o.agents = nil, keptDown[o.kind]
 		}
 		if o.err != nil {
 			if firstErr == nil {
@@ -199,42 +200,36 @@ func (n *Node) refreshHostInventoryWithFailures(ctx context.Context, strict bool
 			continue
 		}
 		answered, snapped = true, snapped || o.full
-		heard[o.kind] = true // its entry is this snapshot now, or a newer one
+		heard[o.kind] = true
 		answers = append(answers, panes.NewHostAnswer(o.kind, o.seq, o.agents, panebind.PaneRows(o.agents), o.agyRaw))
 	}
 	if !answered {
 		return firstErr
 	}
-	// Merged even when every snapshot here was superseded: the refresh that superseded it may not have written agents
-	// yet, and this one's caller reads them next (sessions.list, the list engine.use sends). Before, it returned and its
-	// caller got the agents from before both, which right after an engine switch is none (#17826). The merge is of
-	// hosts' rows as they are now, so of the newer snapshots, never of this refresh's older ones.
+	// Merge even when superseded so callers see newer snapshots (#17826).
 	gen, union, err := n.panes.AcceptAnswers(epoch, answers, strict)
 	if errors.Is(err, panes.ErrSuperseded) {
-		return errSuperseded
+		return panes.ErrInventorySuperseded
 	} else if err != nil {
 		return err
 	}
-
 	committed, epochChanged := n.setAgentsAtGen(union, epoch, gen, heard)
 	if epochChanged {
 		return panes.ErrEngineChanged
 	}
 	if !committed {
 		if strict {
-			return errors.New("host inventory merge superseded")
+			return panes.ErrMergeSuperseded
 		}
 		return nil
 	}
 	if proof != nil {
-		// Capture this merge. Sampling after refresh could pick up a newer,
-		// display-only fallback while the native checks are still in flight.
 		*proof = func() bool {
 			v := n.panes.View()
 			return v.Epoch() == epoch && v.MergeGen() == gen && v.CommittedGen() == gen && n.hosts.SameInventory(targets, seqs, v.SnapSeq)
 		}
 	}
-	n.backfillResume(union) // herdrresume.go
+	n.backfillResume(union)
 	if snapped {
 		n.panesChanged()
 	}
@@ -707,78 +702,180 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 	n.resolve(m, contested) // the owner of every session live in two hosts (ownership.go)
 	// Codex panes: the thread named in the title (what the pane shows now: a /resume in Codex changes it), else what
 	// herdr's Codex integration or our own start said. An unidentified Codex in a herdr tab has its own waiting row.
-	var unnamed, manual []host.Agent
-	named := map[*panes.Wait]codexPaneMatch{}
 	if n.codices != nil {
 		n.codices.paneReads.retain(codex)
 	}
 	paneDeadline := time.Now().Add(n.codexHomeListBudget())
-	for _, a := range codex {
-		w := n.codexWaitOf(a.PaneID)
-		bound := n.panes.View().Session(a.PaneID)
-		reported := a.SessionID()
-		if w == nil && reported == "" && isCodexWaitID(bound) {
-			m[bound] = a
-			continue
-		}
-		look, ok := n.codexPaneIdentity(a, bound, w != nil, m, paneDeadline)
-		if w != nil {
-			if ok {
-				named[w] = look
+	pidOf := func(a host.Agent) (int, string, time.Time) {
+		return codexhome.ResolvePanePID(a, procStartMarkOf, func(pane string) (int, string) {
+			if n.codices == nil {
+				return 0, ""
 			}
-			m[w.ID()] = a
-			continue
-		}
-		if !ok {
-			continue // an unreadable or ambiguous owner cannot drive this pane
-		}
-		id := look.id
-		if _, taken := m[id]; id == "" || taken {
-			kind := host.ParsePane(a.PaneID).Kind
-			if kind == host.Herdr || kind == host.HerdrCore {
-				if a.PaneID != "" && reported == "" && bound == "" && a.AgentStatus != proto.StatusOffline {
-					manual = append(manual, a)
+			n.codices.mu.Lock()
+			defer n.codices.mu.Unlock()
+			return n.codices.byPanePID[pane], n.codices.byPanePIDStart[pane]
+		})
+	}
+	baseM := m
+	var (
+		after            []func()
+		releasedBindings [][2]string
+		committedView    panes.View
+		guessedCodex     map[string]string
+		unknownCodex     map[string]string
+		outcome          = panes.ScanStale
+	)
+	for outcome == panes.ScanStale {
+		view := n.panes.View()
+		n.mu.Lock()
+		hookBefore := maps.Clone(n.codexHookPanes)
+		n.mu.Unlock()
+		paneUpdate, restartedCodex, leftCodex := n.codexPanes.PlanObserve(codex, maps.Collect(view.All()), view.Starting, pidOf, heard, time.Now())
+		prevByPane := codexhome.PrevCodexAgentsByPane(view.Agents(), isCodexWaitID)
+		curM := maps.Clone(baseM)
+		var (
+			unnamed, manual []host.Agent
+			named           = map[*panes.Wait]codexPaneMatch{}
+			codexReleases   [][2]string
+			dropManualWaits []*panes.Wait
+			restoreWaits    []*panes.Wait
+		)
+		unknownCodex = nil
+		for _, a := range codex {
+			w, needRestore := n.codexWaitPlanned(view, a.PaneID)
+			bound, reported := view.Session(a.PaneID), a.SessionID()
+			replacedID, isRestarted := restartedCodex[a.PaneID]
+			isRestarted = isRestarted && !view.Starting(a.PaneID)
+			if isRestarted {
+				if excludedPublic := firstNonEmpty(prevByPane[a.PaneID], bound, replacedID); excludedPublic != "" && !isCodexWaitID(excludedPublic) {
+					restartedCodex[a.PaneID] = excludedPublic
+					paneUpdate.SetExcluded(a.PaneID, excludedPublic)
 				}
-			} else {
-				unnamed = append(unnamed, a)
+				if w != nil && w.Manual() {
+					dropManualWaits = append(dropManualWaits, w)
+					w, needRestore, bound = nil, false, ""
+				}
+				if bound != "" && !isCodexWaitID(bound) {
+					codexReleases = append(codexReleases, [2]string{a.PaneID, bound})
+					bound = ""
+				}
 			}
-			continue
+			if w != nil && needRestore {
+				restoreWaits = append(restoreWaits, w)
+			}
+			if w == nil && reported == "" && isCodexWaitID(bound) {
+				curM[bound] = a
+				continue
+			}
+			excludedID := n.codexPanes.ExcludedIDFrom(paneUpdate, a.PaneID)
+			aForID, reported, ignoreHook := codexhome.IsolateRestartedAgent(a, reported, excludedID, hookBefore[a.PaneID], isRestarted)
+			look, ok := n.codexPaneIdentityWith(aForID, bound, w != nil, curM, paneDeadline, ignoreHook)
+			if ok && excludedID != "" {
+				look.id, look.named, look.titled = codexhome.FilterExcludedIdentity(excludedID, look.id, look.named, look.titled)
+			}
+			if w != nil {
+				if ok {
+					named[w] = look
+				}
+				curM[w.ID()] = a
+				continue
+			}
+			if !ok {
+				if preserved := codexhome.PreservedUnknownSession(bound, prevByPane[a.PaneID], isRestarted, isCodexWaitID); preserved != "" {
+					if unknownCodex == nil {
+						unknownCodex = map[string]string{}
+					}
+					unknownCodex[a.PaneID] = preserved
+				}
+				continue
+			}
+			id := look.id
+			if _, taken := curM[id]; id == "" || taken {
+				kind := host.ParsePane(a.PaneID).Kind
+				if kind == host.Herdr || kind == host.HerdrCore {
+					if a.PaneID != "" && reported == "" && bound == "" && a.AgentStatus != proto.StatusOffline {
+						manual = append(manual, a)
+					}
+				} else {
+					unnamed = append(unnamed, a)
+				}
+				continue
+			}
+			curM[id] = a
 		}
-		m[id] = a
-	}
-	// botmux's Codex and compatible variants sessions, by the thread their rollout names (botmuxThreads), before any guess could take
-	// that rollout for another pane, or botmux itself does (Cursor). A parked one gives way to a pane that runs the same thread.
-	for _, a := range botmux {
-		id := botmuxThreads[a.PaneID]
-		if id == "" || (a.AgentStatus == proto.StatusOffline && liveTaken(m, id)) {
-			continue
+		for _, a := range botmux {
+			id := botmuxThreads[a.PaneID]
+			if id == "" || (a.AgentStatus == proto.StatusOffline && liveTaken(curM, id)) {
+				continue
+			}
+			curM[id] = a
 		}
-		m[id] = a
-	}
-	for _, a := range unnamed {
-		if n.panes.View().Starting(a.PaneID) {
-			continue // a start of ours: its thread is not on disk yet, and an older one in the directory is not it
+		postByCwd := codexhome.PostStartupCwdCounts(unnamed, view.Starting, func(pane string) time.Time {
+			return n.codexPanes.AppearedAtFrom(paneUpdate, pane)
+		})
+		guessedCodex = nil
+		for _, a := range unnamed {
+			if view.Starting(a.PaneID) {
+				continue
+			}
+			if !n.codexPanes.AppearedAtFrom(paneUpdate, a.PaneID).IsZero() && postByCwd[firstNonEmpty(a.ForegroundCwd, a.Cwd)] > 1 {
+				continue // multiple post-startup candidate panes in one directory: refuse to guess
+			}
+			if id := n.codexSessionWith(paneUpdate, a, curM); id != "" {
+				curM[id] = a
+				if guessedCodex == nil {
+					guessedCodex = map[string]string{}
+				}
+				guessedCodex[a.PaneID] = id
+			}
 		}
-		if id := n.codexSession(a, m); id != "" {
-			m[id] = a
+		grants := n.sweepingGrants(n.resolveCodexRows(curM))
+		releasedBindings = releasedBindings[:0]
+		n.mu.Lock()
+		plan, moves, then := n.judgeScanWithRestartedLocked(view, epoch, gen, curM, onList, manual, heard, restartedCodex)
+		for _, w := range restoreWaits {
+			plan = plan.WithRestoreWait(w)
 		}
-	}
-	grants := n.sweepingGrants(n.resolveCodexRows(m))
-	var after []func()
-	n.mu.Lock()
-	outcome := panes.ScanStale
-	for outcome == panes.ScanStale { // a hook, a start or a promotion came meanwhile: judge again
-		plan, launches, then := n.judgeScanLocked(n.panes.View(), epoch, gen, m, onList, manual, heard)
+		for _, w := range dropManualWaits {
+			plan = plan.WithDropManualWait(w)
+		}
+		for _, r := range codexReleases {
+			plan = plan.WithReleaseIdle(r[0], r[1])
+		}
+		for pane := range unknownCodex {
+			plan = plan.WithPreserveManual(pane)
+		}
+		for id, prev := range view.Agents() {
+			if codexhome.IsCodexAgent(prev.Agent) && prev.PaneID != "" && curM[id].PaneID != prev.PaneID && unknownCodex[prev.PaneID] == "" {
+				plan = plan.WithReleaseIdle(prev.PaneID, id)
+			}
+		}
+		plan = plan.WithOnRelease(func(pane, session string) {
+			releasedBindings = append(releasedBindings, [2]string{pane, session})
+		}).WithOnCommit(func(cv panes.View) {
+			committedView = cv
+			n.codexPanes.Commit(paneUpdate, guessedCodex, unknownCodex)
+		})
 		for w, look := range named {
 			plan = plan.WithHeard(w, look.named, look.titled)
 		}
 		if outcome = n.panes.CommitScan(grants, plan); outcome == panes.ScanCommitted {
-			n.launches, after = launches, then
-			n.followScanLocked(agents)
+			codexhome.PruneStaleHooks(n.codexHookPanes, hookBefore, leftCodex, restartedCodex)
+			if len(restoreWaits) > 0 {
+				n.lookForWaitsLocked()
+			}
+			after = then
+			n.followScanLocked(agents, moves)
 		}
+		n.mu.Unlock()
 	}
-	n.mu.Unlock()
-	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (stateFile.persist).
+	if outcome == panes.ScanCommitted {
+		for _, r := range releasedBindings {
+			n.state.LeaveSwitchPane(r[1], r[0])
+		}
+		n.observeCodexExitsWith(committedView, guessedCodex, unknownCodex)
+	}
+	// Session state moved to a pane's real id is written once mu is released: a write tells the hub (record.Store.Connect).
 	for _, do := range after {
 		do()
 	}
@@ -787,15 +884,20 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 
 // judgeScanLocked holds what a scan found against v, who runs where: found has a row for each session, onList marks the
 // parked ones on Claude's agents list, manual are the Codex of the user's that no session is known for, and heard is as
-// setAgentsAt has it. It returns the plan to commit and, for once it is, how the panes' agents were started and what to do
+// setAgentsAt has it. It returns the plan to commit and, for once it is, whose launch records move and what to do
 // after n.mu is released.
-func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool) (plan panes.ScanPlan, launches map[string]claudeLaunch, after []func()) {
+func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool) (plan panes.ScanPlan, moves []launchMove, after []func()) {
+	return n.judgeScanWithRestartedLocked(v, epoch, gen, found, onList, manual, heard, nil)
+}
+
+func (n *Node) judgeScanWithRestartedLocked(v panes.View, epoch, gen uint64, found map[string]host.Agent, onList map[string]bool, manual []host.Agent, heard map[string]bool, restartedCodex map[string]string) (plan panes.ScanPlan, moves []launchMove, after []func()) {
 	m := maps.Clone(found)
 	for id, a := range found {
 		if isCodexWaitID(id) && v.Session(a.PaneID) != id {
 			// The look for threads won a concurrent refresh. Follow the current binding, including a pane that left.
 			delete(m, id)
-			if bound := v.Session(a.PaneID); bound != "" && !isCodexWaitID(bound) && !liveTaken(m, bound) {
+			_, isRestarted := restartedCodex[a.PaneID]
+			if bound := v.Session(a.PaneID); bound != "" && !isRestarted && !isCodexWaitID(bound) && !liveTaken(m, bound) {
 				m[bound] = a
 			}
 		}
@@ -805,24 +907,25 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 		if waits[a.PaneID] != nil {
 			continue // its host listed the pane twice
 		}
-		if v.Starting(a.PaneID) || n.state.isLoading() {
+		if v.Starting(a.PaneID) || n.state.IsLoading() {
 			continue // the app's start, or the manager's stored binding, has the identity for this pane
 		}
-		if bound := v.Session(a.PaneID); bound != "" {
+		_, isRestarted := restartedCodex[a.PaneID]
+		if bound := v.Session(a.PaneID); bound != "" && !isRestarted {
 			if !liveTaken(m, bound) {
 				m[bound] = a // another refresh already created its row or attached its thread
 			}
 			continue
 		}
 		// Its own row until its thread is known. Only Persona starts have a recorded launcher.
-		w := panes.NewWait(codexWaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, "")
+		w := panes.NewWait(codexWaitID(), a.PaneID, firstNonEmpty(a.ForegroundCwd, a.Cwd), time.Now().UTC(), true, restartedCodex[a.PaneID])
 		m[w.ID()] = a
 		waits[w.Pane()] = w
 		after = append(after, func() { // for a restart, unless its thread was identified or its pane went by now
 			n.mu.Lock()
 			n.lookForWaitsLocked()
 			n.mu.Unlock()
-			n.state.recordManualWait(w, time.Now, n.observePlacement)
+			n.state.RecordManualWait(w, time.Now, n.observePlacement)
 		})
 	}
 	// A pane that now runs another session than it did: rare, and the first thing to look at when a session drops off
@@ -844,14 +947,6 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 	for _, w := range waits {
 		plan = plan.WithManualWait(w)
 	}
-	launches = n.launches
-	copied := false
-	relaunch := func(pane string, l claudeLaunch) {
-		if !copied {
-			launches, copied = maps.Clone(launches), true
-		}
-		launches[pane] = l
-	}
 	for id, a := range m {
 		if a.PaneID == "" {
 			continue
@@ -866,8 +961,8 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			// The pane is the session's now: herdr's restore and a later send find the real id (herdrresume.go stays
 			// out of a fallback id it cannot resume).
 			prevBound := v.Session(a.PaneID)
-			source, sourceExists := n.state.get(old)
-			matchedAtScan := sourceExists && source.Pane == a.PaneID
+			source, sourceExists := n.state.Get(old)
+			matchedAtScan := sourceExists && source.Pane() == a.PaneID
 			// The placeholder may already have been claimed by the session an earlier committed scan found, whose
 			// deferred write has not run yet. A second session on the same pane must not take that start record.
 			claimed, claimedByOther := v.Alias(old)
@@ -877,58 +972,52 @@ func (n *Node) judgeScanLocked(v panes.View, epoch, gen uint64, found map[string
 			// still leaves id the pane, and the session bound there before without it.
 			after = append(after, func() {
 				if (!claimedByOther || claimed == id) &&
-					n.state.transferPaneStart(id, a.PaneID, old, matchedAtScan, time.Now, n.observePlacement, prevBound) {
+					n.state.TransferPaneStart(id, a.PaneID, old, matchedAtScan, time.Now, n.observePlacement, prevBound) {
 					return
 				}
-				if _, started := n.state.get(old); started || cursorUpgrade {
-					n.state.recordPaneMove(id, a.PaneID, time.Now, n.observePlacement, prevBound)
+				if _, started := n.state.Get(old); started || cursorUpgrade {
+					n.state.RecordPaneMove(id, a.PaneID, time.Now, n.observePlacement, prevBound)
 				}
 			})
-			if l, ok := launches[a.PaneID]; ok && l.ID == old {
-				l.ID = id
-				if a.Agent == cursorAgent {
-					l.Server = ""
-					movedLaunch, launchPane, launchPrevID, launchID := l, a.PaneID, old, id
-					after = append(after, func() {
-						n.reportCursorResumeMove(launchPane, launchPrevID, launchID, movedLaunch)
-					})
+			if l, ok := n.launches.Of(a.PaneID); ok && l.ID == old {
+				move := launchMove{a.PaneID, old, id, a.Agent == cursorAgent}
+				moves = append(moves, move)
+				if move.again {
+					after = append(after, func() { n.reportCursorResumeMove(move, l) })
 				}
-				relaunch(a.PaneID, l)
 			}
 		} else if cursorRebind {
 			// Keep n.panes and persisted pane binding pointing at the pane's current Cursor conversation (first link
 			// or /new / /resume). Never carry over task/model/history metadata from a different prior conversation.
 			prevBound := v.Session(a.PaneID)
 			plan = plan.WithRelabel(a.PaneID, id)
-			if l, ok := launches[a.PaneID]; ok && l.Agent == cursorAgent && l.ID != id {
-				prevLaunchID := l.ID
-				l.ID = id
-				l.Server = ""
-				relaunch(a.PaneID, l)
-				movedLaunch := l
-				after = append(after, func() {
-					n.reportCursorResumeMove(a.PaneID, prevLaunchID, id, movedLaunch)
-				})
+			if l, ok := n.launches.Of(a.PaneID); ok && l.Agent == cursorAgent && l.ID != id {
+				move := launchMove{a.PaneID, l.ID, id, true}
+				moves = append(moves, move)
+				after = append(after, func() { n.reportCursorResumeMove(move, l) })
 			}
 			// After a node restart the pane may be linked on its first listing, so it never passes through the
 			// placeholder branch above: a start record still under the pane's own placeholder (cursor-<pane>) is the
 			// same pane's, and moves to the conversation so a Persona start stays Persona's.
 			if prevBound != "" && prevBound == otherSession(a) {
-				_, linked := n.state.get(id)
-				if st, ok := n.state.get(prevBound); ok && !linked && st.Pane == a.PaneID {
+				_, linked := n.state.Get(id)
+				if st, ok := n.state.Get(prevBound); ok && !linked && st.Pane() == a.PaneID {
 					plan = plan.WithAlias(prevBound, panes.NewAlias(id, a.PaneID))
-					after = append(after, func() { n.state.transferPaneStart(id, a.PaneID, prevBound, true, time.Now, n.observePlacement) })
+					after = append(after, func() { n.state.TransferPaneStart(id, a.PaneID, prevBound, true, time.Now, n.observePlacement) })
 					continue
 				}
 			}
-			after = append(after, func() { n.state.recordPaneMove(id, a.PaneID, time.Now, n.observePlacement, was[a.PaneID], prevBound) })
+			after = append(after, func() { n.state.RecordPaneMove(id, a.PaneID, time.Now, n.observePlacement, was[a.PaneID], prevBound) })
 		}
 	}
-	return plan, launches, after
+	return plan, moves, after
 }
 
-// followScanLocked is what goes with a committed scan of agents.
-func (n *Node) followScanLocked(agents []host.Agent) {
+// followScanLocked is what goes with a committed scan of agents: the launch records move with their panes' sessions.
+func (n *Node) followScanLocked(agents []host.Agent, moves []launchMove) {
+	for _, m := range moves {
+		n.launches.Move(m.pane, m.from, m.to, m.again)
+	}
 	// herdr's omp integration reports the session file: what resuming a stopped one needs (ompresume.go).
 	if n.ompFiles == nil {
 		n.ompFiles = map[string]string{}
@@ -968,7 +1057,7 @@ func (n *Node) agyScan(v panes.View, m map[string]host.Agent, heard map[string]b
 		}
 	}
 	for pane := range v.AgyClearedPanes() {
-		restarting[pane] = n.restarting(otherSession(host.Agent{Agent: agyAgent, PaneID: pane}))
+		restarting[pane] = n.switching().UnderWay(otherSession(host.Agent{Agent: agyAgent, PaneID: pane}))
 	}
 	return panes.NewAgyScan(rows, own, heard, restarting, time.Now())
 }

@@ -18,6 +18,7 @@ private final class FakeSystem {
     /// Waits for a retry due while the app stays open: none by default (the test moves the clock and comes back).
     var sleep: @MainActor (Duration) async -> Bool = { _ in false }
     var waits: [Duration] = []
+    private(set) var registeredCallbacks: [(groups: Set<String>, recovered: Bool)] = []
     /// The prompt on screen, waiting for an answer.
     private(set) var prompt: CheckedContinuation<Bool, Never>?
 
@@ -35,7 +36,10 @@ private final class FakeSystem {
             grants: { _, _, _ in self.grants },
             relayURL: { self.relayURL },
             now: { self.now },
-            sleep: { await self.sleep($0) })
+            sleep: { await self.sleep($0) },
+            didRegisterGroups: { groups, recovered in
+                self.registeredCallbacks.append((groups, recovered))
+            })
     }
 
     /// The prompt's tap reaches the system's switch first; the request's answer comes after.
@@ -580,6 +584,21 @@ struct PushRegistrarTests {
         #expect(fake.registrations == 2)
         await r.foreground()?.value
         #expect(fake.registrations == 2)
+    }
+
+    @Test func notifiesDependentsOnInitialAndRecoveredPushRegistration() async throws {
+        let fake = FakeSystem(), hub = Hub()
+        let (r, _) = await registered(fake, hub)
+        #expect(fake.registeredCallbacks.count == 1)
+        #expect(fake.registeredCallbacks[0].groups == [""])
+        #expect(fake.registeredCallbacks[0].recovered == false)
+
+        // 409 retirement triggers a single-group recovery callback with recovered == true.
+        hub.retired = true
+        _ = try await hub.api(r).setNotifyPrefs(device: "d", NotifyPrefs())
+        #expect(fake.registeredCallbacks.count == 2)
+        #expect(fake.registeredCallbacks[1].groups == [""])
+        #expect(fake.registeredCallbacks[1].recovered == true)
     }
 
     @Test func theSystemsSwitch() {

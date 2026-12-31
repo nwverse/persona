@@ -177,8 +177,10 @@ type Dependency struct {
 	Version string `json:"version,omitempty"`
 }
 
-// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"]
-// and depend on it.
+// Exports: extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+// Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+// or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+// is listed in depends, those same cases block the contributor with needs_setup as before.
 type Exports struct {
 	ExtensionPoints []ExportedPoint `json:"extension_points"`
 }
@@ -187,8 +189,11 @@ type ExportedPoint struct {
 	ID          string `json:"id"`
 	Version     int    `json:"version"`
 	Description string `json:"description,omitempty"`
+	// When true, a contribution may name its own HTTP endpoint with invoke_path and the point owner can POST to it
+	// through /api/v1/extensions/<contributor>/<invoke_path>. Default false; other points are unchanged.
+	InvokeHTTP bool `json:"invoke_http,omitempty"`
 	// Each contribution's JSON Schema, in the configuration's subset (docs "Configuration: the form subset"); id is
-	// always there and required.
+	// always there and required. When invoke_http is true, require invoke_path as well.
 	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
@@ -1674,7 +1679,7 @@ type UIItem struct {
 	FallbackUI string `json:"fallback_ui,omitempty"`
 	// launcher_section only.
 	Hosts []string `json:"hosts,omitempty"`
-	// nav_page only.
+	// A nav_page, or a side_panel opened from a conversation (conversation).
 	Icon string `json:"icon,omitempty"`
 	// nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
 	// owner chose Colored sidebar icons (#10822); without it the icon stays the sidebar's neutral ink.
@@ -1694,6 +1699,9 @@ type UIItem struct {
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
 	// Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
 	Upload *UIUpload `json:"upload,omitempty"`
+	// Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which conversation
+	// is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for Agent sessions.
+	Conversation bool `json:"conversation,omitempty"`
 }
 
 // UIUpload: the files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a
@@ -1814,13 +1822,15 @@ type ChannelCapabilities struct {
 	ImagesIn bool `json:"images_in,omitempty"`
 	// It can send pictures: the hub puts an answer's pictures in channel.send's images instead of leaving them as
 	// Markdown in the text.
-	ImagesOut bool   `json:"images_out,omitempty"`
-	FilesIn   bool   `json:"files_in,omitempty"`
-	VoiceIn   bool   `json:"voice_in,omitempty"`
-	Format    string `json:"format,omitempty"`
-	MaxText   int    `json:"max_text,omitempty"`
-	Asks      string `json:"asks,omitempty"`
-	Push      bool   `json:"push,omitempty"`
+	ImagesOut bool `json:"images_out,omitempty"`
+	FilesIn   bool `json:"files_in,omitempty"`
+	// It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text.
+	FilesOut bool   `json:"files_out,omitempty"`
+	VoiceIn  bool   `json:"voice_in,omitempty"`
+	Format   string `json:"format,omitempty"`
+	MaxText  int    `json:"max_text,omitempty"`
+	Asks     string `json:"asks,omitempty"`
+	Push     bool   `json:"push,omitempty"`
 	// It only replies to incoming messages or triggers and cannot send unsolicited proactive messages without reply_to;
 	// testing checks connectivity instead of calling channel.send.
 	ReplyOnly bool `json:"reply_only,omitempty"`
@@ -2482,6 +2492,51 @@ type UIParams struct {
 	Item                      *UIInboxItem            `json:"item,omitempty"`
 	// ui.action only, for an action with upload: the files the user picked, in the order picked.
 	Files []UIFile `json:"files,omitempty"`
+	// Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+	// kind.
+	Conversation *UIConversation `json:"conversation,omitempty"`
+}
+
+// UIConversationKind: assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+// A value this side does not know keeps its raw string and is not Valid.
+type UIConversationKind string
+
+const (
+	UIConversationKindAssistant UIConversationKind = "assistant"
+	UIConversationKindAgent     UIConversationKind = "agent"
+)
+
+// UIConversationKinds are the values of UIConversationKind, in order.
+var UIConversationKinds = []UIConversationKind{UIConversationKindAssistant, UIConversationKindAgent}
+
+// Valid reports whether v is one of UIConversationKinds.
+func (v UIConversationKind) Valid() bool {
+	switch v {
+	case UIConversationKindAssistant, UIConversationKindAgent:
+		return true
+	}
+	return false
+}
+
+// UIConversationID: A conversation's id (assistant.conversations), or an Agent session's.
+type UIConversationID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationID) String() string { return string(v) }
+
+// UIConversationMachineID: the computer an Agent session is on.
+type UIConversationMachineID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationMachineID) String() string { return string(v) }
+
+// UIConversation: the conversation a side panel is shown beside (docs "Opened from a conversation"): only what names
+// it, never its title or messages.
+type UIConversation struct {
+	Kind UIConversationKind `json:"kind"`
+	ID   UIConversationID   `json:"id"`
+	// agent only.
+	MachineID UIConversationMachineID `json:"machine_id,omitempty"`
 }
 
 // UIFile: A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called
@@ -4828,8 +4883,9 @@ type Action struct {
 	// client.
 	Reply string `json:"reply,omitempty"`
 	// Assistant only, except that a full extension page may open persona://session/<machine>/<session>,
-	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>: an https URL
-	// or a validated persona session, task, terminal, ext-terminal, kb or file target, opened inside the app.
+	// persona://task/<id>, persona://terminal/<machine_id>, or persona://ext-terminal/<ext_id>/<target_id>, and a side
+	// panel drawn beside a conversation also persona://file/<machine>/<path>: an https URL or a validated persona
+	// session, task, terminal, ext-terminal, kb or file target, opened inside the app.
 	Open string `json:"open,omitempty"`
 	// Assistant only: return one page within the card.
 	Pop bool `json:"pop,omitempty"`
@@ -8900,6 +8956,9 @@ type ChannelSendParams struct {
 	// Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3 MB
 	// each. text may then be empty. They belong to this ref: sent once with it, like the text.
 	Images []ChannelBlob `json:"images,omitempty"`
+	// Files to send after text and images, in order, to a channel with capabilities.files_out only: at most 4 files per
+	// answer and at most 16 MiB each. text may then be empty. They belong to this ref: sent once with it, like the text.
+	Files []ChannelBlob `json:"files,omitempty"`
 	// The buttons under a question (kind ask), to a channel with capabilities.asks buttons only. text asks the question
 	// in full, so it still reads without them.
 	Ask *ChannelAsk `json:"ask,omitempty"`
@@ -10652,19 +10711,82 @@ type SupervisorProjectionProgress struct {
 	At       time.Time `json:"at"`
 }
 
+// SpaceSupervisorProjectionExecution: whether a Space supervisor has active work.
+// It has three values: SpaceSupervisorProjectionExecutionDefault (absent from the JSON),
+// SpaceSupervisorProjectionExecutionTrue and SpaceSupervisorProjectionExecutionFalse.
+type SpaceSupervisorProjectionExecution uint8
+
+const (
+	// SpaceSupervisorProjectionExecutionDefault: absent.
+	SpaceSupervisorProjectionExecutionDefault SpaceSupervisorProjectionExecution = iota
+	// SpaceSupervisorProjectionExecutionTrue: true.
+	SpaceSupervisorProjectionExecutionTrue
+	// SpaceSupervisorProjectionExecutionFalse: false.
+	SpaceSupervisorProjectionExecutionFalse
+)
+
+// IsZero reports SpaceSupervisorProjectionExecutionDefault, which omitzero leaves out of the JSON.
+func (v SpaceSupervisorProjectionExecution) IsZero() bool {
+	return v == SpaceSupervisorProjectionExecutionDefault
+}
+
+// Or is the boolean v says, or absent when v is the default.
+func (v SpaceSupervisorProjectionExecution) Or(absent bool) bool {
+	switch v {
+	case SpaceSupervisorProjectionExecutionTrue:
+		return true
+	case SpaceSupervisorProjectionExecutionFalse:
+		return false
+	}
+	return absent
+}
+
+// MarshalJSON writes true or false; SpaceSupervisorProjectionExecutionDefault is null (a field tagged omitzero leaves
+// it out instead).
+func (v SpaceSupervisorProjectionExecution) MarshalJSON() ([]byte, error) {
+	switch v {
+	case SpaceSupervisorProjectionExecutionDefault:
+		return []byte("null"), nil
+	case SpaceSupervisorProjectionExecutionTrue:
+		return []byte("true"), nil
+	case SpaceSupervisorProjectionExecutionFalse:
+		return []byte("false"), nil
+	}
+	return nil, errors.New("SpaceSupervisorProjectionExecution: not one of its three values")
+}
+
+// UnmarshalJSON reads true or false, and null as absent; anything else fails.
+func (v *SpaceSupervisorProjectionExecution) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		*v = SpaceSupervisorProjectionExecutionDefault
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(data, &b); err != nil {
+		return err
+	}
+	*v = SpaceSupervisorProjectionExecutionFalse
+	if b {
+		*v = SpaceSupervisorProjectionExecutionTrue
+	}
+	return nil
+}
+
 // SpaceSupervisorProjection: optional directions/tree space_supervisors row. Privacy hides name, task details and
-// progress; opaque identity and aggregate state remain. Missing array means no space supervisor projection on older
-// hubs.
+// progress. Opaque identity and aggregate state remain. Running retains the legacy working signal, including
+// background waits. Optional executing reports active work. Clients fall back to running when executing is absent.
+// Missing array means no space supervisor projection on older hubs.
 type SpaceSupervisorProjection struct {
-	ID        SupervisorProjectionID        `json:"id"`
-	Name      string                        `json:"name"`
-	Scope     SupervisorProjectionScope     `json:"scope"`
-	SpaceSlug string                        `json:"space_slug"`
-	Private   bool                          `json:"private,omitempty"`
-	Counts    SupervisorProjectionCounts    `json:"counts"`
-	Running   bool                          `json:"running"`
-	Tasks     []SupervisorProjectionTask    `json:"tasks"`
-	Progress  *SupervisorProjectionProgress `json:"progress,omitempty"`
+	ID        SupervisorProjectionID             `json:"id"`
+	Name      string                             `json:"name"`
+	Scope     SupervisorProjectionScope          `json:"scope"`
+	SpaceSlug string                             `json:"space_slug"`
+	Private   bool                               `json:"private,omitempty"`
+	Counts    SupervisorProjectionCounts         `json:"counts"`
+	Running   bool                               `json:"running"`
+	Executing SpaceSupervisorProjectionExecution `json:"executing,omitzero"`
+	Tasks     []SupervisorProjectionTask         `json:"tasks"`
+	Progress  *SupervisorProjectionProgress      `json:"progress,omitempty"`
 }
 
 type ScopedSupervisorProjection struct {
@@ -11466,11 +11588,11 @@ type AssistantEntryScopeFilter struct {
 }
 
 type AssistantEntryDecision struct {
-	Options    []string        `json:"options"`
-	Selected   []string        `json:"selected"`
-	Rejected   []string        `json:"rejected"`
-	Reason     string          `json:"reason"`
-	Reversible json.RawMessage `json:"reversible"`
+	Options    []string                   `json:"options"`
+	Selected   []string                   `json:"selected"`
+	Rejected   []string                   `json:"rejected"`
+	Reason     string                     `json:"reason"`
+	Reversible AssistantEntryNullableBool `json:"reversible"`
 }
 
 // AssistantMemoryEntryID: an extension-local memory.entries id, without the hub's memory-extension: prefix.
@@ -11529,18 +11651,18 @@ type AssistantMemoryDeliveriesResult struct {
 }
 
 type AssistantLedgerEntry struct {
-	ID         string               `json:"id"`
-	Type       string               `json:"type"`
-	Text       string               `json:"text"`
-	Quote      string               `json:"quote"`
-	Source     AssistantEntrySource `json:"source"`
-	RelayedVia []string             `json:"relayed_via"`
-	Scope      AssistantEntryScope  `json:"scope"`
-	At         time.Time            `json:"at"`
-	ExpiresAt  json.RawMessage      `json:"expires_at"`
-	Supersedes string               `json:"supersedes"`
-	Trust      string               `json:"trust"`
-	Status     string               `json:"status"`
+	ID         string                     `json:"id"`
+	Type       string                     `json:"type"`
+	Text       string                     `json:"text"`
+	Quote      string                     `json:"quote"`
+	Source     AssistantEntrySource       `json:"source"`
+	RelayedVia []string                   `json:"relayed_via"`
+	Scope      AssistantEntryScope        `json:"scope"`
+	At         time.Time                  `json:"at"`
+	ExpiresAt  AssistantEntryNullableTime `json:"expires_at"`
+	Supersedes string                     `json:"supersedes"`
+	Trust      string                     `json:"trust"`
+	Status     string                     `json:"status"`
 	// The publisher. Reserved values are "user" (the owner, including an owner write on the extension's app screen),
 	// "agent", "import" and the legacy managed-rulebook curator id. A managed factbook self-write is stamped by the hub
 	// with the calling extension's authenticated id (the manifest id, a lowercase slug of at most 32 characters); the
@@ -17493,6 +17615,7 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                       func() any { return new(ExtensionInfo) },
 	"InitializeResult":                    func() any { return new(InitializeResult) },
 	"UIParams":                            func() any { return new(UIParams) },
+	"UIConversation":                      func() any { return new(UIConversation) },
 	"UIFile":                              func() any { return new(UIFile) },
 	"ProtectedCopy":                       func() any { return new(ProtectedCopy) },
 	"UIBundleActionResult":                func() any { return new(UIBundleActionResult) },

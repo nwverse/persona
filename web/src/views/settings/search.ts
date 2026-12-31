@@ -303,15 +303,17 @@ function buildSharedIndex(): SearchGroup[] {
     anchor: "orchestration-policy",
   },
   ...([
-    ["prompt_runtime_slim", "prompt-runtime-slim"],
-    ["prompt_context_dedup", "prompt-context-dedup"],
-    ["prompt_worker_slim", "prompt-worker-slim"],
-    ["schedule_conclusion_relay", "schedule-conclusion-relay"],
-    ["schedule_launcher_fallback", "schedule-launcher-fallback"],
-  ] as const).map(([key, anchor]): SearchGroup => ({
+    ["prompt_runtime_slim", "prompt-runtime-slim", false],
+    ["prompt_context_dedup", "prompt-context-dedup", false],
+    ["prompt_worker_slim", "prompt-worker-slim", false],
+    ["schedule_conclusion_relay", "schedule-conclusion-relay", true],
+    ["schedule_launcher_fallback", "schedule-launcher-fallback", true],
+  ] as const).map(([key, anchor, tiedToAutonomous]): SearchGroup => ({
     tab: "persona",
     group: path(t("settings-assistantsettings.advanced_automation"), t(`settings-assistantsettings.${key}`)),
-    hint: words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous")),
+    hint: tiedToAutonomous
+      ? words(t(`settings-assistantsettings.${key}_hint`), t("settings-assistantsettings.prompt_slim_with_autonomous"))
+      : t(`settings-assistantsettings.${key}_hint`),
     anchor,
   })),
   { tab: "persona", group: t("settings-agent-permissions.manual_title"), hint: words(agentApprovalModeTitle("default"), agentApprovalModeTitle("auto"), agentApprovalModeTitle("bypassPermissions")), anchor: CODING_AGENT_PERMISSION_ANCHOR },
@@ -452,7 +454,6 @@ function buildSharedIndex(): SearchGroup[] {
   // Labs: each module's settings by their names and choices (Labs.tsx; the form marks a field's row
   // configuration-<document>-<field>)
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
-  { tab: "labs", group: path(t("settings-labs.health_workspace_area"), t("settings-labs.health_main_chat_title")), hint: t("settings-labs.health_main_chat_hint"), anchor: "health-main-chat-lab" },
   { tab: "labs", group: path(t("tasks-core.title"), t("settings-labs.task_tabs_title")), hint: t("settings-labs.task_tabs_hint"), anchor: "task-detail-tabs-lab" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.verify_drawer_title")), anchor: "verify-drawer-lab" },
   { tab: "labs", group: path(t("settings-labs.area_task_reviews"), t("settings-labs.review_report_title")), anchor: "review-report-lab" },

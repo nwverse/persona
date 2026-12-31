@@ -164,7 +164,11 @@ nonisolated enum AnswerApp: Hashable, Sendable {
 nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
     var channel: String?
     var targetName: String?
+    var targetID: String?
+    var mentions: [String]?
     var subject: String?
+    /// Quoted reply context as the hub formats it (sender and text).
+    var replyPreview: String?
     /// Message body preserving newlines; empty when the send has no text (for example attachment-only mail).
     var body: String?
     var attachments: [String]?
@@ -175,10 +179,41 @@ nonisolated struct ApprovalMessagePreview: Codable, Hashable, Sendable {
     var originalRunes: Int?
 
     enum CodingKeys: String, CodingKey {
-        case channel, subject, body, attachments, truncated
+        case channel, subject, body, attachments, truncated, mentions
         case targetName = "target_name"
+        case targetID = "target_id"
+        case replyPreview = "reply_preview"
         case truncationReason = "truncation_reason"
         case originalRunes = "original_runes"
+    }
+
+    /// Recipient name, falling back to the id when the hub sent no resolved name.
+    var targetDisplay: String? {
+        let name = targetName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !name.isEmpty { return name }
+        let id = targetID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return id.isEmpty ? nil : id
+    }
+
+    var visibleMentions: [String] {
+        (mentions ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            // The hub may send labels already prefixed with "@" (for example "@all"); the card adds its own "@".
+            .map { $0.replacingOccurrences(of: "^@+", with: "", options: .regularExpression) }
+            .filter { !$0.isEmpty }
+    }
+
+    var replyDisplay: String? {
+        let reply = replyPreview?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reply.isEmpty ? nil : reply
+    }
+
+    /// Whether the preview carries canonical context rows (recipient, mentions, reply, subject, attachments, body).
+    var hasVisibleContent: Bool {
+        targetDisplay != nil || !visibleMentions.isEmpty || replyDisplay != nil
+            || subject?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            || !(attachments ?? []).allSatisfy { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            || (body?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
     }
 }
 
@@ -214,6 +249,8 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// External app that alone takes this card's answer when Persona cannot (`answer_in`, #41220).
     var answerIn: AnswerApp? = nil
     var questionSourceUnavailable: Bool?
+    /// The bot whose chat asks, as on that chat's session (`Session.bot`, #50237). Absent on other cards and from older hubs.
+    var bot: SessionBot? = nil
     var answerDelivery: String?
     /// RFC 3339 timestamp when the hub queued this interaction's answer (#19397).
     var answerQueuedAt: Date? = nil
@@ -287,7 +324,10 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     /// Live Activity, urgent call, and the watch) is off. The password card counts even without its field, so no path
     /// allows it without a password, and so do MCP forms/links, hand-off cards, interactive outbound approval cards, and
     /// cards marked `requires_review`.
-    var requiresInput: Bool { requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval || requiresFullCardReview }
+    var requiresInput: Bool {
+        requiresFieldInput || isSecretHandoff || kind == .elicitation || requiresInteractiveApproval
+            || requiresFullCardReview || outboundMessageReview?.isBlocked == true
+    }
     /// Who asks when it is not Claude Code: "codex" / "traex" (a card read off a Codex TUI, docs/integrations/codex.md「Questions and approvals」).
     var agent: String?
     /// Why the agent asks for this permission, in its words.
@@ -451,7 +491,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var screenDialog: ScreenParser.Dialog? { dialog?.parsed ?? screen.flatMap(ScreenParser.dialog) }
 
     enum CodingKeys: String, CodingKey {
-        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
+        case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager, bot
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
         case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
@@ -506,6 +546,7 @@ nonisolated extension Interaction {
             answerIn = nil
         }
         questionSourceUnavailable = try c.decodeIfPresent(Bool.self, forKey: .questionSourceUnavailable)
+        bot = c.decodeLossyIfPresent(SessionBot.self, forKey: .bot)
         answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         answerQueuedAt = Self.decodeAnswerQueuedAt(in: c)
         answerWaitReason = c.decodeLossyIfPresent(String.self, forKey: .answerWaitReason)
@@ -577,6 +618,7 @@ nonisolated extension Interaction {
             reviewKind = nil
         }
         reviewContentHash = try c.decodeIfPresent(String.self, forKey: .reviewContentHash)
+        if isWithheld { self = withheld() }
     }
 
     // Explicit rather than synthesized so created_at uses the occurrence box's exact RFC3339 text.
@@ -599,6 +641,7 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(terminalOnly, forKey: .terminalOnly)
         try c.encodeIfPresent(answerIn?.rawValue, forKey: .answerIn)
         try c.encodeIfPresent(questionSourceUnavailable, forKey: .questionSourceUnavailable)
+        try c.encodeIfPresent(bot, forKey: .bot)
         try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(answerQueuedAt, forKey: .answerQueuedAt)
         try c.encodeIfPresent(answerWaitReason, forKey: .answerWaitReason)

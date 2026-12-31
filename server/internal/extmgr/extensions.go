@@ -23,6 +23,7 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/botport"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -32,6 +33,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extmgr/botguard"
+	"github.com/nwverse/persona/server/internal/extmgr/contribsync"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/extmgr/outboundhooks"
@@ -325,7 +328,7 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
-	// memory tracks per-source memory.changed invalidations and targeted single-source refreshes (memory_sources.go).
+	// memory tracks active reads and per-source backoff (memory_sources.go).
 	memory memoryhost.Tracker
 	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
 	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
@@ -704,7 +707,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -1426,7 +1429,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 				ps.h.extensionPaused(id, name, oom, count, signal, func() bool { return ps.runtimeAt(id) == hp })
 			}
 		}
-		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil {
+		if spec.OnEvent != nil || spec.OnUp != nil || spec.OnPaused != nil || p.Manifest.Exports != nil {
 			published = make(chan struct{})
 			if onEvent := spec.OnEvent; onEvent != nil {
 				spec.OnEvent = func(event string, params json.RawMessage) {
@@ -1436,13 +1439,12 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 					}
 				}
 			}
-			if onUp := spec.OnUp; onUp != nil {
-				spec.OnUp = func() {
-					<-published
-					if ps.runtimeAt(id) == hp {
-						onUp()
-					}
+			if onUp := spec.OnUp; onUp != nil || p.Manifest.Exports != nil {
+				var replay func()
+				if p.Manifest.Exports != nil {
+					replay = func() { ps.notifyContributions(ctx, id) }
 				}
+				spec.OnUp = contribsync.Ready(published, func() bool { return ps.runtimeAt(id) == hp }, onUp, replay)
 			}
 			if onPaused := spec.OnPaused; onPaused != nil {
 				spec.OnPaused = func(health host.RestartHealth) {
@@ -1812,7 +1814,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if full := p.Record.Granted.FullHub(); len(hubEnv) != 0 {
 			s.Env = append(s.Env, hubEnv...)
-		} else if (full || len(p.Record.Granted.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		} else if (full || len(p.Record.Granted.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			start, err := ps.hubStartEnv(&hubToken, p, full)
 			if err != nil {
 				return s, err
@@ -1885,7 +1887,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		// An attached package granted the full token the old way (hub_api) gets one of every scope instead: never the
 		// hub's own, whatever runs on its sockets. One installed from remote: gets none, as before.
 		attachedFull := p.Record.AttachedPackage() && p.Record.Granted.FullHub()
-		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0) && ps.h != nil && p.SpeechProvider() == nil {
+		if g := p.Record.Granted; (attachedFull || !g.FullHub() && len(g.Hub) > 0 || p.Manifest.InvokeHTTP()) && ps.h != nil && p.SpeechProvider() == nil {
 			url, err := ps.hubURL()
 			if err != nil {
 				return extension.InitializeParams{}, err
@@ -1933,6 +1935,12 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if err := ps.storageStart(ctx, p); err != nil {
 			return extension.InitializeParams{}, storeError(ctx, err)
+		}
+		if gen := hp.botOwner.Generation(host.InvocationRun(ctx)); gen != 0 {
+			channelID, _ := ps.h.successorRule().IDFor("channel")
+			if err := botguard.Publish(ctx, ps.h.store, botSettingsKey, botport.ChannelHold(channelID, gen), p.Record, host.InvocationRun(ctx)); err != nil {
+				return extension.InitializeParams{}, storeError(ctx, err)
+			}
 		}
 		return params, nil
 	}

@@ -22,7 +22,6 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -525,7 +524,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		s.topicFollowupsTold(ctx, holds)
 		s.todoReadyTold(ctx, holds)
 		s.parentCloseoutTold(ctx, holds)
-		s.tasks.turns.RememberTold(ctx, turnReceipts(holds), turns.Batch{}) // already covered by the deduplication history
+		s.tasks.turns.RememberTold(ctx, turnReceipts(holds)) // already covered by the deduplication history
 		return false
 	}
 	delivered := func(ctx context.Context) {
@@ -534,7 +533,7 @@ func (s *Service) deliverToLeaderAgent(ctx context.Context, lead TodoAgent, list
 		s.leaderDelivered(ctx, lead, entries, batch, kept, holds)
 	}
 	// Sort a copy for rendering so the retry still pairs each fingerprint with its original signal.
-	text := prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+	text := supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 	if delivery == leaderResumeDelivery {
 		s.resumeLeaderForSupervision(lead, text, batch, kept, holds, func(ctx context.Context, err error) {
 			s.supervise.dedupMu.Lock()
@@ -661,7 +660,7 @@ func (s *Service) finishLeaderDelivery(ctx context.Context, all, sent, receipts 
 	s.todoReadyTold(ctx, receipts)
 	s.prMergeWakeTold(ctx, sent)
 	s.parentCloseoutTold(ctx, receipts)
-	s.tasks.turns.RememberTold(ctx, turnReceipts(receipts), turns.Batch{})
+	s.tasks.turns.RememberTold(ctx, turnReceipts(receipts))
 }
 
 func (s *Service) sendToLeaderNow(ctx context.Context, lead TodoAgent, text string, kept []superviseSignal) error {
@@ -757,7 +756,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				if len(sent) == 0 {
 					return false, false, nil
 				}
-				text = prompts.RenderWorkerSupervise(sortEntries(slices.Clone(entries)))
+				text = supervisequeue.RenderWorkerSupervise(sortEntries(slices.Clone(entries)), eventSupervisionBytes)
 			}
 			err := s.sendToLeaderNow(ctx, lead, text, sent)
 			return !relaySuppressed(err), err != nil && supervisequeue.LeaderMayHaveTaken(err), err
@@ -773,7 +772,7 @@ func (s *Service) escalateLeaderMessage(lead TodoAgent, all, sent, receipts []su
 				s.ackSupervisePending(all)
 				s.parkedDueTold(ctx, sent)
 				s.parkedDueDelivered(ctx, sent)
-				s.tasks.turns.RememberTold(ctx, turnReceipts(receipts), turns.Batch{})
+				s.tasks.turns.RememberTold(ctx, turnReceipts(receipts))
 			}
 		})
 }

@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"runtime"
 
-	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -45,49 +44,30 @@ func (n *Node) liveRepliesPlugin(hooks string) string {
 	if hooks == "" {
 		return ""
 	}
-	return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.live.off.Load(), false, os.Stat)
+	return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.liveBook.Off(), false, os.Stat)
 }
 
 // setLiveReplies is node.configure claude_live_replies. The Claude sessions Persona started in herdr get their resume
 // command again with the live replies plugin added or dropped, so a restore follows the setting as a start does.
 func (n *Node) setLiveReplies(on bool) {
-	if n.live.off.Swap(!on) == !on {
+	if n.liveBook.SetOff(!on) == !on {
 		return
 	}
-	if n.hosts == nil {
+	h, ok := n.classicHerdr()
+	if !ok {
 		return
 	}
-	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
-	if !ok || h.Client() == nil {
+	changed := n.launches.Redisplay(func(hooks string, skip bool) string {
+		return secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, hooks, n.liveBook.Off(), skip, os.Stat)
+	})
+	if len(changed) == 0 {
 		return
 	}
-	type todo struct {
-		pane string
-		spec claudeLaunch
-	}
-	var work []todo
-	n.mu.Lock()
-	for pane, spec := range n.launches {
-		if spec.Agent != "" && spec.Agent != "claude" {
-			continue
+	n.resumeWait.Go(func() {
+		for pane, spec := range changed {
+			n.reportResume(context.Background(), h, pane, spec)
 		}
-		if d := secgate.LiveRepliesPluginDir(n.dir, liveRepliesDir, spec.Hooks, n.live.off.Load(), spec.SkipLiveReplies, os.Stat); d != spec.Display {
-			spec.Display = d
-			n.launches[pane] = spec
-			work = append(work, todo{pane, spec})
-		}
-	}
-	n.mu.Unlock()
-	if len(work) == 0 {
-		return
-	}
-	n.resumeWait.Add(1)
-	go func() {
-		defer n.resumeWait.Done()
-		for _, w := range work {
-			n.reportResume(context.Background(), h, w.pane, w.spec)
-		}
-	}()
+	})
 }
 
 // setAgyLiveReplies is node.configure live_replies' Antigravity entry (Settings › Live replies, #26900). Antigravity
@@ -95,7 +75,7 @@ func (n *Node) setLiveReplies(on bool) {
 // activity its rows show (applyAgyActivity). One already running is not restarted. A real flip pokes every session-list
 // watcher so existing terminal rows show or clear that activity at once instead of waiting for another step to land.
 func (n *Node) setAgyLiveReplies(on bool) {
-	if n.live.agyOff.Swap(!on) == !on {
+	if n.liveBook.SetAgyOff(!on) == !on {
 		return
 	}
 	for _, sig := range n.signalSnapshot() {

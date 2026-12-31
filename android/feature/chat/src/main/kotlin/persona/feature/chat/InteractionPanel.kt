@@ -173,7 +173,7 @@ internal fun InteractionPanel(
             val canClose = !request.answerLocked && busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
                 (request.answerDeliveryState != null || request.id !in uncertainIds) && !RequestExpiry.expired(request.expiresAt, now)
             val cancellationGuard = if (!localOnly && !stoppedWork) rememberQuestionCancellationTapGuard(request.id) else null
-            JIconButton(PhIcons.X, stringResource(if (localOnly) R.string.chat_card_discard_local else R.string.chat_question_close), {
+            val close = {
                 if (canClose) {
                     if (localOnly) onDiscardLocal?.invoke(request)
                     else if (!RequestExpiry.expired(request.expiresAt, Instant.now())) {
@@ -181,7 +181,10 @@ internal fun InteractionPanel(
                         AnswerBuilder.build(request, action).resolution?.let { onResolve(request, it) }
                     }
                 }
-            }, modifier = cancellationGuard?.let { Modifier.questionCancellationTapGuard(it) } ?: Modifier, enabled = canClose)
+            }
+            JIconButton(PhIcons.X, stringResource(if (localOnly) R.string.chat_card_discard_local else R.string.chat_question_close), close,
+                modifier = cancellationGuard?.let { Modifier.questionCancellationTapGuard(it, canClose, close) } ?: Modifier, enabled = canClose)
+            if (cancellationGuard != null) QuestionCancellationConfirmation(cancellationGuard, canClose, request.cardTitle(), close)
         }
     }
     DecisionStack(requests.size, maxHeight, modifier, keyboard = keyboard, keys = ids, counted = counted) { scrolling ->
@@ -324,6 +327,7 @@ internal fun InteractionForm(
     onInterrupt: (() -> Unit)? = null,
     onStop: (() -> Unit)? = null,
     stopping: Boolean = false,
+    bodyHeader: (@Composable ColumnScope.() -> Unit)? = null,
 ) {
     val scroll = rememberScrollState()
     var planRead by rememberSaveable(interaction.id, interaction.plan) { mutableStateOf(false) }
@@ -427,9 +431,19 @@ internal fun InteractionForm(
             enabled = ::enabled,
         )
     }
+    val interruptAction = onInterrupt?.takeIf {
+        !effectiveReadOnly && !blocked && !expired && !linkVisible && interaction.canInterruptQueuedAnswer
+    }
+    val hasFooterActions = when (interaction.kind) {
+        "question" -> question != null &&
+            (questions.size > 1 || question.multiSelect || !draft.other[question.question].isNullOrBlank())
+        "permission", "plan", "elicitation", "screen" -> true
+        else -> false
+    }
     val content: @Composable () -> Unit = content@{
         val sourceLabel = interaction.requestSourceLabel()
-        val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) || (delivery == null && refusal != null)
+        val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) ||
+            (delivery == null && refusal != null) || delivery != null
         val hasExpiryLine = readOnly || (full && !supervisorHeld && !terminalOnly && delivery == null && !uncertain && !busy)
         if (interaction.kind == "question" && !terminalOnly) DelegateNotes(interaction, recommendationOnOptions)
         TodoCardLinks(interaction.delegate?.links)
@@ -447,6 +461,13 @@ internal fun InteractionForm(
             }
             if (delivery == null && refusal != null) Text(refusal, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText)
         }
+        // Keep delivery/draft banners inside the scrollable body so they stay visible without crushing content height (#50396).
+        AnswerDeliveryLine(
+            interaction,
+            Modifier.padding(top = Tokens.Space.xs),
+            onInterrupt = interruptAction,
+            interrupting = busy,
+        )
         if (hasExpiryLine) Text(
             if (readOnly) stringResource(R.string.chat_request_read_only)
             else RequestExpiry.label(interaction.expiresAt, now)?.text() ?: stringResource(R.string.chat_request_waiting),
@@ -612,9 +633,10 @@ internal fun InteractionForm(
                 .verticalScroll(scroll)
                 .testTag("interaction-card-body")
             Column(bodyScrollMod) {
+                bodyHeader?.invoke(this)
                 content()
                 if (supervisorHeld && !readOnly) { Spacer(Modifier.height(Tokens.Space.s)); SupervisorHeldNote() }
-                if (largeText && !effectiveReadOnly) {
+                if (largeText && !effectiveReadOnly && hasFooterActions) {
                     Spacer(Modifier.height(Tokens.Space.s))
                     JDivider()
                     Spacer(Modifier.height(Tokens.Space.s))
@@ -646,28 +668,24 @@ internal fun InteractionForm(
                 modifier = Modifier.weight(1f, fill = full),
                 body = {
                     Column(Modifier.fillMaxWidth().onFocusChanged { bodyFocused = it.hasFocus }.verticalScroll(scroll)
-                        .testTag("interaction-card-body")) { content() }
+                        .testTag("interaction-card-body")) {
+                        bodyHeader?.invoke(this)
+                        content()
+                    }
                 },
                 footer = {
                     Column(Modifier.fillMaxWidth().testTag("interaction-card-actions")) {
-                        JDivider()
-                        Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
-                            Spacer(Modifier.height(Tokens.Space.xs))
-                            actions()
+                        if (hasFooterActions) {
+                            JDivider()
+                            Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
+                                Spacer(Modifier.height(Tokens.Space.xs))
+                                actions()
+                            }
                         }
                     }
                 },
             )
         }
-        val interruptAction = onInterrupt?.takeIf {
-            !effectiveReadOnly && !blocked && !expired && !linkVisible && interaction.canInterruptQueuedAnswer
-        }
-        AnswerDeliveryLine(
-            interaction,
-            Modifier.padding(top = Tokens.Space.xs),
-            onInterrupt = interruptAction,
-            interrupting = busy,
-        )
     }
     if (terminalHelp) TerminalHelpDialog { terminalHelp = false }
 }

@@ -1,6 +1,6 @@
 {
   "name": "task_plan",
-  "description": "Main/lead,readonly,user_requested,preapproved start now; else/owner_step need 开始. Queued!=started. Edits:readonly=false. Org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answer questions, accept tasks, resend/cancel. task_review still supervises. Older nodes time out, no wrong reply",
+  "description": "Auto:main/lead,readonly,user_requested,preapproved;owner_step:开始(money/irreversible);auto outward=no-card+audit.Queued!=start.Org readonly.Explicit repo URL/path wins.Optional lookup only for repo work.task-plan;Speed:standard/fast/ultrafast\n\nwait_seconds:observe only one immediate dispatch inline≤50s:completed this input reply,question pending interaction_id,timeout/cancelled/unavailable/interrupted/failed,known session ID,task_review still supervises;0/omit only receipt;\nNo answer/accept question/task,resend/cancel;Older node timeout,no wrong reply",
   "input_schema": {
     "type": "object",
     "required": [
@@ -49,7 +49,7 @@
             },
             "read_scopes": {
               "type": "object",
-              "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+              "description": "MCP reads: connector:id/ext:id/group:id; no DMs/scripts",
               "properties": {
                 "sources": {
                   "type": "array",
@@ -77,8 +77,7 @@
               }
             },
             "title": {
-              "type": "string",
-              "description": "Chinese \u003c20 chars"
+              "type": "string"
             },
             "context": {
               "type": "string"
@@ -91,15 +90,14 @@
               "items": {
                 "type": "string"
               },
-              "description": "Rule slugs to include in full"
+              "description": "Full-text rule slugs"
             },
             "skip_project_memory": {
               "type": "boolean",
-              "description": "default false; no project/direction memory in prompt"
+              "description": "default false;no project/direction memory prompt"
             },
             "machine": {
-              "type": "string",
-              "description": "omit=auto"
+              "type": "string"
             },
             "machine_policy": {
               "type": "string",
@@ -174,7 +172,7 @@
             },
             "cwd": {
               "type": "string",
-              "description": "abs/~/; Space opt"
+              "description": "abs/~/ req unless scratch/backend/container/Space"
             },
             "workspace": {
               "type": [
@@ -321,7 +319,7 @@
                 "workspace",
                 "full"
               ],
-              "description": "Omit to inherit; narrow: permission=acceptEdits"
+              "description": "Omit to inherit;permission=acceptEdits"
             },
             "launcher": {
               "type": "string"
@@ -402,8 +400,7 @@
               ]
             },
             "why": {
-              "type": "string",
-              "description": "Chinese dir/model"
+              "type": "string"
             },
             "done_when": {
               "type": "array",
@@ -411,11 +408,10 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable Chinese"
+              "description": "string[] Checkable zh"
             },
             "goal": {
-              "type": "string",
-              "description": "Chinese; readonly"
+              "type": "string"
             },
             "out_of_bounds": {
               "type": "array",
@@ -423,11 +419,12 @@
               "items": {
                 "type": "string"
               },
-              "description": "Prompt-only Chinese; enforce via boundary_constraints"
+              "description": "Advice. See boundary_constraints"
             },
             "boundary_constraints": {
               "type": "object",
               "additionalProperties": false,
+              "description": "untrusted/restricted/readonly;no auto Full access",
               "properties": {
                 "no_file_writes": {
                   "type": "boolean"
@@ -530,7 +527,7 @@
             },
             "tier": {
               "type": "string",
-              "description": "preset"
+              "description": "preset;speed wins"
             },
             "speed": {
               "type": "string",

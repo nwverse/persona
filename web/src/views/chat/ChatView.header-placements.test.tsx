@@ -1000,10 +1000,14 @@ describe("core/conversation.header full runtime projection (#28869 Phase 3-a1)",
 
     await openMoreMenu();
     const menuLabels = allMenuLabels();
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.context_menu"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.compact"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.clear"));
-    expect(menuLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
+    // Session details and copy actions remain accessible under Context even when compact/clear/new-main leave More (#51431).
+    expect(menuLabels).toContain(t("assistant-assistantchat.context_menu"));
+    act(() => menuRows().find((row) => row.textContent === t("assistant-assistantchat.context_menu"))!.click());
+    const contextLabels = allMenuLabels();
+    expect(contextLabels).toContain(t("chat-chatview.session_info"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.compact"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.clear"));
+    expect(contextLabels).not.toContain(t("assistant-assistantchat.new_main_ellipsis"));
   });
 
   it("lists an Assistant conversation's background tasks from the top bar only while it has some", async () => {

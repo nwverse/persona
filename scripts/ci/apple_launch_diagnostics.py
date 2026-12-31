@@ -19,7 +19,6 @@ import uuid
 CONTEXT = "simulator-readiness-context.json"
 BUNDLE = "org.example.persona.ci"
 READINESS_SECONDS = 900
-VISUAL_SECONDS = 600
 TIMEOUT = 20
 MAX_BYTES = 128 * 1024
 RAW_LOG_BYTES = 4 * 1024 * 1024
@@ -193,15 +192,75 @@ def ndjson(raw):
     return entry
 
 
+# `log show` and `log stream` print a plain-text notice before the first NDJSON
+# record, for example when a predicate is given. Only these leading notices are
+# skipped; any other non-JSON line is still a parse failure.
+LOG_NOTICE = re.compile(rb"(?:Filtering the log data using |Skipping (?:info and )?debug messages)")
+LOG_TIMESTAMP = re.compile(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?"
+                           r" ?(?:(Z)|([+-])(\d{2}):?(\d{2}))")
+
+
+def log_entry(raw, leading):
+    """One NDJSON record, or None for a blank line or a notice before the first record."""
+    line = bytes(raw).strip()
+    if not line or (leading and LOG_NOTICE.match(line)):
+        return None
+    return ndjson(line)
+
+
+def log_summary_record(entry):
+    """`log show --style ndjson` ends with a count record, even on an empty store."""
+    return (set(entry) == {"count", "finished"} and type(entry["count"]) is int
+            and entry["count"] >= 0 and entry["finished"] == 1)
+
+
+def log_timestamp(value):
+    """An aware time from any unified-log offset style: `+0000`, `-08:00` or `Z`."""
+    match = LOG_TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("unrecognized log timestamp")
+    year, month, day, hour, minute, second = (int(part) for part in match.groups()[:6])
+    fraction = int((match[7] or "0")[:6].ljust(6, "0"))
+    offset = timedelta(0) if match[8] else (1 if match[9] == "+" else -1) * timedelta(
+        hours=int(match[10]), minutes=int(match[11]))
+    if offset >= timedelta(hours=24) or offset <= timedelta(hours=-24):
+        raise ValueError("unrecognized log timestamp")
+    return datetime(year, month, day, hour, minute, second, fraction, tzinfo=timezone(offset))
+
+
+SIMCTL_FAILURES = (
+    ("current state: shutdown", "device-not-booted"),
+    ("device is not booted", "device-not-booted"),
+    ("unable to lookup in current state", "device-not-booted"),
+    ("invalid device", "invalid-device"),
+    ("operation timed out", "operation-timed-out"),
+    ("permission denied", "permission-denied"),
+    ("no such file or directory", "file-not-found"),
+    ("connection invalid", "connection-invalid"),
+    ("connection interrupted", "connection-interrupted"),
+)
+
+
+def simctl_failure(stderr):
+    """A fixed category for a failed simctl command; raw stderr is never exported."""
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", "replace")
+    text = (stderr or "")[:4096].lower()
+    for phrase, category in SIMCTL_FAILURES:
+        if phrase in text:
+            return category
+    return "unrecognized-stderr" if text.strip() else "no-stderr"
+
+
 def relevant(entry, udid, bundle, start, end, pids=()):
     """Launchd may omit the UDID, so require a process allowlist and one owned anchor."""
     try:
         message = entry["eventMessage"]
         process = Path(entry["processImagePath"]).name
-        stamp = datetime.fromisoformat(entry["timestamp"])
+        stamp = log_timestamp(entry["timestamp"])
     except (KeyError, TypeError, ValueError):
         return None
-    if stamp.utcoffset() is None or not start <= stamp <= end or SECRET.search(message):
+    if not isinstance(message, str) or not start <= stamp <= end or SECRET.search(message):
         return None
     if process in RUNTIME_PROCESSES:
         if not re.search(r"mount|cryptex|duplicate|disappear|23A8464|iOS[ _]26\.0", message, re.I):
@@ -261,6 +320,7 @@ class LiveLog:
         self.pending = []
         self.kept = []
         self.partial = bytearray()
+        self.leading = True
         self.pids = set()
         self.process = None
         self.reaper = None
@@ -330,7 +390,11 @@ class LiveLog:
                 except ValueError:
                     break
                 entry, self.partial = self.partial[:newline], self.partial[newline + 1:]
-                self.retain(ndjson(entry))
+                entry = log_entry(entry, self.leading)
+                if entry is None:
+                    continue
+                self.leading = False
+                self.retain(entry)
             if len(self.partial) > MAX_BYTES:
                 raise OutputLimitError("single live launch event exceeded byte limit")
 
@@ -456,14 +520,10 @@ def live_command():
     return ["/usr/bin/log", "stream", "--style", "ndjson", "--info", "--debug", "--predicate", predicate]
 
 
-def observation_scope(output, now, regular=False, seconds=READINESS_SECONDS, visual=False,
-                      allow_current_start=False):
-    """Resolve the existing phone/regular fixture without borrowing the other's scope."""
-    if seconds not in {READINESS_SECONDS, VISUAL_SECONDS}:
-        raise ScopeContextTimeError()
-    context_name = "regular-visual-context.json" if visual else (
-        "regular-readiness-context.json" if regular else CONTEXT)
-    simulator_name = ("regular-simulator.log" if regular or visual else "simulator.log")
+def owned_context(output, regular=False):
+    """Validate one probe's recorded context and owned simulator, without any time window."""
+    context_name = "regular-readiness-context.json" if regular else CONTEXT
+    simulator_name = "regular-simulator.log" if regular else "simulator.log"
     try:
         context = json.loads(read_scope_file(output / context_name))
         if not isinstance(context, dict) or set(context) != {"udid", "bundle_id", "started_at"}:
@@ -477,7 +537,18 @@ def observation_scope(output, now, regular=False, seconds=READINESS_SECONDS, vis
         start = datetime.fromisoformat(context["started_at"])
     except (TypeError, ValueError):
         raise ScopeContextTimeError() from None
-    if start.utcoffset() != timedelta(0) or start > now or now - start > timedelta(hours=2):
+    if start.utcoffset() != timedelta(0):
+        raise ScopeContextTimeError()
+    return context, start
+
+
+def observation_scope(output, now, regular=False, seconds=READINESS_SECONDS,
+                      allow_current_start=False):
+    """Resolve the existing phone/regular fixture without borrowing the other's scope."""
+    if seconds != READINESS_SECONDS:
+        raise ScopeContextTimeError()
+    context, start = owned_context(output, regular)
+    if start > now or now - start > timedelta(hours=2):
         raise ScopeContextTimeError()
     end = min(now, start + timedelta(seconds=seconds))
     if end < start or (end == start and not allow_current_start):
@@ -489,12 +560,10 @@ def start_live_log(scope_root, destination, deadline=None, popen=subprocess.Pope
                    now=lambda: datetime.now(timezone.utc), regular=False):
     """Start before the test child; leave the owned shell process group intact."""
     current = now()
-    visual = destination.name == "live-regular-visual"
-    regular = regular or visual
-    seconds = VISUAL_SECONDS if visual else READINESS_SECONDS
+    seconds = READINESS_SECONDS
     # The regular fixture has its own context file in the same explicit output root.
     context, start, _ = observation_scope(scope_root, current, regular=regular,
-                                          seconds=seconds, visual=visual, allow_current_start=True)
+                                          seconds=seconds, allow_current_start=True)
     # Live observation runs forward from now, so it must not inherit the
     # `observation_scope` end, which is already clamped to `now` for the
     # historical collector. The live window closes at the invocation's horizon,
@@ -550,6 +619,7 @@ def stream_output(command, start, end, udid, bundle, timeout=TIMEOUT):
     raw = 0
     line = bytearray()
     kept = []
+    leading = True
     try:
         with selectors.DefaultSelector() as selector:
             selector.register(process.stdout, selectors.EVENT_READ, "events")
@@ -574,9 +644,12 @@ def stream_output(command, start, end, udid, bundle, timeout=TIMEOUT):
                             newline = line.index(10)
                         except ValueError:
                             break
-                        entry = line[:newline]
+                        entry = log_entry(line[:newline], leading)
                         del line[:newline + 1]
-                        item = relevant(ndjson(entry), udid, bundle, start, end)
+                        if entry is None:
+                            continue
+                        leading = False
+                        item = relevant(entry, udid, bundle, start, end)
                         if item:
                             kept.append(item)
                     if len(line) > MAX_BYTES:
@@ -584,8 +657,9 @@ def stream_output(command, start, end, udid, bundle, timeout=TIMEOUT):
         code = process.wait(timeout=max(0, deadline - time.monotonic()))
         if code:
             raise ValueError(f"launch log command failed (exit {code})")
-        if line:
-            item = relevant(ndjson(line), udid, bundle, start, end)
+        entry = log_entry(line, leading)
+        if entry is not None:
+            item = relevant(entry, udid, bundle, start, end)
             if item:
                 kept.append(item)
         encoded = json.dumps(kept, ensure_ascii=False).encode()
@@ -603,17 +677,15 @@ def stream_output(command, start, end, udid, bundle, timeout=TIMEOUT):
 def collect(output, destination, reader=bounded_output, now=None, stream_reader=stream_output, scope_root=None):
     status = destination / "simulator-launch.status.txt"
     evidence = destination / "simulator-launch.json"
-    visual = destination.name == "live-regular-visual"
-    regular = destination.name == "live-regular-readiness" or visual
-    context = destination / ("regular-visual-context.json" if visual else
-                             "regular-readiness-context.json" if regular else CONTEXT)
+    regular = destination.name == "live-regular-readiness"
+    context = destination / ("regular-readiness-context.json" if regular else CONTEXT)
     category = "publication"
     try:
         invalidate(status, evidence, context)
         category = "scope-validation"
         context_data, start, end = observation_scope(
             scope_root or output, now or datetime.now(timezone.utc),
-            regular=regular, seconds=VISUAL_SECONDS if visual else READINESS_SECONDS, visual=visual)
+            regular=regular, seconds=READINESS_SECONDS)
         udid, bundle = context_data["udid"], context_data["bundle_id"]
         predicate = ("(" + " OR ".join(f'process == "{name}"' for name in PROCESSES + RUNTIME_PROCESSES) +
                      f') AND (eventMessage CONTAINS[c] "{udid}" OR eventMessage CONTAINS "{bundle}"' +
@@ -630,10 +702,13 @@ def collect(output, destination, reader=bounded_output, now=None, stream_reader=
                 raise OutputLimitError("launch log exceeded byte limit")
             category = "stream-parse"
             kept = []
-            for line in raw.decode().splitlines():
-                if not line.strip():
+            leading = True
+            for line in raw.splitlines():
+                entry = log_entry(line, leading)
+                if entry is None:
                     continue
-                item = relevant(ndjson(line), udid, bundle, start, end)
+                leading = False
+                item = relevant(entry, udid, bundle, start, end)
                 if item:
                     kept.append(item)
         if not kept:

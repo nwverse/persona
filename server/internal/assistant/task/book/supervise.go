@@ -105,7 +105,7 @@ type TaskProgress struct {
 	Step     int      `json:"step,omitempty"`
 	Steps    int      `json:"steps,omitempty"`
 	Text     string   `json:"text"`
-	// Line: the report paraphrased in one sentence in the user's language (report_line.go), for the Progress row; ""
+	// Line: the report paraphrased in one sentence in the user's language (reports.go), for the Progress row; ""
 	// until the model wrote it, and for good when there is no model or it failed (the apps show Text).
 	Line string `json:"line,omitempty"`
 	// Detail: the report as the agent wrote it (Markdown, at most 2000 characters), for the task's details; "" when it
@@ -120,6 +120,7 @@ type TaskProgress struct {
 
 // TaskReview is one review: the assistant's verdict, with each criterion's evidence or gap.
 type TaskReview struct {
+	Depth       string                     `json:"depth,omitempty"`
 	Delivery    assistantwire.ManualRework `json:"rework_delivery,omitzero"`
 	DecisionKey string                     `json:"decision_key,omitempty"`
 	// WaitReading persists progress across Agent turns and manager restarts.
@@ -312,36 +313,7 @@ func (v *Supervision) Clone() *Supervision {
 	out.Criteria = db.AlignTodoCriteria(v.DoneWhen, v.Criteria)
 	out.Reviews = make([]TaskReview, len(v.Reviews))
 	for i, r := range v.Reviews {
-		out.Reviews[i] = r
-		if r.WaitReading != nil {
-			reading := *r.WaitReading
-			reading.Criteria = slices.Clone(reading.Criteria)
-			reading.Artifacts = slices.Clone(reading.Artifacts)
-			out.Reviews[i].WaitReading = &reading
-		}
-		if r.ParkDelay != nil {
-			delay := *r.ParkDelay
-			delay.Evidence = r.ParkDelay.Evidence.Clone()
-			delay.ConsumedAt = OwnCopy(r.ParkDelay.ConsumedAt)
-			out.Reviews[i].ParkDelay = &delay
-		}
-		if r.WatchObservation != nil {
-			o := *r.WatchObservation
-			o.Failure = OwnCopy(o.Failure)
-			out.Reviews[i].WatchObservation = &o
-		}
-		out.Reviews[i].Handoff = OwnCopy(r.Handoff)
-		out.Reviews[i].Checks = slices.Clone(r.Checks)
-		for j := range out.Reviews[i].Checks {
-			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
-		}
-		out.Reviews[i].Options = slices.Clone(r.Options)
-		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
-		out.Reviews[i].Evidence = r.Evidence.Clone()
-		out.Reviews[i].AgentWait = r.AgentWait.Clone()
-		out.Reviews[i].Automatic = OwnCopy(r.Automatic)
-		out.Reviews[i].Reply = OwnCopy(r.Reply)
-		out.Reviews[i].ExternalPR = OwnCopy(r.ExternalPR)
+		out.Reviews[i] = r.clone()
 	}
 	if out.DoneWhen == nil {
 		out.DoneWhen = []string{}
@@ -355,6 +327,7 @@ func (v *Supervision) Clone() *Supervision {
 	if v.AutoReview != nil {
 		a := *v.AutoReview
 		a.OtherRepos = slices.Clone(v.AutoReview.OtherRepos)
+		a.EndedAt, a.Escalation = OwnCopy(a.EndedAt), OwnCopy(a.Escalation)
 		out.AutoReview = &a
 	}
 	out.AutoReviewRunning = out.AutoReview != nil && out.AutoReview.State == AutoRunning
@@ -382,6 +355,36 @@ func (v *Supervision) StateOf(t Todo) string {
 		return ""
 	}
 	return taskapp.SupervisionEffectiveState(v.State, t.DoneAt != nil, v.Parking() != nil)
+}
+
+// OwnerDecisionReturned reports whether the latest needs_user review is back with its supervisor (for recheck or
+// restatement), so neither its ask nor the bare review still waits on the owner. Fixed owner responses keep their own
+// visibility rules.
+func (v *Supervision) OwnerDecisionReturned() bool {
+	if v == nil || v.State != ReviewNeedsUser || len(v.Reviews) == 0 {
+		return false
+	}
+	r := v.Reviews[len(v.Reviews)-1]
+	return r.Verdict == ReviewNeedsUser && (!r.RecheckAt.IsZero() || !r.RestateAt.IsZero() && r.OwnerResponse == "")
+}
+
+// WorkStateOf returns the effective supervision state for conversation-work projection: a needs_user decision left over
+// from before the task was reopened clears to "", and a current needs_user handed back to the supervisor
+// (recheck/restate) returns pending_review so it stays with the supervisor.
+func (v *Supervision) WorkStateOf(t Todo) string {
+	st := v.StateOf(t)
+	if st != ReviewNeedsUser || v == nil {
+		return st
+	}
+	if t.ReopenedAt != nil {
+		if len(v.Reviews) == 0 || v.Reviews[len(v.Reviews)-1].At.Before(*t.ReopenedAt) {
+			return ""
+		}
+	}
+	if v.OwnerDecisionReturned() {
+		return ReviewPending
+	}
+	return st
 }
 
 // ReviewerReworkRounds counts reviewer-triggered blocking rework rounds in the current task cycle (stopping at a

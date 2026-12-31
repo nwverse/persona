@@ -13,11 +13,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -86,7 +90,7 @@ type codexCards struct {
 	outsideAsks              map[string]string               // session id → card id of the active clq_ card last listed to the hub
 	outsideAskCache          map[string]outsideAskCacheEntry // session id → stat-cached bounded read-only pending AskUserQuestion
 	pagerAt                  map[string]time.Time            // pane → when its transcript pager was last closed to show a dialog
-	joins                    map[string]codexJoinState       // session id → joining it on its app-server (codex_daemon.go)
+	joins                    codexdaemon.JoinBook            // session id → joining it on its app-server (codex_daemon.go)
 	input                    agyInputs                       // commands waiting for input in agy panes (agyinput.go)
 }
 
@@ -181,7 +185,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	if l.added {
 		// Flush sessions.changed (Approve = true) onto the wire before codex.interactions so clients never see a new
 		// clq_ card before Approve = true has actually been written, even if pollAgents already updated lastList.
-		n.outsideListGen.Add(1)
+		n.inventory.BumpGeneration(&n.outsideListGen)
 		n.flushOutsideSessions(ctx)
 	}
 	if l.changed && n.peer != nil && ctx.Err() == nil {
@@ -203,7 +207,7 @@ func (n *Node) syncCodexCards(ctx context.Context) {
 	} else if !l.outsideChange || l.added {
 		return
 	}
-	n.outsideListGen.Add(1)
+	n.inventory.BumpGeneration(&n.outsideListGen)
 	n.flushOutsideSessions(ctx)
 }
 
@@ -342,6 +346,9 @@ func (n *Node) desktopCodexAskSources(only string) map[string]codexSource {
 		n.codices.mu.Lock()
 		defer n.codices.mu.Unlock()
 		for id, src := range n.codices.desktopAsks {
+			if n.codices.exits != nil && n.codices.exits.IsExited(id) {
+				continue
+			}
 			if only == "" || id == only {
 				sources[id] = src
 			}
@@ -712,7 +719,14 @@ func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, cr
 			if waiting || c.Process().CompactionInProgress() || n.steerBlocked(session) && c.Turn() != "" {
 				return codexask.AnswerWaiting("The conversation is busy.", "native_unavailable")
 			}
-			return n.deliverCodex(ctx, c, "", msg, nil)
+			target, _, err := n.resolveAssistant(ctx, session, n.assistantInput(time.Time{}))
+			if err != nil {
+				return err
+			}
+			target.WentOnWith(session, c.Process())
+			target.AnswersCodex(assistantCodexSend{n}, sessionexec.SendTrace(ctx), sessionassistant.QueuesExplicitly(ctx))
+			_, err = target.Send(ctx, target.Binding(), agentexec.SendRequest{Delivery: agentexec.Delivery{Text: msg}})
+			return err
 		})
 	}
 	var err error

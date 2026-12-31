@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
@@ -169,10 +170,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 		}()
 	}
-	irreversible := planOwnerStep(p.Tasks) == ownerStepIrreversible
-	if irreversible {
-		if !ownerStarts(ctx) {
-			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_owner_start")}
+	if step := planOwnerStep(p.Tasks); gates.OwnerStartRequired(step) {
+		if err := gates.OwnerStartError(step, ownerStarts(ctx)); err != nil {
+			return nil, planInvalid{err}
 		}
 		if len(edits) > len(p.Tasks) {
 			return nil, planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
@@ -328,7 +328,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, planInvalid{err}
 		}
 		if strings.TrimSpace(task.Cwd) == "" && !task.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *task) && !task.scratchWorkspace() && !task.spaceWorkspace() {
-			return nil, planInvalid{errors.New("title, prompt and cwd are required")}
+			return nil, planInvalid{errors.New("title, prompt and cwd are required (or set workspace: \"scratch\")")}
 		}
 		if p.Tasks[i].Machine != "" {
 			if err := s.resolveTaskWorkspace(ctx, &p.Tasks[i]); err != nil {
@@ -355,6 +355,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	if repoConflicts, _, repoErr := s.checkPlanRepositoryDuplicatesAll(ctx, p.Tasks, opts.excluded, s.autonomousOrchestration(ctx)); repoErr != nil {
 		return nil, planInvalid{repoErr}
 	} else if len(repoConflicts) > 0 {
+		if s.tasks.overlaps.Publish(p.ID, s.tasks.overlaps.Basis(), s.planConflictsToOverlaps(ctx, repoConflicts)) {
+			s.tasks.planBook.Republish(ctx, s.store(), id, func(row db.TaskPlanRow) { s.publishTaskPlan(ctx, planFromRow(row)) })
+		}
 		return nil, planInvalid{&planOverlapConflictsError{
 			plan:      s.planWithSpace(ctx, p),
 			conflicts: repoConflicts,
@@ -374,7 +377,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			continue
 		}
 		p.Tasks[i].OwnerStarted = ownerStarts(ctx)
-		if irreversible {
+		if planOwnerStep(p.Tasks) == ownerStepIrreversible {
 			continue
 		}
 		p.Tasks[i].rememberKind = remember
@@ -1137,30 +1140,29 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		if _, ok := s.device(ctx, a.MachineID); !ok {
 			return nil, fmt.Errorf("continues: cannot confirm agent %s/%s stopped: its computer is unavailable", a.MachineID, a.SessionID)
 		}
-		var sess proto.Session
-		var hasSess bool
-		if c, ok := s.decoratedSession(a.MachineID, a.SessionID); ok {
-			sess, hasSess = c, true
-		} else if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
-			sess, hasSess = c, true
+		readState := func(c context.Context) taskapp.ContinuedStopState {
+			return taskapp.ReadContinuedStopState(c, a.MachineID, a.SessionID, s.decoratedSession, s.session,
+				func(ctx context.Context) (proto.Session, bool, bool, error) {
+					return s.todoAgentStopPresenceRow(ctx, a)
+				}, s.queuedFor)
 		}
-		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
-			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut,
-			sess, hasSess, liveRow, isStopped, listed, listErr,
-			s.sessionUnresolvedApproval,
+			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut, todo.Cancelled(),
+			readState, s.sessionUnresolvedApproval,
 			func() error {
 				return handoffBlockerError{code: "unresolved_approval", msg: fmt.Sprintf("continues: agent %s/%s on to-do %s has an unresolved approval or question; resolve it first", a.MachineID, short(a.SessionID), todo.ID)}
 			},
 			func(err error) error {
 				return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, err)
 			},
-			s.call,
+			s.call, s.machineFresh, s.tasks.turns.ProofEpoch,
 			func(c context.Context) bool {
 				return s.probeUnlistedSession(c, a.MachineID, a.SessionID, false) == sessionPresenceMissing
 			},
 			func() { s.endSessionCards(a.MachineID, a.SessionID) },
-			func(target proto.Session) error { return s.stopContinuedAgent(ctx, a, target, listed, listErr) },
+			func(target proto.Session, listed bool, listErr error) error {
+				return s.stopContinuedAgent(ctx, a, target, listed, listErr)
+			},
 			func(err error) bool { return taskapp.StopErrSaysSessionGone(err, a.SessionID) },
 			s.logf); err != nil {
 			return nil, err
@@ -1421,7 +1423,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		return
 	}
-	restoreStage := t.Queue != nil && !t.roleInitial && t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx)
+	restoreStage := t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx) && (t.Queue != nil || !t.roleInitial)
 	if startsWithPersonalAgent(t) || restoreStage {
 		todo, ok := s.todoNow(t.TodoID)
 		if !ok {
@@ -1440,11 +1442,15 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 			return
 		}
-		msg := s.roleStageMessage(ctx, todo, p, p.Current)
-		if restoreStage && !startsWithPersonalAgent(t) {
-			msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+		if retry && p.Current == 0 && (t.Launcher != "" || t.Tier == "") {
+			t.rolePrompt, t.roleInitial = rolepipeline.StageMessage(p, 0, string(s.lang(ctx)), t.Title, t.Prompt), true
+		} else if !t.roleInitial || p.Current != 0 {
+			msg := s.roleStageMessage(ctx, todo, p, p.Current)
+			if restoreStage && !startsWithPersonalAgent(t) {
+				msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+			}
+			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
 		}
-		s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
 	}
 	if t.Due == "" && t.DueSource == "" && t.TodoID != "" {
 		if todo, ok := s.todoNow(t.TodoID); ok && todoDueString(todo) == "" && supervisorOf(todo) != "" {

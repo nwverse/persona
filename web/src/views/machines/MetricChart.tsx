@@ -10,6 +10,9 @@ import { cx } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { useWidth } from "../../lib/use-width";
 
+/** A size in the page's text size (--text-scale); a runtime style the build's rewrite never sees (src/lib/text-scale.ts). */
+const scaledPx = (px: number) => `calc(${px}px * var(--text-scale, 1))`;
+
 export interface ChartSeries {
   name: string;
   /** A CSS color (a token: var(--accent)…): the line and its dot, never the text. */
@@ -141,7 +144,7 @@ export function MetricChart({
                 <g key={t}>
                   <line x1={tx} x2={tx} y1={TOP} y2={H} stroke="var(--line)" strokeWidth={1} shapeRendering="crispEdges" />
                   {!hidden && (
-                    <text x={anchor === "start" ? 0 : anchor === "end" ? W : tx} y={H + 14} textAnchor={anchor} fontSize={10.5} fill="var(--ink-3)" className="tabular-nums">
+                    <text x={anchor === "start" ? 0 : anchor === "end" ? W : tx} y={H + 14} textAnchor={anchor} style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-3)" className="tabular-nums">
                       {hm(t)}
                     </text>
                   )}
@@ -158,7 +161,7 @@ export function MetricChart({
                     return v === undefined ? null : <circle key={s.name} cx={hoverX} cy={y(Math.min(v, axis.top))} r={4} fill={s.color} stroke="var(--surface)" strokeWidth={2} />;
                   })}
                 <rect x={Math.min(Math.max(0, hoverX - 21), W - 42)} y={H + 2} width={42} height={16} rx={4} fill="var(--tooltip-bg)" />
-                <text x={Math.min(Math.max(21, hoverX), W - 21)} y={H + 14} textAnchor="middle" fontSize={10.5} fill="var(--tooltip-fg)" className="tabular-nums">
+                <text x={Math.min(Math.max(21, hoverX), W - 21)} y={H + 14} textAnchor="middle" style={{ fontSize: scaledPx(10.5) }} fill="var(--tooltip-fg)" className="tabular-nums">
                   {hm(picked?.t ?? hover ?? t1)}
                 </text>
               </g>
@@ -186,7 +189,7 @@ const YGrid = memo(function YGrid({ ticks, top, W, axisFormat }: { ticks: number
       {ticks.map((v) => (
         <g key={v}>
           <line x1={0} x2={W} y1={y(v)} y2={y(v)} stroke="var(--line)" strokeWidth={1} shapeRendering="crispEdges" />
-          <text x={W + 6} y={y(v)} dy="0.35em" fontSize={10.5} fill="var(--ink-3)" className="tabular-nums">
+          <text x={W + 6} y={y(v)} dy="0.35em" style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-3)" className="tabular-nums">
             {axisFormat(v)}
           </text>
         </g>
@@ -231,7 +234,7 @@ const Lines = memo(function Lines({ lines, series, t0, t1, W, top, clip, refValu
       </g>
       {/* the reference's label over the lines, with a halo: a load near the core count ran right through it */}
       {showRef && (
-        <text x={4} y={y(refValue) - 4} fontSize={10.5} fill="var(--ink-2)" stroke="var(--surface)" strokeWidth={3} strokeLinejoin="round" paintOrder="stroke" className="tabular-nums" pointerEvents="none">
+        <text x={4} y={y(refValue) - 4} style={{ fontSize: scaledPx(10.5) }} fill="var(--ink-2)" stroke="var(--surface)" strokeWidth={3} strokeLinejoin="round" paintOrder="stroke" className="tabular-nums" pointerEvents="none">
           {refLabel}
         </text>
       )}

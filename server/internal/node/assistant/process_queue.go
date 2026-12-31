@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // QueueTexts is what a queue shows of its messages, in order.
@@ -42,16 +43,21 @@ func QueueChangedRefusal() error {
 	return queueRefusal("queue_changed", "the queue changed meanwhile: look again", map[string]any{"reason": "queue_changed"})
 }
 
+type queueEditResult struct {
+	proto.QueueEdit
+	withdrawn []wireids.ClientMsgID
+}
+
 // EditQueue leaves the messages keep names waiting for Claude Code, in that order, and takes the others out. keep indexes
 // the queue as listed, which has to be expected when the app names one. edited: the queue may be another now. Its caller
 // lets no message in meanwhile, and nothing take p or let it go: between the last cancel and the first write again
 // nothing is queued, and p may look settled. journal keeps what a move may lose until its outcome is known.
-func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, journal string) (answer proto.QueueEdit, edited bool, err error) {
+func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, journal string) (answer queueEditResult, edited bool, err error) {
 	queue := p.Queued()
 	if len(queue) == 0 {
 		return answer, false, queueRefusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
-	answer = proto.QueueEdit{Queue: QueueTexts(queue), Images: queueImages(queue)}
+	answer.QueueEdit = proto.QueueEdit{Queue: QueueTexts(queue), Images: queueImages(queue)}
 	if QueueChanged(expected, answer.Queue) {
 		return answer, false, QueueChangedRefusal()
 	}
@@ -89,6 +95,10 @@ func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, 
 		}
 		cancelled[i] = ok
 		edited = edited || ok
+		// Moves cancel a CLI command too, but retain its original delivery.
+		if ok && !seen[i] {
+			answer.withdrawn = append(answer.withdrawn, queue[i].DeliveryID)
+		}
 		taken = taken || !ok && !seen[i]
 	}
 	if change != nil {
@@ -97,7 +107,7 @@ func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, 
 			if !cancelled[i] {
 				continue // it went in already: never twice
 			}
-			if e := p.WriteQueuedAgain(queue[i]); e != nil {
+			if e := p.writeQueuedAgain(queue[i]); e != nil {
 				writeErr = cmp.Or(writeErr, e)
 				continue
 			}
@@ -115,9 +125,9 @@ func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, 
 	return answer, true, err
 }
 
-// CancelSupervision takes back the supervision messages Claude Code has not started, and tells how many.
+// CancelSupervision takes back the supervision messages Claude Code has not started, and tells how many. nil has none.
 func (p *Process) CancelSupervision(ctx context.Context) (cancelled int, err error) {
-	if !p.Alive() || p.start.Agent != "claude" {
+	if p == nil || !p.Alive() || p.start.Agent != "claude" {
 		return 0, nil
 	}
 	for _, w := range p.SupervisionInputs() {
@@ -132,14 +142,14 @@ func (p *Process) CancelSupervision(ctx context.Context) (cancelled int, err err
 	return cancelled, nil
 }
 
-// WriteUrgent writes in ahead of the messages that wait, but behind the urgent ones, and those it passed again behind it.
+// writeUrgent writes in ahead of the messages that wait, but behind the urgent ones, and those it passed again behind it.
 // requeued: other messages had to move for it. journal keeps those until their outcome is known.
-func (p *Process) WriteUrgent(ctx context.Context, in agentexec.ProcessInput, journal string) (requeued bool, err error) {
+func (p *Process) writeUrgent(ctx context.Context, in agentexec.ProcessInput, journal string) (requeued bool, err error) {
 	in.Urgent = true
 	queue := p.Queued()
 	first := slices.IndexFunc(queue, func(w agentexec.ProcessInput) bool { return !w.Urgent })
 	if first < 0 {
-		return false, p.WriteInput(in)
+		return false, p.writeInput(in)
 	}
 	return p.insertUrgent(ctx, in, queue[first:], journal)
 }

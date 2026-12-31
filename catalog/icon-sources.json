@@ -23,7 +23,7 @@
       "license": "MIT",
       "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/LICENSE",
       "license_file": "assets/LICENSE",
-      "attribution": "Original geometric artwork drawn for RSI Collect."
+      "attribution": "Original geometric artwork drawn for Trace Collector."
     },
     "kb-readonly-original": {
       "repository": "https://github.com/nwverse/persona",
@@ -264,30 +264,44 @@
       "license_url": "https://raw.githubusercontent.com/nwverse/persona/main/extensions/doubao-asr/assets/LICENSE",
       "license_file": "assets/LICENSE",
       "attribution": "Original artwork drawn for the doubao-asr extension by its contributor from flat geometric shapes via extensions/doubao-asr/tools/draw_icon.go; it depicts no existing character and is not the mark of any external service."
+    },
+    "catbus": {
+      "repository": "https://github.com/cv-cat/catbus",
+      "revision": "bb994501c4945376bbcc78cd860e4a24cfcc09e9",
+      "license": "MIT",
+      "license_url": "https://raw.githubusercontent.com/cv-cat/catbus/bb994501c4945376bbcc78cd860e4a24cfcc09e9/LICENSE",
+      "license_file": "assets/LICENSE",
+      "attribution": "catbus project (cv-cat). Official mascot icon asset, with the upstream MIT license notice preserved in the package."
     }
   },
   "icons": {
     "feishu-oncall": {
-      "path": "assets/icon.svg",
+      "path": "assets/icon.png",
       "source_id": "feishu-oncall-original",
-      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/feishu-oncall/assets/icon.svg",
-      "sha256": "fcccc915419a39e0a7546b4b49943fbe36fa789232f0d4f3c056d6a6471cb466",
-      "format": "svg",
-      "width": 256,
-      "height": 256,
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/feishu-oncall/assets/icon-source.svg",
+      "sha256": "32df26bce38083a0385f7ab604c8168978d4a14467b040bb3bc0f9c93d860dce",
+      "format": "png",
+      "width": 512,
+      "height": 512,
       "trademark_owner": "None",
-      "usage": "Original notification bell for Feishu On-Call."
+      "usage": "Original notification bell for Feishu On-Call.",
+      "source_path": "assets/icon-source.svg",
+      "source_sha256": "fcccc915419a39e0a7546b4b49943fbe36fa789232f0d4f3c056d6a6471cb466",
+      "transformation": "Rasterized the original vector at 512 by 512 pixels with a transparent background."
     },
     "rsi-collect": {
-      "path": "assets/icon.svg",
+      "path": "assets/icon.png",
       "source_id": "rsi-collect-original",
-      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/rsi-collect/assets/icon.svg",
-      "sha256": "8bd81eaaab99fad5e4995d14307e1c97a3ca9c591280a83dd617696bb56407e4",
-      "format": "svg",
-      "width": 256,
-      "height": 256,
+      "source_url": "https://github.com/nwverse/persona/blob/main/extensions/rsi-collect/assets/icon-source.svg",
+      "sha256": "0dbfe21defecdf13b93b945e3fb8beeea437521c64ecb474d6f89df7b095a048",
+      "format": "png",
+      "width": 512,
+      "height": 512,
       "trademark_owner": "None",
-      "usage": "Original archive-box icon for RSI Collect."
+      "usage": "Original archive-box icon for Trace Collector.",
+      "source_path": "assets/icon-source.svg",
+      "source_sha256": "8bd81eaaab99fad5e4995d14307e1c97a3ca9c591280a83dd617696bb56407e4",
+      "transformation": "Rasterized the original vector at 512 by 512 pixels with a transparent background."
     },
     "agent-bypass-allow": {
       "path": "assets/icon.png",
@@ -2007,6 +2021,20 @@
       "height": 512,
       "trademark_owner": "doubao-asr contributors",
       "usage": "Original icon of this Persona transcription extension, drawn from flat geometric shapes (microphone, sound-wave bars and transcript lines) by tools/draw_icon.go; it depicts no existing character and is not the mark of any external service. Doubao and ByteDance marks identify the public service this integration talks to and imply no affiliation or endorsement."
+    },
+    "catbus": {
+      "path": "assets/icon.png",
+      "source_id": "catbus",
+      "source_url": "https://raw.githubusercontent.com/cv-cat/catbus/bb994501c4945376bbcc78cd860e4a24cfcc09e9/assets/stickers/bus.png",
+      "sha256": "99891fcf6c1d1f0a21fc52462247a755976d58e7c6d2690f99b88e0f585f8c3e",
+      "format": "png",
+      "width": 512,
+      "height": 512,
+      "trademark_owner": "catbus project (cv-cat)",
+      "usage": "Official published catbus mascot icon, used solely to identify this integration. Original 316x480 PNG centered on a 512x512 transparent canvas preserving its artwork and aspect ratio.",
+      "source_path": "assets/icon-source.png",
+      "source_sha256": "df3db6a7bf1493f7f859969d4c697a156ddc04141a9fc87f31a62be14c1035a4",
+      "transformation": "Original 316x480 PNG centered on a 512x512 transparent canvas with Pillow, preserving its artwork and aspect ratio."
     }
   }
 }

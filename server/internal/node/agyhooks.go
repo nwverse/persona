@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"net"
 	"os"
 	"path/filepath"
@@ -76,7 +77,7 @@ func stableAgyHookBin(bin, home string) string {
 }
 
 func stableAgyHookBinIn(bin, dir, home string) string {
-	return runtimeextras.StableAgyHookBin(bin, dir, home, execName(nodeproto.ProgramPersonaNode), !splitProgramsDisabled() && isDaemonProgram(bin), isExecutableFileInfo)
+	return runtimeextras.StableAgyHookBin(bin, dir, home, doctor.ExecName(nodeproto.ProgramPersonaNode), !doctor.SplitProgramsDisabled() && doctor.IsDaemonProgram(bin), doctor.IsExecutableFileInfo)
 }
 
 func agyHooksWanted(bin, dir, home string) (json.RawMessage, error) {
@@ -127,11 +128,11 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 		Reconcile:      runtimeextras.ReconcileAgyPlugin,
 		PluginState:    runtimeextras.AgyPluginState,
 		UninstallHooks: uninstallAgyHooks,
-		Shorten:        shorten,
+		Shorten:        doctor.Shorten,
 
 		UserHome:      os.UserHomeDir,
 		SelfProgram:   selfProgram,
-		ProgramForDir: nodeProgramForDir,
+		ProgramForDir: doctor.ResolveNodeProgram,
 		SocketPath:    nodeclient.SocketPath,
 		HooksFileForHome: func(home string) string {
 			return agy.HooksOrchFile(agyDataRootIn(home))
@@ -145,7 +146,7 @@ func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
 	d.DataRoot = n.agyDataRoot
 	d.Starting = func(pane string) bool { return n.agyStarting.Has(pane) }
 	d.PaneCaller = n.paneCaller
-	d.StateOwnsLaunch = func(id string) bool { return n.state != nil && n.state.ownsLaunch(id) }
+	d.StateOwnsLaunch = func(id string) bool { return n.state != nil && n.state.OwnsLaunch(id) }
 	d.Agent = n.agent
 	d.Lock = n.mu.Lock
 	d.Unlock = n.mu.Unlock
@@ -283,7 +284,7 @@ const agyHooksCheck = "agy-hooks"
 // checkAgyHooks is the doctor's line for Persona's entries in agy's hooks file: installed, missing, or stale (they
 // run a program that is not this one). Missing is a warning, not a failure: agy panes then show chat history only
 // through herdr's own integration. A node that was told to leave them out (agyHooksOffFile) is fine.
-func checkAgyHooks(opts DoctorOptions) DoctorCheck {
+func checkAgyHooks(opts doctor.Options) doctor.Check {
 	c := agy.HooksOrchCheck((*Node)(nil).hooksOrchDeps(), agy.HooksOrchDoctorOptions{
 		Lang:         opts.Lang,
 		Bin:          opts.Bin,
@@ -291,12 +292,12 @@ func checkAgyHooks(opts DoctorOptions) DoctorCheck {
 		AgyHooksFile: opts.AgyHooksFile,
 		InsideNode:   opts.InsideNode,
 	})
-	return DoctorCheck{Name: c.Name, Items: c.Items, Status: c.Status, Detail: c.Detail, Hint: c.Hint}
+	return doctor.Check{Name: c.Name, Items: c.Items, Status: c.Status, Detail: c.Detail, Hint: c.Hint}
 }
 
 // fixAgyHooks is --fix for the check above: writes the entries again when they are missing or stale, unless the person
 // removed them or the check is running inside the node RPC (read-only). True when the file changed.
-func fixAgyHooks(opts DoctorOptions) bool {
+func fixAgyHooks(opts doctor.Options) bool {
 	return agy.HooksOrchFix((*Node)(nil).hooksOrchDeps(), agy.HooksOrchDoctorOptions{
 		Lang:         opts.Lang,
 		Bin:          opts.Bin,

@@ -194,7 +194,7 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 				t.Fatalf("expected nil handover/counts after legacy predecessor, got handover=%+v before=%v reattached=%v",
 					info.Handover, info.RunnersBefore, info.RunnersReattached)
 			}
-			if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+			if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 				t.Fatalf("node.update.confirm refused on healthy legacy->session_host_v1 successor: %v", err)
 			}
 		})
@@ -263,7 +263,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		// Simulate a legacy node_hot_update_v1 exit (pre-v2 snapshot, pre-companion record):
 		// write update.json and the Claude v1 handover record, remove the companion record,
 		// and detach both runners without writing run/handover/gen-1.json.
-		if err := writeRunnerRecord(data, recordOf(p, p.RunnerProc().AppliedCursor(), nil), nil); err != nil {
+		if err := writeRunnerRecord(data, recordOf(p, p.RunnerProc().AppliedCursor()), nil); err != nil {
 			t.Fatal(err)
 		}
 		if err := writeRunnerTx(data, &runnerTx{
@@ -292,7 +292,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		bf.n.runtimeHost = nextHost
 
 		bf.n.installRunnerAdoptions()
-		adopted := bf.n.keeper().adopt(bf.n)
+		adopted := bf.n.takeOverAssistants()
 		bf.n.resumeAssistants(adopted)
 		if len(adopted) != 1 || adopted[0].ID() != convID {
 			t.Fatalf("adopted Claude conversations = %v, want [%s]", adopted, convID)
@@ -322,7 +322,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		if info.Handover == nil || !info.Handover.Committed() || info.Handover.Update != "u-legacy" || info.Handover.Before != 1 || info.Handover.Reattached != 1 {
 			t.Fatalf("handover report = %+v, want committed 1/1 for u-legacy", info.Handover)
 		}
-		if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+		if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 			t.Fatalf("node.update.confirm failed after adopting Claude conversation: %v", err)
 		}
 		// Adopted Claude conversation continues serving turns on the successor.
@@ -405,7 +405,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		if info.RunnersBefore == nil || info.RunnersReattached == nil || *info.RunnersBefore != 0 || *info.RunnersReattached != 0 {
 			t.Fatalf("counts = %v / %v, want 0 / 0", info.RunnersBefore, info.RunnersReattached)
 		}
-		if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+		if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 			t.Fatalf("node.update.confirm failed: %v", err)
 		}
 	})
@@ -444,7 +444,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		if info.RunnersBefore == nil || info.RunnersReattached == nil || *info.RunnersBefore != 1 || *info.RunnersReattached != 0 {
 			t.Fatalf("counts = %v / %v, want 1 / 0 when Claude runner was lost", info.RunnersBefore, info.RunnersReattached)
 		}
-		if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
+		if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
 			t.Fatalf("node.update.confirm err = %v, want errRunnerHandoverIncomplete", err)
 		}
 	})

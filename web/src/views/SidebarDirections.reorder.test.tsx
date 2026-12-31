@@ -22,7 +22,8 @@ import { t } from "../i18n";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionSessions } from "../lib/direction-sessions";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
-import { endSplitDrag, getActiveSplitDrag, parseSplitDragPayload, SPLIT_SESSION_DRAG_MIME } from "../lib/split-drag";
+import { endSplitDrag, getActiveSplitDrag, SPLIT_SESSION_DRAG_MIME } from "../lib/split-drag";
+import { parseSplitDragPayload } from "../lib/split-drop";
 import { getState, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
 import { ConversationRowMenu, type ConversationRowMenuViewProps } from "./ConversationRowMenu";
@@ -323,7 +324,8 @@ describe("SidebarDirectionsSection direct drag-and-drop reordering", () => {
     // Dragging on an expanded child row never starts a direction drag.
     const childRow = host.querySelector<HTMLElement>('[data-direction="lead-a"] [data-direction-queued-task="t-1"], [data-direction="lead-a"] [data-conversation-agent]')!;
     expect(childRow).not.toBeNull();
-    expect(host.querySelector('[data-direction="lead-a"] a[href^="/todos?id="]')).toBeNull();
+    expect(childRow.tagName).toBe("A");
+    expect(childRow.getAttribute("href")).toBe("/todos?id=t-1");
     const itemB = host.querySelector<HTMLElement>('[data-direction-drag-item="lead-b"]')!;
     mockBox(itemB, 40, 40);
     act(() => { childRow.dispatchEvent(dragEvent("dragstart")); });

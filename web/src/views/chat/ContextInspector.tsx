@@ -1,5 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
+import { contextTier, type ContextTier } from "../../lib/context-usage";
 import {
   formatToolPayload,
   handoffPreview,
@@ -13,7 +14,7 @@ import {
   type InjectionSemanticKind,
   type InspectorBucketKey,
 } from "../../lib/context-inspector";
-import { formatHitRate, type SessionInsights } from "../../lib/session-insights";
+import { formatHitRate, unattributedContextTokens, type SessionInsights } from "../../lib/session-insights";
 import { formatTokens, USAGE_COLOR } from "../../lib/tokens";
 import { cx } from "../../ui/atoms";
 import { DisclosureBody, DisclosureHeader, DisclosureSection } from "../../ui/DisclosureSection";
@@ -28,9 +29,10 @@ export const INSPECTOR_COLORS: Record<InspectorBucketKey, string> = {
   tools_and_mcp: USAGE_COLOR.cache_read,
   injections: USAGE_COLOR.in,
   turns_and_outputs: USAGE_COLOR.out,
-  conversation: "var(--hue-purple)",
+  conversation: "var(--hue-pink)",
   tool_outputs: USAGE_COLOR.out,
 };
+const TIER_TEXT: Record<ContextTier, string> = { ok: "text-ink", warn: "text-orange", danger: "text-orange" };
 export const inspectorColor = (key: InspectorBucketKey) => INSPECTOR_COLORS[key];
 export const formatShare = (pct: number): string => {
   const clamped = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0));
@@ -284,6 +286,7 @@ export function ContextInspector({ data, selected, title, current: currentTokens
   const active = chosen ?? activeSection?.rows[0];
   const { context, tokens } = insights;
   const hit = tokens && formatHitRate(tokens.cacheHitRate);
+  const unattributedTokens = unattributedContextTokens(data.breakdown, currentTokens);
 
   useEffect(() => {
     if (filter) {
@@ -383,7 +386,11 @@ export function ContextInspector({ data, selected, title, current: currentTokens
         <div className="min-w-32 flex-1 basis-full @min-[44rem]:basis-32">
           {bar(select)}
         </div>
-        {context && <span className="font-medium text-ink">{formatTokens(context.tokens)} / {formatTokens(context.window)} ({context.used}%)</span>}
+        {context && (
+          <span data-inspector-usage className={cx("font-medium", TIER_TEXT[contextTier(context)])}>
+            {formatTokens(context.tokens)} / {formatTokens(context.window)} ({context.used}%)
+          </span>
+        )}
         {!context && currentTokens > 0 && <span>{t("context.current_tokens", { tokens: formatTokens(currentTokens) })}</span>}
         {hit && <span>{t("chat-sessioninsights.cache_hit_rate")} {hit}</span>}
         {tokens && <span>{t("chat-sessioninsights.tokens_section")} {formatTokens(tokens.total)}</span>}
@@ -393,50 +400,66 @@ export function ContextInspector({ data, selected, title, current: currentTokens
       <div ref={tree} data-inspector-tree className={cx("w-full overflow-y-auto overscroll-contain p-3 @min-[44rem]:block @min-[44rem]:w-[34%] @min-[44rem]:min-w-72 @min-[44rem]:max-w-sm @min-[44rem]:border-r @min-[44rem]:border-line", reading && "hidden")}>
         {loading && <p role="status" className="px-2 py-1 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_loading")}</p>}
         {sections.map(b => {
-          if (filter && !b.rows.length) return null;
+          const unattributedRow = b.isOrder && !filter && unattributedTokens > 0 ? (
+            <div
+              data-inspector-unattributed-row
+              title={t("chat-sessioninsights.breakdown_unattributed_hint")}
+              className="mb-1.5 flex min-h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-label text-ink-3"
+            >
+              <span aria-hidden className="size-3 shrink-0" />
+              <span aria-hidden className="size-2 shrink-0 rounded-full bg-ink-3" />
+              <span className="min-w-0 flex-1 truncate font-medium">{t("chat-sessioninsights.breakdown_unattributed")}</span>
+              <span className="shrink-0 text-submeta font-normal tabular-nums text-ink-3">
+                {formatTokens(unattributedTokens)}
+              </span>
+            </div>
+          ) : null;
+          if (filter && !b.rows.length) return unattributedRow;
           const configured = b.segments.filter(s => s.server?.configured_only);
           const grouped = b.bucketKey === "conversation" || b.bucketKey === "turns_and_outputs";
           const open = !collapsed.has(b.key) || (Boolean(filter) && !b.isOrder);
-          return <section
-            key={b.key}
-            data-inspector-group={b.bucketKey}
-            data-inspector-order-group={b.isOrder ? "" : undefined}
-            className={cx("mb-1.5", b.isOrder && "mt-2 border-t border-line pt-2")}
-          >
-            <button type="button" aria-expanded={open} disabled={Boolean(filter) && !b.isOrder} onClick={() => {
-              if (!open) {
-                if (b.bucketKey) select(b.bucketKey);
-                else setCollapsed(old => { const next = new Set(old); next.delete(b.key); return next; });
-              } else {
-                setCollapsed(old => new Set(old).add(b.key));
-              }
-            }} className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-label font-semibold hover:bg-hover">
-              <Icon name="chevron" size={12} className={cx("shrink-0 text-ink-3", !open && "-rotate-90")} />
-              <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: b.color }} />
-              <span className="min-w-0 flex-1 truncate">{b.label}</span>
-              <span className="shrink-0 text-submeta font-normal tabular-nums text-ink-3">{b.meta}</span>
-            </button>
-            {open && <div className="pl-3" data-inspector-order-list={b.isOrder ? "" : undefined}>
-              {grouped ? turnRows(b.key) : b.segments.map(s => {
-                if (b.isOrder) return row(s, b.key, data.sendOrder.indexOf(s) + 1);
-                if (!s.server?.configured_only) return row(s, b.key);
-                if (s !== configured[0]) return null;
-                return <DisclosureSection key={filter || "configured"} defaultOpen={Boolean(filter)} lazy
-                  header={<><span className="flex-1">{t("chat-sessioninsights.inspector_configured_group")}</span>
-                    <span className="tabular-nums text-ink-3">{t("chat-sessioninsights.inspector_order_count", { count: configured.length })}</span></>}
-                  headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-label text-ink-2 hover:bg-hover">
-                  <p className="px-2.5 py-1 text-submeta leading-relaxed text-ink-3">{t("chat-sessioninsights.inspector_configured_hint")}</p>
-                  {configured.map(service => row(service, b.key))}
-                </DisclosureSection>;
-              })}
-              {b.top.length > 0 && <DisclosureSection data-inspector-top lazy key={filter ? "found" : "top"} defaultOpen={Boolean(filter && b.top.some(s => !b.segments.includes(s)))}
-                header={t("chat-sessioninsights.inspector_top")}
-                headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-submeta text-ink-3 hover:bg-hover">
-                {b.top.map(s => row(s, b.key))}
-              </DisclosureSection>}
-              {!loading && !b.rows.length && <p className="px-2.5 pb-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_empty")}</p>}
-            </div>}
-          </section>;
+          return <Fragment key={b.key}>
+            {unattributedRow}
+            <section
+              data-inspector-group={b.bucketKey}
+              data-inspector-order-group={b.isOrder ? "" : undefined}
+              className={cx("mb-1.5", b.isOrder && "mt-2 border-t border-line pt-2")}
+            >
+              <button type="button" aria-expanded={open} disabled={Boolean(filter) && !b.isOrder} onClick={() => {
+                if (!open) {
+                  if (b.bucketKey) select(b.bucketKey);
+                  else setCollapsed(old => { const next = new Set(old); next.delete(b.key); return next; });
+                } else {
+                  setCollapsed(old => new Set(old).add(b.key));
+                }
+              }} className="flex min-h-9 w-full items-center gap-2 rounded-lg px-2 text-left text-label font-semibold hover:bg-hover">
+                <Icon name="chevron" size={12} className={cx("shrink-0 text-ink-3", !open && "-rotate-90")} />
+                <span className="size-2 shrink-0 rounded-full" style={{ backgroundColor: b.color }} />
+                <span className="min-w-0 flex-1 truncate">{b.label}</span>
+                <span className="shrink-0 text-submeta font-normal tabular-nums text-ink-3">{b.meta}</span>
+              </button>
+              {open && <div className="pl-3" data-inspector-order-list={b.isOrder ? "" : undefined}>
+                {grouped ? turnRows(b.key) : b.segments.map(s => {
+                  if (b.isOrder) return row(s, b.key, data.sendOrder.indexOf(s) + 1);
+                  if (!s.server?.configured_only) return row(s, b.key);
+                  if (s !== configured[0]) return null;
+                  return <DisclosureSection key={filter || "configured"} defaultOpen={Boolean(filter)} lazy
+                    header={<><span className="flex-1">{t("chat-sessioninsights.inspector_configured_group")}</span>
+                      <span className="tabular-nums text-ink-3">{t("chat-sessioninsights.inspector_order_count", { count: configured.length })}</span></>}
+                    headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-label text-ink-2 hover:bg-hover">
+                    <p className="px-2.5 py-1 text-submeta leading-relaxed text-ink-3">{t("chat-sessioninsights.inspector_configured_hint")}</p>
+                    {configured.map(service => row(service, b.key))}
+                  </DisclosureSection>;
+                })}
+                {b.top.length > 0 && <DisclosureSection data-inspector-top lazy key={filter ? "found" : "top"} defaultOpen={Boolean(filter && b.top.some(s => !b.segments.includes(s)))}
+                  header={t("chat-sessioninsights.inspector_top")}
+                  headerClassName="flex min-h-8 w-full items-center gap-2 rounded-lg px-2.5 text-submeta text-ink-3 hover:bg-hover">
+                  {b.top.map(s => row(s, b.key))}
+                </DisclosureSection>}
+                {!loading && !b.rows.length && <p className="px-2.5 pb-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_empty")}</p>}
+              </div>}
+            </section>
+          </Fragment>;
         })}
         {filter && !active && <p className="p-3 text-label text-ink-3">{t("chat-sessioninsights.inspector_no_results")}</p>}
         {data.limited && <p className="p-2 text-submeta text-ink-3">{t("chat-sessioninsights.inspector_limited")}</p>}

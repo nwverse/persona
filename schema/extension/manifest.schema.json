@@ -196,7 +196,7 @@
       "required": ["id"]
     },
     "Exports": {
-      "description": "Extension points it opens to other extensions: they contribute under contributes[\"<this id>.<point id>\"] and depend on it.",
+      "description": "Extension points it opens to other extensions: they contribute under contributes[\"<this id>.<point id>\"]. Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner is listed in depends, those same cases block the contributor with needs_setup as before.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -211,7 +211,8 @@
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"},
         "version": {"type": "integer", "minimum": 1},
         "description": {"type": "string"},
-        "schema": {"description": "Each contribution's JSON Schema, in the configuration's subset (docs \"Configuration: the form subset\"); id is always there and required."}
+        "invoke_http": {"description": "When true, a contribution may name its own HTTP endpoint with invoke_path and the point owner can POST to it through /api/v1/extensions/<contributor>/<invoke_path>. Default false; other points are unchanged.", "type": "boolean"},
+        "schema": {"description": "Each contribution's JSON Schema, in the configuration's subset (docs \"Configuration: the form subset\"); id is always there and required. When invoke_http is true, require invoke_path as well."}
       },
       "required": ["id", "version"]
     },
@@ -1615,7 +1616,7 @@
           "description": "Full pages only. Another declarative full page in this extension to open when this page is unsupported."
         },
         "hosts": {"type": "array", "items": {"$ref": "#/$defs/Host"}, "description": "launcher_section only."},
-        "icon": {"$ref": "view.schema.json#/$defs/NavIcon", "description": "nav_page only."},
+        "icon": {"$ref": "view.schema.json#/$defs/NavIcon", "description": "A nav_page, or a side_panel opened from a conversation (conversation)."},
         "icon_color": {"$ref": "view.schema.json#/$defs/Color", "description": "nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the owner chose Colored sidebar icons (#10822); without it the icon stays the sidebar's neutral ink."},
         "opens": {"type": "string", "description": "overview_card, capsule_card and widget only: a nav_page or extension_page of the same extension."},
         "connector": {"type": "string", "description": "inbox_item only: one of the extension's own connectors."},
@@ -1623,7 +1624,8 @@
         "refresh_minutes": {"type": "integer", "minimum": 15, "maximum": 1440, "description": "widget only: how often the widget is drawn again on its own (30 when not said)."},
         "group": {"$ref": "#/$defs/UIGroup", "description": "nav_page only: the sidebar group the page goes in unless the user put it elsewhere (#9071). Title translated in l10n's groups."},
         "web_bundle": {"$ref": "#/$defs/WebBundle", "description": "An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime."},
-        "upload": {"$ref": "#/$defs/UIUpload", "description": "Full pages and side panels only: the files a button of this page (action.upload) may take from the user."}
+        "upload": {"$ref": "#/$defs/UIUpload", "description": "Full pages and side panels only: the files a button of this page (action.upload) may take from the user."},
+        "conversation": {"type": "boolean", "description": "Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for Agent sessions."}
       },
       "required": ["id", "title", "placement"],
       "anyOf": [
@@ -1749,6 +1751,7 @@
         "images_in": {"type": "boolean"},
         "images_out": {"type": "boolean", "description": "It can send pictures: the hub puts an answer's pictures in channel.send's images instead of leaving them as Markdown in the text."},
         "files_in": {"type": "boolean"},
+        "files_out": {"type": "boolean", "description": "It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as text."},
         "voice_in": {"type": "boolean"},
         "format": {"type": "string", "enum": ["markdown", "plain"]},
         "max_text": {"type": "integer", "minimum": 0},

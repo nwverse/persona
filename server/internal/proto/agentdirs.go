@@ -3,6 +3,7 @@ package proto
 import (
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -276,6 +277,57 @@ func DirPatternMatchedOn(dir, home, real string, patterns []string) string {
 		}
 	}
 	return ""
+}
+
+// DirPatternMayMatch is DirPatternMatchedOn for a computer whose home nobody has said yet: whether one of patterns may match dir. "~" may
+// then be any folder above. A home that dir and a pattern name under two roots (/home/<name>, /data/home/<name>) is one, as when it is
+// reached through a link.
+func DirPatternMayMatch(dir string, patterns []string) bool {
+	return slices.ContainsFunc(patterns, func(p string) bool {
+		one, homes, home, real := []string{p}, []string(nil), "", ""
+		switch {
+		case strings.HasPrefix(p, "~"):
+			homes, _ = foldersOf(dir)
+		case strings.HasPrefix(dir, "~"):
+			homes, _ = foldersOf(p)
+		default:
+			_, home = foldersOf(dir)
+			if _, real = foldersOf(p); real != "" {
+				pattern, name := path.Base(slashed(real)), path.Base(slashed(home))
+				if WindowsPath(home) && WindowsPath(real) {
+					pattern, name = strings.ToLower(pattern), strings.ToLower(name)
+				}
+				if same, _ := path.Match(pattern, name); !same {
+					home, real = "", ""
+				}
+			}
+		}
+		return DirPatternMatchedOn(dir, home, real, one) != "" ||
+			slices.ContainsFunc(homes, func(home string) bool { return DirPatternMatchedOn(dir, home, "", one) != "" })
+	})
+}
+
+func slashed(p string) string { return strings.ReplaceAll(p, `\`, "/") }
+
+// foldersOf are the folders above p, the root left out, and home is p or the one of them that is named as homes are: …/home/<name> or
+// …/Users/<name>, "" when none is. Of a path that is not absolute there are none.
+func foldersOf(p string) (folders []string, home string) {
+	if !NodeAbs(p) {
+		return nil, ""
+	}
+	above, slash := "", slashed(p)
+	for i := 1; i <= len(slash); i++ {
+		if i < len(slash) && slash[i] != '/' || slash[i-1] == '/' {
+			continue
+		}
+		if in := path.Base(above); home == "" && above != "" && (strings.EqualFold(in, "home") || strings.EqualFold(in, "users")) {
+			home = p[:i]
+		}
+		if above = slash[:i]; i < len(slash) {
+			folders = append(folders, p[:i])
+		}
+	}
+	return folders, home
 }
 
 // HiddenAgentDir is one Agent folder rule of a computer: its sessions are blocked (Action AgentDirBlock: not collected,

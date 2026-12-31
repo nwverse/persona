@@ -13,72 +13,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestListHomeAliasRefreshesAfterExpiry(t *testing.T) {
-	root := t.TempDir()
-	before, after := filepath.Join(root, "before"), filepath.Join(root, "after")
-	for _, dir := range []string{before, after} {
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	home := filepath.Join(root, "home")
-	pointLink := func(target string) {
-		t.Helper()
-		if err := os.Remove(home); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, home); err != nil {
-			t.Fatal(err)
-		}
-	}
-	pointLink(before)
-	var cache listHomeAlias
-	now := time.Now()
-	calls := 0
-	lookup := func(path string) string {
-		calls++
-		return realHome(path)
-	}
-	first, err := localpath.EvalPathLinks(before)
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := localpath.EvalPathLinks(after)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := cache.resolve(home, now, lookup); got != first {
-		t.Fatalf("initial home alias = %q, want %q", got, first)
-	}
-	pointLink(after)
-	if got := cache.resolve(home, now.Add(listHomeAliasTTL-time.Nanosecond), lookup); got != first || calls != 1 {
-		t.Fatalf("home alias before expiry = %q with %d resolutions, want %q with one", got, calls, first)
-	}
-	if got := cache.resolve(home, now.Add(listHomeAliasTTL), lookup); got != second || calls != 2 {
-		t.Fatalf("home alias at expiry = %q with %d resolutions, want %q with two", got, calls, second)
-	}
-}
-
-func TestListHomeAliasCachesEmptyResolution(t *testing.T) {
-	var cache listHomeAlias
-	now := time.Now()
-	home := t.TempDir()
-	calls := 0
-	lookup := func(string) string {
-		calls++
-		return ""
-	}
-	cache.resolve(home, now, lookup)
-	cache.resolve(home, now.Add(time.Second), lookup)
-	if calls != 1 {
-		t.Fatalf("resolved an unchanged home %d times before expiry, want one", calls)
-	}
-}
 
 func TestCodexListPassSkipsPathLookupsWithEmptyBlocklist(t *testing.T) {
 	n := &Node{home: t.TempDir(), codices: newCodexRegistry()}
@@ -208,8 +146,8 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	n.state.put(sidA, sessionState{Cwd: roomCwd})
-	n.state.put(sidB, sessionState{Cwd: mkdir(t, filepath.Join(home, "project"))})
+	recordtest.Put(n.state, sidA, recordtest.Row{Cwd: roomCwd})
+	recordtest.Put(n.state, sidB, recordtest.Row{Cwd: mkdir(t, filepath.Join(home, "project"))})
 
 	pass := newListRound()
 	resolved := map[string]int{}
@@ -238,12 +176,12 @@ func TestGuestLookupChecksTheSessionRecordWithThePass(t *testing.T) {
 
 func BenchmarkGuestLookupInListPass(b *testing.B) {
 	home := b.TempDir()
-	n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newState()}
+	n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newRecords()}
 	cwd := filepath.Join(home, "work", "project")
 	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		b.Fatal(err)
 	}
-	n.state.put(sidB, sessionState{Cwd: cwd})
+	recordtest.Put(n.state, sidB, recordtest.Row{Cwd: cwd})
 	b.ReportAllocs()
 	for b.Loop() {
 		pass := newListRound()
@@ -262,9 +200,9 @@ func TestListPassAssistantChecks(t *testing.T) {
 	const oldID, recentID = "agy-" + agyTestID, "agy-" + agyOtherTestID
 	now := time.Now()
 	for _, id := range []string{oldID, recentID} {
-		n.state.put(id, sessionState{Cwd: cwd, Launcher: agyAgent})
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: cwd, Launcher: agyAgent})
 	}
-	n.modes[recentID] = sessionModes{Mode: proto.ModePlan}
+	n.settings.Note(recentID, proto.ModePlan, "", time.Now())
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
 	readyAs(h, agyRuntimeID, "")
@@ -274,7 +212,7 @@ func TestListPassAssistantChecks(t *testing.T) {
 	})
 	writeTranscript(t, home, cwd, sidA, now.Add(-time.Hour), `{"type":"custom-title","customTitle":"Stopped work"}`,
 		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"`+strings.Repeat("done ", 600)+`"}]}}`)
-	n.state.put(sidA, sessionState{Cwd: room})
+	recordtest.Put(n.state, sidA, recordtest.Row{Cwd: room})
 
 	// A held lock makes a non-assistant row view only. Keep the external process scan out of the fixture.
 	n.agyOutside.Seed(now.Add(time.Hour), map[string]agyinput.OutsideHolder{})
@@ -340,7 +278,7 @@ func TestListPassAssistantChecksResolvePathsOnce(t *testing.T) {
 		cwd := mkdir(t, filepath.Join(before, "guest-meeting", id))
 		paths = append(paths, cwd)
 		for _, sid := range []string{id, "agy-" + id} {
-			n.state.put(sid, sessionState{Cwd: cwd})
+			recordtest.Put(n.state, sid, recordtest.Row{Cwd: cwd})
 		}
 		runtimes = append(runtimes, proto.Session{SessionID: "agy-" + id, Agent: agyAgent, Status: proto.StatusDone, UpdatedAt: now})
 		stopped = append(stopped, proto.Session{SessionID: id, Agent: "claude", Status: proto.StatusOffline})
@@ -398,8 +336,8 @@ func TestListPassAssistantChecksForkableRuntime(t *testing.T) {
 	const id = "paseo-" + sidA
 	now := time.Now()
 	path := writeTranscript(t, home, cwd, sidA, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-	n.setPath(sidA, path)
-	n.state.put(id, sessionState{Cwd: room})
+	n.localTranscripts.Paths().SetNow(sidA, path)
+	recordtest.Put(n.state, id, recordtest.Row{Cwd: room})
 	n.runtimes = newRuntimeRegistry()
 	h := n.runtimes.add(nil)
 	h.ready, h.hello.Runtime = true, proto.EnginePaseo
@@ -449,8 +387,8 @@ func TestListPassGuestDirCanFork(t *testing.T) {
 		id := "paseo-" + tc.transcriptID
 		// All transcripts are ordinary, so the guest decision comes from the session's cwd.
 		path := writeTranscript(t, home, ordinary, tc.transcriptID, now, `{"type":"custom-title","customTitle":"Runtime work"}`)
-		n.setPath(tc.transcriptID, path)
-		n.state.put(id, sessionState{Cwd: tc.cwd})
+		n.localTranscripts.Paths().SetNow(tc.transcriptID, path)
+		recordtest.Put(n.state, id, recordtest.Row{Cwd: tc.cwd})
 		transcripts[id] = tc.transcriptID
 		sessions = append(sessions, proto.Session{
 			SessionID: id, SourceKind: proto.SourceRuntime, Agent: "claude", Cwd: tc.cwd, Status: proto.StatusDone, UpdatedAt: now,

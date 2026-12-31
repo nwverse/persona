@@ -48,7 +48,7 @@ func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 	t.Helper()
 	f := cliTestBash(t)
 	f.n.dir = dataDir
-	f.n.keeperState = newAssistantKeeper()
+	residentOf(f.n)
 	f.n.Version = version
 	exe := filepath.Join(t.TempDir(), "persona-node")
 	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"), 0o700); err != nil {
@@ -58,24 +58,38 @@ func residentFixture(t *testing.T, dataDir, version string) *cliFixture {
 	return f
 }
 
-// exitHot is the end of a node process on a hot update: its connection hands the conversations to the keeper, the
-// worker arms the handover, and the keeper's stopAll hands the runners to the next image.
+// exitHot is the end of a node process on a hot update: its connection leaves the conversations to the next one, the
+// worker arms the handover, and the resident node's end hands the runners to the next image.
 func exitHot(t *testing.T, f *cliFixture, updateID string) {
 	t.Helper()
-	f.n.mu.Lock()
-	stop := f.n.keeper().keep(f.n, f.n.processes.Drain())
-	f.n.mu.Unlock()
-	if len(stop) > 0 {
-		t.Fatalf("keeper refused %d conversations", len(stop))
+	if stop := f.n.leaves(); len(stop) > 0 {
+		t.Fatalf("the hand-over refused %d conversations", len(stop))
 	}
 	ArmRunnerHandover(updateID)
-	f.n.keeper().stopAll()
+	f.n.handsOn.End(residentEnd{}, keeperStopGrace, keeperKillWait)
 }
 
 func deltaHellos(f *cliFixture) int {
 	f.fh.mu.Lock()
 	defer f.fh.mu.Unlock()
 	return strings.Count(strings.Join(f.fh.deltas, "\n"), "hello")
+}
+
+// hellosShown counts how often the answer came up for one following these nodes in turn. Live text is the whole text
+// being written, so a node that takes a turn over sends it again: that is the same answer until the text changes.
+func hellosShown(nodes ...*cliFixture) (shown int) {
+	last := ""
+	for _, f := range nodes {
+		f.fh.mu.Lock()
+		for _, text := range f.fh.deltas {
+			if text != last && strings.Contains(text, "hello") {
+				shown++
+			}
+			last = text
+		}
+		f.fh.mu.Unlock()
+	}
+	return shown
 }
 
 // The whole hot update, with a real runner process: node A runs a conversation in a runner, commits an update and
@@ -141,7 +155,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if err := recordHotCommit(dir, "u1", "v2", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	recordRunnersOnce(a.n.keeper())
+	recordRunnersOnce()
 	meta := p.RunnerProc().Meta()
 	gatePath, _ := noderunner.GatePath(dir, id)
 
@@ -210,11 +224,11 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if err := runnerHandoverConfirmable("v2"); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("confirmable before the takeover: %v", err)
 	}
-	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
+	if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); !errors.Is(err, errRunnerHandoverIncomplete) {
 		t.Fatalf("node.update.confirm before the takeover: %v", err)
 	}
 	bf.n.installRunnerAdoptions()
-	adopted := bf.n.keeper().adopt(bf.n)
+	adopted := bf.n.takeOverAssistants()
 	bf.n.resumeAssistants(adopted)
 	if len(adopted) != 1 || adopted[0].ID() != id || adopted[0].StartupCatalog() != "launch" {
 		t.Fatalf("adopted %v", adopted)
@@ -256,7 +270,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		return strings.Count(fileText(t, filepath.Join(cliDir, "stdin.jsonl")), `"type":"user"`) >= 3
 	})
 	cliWait(t, "B's own turn answered", func() bool { return deltaHellos(bf) >= 2 })
-	if _, err := bf.n.updateSvc.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
+	if _, err := bf.n.updater.Handle(ctx, "node.update.confirm", json.RawMessage(`{"version":"v2"}`)); err != nil {
 		t.Fatalf("node.update.confirm after the takeover: %v", err)
 	}
 	if _, err := os.Stat(runnerTxPath(dir)); !errors.Is(err, os.ErrNotExist) {
@@ -264,7 +278,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	}
 
 	// B dies without handing over: only its periodic record says how far it got.
-	recordRunnersOnce(bf.n.keeper())
+	recordRunnersOnce()
 	b, _ = os.ReadFile(runnerRecordPath(dir, id))
 	var brec runnerRecord
 	if json.Unmarshal(b, &brec) != nil || brec.LastSeq <= rec.LastSeq || brec.ParentTextAt.IsZero() {
@@ -276,7 +290,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	cf := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	cf.n.installRunnerAdoptions()
-	again := cf.n.keeper().adopt(cf.n)
+	again := cf.n.takeOverAssistants()
 	if len(again) != 1 {
 		t.Fatal("the rolled-back image did not take the runner over")
 	}
@@ -287,7 +301,7 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 		t.Fatalf("C's take back report %+v", r)
 	}
 	r := again[0]
-	if got := recordOf(r, 0, nil).ParentTextAt; !got.Equal(brec.ParentTextAt) {
+	if got := recordOf(r, 0).ParentTextAt; !got.Equal(brec.ParentTextAt) {
 		t.Fatalf("rollback restored parent text time %v, want %v", got, brec.ParentTextAt)
 	}
 	time.Sleep(300 * time.Millisecond) // sleep-ok: settle the rolled-back image's replay stream before asserting no prior answers replay
@@ -407,7 +421,7 @@ func TestRunnerHandoverResumeFailureLeavesGeneration(t *testing.T) {
 	if committed, _ := store.Committed(); committed != 1 {
 		t.Fatalf("the take back left generation 1 open: committed %d", committed)
 	}
-	if got := c.n.keeper().adopt(c.n); len(got) != 0 {
+	if got := c.n.takeOverAssistants(); len(got) != 0 {
 		t.Fatalf("took over %d sessions of nothing", len(got))
 	}
 }
@@ -477,7 +491,7 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 	bf := residentFixture(t, dir, "v2")
 	adoptOrReclaimRunnersIn(ctx, dir, "v2", func(string, ...any) {})
 	bf.n.installRunnerAdoptions()
-	adopted := bf.n.keeper().adopt(bf.n)
+	adopted := bf.n.takeOverAssistants()
 	if len(adopted) != 1 {
 		t.Fatal("node B did not take the runner over")
 	}
@@ -513,7 +527,7 @@ func TestRunnerHandoverAcrossRealNodeProcesses(t *testing.T) {
 // When this process cannot hand sessions over at an update's exit, runner hosting still runs every headless
 // Claude conversation in a detached runner, but the node announces no session-host capability (and no legacy
 // runner/hot-update names), reports no node.info.handover (so the hub keeps the legacy deployment), the read-only
-// busy inventory still sees busy conversations, ArmRunnerHandover is a no-op (so stopAll stops the runner), and
+// busy inventory still sees busy conversations, ArmRunnerHandover is a no-op (so the end stops the runner), and
 // startup reclaims orphaned runners and drops leftover handover records. Two causes close the gate the same way.
 
 // A platform with neither in-place exec nor a supervisor's Spawn restart.
@@ -625,7 +639,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	meta2 := q.RunnerProc().Meta()
-	if err := writeRunnerRecord(dir, recordOf(q, 0, nil), nil); err != nil {
+	if err := writeRunnerRecord(dir, recordOf(q, 0), nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := writeRunnerTx(dir, &runnerTx{ID: "u-stale", Target: "v2", Runners: []string{id2}, Exited: true}); err != nil {
@@ -645,7 +659,7 @@ func runnerHandoverGatedOff(t *testing.T) {
 		t.Fatalf("stale update.json kept: %v", err)
 	}
 	c.n.installRunnerAdoptions()
-	if got := c.n.keeper().adopt(c.n); len(got) != 0 {
+	if got := c.n.takeOverAssistants(); len(got) != 0 {
 		t.Fatalf("adopted %d conversations without an exit handover", len(got))
 	}
 }
@@ -728,30 +742,17 @@ func (s failedStream) Close() error { s.owner.closed++; return nil }
 
 func TestRunnerHandoverFailedRestoreReleasesExactlyOnce(t *testing.T) {
 	n, _ := testNode(t)
-	n.keeperState = newAssistantKeeper()
+	k := residentOf(n)
 	h := &failedAdoption{}
 	e := sessionhost.Hosted{Conv: "missing", Runtime: "unsupported", HostImpl: sessionhost.ImplNodeRunner}
-	if n.restoreRunner(t.Context(), h, e, failedStream{owner: h}) || h.closed != 1 || h.released != 1 || n.keeper().sessions.Len() != 0 {
-		t.Fatalf("closed %d, released %d, kept %d", h.closed, h.released, n.keeper().sessions.Len())
+	if n.restoreRunner(t.Context(), h, e, failedStream{owner: h}) || h.closed != 1 || h.released != 1 || k.holder("missing") != nil || len(n.takeOverAssistants()) != 0 {
+		t.Fatalf("closed %d, released %d, kept %v", h.closed, h.released, k.holder("missing"))
 	}
-}
-
-// In these in-process switches the old exit must stay at Spawn. Canceling
-// it before the new image takes over would run the old image's rollback.
-func parkResidentExit(t *testing.T) {
-	runnerHandover.Lock()
-	stop := runnerHandover.exitStop
-	runnerHandover.exitStop = nil
-	runnerHandover.Unlock()
-	if stop == nil {
-		t.Fatal("no exit")
-	}
-	t.Cleanup(stop)
 }
 
 var replayResident = handovertest.Resident{
 	StoreDir: runnerHandoverStoreDir, ID: newUUID, RecordPath: runnerRecordPath, Scan: adoptOrReclaimRunnersIn,
-	Exit: func(t *testing.T) { ArmRunnerHandover(""); newAssistantKeeper().stopAll(); parkResidentExit(t) },
+	Exit: func(t *testing.T) { ArmRunnerHandover(""); newResidentShare().end() },
 }
 
 type blockRunnerCommit = handovertest.BlockRunnerCommit
@@ -776,13 +777,13 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 		if e := p.Control(t.Context(), map[string]any{"subtype": "set_permission_mode", "mode": "default"}); e != nil {
 			t.Fatal(e)
 		}
-		p.BeginTurn("", modelExecution{}.Execution, nil, false, false)
+		p.HoldTurn()
 		runnerHandover.Lock()
 		runnerHandover.dataDir = dir
 		runnerHandover.Unlock()
 		meta := p.RunnerProc().Meta()
 		var b *cliFixture
-		store, first, alive := replayResident.Gap(t, dir, id, name, meta, func() { exitHot(t, a, ""); parkResidentExit(t) }, func() {
+		store, first, alive := replayResident.Gap(t, dir, id, name, meta, func() { exitHot(t, a, "") }, func() {
 			runnerHandover.Lock()
 			runnerHandover.dataDir = ""
 			runnerHandover.Unlock()
@@ -818,7 +819,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 		}
 		var recoverDisk func()
 		if name == "persistent" {
-			recoverDisk = replayResident.BlockStorage(t, dir, func(ctx context.Context) { recordRunners(ctx, b.n.keeper()) })
+			recoverDisk = replayResident.BlockStorage(t, dir, recordRunners)
 		}
 		if name == "during" {
 			// AttachWithTransport joins Serve before draining the keeper.
@@ -847,7 +848,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			b.n.installRunnerAdoptions()
 			replayResident.Installed(t, dir, id)
 		}
-		adopted := b.n.keeper().adopt(b.n)
+		adopted := b.n.takeOverAssistants()
 		if len(adopted) != 1 {
 			t.Fatalf("adopted %d", len(adopted))
 		}
@@ -856,10 +857,9 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 		if recoverDisk != nil {
 			recoverDisk()
 		}
-		total := deltaHellos(b)
+		total := hellosShown(b)
 		if name == "during" || name == "after" {
 			exitHot(t, b, "")
-			parkResidentExit(t)
 			next, err := store.Current()
 			if err != nil || next.Generation != 2 || len(next.Entries) != 1 || next.Entries[0].OutSeq <= first.Entries[0].OutSeq {
 				t.Fatalf("stale second cut: %v, %v", next.Generation, err)
@@ -867,7 +867,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 			adoptOrReclaimRunnersIn(t.Context(), dir, "again", t.Logf)
 			c := residentFixture(t, dir, "again")
 			c.n.installRunnerAdoptions()
-			adopted = c.n.keeper().adopt(c.n)
+			adopted = c.n.takeOverAssistants()
 			if len(adopted) != 1 {
 				t.Fatalf("readopted %d", len(adopted))
 			}
@@ -877,7 +877,7 @@ func TestResidentConsecutiveReplay(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			total += deltaHellos(c)
+			total = hellosShown(b, c)
 		}
 		for _, q := range adopted {
 			defer q.Stop()

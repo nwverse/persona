@@ -139,6 +139,7 @@ type taskReviewArgs struct {
 	// each with what it leads to) and what waiting costs.
 	WhyOwner      string             `json:"why_owner"`
 	Options       []taskReviewOption `json:"options"`
+	Depth         string             `json:"depth"`
 	CostOfWaiting string             `json:"cost_of_waiting"`
 	QuestionQuote string             `json:"question_quote"`
 	// needs_user: the decision can wait for the next daily briefing instead of a push now (#4930, decision_wait.go).
@@ -289,6 +290,13 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 			return taskReviewCall{}, policy.Required(err)
 		}
 		decision, decided = d, true
+		decision.Depth = a.Depth
+	}
+	if err := assistantwire.ValidateDepth(a.Depth); err != nil {
+		return taskReviewCall{}, err
+	}
+	if a.Depth != "" && !decided {
+		return taskReviewCall{}, errors.New("depth requires a decision")
 	}
 	recommendedHasFollowUp := decided && len(decision.OptionFollowUps) > 0 && decision.OptionFollowUps[0] != nil
 	hasParkFields := strings.TrimSpace(a.Until) != "" || strings.TrimSpace(a.WaitingOn) != "" || a.Evidence != nil
@@ -332,7 +340,7 @@ func (s *Service) verifiedOwnerAutoReviewDecision(ctx context.Context, t Todo, i
 	return id
 }
 
-func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (string, error) {
+func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage, report ...*todobook.ReviewOutcome) (string, error) {
 	modelLed := s.autonomousOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
 	rc, err := readTaskReviewArgs(ctx, args, modelLed, time.Now(), s.settings(ctx).Features.On(featurechannel.FeatureCoveredByTask()))
@@ -358,6 +366,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	t, ok := s.todoNow(a.TodoID)
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
+	}
+	verdict := a.Verdict
+	if len(report) != 0 {
+		defer func() { report[0].Record(t.ID, verdict, a.UserCheck) }()
 	}
 	// Covered-by registration (#31238): gate + target validation before any review write. The write-boundary guard
 	// re-checks the target so a closing race cannot leave an edge to a terminal task.
@@ -542,7 +554,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if err != nil {
 		return "", err
 	}
-	verdict, note := a.Verdict, clip(a.Note, 2000)
+	note := clip(a.Note, 2000)
 	if verdict == todobook.ReviewRework {
 		if err := s.preflightRolePipelineRework(ctx, t, note, checks, time.Now().UTC()); err != nil {
 			return "", err
@@ -1165,6 +1177,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				r.DecisionKey = intent.Key()
 				r.WhyOwner, r.Headline, r.Reason, r.EvidenceDetail, r.Recommend = decision.WhyOwner, decision.Headline, decision.Reason, decision.EvidenceDetail, decision.Recommend
 				r.VisualEvidence = decision.VisualEvidence.Clone()
+				r.Depth = decision.Depth
 				r.Options, r.CostOfWaiting, r.CanWait = decision.Options, decision.CostOfWaiting, held
 				if parkDelayConsent {
 					r.ParkDelay = &parkDelayState{Reason: park.Reason, Until: park.Until, WaitingOn: park.WaitingOn, Evidence: park.Evidence.Clone(), Supervisor: self}
@@ -1633,8 +1646,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	s.clearBacklogHintForTask(self, t.ID)
 	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
 		reason := "routed to the collaboration pipeline's writable producing stage"
-		stalled := v.StalledReworkRoundsOf()
-		return reworkescalation.Reply(v.Round, reworkCap, todobook.MaxTotalReworkRounds, reason, a.ReworkKind, stalled, modelLed), nil
+		return reworkescalation.Reply(v.Round, reworkCap, todobook.MaxTotalReworkRounds, reason, a.ReworkKind, v.StalledReworkRoundsOf(), modelLed, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), v.ReworkReviews())), nil
 	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
@@ -1646,11 +1658,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 // the root package keeps only the thin review projection and delegation.
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool, context.Context) {
 	_, publishSamples := ctx.Value(reworkReviewerKey{}).(resumeReview)
-	reviews := v.Reviews
-	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(reviews), func(i int) dc.ReworkReview {
-		r := reviews[i]
-		return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
-	}, kind, text, publishSamples, s.logf)
+	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(v.Reviews), v.ReworkReviews(), kind, text, publishSamples, s.logf)
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
@@ -1772,7 +1780,7 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, disposition ac
 	if !ok {
 		return db.ErrTodoNotFound
 	}
-	if root.DoneAt != nil || root.Cancelled() || root.IsConcern() || isAskTodo(root.ID) || isOutsideDecisionTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
+	if root.DoneAt != nil || root.Cancelled() || root.IsConcern() || isAskTodo(root.ID) || isOutsideDecisionTodo(root.ID) || todobook.EffectiveItemType(root, false) == db.ItemTypePersonal {
 		return nil
 	}
 	open := func(t Todo) bool {
@@ -1963,13 +1971,8 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		if !ok {
 			return nil, nil, db.ErrTodoNotFound
 		}
-		row = db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID,
-			ReopenedAt: t.ReopenedAt}
+		row = t.ReviewedRow(close.expected.CoveredBy)
 		reviewClose(&row, close.reason, close.accepted, now)
-		t.KeepPlan(&row)
-		if close.expected.CoveredBy != "" {
-			row.CoveredBy = close.expected.CoveredBy
-		}
 	}
 	var before Todo
 	var activityErr error

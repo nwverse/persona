@@ -1,6 +1,7 @@
+import { lazyPart, lazy } from "../LazyPart";
 import { useRpgRoleIcons } from "../../ui/RpgRoleIcon";
 // Transcript notices, recaps and model errors. Background continuation belongs to the normal execution summary.
-import { lazy, memo, Suspense, useId, useMemo, useState } from "react";
+import { lazy as reactLazy, memo, Suspense, useId, useMemo, useState } from "react";
 import { lineItemIds } from "../../lib/chat-search";
 import { useChatContext } from "./chat-context";
 import { useExpanded } from "./expanded";
@@ -9,7 +10,7 @@ import { ago, clock } from "../../lib/format";
 import { retryable, compactResendKind, CONTEXT_STALLED_CODE, CONTEXT_TOO_LONG_CODE, MEDIA_BUDGET_CODE, type APIErrorInfo } from "../../lib/api-errors";
 import type { RefusedTurn } from "./RefusalNotice";
 import type { RecoveryExhaustedView } from "../../lib/model-fallback";
-import { runAction, turnErrorFix, type TurnFix } from "../../lib/readiness";
+import { runAction, TURN_FIX_CODES, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
 import { isInterruptNotice, type ChatLine, type OpenRecap, type Segment, type UserMessage } from "../../lib/turns";
 import { quotaLimitLabel } from "../../lib/usage-limit";
@@ -23,22 +24,23 @@ import { Icon } from "../../ui/icons";
 import { MarkdownOnDemand } from "../../ui/MarkdownOnDemand";
 import { SegmentView, type RenderTraceInput } from "./SegmentView";
 import { LatestReplyId } from "./latest-message-time";
-import { CompactDivider } from "./Steps";
+import { CompactDivider } from "./CompactDivider";
 import { t } from "../../i18n";
 import { ScrollFold } from "./fold-scroll";
 import { lazyPage } from "../../lib/lazy-page";
 
+import { turnErrorHelp } from "../after-paint";
 import { OverlayBoundary } from "../LazyOverlay";
 import { CollaborationHeader, ROLE_ACTIVITY_SURFACE, roleActivityBinding } from "./CollaborationHeader";
-import { summarizeBackgroundRound } from "./background-round-summary";
+import { summarizeBackgroundRound, supervisionRoundTaskTitle } from "./background-round-summary";
 import { rowLoading } from "../../ui/row-loading";
 
 export const APIErrorDetails = lazyPage(() => import("./APIErrorDetails").then((m) => m.APIErrorDetails));
-export const RefusalNotice = lazyPage(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
-export const RefusalUpdatesPausedLine = lazyPage(() => import("./RefusalUpdatesPausedLine").then((m) => m.RefusalUpdatesPausedLine));
-const RefusedTurnRecovery = lazy(() => import("./RefusalNotice").then((m) => ({ default: m.RefusedTurnRecovery })));
+export const RefusalNotice = lazyPart(() => import("./RefusalNotice").then((m) => m.RefusalNotice));
+export const RefusalUpdatesPausedLine = lazyPart(() => import("./RefusalUpdatesPausedLine").then((m) => m.RefusalUpdatesPausedLine));
+const RefusedTurnRecovery = lazy(() => import("./RefusalNotice").then((m) => m.RefusedTurnRecovery));
 const EmptyResponse = lazy(() => import("./EmptyResponse"));
-const RecapDrawer = lazy(() => import("./RecapDrawer"));
+const RecapDrawer = reactLazy(() => import("./RecapDrawer"));
 const SupervisionTrace = lazy(() => import("./SupervisionTrace"));
 
 export interface LineProps {
@@ -46,6 +48,7 @@ export interface LineProps {
   mid: string;
   sid: string;
   streaming?: string;
+  streamingItemId?: string;
   expandFold: (f: Item) => Promise<boolean | void>;
   /** A Persona conversation: a model error's text may name a fix in Persona's settings. */
   assistant?: boolean;
@@ -95,10 +98,10 @@ export const ChatLineView = memo(function ChatLineView(props: LineProps) {
   return props.bare ? body : <div className="contents" data-line={props.line.id}>{body}</div>;
 });
 
-function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, emptyExplained, dockTurnClock, liveLabel, plan, planSegs }: LineProps) {
+function LineBody({ line, mid, sid, streaming, streamingItemId, expandFold, assistant, launcher, fix, turnErrorCode, limit, exhausted, trace, renderTraceInput, busy, retryEmpty, emptyExplained, dockTurnClock, liveLabel, plan, planSegs }: LineProps) {
   switch (line.kind) {
     case "supervision":
-      return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} expandFold={expandFold} assistant={assistant} trace={trace} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
+      return <SupervisionLine line={line} mid={mid} sid={sid} launcher={launcher} streaming={streaming} streamingItemId={streamingItemId} expandFold={expandFold} assistant={assistant} trace={trace} dockTurnClock={dockTurnClock} liveLabel={liveLabel} />;
     case "background_fold":
       return null;
     case "segment":
@@ -113,6 +116,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           mid={mid}
           sid={sid}
           streaming={streaming}
+          streamingItemId={streamingItemId}
           batchedWords={!assistant}
           expandFold={expandFold}
           busy={busy}
@@ -143,14 +147,24 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
           info={line.info}
           count={line.count}
           at={line.item.ts}
-          fix={assistant ? (fix ?? turnErrorFix(line.info.code, launcher)) : null}
+          fix={assistant ? fix : null}
+          fixFor={assistant ? { launcher } : undefined}
           turnErrorCode={turnErrorCode}
-          exhausted={assistant && (fix ?? turnErrorFix(line.info.code, launcher)) ? null : exhausted}
+          exhausted={exhausted}
           refused={{ itemId: line.item.id }}
         />
       );
     }
   }
+}
+
+/** What to fix for an error of a Persona conversation (`fixFor`): the session's own fix (`given`), else what the error's
+ *  words say. `waiting`: there is a fix, and its words are not in yet (lib/turn-error-help.ts); the card then offers
+ *  nothing else in its place. */
+function useErrorFix(code: string | undefined, turnErrorCode: string | undefined, fixFor: { launcher?: string } | undefined, given?: TurnFix | null): { fix: TurnFix | null; waiting: boolean } {
+  const wanted = Boolean(fixFor) && !given && (TURN_FIX_CODES.has(code ?? "") || TURN_FIX_CODES.has(turnErrorCode ?? ""));
+  const help = turnErrorHelp.useModule(wanted);
+  return { fix: fixFor ? given ?? turnErrorFix(code, fixFor.launcher, help) : null, waiting: wanted && !help };
 }
 
 /** One readable outcome for a background round. Opening it shows the full transcript. */
@@ -175,8 +189,17 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
   }, manager);
   const name = activity ? resolvedRole.name : sourceLabel(source);
   const binding = activity ? roleActivityBinding(resolvedRole.engine, last?.replyModel?.answered) : undefined;
-  const title = activity ? (summary?.kind === "review" ? t("chat-supervision.activity_review", { title: summary.title }) : t("chat-supervision.activity_title")) : undefined;
-  const meta = activity ? (summary || hasProgress ? status : clock(last?.answer?.ts ?? last?.user?.ts ?? line.start)) : undefined;
+  const taskTitle = useMemo(() => (activity && !summary ? supervisionRoundTaskTitle(line) : undefined), [activity, summary, line]);
+  const title = activity
+    ? (summary?.kind === "review"
+        ? t("chat-supervision.activity_review", { title: summary.title })
+        : summary?.text || taskTitle || t("chat-supervision.activity_title"))
+    : undefined;
+  const meta = activity
+    ? (summary?.kind === "review" || (!summary && hasProgress)
+        ? status
+        : clock(last?.answer?.ts ?? last?.user?.ts ?? line.start))
+    : undefined;
   useReveal(scope, ids, () => {
     if (open) return;
     setOpen(true);
@@ -383,16 +406,17 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
       <RefusalUpdatesPausedLine session={pausedUpdates.session} canEdit={pausedUpdates.canEdit} offline={pausedUpdates.offline} />
     </Suspense>
   ) : null;
+  // the text-derived fix points at Persona's model settings: only for Persona's own conversations
+  const own = useErrorFix(line.info.code, turnErrorCode, assistant ? { launcher } : undefined, fix);
   const limitText = limit || quotaLimitLabel(line.info.raw, line.item.ts);
   if (limitText) return <>{<UsageLimitLine text={limitText} onDismiss={onDismiss} />}{pausedLine}</>;
   // Image-limit (#13045) and context-too-long (#24951) failures share the Compact-and-send-again recovery: no Fix-it
   // or ordinary Retry, and the card's own localized title/body keyed by the kind.
   const compactKind = compactResendKind(line.info.code, turnErrorCode);
-  // the text-derived fix points at Persona's model settings: only for Persona's own conversations
-  const f = !compactKind && assistant ? (fix ?? turnErrorFix(line.info.code, launcher)) : null;
+  const f = compactKind ? null : own.fix;
   // A fix-type error (sign-in, model route) keeps its own fix card: an exhausted marker never overrides it (#7824).
   // A safeguards refusal is no such error: why the other models failed too stays on its card.
-  const shownExhausted = f && !f.resend || compactKind ? null : exhausted;
+  const shownExhausted = f && !f.resend || compactKind || own.waiting ? null : exhausted;
   return (
     <>
       <APIErrorCard
@@ -402,7 +426,7 @@ export function ErrorBanner({ line, assistant, launcher, limit, fix, turnErrorCo
         fix={f}
         turnErrorCode={turnErrorCode}
         exhausted={shownExhausted}
-        onRetry={!compactKind && onRetry && (f ? f.action === "retry" || f.retry : shownExhausted || retryable(line.info)) ? onRetry : undefined}
+        onRetry={!compactKind && !own.waiting && onRetry && (f ? f.action === "retry" || f.retry : shownExhausted || retryable(line.info)) ? onRetry : undefined}
         onEditLastMessage={!assistant && line.info.code === "safeguards" ? onEditLastMessage : undefined}
         onCompactAndResend={compactKind ? onCompactAndResend : undefined}
         compactingToResend={compactingToResend}
@@ -423,7 +447,11 @@ function UsageLimitLine({ text, onDismiss }: { text: string; onDismiss?: () => v
 /** A model API error (cindy's error notice): why, in words, whether it passes by itself under it, then its actions; the
  *  ids, the status code, how many times in a row and the original are under "Error details". One the user must fix (not
  *  signed in, a wrong key, a model that is not there) says so instead, with "Fix it" (docs/assistant/onboarding.md 4.4). */
-function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix, turnErrorCode, onDismiss, exhausted, refused }: { refused?: RefusedTurn; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+function APIErrorCard({ info, count, at, onRetry, onEditLastMessage, onCompactAndResend, compactingToResend, fix: given, fixFor, turnErrorCode, onDismiss, exhausted: gaveUp, refused }: { refused?: RefusedTurn; info: APIErrorInfo; count: number; at?: string; onRetry?: () => void; onEditLastMessage?: () => void; onCompactAndResend?: () => void; compactingToResend?: boolean; fix?: TurnFix | null; fixFor?: { launcher?: string }; turnErrorCode?: string; onDismiss?: () => void; exhausted?: RecoveryExhaustedView | null }) {
+  // a record in the chat finds its fix by itself (`fixFor`); the banner has it already
+  const own = useErrorFix(info.code, turnErrorCode, fixFor, given);
+  const fix = fixFor ? own.fix : given;
+  const exhausted = fixFor && (fix || own.waiting) ? null : gaveUp;
   const compactKind = compactResendKind(info.code, turnErrorCode);
   const freshContext = compactKind === MEDIA_BUDGET_CODE || compactKind === CONTEXT_STALLED_CODE;
   let reason = fix ? fix.title : info.reason || t("chat-lines.reply_failed");

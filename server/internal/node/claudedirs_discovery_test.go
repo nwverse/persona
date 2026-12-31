@@ -3,6 +3,7 @@
 package node
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,7 +11,9 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -24,13 +27,13 @@ func retainedClaudeDirs(t testing.TB) (*Node, []string) {
 			t.Fatal(err)
 		}
 	}
-	n := &Node{home: home, dir: filepath.Join(home, "node"), state: &stateFile{Sessions: map[string]sessionState{}}}
+	n := &Node{home: home, dir: filepath.Join(home, "node"), state: newRecords()}
 
 	n.claudeDirs = newTestClaudeDirs(n)
 	testSetScan(n, func() map[int]claude.ProcEnv { return nil })
 	testSetBlocked(n, []string{"~/unused"})
 	for i := range 1000 {
-		n.state.Sessions[strconv.Itoa(i)] = sessionState{ConfigDir: dirs[i%len(dirs)]}
+		recordtest.Set(n.state, strconv.Itoa(i), recordtest.Row{ConfigDir: dirs[i%len(dirs)]})
 	}
 	return n, dirs
 }
@@ -79,7 +82,7 @@ func TestClaudeDiscoverySeesDirectoryChangesImmediately(t *testing.T) {
 	contains(profile, true)
 	n.claudeStartDir.Store(nil)
 	contains(profile, false)
-	n.state.put("new", sessionState{ConfigDir: profile})
+	recordtest.Put(n.state, "new", recordtest.Row{ConfigDir: profile})
 	contains(profile, true)
 	testSetBlocked(n, []string{profile})
 	contains(profile, false)
@@ -186,7 +189,7 @@ func temporaryClaudeDiscoveryNode(t *testing.T) (*Node, string, string) {
 	}
 	usageTempRootsAre(t, tempRoot)
 	n := &Node{home: home, dir: filepath.Join(home, "node"),
-		state: &stateFile{Sessions: map[string]sessionState{}}}
+		state: newRecords()}
 	return n, home, tempRoot
 }
 
@@ -235,7 +238,7 @@ func TestClaudeDiscoveryKeepsAmbiguousTemporaryRoots(t *testing.T) {
 	t.Run("another source", func(t *testing.T) {
 		n, _, tempRoot := temporaryClaudeDiscoveryNode(t)
 		root := claudeRoot(t, filepath.Join(tempRoot, "session"))
-		n.state.Sessions["s"] = sessionState{ConfigDir: root}
+		recordtest.Set(n.state, "s", recordtest.Row{ConfigDir: root})
 		completeEmptyClaudeScan(n)
 		if got := n.claudeDirsOwner().ExistingDirs(); !slices.Contains(got, root) {
 			t.Fatalf("session temporary root omitted: %v", got)
@@ -305,8 +308,8 @@ func TestPartialConfigureKeepsEarlierSettings(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(n.agentFilters) != 1 || n.agentFilters[0].Extension != "ext-a" {
-		t.Fatalf("agent filters = %+v, want ext-a", n.agentFilters)
+	if len(n.listPolicy.Filters()) != 1 || n.listPolicy.Filters()[0].Extension != "ext-a" {
+		t.Fatalf("agent filters = %+v, want ext-a", n.listPolicy.Filters())
 	}
 	if !n.claudeDirsOwner().AgentPathBlocked(dir) {
 		t.Fatalf("blocked agent dirs do not include %s", dir)
@@ -318,8 +321,8 @@ func TestPartialConfigureKeepsEarlierSettings(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(n.agentFilters) != 1 || n.agentFilters[0].Extension != "ext-a" {
-		t.Fatalf("omitted agent_filters were reset: %+v", n.agentFilters)
+	if len(n.listPolicy.Filters()) != 1 || n.listPolicy.Filters()[0].Extension != "ext-a" {
+		t.Fatalf("omitted agent_filters were reset: %+v", n.listPolicy.Filters())
 	}
 	if !n.claudeDirsOwner().AgentPathBlocked(dir) {
 		t.Fatalf("omitted agent_dirs_blocked were reset: %s is not blocked", dir)
@@ -331,8 +334,8 @@ func TestPartialConfigureKeepsEarlierSettings(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if len(n.agentFilters) != 0 {
-		t.Fatalf("explicit empty agent_filters = %+v, want cleared", n.agentFilters)
+	if len(n.listPolicy.Filters()) != 0 {
+		t.Fatalf("explicit empty agent_filters = %+v, want cleared", n.listPolicy.Filters())
 	}
 	if !n.claudeDirsOwner().AgentPathBlocked(dir) {
 		t.Fatalf("an omitted agent_dirs_blocked changed after another section cleared filters: %s is not blocked", dir)
@@ -350,25 +353,25 @@ func TestMachineChangeDetachesOutputViewers(t *testing.T) {
 	}
 	t.Cleanup(func() { transcript.LocalMachine.Store("") })
 
-	const nonce = "nonce-machine-change"
-	if viewer := n.termOutput.ReserveLocked(t.Context(), nonce, oldMachine, 1); viewer == nil {
-		t.Fatal("could not reserve an output viewer")
-	}
+	u := outputLease(n, localOutputSecret(3))
+	n.peer = rpc.New("n", io.Discard)
+	installLocalOutputWatch(t.Context(), n, u.WatchID)
+	viewer := localOutputSocket(t, t.Context(), n, u.Nonce)
+	viewer.pending(t)
 	// Repeating the same machine id changes nothing and leaves the viewer attached.
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": oldMachine}); err != nil {
 		t.Fatal(err)
 	}
-	if got := n.termOutput.Viewer(nonce); got == nil {
+	if !applyTerminalOutput(t.Context(), n, u, true) {
 		t.Fatal("same machine id detached the output viewer")
 	}
+	viewer.admitted(t, u)
 
 	if _, err := request(t, n, "node.configure", map[string]any{"machine_id": "m-new"}); err != nil {
 		t.Fatal(err)
 	}
 
-	if got := n.termOutput.Viewer(nonce); got != nil {
-		t.Fatal("terminal output viewer stayed attached after the machine id changed")
-	}
+	viewer.closed(t) // the terminal output viewer does not stay attached after the machine id changed
 	if got, _ := transcript.LocalMachine.Load().(string); got != "m-new" {
 		t.Fatalf("transcript machine = %q, want m-new after the change", got)
 	}

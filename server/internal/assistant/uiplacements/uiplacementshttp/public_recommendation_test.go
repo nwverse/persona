@@ -65,7 +65,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-row-origin=hidden core/navigation.conversation-row-timestamp=pinned
 			core/navigation.conversation-row-secondary-hints=pinned
 			core/navigation.conversation-row-direction-badge=hidden
-			core/navigation.conversation-create-direction=hidden`,
+			core/navigation.conversation-create-direction=hidden
+			core/navigation.conversation-direction-todo-tree=hidden`,
 		"core/navigation.sidebar-hover-card": `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=hidden
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
@@ -75,7 +76,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.sidebar-agents-pinned-chip=hidden core/navigation.sidebar-agents-display=pinned
 			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=hidden core/navigation.sidebar-terminal=pinned
 			core/navigation.sidebar-agents-archives=hidden core/navigation.sidebar-agents-mark-all-seen=hidden
-			core/navigation.sidebar-agents-snoozed=hidden`,
+			core/navigation.sidebar-agents-snoozed=hidden core/navigation.sidebar-agents-hidden=hidden`,
 		"core/navigation.sidebar-conversation-menu": `
 			core/navigation.conversation-mark-read=more core/navigation.conversation-rename=more core/navigation.conversation-group=more
 			core/navigation.conversation-move-direction=more core/navigation.conversation-compact=more core/navigation.conversation-clear=more
@@ -95,7 +96,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
 			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden core/conversation.rewind-list=hidden
-			core/conversation.bot-chats=hidden`},
+			core/conversation.extension-panels=hidden core/conversation.bot-chats=hidden`},
 		{"core/conversation.rewind", "core/conversation.rewind-turn=hidden"},
 		{"core/conversation.compact-window", "core/conversation.compact-window-override=hidden core/conversation.compact-window-apply-global=hidden"},
 		{"core/conversation.chrome", `
@@ -143,7 +144,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
 			core/navigation.conversation-row-secondary-hints=pinned
 			core/navigation.conversation-row-direction-badge=hidden
-			core/navigation.conversation-create-direction=hidden`},
+			core/navigation.conversation-create-direction=hidden
+			core/navigation.conversation-direction-todo-tree=hidden`},
 		{"core/navigation.sidebar-hover-card", `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=pinned
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
@@ -153,7 +155,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.sidebar-agents-pinned-chip=pinned core/navigation.sidebar-agents-display=pinned
 			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=pinned core/navigation.sidebar-terminal=pinned
 			core/navigation.sidebar-agents-archives=hidden core/navigation.sidebar-agents-mark-all-seen=hidden
-			core/navigation.sidebar-agents-snoozed=hidden`},
+			core/navigation.sidebar-agents-snoozed=hidden core/navigation.sidebar-agents-hidden=hidden`},
 		{"core/navigation.sidebar-footer", "core/navigation.sidebar-spaces=pinned core/navigation.sidebar-usage=pinned"},
 		{"core/navigation.sidebar-conversation-menu", `
 			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more
@@ -203,7 +205,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 		"core/composer.status-bar", "core/conversation.chrome", "core/conversation.task-tray", "core/usage.popover",
 	}
 	webItems := []assistantwire.UIPlacementID{
-		"core/conversation.move-direction", "core/conversation.background-activity", "core/conversation.direction-handoff", "core/conversation.rewind-list", "core/composer.permission-mode", "core/composer.follow-up-mode",
+		"core/conversation.move-direction", "core/conversation.background-activity", "core/conversation.direction-handoff", "core/conversation.rewind-list", "core/conversation.extension-panels", "core/composer.permission-mode", "core/composer.follow-up-mode",
 		"core/message.turn-sources",
 	}
 	for _, bucket := range state.Recommendation.Baseline {
@@ -314,12 +316,14 @@ func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {
 			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
 			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
 			core/conversation.topics=pinned core/conversation.terminal=more
-			core/conversation.git=hidden core/conversation.background-activity=hidden core/conversation.context-details=hidden`},
+			core/conversation.git=hidden core/conversation.background-activity=hidden
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"android:regular", `
 			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
 			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
 			core/conversation.topics=pinned core/conversation.terminal=more
-			core/conversation.git=hidden core/conversation.background-activity=hidden core/conversation.context-details=hidden`},
+			core/conversation.git=hidden core/conversation.background-activity=hidden
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"harmony:compact", `
 			core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more core/conversation.ask-on-side=more
 			core/conversation.export=more core/conversation.topics=more core/conversation.terminal=more
@@ -334,11 +338,11 @@ func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {
 			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.new-chat=pinned
 			core/conversation.share=more core/conversation.find=hidden core/conversation.knowledge=more
 			core/conversation.rename=more core/conversation.terminal=more
-			core/conversation.context-details=hidden core/conversation.run-history=hidden`},
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden core/conversation.run-history=hidden`},
 		{"ios:regular", `
 			core/conversation.session-overview=pinned core/conversation.files=more core/conversation.share=more
 			core/conversation.find=hidden core/conversation.knowledge=more core/conversation.rename=more
-			core/conversation.terminal=more core/conversation.context-details=hidden`},
+			core/conversation.terminal=more core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"macos:regular", "core/conversation.terminal=pinned"},
 	} {
 		t.Run(string(tc.scope), func(t *testing.T) {

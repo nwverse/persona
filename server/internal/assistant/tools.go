@@ -261,6 +261,9 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
+		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+			s.background.Progress(ref, "supervision_finish", "")
+		}
 	}
 	return res, err
 }
@@ -355,26 +358,19 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_decided":
 		return s.toolTaskDecided(ctx, machine, self, args) // task_decided.go
 	case "task_review":
-		if norm, err := reqbody.FoldIDAlias(args, "todo_id", "id"); err == nil {
-			args = norm
+		var outcome todobook.ReviewOutcome
+		res, err := s.toolTaskReview(ctx, self, args, &outcome)
+		if err != nil {
+			return res, err
 		}
-		res, err := s.toolTaskReview(ctx, self, args) // supervise_review.go
-		if err == nil {
-			var a struct {
-				TodoID    string `json:"todo_id"`
-				Verdict   string `json:"verdict"`
-				UserCheck bool   `json:"user_check"`
-			}
-			if json.Unmarshal(args, &a) == nil {
-				if a.Verdict == todobook.ReviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
-					message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
-					body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
-					return string(body), marshalErr
-				}
-				if a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewNeedsUser {
-					err = s.promoteSupervision(self)
-				}
-			}
+		quiet, promote := outcome.Visibility(ctx, s.quietInternalAcceptedReview)
+		if quiet {
+			message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
+			body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
+			return string(body), marshalErr
+		}
+		if promote {
+			err = s.promoteSupervision(self)
 		}
 		return res, err
 	case "todo_workspace":
@@ -426,7 +422,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
-		return s.toolInteractionAnswer(ctx, self, args)
+		return supervisepure.RunWithSilentFinish(args, func() (string, error) { return s.toolInteractionAnswer(ctx, self, args) }, func(f json.RawMessage) (string, error) { return s.toolSupervisionFinish(ctx, self, f) })
 	case "ask_escalate":
 		return s.toolAskEscalate(ctx, self, args) // ask_route.go
 	case "secret_run":
@@ -770,7 +766,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var inboxTodo Todo
 		if source.InboxItem != "" {
 			var onTask bool
-			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
+			inboxTodo, onTask = s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
 			if needsReopen {
 				inboxTodo, mayLink = pendingReopenTodo, true
@@ -825,7 +821,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var desktop *proto.Session
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
-			current, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			current, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
 			if err != nil {
 				return "", err
@@ -962,7 +958,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err := recipient.Check(ctx, am, c); err != nil || recipient == nil {
 				return rpc.NotSent(err)
 			}
-			now, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			now, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
@@ -1759,7 +1755,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(am.ID), res.Session.SessionID, startTaint, time.Now())
 		s.nameStartedAgent(sctx, am.ID, res.Session, title)
-		s.nameAgentTabLater(agentTabNameStart(am.ID, res.Session, title, a.Prompt))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(am.ID, res.Session, title, a.Prompt))
 		s.models().RecordStartSuccess(ctx, am.ID, models.RanLauncher(launcher, res.Instead, res.Session))
 		resolved.Todo, resolved.Workdir = task.ID, finalCwd
 		resolved.Agent, resolved.ActualModel = cmp.Or(res.Session.Agent, resolved.Agent), res.Session.Model
@@ -1986,7 +1982,7 @@ func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement,
 		s.autonomyEngine().SetSessionContentTaint(s.canonical(m.ID), sess.SessionID, autonomy.ContentTaintFromContext(ctx), time.Now())
 		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
-		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
 		return fmt.Sprintf("Started on %s in %s: session %s (the start took longer than the wait; the session was "+
 			"confirmed %s), a task of this conversation (its card is in the conversation; %s).%s",
@@ -2130,10 +2126,12 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	}); err != nil {
 		return "", err
 	}
-	if a.DecisionScope == "internal" && s.meetingHooks().JustMeNow(machine, sessionID) {
+	private := s.meetingHooks().JustMeNow(machine, sessionID)
+	if a.DecisionScope == "internal" && private {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
 	}
-	if a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID) {
+	ownerTurn := a.ScopeOmitted && s.asksInOwnerTurn(ctx, machine, sessionID)
+	if ownerTurn {
 		a = askvalidation.ForOwner(a)
 	}
 	args, expires, err := askvalidation.StoredInput(args, a, deadline, now, askUserWait)
@@ -2151,6 +2149,11 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 	sessionRow, hasSessionRow := s.session(ctx, machine, sessionID)
 	if hasSessionRow {
 		ix.Cwd = sessionRow.Cwd
+		if sessionRow.Assistant && !private && !ownerTurn && sessionID != s.settings(ctx).Main && cardpolicy.OwnersOwnCard(ix, "") {
+			if turn := s.permissionTurnInput(ctx, ix); turn.err == nil && !turn.owner {
+				ix.Delegate = cardpolicy.WithOwnerReason(ix.Delegate, i18n.T(s.lang(ctx), "assistant-supervisors.owner_decision"))
+			}
+		}
 	}
 	ix = s.resolveAskUserSessionTitle(ctx, ix, sessionRow, hasSessionRow)
 	if decisionbrief.AskUserRequired(a.DecisionScope, a.OwnerAction) {

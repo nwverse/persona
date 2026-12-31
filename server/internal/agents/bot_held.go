@@ -12,8 +12,26 @@ import (
 // HeldBots keeps the bots as their computers' rosters last had them, for the manager's sources to make their rows from
 // (BotLookup): a list asks no computer. The zero value keeps none.
 type HeldBots struct {
-	mu   sync.Mutex
-	bots map[heldBotRef]heldBot
+	mu     sync.Mutex
+	bots   map[heldBotRef]heldBot
+	keeps  KeepsChatTitle // nil: every title is kept back
+	blocks BlocksSession  // nil: nothing is blocked (bot_withheld.go)
+	// folders says which bots are blocked themselves, and chats where the Home Chats run that were read (bot_blocked.go).
+	folders BlocksFolder
+	chats   map[heldBotRef]heldChat
+}
+
+// KeepsChatTitle is the title policy, the one that decides about the title of a card (#50636): whether the title of the chat
+// that is session on machine is kept back from what is said of it, or it cannot be told. folder is where that chat runs, for
+// one no list has. Either is empty while it is not known; with neither known it cannot be told.
+type KeepsChatTitle func(machine, session, folder string) bool
+
+// UseTitles has the rows made from now on ask keeps, and answers how the sources look the rows up.
+func (h *HeldBots) UseTitles(keeps KeepsChatTitle) BotLookup {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.keeps = keeps
+	return h.Row
 }
 
 // heldBotRef is one bot on one computer.
@@ -24,9 +42,13 @@ type heldBotRef struct {
 
 // heldBot is a bot as last read and what its row says of it. away: at the last look its computer was offline, its Orca
 // did not run, or Orca no longer had it. chats: its node lists, opens and starts its chats (proto.OrcaBotRoster.Chats).
+// sources are the names of its sources, on the computer called machineName. folder is where its chats run, as last known.
 type heldBot struct {
 	bot         proto.OrcaBot
+	folder      string
 	away, chats bool
+	machineName string
+	sources     []string
 	row         BotRow
 }
 
@@ -50,12 +72,48 @@ func (h *HeldBots) Hold(machine, machineName string, roster proto.OrcaBotRoster,
 		} else if complete {
 			now.away = true
 		}
-		now.row = RowOfBot(wireids.MachineID(machine), machineName, now.bot, !now.away).WithChats(now.chats && !now.away)
+		now.machineName, now.sources = machineName, names
+		now.bot, now.folder = h.withoutBlocked(machine, now.bot, old.folder)
+		now.row = h.rowOf(machine, now)
 		if h.bots[ref] = now; !known || !now.row.Same(old.row) {
 			changed = append(changed, names...) // one found just now has no source yet: adding it tells the apps
 		}
 	}
 	maps.DeleteFunc(h.bots, func(ref heldBotRef, _ heldBot) bool { return ref.machine == machine && sources[ref.bot] == nil })
+	slices.Sort(changed)
+	return changed
+}
+
+// rowOf is the row of held on machine, with the titles of the chats that the title policy lets it have: asked of the chat a
+// title is of, which is not always the one that has the card.
+func (h *HeldBots) rowOf(machine string, held heldBot) BotRow {
+	row := RowOfBot(wireids.MachineID(machine), held.machineName, held.bot, !held.away).WithChats(held.chats && !held.away && !held.bot.Blocked)
+	for i, w := range held.bot.Waiting { // the row has one for each, its own
+		session, folder := w.Origin(held.bot.SessionID)
+		if h.keeps == nil || h.keeps(machine, session.String(), folder) {
+			row.bot.Waiting[i].ChatTitle = ""
+		}
+	}
+	row.folder = held.folder
+	return row
+}
+
+// Retitle asks the title policy and the folder rules again for the bots kept of machine, whose computer is not asked, and
+// answers the sources whose rows changed.
+func (h *HeldBots) Retitle(machine string) (changed []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for ref, held := range h.bots {
+		if ref.machine != machine {
+			continue
+		}
+		before := held.row
+		held.bot, held.folder = h.withoutBlocked(machine, held.bot, held.folder)
+		held.row = h.rowOf(machine, held)
+		if h.bots[ref] = held; !held.row.Same(before) {
+			changed = append(changed, held.sources...)
+		}
+	}
 	slices.Sort(changed)
 	return changed
 }

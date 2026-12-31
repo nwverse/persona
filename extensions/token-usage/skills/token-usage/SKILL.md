@@ -104,15 +104,35 @@ Check the returned dates and time zone. If `recorded_days` is zero, say that
 no matching records were found. If the tool cannot report that date, explain
 the limitation. Never substitute the leader for the whole period.
 
+## Between two dates
+
+For “Which model used the most tokens from March 7 through March 9?”, call
+`usage_summary` once with
+`{"range":"custom","start_date":"2026-03-07","end_date":"2026-03-09","group_by":"model"}`.
+Give the total and all models tied for first over the whole period. Daily winners
+can miss the overall leader. For a short list, use `usage_top` with the same dates.
+Keep the requested filters and measure.
+
+Both dates count. Check the returned dates, `time_zone` and `recorded_days`.
+The range supports 1 to 31 dates through today. Today may be incomplete.
+If no dates match, say so without naming a leader. If the tool cannot report the
+requested period, explain the limitation. Never substitute a rolling window.
+
 ## Changes over complete days
 
 For “What drove the increase over the last seven complete days?”, use `usage_changes` with
 `{"dim":"model"}`. If the command lacks this tool, explain the limitation. A ranking of current
 usage cannot identify changes. Never compare two overlapping rolling summaries as a substitute.
 
+For “Which models drove the increase that day?”, use the date from the day ranking.
+For example, `{"dim":"model","days":1,"end_date":"2026-11-10"}` compares November 10
+with November 9. Check that `recent.end_date` matches the requested date. If the
+tool cannot report changes for that date, explain the limitation without substituting yesterday.
+
 - Use `dim` of `model`, `machine` or `launcher`. Set `days` to the number of complete dates in
-  each period (1–90, default 7). Both periods together end yesterday. State the inclusive dates
-  and time zone. For a period that includes today, use the summary guidance below.
+  each period (1–90, default 7). The recent period ends yesterday by default. Keep any
+  requested `end_date` and filters on follow-ups. State the inclusive dates and time zone.
+  For a period that includes today, use the summary guidance below.
 - For a follow-up, keep the same period and filter by an exact name. For example, use
   `{"dim":"launcher","model":"example","metric":"req","n":3}` for changes in request count
   for one model. Omit `launcher` for all launchers or pass an empty string for terminal only.

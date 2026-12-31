@@ -19,13 +19,13 @@ import (
 // the transcript (firstPrompt), while the agent works: Claude Code runs it at once even mid-turn. A goal never fails a
 // start: Claude is up, and the work goes on either way. A new Codex takes Codex's own /goal (codex_start_goal.go).
 
-// goalVerdictWait bounds how long the screen has to show what Claude Code said to /goal; tests shorten it.
+// goalVerdictWait bounds how long the screen has to show what Claude Code said to /goal; tests doctor.Shorten it.
 var goalVerdictWait = 5 * time.Second
 
 const goalVerdictPoll = 200 * time.Millisecond
 
 // Why a start's goal cannot be had: refused before anything starts, in the words the node's other start refusals use
-// (ultracode.go), which the caller may put on the task.
+// (agentexec/claude/ultracode), which the caller may put on the task.
 const (
 	goalNotClaude  = "只有新起的 Claude Code 或 Codex Agent 才能设开始时目标"
 	goalResumed    = "恢复的会话不设开始时目标（会覆盖它原来的目标）"
@@ -99,7 +99,7 @@ func (n *Node) startGoalUnlocking(ctx context.Context, id, pane, goal string, un
 	defer release()
 	// The same look the ultracode switch takes first: never type into a dialog (Enter would answer it) or onto a
 	// draft in the box (the two would go as one message).
-	if err := n.checkPane(ctx, pane, "claude", ""); err != nil {
+	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
 		n.logf("start %s: goal not set: the terminal is not ready for it: %v", id, err)
 		return false
 	}

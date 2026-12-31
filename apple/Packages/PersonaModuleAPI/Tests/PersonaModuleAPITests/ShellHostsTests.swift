@@ -56,6 +56,30 @@ struct ShellHostsTests {
         #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: false, canTerminal: true) == .terminal)
     }
 
+    /// Bot Chats is opt-in on both widths: a layout without it, an older server's too, never shows it.
+    @Test func botChatsNeedsAnExplicitPlacementOnPhoneAndPad() {
+        let action = ConversationHeaderPlacement.botChats
+        #expect(action.isHosted(on: .iPhone) && action.isHosted(on: .iPad) && !action.isHosted(on: .mac))
+        #expect(!action.shows(in: nil))
+        for scope in [AppleUIPlacementScope.iPhone, .iPad] {
+            #expect(AppleShellPlacements(scope: scope).effectiveHeaderVisibility(action) == .hidden)
+            #expect(!action.shows(in: projection(ConversationHeaderPlacement.region, scope: scope, entries: [(ConversationHeaderPlacement.files.id, .more)])))
+            for choice in [UIPlacementVisibility.pinned, .more, .hidden] {
+                let header = projection(ConversationHeaderPlacement.region, scope: scope, entries: [(action.id, choice)])
+                #expect(action.shows(in: header) == (choice != .hidden))
+                #expect(AppleShellPlacements(scope: scope, header: header).headerVisibility(action) == choice)
+            }
+        }
+    }
+
+    @Test func botChatsTakesThePinOnlyInABotsChat() {
+        typealias Action = ConversationHeaderPlacement
+        let header = projection(Action.region, scope: .iPhone, entries: [(Action.botChats.id, .pinned), (Action.terminal.id, .pinned)])
+        let layout = AppleShellPlacements(scope: .iPhone, header: header)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true, canBotChats: true) == .botChats)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true) == .terminal)
+    }
+
     @Test func detailsNamesRunHistoryOnlyWithoutASeparateOrExplicitlyHiddenShortcut() {
         #expect(AppleShellPlacements(scope: .iPhone).namesRunHistoryInDetails)
         #expect(!AppleShellPlacements(scope: .iPad).namesRunHistoryInDetails)

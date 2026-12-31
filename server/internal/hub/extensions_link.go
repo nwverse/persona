@@ -27,9 +27,12 @@ import (
 	"github.com/nwverse/persona/server/internal/causaltrace"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
+	devicerelay "github.com/nwverse/persona/server/internal/hub/device/relay"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/federation/voice"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/personas"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -88,6 +91,8 @@ type keptAnswer struct {
 // keptMost bounds a kept answer.
 const keptMost = 4 << 20
 
+const relayWriteIdleTimeout = 30 * time.Second
+
 func init() {
 	handleBusEvent(extwire.EventReport, func(h *Hub, c *busConn, params json.RawMessage) {
 		var r extwire.Report
@@ -117,7 +122,7 @@ func init() {
 		}
 		h.looksReported(before, after) // the extensions' looks (looks.go)
 		if r.PushGradingDeclared {
-			h.reconcilePushGradingLayer(from, r.PushGradingExtensions)
+			h.push.ReconcileLayer(from, r.PushGradingExtensions)
 		}
 		if h.store != nil && from == assistantwire.AssistantID { // kept across a restart: the assistant's
 			h.queueExtReportSave(r)
@@ -137,7 +142,7 @@ func init() {
 const extReportKey = "hub.extensions_report"
 
 // extReportStoreTimeout bounds one report write; the settings pool has no statement_timeout of its own.
-const extReportStoreTimeout = deviceStoreTimeout
+const extReportStoreTimeout = push.DeviceStoreTimeout
 
 // queueExtReportSave persists only the assistant's latest report, after its in-memory changes and broadcasts were
 // made in the bus loop. While a write is out, every report replaces the one pending behind it: N reports make at most
@@ -308,7 +313,7 @@ func (h *Hub) features() []string {
 		switch f {
 		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 			continue // only the Hub's opt-in enables the local terminal protocol
-		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityChannelProxyPreserve, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentSessionVisibility, featureAgentAutoname,
@@ -350,7 +355,7 @@ func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
 		switch f {
 		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
 			continue // keep the Hub's opt-in authoritative
-		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels:
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityNavigationSidebarVisibilityV2, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityDecisionReplyImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityChannelProxyPreserve:
 			continue // publish these from negotiated manager capabilities
 		}
 		out = taskcaps.AppendIfMissing(out, f)
@@ -833,11 +838,11 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 			if signedURLOf(r.Context()) {
 				res.Header.Set("Cache-Control", signedNoStoreHeader)
 			}
-			return nil
+			return context.Cause(r.Context())
 		},
 		Transport:     pool,
 		FlushInterval: -1,
-		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+		ErrorHandler: func(_ http.ResponseWriter, r *http.Request, err error) {
 			if changes {
 				h.inboxAnswers.changed(id)
 			}
@@ -855,7 +860,7 @@ func (h *Hub) relayTo(w http.ResponseWriter, r *http.Request, admin bool, id str
 	// Go's HTTP/1 server would close the body as the answer starts, while the proxy may still read it:
 	// docs/lessons/server.md, "A reverse proxy behind an HTTP/1 server enables full duplex".
 	_ = http.NewResponseController(w).EnableFullDuplex()
-	proxy.ServeHTTP(w, r)
+	httpauth.ServeRelay(w, r, proxy, relayWriteIdleTimeout)
 	if rec != nil && rec.wroteHeader && rec.status == http.StatusOK && !rec.over && rec.header.Get("Content-Encoding") == "" {
 		h.ext.keptMu.Lock()
 		if h.ext.kept == nil {
@@ -905,14 +910,7 @@ func (h *Hub) writeKept(w http.ResponseWriter, key string) bool {
 	if !ok {
 		return false
 	}
-	for name, v := range k.header {
-		if ch := http.CanonicalHeaderKey(name); ch == "X-Request-Id" || ch == causaltrace.HeaderTraceID {
-			continue
-		}
-		w.Header()[name] = slices.Clone(v)
-	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(k.body)
+	httpauth.WriteKeptResponse(w, k.header, k.body)
 	return true
 }
 
@@ -953,7 +951,10 @@ func (k *keptRecorder) Write(p []byte) (int, error) {
 }
 
 // Flush goes through http.ResponseController, as codeWriter.Flush does.
-func (k *keptRecorder) Flush()                      { _ = http.NewResponseController(k.ResponseWriter).Flush() }
+func (k *keptRecorder) FlushError() error {
+	return http.NewResponseController(k.ResponseWriter).Flush()
+}
+func (k *keptRecorder) Flush()                      { _ = k.FlushError() }
 func (k *keptRecorder) Unwrap() http.ResponseWriter { return k.ResponseWriter }
 
 // dialManager opens a relay stream manager id serves HTTP on (extwire.AcceptMethod).
@@ -1019,7 +1020,7 @@ func localizedPayload(payloads map[string]map[string]any, lang i18n.Lang) map[st
 // ---- an extension's token on the hub's own routes ----
 
 // extTokenPrefix starts every extension's token (the manager makes them).
-const extTokenPrefix = "pext_"
+const extTokenPrefix = httpauth.ExtTokenPrefix
 
 // roleExtension is an extension's token.
 const roleExtension = "extension"
@@ -1131,17 +1132,17 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 	}
 	switch p.Method {
 	case extwire.HubDeviceRelayCall, extwire.HubDeviceRelayCancel:
-		relayOrigin, originErr := h.verifyDeviceRelayOrigin(from, a.Extension, a.Origin, a.OriginProof)
+		relayOrigin, originErr := devicerelay.VerifyOrigin(h.busProofKey(from), from, a.Extension, a.Origin, a.OriginProof)
 		if originErr != nil {
 			return nil, true, originErr
 		}
 		if p.Method == extwire.HubDeviceRelayCall {
-			out, err = h.hubDeviceRelayCallOrigin(ctx, from, a.Extension, a.Request, relayOrigin)
+			out, err = h.deviceRelay.Call(ctx, from, a.Extension, a.Request, relayOrigin, h.phoneKnownForRelay)
 		} else {
-			out, err = h.hubDeviceRelayCancelOrigin(from, a.Extension, a.Request, relayOrigin)
+			out, err = h.deviceRelay.Cancel(from, a.Extension, a.Request, relayOrigin)
 		}
 	case extwire.HubDeviceRelayDevices:
-		out, err = h.hubDeviceRelayDevices(a.Request)
+		out, err = h.deviceRelayDevices(a.Request)
 	case extwire.HubPushLocalized:
 		if localizedPayload(a.Payloads, i18n.Default) == nil {
 			return nil, true, errors.New("hub: push.localized without a payload in any language")
@@ -1157,17 +1158,17 @@ func (h *Hub) extAppCall(ctx context.Context, from string, p assistantwire.AppCa
 		if a.Level == assistantwire.LevelP0 || a.Level == assistantwire.LevelP2 {
 			level = a.Level
 		}
-		h.push.sendFromPolicy(from, pushPolicy{kind: kindAlert, level: level, relatedKey: a.CollapseID, manager: from},
-			func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, quietNone, nil, nil)
+		h.push.SendFromPolicy(from, push.Policy{Kind: push.KindAlert, Level: level, RelatedKey: a.CollapseID, Manager: from},
+			func(l i18n.Lang) map[string]any { return localizedPayload(a.Payloads, l) }, managerCollapseID(from, a.CollapseID), nil, push.QuietNone, nil, nil)
 		out = map[string]any{}
 	case extwire.HubPushBackground:
 		if err := h.pushPayloadAllowed(from, a.Payload); err != nil {
 			return nil, true, err
 		}
-		h.push.sendAs(a.Payload, "", "background", "5", func(d Device) bool { return slices.Contains(a.Devices, d.DeviceID) })
+		h.push.SendAs(a.Payload, "", "background", "5", func(d push.Device) bool { return slices.Contains(a.Devices, d.DeviceID) })
 		out = map[string]any{}
 	case extwire.HubMailTargets:
-		out = map[string]any{"targets": h.push.mailTargets()}
+		out = map[string]any{"targets": h.push.MailTargets()}
 	case extwire.HubTokenRevoked:
 		if !tokenHash(a.Hash) {
 			return nil, true, errors.New("hub: extensions.token_revoked without a token's hash")

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -59,10 +60,10 @@ func TestAssistantHandoffPreservesMixedLanguageSummaryAboveRuneGate(t *testing.T
 	const id = "11111111-2222-3333-4444-555555555555"
 	path := writeClaudeCompactTranscript(t, id, summary)
 	n := assistantNode(t)
-	n.state.put(id, sessionState{IsMain: true})
-	n.paths[id] = path
-	n.pathsAt = map[string]time.Time{id: time.Now()}
-	n.files[id] = transcript.NewFile(path)
+	recordtest.Put(n.state, id, recordtest.Row{IsMain: true})
+	n.localTranscripts.Paths().SetNow(id, path)
+	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{id: time.Now()})
+	n.localTranscripts.Files().Put(id, transcript.NewFile(path))
 
 	handoff, err := n.assistantHandoff(context.Background(), id, false)
 	if err != nil {
@@ -103,9 +104,9 @@ func TestAssistantHandoffReferenceOnly(t *testing.T) {
 	const id = "11111111-2222-3333-4444-555555555555"
 	n := assistantNode(t)
 	path := writeClaudeCompactTranscript(t, id, "Not requested")
-	n.state.put(id, sessionState{IsMain: true})
-	n.paths[id] = path
-	n.pathsAt = map[string]time.Time{id: time.Now()}
+	recordtest.Put(n.state, id, recordtest.Row{IsMain: true})
+	n.localTranscripts.Paths().SetNow(id, path)
+	n.localTranscripts.Paths().ReplaceTimestamps(map[string]time.Time{id: time.Now()})
 	check := func(want string) {
 		t.Helper()
 		raw, err := nodeCall(t, n, "assistant.handoff", map[string]any{"session_id": id, "reference_only": true})

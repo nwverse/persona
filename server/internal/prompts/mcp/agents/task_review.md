@@ -1,10 +1,11 @@
-Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
+Review tasks. follow_up_mode/follow_up_todo_id require accepted + deferred_scope. user_check Pass. evidence.wake_on. Rules: persona-work references/task-review.md{{template "shared/proposal_follow_up" .}}{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "required": ["todo_id", "verdict"],
   "properties": {
+    "depth": {"type": "string", "enum": ["quick", "deep"]},
     "links": {
       "type": "array",
       "maxItems": 4,
@@ -112,14 +113,13 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "someone_else: wake_on; date: owner decision ID"
+      "description": "someone_else=wake_on, date=owner decision ID"
     },
     "until": {
       "type": "string"
     },
     "recheck_url_if_approval_required": {
-      "type": "string",
-      "description": "job URL"
+      "type": "string"
     },
     "link": {
       "type": "string"
@@ -196,15 +196,13 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "required": ["reason"],
       "properties": {
         "reason": {
-          "type": "string",
-          "description": "why override a failed review"
+          "type": "string"
         }
       }
     },
     "deferred_scope": {
       "type": "string",
-      "maxLength": 600,
-      "description": "accepted only; user_check Pass"
+      "maxLength": 600
     },
     "follow_up_todo_id": { "type": "string" },
     "follow_up_mode": {
@@ -299,7 +297,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           }
         }
       },
-      "description": "owner=card. wake_on reply=lark IDs. watch: read-only check; sole binding (no url/pr_event), match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s>0<until,0=4h;stall_after_s 0=90m,-1=off"
+      "description": "owner=card. wake_on=lark reply IDs. watch: read-only check alone (no url/pr_event), match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s>0<until,0=4h;stall_after_s 0=90m,-1=off"
     }
   }
 }

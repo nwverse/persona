@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -58,10 +59,10 @@ type termEvent struct {
 }
 
 func TestTerminalWatchStreamsFramesAndStartsOver(t *testing.T) {
-	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newState(),
+	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newRecords(),
 		hosts: herdrHosts(&herdr.Client{Bin: fakeObserveHerdr(t)})}
 	// A host pane may have been resumed from the assistant's working directory.
-	n.state.put("s1", sessionState{Cwd: filepath.Join(t.TempDir(), ".persona", "assistant")})
+	recordtest.Put(n.state, "s1", recordtest.Row{Cwd: filepath.Join(t.TempDir(), ".persona", "assistant")})
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
 	h2nR, h2nW := io.Pipe()
@@ -99,7 +100,7 @@ func TestTerminalWatchStreamsFramesAndStartsOver(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	n.terminalUnwatch("s1")
+	n.terms.Unwatch("s1")
 	mu.Lock()
 	defer mu.Unlock()
 	if len(got) < 4 {
@@ -117,7 +118,7 @@ func TestTerminalWatchStreamsFramesAndStartsOver(t *testing.T) {
 }
 
 func TestTerminalWatchNeedsARunningSession(t *testing.T) {
-	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newState(),
+	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		hosts: herdrHosts(&herdr.Client{Bin: fakeObserveHerdr(t)})}
 	if _, err := n.terminalWatch(context.Background(), "gone", nil); err == nil {
 		t.Fatal("watched a session that is not running")
@@ -161,7 +162,7 @@ esac
 func controlNode(t *testing.T, bin string) (*Node, *rpc.Peer, func() []termEvent) {
 	t.Helper()
 	classic.ControlSupport.Set(bin, true)
-	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newState(),
+	n := &Node{panes: panes.SeededForTest(nil, map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, nil), state: newRecords(),
 		hosts: herdrHosts(&herdr.Client{Bin: bin})}
 	ctx, cancel := context.WithCancel(context.Background())
 	n2hR, n2hW := io.Pipe()
@@ -182,9 +183,9 @@ func controlNode(t *testing.T, bin string) (*Node, *rpc.Peer, func() []termEvent
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = n.peer.Serve(ctx, h2nR) }()
 	t.Cleanup(func() {
-		if s := n.termStreamOf("s1"); s != nil {
+		if s := n.terms.Of("s1"); s != nil {
 			if c := s.Driver(); c != nil {
-				n.terminalUnwatch("s1")
+				n.terms.Unwatch("s1")
 				select { // the fake writes its log until it goes
 				case <-c.Done():
 				case <-time.After(5 * time.Second):
@@ -244,7 +245,7 @@ func TestTerminalControlTypesResizesAndLetsGo(t *testing.T) {
 		strings.Contains(l, "bogus") {
 		t.Fatalf("herdr got %q", l)
 	}
-	n.terminalUnwatch("s1")
+	n.terms.Unwatch("s1")
 	waitFor(t, "the release", func() bool { return strings.Contains(readLog(log), "released") })
 	for _, e := range events() {
 		if e.Event == "terminal.end" {

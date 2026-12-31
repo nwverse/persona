@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -327,8 +328,8 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 	hubMu.Unlock()
 
 	// assistant.guest_delete closes the runtime session, clears persisted GuestRoomID, removes state, and deletes the room directory.
-	persisted := map[string]sessionState{}
-	n.state.persist = func(id string, v sessionState) { persisted[id] = v }
+	persisted := map[string]recordtest.Row{}
+	recordtest.OnSave(n.state, func(id string, v recordtest.Row) { persisted[id] = v })
 	delAny, err := n.assistantGuestDelete(mustHistoryJSON(t, map[string]any{
 		"dir":        testLegacyGuestMeetingDir + "/" + recID,
 		"session_id": runtimeID,
@@ -345,15 +346,15 @@ func TestGuestRuntimeStartSendAttestMCPAndDelete(t *testing.T) {
 	if _, err := os.Stat(roomCwd); !os.IsNotExist(err) {
 		t.Fatalf("room directory %s still exists after delete: %v", roomCwd, err)
 	}
-	if _, exists := n.state.get(runtimeID); exists {
+	if _, exists := recordtest.Get(n.state, runtimeID); exists {
 		t.Fatalf("session state for %s still exists after delete", runtimeID)
 	}
 	if p, ok := persisted[runtimeID]; !ok || p.GuestRoomID != "" {
 		t.Fatalf("expected assistantGuestDelete to persist cleared GuestRoomID, got ok=%v state=%+v", ok, p)
 	}
-	reloaded := newState()
-	reloaded.merge(persisted)
-	if id, _, ok := reloaded.byGuestRoom(roomID); ok {
+	reloaded := newRecords()
+	recordtest.Load(reloaded, persisted)
+	if id, ok := reloaded.ByGuestRoom(roomID); ok {
 		t.Fatalf("deleted guest room %q resurrected as %q after restart/merge", roomID, id)
 	}
 }
@@ -384,7 +385,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 				return map[string]any{"ok": true}, nil
 			}
 		}
-		_, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
@@ -397,8 +398,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		n, hub := runtimeNode(t)
 		n.dir = filepath.Join(n.home, ".persona")
 		assistantHub(hub)
-		persisted := map[string]sessionState{}
-		n.state.persist = func(id string, v sessionState) { persisted[id] = v }
+		persisted := map[string]recordtest.Row{}
+		recordtest.OnSave(n.state, func(id string, v recordtest.Row) { persisted[id] = v })
 		fr, _ := dialBuiltinAgyForInbox(t, n, "builtin-guest-escalated", map[string]any{"guest_isolation": true})
 		workerPID := spawnTestWorkerChild(t)
 		var closed []string
@@ -430,22 +431,22 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		}
 		roomID := "room-escalated-retry-1"
 		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
-		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected permission escalation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-escalated-1") {
 			t.Fatalf("escalated guest session must be closed fail-closed, closed=%v", closed)
 		}
-		if _, exists := n.state.get("agy-escalated-1"); exists {
+		if _, exists := recordtest.Get(n.state, "agy-escalated-1"); exists {
 			t.Fatal("aborted attested guest session state must be removed so room retries start fresh")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after aborted start", roomID, got)
+		if got, _ := n.state.ByGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after aborted start", roomID, got)
 		}
-		reloaded := newState()
-		reloaded.merge(persisted)
-		if id, _, ok := reloaded.byGuestRoom(roomID); ok {
+		reloaded := newRecords()
+		recordtest.Load(reloaded, persisted)
+		if id, ok := reloaded.ByGuestRoom(roomID); ok {
 			t.Fatalf("aborted guest start resurrected GuestRoomID %q -> %q after restart/merge", roomID, id)
 		}
 	})
@@ -485,18 +486,18 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		}
 		roomID := "room-mismatch-retry-1"
 		ctx := assistant.WithNewID(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), roomID)
-		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(ctx, assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-attested-a") || !slices.Contains(closed, "agy-other-b") {
 			t.Fatalf("both mismatched sessions must be closed, closed=%v", closed)
 		}
-		if _, exists := n.state.get("agy-attested-a"); exists {
+		if _, exists := recordtest.Get(n.state, "agy-attested-a"); exists {
 			t.Fatal("attested guest state must be removed on session-id mismatch")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after mismatch", roomID, got)
+		if got, _ := n.state.ByGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after mismatch", roomID, got)
 		}
 	})
 
@@ -505,7 +506,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		n.dir = filepath.Join(n.home, ".persona")
 		assistantHub(hub)
 		dialBuiltinAgyForInbox(t, n, "builtin-guest-disabled", map[string]any{"guest_isolation": false})
-		_, err := n.assistantSend(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
+		_, err := n.admitAssistant(nodekit.WithGuestSpec(context.Background(), []string{"agent_read"}, guestMeeting, nil), assistantMessage{cwd: n.home, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{})
 		if !errors.Is(err, errGuestAgent) {
 			t.Fatalf("expected errGuestAgent, got: %v", err)
 		}
@@ -534,7 +535,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		}
 		// Unsorted tools verify canonical sorting matches companion normalizeGuestPolicy().
 		guestTools := []string{"meeting_lines", "meeting_earlier"}
-		n.state.put(sid, sessionState{
+		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              cwd,
 			AppMode:          proto.ModeDefault,
@@ -638,7 +639,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 
 		const sid = "agy-guest-compact-nocap-1"
 		cwd := filepath.Join(n.dir, "guest-meeting", "rec-compact-nocap")
-		n.state.put(sid, sessionState{
+		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              cwd,
 			RuntimeAssistant: true,
@@ -670,7 +671,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			recID = "22222222-3333-4444-5555-666666666666"
 		)
 		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
-		n.state.put(sid, sessionState{
+		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              roomCwd,
 			RuntimeAssistant: true,
@@ -727,7 +728,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.state.put(sid, sessionState{
+		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              cwd,
 			AppMode:          proto.ModeDefault,
@@ -752,8 +753,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			return map[string]any{"ok": true}, nil
 		}
 
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued follow-up", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued follow-up", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok := queuedTok
@@ -783,8 +784,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatal("consumed guest_token must not be replayable")
 		}
 		// Queue another message and verify assistantInterruptRuntime revokes the pending guest token.
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued second", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("second queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued second", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("second queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok2 := queuedTok
@@ -802,8 +803,8 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 			t.Fatal("guest_token revoked by assistantInterruptRuntime must be rejected")
 		}
 		// Queue a third message and verify session.close revokes it AND deleted state cannot be resurrected.
-		if _, err := n.assistantSend(context.Background(), sid, cwd, agyAgent, "queued third", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("third queued guest assistantSend failed: %v", err)
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, cwd: cwd, launcher: agyAgent, text: "queued third", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("third queued guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		tok3 := queuedTok
@@ -834,13 +835,13 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		)
 		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
 		// Session state missing Cwd/Guest/GuestKind while companion lists roomCwd.
-		n.state.put(sid, sessionState{Launcher: agyAgent, RuntimeAssistant: true})
+		recordtest.Put(n.state, sid, recordtest.Row{Launcher: agyAgent, RuntimeAssistant: true})
 		n.runtimes.setSessions(conn, []proto.Session{{SessionID: sid, Agent: agyAgent, Cwd: roomCwd, Status: proto.StatusIdle}})
 
 		if _, err := n.startRuntimeCompactionLocked(context.Background(), conn, sid, true, false, false); !errors.Is(err, errRoomRecord) {
 			t.Fatalf("compact with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
-		if _, err := n.assistantSend(context.Background(), sid, "", agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{}); !errors.Is(err, errRoomRecord) {
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: sid, launcher: agyAgent, text: "hi", mode: proto.ModeDefault}, modelExecution{}); !errors.Is(err, errRoomRecord) {
 			t.Fatalf("send with room row.Cwd and missing state err = %v, want errRoomRecord", err)
 		}
 		if got := fr.got("session.send"); len(got) != 0 {
@@ -868,7 +869,7 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.state.put(sid, sessionState{
+		recordtest.Put(n.state, sid, recordtest.Row{
 			Launcher:         agyAgent,
 			Cwd:              cwd,
 			RuntimeAssistant: true,
@@ -1082,18 +1083,24 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 		if gotSendCount != 1 || gotFirstSendPolicy["kind"] != assistant.GuestDefault {
 			t.Fatalf("first send guest_policy = %#v, want kind=%q", gotFirstSendPolicy, assistant.GuestDefault)
 		}
-		st, ok := n.state.get(runtimeID)
+		st, ok := recordtest.Get(n.state, runtimeID)
 		if !ok || st.GuestKind != assistant.GuestDefault || st.GuestRoomID != placeholderID {
 			t.Fatalf("persisted guest state = (%+v, ok=%v), want GuestKind=%q GuestRoomID=%q", st, ok, assistant.GuestDefault, placeholderID)
 		}
 
 		// Follow-up resume send (even if legacy persisted state had empty GuestKind) defaults kind to "guest".
-		n.state.update(runtimeID, func(s *sessionState) bool {
-			s.GuestKind = ""
-			return true
-		})
-		if _, err := n.assistantSend(context.Background(), runtimeID, guestCwd, agyAgent, "Follow-up question", nil, proto.ModeDefault, "", modelExecution{}); err != nil {
-			t.Fatalf("follow-up guest assistantSend failed: %v", err)
+		restartWithOlder := func() { // the record as a node from before guests had a kind stored it
+			older := st
+			older.GuestKind = ""
+			n.state = newRecords()
+			recordtest.Load(n.state, map[string]recordtest.Row{runtimeID: older})
+			if kind := recordtest.Of(n.state, runtimeID).GuestKind; kind != "" {
+				t.Fatalf("the older record has the kind %q", kind)
+			}
+		}
+		restartWithOlder()
+		if _, err := n.admitAssistant(context.Background(), assistantMessage{id: runtimeID, cwd: guestCwd, launcher: agyAgent, text: "Follow-up question", mode: proto.ModeDefault}, modelExecution{}); err != nil {
+			t.Fatalf("follow-up guest admitAssistant failed: %v", err)
 		}
 		mu.Lock()
 		gotResumeSendPolicy := sendPolicies[len(sendPolicies)-1]
@@ -1103,10 +1110,7 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 		}
 
 		// session.modes on legacy empty GuestKind also defaults kind to "guest".
-		n.state.update(runtimeID, func(s *sessionState) bool {
-			s.GuestKind = ""
-			return true
-		})
+		restartWithOlder()
 		n.runtimes.setSessions(conn, []proto.Session{{SessionID: runtimeID, Agent: agyAgent, Cwd: guestCwd, Status: proto.StatusIdle}})
 		if err := n.setModes(context.Background(), runtimeID, "", "low"); err != nil {
 			t.Fatalf("setModes on non-room guest with empty GuestKind failed: %v", err)
@@ -1163,6 +1167,7 @@ func detachedNilStateNode(t *testing.T, live *Node) *Node {
 	t.Helper()
 	n, _ := testNode(t)
 	n.state, n.runtimes, n.runtimeHost, n.peer, n.hosts, n.claudeDirs = nil, live.runtimes, live.runtimeHost, live.peer, live.hosts, live.claudeDirs
-	n.metas, n.bgScans, n.modes = map[string]quickMeta{}, map[string]*bgScan{}, map[string]sessionModes{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	resetSettingsBook(n)
 	return n
 }

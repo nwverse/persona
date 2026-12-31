@@ -1,0 +1,347 @@
+// @vitest-environment jsdom
+// Remote URL browser mode of the preview panel: target machine + safe origin in the header, the explicit private
+// network confirmation gate under the default hidden placement configuration (regular and compact viewports),
+// blocked schemes/metadata, the blocked-navigation bar, URL-mode socket parameters, and coexistence with port mode.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+interface MockSocket {
+  url: string;
+  readyState: number;
+  sent: string[];
+  onopen: (() => void) | null;
+  onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null;
+  onclose: (() => void) | null;
+  open: () => void;
+  message: (msg: Record<string, unknown>) => void;
+}
+
+const sockets = vi.hoisted(() => ({ list: [] as MockSocket[] }));
+let phoneScope = false;
+
+// Default production placements: the optional link-routing picker entry is hidden, with no override in either scope.
+vi.mock("../../lib/ui-placements-client", async (original) => {
+  const real = await original<typeof import("../../lib/ui-placements-client")>();
+  const placements = {
+    layout: {
+      owner: { kind: "hub_public", hub_scope: "hub-1", manager_id: "default" },
+      revision: "rev-1",
+      baseline: [{
+        scope: "global",
+        region_id: "core/link-routing",
+        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
+      }],
+      overrides: [],
+    },
+    recommendation: {
+      digest: "digest-1",
+      baseline: [{
+        scope: "global",
+        region_id: "core/link-routing",
+        entries: [{ id: "core/link-routing.choose-machine", visibility: "hidden", binding: { hosts: ["web"] } }],
+      }],
+    },
+  };
+  return { ...real, usePublicUIPlacements: () => placements };
+});
+
+vi.mock("../../lib/api", async (original) => {
+  const real = await original<typeof import("../../lib/api")>();
+  return {
+    ...real,
+    api: vi.fn(async (path: string) => {
+      if (path.includes("/preview/servers")) return { servers: [{ name: "web", port: 5173, listening: true }] };
+      return {};
+    }),
+  };
+});
+
+vi.mock("../../lib/url-sign", async (original) => ({
+  ...(await original<typeof import("../../lib/url-sign")>()),
+  signSocketURL: vi.fn(async (url: string) => url),
+}));
+vi.mock("../../lib/store", async (original) => {
+  const real = await original<typeof import("../../lib/store")>();
+  const state = {
+    ...real.getState(),
+    sessions: {},
+    machines: [{ id: "m1", name: "MacBook", online: true, preview_url: true }],
+  };
+  return { ...real, useStore: <T,>(select: (s: typeof state) => T): T => select(state) };
+});
+
+import { t } from "../../i18n";
+import { PreviewPanel } from "./PreviewPanel";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+class RemoteSocket implements MockSocket {
+  static OPEN = 1;
+  readyState = 1;
+  sent: string[] = [];
+  onopen: (() => void) | null = null;
+  onmessage: ((ev: { data: string | ArrayBuffer }) => void) | null = null;
+  onclose: (() => void) | null = null;
+  send = vi.fn((raw: string) => { this.sent.push(raw); });
+  close = vi.fn(() => { this.readyState = 3; });
+  constructor(public url: string) { sockets.list.push(this); }
+  open() { this.readyState = 1; this.onopen?.(); }
+  message(msg: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(msg) }); }
+}
+
+beforeEach(() => {
+  sockets.list = [];
+  phoneScope = false;
+  sessionStorage.clear();
+  localStorage.clear();
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    get matches() { return phoneScope && (query.includes("max-width: 639px") || query.includes("max-width: 1023px")); },
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private readonly cb: (entries: { contentRect: { width: number; height: number } }[]) => void) {}
+    observe() { this.cb([{ contentRect: { width: 800, height: 600 } }]); }
+    unobserve() {}
+    disconnect() {}
+  });
+  vi.stubGlobal("WebSocket", RemoteSocket);
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+const flush = async () => {
+  for (let i = 0; i < 8; i++) await act(async () => await Promise.resolve());
+};
+
+const allowPrivateButton = () =>
+  [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.allow_private")) as HTMLButtonElement | undefined;
+
+describe("PreviewPanel remote URL mode", () => {
+  it("shows the target machine and safe origin and opens the URL-mode stream", async () => {
+    act(() => root.render(<PreviewPanel key="a" mid="m1" sid="s1" cwd="" url="https://example.com/docs?x=1#top" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(host.textContent).toContain("MacBook");
+    expect(host.textContent).toContain("https://example.com");
+    expect(host.textContent).not.toContain("?x=1");
+    expect(sockets.list.length).toBeGreaterThan(0);
+    const u = new URL(sockets.list[0].url);
+    expect(u.pathname).toBe("/api/v1/machines/m1/preview/connect");
+    expect(u.searchParams.get("url")).toBe("https://example.com/docs?x=1#top");
+    expect(u.searchParams.get("allow_private_network")).toBeNull();
+    expect(u.searchParams.get("port")).toBeNull();
+  });
+
+  it("blocks metadata and unsafe schemes without opening a socket", async () => {
+    act(() => root.render(<PreviewPanel key="b" mid="m1" sid="s1" cwd="" url="http://169.254.169.254/latest/meta-data/" onClose={() => {}} />));
+    await flush();
+    expect(host.textContent).toContain(t("preview.blocked_metadata"));
+    expect(allowPrivateButton()).toBeUndefined();
+    expect(sockets.list).toHaveLength(0);
+
+    act(() => root.render(<PreviewPanel key="c" mid="m1" sid="s1" cwd="" url="file:///etc/passwd" onClose={() => {}} />));
+    await flush();
+    expect(host.textContent).toContain(t("preview.blocked_invalid"));
+    expect(allowPrivateButton()).toBeUndefined();
+    expect(sockets.list).toHaveLength(0);
+  });
+
+  it.each(["regular", "compact"] as const)("renders the private-network confirmation under the default hidden placement in a %s viewport and reconnects with allow_private_network=1", async (scope) => {
+    phoneScope = scope === "compact";
+    act(() => root.render(<PreviewPanel key={`d-${scope}`} mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/admin" onClose={() => {}} />));
+    await flush();
+    expect(host.textContent).toContain(t("preview.private_confirm_title"));
+    expect(sockets.list).toHaveLength(0);
+
+    const allow = allowPrivateButton();
+    expect(allow).toBeTruthy();
+    if (!allow) throw new Error("missing allow private network button");
+    await act(async () => allow.click());
+    await flush();
+    expect(sockets.list.length).toBeGreaterThan(0);
+    expect(new URL(sockets.list[0].url).searchParams.get("allow_private_network")).toBe("1");
+  });
+
+  it("opens a private address directly when the owner already confirmed", async () => {
+    act(() => root.render(<PreviewPanel key="e" mid="m1" sid="s1" cwd="" url="http://127.0.0.1:8080/admin" allowPrivateNetwork onClose={() => {}} />));
+    await flush();
+    expect(sockets.list.length).toBeGreaterThan(0);
+    expect(new URL(sockets.list[0].url).searchParams.get("allow_private_network")).toBe("1");
+  });
+
+  it("offers the private-network confirmation on a blocked navigation under the default hidden placement", async () => {
+    act(() => root.render(<PreviewPanel key="f" mid="m1" sid="s1" cwd="" url="https://example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(sockets.list).toHaveLength(1);
+    const first = sockets.list[0];
+    await act(async () => {
+      first.open();
+      first.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      first.message({ t: "blocked", code: "link_private_network_blocked", error: "private", host: "10.0.0.5", url: "http://10.0.0.5/admin" });
+    });
+    await flush();
+    expect(host.textContent).toContain(t("preview.blocked_private"));
+    expect(new URL(first.url).searchParams.get("allow_private_network")).toBeNull();
+
+    const allow = allowPrivateButton();
+    expect(allow).toBeTruthy();
+    if (!allow) throw new Error("missing allow private network button");
+    await act(async () => allow.click());
+    await flush();
+    expect(sockets.list).toHaveLength(2);
+    const second = sockets.list[1];
+    expect(new URL(second.url).searchParams.get("allow_private_network")).toBe("1");
+    await act(async () => {
+      second.open();
+      second.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+    });
+    await flush();
+    const nav = second.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>).find((m) => m.t === "nav");
+    expect(nav?.url).toBe("http://10.0.0.5/admin");
+  });
+
+  it.each(["policy error", "private page URL"])("offers the reconnect confirmation after %s under the default hidden placement and recovers with allow_private_network=1", async (trigger) => {
+    act(() => root.render(<PreviewPanel key={`reconnect-${trigger}`} mid="m1" sid="s1" cwd="" url="https://example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(sockets.list).toHaveLength(1);
+    const first = sockets.list[0];
+    await act(async () => {
+      first.open();
+      first.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      if (trigger === "policy error") {
+        first.message({ t: "error", code: "link_private_network_blocked", error: "private or local network" });
+      } else {
+        first.message({ t: "page", url: "http://10.0.0.5/admin", title: "Private", loading: false, back: false, forward: false });
+        first.message({ t: "error", code: "failed", error: "private or local network" });
+      }
+    });
+    await flush();
+    expect(host.textContent).toContain(t("preview.blocked_private"));
+    expect(sockets.list).toHaveLength(1);
+
+    const allow = allowPrivateButton();
+    expect(allow).toBeTruthy();
+    if (!allow) throw new Error("missing allow private network button");
+    await act(async () => allow.click());
+    await flush();
+    expect(sockets.list).toHaveLength(2);
+    const second = sockets.list[1];
+    const reopened = new URL(second.url);
+    expect(reopened.searchParams.get("url")).toBe(trigger === "private page URL" ? "http://10.0.0.5/admin" : "https://example.com/start");
+    expect(reopened.searchParams.get("allow_private_network")).toBe("1");
+
+    await act(async () => {
+      second.open();
+      second.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+    });
+    await flush();
+    const sentTypes = second.sent.map((raw) => (JSON.parse(raw) as { t?: string }).t);
+    expect(sentTypes).toContain("features");
+    expect(allowPrivateButton()).toBeUndefined();
+    expect(host.textContent).not.toContain(t("preview.open_failed"));
+  });
+
+  it("reopens the confirmed private page URL on manual retry instead of the initial public URL", async () => {
+    act(() => root.render(<PreviewPanel key="manual-retry-private" mid="m1" sid="s1" cwd="" url="https://example.com/start" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(sockets.list).toHaveLength(1);
+    const first = sockets.list[0];
+    await act(async () => {
+      first.open();
+      first.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      first.message({ t: "blocked", code: "link_private_network_blocked", error: "private", host: "10.0.0.5", url: "http://10.0.0.5/admin" });
+    });
+    await flush();
+    const allow = allowPrivateButton();
+    expect(allow).toBeTruthy();
+    if (!allow) throw new Error("missing allow private network button");
+    await act(async () => allow.click());
+    await flush();
+    expect(sockets.list).toHaveLength(2);
+    const second = sockets.list[1];
+    expect(new URL(second.url).searchParams.get("allow_private_network")).toBe("1");
+    await act(async () => {
+      second.open();
+      second.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+      second.message({ t: "page", url: "http://10.0.0.5/admin", title: "Private", loading: false, back: false, forward: false });
+      second.message({ t: "error", code: "failed", error: "stream dropped" });
+    });
+    await flush();
+    const retry = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("preview.retry")) as HTMLButtonElement | undefined;
+    expect(retry).toBeTruthy();
+    if (!retry) throw new Error("missing retry button");
+    await act(async () => retry.click());
+    await flush();
+    expect(sockets.list).toHaveLength(3);
+    const third = new URL(sockets.list[2].url);
+    expect(third.searchParams.get("url")).toBe("http://10.0.0.5/admin");
+    expect(third.searchParams.get("allow_private_network")).toBe("1");
+    expect(allowPrivateButton()).toBeUndefined();
+  });
+
+  it("offers the private-network reconnect confirmation when the hub refuses a public domain resolved to a private address with an error frame", async () => {
+    act(() => root.render(<PreviewPanel key="pub-private" mid="m1" sid="s1" cwd="" url="https://docs.example.com/guide" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(sockets.list).toHaveLength(1);
+    const first = sockets.list[0];
+    // The hub upgrades the WebSocket and immediately sends the structured refusal frame, then closes cleanly.
+    await act(async () => {
+      first.open();
+      first.message({ t: "error", code: "link_private_network_blocked", error: "private or local network addresses require explicit confirmation" });
+      first.onclose?.();
+    });
+    await flush();
+    expect(host.textContent).toContain(t("preview.private_confirm_title"));
+
+    const allow = allowPrivateButton();
+    expect(allow).toBeTruthy();
+    if (!allow) throw new Error("missing allow private network button");
+    await act(async () => allow.click());
+    await flush();
+    expect(sockets.list).toHaveLength(2);
+    const second = sockets.list[1];
+    const reopened = new URL(second.url);
+    expect(reopened.searchParams.get("url")).toBe("https://docs.example.com/guide");
+    expect(reopened.searchParams.get("allow_private_network")).toBe("1");
+    await act(async () => {
+      second.open();
+      second.message({ t: "ready", browser: "Chrome 131", w: 800, h: 600 });
+    });
+    await flush();
+    expect(allowPrivateButton()).toBeUndefined();
+    expect(host.textContent).not.toContain(t("preview.open_failed"));
+    const sentTypes = second.sent.map((raw) => (JSON.parse(raw) as { t?: string }).t);
+    expect(sentTypes).toContain("features");
+  });
+
+  it("keeps the port/path preview mode alongside URL mode", async () => {
+    act(() => root.render(<PreviewPanel key="g" mid="m1" sid="s1" cwd="" port={5173} path="/app" onClose={() => {}} />));
+    await flush();
+    expect(sockets.list.length).toBeGreaterThan(0);
+    const portURL = new URL(sockets.list[0].url);
+    expect(portURL.searchParams.get("port")).toBe("5173");
+    expect(portURL.searchParams.get("path")).toBe("/app");
+    expect(portURL.searchParams.get("url")).toBeNull();
+
+    const before = sockets.list.length;
+    act(() => root.render(<PreviewPanel key="h" mid="m1" sid="s1" cwd="" url="https://example.com/app" allowPrivateNetwork={false} onClose={() => {}} />));
+    await flush();
+    expect(sockets.list.length).toBeGreaterThan(before);
+    const urlURL = new URL(sockets.list[before].url);
+    expect(urlURL.searchParams.get("url")).toBe("https://example.com/app");
+    expect(urlURL.searchParams.get("port")).toBeNull();
+    expect(urlURL.searchParams.get("path")).toBeNull();
+  });
+});

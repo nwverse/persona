@@ -8,10 +8,11 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,25 +25,10 @@ func (h externalDispatch) Active(ctx context.Context, prior externalDelivery) bo
 	s := h.Service
 	if prior.Target.Kind == w.ExternalTargetTodo {
 		t, ok := s.todoNow(string(prior.Target.ID))
-		if !ok {
-			return prior.AutoTodo && !prior.Delivered
-		}
-		if !taskOpen(t) {
-			return false
-		}
-		if prior.AutoTodo || prior.Method == "relay" || prior.Target != prior.Scope {
-			return true
-		}
-		if prior.Method == "session" {
-			// Missing inventory does not establish that a linked Agent stopped.
-			return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
-				return a.Active() && a.StartError == "" && a.SessionID == prior.Session && a.MachineID == prior.Machine
-			})
-		}
-		return prior.Method == "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() && a.StartError == "" })
+		return source.ExternalTodoActive(prior, t, ok)
 	}
 	d, ok := s.externalDirection(ctx, prior.Target)
-	return ok && (prior.Method == "" || prior.Method == "relay" || d.Outside != nil)
+	return source.ExternalDirectionActive(prior, d, ok)
 }
 
 // externalDirection is target's record while it is a current direction.
@@ -140,8 +126,7 @@ func (h externalDispatch) SendOwner(ctx context.Context, work w.ExternalInboxWor
 func (s *Service) resolveExternalRecipient(ctx context.Context, ref w.ExternalRef, dest *externalDelivery, route w.ExternalDeliveryRoute) {
 	if dest.Target.Kind == w.ExternalTargetTodo {
 		t, ok := s.todoNow(string(dest.Target.ID))
-		parked := t.Supervision != nil && t.Supervision.State == todobook.ReviewParked
-		if ok && taskOpen(t) && taskapp.DirectExternalAgent(ref, route, parked) {
+		if source.ExternalDirectAgentAllowed(ref, route, t, ok) {
 			if r := s.resolveLatestBoundAgent(ctx, t, taskapp.LiveExternalAgent); r.found {
 				dest.Method, dest.Machine, dest.Session = "session", r.session.MachineID, r.session.SessionID
 				return
@@ -154,28 +139,44 @@ func (s *Service) resolveExternalRecipient(ctx context.Context, ref w.ExternalRe
 func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalDelivery) {
 	dest.Method, dest.Machine, dest.Session = "feed", "", ""
 	here := s.settings(ctx)
-	supervisor := here.Main
-	target := dest.Target
-	if target.Kind == w.ExternalTargetTodo {
-		t, ok := s.todoNow(string(target.ID))
-		if !ok || !taskOpen(t) {
-			return
-		}
-		if t.Supervision != nil && t.Supervision.Supervisor != "" {
-			id := t.Supervision.Supervisor
-			if c, ok := s.session(ctx, s.directionMachine(ctx, here, id), id); ok && c.Assistant {
-				supervisor = id
+	var (
+		t              Todo
+		todoFound      bool
+		todoDirection  string
+		supervisorLive bool
+	)
+	if dest.Target.Kind == w.ExternalTargetTodo {
+		t, todoFound = s.todoNow(string(dest.Target.ID))
+		if todoFound && source.ExternalTodoOpen(t) {
+			if t.Supervision != nil && t.Supervision.Supervisor != "" {
+				id := t.Supervision.Supervisor
+				if c, ok := s.session(ctx, s.directionMachine(ctx, here, id), id); ok && c.Assistant {
+					supervisorLive = true
+				}
+			}
+			if id, _, found := s.directionForTodo(ctx, t); found {
+				todoDirection = id
 			}
 		}
-		target.ID = w.ExternalTargetID(t.DirectionID)
-		if id, _, found := s.directionForTodo(ctx, t); found {
-			target.ID = w.ExternalTargetID(id)
+	}
+	if dest.Target.Kind == w.ExternalTargetTodo && (!todoFound || !source.ExternalTodoOpen(t)) {
+		return
+	}
+	directionID := dest.Target.ID
+	if dest.Target.Kind == w.ExternalTargetTodo && todoFound {
+		directionID = w.ExternalTargetID(t.DirectionID)
+		if todoDirection != "" {
+			directionID = w.ExternalTargetID(todoDirection)
 		}
 	}
-	if target.ID != "" {
-		if d, ok := s.externalDirection(ctx, target); ok && d.Outside == nil {
-			supervisor = string(target.ID)
-		}
+	d, directionFound := directionowner.Direction{}, false
+	if directionID != "" {
+		d, directionFound = s.externalDirection(ctx, externalTarget{ID: directionID, Kind: w.ExternalTargetDirection})
+	}
+	facts := source.NewExternalRouteFacts(here.Main, t, todoFound, todoDirection, supervisorLive, d, directionFound)
+	supervisor, proceed := source.ExternalSupervisorID(dest.Target, facts)
+	if !proceed {
+		return
 	}
 	if supervisor != "" {
 		dest.Machine, dest.Session = s.directionMachine(ctx, here, supervisor), supervisor
@@ -187,14 +188,17 @@ func (s *Service) resolveExternalSupervisor(ctx context.Context, dest *externalD
 
 func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery, owner, uncertain bool) error {
 	id := string(dest.Target.ID)
-	conversation := id
+	var t Todo
+	main := ""
+	leaderRef := false
 	if dest.Target.Kind == w.ExternalTargetTodo {
-		t, _ := s.todoNow(id)
-		conversation = t.Origin
-		if conversation == "" || s.isLeaderRef(conversation) {
-			conversation = s.settings(ctx).Main
+		t, _ = s.todoNow(id)
+		leaderRef = t.Origin != "" && s.isLeaderRef(t.Origin)
+		if t.Origin == "" || leaderRef {
+			main = s.settings(ctx).Main
 		}
 	}
+	conversation := source.ExternalFeedConversation(dest.Target, t.Origin, leaderRef, main)
 	text := taskapp.ExternalUpdateText(work.ExternalInboxEvent)
 	if work.URL != "" {
 		text += "\n" + work.URL
@@ -208,13 +212,6 @@ func (s *Service) recordExternalDelivery(ctx context.Context, work w.ExternalInb
 	key := namedClientID("external inbox activity\n" + work.Key + "\n" + string(dest.Target.Kind) + "\n" + id)
 	_, err := s.appendFeedOnce(ctx, key, conversation, feedRouted, id, fields)
 	return err
-}
-
-func externalTodoTitle(work w.ExternalInboxWork) string {
-	if work.Title != "" {
-		return clipRunesTo(work.Title, inboxTodoTitleMax)
-	}
-	return clipRunesTo(work.Summary, inboxTodoTitleMax)
 }
 
 func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork, dest externalDelivery) error {
@@ -233,27 +230,23 @@ func (s *Service) makeExternalTodo(ctx context.Context, work w.ExternalInboxWork
 			}
 		}
 	}
-	if _, ok := s.todoNow(id); ok {
+	if _, exists := s.todoNow(id); exists {
 		return nil
 	}
-	d, ok := s.externalDirection(ctx, dest.Scope)
-	if !ok {
-		return errors.New("the direction for an external to-do is unavailable")
-	}
-	if title := externalTodoTitle(work); title != "" {
-		origin := string(dest.Scope.ID)
-		if d.Outside != nil {
-			origin = ""
-		}
-		_, err := s.createTaskTodoAs(ctx, id, title, taskapp.ExternalUpdateText(work.ExternalInboxEvent), origin,
-			"", d.Project, string(work.InboxID), "", string(dest.Scope.ID))
+	d, directionOK := s.externalDirection(ctx, dest.Scope)
+	title := source.ExternalTodoTitle(work, inboxTodoTitleMax)
+	create, err := source.ExternalTodoCreate(directionOK, title != "")
+	if err != nil || !create {
 		return err
 	}
-	return nil
+	origin := source.ExternalTodoOrigin(d, dest.Scope)
+	_, err = s.createTaskTodoAs(ctx, id, title, taskapp.ExternalUpdateText(work.ExternalInboxEvent), origin,
+		"", d.Project, string(work.InboxID), "", string(dest.Scope.ID))
+	return err
 }
 
 func (h externalDispatch) OfferTodo(ctx context.Context, work w.ExternalInboxWork) error {
-	return h.inbox.sources.OfferTodo(ctx, work, externalTodoTitle(work), time.Now().UTC())
+	return h.inbox.sources.OfferTodo(ctx, work, source.ExternalTodoTitle(work, inboxTodoTitleMax), time.Now().UTC())
 }
 
 func (h externalDispatch) Classify(ctx context.Context, work w.ExternalInboxWork, tier string) error {
@@ -292,7 +285,7 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 }
 
 // Recheck after any policy or task lookup that released the book lock.
-func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session string, in suggestIn, now time.Time) error {
+func authorizeExternalReview(ctx context.Context, it *record.InboxItem, session string, in assist.SuggestIn, now time.Time) error {
 	if !it.Open() || it.ExternalRouteOf != it.Last || !it.ReviewPending() ||
 		!inboxreconcile.MatchesReview(it.ExternalReview, it.ExternalAsked, it.Last, it.ExternalReviewGen, now) {
 		return errStaleInboxTurn

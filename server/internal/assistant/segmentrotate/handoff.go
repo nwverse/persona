@@ -328,14 +328,17 @@ func NeedsTrailingToolHandoff(row proto.Session) bool {
 
 // TrailingCompletedToolTurns extracts bounded text-only summaries of completed tool calls/results after the
 // last non-error assistant reply (strictly excluding images/media and raw mediaresolve error lines) so a
-// fresh segment preserves completed work and does not repeat already-finished actions.
-func TrailingCompletedToolTurns(items []proto.Item) ([]prompts.HandoffTurn, bool) {
+// fresh segment preserves completed work and does not repeat already-finished actions. It returns the turns,
+// whether the 8-turn cap was reached (a routine budget bound), and whether any stored item was incomplete
+// (genuine history loss the prompt must flag).
+func TrailingCompletedToolTurns(items []proto.Item) ([]prompts.HandoffTurn, bool, bool) {
 	if len(items) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	const maxTrailingToolTurns = 8
 	var tail []prompts.HandoffTurn
-	partial := false
+	capped := false
+	incomplete := false
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if it.Kind == proto.KindText {
@@ -352,22 +355,22 @@ func TrailingCompletedToolTurns(items []proto.Item) ([]prompts.HandoffTurn, bool
 		}
 		turn, ok, itemPartial := HandoffTurnFromItem(it)
 		if itemPartial {
-			partial = true
+			incomplete = true
 		}
 		if !ok {
 			continue
 		}
 		tail = append(tail, turn)
 		if len(tail) >= maxTrailingToolTurns {
-			partial = true
+			capped = true
 			break
 		}
 	}
 	if len(tail) == 0 {
-		return nil, partial
+		return nil, false, incomplete
 	}
 	slices.Reverse(tail)
-	return tail, partial
+	return tail, capped, incomplete
 }
 
 // LastAssistantModel returns the model name recorded on the latest assistant item in items, or "".
@@ -383,28 +386,29 @@ func LastAssistantModel(items []proto.Item) string {
 }
 
 // SummaryTurns converts a chronological slice of transcript items into bounded, text-only HandoffTurns for segment
-// summarization, walking backward from newest to oldest up to maxBytes and returning them oldest-first.
-func SummaryTurns(items []proto.Item, maxBytes int) ([]prompts.HandoffTurn, bool) {
-	turns := []prompts.HandoffTurn{}
+// summarization, walking backward from newest to oldest up to maxBytes and returning them oldest-first. truncated says
+// the byte budget cut older turns (routine; the full history stays readable via conversation_read), while incomplete
+// says a stored item was missing its complete content (genuine history loss).
+func SummaryTurns(items []proto.Item, maxBytes int) (turns []prompts.HandoffTurn, truncated bool, incomplete bool) {
+	turns = []prompts.HandoffTurn{}
 	size := 0
-	partial := false
 	for i := len(items) - 1; i >= 0; i-- {
 		turn, ok, itemPartial := HandoffTurnFromItem(items[i])
 		if itemPartial {
-			partial = true
+			incomplete = true
 		}
 		if !ok {
 			continue
 		}
 		if size+len(turn.Text) > maxBytes {
-			partial = true
+			truncated = true
 			break
 		}
 		size += len(turn.Text)
 		turns = append(turns, turn)
 	}
 	slices.Reverse(turns)
-	return turns, partial
+	return turns, truncated, incomplete
 }
 
 // ForwardHandoff forwards a pending handoff JSON payload to another target machine, stripping local transcript_path
@@ -606,6 +610,7 @@ func RenderSegment(h prompts.SegmentHandoff) string {
 			WorkflowProtocols: curProtocols,
 			Text:              body,
 			Partial:           curPartial,
+			HistoryMissing:    h.HistoryMissing,
 		})
 	}
 	if len(renderBlock(cleanSummary, cleanRecent, cleanOpenTodos, cleanProtocols, isPartial, "")) > BlockMaxBytes {

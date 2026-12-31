@@ -1158,12 +1158,12 @@ func (d *dispatchPolicyHarness) markHandedOver(t *testing.T, id string) {
 
 // stubCandidateSource is a fixed candidate source for the seam test; err makes it unreadable.
 type stubCandidateSource struct {
-	rows      map[string]startCandidate
+	rows      map[string]models.Candidate
 	err       error
 	requested *[][]string
 }
 
-func (s stubCandidateSource) candidates(_ context.Context, _ string, names []string) (map[string]startCandidate, error) {
+func (s stubCandidateSource) StartCandidates(_ context.Context, _ string, names []string) (map[string]models.Candidate, error) {
 	if s.requested != nil {
 		*s.requested = append(*s.requested, slices.Clone(names))
 	}
@@ -1174,17 +1174,17 @@ func (s stubCandidateSource) candidates(_ context.Context, _ string, names []str
 }
 
 // stubStartDefaults makes s ask fn for every task start's defaults; seen are the facts each start gave, in order.
-func stubStartDefaults(s *Service, fn func(StartFacts) (StartDefaults, bool)) (seen func() []StartFacts) {
+func stubStartDefaults(s *Service, fn func(models.StartFacts) (models.StartDefaults, bool)) (seen func() []models.StartFacts) {
 	var mu sync.Mutex
-	var facts []StartFacts
-	s.startDefaultsFor = func(_ context.Context, f StartFacts) (StartDefaults, bool, error) {
+	var facts []models.StartFacts
+	s.startDefaultsFor = func(_ context.Context, f models.StartFacts) (models.StartDefaults, bool, error) {
 		mu.Lock()
 		facts = append(facts, f)
 		mu.Unlock()
 		d, ok := fn(f)
 		return d, ok, nil
 	}
-	return func() []StartFacts {
+	return func() []models.StartFacts {
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(facts)
@@ -1205,11 +1205,11 @@ func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
 }
 
 // fullDefaults asks for everything: ultracode, effort max, a goal from done_when, and these presets in order.
-func fullDefaults(presets ...string) StartDefaults {
+func fullDefaults(presets ...string) models.StartDefaults {
 	on := true
-	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
+	d := models.StartDefaults{Ultracode: &on, Effort: "max", Goal: startdefaults.GoalFromDoneWhen, By: "Example"}
 	for _, p := range presets {
-		d.Presets = append(d.Presets, PresetChoice{Name: p})
+		d.Presets = append(d.Presets, models.PresetChoice{Name: p})
 	}
 	return d
 }

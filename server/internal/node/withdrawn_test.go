@@ -1,10 +1,13 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+
 	"cmp"
 	"context"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -124,11 +127,11 @@ func TestWithdrawnWhenTranscriptAndTerminalSaySo(t *testing.T) {
 	at := time.Now().Add(-2 * time.Second)
 	sim := newWithdrawSim("按这个做")
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	n.echoes.expect(echoRecord{SessionID: withdrawID, ClientMsgID: "cid-1", Text: "按这个做", SentAt: at, Line: "u2", In: echoInTranscript})
+	n.echoes.Expect(transcriptindex.EchoRecord{SessionID: withdrawID, ClientMsgID: "cid-1", Text: "按这个做", SentAt: at, Line: "u2", In: transcriptindex.EchoInTranscript})
 	if !n.lookOnce(withdrawID, "w1:p1") || !n.isWithdrawn(t, "u2") || !n.withdraws.covers(withdrawID, at) {
 		t.Fatal("missing withdrawal")
 	}
-	if r, _ := n.echoes.record(withdrawID, "cid-1"); r.Withdrawn.IsZero() || sim.pressed() != "" {
+	if r, _ := n.echoes.Record(withdrawID, "cid-1"); r.Withdrawn.IsZero() || sim.pressed() != "" {
 		t.Fatal("expected an echo without keystrokes")
 	}
 	// A lost readback cannot authorize clearing another copy on retry.
@@ -202,7 +205,7 @@ func TestNotWithdrawn(t *testing.T) {
 				t.Fatalf("look decided %v, want %v", decided, !c.again)
 			}
 			for _, line := range []string{"u2", "u3"} {
-				if f := n.files[withdrawID]; f != nil && f.IsWithdrawn(line) {
+				if f := n.localTranscripts.Files().Get(withdrawID); f != nil && f.IsWithdrawn(line) {
 					t.Fatalf("%s marked withdrawn", line)
 				}
 			}
@@ -231,7 +234,7 @@ func TestWithdrawnRecordAfterRestart(t *testing.T) {
 	at := time.Now().Add(-2 * time.Second)
 	sim := newWithdrawSim("")
 	n, _ := withdrawNode(t, sim, withdrawLines(at))
-	n.echoes.expect(echoRecord{SessionID: withdrawID, ClientMsgID: "cid-1", Text: "按这个做", SentAt: at, Line: "u2", In: echoInTranscript, Withdrawn: at.Add(time.Second)})
+	n.echoes.Expect(transcriptindex.EchoRecord{SessionID: withdrawID, ClientMsgID: "cid-1", Text: "按这个做", SentAt: at, Line: "u2", In: transcriptindex.EchoInTranscript, Withdrawn: at.Add(time.Second)})
 	if !n.lookOnce(withdrawID, "w1:p1") || !n.isWithdrawn(t, "u2") || n.withdraws.latest(withdrawID).pane != "" || sim.pressed() != "" {
 		t.Fatal("expected a restored verdict without pane access")
 	}
@@ -317,7 +320,7 @@ func TestWithdrawnOnSend(t *testing.T) {
 			sim := newWithdrawSim("")
 			n, _ := withdrawNode(t, sim, withdrawLines(at))
 			n.claudeTiming.Grace = 0
-			n.echoes.expect(echoRecord{SessionID: withdrawID, ClientMsgID: "cid", Text: "按这个做", SentAt: at, Line: "u2", In: echoInTranscript})
+			n.echoes.Expect(transcriptindex.EchoRecord{SessionID: withdrawID, ClientMsgID: "cid", Text: "按这个做", SentAt: at, Line: "u2", In: transcriptindex.EchoInTranscript})
 			n.withdraws.first(withdrawID, at)
 			next := "按这个做" // an intentional resend
 			release := func() {}
@@ -325,7 +328,7 @@ func TestWithdrawnOnSend(t *testing.T) {
 				release = n.execution().Writes().Take(withdrawID)
 				sim.box, next = next, "next"
 			}
-			n.lookForWithdrawn(t.Context(), withdrawID, "w1:p1")
+			synctest.Test(t, func(t *testing.T) { n.lookForWithdrawn(t.Context(), withdrawID, "w1:p1") })
 			release()
 			sim.box = "按这个做"
 			if n.isWithdrawn(t, "u2") || n.withdraws.first(withdrawID, at) {
@@ -334,7 +337,7 @@ func TestWithdrawnOnSend(t *testing.T) {
 			if err := n.send(t.Context(), withdrawID, next, nil, sendOpts{}); err != nil {
 				t.Fatal(err)
 			}
-			r, _ := n.echoes.record(withdrawID, "cid")
+			r, _ := n.echoes.Record(withdrawID, "cid")
 			if !n.isWithdrawn(t, "u2") || r.Withdrawn.IsZero() || sim.pressed() != "ctrl+k ctrl+u" || len(sim.sent) != 1 || sim.sent[0] != next {
 				t.Fatalf("keys %q, sent %q, withdrawal %v", sim.pressed(), sim.sent, r.Withdrawn)
 			}

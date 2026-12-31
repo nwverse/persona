@@ -22,10 +22,12 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -57,10 +59,11 @@ type assistantState struct {
 	toolsFresh bool
 
 	helloMu       sync.Mutex
-	lastHello     string      // the hello answer it last got (manager.hello, manager.updated), as JSON
-	updating      atomic.Bool // a manager.updated check is on its way
-	skipTaskDelay atomic.Bool // tests: settle tasks immediately for this hub's assistant
-
+	lastHello     string                 // the hello answer it last got (manager.hello, manager.updated), as JSON
+	updating      atomic.Bool            // a manager.updated check is on its way
+	skipTaskDelay atomic.Bool            // tests: settle tasks immediately for this hub's assistant
+	replyNotices  transcripttext.Notices // what the managers' feeds said of placeholders' recovery notices (http.go)
+	tasks         federation.Validators  // which manager answers each merged task list was built from (task_reads.go)
 }
 
 // authorizeProjectTodo asks the managers whose ptc_ credential tok is (httpauth/ptc.go); the verdict's manager decides.
@@ -348,7 +351,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// machine's archived rows apart from its list (fleet.archived, fleet_link.go). TodoAnswerDelivery: it settles the
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true, UIPlacementHubScope: h.hubID(),
-		SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
+		SessionsPageBytes: h.busMaxMessage(), SessionsPatch: proto.DecodeChangedSessions, IncompleteSessions: true, TodosTold: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
 		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true, LookBundles: true, SlimSnapshot: true, ArchivedPatch: true, CacheInvalidationEvents: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
@@ -381,7 +384,7 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 	if h == nil || h.push == nil {
 		return false, nil, nil
 	}
-	cfg, baseCfg := h.push.effectiveGradingFor(ctx, id)
+	cfg, baseCfg := h.push.EffectiveGradingFor(ctx, id)
 	if !cfg.Enabled {
 		return false, nil, nil
 	}
@@ -398,8 +401,8 @@ func (h *Hub) pushGradingForHello(ctx context.Context, id string) (bool, *assist
 		ReportLevel:     cfg.Cards.ReportLevel,
 	}
 	return true, cards, &assistantwire.PushGradingSnapshot{
-		Effective: wirePushGradingEffective(cfg),
-		Base:      wirePushGradingEffective(baseCfg),
+		Effective: pushburst.WireGradingEffective(cfg),
+		Base:      pushburst.WireGradingEffective(baseCfg),
 	}
 }
 
@@ -738,7 +741,7 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		res := notifyAnswer(out)
+		res := pushburst.NotifyAnswer(out)
 		if id != "" {
 			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
 		}
@@ -749,17 +752,6 @@ func init() {
 		return res, busCodedError(err)
 	})
 	// ws.broadcast is relayBroadcastFrom's (bus_forward.go).
-}
-
-// notifyAnswer adapts the root transport outcome to the pure answer rule in pushburst.
-func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
-	if out == nil {
-		return pushburst.NotifyAnswer(nil)
-	}
-	return pushburst.NotifyAnswer(&pushburst.NotifyOutcome{
-		Devices: out.devices, Reachable: out.reachable, Kept: out.kept, Held: out.held, Dropped: out.dropped,
-		GradingBasis: out.gradingBasis,
-	})
 }
 
 // busCodedError puts what the assistant's code tells errors apart by on the wire as a code: a machine the hub does
@@ -803,7 +795,7 @@ func (h *Hub) managerHelloFor(ctx context.Context, id string) assistantwire.Hell
 func (h *Hub) assistantNameFor(ctx context.Context, id string) string {
 	name := h.customManagerName(ctx, id)
 	if id == h.defaultOwner(ctx) {
-		name = h.resolveSignInIdentity(ctx, h.userLang(), "").identity.AssistantName
+		name = h.resolveAssistantDisplayName(ctx, h.userLang())
 	}
 	// A look package's name is someone else's text: one line, no tags, at most 64 characters, before any prompt says it.
 	name = strings.Join(strings.Fields(strings.Map(func(r rune) rune {

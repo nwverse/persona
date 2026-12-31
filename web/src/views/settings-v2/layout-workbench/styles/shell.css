@@ -46,9 +46,9 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 30px;
+  min-height: 30px;
   min-width: 0;
-  padding: 0 2px 0 9px;
+  padding: 3px 2px 3px 9px;
   box-sizing: border-box;
   border: 1px solid color-mix(in srgb, var(--notice-tone) 32%, var(--line));
   border-radius: var(--radius-control);
@@ -97,8 +97,8 @@
   min-width: 48px;
   overflow: hidden;
   text-overflow: ellipsis;
-  height: 22px;
-  padding: 0 8px;
+  min-height: 24px;
+  padding: 2px 8px;
 }
 
 .uil-notice-icon-btn {
@@ -107,8 +107,8 @@
   justify-content: center;
   gap: 3px;
   min-width: 24px;
-  height: 24px;
-  padding: 0 4px;
+  min-height: 24px;
+  padding: 3px 4px;
   border: none;
   border-radius: var(--radius-control);
   background: transparent;
@@ -124,7 +124,7 @@
 }
 
 .uil-notice-count {
-  font-size: var(--text-submeta);
+  font-size: var(--text-label);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -166,7 +166,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
-  font-size: var(--text-submeta);
+  font-size: var(--text-label);
   color: var(--ink-2);
 }
 
@@ -237,12 +237,14 @@
   }
 }
 
-/* Fullscreen Figma-style zero-scroll side-by-side shell
- * z-index 45 sits cleanly above Settings v2 (z-10) while remaining BELOW portaled Menu (z-50) and FloatBar (z-130). */
+/* Fullscreen Figma-style zero-scroll side-by-side shell.
+ * Layer 39 (docs/design/DESIGN_SYSTEM.md 2.6, "Web layers"): above the page, Settings v2 (z-10), the sidebar drawer and
+ * side panel (z-30), and below every modal layer: a Dialog or an extension sheet opened from the workbench (z-40), a
+ * portaled Menu (z-50) and the FloatBar (z-130). At 45 it covered the dialogs it opened. */
 .uil-root[data-uil-fullscreen="true"] {
   position: fixed;
   inset: 0;
-  z-index: 45;
+  z-index: 39;
   width: 100vw;
   height: 100dvh;
   overflow: hidden;

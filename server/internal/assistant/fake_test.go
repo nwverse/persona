@@ -63,8 +63,7 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
-	// with no fake lock held.
+	// beforeSessionGetCall runs before every session.get for the requested machine/session, without the fake lock.
 	beforeSessionGetCall func(machine, sessionID string)
 	beforeNodeCalls      map[string]func(context.Context, DeviceCall) error
 	afterList            map[string]func()
@@ -126,12 +125,13 @@ type fakeHub struct {
 	noModel              bool
 	asked                []modelCall
 	pushes               []Notification
-	failNotify           int              // notify.request fails this many more times as when the hub is away and nothing was kept
-	refuseNotify         error            // notify.request is the hub's refusal (answered) while set
-	notifyResult         NotifyResult     // the held/reason answer notify.request returns once it succeeds
-	events               []string         // the type of each event the apps were sent
-	onBroadcast          func()           // runs once an event is recorded, while Broadcast has not returned yet
-	liveEvents           []map[string]any // the meeting_live events as sent
+	failNotify           int               // notify.request fails this many more times as when the hub is away and nothing was kept
+	refuseNotify         error             // notify.request is the hub's refusal (answered) while set
+	notifyResult         NotifyResult      // the held/reason answer notify.request returns once it succeeds
+	events               []string          // the type of each event the apps were sent
+	eventMessages        []json.RawMessage // raw payload of each event the apps were sent
+	onBroadcast          func()            // runs once an event is recorded, while Broadcast has not returned yet
+	liveEvents           []map[string]any  // the meeting_live events as sent
 	snaps                []Snapshot
 	sessionsContextCheck bool // sessions.list rejects an expired caller context, as a real RPC does
 	// Agents a task starts (session.start a1, a2…) and what was sent to them; a machine offline, a node refusing.
@@ -183,7 +183,7 @@ type fakeHub struct {
 	// captureSort answers sorting a quick capture (captures/capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
-	// The Progress row's paraphrase of a report (report_line.go): its answer (none: an error), and what was asked.
+	// The Progress row's paraphrase of a report (reports.go): its answer (none: an error), and what was asked.
 	reportLine      string
 	reportLineAsked []modelCall
 	// The delegate's model (delegate.go): its answer ("": it fails), and what it was asked.
@@ -986,6 +986,10 @@ func (f *fakeHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 	}
 	defer f.mu.Unlock()
 	switch p.AppID + " " + p.Method {
+	case AppChannels + " " + ChannelsList:
+		if f.apps[p.AppID+" "+p.Method] == nil && f.apps[AppFeishu+" "+FeishuStatusGet] != nil {
+			return json.Marshal(channelTransportList{Channels: []channel.View{{ID: channel.Feishu, Kind: channel.KindIM, Source: channel.SourceBuiltin, Installed: true}}})
+		}
 	case AppConnectors + " " + ConnectorsSignedIn:
 		return json.Marshal(map[string]any{"connectors": []string{}, "clis": map[string]string{}, "lark_cli": f.larkCLI})
 	case AppPlugins + " " + PluginsAssistant:
@@ -1045,6 +1049,7 @@ func (f *fakeHub) Broadcast(_ context.Context, b Broadcast) {
 	_ = json.Unmarshal(b.Message, &ev)
 	f.mu.Lock()
 	f.events = append(f.events, ev.Type)
+	f.eventMessages = append(f.eventMessages, slices.Clone(b.Message))
 	if ev.Type == "meeting_live" {
 		var live map[string]any
 		_ = json.Unmarshal(b.Message, &live)
@@ -1544,12 +1549,12 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	// And they start the main conversation's plans from their cards: that a supervisor's plan starts at once is
 	// plan_owner_step_test.go's, which turns this off.
 	s.mainPlansWait = true
-	// And about one start attempt (with its one quick retry after a dropped link): the hub's own automatic retries of a
-	// passing failure are stuck_watch_test.go's, which turns them on.
+	// One start attempt with a quick retry after a dropped link; stuck_watch_test.go enables the hub's own retries.
 	s.startAutoRetry = []time.Duration{}
-	// And about what a supervisor does with its tasks, told to the main conversation: the background supervisor that
-	// takes them by default is supervise_background_test.go's, which turns this off.
+	// The background supervisor that takes tasks by default is off here (supervise_background_test.go enables it).
 	s.noBackground = true
+	s.devicesList.SetEventDriven(f.hello.CacheInvalidationEvents)
+	s.phoneKept.SetEventDriven(f.hello.CacheInvalidationEvents)
 	// And with each report told at once, not held for its Agent's stop (reportStopHold): supervise_slim_test.go's.
 	s.noReportHold = true
 	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
@@ -1866,7 +1871,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, "盯着用户电脑上的编程 Agent") || strings.HasPrefix(in.System, "You watch coding Agents") || strings.HasPrefix(in.System, "ユーザー（呼び方："): // the Agents triage (agents_triage.go)
 			f.triageAsked = append(f.triageAsked, modelCall{strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(in.System), jsonOnly)), user})
 			reply, fail = f.triage, f.triage == ""
-		case strings.Contains(in.System, "向 Persona 的一次汇报转述成一句话") || strings.HasPrefix(in.System, "Paraphrase one report") || strings.HasPrefix(in.System, "開発AgentからPersonaへの一回の報告"): // the Progress row's line (report_line.go)
+		case strings.Contains(in.System, "向 Persona 的一次汇报转述成一句话") || strings.HasPrefix(in.System, "Paraphrase one report") || strings.HasPrefix(in.System, "開発AgentからPersonaへの一回の報告"): // the Progress row's line (reports.go)
 			f.reportLineAsked = append(f.reportLineAsked, modelCall{in.System, user})
 			reply, fail = f.reportLine, f.reportLine == ""
 		case strings.Contains(in.System, "先替用户判断 Agent 的提问") || strings.HasPrefix(in.System, "You first assess questions") || strings.HasPrefix(in.System, "ユーザーのAgentからの質問を、まず"): // the delegate (delegate.go)

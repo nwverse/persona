@@ -65,7 +65,7 @@ func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
 type agySessionMeta struct {
 	agyTranscriptUsage
 	background   agy.BackgroundTasks
-	subagents    []proto.Subagent
+	subagents    agysubagent.Result
 	completeRead bool
 }
 
@@ -94,7 +94,7 @@ func lookupAgyModelWindow(model string) int {
 }
 
 func lookupAgyWindowMap(windows map[string]int, model string) int {
-	return transcriptindex.LookupAgyWindowMap(windows, model, isBracketedModel)
+	return transcriptindex.LookupAgyWindowMap(windows, model, transcriptindex.IsBracketedModel)
 }
 
 func agyModelCandidates(models ...string) []string {
@@ -102,7 +102,7 @@ func agyModelCandidates(models ...string) []string {
 }
 
 func agyContextWindow(l *proto.ManagedLauncher, model string, recorded, used int, catalogLookup func(string) int, fallbackModels ...string) int {
-	return transcriptindex.AgyContextWindow(l, model, recorded, used, launcherContextWindow, catalogLookup, contextWindowOf, fallbackModels...)
+	return transcriptindex.AgyContextWindow(l, model, recorded, used, transcriptindex.LauncherContextWindow, catalogLookup, transcriptindex.ContextWindowOf, fallbackModels...)
 }
 
 // usageMetaDeps binds the list pass, Node state and transcript-index rules
@@ -120,8 +120,8 @@ func (n *Node) usageMetaDeps(pass *agyRound) agy.UsageMetaDeps {
 			if n == nil || n.state == nil || sessionID == "" {
 				return ""
 			}
-			if st, ok := n.state.get(sessionID); ok {
-				return st.Model
+			if st, ok := n.state.Get(sessionID); ok {
+				return st.Model()
 			}
 			return ""
 		},
@@ -148,7 +148,18 @@ func (n *Node) resolveAgyContextWindowIn(s *proto.Session, pass *agyRound) {
 	}
 	var conversation string
 	if s.SourceInstanceID != agyRemoteRuntimeID {
-		conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		if h := n.runtimes.ownerOf(s.SessionID); h != nil {
+			if dir := h.agyDataDir(); dir != "" {
+				n.rememberAgyRoot(dir)
+			}
+			if conv, _, ok := n.agyRuntimeConversation(h, s.SessionID); ok {
+				conversation = conv
+			} else if !h.isDaemon() && !h.remoteAgent() {
+				conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+			}
+		} else {
+			conversation, _, _ = agyswarm.ExtractConversationID(s.SessionID, s.SourceInstanceID)
+		}
 	}
 	n.resolveAgyContextIn(s, conversation, pass)
 }
@@ -354,7 +365,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 	usage.SetTurn(agytranscript.SummarizeTurn(turnSteps))
 	usage.SetModTime(info.ModTime().UTC())
 	usage.SetSize(info.Size())
-	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()
+	subs := agysubagent.Extract(conversation, agysubagent.StepsFromTranscript(steps), agysubagent.ExternalReader(root), now)
 	meta := agySessionMeta{agyTranscriptUsage: usage, background: agy.BackgroundAt(steps, conversation, dir, root, now), subagents: subs, completeRead: completeRead}
 	meta.ownStrings()
 	entry.meta = meta
@@ -379,7 +390,7 @@ func (n *Node) mergeAgyTranscriptIn(s *proto.Session, conversation string, pass 
 	}
 	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok {
 		u.background.Apply(s)
-		agytranscript.ApplyActivity(s, u.Turn(), n.live.agyOff.Load()) // the newest landed step, as a transcript row's activity (#26900)
+		agytranscript.ApplyActivity(s, u.Turn(), n.liveBook.AgyOff()) // the newest landed step, as a transcript row's activity (#26900)
 		if s.Model == "" && u.Model() != "" {
 			s.Model = u.Model()
 		}

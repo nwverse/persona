@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentprefs"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,7 +37,7 @@ func (s *Service) HiddenAgentDirsChanged(machine string) {
 	s.snapshotStale()
 	s.sessionsChanged(machine)
 	s.refreshPendingCards()
-	s.boardChanged()
+	s.todosChanged(context.Background()) // the board too: a saved run title goes by the rules, also of a task that is done and reads no list
 }
 
 // Active supervised tasks stay visible: hiding ambient activity must never sever
@@ -56,11 +58,8 @@ func (s *Service) hiddenByDirectory(machine string, sess proto.Session) bool {
 	if fleetIsAssistant(m, sess) {
 		return false
 	}
-	if home == "" {
-		home = m.Home
-	}
-	matched := proto.DirPatternMatchedOn(sess.Cwd, home, m.HomeReal, patterns) != ""
-	return matched && !s.directorySessionSupervised(machine, sess.SessionID)
+	matched := proto.DirPatternMatchedOn(sess.Cwd, cmp.Or(home, m.Home), m.HomeReal, patterns) != ""
+	return matched && !s.directorySessionSupervised(machine, sess.SessionID) || fleetinventory.Withheld(s.agentDirs, machine, &sess)
 }
 
 func (s *Service) directoryHiddenSession(machine, sid string) bool {
@@ -81,9 +80,7 @@ func (s *Service) workspaceDirHidden(ctx context.Context, machine string) func(s
 		return nil
 	}
 	m, _ := s.fleetMachineByID(canon, false)
-	if home == "" {
-		home = m.Home
-	}
+	home = cmp.Or(home, m.Home)
 	return func(cwd string) bool {
 		return cwd != "" && proto.DirPatternMatchedOn(cwd, home, m.HomeReal, patterns) != ""
 	}
@@ -104,11 +101,8 @@ func (s *Service) directorySessionSupervised(machine, sid string) bool {
 	if loaded {
 		s.logicalHistory().InOrder(func() { s.syncLinkedTodoTokens(); s.sweepSourceReports() })
 	}
-	key := [2]string{s.canonical(machine), sid}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[key]]
-	return t != nil && t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != ""
+	supervised, _ := s.todos.supervisionStatus([2]string{s.canonical(machine), sid})
+	return supervised
 }
 
 // hiddenDirSetting is persona_settings agents.hidden_dirs, the same get / add / remove as

@@ -120,6 +120,11 @@ extension ChatView {
             }
         }
         #endif
+        .background {
+            if style == .dev, host == nil, !backgroundActivity {
+                BotChatWatcher(key: key, opened: opened, ui: botUI, open: openBotChat)
+            }
+        }
         #if os(iOS)
         .task(id: "\(key.path)|\(session != nil)") { takeAgentMenuDestination() }
         #endif
@@ -140,7 +145,7 @@ extension ChatView {
             if let id = UserDefaults.standard.string(forKey: "showTaskDetail") {
                 // On the Sidebar layout's path (#13156) after the launch's first assistant switch, which empties that path.
                 if taskDetailByValue { try? await Task.sleep(for: .seconds(2)) }
-                TasksStore.shared.detailTask = id
+                TaskNavigationRouter.shared.openTaskDetailDirectly(id)
             }
             if UserDefaults.standard.bool(forKey: "showTaskBoard") { TasksStore.shared.showBoard = true }
             #endif
@@ -904,13 +909,31 @@ extension ChatView {
         }
     }
 
+    /// Another chat of the bot's, shown in place: the page keeps its way back, and what was typed stays with the chat it
+    /// was typed in. One no list has yet (just started, or closed) is read by itself.
+    func openBotChat(_ next: SessionKey) {
+        // The page of a closed chat stands over the Home Chat's and only has to go; any other host has its own way there.
+        if let host { return host.openInAgents(next) }
+        // A closed chat is a side session of the Home Chat (#50238): shown over it, as from anywhere else.
+        if let parent = model.sideParent(of: next) {
+            switchTo(parent)
+            #if os(iOS)
+            model.chatSwitched[opened] = parent == opened ? nil : parent // said also when the page was on it already
+            #endif
+            sideUI.shown = next
+            return
+        }
+        switchTo(next)
+        if model.latest(next) == nil { Task { await model.refreshSessionDetail(next) } }
+    }
+
     var preferHerdrTabName: Bool {
         guard style == .dev else { return false }
         return session.map { model.prefersHerdrTabName(for: $0) } ?? model.prefersHerdrTabName(for: key.group)
     }
 
     var title: String {
-        if backgroundActivity { return String(localized: "Background activity") }
+        if backgroundActivity && !readOnlyTranscript { return String(localized: "Background activity") }
         if style == .dev, let t = host?.title, !t.isEmpty { return t }
         if style == .dev, let s = session, let tab = s.displayTabName(preferTab: preferHerdrTabName) { return tab }
         let t = session?.title ?? ""
@@ -1331,6 +1354,12 @@ final class ChatScratch {
     var lastActivity = Date.now
     var linesKey: LinesKey?
     var lines: [ChatLine] = []
+    /// This page has projected its lines once: only its first projection may build just the newest blocks.
+    var projectedOnce = false
+    /// While `lines` holds only the newest blocks (`ChatTailFirst`): their key is not kept, so the next pass builds all.
+    var tailWindow: ChatTailFirst.Window?
+    /// The list on screen was built from only the newest blocks; the rest is due (`ChatView.hydrateTail`).
+    var showsTail = false
     #if DEBUG
     var linesCacheHits = 0
     var linesCacheMisses = 0

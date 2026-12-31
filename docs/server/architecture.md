@@ -161,7 +161,7 @@ Persona enforces the following boundaries against parent-domain cookie tossing:
 - **`__Host-` prefix over HTTPS**: every cookie the hub accepts over HTTPS uses the `__Host-` prefix (`Secure`, `Path=/`, no `Domain` attribute), which browsers refuse to accept from any sibling subdomain:
   - Hub admin session (`server/internal/hub/admin_auth.go`, `server/internal/hub/httpauth/admin_service.go`, `server/internal/compat/legacy.go`): `__Host-persona_admin` (`HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/`, host-only; [admin.md](../operations/admin.md) ("Admin password and sessions")).
   - Web shell selection (`server/internal/hub/web_shells.go`, `web/src/views/settings/WebShellPicker.tsx`, `web/src/sw.ts`): `__Host-persona_web_shell` (`Secure`, `SameSite=Lax`, `Path=/`, host-only; [extensions.md](../extensions/extensions.md) ("Web shells")).
-  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
+  - Published-page owner sign-in, on the publishing origin only (`server/internal/hub/artifacts/artifacts_state.go`): `__Host-persona_owner` (`HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, host-only, 30-day sliding expiry; [web-publishing.md](web-publishing.md) ("Owner sign-in")). The hub passes this one cookie, by its exact name, only to a page's `__persona/` and `__state/` routes and drops every other cookie a page sets; a request with two of them is a visitor. A plain-HTTP loopback publishing origin in development uses `persona_owner_dev` (`HttpOnly`, `SameSite=Lax`, `Path=/`).
 - **Duplicate cookie names fail closed**: cookie readers inspect `r.CookiesNamed(...)` instead of first-match `r.Cookie(...)`. If a request carries more than one cookie with the active relevant name (in any order, in one or multiple `Cookie` headers), it is treated as tampered: hub admin treats the request as signed out (`401` / `logged_in: false`), and web shell selection falls back to the built-in Web UI.
 - **Upgrade migration**:
   - Hub admin over TLS checks `__Host-persona_admin` first and reads legacy TLS names (`persona_admin_tls`, then the pre-cutover TLS alias) only when `__Host-persona_admin` is absent, so already-signed-in admins are not logged out by an upgrade. This fallback is safe because admin cookie values are 256-bit server-issued secrets verified against Postgres, and once `__Host-persona_admin` is present, tossed legacy cookies are ignored. Sign-in writes only the canonical name; sign-out clears both `__Host-persona_admin` (`Path=/`) and legacy names (`Path=/api/v1/admin/`).
@@ -1180,10 +1180,8 @@ of entry goes through the same design. The central lists keep the entries they h
   may leave out and the owner may switch off; the modules registered here are part of Persona Core.
 - **Two ways in, one registry**:
   - A module in a subpackage is registered from `New`, where its central line was, and takes its own dependencies,
-    typed port interfaces, through its own constructor: `reg.Register(saved.NewModule(store, events))`.
-    `saved/module.go` builds `saved.Host` from what `NewModule` was given and the `Kernel`'s services, so `saved.Host`
-    stays saved's own adapter and no kernel infrastructure feeds it. saved's own store and events are not typed yet
-    (#15222, "Validated and sealed" below); a new module does not copy them.
+    typed port interfaces, through its own constructor. For example, `saved/module.go` builds `saved.Host` from
+    the ports `saved.NewModule` was given and the `Kernel`'s services ("Validated and sealed" below).
   - A domain inside package `assistant` calls a package-level front door from an `init()` in its own file, and its
     names are values, validated where they are made: `registerRoutes(seam.NewModuleName("x"), (*Service).xRoutes)`,
     `registerTools(after, …)` or `registerLoop(seam.NewLoopName("x"), (*Service).xLoop)`. `New` adds them to the same
@@ -1202,8 +1200,8 @@ of entry goes through the same design. The central lists keep the entries they h
   3. the knowledge base's bus methods, events, loops and hello and stop hooks (#22702), as the module "knowledge"
      (`server/internal/assistant/knowledge/module.go`), with the raw bus method and the event, hello and stop slots.
      Its loops take the `Loop` slot #16163 designed, `server/internal/assistant/kernel/seam/loops.go` as draft
-     #16183 wrote it, which `registerLoop` then adds the listed loops through;
-  4. `registerRoutes` and `registerLoop` (#7891);
+     #16183 wrote it;
+  4. `registerRoutes` and `registerLoop` in `server/internal/assistant/seam_slots.go` (#16163, #7891);
   5. `registerTools`, with or just before the Inbox's tools (S5).
 
   Until a slot exists, its entries go where they went before. The route calls already in `New`, and the tools and
@@ -1221,8 +1219,8 @@ implements in `server/internal/assistant/seam_ports.go`:
 ```go
 reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
 defer reg.Seal()       // New returns it sealed: registering later is a defect
-// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
-reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
+reg.Register(saved.NewModule(func() saved.PromptStore { return s.store() }, assembly.SavedRevisions(s.store),
+    func() seam.Broadcaster { return s.currentHub() }).WithOriginals(s.call))
 ```
 
 A module names itself and registers through the `Kernel` it is handed (`server/internal/assistant/saved/module.go`):
@@ -1240,19 +1238,22 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   `Registry.Register` a name another module took. `seam.NewRoute(pattern, serve)` refuses a pattern in neither
   `assistantwire.Routes` nor `assistantwire.InboxRoutes` and a nil handler, and `Kernel.Route` a pattern already
   registered. Only their constructors make a `ModuleName` or a `Route`: a zero one is a defect wherever it is used.
+- **Domain entries.** `registerRoutes` and `registerLoop` reject zero names, duplicate names within each kind and nil
+  functions during `init`. Before other modules register, `New` binds each route group through `routesThrough` under its
+  own module name and any loops under `assistant-loops`. The registry checks for collisions across modules.
 - **The Kernel.** Only `Registry.Register` makes one, for the module it registers, and any method of a zero `Kernel`
-  is a defect. It offers the services every module uses (`Route`, `Full` and `BodyError`) and the slots that replace
-  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot`
-  below); never a
-  store, an untyped event or a domain method. `Kernel.Publish(ctx, assistantwire.Event)`, the service that publishes
-  contract events to the apps, comes with its first user, saved's events (#15222, with `assistantwire.Event` and a
-  golden per event kind): no module of the kernel builds a `map[string]any` event yet. A module takes its own
-  dependencies through its own constructor, as typed port interfaces `New` hands it: no `any`, no map of them and no
-  runtime assertion to get a port back ("Domain model", "Typed seams").
-- **saved's legacy ports.** `saved.NewModule` is the one exception, and not an example to copy: it takes saved's store
-  as `func() any` and its events as `func(context.Context, map[string]any)`, the shape `saved.Host` always had, and
-  saved asserts its ports back out of that store at run time. It stays only because open drafts edit `saved.go` and
-  the files that make those assertions; #15222 gives saved typed ports once they land.
+  is a defect. It offers shared services (`Route`, `Full`, `BodyError` and `Publish`) and the slots that replace
+  central lines (`Bus`, `Event`, `Tool`, `Loop`, `TurnSettled`, `Connected`, `Helloed`, `Stopped` and `Snapshot` below).
+  The kernel exposes no store, untyped event or domain method. A module receives typed ports through its constructor
+  from `New`, without `any`, a map of dependencies or runtime assertions to recover them ("Domain model", "Typed seams").
+- **Publishing to apps.** During registration, `Kernel.WithBroadcaster` binds the current hub provider to the module's
+  copy of the kernel. `Kernel.Publish(ctx, assistantwire.Event)` marshals a contract struct and sends it through
+  `Hub.Broadcast`. Saved uses one struct per event kind. `TestSavedEventGoldens` pins the exact JSON sent by all three
+  routes, including the order of the saved search revision and type (#15222).
+- **Saved storage.** Prompts use `saved.PromptStore`. Searches and stars require `saved.RevisionedSettings` for
+  atomic updates. The production database must implement both. At the composition boundary, `assembly.SavedRevisions`
+  checks for revision support on each lookup so a replacement store can still serve prompts alone. Each provider
+  returns nil when its store is unavailable.
 - **Bus methods.** `seam.NewBusMethod[P, R](name, fn)` refuses an empty name, one that is not lower-case words joined
   by dots (`inbox.repo_mutes`), a name no domain lists as a module's, and a nil `fn`; `Kernel.Bus` refuses a name
   another module registered. A domain lists its modules' methods from an init() in its own wire file,
@@ -1284,7 +1285,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   and fails on a listed name among them.
 - **Loops.** `seam.NewLoopName(name)` refuses what `seam.NewModuleName` does; `Kernel.Loop(name, run)` refuses a
   zero name, a name another loop took (whichever module registered it) and a nil `run`. `Service.Run` calls
-  `Registry.StartLoops` once, after the loops it lists and before `scheduleLoop`, and each registered loop runs on a
+  `Registry.StartLoops` once, after the loops it lists and before `s.schedule().ScheduleLoop(ctx)`, and each registered loop runs on a
   goroutine of its own until Run's context ends, with no recover around it, as the listed ones have none: the knowledge
   base's `knowledge-archive` and `knowledge-history` loops.
 - **Tools.** `seam.NewTool(name, fn)` refuses an empty name, one that is not lower-case words of `[a-z0-9]` joined by
@@ -1393,6 +1394,28 @@ in `server/internal/nodecmd/machine_probe.go`. The probe methods share one provi
 - A2A sends carry their original parameters into the send path. A wake builds an automatic resume from the
   allowed fields only. Both continue after the same route fence. The outer reload slot stays occupied until
   `rpc.AfterReply` runs after the write, or until the handler returns for a direct call.
+- `node.browsers.list` and `node.open_url` (`open_url_v1`, bound with `nodeRPC` in
+  `server/internal/node/browser_bridge.go`) support cross-machine link routing. Discovery returns browser and
+  profile metadata only; open validates the URL through `server/internal/netaddr/linkurl.go` and launches an argv
+  array with no shell. Cloud metadata addresses are always refused; private/loopback addresses require the caller's
+  explicit consent. Node-side open requires a successful DNS answer and repeats the lookup immediately before
+  launch, failing closed on resolution error, an empty answer, a changed IP set or a new metadata/private answer.
+  The native OS browser still performs its own TLS resolution; because TLS SNI and the HTTP Origin cannot be
+  rewritten to an IP literal, this path cannot bind the connection to the validated address. Full network-layer
+  connection binding is the responsibility of the in-app remote browser (PR2).
+  The hub answers `node_outdated` for a node that does not announce the capability.
+- The in-app remote browser (cross-machine link routing PR2) extends the existing preview routes instead of adding
+  routes: `previeworigin` validates a `url` + `allow_private_network` request with `internal/netaddr`, gates it on
+  the node's `preview_url_v1` capability, audits only scheme/host/port through the machine audit store, and relays
+  `preview.open` with the URL mode parameters. On the node, `node/preview/local` runs separate Persona-managed
+  browser Hosts and profiles (`persona/remote-browser/strict` and `persona/remote-browser/private-allowed`, each
+  0700 with parent/child symlink and owner checks, no downloads, own idle timeout and tab ceiling) behind a
+  loopback policy proxy with a random per-instance Basic credential (never on the Chromium command line; answered
+  over CDP only for `Proxy` auth challenges) whose dialer re-checks the resolved IP before connect, plus CDP
+  navigation/popup checks; the dev-server preview path and its profile are unchanged. The web rule engine and
+  governed picker add the optional `open_mode: in_app` on `open_machine` rules (decision kind `app`) gated on
+  the machine list's optional `preview_url` field; URL previews require the own registered full-device credential,
+  and policy or outdated-node refusals to WebSocket upgrades arrive as one structured error frame.
 
 ### Resident session execution
 
@@ -1436,6 +1459,8 @@ A central list with a seam takes no new name. `server/internal/archguard/central
   - the top-level declarations of `prompts/assistant.go`, a method as `Type.Method`;
   - the `proto.Features` literal, by each entry's source text (`"locale"`, `FeatureTodoSendState`);
   - the keys of the `extwire.RouteScopes` literal in `extwire/scopes.go`, by their source text (`"GET /api/v1/kb/{kind}"`);
+  - direct top-level `s.X(…)` calls in the assistant's `New` in `service.go`, by method name (`s.archiveRoutes`), with new route groups going through `registerRoutes`;
+  - `go` statements in `Service.Run` in `service_run.go`, including conditional starts, by callee (`s.a2aLoop`), with new loops going through `registerLoop`;
   - the `toolNames` literal in `internal/assistant/tools.go`, by each entry's source text (`"kb_search"`, the bare `source.ToolName`), the `assistant_tool_names` row (#13401): the literal takes no new name, and a new assistant tool goes to its module's `mcp_tools` (served with `modapi.Host.AddMCPTool`, or listed through the module's provider seam as `knowledgeuihost.Tools` does for the existing `kb_history_*` tools) or to an extension's `contributes.mcp_tools` (`docs/architecture/core-and-modules.md` "Slots").
 
   Each later seam's PR adds its own list's row. That PR shows a planted entry failing and a registered one passing.
@@ -1682,9 +1707,8 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   (the ledger, the names shown, the queued pass and the naming jobs under way) is the component's; the root reaches it
   through `s.agentNaming()`, which makes it on first use in the `Service`'s own `agentNames` field. `kernel/assembly`
   supplies its `Host` and registers the autoname route through `kernel/seam`; no root wire adapter remains. A start's
-  tab naming (`agent_tab_start.go`) stays in the root and
-  runs as one of the component's jobs (`Go`): none starts once the assistant has stopped, and a test waits for it with
-  the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
+  tab naming (`agentnaming/start_tab.go`) runs as one of the component's jobs (`Go`): none starts once the assistant has
+  stopped, and a test waits for it with the passes before its store closes; nothing in production waits for them. The naming settings' bounds stay
   with the settings (`profile.go` and `profile_write.go`), which hand the component its `Prefs`. The fleet's lists call
   `NameRow` directly, and `dispatch_test.go` exercises that same component entry through its `Service`. The root's
   integration tests of the naming stay in the root while they build a `Service`, seeding and reading the ledger
@@ -2199,21 +2223,14 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   `Host` (the inbox commit, the repository links), which read and write the to-do book under its locks. The root's
   integration tests of the routes stay in the root; the routes' own tests are the component's, on a
   `platformtest.FakeBase`.
-- **Tell Health** is `assistant/healthtell` (#7891, #14714): the receipt route (`POST /api/v1/assistant/health/tell`),
-  the training chat's pointer, and the single worker that delivers the kept sentences in order to the day's training
-  chat or to a new Health conversation. `health_tell.go` moved with the codemod
-  (`server/scripts/assistant_extract/healthtell.map` has the replay command and the hand edits). The loop's wake and
-  the pointer's lock, once two `Service` fields, are the component's; the root reaches it through `s.healthTell()`
-  which makes it on first use in one atomic pointer field. `kernel/assembly` supplies its `Host` over `platform.Base`
-  and `platform.Routes`; the route registers through `kernel/seam` only while the Health module is on, preserving its
-  previous absence otherwise. Its `Host` asks in its own words: the settings'
-  machine as a value rather than the settings, whether a training chat is still open in the Health space (the
-  conversations and the schedule's directory check behind one answer), one send, a signed-in start, whether the
-  Health space's start runs in Claude Code, and the watch's answer-only role. The failure push is assembled with the
-  shared Health card source in `kernel/assembly`, where the root's push ledger and
-  `TestAllAssistantPushesTagCardSource` still see it. The schedule's adapter asks the component for the training chat.
-  The Health module's adapter (`health_layer.go`) and the training-chat read (`health.go`) stay in the root. The root's integration tests run the delivery
-  through a whole `Service` and reach it through `hooks.go`; the component's own tests run on a `platformtest.FakeBase`.
+- **Tell Health** is `assistant/healthtell` (#7891, #14714): the host side of the claimed Health extension's Tell
+  delivery, reached through `host.health.*` (`bridge.go`). The extension keeps the sentences, their order and their
+  attempts; this component chooses the ongoing chat, the day's training chat or a new Health conversation and sends at
+  most once per key on the manager's send ledger (`claimed.go`, `sent_messages`). It also keeps the two chat pointers
+  and the claimed tools and cards. The root reaches it through `s.healthTell()`, which makes it on first use in one
+  atomic pointer field, and `kernel/assembly` supplies its `Host` over `platform.Base`: the assistant's machine, whether
+  a training chat is still open in the Health space, one send and a signed-in start. The schedule's adapter asks the component for the training chat. The root's integration tests deliver
+  through a whole `Service`; the component's own tests run on a `platformtest.FakeBase` and on a claimed database.
 - **The development update** is the leaf package `assistant/devupdate` (#7891): the loop with which a manager that runs
   on its own follows the build its node received (a development or a published one), waits until the manager may stop
   and stages that build's manager program, which the assistant's run (`main.go`) then cuts over to.
@@ -2431,20 +2448,15 @@ stop ([Control-plane evolution](../architecture/control-plane-evolution.md), "Do
   component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
   the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
   `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
-- **The workout uploads** are `assistant/workouts` (#7891): the phone's report of a finished workout
-  (`POST /api/v1/assistant/health/workouts`), its checks, the one-off report task in the Health space with the receipt
-  that keeps a retried or deleted report from coming back, a strength workout's window handed to the Health module
-  before the upload is acknowledged, and the strength report's prompt assembled again when the task runs.
-  `workouts.go` moved with the codemod (`server/scripts/assistant_extract/workouts.map` has the replay command and the
-  hand edits). It holds no state, so the `Service` gains no field: `s.workouts()` in `health.go` makes it at each use
-  through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. Those ports ask for the Health
-  module's strength calls (`HealthWorkoutReceived`, `HealthWorkoutReport`) and the schedule's lock and write
-  (`LockedSchedule`, `SaveLocked`), rather than for the schedule component. While Health is enabled, `New` registers
-  the component's `RoutesOn` entry through `kernel/seam`; the schedule's adapter has the component keep a task's
-  receipt and assemble its prompt.
-  The Health module's adapter (`health_layer.go`) stays in the root. The root's integration tests run an upload through
-  a whole `Service` and reach its write through `hooks.go`; the validation tests, and those of the upload on a
-  `platformtest.FakeBase`, are the component's.
+- **The workout uploads** are `assistant/workouts` (#7891): the host side of the phone's report of a finished workout.
+  `POST /api/v1/assistant/health/workouts` checks who sends and how much, and hands the report to the claimed Health
+  extension without the schedule's lock. The extension checks the report, asks for its one-off task through
+  `host.health.workout.task` (`EnsureClaimedTask`) and keeps its receipt. Before the schedule deletes or prunes such a
+  task, `KeepReceipt` records the workout in the manager's send ledger (`sent_messages`); when that write fails the
+  task stays, and a recorded workout never gets a second task, whatever became of the extension's receipt. The component
+  also assembles the strength report's prompt again when the task runs. It holds no state: `s.workouts()` in `health.go`
+  makes it at each use through the function ports and `Host` adapter in `kernel/assembly/workflows.go`. The root's
+  integration tests upload through a whole `Service` and a fake extension that asks for the task as the real one does.
 - **The secret cards** are `assistant/secrets` (#7891): the password card (`secret_run`), whose commands the target
   computer's node runs with the password the user typed into it, and the 1Password store (`secret_store`), one write
   of sealed fields the user approved on a card, prepared and then committed by the Agent's CLI
@@ -3217,10 +3229,19 @@ does not count, so the ratchets measure state, not only files:
   (`turnOwner`, `sessionexec.InterruptReply`). The check reads `handleMethod`, the functions its own code was split into
   (a start's `prepareSessionStart` and `startSession`, listed in the test) and one level of calls below an operation's
   branch; its comment says what it does not see.
-- **Session records**: `TestSessionRecordAccess` (`server/internal/archguard/record_access_test.go`) lists in
-  `record_access.txt` each function outside `session_state.go` that touches a field of the record store, its locks among
-  them. The list only gets shorter. Other code reads records through named queries there, which return copies, and
-  changes them through its operations.
+- **Session records**: `sessionexec/record` owns a session's record: its fields, the stored format, loading, merging,
+  saving and the rule that a restriction only tightens. Other code reads a `View`, a copy without fields, and changes a
+  record through a named operation of `record.Store`; anything else does not compile
+  (`TestRecordsCannotBeWrittenFromOutside`, `server/internal/archguard/record_groups_test.go`). Inside the package the
+  fields form eleven groups. `TestSessionRecordGroups` lets only the file that declares a group write its fields, and
+  refuses an exported name that takes or gives a whole record. Tests outside the package make and read records through
+  `record/recordtest`, in the stored format.
+
+- **Starting an agent again in its terminal**: `sessionexec/switchflow` owns the one order for a move to another
+  launcher, another CLI or a permission mode no key reaches, and the books of what is under way (`switchflow.Book`,
+  held by the resident process through `resident.Books`). A CLI answers only for itself, through `Source`, `Target`,
+  `Relauncher` and `Restarter`; the root says where a session runs and does what its terminals are asked. When to look
+  again, what may be sent twice and what a failure goes back to change there and nowhere else.
 
 With `CI_BASE_SHA` every count is also held to the merge base. `python3 scripts/ci/lower_baselines.py --only
 node-root,node-globals,node-interface-width,node-interface-escapes` lowers the baselines; nothing raises them.

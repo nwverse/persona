@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -24,6 +26,8 @@ type chatComputer struct {
 	start  func(req proto.OrcaBotChatRequest) (proto.OrcaBotChatOpened, error)
 	calls  []string
 	starts []proto.OrcaBotChatRequest
+	// listedFor are the starts the chats were read for, "" for a list.
+	listedFor []proto.ClientOpID
 }
 
 func (c *chatComputer) CallBot(_ context.Context, machine, method string, params, out any) error {
@@ -35,6 +39,8 @@ func (c *chatComputer) CallBot(_ context.Context, machine, method string, params
 	start := c.start
 	if method == "agentbot.chat.start" {
 		c.starts = append(c.starts, req)
+	} else if method == "agentbot.chats" {
+		c.listedFor = append(c.listedFor, req.OperationID)
 	}
 	chats := c.chats
 	c.mu.Unlock()
@@ -352,6 +358,48 @@ func TestStartBotChatAnswersInTimeAndGoesOn(t *testing.T) {
 			t.Errorf("asked again: %+v %v, the computer %d times", got, err, len(computer.starts))
 		}
 	})
+}
+
+// askerContext is the context of the app that asks, by name in what a context derived from it prints.
+type askerContext struct{ context.Context }
+
+func (askerContext) String() string { return "asker" }
+
+// contextKV hands on the context a start reads the book with.
+type contextKV struct {
+	memKV
+	read chan context.Context
+}
+
+func (k *contextKV) Setting(ctx context.Context, key string, out any) (bool, error) {
+	k.read <- ctx
+	return k.memKV.Setting(ctx, key, out)
+}
+
+// A start goes by the context of the request that began it: its values, not its end, and a time limit of its own. It never
+// reads the shorter context the asker waits with, which was one variable with it and is made while the start begins
+// (#50659). One processor lets the asker get that far first, so this fails without the race detector as well.
+func TestStartBotChatGoesByTheContextOfItsRequest(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	type key struct{}
+	for range 20 {
+		kv := &contextKV{memKV{m: map[string][]byte{}}, make(chan context.Context, 1)}
+		computer := &chatComputer{chats: proto.OrcaBotChats{CanCreate: true}, start: newChat}
+		svc, helper, _ := chatService(t, kv, computer)
+		began := time.Now()
+		asker, leave := context.WithCancel(context.WithValue(t.Context(), key{}, "who asks"))
+		if got, err := svc.StartBotChat(askerContext{asker}, helper, helperChat(proto.SessionBotChatRequest{ClientID: chatRequest})); err != nil || got.ChatID != "chat-new" {
+			t.Fatalf("started %+v %v", got, err)
+		}
+		leave()
+		ctx := <-kv.read
+		if line := fmt.Sprint(ctx); !strings.HasPrefix(line, "asker.WithoutCancel.") || ctx.Value(key{}) != "who asks" {
+			t.Fatalf("the start went by %s", line)
+		}
+		if until, limited := ctx.Deadline(); !limited || until.Sub(began) <= botChatAnswer {
+			t.Fatalf("the start has until %v (%t), no longer than its asker waits", until.Sub(began), limited)
+		}
+	}
 }
 
 // The book of requests stays bounded, the newest kept; one that cannot be written is no start.

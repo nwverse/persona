@@ -2,12 +2,14 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log"
 	"net"
 	"testing"
 	"time"
 
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -23,7 +25,7 @@ func newUploadRPCFixture(t *testing.T) *uploadRPCFixture {
 	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
-	n := &Node{home: dir, dir: dir, state: newState(), logger: log.New(io.Discard, "", 0)}
+	n := &Node{home: dir, dir: dir, state: newRecords(), logger: log.New(io.Discard, "", 0)}
 	n.initFileEngines()
 	client, server := net.Pipe()
 	peer, nodePeer := rpc.New("h", client), rpc.New("n", server)
@@ -52,4 +54,8 @@ func awaitUpload[T any](t *testing.T, ch <-chan T) T {
 		var zero T
 		return zero
 	}
+}
+
+func uploadCall(n *Node, method string, raw json.RawMessage) (any, error) {
+	return filelocal.CallUpload(n.uploadRegistry(), n.home, n.dir, n.logger.Printf, filesHost{n: n}, method, raw)
 }

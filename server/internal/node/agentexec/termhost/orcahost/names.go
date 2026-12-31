@@ -50,6 +50,12 @@ func ChatTitle(e orcawire.BookEntry) string {
 	return firstOf(e.Title, filepath.Base(e.Cwd))
 }
 
+// NoLongerHome is e, a Home Chat, once its bot has another: a chat like any other. Orca takes back the name it gave it.
+func NoLongerHome(e orcawire.BookEntry) orcawire.BookEntry {
+	e.Home, e.Untitled = false, e.Named == "" && (e.Title == "" || e.Title == homeTitle)
+	return e
+}
+
 // bookEntry is what the book keeps of a chat Orca has in tree, but for its name.
 func bookEntry(orca, agent, provider string, tree Worktree, updated int64) orcawire.BookEntry {
 	return orcawire.BookEntry{Orca: orca, Agent: agent, Provider: provider, Cwd: tree.Path, Space: tree.WorktreeID,
@@ -105,6 +111,7 @@ type chatName struct {
 	title, named, bot string
 	botID             orcawire.BotID
 	home, untitled    bool
+	nobodys           bool // it is no bot's (nobodysOf)
 }
 
 // chatNames are the open chats' names, by Orca session. A bot's workspace has one Home Chat: the one the bots' list
@@ -118,6 +125,7 @@ func chatNames(chats []orcaChat, tabTitles, customTitles map[string]string, meta
 			named: strings.TrimSpace(customTitles[c.orca])}
 		n.botID, n.bot, _ = c.botInfo(meta)
 		n.untitled = n.named == "" && meta.unnamed(c.orca, c.agent, n.title)
+		n.nobodys = n.botID == "" && n.bot == "" && meta.isNobodys(c.orca)
 		names[c.orca] = n
 		_, known := meta.botNameFor(c.orca)
 		space := c.tree.WorktreeID

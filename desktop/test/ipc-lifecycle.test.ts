@@ -105,6 +105,7 @@ function createFakeWindow(url: string): FakeWindow {
 interface StubState {
   notifications: FakeNotification[];
   children: FakeChild[];
+  openExternalCalls: string[];
   launch: () => ChildProcessWithoutNullStreams;
   app: EventEmitter & {
     getAppPath(): string;
@@ -157,6 +158,7 @@ function createFakeIPC(): StubState["ipcMain"] {
 async function loadIPCWithStubs(t: test.TestContext) {
   const notifications: FakeNotification[] = [];
   const children: FakeChild[] = [];
+  const openExternalCalls: string[] = [];
 
   const badgeCounts: number[] = [];
   const app = Object.assign(new EventEmitter(), {
@@ -173,6 +175,7 @@ async function loadIPCWithStubs(t: test.TestContext) {
   const state: StubState = {
     notifications,
     children,
+    openExternalCalls,
     launch: () => {
       const child = new FakeChild();
       children.push(child);
@@ -214,7 +217,8 @@ async function loadIPCWithStubs(t: test.TestContext) {
 export const app = s.app;
 export const ipcMain = s.ipcMain;
 export const Notification = s.Notification;
-export const nativeImage = { createFromDataURL: () => ({}) };`,
+export const nativeImage = { createFromDataURL: () => ({}) };
+export const shell = { openExternal: (url) => { s.openExternalCalls.push(url); } };`,
         };
       }
       if (url === dictationProxyUrl) {
@@ -1252,4 +1256,132 @@ test("render-process-gone queues routes until renderer recovery and dispose remo
   assert.equal(win.listenerCount("closed"), 0);
   assert.equal(win.listenerCount("desktop-background"), 0);
   assert.equal(state.app.listenerCount("before-quit"), 0);
+});
+
+
+test("desktop:close-request-reply requires foreground hub authorization and lifecycle teardown cancels cleanly", async t => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  let foreground = true;
+  const events: string[] = [];
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {})),
+    foreground: () => foreground,
+    closeRequest: {
+      handleReply: (requestId, handled) => { events.push(`reply:${String(requestId)}:${String(handled)}`); },
+      cancel: (fallbackClose) => { events.push(`cancel:${String(Boolean(fallbackClose))}`); },
+    },
+  });
+
+  // Foreground mainFrame from the Hub is accepted.
+  sendSync(state, win, "desktop:close-request-reply", 1, true);
+  assert.deepEqual(events, ["reply:1:true"]);
+
+  // Background view is rejected.
+  foreground = false;
+  sendSync(state, win, "desktop:close-request-reply", 2, false);
+  assert.deepEqual(events, ["reply:1:true"]);
+
+  // Subframe or cross-origin sender is rejected even when foreground.
+  foreground = true;
+  const replyListeners = win.webContents.ipc.listeners.get("desktop:close-request-reply") ?? [];
+  assert.equal(replyListeners.length, 1);
+  replyListeners[0]!({ sender: win.webContents, senderFrame: { url: hubUrl, detached: false } }, 3, false);
+  replyListeners[0]!({ sender: win.webContents, senderFrame: { url: "https://evil.example/", detached: false } }, 4, false);
+  assert.deepEqual(events, ["reply:1:true"]);
+
+  // Background switch and main-frame navigation cancel without closing the host window.
+  win.emit("desktop-background");
+  win.webContents.emit("did-start-navigation", { url: `${hubUrl}other`, isMainFrame: true, isSameDocument: false });
+  assert.deepEqual(events, ["reply:1:true", "cancel:false", "cancel:false"]);
+
+  // Renderer crash cancels with fallbackClose=true so Cmd+W still closes the window.
+  events.length = 0;
+  win.webContents.emit("render-process-gone", {}, { reason: "crashed", exitCode: 1 });
+  assert.equal(events[0], "cancel:true");
+
+  cleanup();
+});
+
+test("port tunnel IPC validates input, requires the foreground Hub frame, and cleans up on navigation and quit", async (t) => {
+  const { state, installDesktopIPC, DesktopNotifications } = await loadIPCWithStubs(t);
+  const hubUrl = "https://hub.example/";
+  const win = createFakeWindow(hubUrl);
+  const opened: unknown[] = [];
+  const closed: unknown[] = [];
+  const closedIfUnused: unknown[] = [];
+  let closeAllCalls = 0;
+  let foreground = true;
+  const portTunnel = {
+    open: async (value: unknown) => {
+      opened.push(value);
+      return { ok: true as const, localPort: 43210, reused: false };
+    },
+    close: (value: unknown) => { closed.push(value); },
+    closeIfUnused: (value: unknown) => { closedIfUnused.push(value); },
+    closeAll: () => { closeAllCalls += 1; },
+  };
+  const cleanup = installDesktopIPC(win as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {})),
+    foreground: () => foreground,
+    portTunnel,
+  });
+
+  assert.deepEqual(await invoke(state, win, "desktop:port-tunnel-open", { machineId: "m1", port: 5173 }), { ok: true, localPort: 43210, reused: false });
+  assert.deepEqual(opened, [{ machineId: "m1", port: 5173 }]);
+  assert.deepEqual(await invoke(state, win, "desktop:port-tunnel-open", { machineId: "m1", port: 0 }), { ok: false, reason: "invalid" });
+  assert.deepEqual(await invoke(state, win, "desktop:port-tunnel-open", { machineId: "m1", port: 5173, url: "https://example.com/secret" }), { ok: false, reason: "invalid" });
+  assert.equal(opened.length, 1);
+
+  const handler = win.webContents.ipc.handlers.get("desktop:port-tunnel-open")!;
+  const other = createFakeWindow(hubUrl);
+  assert.deepEqual(
+    await handler({ sender: other.webContents, senderFrame: other.webContents.mainFrame }, { machineId: "m1", port: 5173 }),
+    { ok: false, reason: "denied" },
+  );
+  assert.deepEqual(
+    await handler({ sender: win.webContents, senderFrame: { url: "https://evil.example/", detached: false } }, { machineId: "m1", port: 5173 }),
+    { ok: false, reason: "denied" },
+  );
+
+  // Background Hub views may not create listeners.
+  foreground = false;
+  assert.deepEqual(await invoke(state, win, "desktop:port-tunnel-open", { machineId: "m1", port: 5173 }), { ok: false, reason: "denied" });
+  foreground = true;
+
+  await invoke(state, win, "desktop:port-tunnel-close", { machineId: "m1", port: 5173 });
+  assert.deepEqual(closed, [{ machineId: "m1", port: 5173 }]);
+  await invoke(state, win, "desktop:port-tunnel-close", { machineId: "m1", port: 0 });
+  await invoke(state, win, "desktop:port-tunnel-close", "bad");
+  assert.equal(closed.length, 1);
+
+  const closeIfUnusedHandler = win.webContents.ipc.handlers.get("desktop:port-tunnel-close-if-unused")!;
+  await invoke(state, win, "desktop:port-tunnel-close-if-unused", { machineId: "m1", port: 5173 });
+  assert.deepEqual(closedIfUnused, [{ machineId: "m1", port: 5173 }]);
+  await invoke(state, win, "desktop:port-tunnel-close-if-unused", { machineId: "m1", port: 0 });
+  await invoke(state, win, "desktop:port-tunnel-close-if-unused", { machineId: "m1", port: 5173, url: "https://example.com/secret" });
+  await invoke(state, win, "desktop:port-tunnel-close-if-unused", "bad");
+  closeIfUnusedHandler({ sender: other.webContents, senderFrame: other.webContents.mainFrame }, { machineId: "m1", port: 5173 });
+  assert.equal(closedIfUnused.length, 1);
+
+  win.webContents.emit("did-start-navigation", { url: `${hubUrl}other`, isMainFrame: true, isSameDocument: false });
+  assert.equal(closeAllCalls, 1, "main-frame navigation must release every tunnel");
+  state.app.emit("before-quit", { defaultPrevented: false });
+  assert.equal(closeAllCalls, 2, "app quit must release every tunnel");
+  await invoke(state, win, "desktop:hub-sign-in-forget", "jd_previous_session_token");
+  assert.equal(closeAllCalls, 3, "forgetting a hub sign-in must release every tunnel");
+  cleanup();
+  assert.equal(win.webContents.ipc.handlers.has("desktop:port-tunnel-open"), false);
+  assert.equal(win.webContents.ipc.handlers.has("desktop:port-tunnel-close"), false);
+  assert.equal(win.webContents.ipc.handlers.has("desktop:port-tunnel-close-if-unused"), false);
+
+  // A shell without the service fails closed as unavailable.
+  const bare = createFakeWindow(hubUrl);
+  const cleanupBare = installDesktopIPC(bare as unknown as BrowserWindow, {
+    ...makeDeps(hubUrl, new DesktopNotifications(() => {})),
+    foreground: () => true,
+  });
+  assert.deepEqual(await invoke(state, bare, "desktop:port-tunnel-open", { machineId: "m1", port: 5173 }), { ok: false, reason: "unavailable" });
+  cleanupBare();
 });

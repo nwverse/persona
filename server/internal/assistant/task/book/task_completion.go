@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -48,6 +49,11 @@ func TaskReportedDone(t Todo, c proto.Session) (time.Time, bool) {
 	}
 	return taskapp.TaskReportedDone(t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil,
 		true, v.Progress.Kind, v.Progress.At, v.UpdatedAt, v.Progress.Machine, v.Progress.Session, t.ReopenedAt, c)
+}
+
+// StageDone reports whether t's strip ends where it stands (stages.StripDone).
+func StageDone(t Todo) bool {
+	return stages.StripDone(t.DoneAt != nil && !t.Cancelled() && t.StartError == "", t.Stage, t.StageKind, t.PRURL, t.Delivery)
 }
 
 func SupersededAgents(t Todo, agents []proto.Session) map[[2]string]bool {
@@ -93,6 +99,20 @@ func (t Todo) AutomaticReviewFollowsTurn(endAt time.Time, excludeWaitForWork ...
 // TodoHasActiveAgent reports whether any Agent is currently active on to-do t.
 func TodoHasActiveAgent(t Todo) bool {
 	return slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.Active() })
+}
+
+// HasWorkWithoutPhase is the current execution or external-wait evidence on a row that has no runtime phase.
+// Plan IDs, old reviews, and owner-held waits (owner_decision / owner_action) do not count as active supervision
+// work. starting checks the live launch claim for the to-do.
+func (t *Todo) HasWorkWithoutPhase(starting func(string) bool) bool {
+	if t.Phase != "" || t.DoneAt != nil || t.StartError != "" || t.Supervision == nil || t.Supervision.Supervisor == "" {
+		return false
+	}
+	return TodoHasActiveAgent(*t) || DirectionIdle(t) ||
+		t.WaitingKind == db.WaitingKindExternal && t.WaitingOn != "" ||
+		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == AutoRunning ||
+		t.ExternalRun != nil && (t.ExternalRun.Status == assistantwire.TodoExternalRunStatusRunning || t.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting) ||
+		starting(t.ID)
 }
 
 // TodoObservedPRState finds the latest observed PR status for url on to-do t, matching exact or normalized URLs.

@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -39,8 +41,8 @@ func inboxGroupStateWakeApplyReplied(t *testing.T, h *inboxHub, it *record.Inbox
 	h.Service.inbox.Release()
 
 	report := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed := h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	entries := inboxGroupStateSelfReplies(it)
 	if len(entries) != 1 || entries[0].Via != it.Source || entries[0].Link == nil ||
 		entries[0].Link.Type != record.LinkSource || entries[0].Link.Position != it.Last {
@@ -66,7 +68,7 @@ func inboxGroupStateWakeApplyReplied(t *testing.T, h *inboxHub, it *record.Inbox
 	assertInboxGroupStateContent(t, before, it)
 
 	// Repeating the same source position is not another owner reply and does not queue another note.
-	rest, changed = h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+	rest, changed = h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
 	requireInboxGroupStateIgnored(t, rest, changed)
 	h.Service.inbox.Hold()
 	pendingAfter := len(it.Agent.Pending)
@@ -108,7 +110,7 @@ func TestInboxGroupStateWakeRepliedRestoresWaiting(t *testing.T) {
 	t.Run("recap only", func(t *testing.T) {
 		h, it := inboxGroupStateWakeOrdinaryReplied(t, true)
 		h.Service.deliverPending(context.Background())
-		if _, _, err := h.Service.suggest(context.Background(), "session-1", suggestIn{Recap: "Synthetic recap without an outcome", ProcessingTurn: inboxTestProcessingTurn(h, "session-1")}); err != nil {
+		if _, _, err := h.Service.suggest(context.Background(), "session-1", assist.SuggestIn{Recap: "Synthetic recap without an outcome", ProcessingTurn: inboxTestProcessingTurn(h, "session-1")}); err != nil {
 			t.Fatal(err)
 		}
 		state, wake, _ := handlingNow(h, it)
@@ -122,7 +124,7 @@ func TestInboxGroupStateWakeRepliedRestoresWaiting(t *testing.T) {
 	t.Run("conclusion done files", func(t *testing.T) {
 		h, it := inboxGroupStateWakeOrdinaryReplied(t, true)
 		h.Service.deliverPending(context.Background())
-		in := suggestIn{Kind: SuggestConclusion, Text: "Synthetic conclusion", Outcome: "done"}
+		in := assist.SuggestIn{Kind: SuggestConclusion, Text: "Synthetic conclusion", Outcome: "done"}
 		in.ProcessingTurn = inboxTestProcessingTurn(h, "session-1")
 		if _, _, err := h.Service.suggest(context.Background(), "session-1", in); err != nil {
 			t.Fatal(err)
@@ -208,7 +210,7 @@ func TestInboxGroupStateWakeRepliedKeepsAgentAndReportsStop(t *testing.T) {
 
 	// A recap-only answer to the stop notice must not resume the stopped Agent.
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the Agent stopped"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the Agent stopped"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, wake, back := handlingNow(h, it); state == record.HandlingAgent {
@@ -229,8 +231,8 @@ func TestInboxGroupStateWakeReadOnlyRecordsWaitingOrAgent(t *testing.T) {
 			h.Service.inbox.Release()
 
 			report := inboxGroupStateReport(it, true, "")
-			rest, changed := h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
-			requireInboxGroupStateChange(t, rest, changed, it)
+			rest, changed := h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+			requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 			var want record.InboxItem
 			if err := json.Unmarshal(before, &want); err != nil {
 				t.Fatal(err)
@@ -252,8 +254,8 @@ func TestInboxGroupStateWakeReadStillWakesOtherHandling(t *testing.T) {
 	it := inboxGroupStateTestItem(h, "event-read-ordinary", true)
 	beforeChain := len(it.Chain)
 	report := inboxGroupStateReport(it, true, "")
-	rest, changed := h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	state, wake, back := handlingNow(h, it)
 	if !it.Read || state != record.HandlingLooking || !wake || back != record.HandlingDone {
 		t.Fatalf("ordinary read: read=%v handling=%q wake=%v back=%q", it.Read, state, wake, back)
@@ -263,7 +265,7 @@ func TestInboxGroupStateWakeReadStillWakesOtherHandling(t *testing.T) {
 		t.Fatalf("ordinary read added a chain entry: %+v", it.Chain)
 	}
 
-	rest, changed = h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+	rest, changed = h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
 	requireInboxGroupStateIgnored(t, rest, changed)
 	requireInboxGroupStatePending(t, it, prompts.NoteSelfRead, "")
 }
@@ -319,7 +321,7 @@ func TestInboxGroupStateWakeDirectReplyThenSourceReports(t *testing.T) {
 
 	// The source's replied is the message Persona just sent, not another reply by the owner.
 	replied := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
 	requireInboxGroupStateIgnored(t, rest, changed)
 	if got := string(rawJSON(it)); got != string(before) {
 		t.Fatalf("Persona's own source reply changed the waiting item:\nwant %s\n got %s", before, got)
@@ -327,8 +329,8 @@ func TestInboxGroupStateWakeDirectReplyThenSourceReports(t *testing.T) {
 
 	// Its read marker at the same position changes Read only.
 	read := inboxGroupStateReport(it, true, "")
-	rest, changed = h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed = h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	var want record.InboxItem
 	if err := json.Unmarshal(before, &want); err != nil {
 		t.Fatal(err)
@@ -359,7 +361,7 @@ func TestInboxGroupStateWakeRepliedRejectsStaleLast(t *testing.T) {
 	report := inboxGroupStateReport(it, false, connector.DoneReplied)
 	report.Last = "m9"
 
-	rest, changed := h.Service.applyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(context.Background(), inboxGroupStateTestSource(), []connector.InboxThing{report})
 	requireInboxGroupStateIgnored(t, rest, changed)
 	if got := string(rawJSON(it)); got != string(before) {
 		t.Fatalf("stale replied changed the item:\nwant %s\n got %s", before, got)
@@ -395,8 +397,8 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 
 	// An earlier self_read wake from done is already delivered and is old enough for the no-draft sweep.
 	read := inboxGroupStateReport(it, true, "")
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	h.Service.deliverPending(ctx)
 	started := time.Now().Add(-2 * time.Minute)
 	h.Service.inbox.Hold()
@@ -418,8 +420,8 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 
 	// The source reply is a newer turn in the same session and the same visible looking state, but with a new Back/start.
 	replied := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed = h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed = h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	close(blocking.release)
 	select {
 	case <-swept:
@@ -434,7 +436,7 @@ func TestInboxGroupStateWakeOldSweepDoesNotSettleNewReply(t *testing.T) {
 	followCheckNoFailure(t, h, it)
 
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale sweep"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale sweep"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
@@ -475,11 +477,11 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 
 	// An earlier self_read wake from done is delivered, still working and past the sweep's timeout.
 	read := inboxGroupStateReport(it, true, "")
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{read})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	h.Service.deliverPending(ctx)
 	cfg := InboxAgentConfig{Enabled: true}
-	started := time.Now().Add(-agentTimeout(cfg) - time.Minute)
+	started := time.Now().Add(-inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Minute)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	oldBack := it.Agent.Back
@@ -503,8 +505,8 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 	}
 
 	replied := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed = h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed = h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{replied})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	close(blocking.release)
 	select {
 	case <-swept:
@@ -519,7 +521,7 @@ func TestInboxGroupStateWakeOldTimeoutSweepDoesNotSettleNewReply(t *testing.T) {
 	followCheckNoFailure(t, h, it)
 
 	h.Service.deliverPending(ctx)
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale timeout sweep"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the stale timeout sweep"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingWaiting {
@@ -617,7 +619,7 @@ func TestInboxGroupStateWakeAgentStopWhileLookingClearsAgentBack(t *testing.T) {
 	h.Service.inboxAgentTurnSettled(ctx, "server", "agent-session")
 	h.Service.deliverPending(ctx)
 
-	if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the looking stop"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "Synthetic recap after the looking stop"}); err != nil {
 		t.Fatal(err)
 	}
 	if state, _, _ := handlingNow(h, it); state != record.HandlingDone {
@@ -650,8 +652,8 @@ func TestInboxGroupStateWakeReplyDuringWaitingBackedAgentRestoresWaiting(t *test
 	}
 
 	report := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	if state, _, _ := handlingNow(h, it); state != record.HandlingAgent {
 		t.Fatalf("source reply changed Agent handling to %q", state)
 	}
@@ -715,7 +717,7 @@ func TestInboxGroupStateWakeOwnSendDuringDueCheck(t *testing.T) {
 			pending := len(it.Agent.Pending)
 			h.Service.inbox.Release()
 			report := inboxGroupStateReport(it, tc.read, tc.done)
-			rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
+			rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
 			if len(rest) != 0 {
 				t.Fatalf("state report left as an ordinary thing: %+v", rest)
 			}
@@ -726,7 +728,7 @@ func TestInboxGroupStateWakeOwnSendDuringDueCheck(t *testing.T) {
 			}
 			if tc.read {
 				want.Read = true
-				if len(changed) != 1 || changed[0] != it {
+				if len(changed) != 1 || changed[0] != h.Service.inboxRef(it) {
 					t.Fatalf("own-send read changed = %+v, want only its Read flag", changed)
 				}
 			} else {
@@ -790,7 +792,7 @@ func TestInboxGroupStateWakeOlderAgentStopRecapKeepsNewerAgent(t *testing.T) {
 		t.Fatalf("recorded stop = %+v, want Agent A", stop)
 	}
 
-	if _, _, err := h.Service.suggest(ctx, "s1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "s1"), Recap: "Synthetic recap while Agent B continues"}); err != nil {
+	if _, _, err := h.Service.suggest(ctx, "s1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "s1"), Recap: "Synthetic recap while Agent B continues"}); err != nil {
 		t.Fatal(err)
 	}
 	state, wake, back := handlingNow(h, it)
@@ -867,7 +869,7 @@ func TestInboxGroupStateWakeOlderAgentStopDoesNotRefreshNewerAgentTimeout(t *tes
 	}
 
 	cfg := InboxAgentConfig{Enabled: true, TimeoutMinutes: 1}
-	started := time.Now().UTC().Add(-4*agentTimeout(cfg) - time.Second)
+	started := time.Now().UTC().Add(-4*inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Second)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	h.Service.inbox.Release()
@@ -921,14 +923,14 @@ func TestInboxGroupStateWakeReplyDoesNotRefreshCurrentAgentTimeout(t *testing.T)
 	h.Service.inboxAgentStarted(ctx, "session-1", "box", "agent-session", "synthetic Agent task")
 
 	cfg := InboxAgentConfig{Enabled: true, TimeoutMinutes: 1}
-	started := time.Now().UTC().Add(-4*agentTimeout(cfg) - time.Second)
+	started := time.Now().UTC().Add(-4*inboxreconcile.AgentTimeout(cfg.TimeoutMinutes) - time.Second)
 	h.Service.inbox.Hold()
 	it.Agent.StartedAt = &started
 	h.Service.inbox.Release()
 
 	report := inboxGroupStateReport(it, false, connector.DoneReplied)
-	rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
-	requireInboxGroupStateChange(t, rest, changed, it)
+	rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
+	requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 	h.Service.deliverPending(ctx)
 
 	// The current Agent's node is unreachable, so only the existing four-timeout bound can settle it.
@@ -1020,10 +1022,10 @@ func TestInboxGroupStateWakeFollowSurvivesCurrentAgentStop(t *testing.T) {
 			h.Service.inboxAgentStarted(ctx, "session-1", "box", "agent-session", "synthetic Agent task")
 
 			report := inboxGroupStateReport(it, false, connector.DoneReplied)
-			rest, changed := h.Service.applyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
-			requireInboxGroupStateChange(t, rest, changed, it)
+			rest, changed := h.Service.inbox.sources.ApplyGroupStates(ctx, inboxGroupStateTestSource(), []connector.InboxThing{report})
+			requireInboxGroupStateChange(t, rest, changed, h.Service.inbox.inboxRef(it))
 			h.Service.deliverPending(ctx)
-			_, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"),
+			_, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"),
 				Recap:  "The owner replied; keep waiting while the synthetic Agent finishes",
 				Follow: &suggestFollow{Who: "Example teammate", Next: "Wait for the answer", CheckIn: "4h"},
 			})
@@ -1046,7 +1048,7 @@ func TestInboxGroupStateWakeFollowSurvivesCurrentAgentStop(t *testing.T) {
 			}
 
 			if tc.status == "" {
-				if _, _, err := h.Service.suggest(ctx, "session-1", suggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "The Agent finished; the wait is unchanged"}); err != nil {
+				if _, _, err := h.Service.suggest(ctx, "session-1", assist.SuggestIn{ProcessingTurn: inboxTestProcessingTurn(h, "session-1"), Recap: "The Agent finished; the wait is unchanged"}); err != nil {
 					t.Fatal(err)
 				}
 			} else {

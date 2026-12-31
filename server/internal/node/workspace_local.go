@@ -50,7 +50,9 @@ func (n *Node) WorktreeReclaimRPC(ctx context.Context, p worktreeReclaimParams) 
 }
 
 func (n *Node) localWorkspace() *localws.Service {
-	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, localWorkspaceHost{n})
+	wd, err := n.workRoots.Dir(n.home, n.dir)
+	legTW, legRepos := n.workRoots.LegacyControls(n.home, n.dir)
+	return localws.New(&n.workspaceState, n.home, n.dir, n.logger, n.sessionScope != nil, localWorkspaceHost{n}).WithWorkDirResolved(wd, err, legTW, legRepos)
 }
 
 type localWorkspaceHost struct{ n *Node }
@@ -155,24 +157,18 @@ func (h localWorkspaceHost) WorktreeOpened(ctx context.Context, engine host.Host
 func (localWorkspaceHost) Unsupported(h host.Host) error { return unsupported(h) }
 func (localWorkspaceHost) PaneID(pane string) string     { return panePrefix + pane }
 
-func within(path, dir string) bool { return localws.Within(path, dir) }
-
 // Restore directory reporting from the node's existing index, independently
 // of the hub version. The index is only needed here, away from inventory polling.
-func (n *Node) restoreBackendOrcaStarts(sessions map[string]sessionState) {
-	for id, state := range sessions {
-		if host.ParsePane(state.Pane).Kind != host.Orca {
-			continue
-		}
-		index, err := n.localWorkspace().BackendSessionIndex(id)
-		if err != nil {
-			continue
-		}
-		if info, err := os.Lstat(index); err == nil && info.Mode().IsRegular() {
-			state.OrcaBackendWorkspace = true
-			sessions[id] = state
-		}
+func (n *Node) backendOrcaStart(id, pane string) bool {
+	if host.ParsePane(pane).Kind != host.Orca {
+		return false
 	}
+	index, err := n.localWorkspace().BackendSessionIndex(id)
+	if err != nil {
+		return false
+	}
+	info, err := os.Lstat(index)
+	return err == nil && info.Mode().IsRegular()
 }
 
 type launchInventory struct {
@@ -254,8 +250,8 @@ func (n *Node) launchStateStamp(id string) localws.LaunchStateStamp {
 	if n.state == nil {
 		return localws.LaunchStateStamp{}
 	}
-	st, ok := n.state.get(id)
-	return localws.NewLaunchStateStamp(ok, st.Cwd, st.StartedAt, st.StopCause, st.StopCauseAt)
+	st, ok := n.state.Get(id)
+	return localws.NewLaunchStateStamp(ok, st.Cwd(), st.StartedAt(), st.StopCause(), st.StopCauseAt())
 }
 
 func (n *Node) codexRolloutFresh(path string) bool {
@@ -270,7 +266,7 @@ func (e launchInventory) terminalLaunchStopped(ctx context.Context, id string, c
 	n := e.n
 	return localws.EvaluateTerminalLaunchStopped(ctx, localws.NewTerminalStopProbe(
 		e.root, id, confirmedStarted, releasingTask, stoppedReason, n.refreshStrictOrNoHost,
-		func() bool { return n.restarting(id) }, func() localws.LaunchStateStamp { return n.launchStateStamp(id) },
+		func() bool { return n.switching().UnderWay(id) }, func() localws.LaunchStateStamp { return n.launchStateStamp(id) },
 		func(at int64) bool { return n.startingSessionHoldAfter(id, at) }, func(at int64) bool { return n.withinStartWindowAfter(id, at) },
 		func() bool { return n.codexLoaded(id) }, func() bool { return n.codexAppServerActive(id) },
 		func(ctx context.Context, at int64) bool { return n.codexStopProof(ctx, id, true, at, false) },
@@ -347,7 +343,7 @@ func (n *Node) codexStopProof(ctx context.Context, id string, idleDaemon bool, s
 		if !idleDaemon {
 			return n.stopBaseClear(ctx, id, inWindow)
 		}
-		return !n.restarting(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
+		return !n.switching().UnderWay(id) && !n.startingSessionHoldAfter(id, stopAt) && !n.withinStartWindowAfter(id, stopAt) &&
 			!n.resumePending(id) && !n.uncertainResumes.Settling(id, time.Now()) && !n.codexAppServerActive(id)
 	}
 	observe := func(ctx context.Context, fn func(context.Context) bool) bool {

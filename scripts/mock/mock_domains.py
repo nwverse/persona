@@ -78,6 +78,7 @@ DOMAINS = [
     "space_order_mock",  # the Agents list's space order from the hub (#19276), MOCK_SPACE_ORDER
     "orca_workers_mock",  # Orca workers folded into their coordinator's chat as side sessions (#4575), MOCK_ORCA_WORKERS
     "orca_bots_mock",  # Orca bots in Agents > Bots with their state, question and Home Chat (#41197), MOCK_ORCA_BOTS
+    "bot_chats_mock",  # on top of it, a bot's chats: a question in a branch, the list, one new chat per clientId (#50237), MOCK_BOT_CHATS
     "task_skip_mock",  # One scheduled occurrence, MOCK_SKIP_OCCURRENCE
     "outside_directions_mock",  # conversationless reporting directions (#8236), MOCK_OUTSIDE_DIRECTIONS
     "direction_sessions_mock",  # Move To… and one direction's page (#11516), MOCK_DIRECTION_SESSIONS

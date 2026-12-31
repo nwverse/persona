@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -252,8 +253,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	t.NativePermission = ""
 	ctx = requestrole.WithVisitor(context.WithValue(ctx, placementTaskKey{}, t.TodoID), s.visitorTodo(ctx, t.TodoID)) // a visitor's to-do's Agent is theirs, whatever its node takes
-	if t.OwnerStep == ownerStepIrreversible && !t.OwnerStarted {
-		return "", "", i18n.Err("assistant-tasks.irreversible_plan_owner_start")
+	if err := gates.OwnerStartError(t.OwnerStep, t.OwnerStarted); err != nil {
+		return "", "", err
 	}
 	shareDel := t.shareDelegation
 	t.shareDelegation = nil
@@ -542,7 +543,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
 		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.Agent, params, presetNote)
 	}
-	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, defaultGoalRefusedOn(m, params, fit), params)
+	defaultGoal := s.applyStartGoal(ctx, t, defaults, withDefaults, fit.Agent, models.DefaultGoalRefusedOn(m, params, fit), params)
 	if t.startAttempt == nil && (placementrank.IsFixed(t.MachinePolicy) || (t.Tier != "" && !t.startFilled.Preset) || retry || t.autoRetrying) {
 		launcher := s.models().StartLauncher(ctx, t.Launcher)
 		r, bad := s.models().LauncherUnusableNowFor(ctx, m.ID, launcher, t.Model)
@@ -663,7 +664,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		prompt += "\n\n" + prompts.RenderWorkspaceRepositories(string(rows), answerLanguage(s.hello(ctx).Locale))
 	}
 	cfg := s.settings(ctx)
-	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim(cfg.Permissions.SavedAutonomous())
+	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim()
 	current, ok := s.todoNow(t.TodoID)
 	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.UnreportedEmpty()
 	var rules []string
@@ -1110,7 +1111,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if err := checkStopLossPostStart(s, ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
 			return "", "", err
 		}
-		s.nameAgentTabLater(agentTabNameStart(mid, sess, params["tab_name"].(string), t.Title))
+		s.agentNaming().NameAgentTabLater(agentnaming.TabNameStart(mid, sess, params["tab_name"].(string), t.Title))
 		return mid, sess.SessionID, nil
 	}
 	if err != nil {

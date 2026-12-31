@@ -19,6 +19,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/db"
+
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -281,7 +282,7 @@ func TestLinkReplacedAndRevoked(t *testing.T) {
 	})
 	eventually(t, 3*time.Second, "the new link in place", func() bool { return linkVersion(m) == "manual" })
 
-	h.revoked(id)
+	h.devtok.devices.RevokeCredential(id, h.revocationDeps())
 	if code := closedWith(t, c); code != link.CloseRevoked {
 		t.Fatalf("revoked link closed with %d", code)
 	}
@@ -309,10 +310,10 @@ func TestDeletedLinkComputerIsRefused(t *testing.T) {
 		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
 	}
 	waitStatus(t, statuses, "refused", func(s link.Status) bool { return s.State == "refused" })
-	if _, ok := h.authenticate(context.Background(), token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), token, h.credentialLookupDeps()); ok {
 		t.Fatal("the deleted computer's credential still works")
 	}
-	if _, ok := h.authenticate(context.Background(), unused.Token); ok {
+	if _, ok := h.devtok.devices.Authenticate[principal](context.Background(), unused.Token, h.credentialLookupDeps()); ok {
 		t.Fatal("an unused code for the deleted computer still works")
 	}
 }
@@ -471,7 +472,7 @@ func TestLinkPairing(t *testing.T) {
 	if err != nil || saved.Machine != "laptop" || saved.Token == "" || saved.FP != h.public.fp || len(saved.Endpoints) == 0 || c.Token != saved.Token {
 		t.Fatalf("saved %+v, %v", saved, err)
 	}
-	who, ok := h.authenticate(context.Background(), saved.Token)
+	who, ok := h.devtok.devices.Authenticate[principal](context.Background(), saved.Token, h.credentialLookupDeps())
 	if !ok || who.Role != roleLink || who.Machine != "laptop" {
 		t.Fatalf("redeemed credential %+v", who)
 	}

@@ -216,6 +216,39 @@ export interface DesktopTerminalLocalFrame {
   data: string;
 }
 
+/** One loopback port tunnel request: an owned machine and the TCP port on it. Never a URL or credential. */
+export interface DesktopPortTunnelRequest {
+  readonly machineId: string;
+  readonly port: number;
+}
+
+/** Why a loopback port tunnel was not opened. No credential, signed URL or target URL is included. */
+export type DesktopPortTunnelError = "invalid" | "denied" | "unavailable" | "limit" | "failed";
+
+/**
+ * Result of opening a loopback port tunnel. `localPort` listens on 127.0.0.1 only. `reused` is false only for the
+ * call that created the listener; older shells omit it, so the web treats an absent value as shared.
+ */
+export type DesktopPortTunnelResult =
+  | { readonly ok: true; readonly localPort: number; readonly reused?: boolean }
+  | { readonly ok: false; readonly reason: DesktopPortTunnelError };
+
+/**
+ * Desktop automatic loopback port tunnel (cross-machine link routing PR3): forwards one 127.0.0.1 ephemeral port to
+ * an owned machine's allowed port through the Hub port stream (`ports/{port}/connect` + `port.dial`). Additive and
+ * optional; older shells omit it and the web falls back to the in-app remote browser preview.
+ */
+export interface DesktopPortTunnel {
+  open(request: DesktopPortTunnelRequest): Promise<DesktopPortTunnelResult>;
+  /** Stops the tunnel for this machine and port; repeated calls have no effect. */
+  close(request: DesktopPortTunnelRequest): Promise<void>;
+  /**
+   * Stops the tunnel only when this open never got shared: no other caller reused it, no active local TCP connection
+   * holds it and no reuse refresh is in flight. Optional so the web keeps working with older shells.
+   */
+  closeIfUnused?(request: DesktopPortTunnelRequest): Promise<void>;
+}
+
 export interface DesktopTerminalLocal {
   /** Reserves a Node socket. Use the nonce and machine ID for the existing Hub terminal authorization. */
   prepare(target: DesktopTerminalLocalTarget): Promise<
@@ -256,6 +289,55 @@ export type DesktopKnownHubEntry =
   | { readonly url: string; readonly name?: string; readonly label?: string; readonly added?: number }
   | { readonly removed: string; readonly at: number };
 
+export interface DesktopMeshHubReport {
+  readonly hubId: string;
+  readonly name?: string;
+  readonly online: boolean;
+  readonly self: boolean;
+  readonly center: boolean;
+  readonly endpoints: readonly string[];
+  readonly tlsPort?: number;
+  readonly fp?: string;
+  readonly fpNext?: string;
+}
+export interface DesktopHubSessionReport {
+  readonly hubId: string;
+  readonly hubName?: string;
+  readonly endpoints: readonly string[];
+  readonly tlsPort?: number;
+  readonly fp?: string;
+  readonly fpNext?: string;
+  readonly mesh: readonly DesktopMeshHubReport[];
+  readonly deviceToken?: string;
+}
+export interface DesktopPairHubOptions {
+  readonly label?: string;
+  readonly knownHubs?: readonly DesktopKnownHubEntry[];
+}
+export interface DesktopHubGroupAddress {
+  readonly url: string;
+  readonly source: "paired" | "manual" | "mesh";
+  readonly enabled: boolean;
+  readonly online: boolean;
+  readonly inUse: boolean;
+  readonly member?: boolean;
+  readonly memberName?: string;
+}
+export interface DesktopHubGroup {
+  readonly url: string;
+  readonly hubId?: string;
+  readonly hubName?: string;
+  readonly current: boolean;
+  readonly activeUrl?: string;
+  readonly members: number;
+  readonly addresses: readonly DesktopHubGroupAddress[];
+}
+
+export interface DesktopOpenExternalResult {
+  readonly ok: boolean;
+  readonly error?: "invalid" | "denied" | "unavailable" | "failed";
+}
+
 export interface DesktopBridge {
   /** Counts for retained Hubs, keyed by normalized Hub base address. Absent in older version-1 shells. */
   hubBadges?(): Readonly<Record<string, number>>;
@@ -268,6 +350,12 @@ export interface DesktopBridge {
   onHubRostersChange?(callback: (rosters: readonly DesktopHubRosterEntry[]) => void): () => void;
   onSelectManager?(callback: (managerId: string) => void): () => void;
   syncKnownHubs?(entries: readonly DesktopKnownHubEntry[]): void;
+  reportHubSession?(report: DesktopHubSessionReport): void;
+  takeHubSignIn?(): Promise<string | undefined>;
+  forgetHubSignIn?(rejectedToken?: string): Promise<void>;
+  pairHub?(link: string, options?: DesktopPairHubOptions): Promise<DesktopSwitchHubResult>;
+  hubGroups?(): readonly DesktopHubGroup[];
+  onHubGroupsChange?(callback: (groups: readonly DesktopHubGroup[]) => void): () => void;
   dictationSupported?(): boolean;
   startDictation?(options?: { readonly lang?: string }): Promise<{ readonly ok: boolean; readonly error?: DesktopDictationErrorCode }>;
   stopDictation?(): void;
@@ -285,6 +373,8 @@ export interface DesktopBridge {
   readonly deviceName: string;
   /** Triggered from the macOS View menu to locate the active conversation in the sidebar. Absent in older shells. */
   onLocateInSidebar?(callback: () => void): () => void;
+  /** Called on macOS when Cmd+W is pressed in the main Hub window; return true if an in-page pane was closed. Absent in older shells. */
+  onCloseRequest?(callback: () => boolean): () => void;
   notificationPermission(): string;
   setBadge(count: number): void;
   /** false keeps the existing browser notification fallback. */
@@ -298,6 +388,8 @@ export interface DesktopBridge {
   getLaunchAtLogin(): Promise<DesktopLaunchAtLogin>;
   /** Opens the shell-owned local options window. Older shells omit this additive capability. */
   openLocalSettings?(): void;
+  /** Opens a validated http(s) URL in the system browser. Older shells omit this additive capability. */
+  openExternalURL?(url: string): Promise<DesktopOpenExternalResult>;
   /** The notch island (#7669); absent in shells before it. */
   getIsland?(): Promise<DesktopIsland>;
   setIslandEnabled?(enabled: boolean): Promise<DesktopIsland>;
@@ -336,6 +428,8 @@ export interface DesktopBridge {
    * renderer falls back automatically to Lane 2A.
    */
   readonly htmlSandbox?: DesktopHtmlSandbox;
+  /** Automatic loopback port tunnel to another owned machine's allowed port. Absent in older shells. */
+  readonly portTunnel?: DesktopPortTunnel;
   /** Read-only terminal output for a local Node. Available on macOS shells that support the bridge. */
   readonly terminalLocal?: DesktopTerminalLocal;
 }

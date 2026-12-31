@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/subagentlife/agentusage"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/tmux"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -133,7 +134,7 @@ func (n *Node) useBotmux(on, fallback bool) {
 	// agents as they were. A refresh still asking botmux drops its answer (refreshHosts), so they do not come back.
 	resolved := n.resolveCodexRows(nil)
 	n.panes.RemoveBotmux(n.sweepingGrants(resolved))
-	n.outsideListGen.Add(1)
+	n.inventory.BumpGeneration(&n.outsideListGen)
 }
 
 // botmuxPending: botmux is installed and the hub has not said yet whether its sessions are listed. No list goes to
@@ -228,7 +229,7 @@ func (n *Node) botmuxThreads(agents []host.Agent) map[string]string {
 				ok, absent, failure := n.codexHomeStatusWithFailure(home, deadline)
 				if !ok || absent {
 					if absent {
-						failure.reason = codexhome.ReasonAbsent
+						failure = failure.WithReason(codexhome.ReasonAbsent)
 					}
 					pass.markHomeUnavailable(home, failure)
 					continue
@@ -389,7 +390,7 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		mu.Lock()
 		defer mu.Unlock()
 		n.mu.Lock()
-		watched := n.watches[w.id] == w
+		watched := n.watchBook.ActiveValue(w.id) == w
 		n.mu.Unlock()
 		current, live := n.botmuxSessionID(w.id)
 		if !watched || w.ctx.Err() != nil || !live || current != bmxSID {
@@ -401,7 +402,7 @@ func (n *Node) refreshWatchedBotmux(w *watch) {
 		after := decorateBotmuxTurns(items, h.CachedSessionTurns(bmxSID), transcriptID)
 		changed := botmuxChangedItems(before, after)
 		if len(changed) > 0 {
-			agentUsage(w.f, changed)
+			agentusage.AgentUsage(w.f, changed)
 			changed = n.echoed(w.id, w.f, w.f.WithImages(changed))
 			_ = n.peer.Notify("session.items", map[string]any{
 				"session_id": w.id, "items": changed, "history": history,

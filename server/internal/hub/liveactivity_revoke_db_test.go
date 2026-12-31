@@ -2,20 +2,16 @@ package hub
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/relayproto"
 )
 
@@ -26,8 +22,13 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 		t.Run(route, func(t *testing.T) {
 			store := setupTestDB(t)
 			h := newTestHub(t)
-			h.store, h.push.store = store, store
-			h.push.retryWaits = nil
+			h.store = store
+			var direct func(http.ResponseWriter, *http.Request)
+			wiring := []func(*push.Config){withStore(store), quickRetries}
+			if route == "tokens/direct" {
+				wiring = append(wiring, withAPNs(apnsKeyFor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { direct(w, r) }))))
+			}
+			testPush(h, wiring...)
 			h.admin.container = func() bool { return false }
 			ctx := context.Background()
 			for _, id := range []string{"dev_revoked", "dev_kept"} {
@@ -40,7 +41,7 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 				if id == "phone-kept" {
 					credential = "dev_kept"
 				}
-				if err := h.push.register(Device{DeviceID: id, Name: "Phone", Kind: "iphone",
+				if err := register(h.push, push.Device{DeviceID: id, Name: "Phone", Kind: "iphone",
 					Credential: credential, CredentialID: credential, APNSToken: id + "-device", Topic: "app.example",
 					PushKey: id + "-key", RelayURL: "https://relay.example.com", RelayGrant: "grant-" + id}); err != nil {
 					t.Fatal(err)
@@ -57,10 +58,10 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 			}
 			pushed := make(chan delivery, 3)
 			record := func(request relayproto.PushRequest, id string) {
-				_, registered := h.push.device(id)
+				_, registered := h.push.DeviceByID(id)
 				pushed <- delivery{request, registered}
 			}
-			h.push.relay = &http.Client{Transport: registrationTransport(func(r *http.Request) (*http.Response, error) {
+			setRelay(h, registrationTransport(func(r *http.Request) (*http.Response, error) {
 				var request relayproto.PushRequest
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 					return nil, err
@@ -69,9 +70,9 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 				id := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer grant-")
 				record(request, id)
 				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"ok":true}`)), Request: r}, nil
-			})}
+			}))
 			if route == "tokens/direct" {
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				direct = func(w http.ResponseWriter, r *http.Request) {
 					if r.Method != http.MethodPost || !strings.HasPrefix(r.URL.Path, "/3/device/") {
 						http.NotFound(w, r)
 						return
@@ -85,16 +86,9 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 					}
 					token := strings.TrimPrefix(r.URL.Path, "/3/device/")
 					record(relayproto.PushRequest{Type: r.Header.Get("apns-push-type"), Priority: r.Header.Get("apns-priority"), Token: token, APS: body.APS}, strings.TrimSuffix(token, "-update"))
-				}))
-				t.Cleanup(server.Close)
-				key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-				if err != nil {
-					t.Fatal(err)
 				}
-				h.push.direct = apns.NewWithKey(apnsConfig{KeyID: "K", TeamID: "T", Topic: "app.example"}, key)
-				h.push.direct.Base = server.URL
 			}
-			if _, ok := h.authenticate(ctx, "jd_dev_revoked"); !ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, "jd_dev_revoked", h.credentialLookupDeps()); !ok {
 				t.Fatal("credential did not authenticate before revocation")
 			}
 			mux := h.routes()
@@ -146,10 +140,10 @@ func TestRevokeLiveActivitiesWithDatabase(t *testing.T) {
 			if len(seen) != 2 || !seen["phone-one-update"] || !seen["phone-two-update"] {
 				t.Fatalf("wrong activity tokens ended: %v", seen)
 			}
-			if _, ok := h.authenticate(ctx, "jd_dev_revoked"); ok {
+			if _, ok := h.devtok.devices.Authenticate[principal](ctx, "jd_dev_revoked", h.credentialLookupDeps()); ok {
 				t.Fatal("revoked credential still authenticates")
 			}
-			if got := h.push.list(); len(got) != 1 || got[0].DeviceID != "phone-kept" {
+			if got := h.push.List(); len(got) != 1 || got[0].DeviceID != "phone-kept" {
 				t.Fatalf("wrong registrations retained in memory: %+v", got)
 			}
 			devices, err := store.Devices(ctx)

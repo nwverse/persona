@@ -308,9 +308,9 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 	// What the session ran with, for what the takeover leaves out: its directory, and its launcher — a branch's is the
 	// provider of the session it was branched from (fork.go), so the runtime continues it on the same account rather
 	// than on whichever provider ran last (#8130).
-	st, _ := n.state.get(p.Resume)
-	p.Cwd = cmp.Or(p.Cwd, st.Cwd)
-	p.Launcher = cmp.Or(p.Launcher, st.Launcher)
+	st, _ := n.state.Get(p.Resume)
+	p.Cwd = cmp.Or(p.Cwd, st.Cwd())
+	p.Launcher = cmp.Or(p.Launcher, st.Launcher())
 	if p.Cwd == "" {
 		if path := n.transcriptPath(p.Resume); path != "" {
 			if fi, err := os.Stat(path); err == nil {
@@ -344,16 +344,15 @@ func (n *Node) takeOverInRuntime(ctx context.Context, h *runtimeConn, p runtimeS
 // (runtimeTranscriptCall). Without this the open chat showed no live text until it was opened again (#8130). Asked
 // before the takeover answers, so the runtime follows the session before the message that follows it starts a turn.
 func (n *Node) watchTakenOver(h *runtimeConn, id string) {
+	book := n.hubWatches()
 	n.mu.Lock()
-	w := n.watches[id]
+	w := n.watchBook.ActiveValue(id)
 	n.mu.Unlock()
-	if w == nil || w.parent == nil || w.ctx.Err() != nil || n.runtimes.watchedOn(h, id) {
+	if w == nil || w.parent == nil || w.ctx.Err() != nil || book.On(h.serial, id) {
 		return
 	}
-	attempt := n.runtimes.watch(h, id, 0, "", w.parent)
-	if err := n.runtimeWatch(h, id, attempt.since); err != nil {
-		n.runtimes.watchFailed(h, id, attempt.token)
-	}
+	attempt, _ := book.Watch(h.serial, id, 0, "", w.parent)
+	n.runtimeWatch(h, id, attempt)
 }
 
 // continueInRuntime is a message to a Claude session not running anywhere on a machine whose engine is a runtime: the
@@ -376,9 +375,9 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 	var clearTaskChannel bool
 	wireText := text
 	if !h.supportsTaskInstructions() && n.state != nil {
-		if st, ok := n.state.get(id); ok && st.TaskInstructions != "" && st.TaskInstructionChannel != "" {
+		if st, ok := n.state.Get(id); ok && st.TaskInstructions() != "" && st.TaskInstructionChannel() != "" {
 			var err error
-			if wireText, err = nodekit.TaskResumeFallback(ctx, wireText, st.TaskInstructions, true, st.TaskInstructionChannel); err != nil {
+			if wireText, err = nodekit.TaskResumeFallback(ctx, wireText, st.TaskInstructions(), true, st.TaskInstructionChannel()); err != nil {
 				return err
 			}
 			clearTaskChannel = true
@@ -409,7 +408,7 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 		}
 		n.logRuntimeSendErr(h, "session.send", to, err)
 	} else if clearTaskChannel && n.state != nil {
-		n.state.clearTaskInstructionChannel(id)
+		n.state.ClearTaskInstructionChannel(id)
 	}
 	return err
 }

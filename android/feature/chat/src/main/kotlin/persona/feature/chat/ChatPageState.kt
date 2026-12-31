@@ -49,6 +49,7 @@ import persona.core.domain.lines.isLiveStatus
 import persona.core.domain.lines.placeFailed
 import persona.core.domain.sort.READ_ONLY
 import persona.core.domain.sort.canApprove
+import persona.core.domain.sort.botCardName
 import persona.core.domain.sort.canChangeEffortOnly
 import persona.core.domain.sort.canChangeModes
 import persona.core.domain.sort.canInterrupt
@@ -190,9 +191,10 @@ internal fun rememberChatPageRequests(key: SessionKey, chrome: ChatChromeBinding
             taps.shown(allRequests).filter { GroupKeys.namespaceOf(it.machineId) == GroupKeys.namespaceOf(key.machineId) }, taskKeys, passedUpFrom,
         ) { card ->
             val raw = GroupKeys.rawKey(card.sessionKey)
+            val asker = sessionList.firstOrNull { it.key == card.sessionKey }
             taskTodos.firstOrNull { todo -> todo.activeAgents.any { it.key == raw } }?.title?.takeIf(String::isNotBlank)
-                ?: card.taskTitle?.takeIf(String::isNotBlank) ?: card.sessionTitle?.takeIf(String::isNotBlank)
-                ?: sessionList.firstOrNull { it.key == card.sessionKey }?.displayTitle
+                ?: card.taskTitle?.takeIf(String::isNotBlank) ?: card.botCardName(asker) ?: card.sessionTitle?.takeIf(String::isNotBlank)
+                ?: asker?.displayTitle
         }
     }
     val queued = remember(session?.queued, session?.queuedRelayed) {
@@ -240,9 +242,18 @@ internal fun chatPageCards(cards: List<Interaction>, key: SessionKey, taskKeys: 
     sidePage: Boolean): List<Interaction> = when {
     !sideFold -> cards.filter { it.homeKey == key || it.homeKey in taskKeys }
     sidePage -> cards.filter { it.sessionKey == key || it.sideHome == key }
-        .map { if (it.sessionKey == key && it.fromSide) it.copy(foldedUnder = null, foldedAs = null) else it }
+        .map { if (it.sessionKey == key && it.fromSide) it.onOwnPage() else it }
     else -> cards.filter { it.homeKey == key && it.foldedSide.isNullOrBlank() || it.homeKey in taskKeys }
 }
+
+private fun Interaction.onOwnPage() = copy(foldedUnder = null, foldedAs = null)
+
+/**
+ * The hub's own copy of a card a side's page shows as the side's own ([chatPageCards]): an answer is sent only for a card that
+ * is still exactly the one [pending] lists. The card itself when it is shown as listed, or when the hub's has changed since.
+ */
+internal fun Interaction.listedIn(pending: List<Interaction>): Interaction =
+    pending.firstOrNull { it.id == id && it.fromSide && it.onOwnPage() == this } ?: this
 
 /** ChatPage's links and mentions: port links, the @ menu, the cards host, call jumps and tool names (moved as is). */
 @Composable

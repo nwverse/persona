@@ -22,6 +22,7 @@ import { conversationChromePlacementBinding } from "../views/chat/conversation-c
 import { navRailBucketPlacementBinding } from "../views/chat/nav-rail-bucket-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding, messageMorePlacementBinding } from "../views/chat/message-footer-placements";
+import { linkRoutingPlacementBinding } from "../views/link/link-routing-placements";
 import { messageProcessBlocksPlacementBinding } from "../views/chat/message-process-blocks-placements";
 import { selectionToolbarPlacementBinding } from "../views/chat/selection-toolbar-placements";
 import { conversationTaskTrayPlacementBinding } from "../views/assistant/conversation-task-tray-placements";
@@ -123,6 +124,7 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/machines/AddComputer.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/machines/AddComputerEntry.tsx": devicesActionsPlacementBinding,
+  "core/devices.actions:web/src/views/machines/MachineDetail.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/settings/Devices.tsx": devicesActionsPlacementBinding,
   "core/files.browser-toolbar:web/src/views/FileOpenPage.tsx": fileBrowserToolbarPlacementBinding,
   "core/files.browser-toolbar:web/src/views/session/FilesPanel.tsx": fileBrowserToolbarPlacementBinding,
@@ -154,6 +156,9 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageOutlineSlot.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageReactions.tsx": messageFooterPlacementBinding,
+  "core/link-routing:web/src/views/shell/chat/ChatView.tsx": linkRoutingPlacementBinding,
+  "core/link-routing:web/src/views/session/TerminalPanel.tsx": linkRoutingPlacementBinding,
+  "core/link-routing:web/src/views/link/LinkRoutingPickerOverlay.tsx": linkRoutingPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/MeetingsPage.tsx": onlineMeetingsPlacementBinding,
@@ -167,12 +172,15 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-agents:web/src/views/shell/navigation/Sidebar.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-agents:web/src/views/agents/LocalAgentsTab.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-agents:web/src/views/agents/SnoozedAgentsSection.tsx": sidebarAgentsPlacementBinding,
+  "core/navigation.sidebar-agents:web/src/views/agents/ShowHiddenSessionsNotice.tsx": sidebarAgentsPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationMenuItems.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversation-menu:web/src/views/ConversationRowMenu.tsx": sidebarConversationMenuPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/Sidebar.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDirections.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirectionContents.tsx": sidebarConversationsPlacementBinding,
+  "core/navigation.sidebar-conversations:web/src/views/SidebarDirectionTodoTree.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/SidebarDisplayControls.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRail.tsx": sidebarConversationsPlacementBinding,
   "core/navigation.sidebar-conversations:web/src/views/shell/navigation/SidebarRows.tsx": sidebarConversationsPlacementBinding,

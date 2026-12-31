@@ -101,6 +101,9 @@ final class TasksStore {
     private(set) var busyPlans: Set<String> = []
     /// Open plans whose last Start attempt was refused as overlapping an existing to-do (`code: "plan_overlap"`).
     private(set) var planOverlaps: [String: PlanOverlapNotice] = [:]
+    /// Runtime 409 findings by plan and original task index. These supplement the plan's own `start.overlaps` until a
+    /// refreshed plan or a later authoritative feed projection replaces them.
+    private(set) var planOverlapConflicts: [String: [PlanTaskOverlap]] = [:]
     /// Send, dismissal and Undo share admission for the exact feed card.
     private(set) var busyMessages: Set<String> = []
     /// A bounded read stopped before its frozen recovery cursor completed; the next refresh resumes it.
@@ -209,6 +212,7 @@ final class TasksStore {
         todayAsked = [:]
         busyPlans = []
         planOverlaps = [:]
+        planOverlapConflicts = [:]
         busyMessages = []
         laterMessages = []
         laterMessageOrder = []
@@ -356,6 +360,14 @@ final class TasksStore {
     /// The detail asked for as a value for a stack's path: delegated to `TaskNavigationRouter`.
     func takeDetail() -> TaskDetailRoute? {
         navigation.takeDetail()
+    }
+
+    func openTaskDetailDirectly(_ id: String, agent: SessionKey? = nil) {
+        navigation.openTaskDetailDirectly(id, agent: agent)
+    }
+
+    func openAgentDetailDirectly(_ key: SessionKey) {
+        navigation.openAgentDetailDirectly(key)
     }
 
     // MARK: Loading
@@ -789,6 +801,7 @@ final class TasksStore {
             && !pending.contains(id) && unchanged(id) {
             setPlan(nil, for: id)
             planOverlaps[id] = nil
+            planOverlapConflicts[id] = nil
             recordWrite(id)
         }
     }
@@ -796,7 +809,10 @@ final class TasksStore {
     func received(_ plan: TaskPlan) {
         planWrites[plan.id, default: 0] &+= 1
         setPlan(plan, for: plan.id)
-        if !plan.isPendingStart { planOverlaps[plan.id] = nil }
+        if !plan.isPendingStart {
+            planOverlaps[plan.id] = nil
+            planOverlapConflicts[plan.id] = nil
+        }
         // A plan can name a to-do whose `todos` notification is still in the delayed/backoff path: fetch it now.
         for task in plan.tasks {
             if let id = task.todoID, todoStore.byID[id] == nil {
@@ -1196,6 +1212,17 @@ final class TasksStore {
     /// What a waiting task waits for (#3274): the first of its agents that waits to be woken, in its own words.
     func waitLine(_ todo: TodoItem) -> String? { sessions(todo).lazy.compactMap(\.waitLine).first }
 
+    /// Active Agent links that can open a task's conversation (mirrors Web's `taskChatAgents`):
+    /// excludes released, dismissed, failed-start, or incomplete bindings.
+    nonisolated static func chatAgents(of todo: TodoItem) -> [TodoItem.Agent] {
+        todo.activeAgents.filter {
+            !$0.isDismissed
+                && ($0.startError ?? "").isEmpty
+                && !$0.machineID.isEmpty
+                && !$0.sessionID.isEmpty
+        }
+    }
+
     /// The task's agent to open first: the one that waits for the user, then the one working, then the latest.
     func leadSession(_ todo: TodoItem) -> Session? {
         sessions(todo).min { a, b in
@@ -1203,13 +1230,49 @@ final class TasksStore {
         }
     }
 
+    /// Resolves the active Agent `SessionKey` to open directly when tapping a conversation subtask (mirrors Web's
+    /// `taskRoute` / `taskChatAgents`):
+    /// - Returns `nil` when the task awaits personal verification (`reviewState == .userCheck`) so the owner lands on
+    ///   the task detail/verification view.
+    /// - Otherwise prefers the most pressing loaded session whose binding is still an openable chat Agent, falling back
+    ///   to the newest openable binding in `todo.activeAgents` when the session list has not loaded it yet.
+    func directAgentKey(for todo: TodoItem, hubGroup: String? = nil) -> SessionKey? {
+        guard todo.reviewState != .userCheck else { return nil }
+        let eligible = Self.chatAgents(of: todo)
+        guard !eligible.isEmpty else { return nil }
+        let group = hubGroup ?? AppModel.shared.hub?.group ?? ""
+        let lookup = sessionLookup ?? { AppModel.shared.sessionWithLine($0) }
+        let loaded = eligible.compactMap {
+            lookup(SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID))
+        }
+        if let lead = loaded.min(by: { a, b in
+            a.state.priority != b.state.priority
+                ? a.state.priority < b.state.priority
+                : (a.updatedAt ?? .distantPast) > (b.updatedAt ?? .distantPast)
+        }) {
+            return lead.key
+        }
+        let fallback = eligible.max { ($0.linkedAt ?? .distantPast) < ($1.linkedAt ?? .distantPast) } ?? eligible[0]
+        return SessionKey(group: group, machineID: fallback.machineID, sessionID: fallback.sessionID)
+    }
+
+    /// Resolves the direct Agent `SessionKey` for a todo ID, if the todo is loaded and eligible.
+    func directAgentKey(forTaskID id: String, hubGroup: String? = nil) -> SessionKey? {
+        guard let todo = todos[id] else { return nil }
+        return directAgentKey(for: todo, hubGroup: hubGroup)
+    }
+
     /// What the task's agents are asking the user, oldest first.
-    func interactions(_ todo: TodoItem) -> [Interaction] {
-        let keys = Set(sessions(todo).map(\.key))
-        let model = AppModel.shared
-        return model.aggregatePendingInteractions.filter { ix in
+    func interactions(_ todo: TodoItem, model: AppModel = .shared) -> [Interaction] {
+        let pending = model.aggregatePendingInteractions
+        guard !pending.isEmpty else { return [] }
+        let activeAgents = todo.activeAgents
+        guard !activeAgents.isEmpty else { return [] }
+        let group = model.hub?.group ?? ""
+        let keys = Set(activeAgents.map { SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID) })
+        return pending.filter { ix in
             guard keys.contains(ix.sessionKey) else { return false }
-            let owner = ix.manager.flatMap { $0.isEmpty ? nil : $0 } ?? model.session(ix.sessionKey)?.manager
+            let owner = ix.manager.flatMap { $0.isEmpty ? nil : $0 } ?? model.latest(ix.sessionKey)?.manager
             return model.sameManager(owner, todo.manager)
         }
     }
@@ -1616,20 +1679,24 @@ final class TasksStore {
     }
 
     enum PlanStartResult: Equatable, Sendable {
-        case started, overlap, permissionChanged, failed
+        case started, autoCovered, overlap, permissionChanged, failed
     }
 
     func previewPlanPermissions(_ plan: TaskPlan, edits: [PlanTask]? = nil,
+                                skipIndices: [Int] = [], allowOverlapIndices: [Int] = [],
                                 api injected: APIClient? = nil) async throws -> PlanPermissionReview {
         guard let api = injected ?? client(for: plan) else {
             throw TodoStore.notConnectedError()
         }
-        return try await api.previewPlanPermissions(plan.id, edits: edits)
+        return try await api.previewPlanPermissions(plan.id, edits: edits,
+                                                    skipIndices: skipIndices,
+                                                    allowOverlapIndices: allowOverlapIndices)
     }
 
     @discardableResult
     func start(_ plan: TaskPlan, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
                permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false, confirmUnverified: [Int] = [],
+               skipIndices: [Int] = [], allowOverlapIndices: [Int] = [],
                api injected: APIClient? = nil) async -> PlanStartResult {
         guard let api = injected ?? client(for: plan), !busyPlans.contains(plan.id) else { return .failed }
         let ticket = generation
@@ -1640,11 +1707,17 @@ final class TasksStore {
         do {
             var started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant,
                                                   permissions: permissions, startReadyOnly: startReadyOnly,
-                                                  confirmUnverified: confirmUnverified)
+                                                  confirmUnverified: confirmUnverified,
+                                                  skipIndices: skipIndices,
+                                                  allowOverlapIndices: allowOverlapIndices)
             guard generation == ticket else { return .failed }
             if started.manager == nil { started.manager = plan.manager ?? Self.planOwner(for: api) }
             received(started)
             reloadTodos(api: injected)
+            if started.isAutoCovered {
+                showToast(Toast(String(localized: "Already covered by an active task [Plan Card]"), style: .success))
+                return .autoCovered
+            }
             Haptics.success()
             return .started
         } catch let apiError as APIError where apiError.code == "permission_preview_changed" {
@@ -1654,6 +1727,17 @@ final class TasksStore {
             guard generation == ticket else { return .failed }
             let notice = PlanOverlapNotice(error: apiError) ?? PlanOverlapNotice(message: apiError.message)
             planOverlaps[plan.id] = notice
+            // Each refusal is a fresh projection; an old runtime finding must not survive an older-hub response.
+            planOverlapConflicts[plan.id] = notice.conflicts
+            if let refreshed = notice.plan, refreshed.id == plan.id {
+                var updated = refreshed
+                if updated.manager == nil { updated.manager = plan.manager }
+                received(updated)
+                if updated.isAutoCovered {
+                    showToast(Toast(String(localized: "Already covered by an active task [Plan Card]"), style: .success))
+                    return .autoCovered
+                }
+            }
             self.error = notice.message
             let action = notice.hasTarget ? Toast.Action(title: String(localized: "Open Task")) { [weak self] in
                 self?.openPlanOverlap(notice)
@@ -1702,7 +1786,7 @@ final class TasksStore {
         if todos[id] == nil { reloadTodos() }
         let model = AppModel.shared
         if model.selectedTabNow == .assistant, let todo = todos[id],
-           leadSession(todo) != nil || startFailure(todo) != nil {
+           directAgentKey(for: todo) != nil || startFailure(todo) != nil {
             navigation.openTask(id)
         } else {
             model.linkSheet = .todo(id)

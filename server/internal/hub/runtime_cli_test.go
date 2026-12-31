@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"io"
 	"log"
 	"net/http"
@@ -210,7 +211,7 @@ func TestRuntimeCLIPhoneOffline(t *testing.T) {
 func TestRuntimeCLIAnswerOnlyRefused(t *testing.T) {
 	h, srv, _ := runtimeCLIServer(t)
 	dialPhone(t, h, srv, false, []string{runtimeCLITool}, func(map[string]any) (string, bool) { return `{"ok":true}`, false })
-	if allowed(principal{ID: "dev_watch", Role: roleAnswer}, http.MethodPost, "/api/v1/phone/runtime-cli") {
+	if httpauth.Allowed(principal{ID: "dev_watch", Role: roleAnswer}.Role, http.MethodPost, "/api/v1/phone/runtime-cli") {
 		t.Fatal("an answer-only device may post to the runtime CLI")
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/phone/runtime-cli", strings.NewReader(`{"cmd":"state"}`))

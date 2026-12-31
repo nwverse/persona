@@ -59,7 +59,7 @@ type RuntimeHost struct {
 	keepSeq              uint64                          // monotonic keep_sessions update counter
 	keepSessions         []string                        // latest sorted kept session IDs from node.configure keep_sessions
 	releaseGates         func([]string)                  // survives gaps between hub connections
-	leaseDisconnectGrace time.Duration                   // zero: runtimeLeaseDisconnectGrace (tests shorten it)
+	leaseDisconnectGrace time.Duration                   // zero: runtimeLeaseDisconnectGrace (tests doctor.Shorten it)
 	pendingReleases      map[string]*pendingLeaseRelease // runtime id -> deferred disconnect release while same instance may reconnect
 	closed               bool                            // host stopped; no new deferred timers are armed
 	hubGate              runtimereg.HubGate              // when the hub went away, for mcp.call to wait out a switch
@@ -86,7 +86,7 @@ type RuntimeHost struct {
 	orcaChats      atomic.Pointer[map[string]string]
 	autoCompanions bool
 	bgWG           sync.WaitGroup
-	closeWait      time.Duration // zero: runtimePipeCloseTimeout (tests shorten it)
+	closeWait      time.Duration // zero: runtimePipeCloseTimeout (tests doctor.Shorten it)
 }
 
 func (rh *RuntimeHost) waitDone() {
@@ -202,10 +202,24 @@ func (rh *RuntimeHost) current() runtimeEndpoint {
 	return rh.hub.Load()
 }
 
+// watchesOf is the book of watched sessions of the hub connection binding stands for, nil (an ended book) for none or
+// one that was replaced: what was begun for it must not touch the next one's watches.
+func (rh *RuntimeHost) watchesOf(binding *sessionexec.Binding[runtimeEndpoint]) *runtimereg.Watches {
+	book := rh.reg.watches.Load() // before the look at the binding: attach binds first, then renews the book
+	if !binding.Current() {
+		return nil
+	}
+	return book
+}
+
 // attach makes n the Node serving the hub: it lists and drives the runtimes' sessions from now on. What the last hub
 // connection watched is forgotten (the new one watches afresh); runtimes hear that a hub is there.
-func (rh *RuntimeHost) attach(n runtimeEndpoint) func() {
-	release, initialKeep, peer := n.gateReleaser(), n.keptSessionList(), n.runtimePeer()
+func (rh *RuntimeHost) attach(n runtimeEndpoint, keepSessions ...[]string) func() {
+	var initialKeep []string
+	if len(keepSessions) > 0 {
+		initialKeep = keepSessions[0]
+	}
+	release, peer := n.gateReleaser(), n.runtimePeer()
 	rh.mu.Lock()
 	n.useRuntimeHost(rh)
 	if rh.hub.Load() != n {
@@ -223,7 +237,7 @@ func (rh *RuntimeHost) attach(n runtimeEndpoint) func() {
 	}
 	rh.reg.setHostOff(n.engineHostOff)
 	rh.reg.cards.SetPeer(peer)
-	rh.reg.resetWatches()
+	rh.reg.renewWatches()
 	if release != nil {
 		rh.releaseGates = release
 	}
@@ -253,7 +267,7 @@ func (rh *RuntimeHost) detach(binding *sessionexec.Binding[runtimeEndpoint]) {
 	rh.hubSeq++
 	seq, epoch := rh.hubSeq, rh.hubEpoch
 	rh.reg.clearAssistantPIDs()
-	rh.reg.resetWatches()
+	rh.reg.renewWatches()
 	rh.mu.Unlock()
 	rh.notifyHub(seq, epoch, false)
 }
@@ -824,11 +838,14 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 		}
 		runtimeextras.LogRuntime(rh.logger.Printf, "left", id, h.serial, "", err)
 	}
-	clearedLive := rh.reg.reconcileLive()
-	if n := rh.current(); n != nil {
+	binding := rh.hub.Snapshot()
+	clearedLive := rh.reg.reconcileLive(rh.watchesOf(binding))
+	if n := binding.Value(); n != nil {
 		for _, sid := range clearedLive {
 			n.pushLive(sid, nil)
 		}
+	}
+	if n := rh.current(); n != nil {
 		n.notifySessions()
 		if rh.autoCompanions && n.runtimePeer() != nil {
 			_ = n.runtimePeer().Notify("launchers.changed", map[string]any{})
@@ -1313,7 +1330,8 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		if n != nil {
 			rows = slices.Clone(list)
 		}
-		rewatch, driven := rh.reg.takeSessionList(h, rows, agy, waits)
+		book := rh.watchesOf(binding)
+		rewatch, driven := rh.reg.takeSessionList(h, rows, agy, waits, book)
 		rh.maybeWakeAgyPackageDrain(h)
 		for _, id := range driven { // started for the hub by another runtime: its cards go to the phone first here too
 			if h.peer != nil {
@@ -1321,10 +1339,9 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			}
 		}
 		if n == nil || !binding.Current() {
-			_ = rh.reg.reconcileLive()
-			return
+			return // book has ended with its hub connection
 		}
-		n.publishRuntimeList(h, params, list, moved, rewatch, rh.reg.reconcileLive())
+		n.publishRuntimeList(h, params, list, moved, rewatch, rh.reg.reconcileLive(book))
 		return
 	}
 	if event == "driver.descriptor.changed" { // W7-3b-2: hot descriptor refresh for relay drivers

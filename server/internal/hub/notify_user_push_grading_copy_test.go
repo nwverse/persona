@@ -30,7 +30,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 	ctx := context.Background()
 	// The push grading keeps its switch and held list in hub_settings: the test hub's pusher was built before it had a
 	// database. Each run starts and ends with the switch off and nothing held.
-	h.push.store = hubDB
+	testPush(h, withStore(hubDB))
 	resetGrading := func() {
 		_ = hubDB.SetPushGradingSwitch(context.Background(), pushGradingBaseSettingKey, gradingSwitchMirrorKey, false)
 		for _, k := range []string{heldPushesSettingKey, pushSentSettingKey} {
@@ -110,7 +110,7 @@ func TestNotifyUserFeishuCopyFollowsPushGradingOverTheBus(t *testing.T) {
 		settleAssistant(h)
 	}
 	held := func(title string) string {
-		for _, e := range h.push.heldPushesView("", 0) {
+		for _, e := range heldPushes(t, h) {
 			if e.Title == title || slices.Contains(e.Also, title) { // a held push can fold into a recent one's row
 				return e.Reason
 			}

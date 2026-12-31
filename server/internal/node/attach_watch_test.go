@@ -50,6 +50,7 @@ func stdioTestNode(t *testing.T, home string) *Node {
 // during the barrier, and then ends the connection as a planned restart, with no error, for the hub's next
 // connection to be relayed to the resident node.
 func TestStdioNodeMovesToAResidentNodeThatStartsLater(t *testing.T) {
+	shortenSocketCheckEvery(t, 200*time.Millisecond)
 	home := shortHome(t)
 	n := stdioTestNode(t, home)
 	look := residentLookEvery
@@ -251,7 +252,7 @@ func TestResidentPendingNeedsTheSocketAndALook(t *testing.T) {
 	if !slices.Contains(n.capabilities(), nodeproto.ResidentPending) {
 		t.Fatal("not announced with a resident node's socket on the computer")
 	}
-	n.keeperState = newAssistantKeeper() // a resident node's Node
+	residentOf(n) // a resident node's Node
 	if slices.Contains(n.capabilities(), nodeproto.ResidentPending) {
 		t.Fatal("a resident node's own Node announced it")
 	}

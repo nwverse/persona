@@ -42,6 +42,22 @@ import { VoiceLintBanner } from "./VoiceLintBanner";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
+const OUTWARD_MESSAGE_CHANNELS = new Set([
+  "message_send", "larkx_send", "larkx_send_dm", "larkx_edit", "mail_send", "collab_send", "mcp_outward", "larkcli",
+]);
+
+/** Mirrors server proto.OutwardMessageChannel so edited cards bind the digest wherever the server requires it. */
+function outwardMessageChannel(channel?: string): boolean {
+  return channel !== undefined && OUTWARD_MESSAGE_CHANNELS.has(channel.trim().toLowerCase());
+}
+
+/** Mirrors server outboundvoice.outwardPreviewCard(ix). */
+function outwardPreviewCard(ix: Interaction): boolean {
+  if (outwardMessageChannel(ix.tool_name)) return true;
+  const preview = ix.message_preview;
+  return Boolean(preview && (preview.editable || outwardMessageChannel(preview.channel)));
+}
+
 /** A permission card: a command waiting for a line (#14527) has a card of its own, in this chunk so the chat's first
  *  screen carries none of it; any other is a tool approval. */
 export function PermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
@@ -102,7 +118,9 @@ function ToolPermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix:
       if (hasHardBlocks && ackHardBlocks) {
         payload.ack_hard_blocks = true;
       }
-      if (ix.draft_sha256 || ix.lint_report) {
+      const editedText = typeof payload.edited_text === "string" && payload.edited_text !== "";
+      const needsDigest = Boolean(ix.draft_sha256 || ix.lint_report) || (editedText && outwardPreviewCard(ix));
+      if (needsDigest) {
         const effective = typeof payload.edited_text === "string" ? payload.edited_text : (ix.editable_text ?? "");
         const sha = effective !== "" ? await draftSha256(effective) : ix.draft_sha256;
         if (sha) payload.approved_text_sha256 = sha;
@@ -438,9 +456,15 @@ function MessagePreviewBlock({ ix, editedBody }: { ix: Interaction; editedBody?:
   if (!review) return null;
   const target = preview?.target_name?.trim() || preview?.target_id?.trim() || "";
   const mentions = (preview?.mentions ?? []).filter((m) => m.trim());
-  // After an edit the collapsed body shows the draft that will actually be submitted.
-  const body = editedBody ?? review.body;
-  const hasContent = Boolean(target || mentions.length || review.subject || review.attachments.length || body || review.blocked);
+  const replyPreview = preview?.reply_preview?.trim() || preview?.reply_to?.trim() || "";
+  // After an edit the collapsed body shows the draft that will actually be submitted; a blank edit falls back.
+  const edited = editedBody?.trim() ? editedBody : null;
+  const body = edited ?? review.body;
+  const hasContent = Boolean(target || mentions.length || review.subject || replyPreview || review.attachments.length || body || review.blocked);
+  const truncationReason = review.truncationReason ?? t("approval-action.message_preview_truncated_reason_unknown");
+  const truncationNotice = review.originalRunes !== null
+    ? t("approval-action.message_preview_truncated_meta", { reason: truncationReason, original: review.originalRunes })
+    : t("approval-action.message_preview_truncated_meta_unknown_length", { reason: truncationReason });
   if (!hasContent) return null;
   return (
     <div data-message-preview="" className="flex min-w-0 flex-col gap-1.5 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
@@ -464,6 +488,12 @@ function MessagePreviewBlock({ ix, editedBody }: { ix: Interaction; editedBody?:
           <span className="min-w-0 break-words font-medium text-ink">{review.subject}</span>
         </p>
       )}
+      {replyPreview && (
+        <p data-message-preview-reply="" className="flex min-w-0 items-baseline gap-1.5 text-label text-ink-2">
+          <span className="shrink-0 text-submeta font-medium text-ink-3">{t("approval-action.message_preview_reply")}</span>
+          <span className="min-w-0 break-words text-ink">{replyPreview}</span>
+        </p>
+      )}
       {review.attachments.length > 0 && (
         <div data-message-preview-attachments="" className="flex min-w-0 flex-col gap-1">
           <span className="text-submeta font-medium text-ink-3">{t("approval-action.message_preview_attachments")}</span>
@@ -485,6 +515,14 @@ function MessagePreviewBlock({ ix, editedBody }: { ix: Interaction; editedBody?:
         <p data-message-preview-blocked="" data-message-preview-truncated={review.truncated || undefined}
           className="text-submeta leading-relaxed text-attention">
           {t(review.reasonKey)}
+        </p>
+      )}
+      {review.truncated && (
+        <p data-message-preview-truncated-note="" data-message-preview-truncation-reason={review.truncationReason ?? undefined}
+          data-message-preview-original-runes={review.originalRunes ?? undefined}
+          className="text-submeta leading-relaxed text-attention">
+          {truncationNotice}
+          {review.hasEditableDraft && !review.blocked && ` ${t("approval-action.message_preview_truncated_editable")}`}
         </p>
       )}
     </div>
@@ -571,6 +609,8 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
     ? editDiffs({ id: ix.id, seq: 0, role: "assistant", kind: "tool_use", tool_name: ix.tool_name, tool_input: input })
     : null;
   const reason = permissionReason(ix.agent, ix.reason);
+  // On a card of Antigravity Desktop the reason says that the last answer went wrong: that is said on the card itself.
+  const notice = ix.agent === "antigravity-desktop" ? reason : "";
   const summary = summaryForPermissionBody(ix);
   // Extensions can supply the recipient and message in the hub's summary, while their raw arguments carry IDs.
   const context = !gated && !command && !permissionDetail(ix.tool_name, input) ? summary : undefined;
@@ -581,6 +621,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
   const explanationLabel = explanation && t("approval-action.ai_label");
   return (
     <>
+      {notice && <p data-approval-notice="" className="text-meta leading-relaxed whitespace-pre-wrap text-ink-2">{notice}</p>}
       {/* the hub's sentence, a few lines of it: its whole text is in Details, with the rest */}
       {context && <CardText id={`${ix.id}:context`} title={title} text={context} look={look} outward={outward} details={false} data-approval-context="" />}
       {explanation && (
@@ -609,7 +650,7 @@ function ApprovalDetails({ ix, complex }: { ix: Interaction; complex: boolean })
           {/* the complete command, including any trailing line breaks in shell text */}
           {commandText !== undefined && <pre className={COMMAND_WELL} data-gated-command={gated ? "" : undefined} data-approval-command>{commandText}</pre>}
           {diffs && diffs.length > 0 && <div className="flex flex-col gap-2"><DiffBlocks diffs={diffs} wrap /></div>}
-          {reason && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
+          {reason && !notice && <p className="whitespace-pre-wrap text-label text-ink-2">{reason}</p>}
           {trusted && <p className="whitespace-pre-wrap text-label text-ink-2" data-gated-trusted-summary={gated ? "" : undefined}>{trusted}</p>}
           {Object.keys(parameters).length > 0 && (
             <div data-approval-parameters>

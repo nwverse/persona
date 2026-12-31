@@ -74,7 +74,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 		return thread == codexHandoverTestThread
 	})
 	a.codexNotified(c, "turn/started", json.RawMessage(`{"threadId":"`+codexHandoverTestThread+`","turn":{"id":"turn-1"}}`))
-	a.codexQueues.Remember(codexHandoverTestThread, []string{"first", "second"}, time.Now())
+	c.RememberQueue(ctx, codexHandoverTestThread)
+	_, revision, _ := c.ProjectCodexQueue(codexHandoverTestThread, codexHandoverTestThread, codexQueueCacheTTL, func() {})
+	ctx = context.WithValue(ctx, queueRevisionKey{}, revision)
 
 	// First Send now steers qa; the scripted first delete fails, so delivery is uncertain.
 	err = a.assistantSendNow(ctx, codexHandoverTestThread)
@@ -87,7 +89,7 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	if !ok {
 		t.Fatal("the runner was not handed over")
 	}
-	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff(dir, p, cursor, nil)
+	blob, err := codexRunner{agent: runnerRuntimeCodex}.handOff(dir, p, cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,9 +129,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 	if !b.restoreRunner(ctx, runnerSessionHost{dataDir: dir}, entry, stream) {
 		t.Fatal("restoreRunner failed")
 	}
-	q, err := b.assistantQueueProc(codexHandoverTestThread)
-	if err != nil {
-		t.Fatal(err)
+	q := b.localSessionProc(codexHandoverTestThread)
+	if q == nil || !q.Alive() {
+		t.Fatal("no process was taken over")
 	}
 	t.Cleanup(func() {
 		q.Stop()

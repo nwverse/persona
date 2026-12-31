@@ -542,7 +542,7 @@ func (c ChannelSupply) Model(id string) (ChannelModel, bool) {
 	return c.Models[i], true
 }
 
-// ChannelConfig is one managed channel as Settings shows and edits it. The key and headers are write-only: a view
+// ChannelConfig is one managed channel as Settings shows and edits it. The key, headers and environment are write-only: a view
 // says only whether there are any.
 type ChannelConfig struct {
 	// Name is the channel's name: letters, digits, _ and -.
@@ -551,6 +551,13 @@ type ChannelConfig struct {
 	DisplayName string `json:"display_name,omitempty"`
 	// BaseURL is the gateway's address.
 	BaseURL string `json:"base_url"`
+	// RemoteBaseURL overrides the gateway on remote computers. Omit to keep it, send "" to clear.
+	RemoteBaseURL *string `json:"remote_base_url,omitempty"`
+	// MachineBaseURLs overrides either address per computer. Empty or null entries remove an override.
+	MachineBaseURLs map[string]*string `json:"machine_base_urls,omitempty"`
+	// Env is write-only launcher environment, one NAME=value per line. Omit to keep it, send "" to clear.
+	Env    *string `json:"env,omitempty"`
+	HasEnv bool    `json:"has_env,omitempty"`
 	// APIKey (write-only): the key itself; empty on an update keeps the one there. A secret reference here is
 	// refused: it goes in APIKeyReference.
 	APIKey string `json:"api_key,omitempty"`
@@ -576,6 +583,8 @@ type ChannelConfig struct {
 	Auth string `json:"auth,omitempty"`
 	// Proxy is the HTTP(S) proxy for the gateway.
 	Proxy string `json:"proxy,omitempty"`
+	// ProxyMasked says Proxy is a host-only projection of a stored credentialed historical proxy.
+	ProxyMasked bool `json:"proxy_masked,omitempty"`
 	// NoProxy is NO_PROXY for the gateway.
 	NoProxy string `json:"no_proxy,omitempty"`
 	// Share is its device scope: "all", "selected" or "none".
@@ -619,6 +628,13 @@ type ChannelConfig struct {
 	Updated time.Time `json:"updated,omitzero"`
 }
 
+// MarshalJSON also protects an input accidentally serialized before it becomes a view.
+func (c ChannelConfig) MarshalJSON() ([]byte, error) {
+	type wire ChannelConfig
+	c.Env = nil
+	return json.Marshal(wire(c))
+}
+
 // ChannelRuntimeSettings are the launch settings of one runtime (or direct API) a managed channel runs: what its
 // launcher alias starts with (docs/assistant/execution-spec.md "Runtime settings"). The fields are
 // ManagedLauncher's of the same names. A view names every field that is set. A save changes only the fields it
@@ -628,6 +644,8 @@ type ChannelRuntimeSettings struct {
 	Runtime string `json:"runtime,omitempty"`
 	// API is the direct API ("messages", "responses", "chat"); empty for a runtime.
 	API string `json:"api,omitempty"`
+	// CodexProvider replaces the Codex gateway options as a unit. An empty object clears them.
+	CodexProvider *CodexProviderOptions `json:"codex_provider,omitempty"`
 	// Alias (read-only) is the launcher name it runs under.
 	Alias string `json:"alias,omitempty"`
 	// Model is the default model; empty: the runtime's own.

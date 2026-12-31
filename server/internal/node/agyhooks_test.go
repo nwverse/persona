@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -510,22 +511,22 @@ func mustWanted(t *testing.T, n *Node) json.RawMessage {
 
 func TestCheckAgyHooksLines(t *testing.T) {
 	root := t.TempDir()
-	opts := DoctorOptions{Dir: filepath.Join(root, "node"), Bin: "/opt/personad", AgyHooksFile: filepath.Join(root, "config", "hooks.json")}
+	opts := doctor.Options{Dir: filepath.Join(root, "node"), Bin: "/opt/personad", AgyHooksFile: filepath.Join(root, "config", "hooks.json")}
 	if err := os.MkdirAll(opts.Dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorWarn || c.Hint == "" {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorWarn || c.Hint == "" {
 		t.Errorf("missing: %+v", c)
 	}
 	opts.Fix = true
 	if !fixAgyHooks(opts) {
 		t.Fatal("--fix did not install")
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorOK {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorOK {
 		t.Errorf("installed: %+v", c)
 	}
 	opts.Bin = "/moved/personad"
-	if c := checkAgyHooks(opts); c.Status != DoctorWarn {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorWarn {
 		t.Errorf("stale: %+v", c)
 	}
 	if _, err := uninstallAgyHooks(opts.AgyHooksFile); err != nil {
@@ -534,7 +535,7 @@ func TestCheckAgyHooksLines(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(opts.Dir, agyHooksOffFile), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if c := checkAgyHooks(opts); c.Status != DoctorOK {
+	if c := checkAgyHooks(opts); c.Status != doctor.DoctorOK {
 		t.Errorf("opted out: %+v", c)
 	}
 	if fixAgyHooks(opts) {
@@ -689,7 +690,7 @@ func TestAgyAgentMCPLivePaneFallbackAndIsolation(t *testing.T) {
 func TestAgyToolsAreNotLetInByTheHostsBeforeASwitch(t *testing.T) {
 	const pane = "w1:p1"
 	for name, switched := range map[string]bool{"the same hosts": false, "switched meanwhile": true} {
-		n := &Node{state: newState()}
+		n := &Node{state: newRecords()}
 		row := agyRow(pane, "")
 		row.Tokens = map[string]string{personaTabToken: "agent"}
 		seedHostAnswer(n, host.Herdr, 1, []host.Agent{row}, nil)

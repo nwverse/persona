@@ -1,7 +1,9 @@
-import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
+import { lazy } from "../LazyPart";
+import { Suspense, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from "react";
 import { t } from "../../i18n";
 import {
   hasBoundConversation,
+  startUnavailableMessageKeys,
   type ConversationBinding,
   type ConversationContextSummary,
   type ExtensionConversation,
@@ -15,8 +17,8 @@ import { Icon } from "../../ui/icons";
 import { PanelHeader } from "../../ui/PanelHeader";
 import "./ExtensionConversationPanel.css";
 
-const LazyArchive = lazy(() => import("./ReadOnlyChatView").then((m) => ({ default: m.ReadOnlyChatView })));
-const LazyChatView = lazy(() => import("../shell/chat/ChatView").then((m) => ({ default: m.ChatView })));
+const LazyArchive = lazy(() => import("./ReadOnlyChatView").then((m) => m.ReadOnlyChatView));
+const LazyChatView = lazy(() => import("../shell/chat/ChatView").then((m) => m.ChatView));
 
 type ActionKind = "sendDraft" | "startNew" | "reconnect" | "retry";
 type Feedback = { tone: "info" | "error"; message: string };
@@ -123,6 +125,9 @@ export default function ExtensionConversationPanel({
   const session = useStore(() => (bound ? getSession(bound.mid, bound.sid) : undefined));
   const archived = bound?.status === "archived" || session?.archived === true;
   const waiting = binding.status === "sending" || binding.status === "processing" || binding.status === "loading";
+  const unavailableReason = binding.status === "unsupported"
+    ? binding.start_unavailable_reason ? t(startUnavailableMessageKeys[binding.start_unavailable_reason]) : binding.reason
+    : undefined;
   const rootRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const draftId = useId();
@@ -376,22 +381,22 @@ export default function ExtensionConversationPanel({
             ) : (
               <div
                 className="ext-collab-card"
-                role={binding.status === "unsupported" && binding.reason ? "alert" : "status"}
+                role={unavailableReason ? "alert" : "status"}
                 data-ext-collab-state="unsupported"
               >
                 <div className="ext-collab-card-head">
                   <span
-                    className={binding.status === "unsupported" && binding.reason ? "ext-collab-medallion ext-collab-medallion-error" : "ext-collab-medallion"}
+                    className={unavailableReason ? "ext-collab-medallion ext-collab-medallion-error" : "ext-collab-medallion"}
                     aria-hidden="true"
                   >
-                    <Icon name={binding.status === "unsupported" && binding.reason ? "alertCircle" : "info"} size={18} />
+                    <Icon name={unavailableReason ? "alertCircle" : "info"} size={18} />
                   </span>
                   <div className="ext-collab-card-copy">
                     <h2 className="ext-collab-state-title">
-                      {binding.status === "unsupported" && binding.reason ? t("sidepanel.ext_error_title") : t("sidepanel.ext_unsupported_title")}
+                      {unavailableReason ? t("sidepanel.ext_error_title") : t("sidepanel.ext_unsupported_title")}
                     </h2>
                     <p className="ext-collab-state-body">
-                      {(binding.status === "unsupported" && binding.reason) || t("sidepanel.local_draft")}
+                      {unavailableReason || t("sidepanel.local_draft")}
                     </p>
                   </div>
                 </div>

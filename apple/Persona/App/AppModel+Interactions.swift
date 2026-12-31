@@ -45,15 +45,25 @@ extension AppModel {
         interactionStore.lastListedRows[group] = currentListedRows(group)
     }
 
-    func forgetListedRows() { interactionStore.lastListedRows = [:] }
+    func forgetListedRows() {
+        interactionStore.lastListedRows = [:]
+        interactionStore.listedRowsIndex = [:]
+    }
 
     private func currentListedRows(_ group: String) -> [SessionKey: Session]? {
         guard let list = sessionLists.lists[group], list.paged || list.complete else { return nil }
+        let pages = sessionLists.sections.filter { $0.key.hub == group }.map(\.value)
+        // A landing asks several times over; the rows are indexed once. Reading them keeps the views that ask watching.
+        _ = list.rows.count
+        for page in pages { _ = page.rows.count }
+        let stamps = Set(pages.map(\.rowsStamp)).union([list.rowsStamp])
+        if let held = interactionStore.listedRowsIndex[group], held.stamps == stamps { return held.rows }
         var rows: [SessionKey: Session] = [:]
         for row in list.rows where rows[row.key] == nil { rows[row.key] = row }
-        for (scope, page) in sessionLists.sections where scope.hub == group {
+        for page in pages {
             for row in page.rows where rows[row.key] == nil { rows[row.key] = row }
         }
+        interactionStore.listedRowsIndex[group] = (stamps, rows)
         return rows
     }
 
@@ -75,9 +85,11 @@ extension AppModel {
     var directoryVisibleInteractions: [Interaction] { directoryVisibleInteractions(reading: cardSessionResolver()) }
 
     private var visibilityWatchedSessions: Set<SessionKey> {
-        var keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.map(\.sessionKey))
-        for s in allSessions where !s.assistant && s.countedState == .needsYou { keys.insert(s.key) }
-        return keys
+        let keys = Set(interactionStore.interactions.values.lazy.filter { !$0.isSessionless }.map(\.sessionKey))
+        let waiting = agentsNeedingYouNow
+            ?? Set(sessionsNow.lazy.filter { !$0.assistant && $0.countedState == .needsYou }.map(\.key))
+        agentsNeedingYouNow = waiting
+        return keys.union(waiting)
     }
 
     /// Asks for the rows of pending cards' sessions that no list holds, four at a time until each is answered.
@@ -172,10 +184,13 @@ extension AppModel {
     /// pushes delivered before then that it does not have are over (#3513).
     func replaceInteractions(_ group: String, _ list: [Interaction], askedAt: Date? = nil) {
         let sourceObservedAt = askedAt ?? .now
+        for ix in list { botBlocks.hear(ix, askedAt: sourceObservedAt) }
+        let list = list.map { withholdingBlocked($0, toldAt: sourceObservedAt) }
         let currentMap = interactionStore.interactions
         var all = currentMap.filter { $0.value.group != group }
         interactionStore.withDeferredLivePendingRefresh {
-            for ix in list where !interactionStore.endedInteraction(ix) {
+            for ix in list {
+                guard !interactionStore.endedInteraction(ix) else { interactionStore.answering.hear(ix, live: false); continue }
                 if let current = all[ix.uid] ?? currentMap[ix.uid] {
                     if interactionStore.laterOccurrence(interactionStore.occurrence(ix), than: interactionStore.occurrence(current)) {
                         interactionStore.answerDeliveryChangedAt[ix.uid] = ix.answerDelivery == nil ? nil : .now
@@ -193,10 +208,14 @@ extension AppModel {
                                 interactionStore.noteAnswerDelivery(updated, replacing: current)
                             }
                             if sourceObservedAt >= (interactionStore.interactionSourceObservedAt[ix.uid] ?? .distantPast) {
+                                if updated.isWithheld != ix.isWithheld { updated = ix.keepingDelivery(of: updated) } // whole, or withheld whole
                                 updated.terminalOnly = ix.terminalOnly
                                 updated.answerIn = ix.answerIn
                                 updated.questionSourceUnavailable = ix.questionSourceUnavailable
                                 updated.requiresReview = ix.requiresReview
+                                // A waiting card follows its chat's name (#50482): the same card, not a new one.
+                                updated.sessionTitle = ix.sessionTitle
+                                updated.bot = ix.bot
                                 if let card = ix.card { updated.card = card }
                                 interactionStore.interactionSourceObservedAt[ix.uid] = sourceObservedAt
                             }
@@ -228,7 +247,7 @@ extension AppModel {
     }
 
     func receiveLiveInteraction(_ ix: Interaction) {
-        guard !interactionStore.endedInteraction(ix) else { return }
+        guard !interactionStore.endedInteraction(ix) else { interactionStore.answering.hear(ix, live: true); return }
         if let current = interactionStore.interactions[ix.uid],
            interactionStore.laterOccurrence(interactionStore.occurrence(current), than: interactionStore.occurrence(ix)) {
             return
@@ -367,6 +386,7 @@ extension AppModel {
         let keepsCard = ix.kind == .question || r.ownerApprovalPhrase != nil || ix.usesOutboundPermissionForm || interruptQueued
         let attemptOccurrence = ix.createdAtWire
         let startedAt = Date.now
+        var tries = interactionStore.answerAttempts.retryable(ix.uid) == r ? 1 : 0
         guard let op = interactionStore.answerAttempts.begin(ix.uid, r, occurrence: attemptOccurrence) else { return }
         if !keepsCard {
             interactionStore.markEndedInteraction(ix)
@@ -415,7 +435,8 @@ extension AppModel {
                 return
             }
             let res = try await OpRetry.untilDelivered {
-                try await api.resolve(ix.id, r, opID: op, occurrence: attemptOccurrence,
+                tries += 1
+                return try await api.resolve(ix.id, r, opID: op, occurrence: attemptOccurrence,
                                       handoffCard: (handoff || env) && handoffCard, secretRunEnv: env && handoffCard,
                                       canQueue: current.canQueueAnswer == true)
             }
@@ -447,9 +468,22 @@ extension AppModel {
                 return
             }
             interactionStore.answerAttempts.finish(ix.uid, op: op)
-            putBack(ix, occurrence: attemptOccurrence)
+            putBack(ix, occurrence: attemptOccurrence, since: startedAt)
             Haptics.attention()
             toast = Toast(String(localized: "The dialog in the terminal changed, so no keys were pressed. Check the new one and answer again."), style: .error)
+        } catch where BotBlocked.refused(error) {
+            // Only Orca takes the answer now. The card stays, to be seen and not answered, and is not said to be. An answer that
+            // left before without a word back may have been taken: its request is kept, for the user to send once the block is over.
+            guard interactionStore.answerAttempts.owns(ix.uid, op: op) else { return }
+            let unknown = tries > 1
+            if unknown {
+                interactionStore.answerAttempts.fail(ix.uid, Self.mayHaveArrived, occurrence: attemptOccurrence)
+            } else {
+                interactionStore.answerAttempts.finish(ix.uid, op: op)
+            }
+            botBlocks.refuse(.chat(ix.sessionKey))
+            putBack(ix, occurrence: attemptOccurrence, since: startedAt)
+            toast = Toast(unknown ? Self.mayHaveArrived : BotBlocked.words, style: .error)
         } catch let e as APIError where e.status == 409 && (e.code == AnswerDelivery.unconfirmed.rawValue || e.code == "answer_unconfirmed") {
             guard awaitingDelivery(.unconfirmed) else { return }
             show(e)
@@ -477,18 +511,30 @@ extension AppModel {
                 Haptics.error()
             } else {
                 interactionStore.answerAttempts.finish(ix.uid, op: op)
-                putBack(ix, occurrence: attemptOccurrence)
+                putBack(ix, occurrence: attemptOccurrence, since: startedAt)
                 show(error)
             }
         }
     }
 
-    private func putBack(_ ix: Interaction, occurrence attemptOccurrence: String? = nil) {
+    /// `since`: when the answer left.
+    private func putBack(_ ix: Interaction, occurrence attemptOccurrence: String? = nil, since: Date = .distantFuture) {
         guard interactionStore.answering.putsBack(ix.uid, occurrence: attemptOccurrence),
               !interactionStore.hasLaterOccurrence(ix) else { return }
         if interactionStore.endedInteractionIDs.contains(ix.uid), interactionStore.occurrence(ix).date != nil { return }
         interactionStore.forgetEndedInteraction(ix)
-        interactionStore.interactions[ix.uid] = ix
+        // A bot's card that a list asked for since has not got is over, answered or not: a hub that starts again while the
+        // bot is blocked does not put it up again (#50237).
+        if ix.bot != nil, interactionStore.interactions[ix.uid] == nil, interactionStore.answering.told(ix.uid) == nil,
+           (interactionStore.interactionsListedAt[ix.group] ?? .distantPast) > since { return }
+        var back = ix
+        // The name the hub gave the card meanwhile stands: it may have taken a title back (#50596).
+        if let now = interactionStore.interactions[ix.uid] ?? interactionStore.answering.told(ix.uid) {
+            back.sessionTitle = now.sessionTitle
+            back.bot = now.bot
+            if now.isWithheld { back = back.withheld() }
+        }
+        interactionStore.interactions[ix.uid] = withholdingBlocked(back, toldAt: interactionStore.interactionSourceObservedAt[ix.uid] ?? .distantPast)
     }
 
     // MARK: Questions the assistant answered (#544)

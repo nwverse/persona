@@ -21,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Codex questions and approvals answered the way a card's answer is (codexAnswer), against a real Codex TUI in an
@@ -124,9 +123,8 @@ type liveOptions struct {
 // liveCodexNode is a node on the isolated herdr that knows no app-server.
 func liveCodexNode(c *herdr.Client) *Node {
 	home, _ := os.UserHomeDir()
-	return &Node{home: home, hosts: herdrHosts(c), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), paths: map[string]string{},
-		files: map[string]*transcript.File{}, watches: map[string]*watch{},
-		state: &stateFile{Sessions: map[string]sessionState{}}}
+	return &Node{home: home, hosts: herdrHosts(c), panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil),
+		state: newRecords()}
 }
 
 func startLiveCodex(t *testing.T, bin, work string, o liveOptions) *liveCodex {

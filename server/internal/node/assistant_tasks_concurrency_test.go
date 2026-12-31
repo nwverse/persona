@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordtest"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
@@ -50,31 +52,37 @@ func TestCodexTaskSyncTimeoutReleasesWaiters(t *testing.T) {
 
 func waitForTaskGoroutine(t *testing.T, status, frame string) {
 	t.Helper()
-	waitFor(t, frame, func() bool { return goroutineAt(status, frame) })
+	waitClosely(t, 5*time.Second, frame, func() bool { return goroutineAt(status, frame) })
 }
 
 func TestModeWritePreservesConcurrentCodexTasks(t *testing.T) {
 	n := assistantNode(t)
 	p, _, _, hub := installCodexTaskFixture(t, n)
 	want := []string{"terminal observed while changing modes"}
-	n.state.persistMu.Lock()
-	release := sync.OnceFunc(n.state.persistMu.Unlock)
-	defer release()
-	done := make(chan struct{})
+	writing, release, written, done := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(written)
+		n.state.CommitProcessTasks(p.ID(), func(bool) (recordwire.AssistantLaunch, []string, bool, bool) {
+			close(writing)
+			<-release
+			return launchOf(p, p.ID()), want, true, true
+		})
+	}()
+	<-writing
 	go func() {
 		n.writeModes(p.ID(), "", "plan", "high", true, false)
 		close(done)
 	}()
-	waitForTaskGoroutine(t, "sync.Mutex.Lock", "stateFile).saveModes")
-	n.state.setAssistantTasksPersistLocked(launchOf(p, p.ID()), want)
-	release()
+	waitForTaskGoroutine(t, "sync.Mutex.Lock", "record.(*Store).SaveModes")
+	close(release)
+	<-written
 	<-done
-	st, exists := n.state.get(p.ID())
+	st, exists := recordtest.Get(n.state, p.ID())
 	saved, persisted := hub[p.ID()]
 	if !exists || !persisted {
 		t.Fatal("mode write lost the session record")
 	}
-	for _, row := range []sessionState{st, saved} {
+	for _, row := range []recordtest.Row{st, saved} {
 		if !slices.Equal(row.Tasks, want) || row.AppMode != "plan" || !row.AppModeExplicit || row.AppEffort != "high" {
 			t.Fatalf("concurrent mode and task writes did not merge: tasks=%v mode=%q explicit=%t effort=%q",
 				row.Tasks, row.AppMode, row.AppModeExplicit, row.AppEffort)
@@ -92,7 +100,7 @@ func TestTheRecordKeepsTheListTheProcessTookLast(t *testing.T) {
 			reports.Go(func() { _, _, _ = n.recordBackgroundTasksChanged(p, json.RawMessage(raw)) })
 		}
 		reports.Wait()
-		if st, _ := n.state.get(p.ID()); !slices.Equal(st.Tasks, nowOf(p).Tasks) || !slices.Equal(hub[p.ID()].Tasks, nowOf(p).Tasks) {
+		if st, _ := recordtest.Get(n.state, p.ID()); !slices.Equal(st.Tasks, nowOf(p).Tasks) || !slices.Equal(hub[p.ID()].Tasks, nowOf(p).Tasks) {
 			t.Fatalf("round %d: the process has %q, its record %q, the hub %q", round, nowOf(p).Tasks, st.Tasks, hub[p.ID()].Tasks)
 		}
 	}
@@ -100,25 +108,23 @@ func TestTheRecordKeepsTheListTheProcessTookLast(t *testing.T) {
 
 func TestCodexInFlightTaskInventorySurvivesAdoption(t *testing.T) {
 	old, next := assistantNode(t), assistantNode(t)
-	old.keeperState = newAssistantKeeper()
-	next.keeperState = old.keeper()
+	residentOf(old, next)
 
 	p, conn, _, oldHub := installCodexTaskFixture(t, old)
-	nextHub := map[string]sessionState{}
+	nextHub := map[string]recordtest.Row{}
 	tasksHub(t, next, nextHub)
-	next.state.merge(oldHub)
+	recordtest.Load(next.state, oldHub)
 	requests := captureCodexTaskRequests(p)
 	done := requestTaskSync(conn.Process())
 	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 	old.handOverAssistants()
 
-	old.state.persistMu.Lock()
-	release := sync.OnceFunc(old.state.persistMu.Unlock)
+	release := recordtest.HoldWrites(old.state)
 	defer release()
 	conn.Receive(agentexec.CodexMessage{ID: list.ID, Result: agentexec.CodexPayload(json.RawMessage(`{"data":[{"command":"handover terminal"}]}`))})
 	waitForTaskGoroutine(t, "sync.Mutex.Lock", "node.commitTaskRead(")
 
-	adopted := next.keeper().adopt(next)
+	adopted := next.takeOverAssistants()
 	if len(adopted) != 1 || adopted[0] != p {
 		t.Fatalf("adopted %v, want the original process", adopted)
 	}
@@ -141,7 +147,7 @@ func TestCodexOrdinaryRestartWaitsAndRechecksTaskInventory(t *testing.T) {
 			v.Busy, v.Tasks = true, nil
 			v.Born = time.Now().Add(-5 * time.Minute) // quiet since
 		})
-		n.state.update(p.ID(), func(st *sessionState) bool {
+		recordtest.Edit(n.state, p.ID(), func(st *recordtest.Row) bool {
 			st.Cwd, st.Launcher = p.StartedWith().Cwd, p.StartedWith().Launcher
 			return true
 		})
@@ -153,7 +159,7 @@ func TestCodexOrdinaryRestartWaitsAndRechecksTaskInventory(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			_, err := n.assistantSend(ctx, p.ID(), p.StartedWith().Cwd, "codex", "continue", nil, "", "")
+			_, err := n.admitAssistant(ctx, assistantMessage{id: p.ID(), cwd: p.StartedWith().Cwd, launcher: "codex", text: "continue"})
 			result <- err
 		}()
 		waitForTaskGoroutine(t, "[select]", "assistant.(*Process).AwaitTaskSync(")
@@ -215,8 +221,7 @@ func TestCodexStopLedgerSurvivesKeeperExitBeforeCleanReturns(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			old, next := codexTestNode(t), codexTestNode(t)
-			old.keeperState = newAssistantKeeper()
-			next.keeperState = old.keeper()
+			residentOf(old, next)
 			next.home = old.home
 			p, conn, _, oldHub := installCodexTaskFixture(t, old)
 			exitWatched(p)
@@ -225,10 +230,11 @@ func TestCodexStopLedgerSurvivesKeeperExitBeforeCleanReturns(t *testing.T) {
 			go func() { stopped <- interruptAssistantEntry(old, p.ID()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 			old.handOverAssistants()
-			old.detachReaped(p, p.ID(), conn.StartedWith().Key, nil)
+			p.WaitedFor()
+			old.detachReaped(p)
 			defer exits(p)
 
-			if adopted := next.keeper().adopt(next); len(adopted) != 0 {
+			if adopted := next.takeOverAssistants(); len(adopted) != 0 {
 				t.Fatalf("adopted already reaped process: %v", adopted)
 			}
 			want := []string(nil)
@@ -242,16 +248,16 @@ func TestCodexStopLedgerSurvivesKeeperExitBeforeCleanReturns(t *testing.T) {
 				loaded.Tasks = want
 			}
 			fh.mu.Lock()
-			fh.state = map[string]sessionState{p.ID(): loaded}
+			fh.state = map[string]recordtest.Row{p.ID(): loaded}
 			fh.mu.Unlock()
-			nextHub := map[string]sessionState{p.ID(): loaded}
+			nextHub := map[string]recordtest.Row{p.ID(): loaded}
 			tasksHub(t, next, nextHub)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			if !next.fetchState(ctx) {
 				t.Fatal("next owner failed to load state")
 			}
-			state, exists := next.state.get(p.ID())
+			state, exists := recordtest.Get(next.state, p.ID())
 			if !exists || !slices.Equal(state.Tasks, want) || !slices.Equal(nextHub[p.ID()].Tasks, want) {
 				t.Errorf("next load kept the wrong tasks: state=%v hub=%v want=%v", state.Tasks, nextHub[p.ID()].Tasks, want)
 			}

@@ -1,4 +1,5 @@
-import { type CSSProperties, Fragment, lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy } from "../LazyPart";
+import { type CSSProperties, Fragment, lazy as reactLazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { clock } from "../../lib/format";
 import type { stripCloseout as stripCloseoutText } from "../../lib/closeout-text";
@@ -6,6 +7,8 @@ import { useCloseoutReader } from "./closeout-chunks";
 import { getSession, getState, useStore } from "../../lib/store";
 import { BOTMUX_SENTINEL, useBotmuxMode } from "../../lib/botmux-mode";
 import { withChildSessions } from "../../lib/child-cards";
+import { agyStandaloneUuid } from "../../lib/child-sessions";
+import { launchedBy } from "../../lib/task-association";
 import { agentStatus, isNestedSubagentStep, nestedSubagentStatus, nestingKey, subagentFor, withNestedSubagents } from "../../lib/tasks";
 import { turnImages } from "../../lib/turn-images";
 import { estimateTurnToolViews } from "../../lib/turn-tool-view-estimate";
@@ -28,19 +31,15 @@ import { messageStream } from "../shell/chat/MessageStream";
 import { useMessageProcessBlocks } from "../shell/chat/message-display-mode";
 import { BlockShareContext, type BlockShareHandler } from "../../ui/block-share";
 import { CardConversation, CardItem } from "../../ui/AssistantCard";
-import { cardReply } from "../../lib/assistant-card-actions";
+import { cardReply } from "../../lib/card-reply";
 import { CardReplyPlaces } from "../../lib/card-reply-place";
-import { CardReplyNote } from "./CardReplyNote";
-import { InjectedHint, LoopTick, MergedBubble, PeerMessage } from "../shell/chat/Messages";
-import { ModelChangeDivider } from "./ModelChangeDivider";
+import { InjectedHint, MergedBubble } from "../shell/chat/Messages";
 import { ReplyModelLabel } from "./ReplyModel";
 import type { ReplyModel } from "../../lib/model-change";
-import { EngineSwitchDivider } from "./EngineSwitchDivider";
-import { SideRequestFrame } from "./SideRequestLabel";
+import { CardReplyNote, EngineSwitchDivider, ForwardBlock, ForwardCards, LoopTick, ModelChangeDivider, PeerMessage, SideRequestFrame } from "../after-paint";
 import { ContextGroup } from "./ContextGroup";
 import type { InlineBubbleContent } from "./InlineUserBubble";
 import type { LatestPlan } from "./latest-plan";
-import { ForwardBlock, ForwardCards } from "./ForwardCard";
 import { AttachedPhotos } from "./LazyPhotos";
 import { useFullText } from "./FullText";
 import { LazyFileCards, LazyReplyFiles } from "./LazyFileCards";
@@ -54,7 +53,7 @@ import type { ContextRef } from "../../lib/links";
 import { useIsLatestMessage } from "./latest-message-time";
 import { QuoteStack } from "./Quote";
 import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
-import { MessagePictures } from "./Steps";
+import { MessagePictures } from "./LazyPhotos";
 import { useFoldScroll } from "./fold-scroll";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
@@ -84,16 +83,16 @@ import {
 
 // a finished reply's Sources row (#9132) and per-turn memory capsule: share one lazy chunk, loaded only when used
 const loadTurnSources = () => import("./TurnSources");
-const TurnSources = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnSources })));
-const TurnMemoryInjections = lazy(() => loadTurnSources().then((m) => ({ default: m.TurnMemoryInjections })));
+const TurnSources = lazy(() => loadTurnSources().then((m) => m.TurnSources));
+const TurnMemoryInjections = lazy(() => loadTurnSources().then((m) => m.TurnMemoryInjections));
 // Source messages load when the transcript contains an automatic or relayed input.
-const RewindSlot = lazy(() => import("./RewindSlot").then((m) => ({ default: m.RewindSlot })));
-const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
+const RewindSlot = lazy(() => import("./RewindSlot").then((m) => m.RewindSlot));
+const SourceMessage = lazy(() => import("./SourceMessage").then((m) => m.SourceMessage));
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
 // Out-of-band tool views (UI v12 route maps, etc.): lazy-loaded only when a turn carries Fold.tool_views or tool_result.tool_views
-const ToolViews = lazy(() => import("./ToolViews").then((m) => ({ default: m.TurnToolViews })));
-const InlineUserBubble = lazy(() => import("./InlineUserBubble").catch(() => ({ default: ({ render }: { render: () => ReactNode }) => render() })));
+const ToolViews = lazy(() => import("./ToolViews").then((m) => m.TurnToolViews));
+const InlineUserBubble = reactLazy(() => import("./InlineUserBubble").catch(() => ({ default: ({ render }: { render: () => ReactNode }) => render() })));
 
 /** A folded message: ten lines high, scrolling inside (the chat scrolls on at its top and end). */
 const FOLDED = "max-h-[10lh] overflow-y-auto";
@@ -475,7 +474,7 @@ export const Answer = memo(function Answer({ item, streaming, mid, sid, lineId, 
       {cut && <p className="mb-1 text-[13px] leading-[1.384615] text-ink-2" data-cut-short>{t("chat-messageactions.cut_short")}</p>}
       <BlockShareContext.Provider value={shareBlock}>
         <CardItem.Provider value={item?.id ? { id: item.id, text } : null}>
-          <MessageBody ref={answerRef} text={text} mid={mid} cwd={cwd} itemId={item?.id} fingerprint={item?.source_fingerprint} live={live} fade={fade}
+          <MessageBody ref={answerRef} text={text} mid={mid} sid={sid} cwd={cwd} itemId={item?.id} fingerprint={item?.source_fingerprint} live={live} fade={fade}
             virtualSessionKey={!live && mid && sid ? `${mid}/${sid}` : undefined}
             virtualSegmentKey={!live ? (lineId ?? item?.id) : undefined} />
         </CardItem.Provider>
@@ -527,6 +526,7 @@ export const SegmentView = memo(function SegmentView({
   mid,
   sid,
   streaming: incomingStreaming,
+  streamingItemId,
   batchedWords,
   expandFold,
   beforeWords,
@@ -546,6 +546,7 @@ export const SegmentView = memo(function SegmentView({
   mid: string;
   sid: string;
   streaming?: string;
+  streamingItemId?: string;
   /** The live words are an agent's as Claude shows them (docs/integrations/claude-integration.md "Live replies"): a batch
    *  of lines at a time, and still while a tool runs. The headless assistant's words stream as they are written. */
   batchedWords?: boolean;
@@ -582,19 +583,40 @@ export const SegmentView = memo(function SegmentView({
   const nesting = trace ? "" : nestingKey(subagents);
   // the child sessions that started during this exchange, each a card among its steps (#5120, lib/child-cards.ts)
   const placed = trace ? undefined : children?.get(seg.id);
+  const agyLaunchedUuids = useMemo(() => {
+    if (!placed?.length) return undefined;
+    const ids = new Set<string>();
+    for (const step of own) {
+      if (step.kind !== "tool" || (step.use.tool_name !== "Agent" && step.use.tool_name !== "Task")) continue;
+      const sub = subagentFor(subagents, step.use, step.result);
+      if (sub?.id) ids.add(sub.id.toLowerCase());
+      const launched = step.result ? launchedBy(step.result)?.toLowerCase() : undefined;
+      if (launched) ids.add(launched);
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [own, placed, subagents]);
   const steps = useMemo(
     () => {
-      const undrawn = collaborationRoles ? placed?.filter((child) => !own.some((step) => spawnedChild(step, child.mid ?? mid, child.sid))) : placed;
+      const undrawn = placed?.filter((child) => {
+        if (collaborationRoles && own.some((step) => spawnedChild(step, child.mid ?? mid, child.sid))) return false;
+        if (agyLaunchedUuids && (child.mid ?? mid) === mid) {
+          const uuid = agyStandaloneUuid(child.sid);
+          if (uuid && agyLaunchedUuids.has(uuid)) return false;
+        }
+        return true;
+      });
       return withChildSessions(nesting ? withNestedSubagents(own, subagents) : own, undrawn);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [own, nesting, placed, collaborationRoles, mid],
+    [own, nesting, placed, collaborationRoles, agyLaunchedUuids, mid],
   );
   const turnStart = seg.user?.ts ?? seg.start;
   const ownPlanSegs = useMemo(() => (plan ? planSegs ?? [seg] : undefined), [plan, planSegs, seg]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
-      isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
+      isNestedSubagentStep(s)
+        ? nestedSubagentStatus(subagentFor(subagents, s.use, s.result))
+        : agentStatus(s.result, subagentFor(subagents, s.use, s.result), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
     const activePlan = live || seg.cut ? plan : undefined;
     return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan: activePlan, planSegs: activePlan ? ownPlanSegs : undefined, cut: seg.cut, liveLabel: live ? liveLabel : undefined };
   }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, ownPlanSegs, seg.cut, liveLabel]);
@@ -608,11 +630,15 @@ export const SegmentView = memo(function SegmentView({
   const replyAnswer = useRef<HTMLDivElement>(null);
   const last = steps.findLast((s) => s.kind !== "thinking" || Boolean(s.item.text?.trim()));
   const lastText = steps.findLast((s): s is Extract<Step, { kind: "text" }> => s.kind === "text" && Boolean(s.item.text?.trim()));
+  const sameStreamingItem = (item: Item) =>
+    streamingItemId !== undefined && (item.id === streamingItemId || item.id.startsWith(`${streamingItemId}#`));
   const streamingDuplicatesLastText =
     incomingStreaming !== undefined &&
     Boolean(incomingStreaming.trim()) &&
     lastText !== undefined &&
-    lastText.item.text?.trim() === incomingStreaming.trim();
+    (streamingItemId !== undefined
+      ? sameStreamingItem(lastText.item)
+      : lastText.item.text?.trim() === incomingStreaming.trim());
   // A finished segment that already holds its persisted non-narration final reply must never let a
   // stale streaming/ended preview retire that final answer into the collapsed work group.
   // Likewise, a stale live preview that matches the latest persisted narration step must not render
@@ -620,7 +646,10 @@ export const SegmentView = memo(function SegmentView({
   const streaming = (!live && last?.kind === "text" && !last.item.narration) || streamingDuplicatesLastText
     ? undefined
     : incomingStreaming;
-  const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
+  const newWords = streaming !== undefined && (
+    last?.kind !== "text" ||
+    (streamingItemId !== undefined ? !sameStreamingItem(last.item) : last.item.text?.trimEnd() !== streaming.trimEnd())
+  );
   const nodes = useMemo(
     () => workBlocks(steps, { live, turnStart, streaming: newWords, identity, interrupted: seg.cut, collaborationRoles, isOpen: (g) => workOpen ?? inOpenedFold(scope, g.seq) }),
     [steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope],

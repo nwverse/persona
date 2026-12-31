@@ -102,6 +102,7 @@ func decisionTerminal(t Todo, label string, asked time.Time) *SessionRef {
 
 // reviewDecision is what a needs_user review says of its decision, as checked (readDecisionSpec).
 type reviewDecision struct {
+	Depth                                                                                   string
 	WhyOwner, Headline, Reason, EvidenceDetail, Recommend, CostOfWaiting, CostOfWaitingFull string
 	Options                                                                                 []DecisionOption
 	OptionLeadsFull                                                                         []string
@@ -330,24 +331,38 @@ func ownerFindingDropRequested(ctx context.Context) bool {
 	return allowed
 }
 
-var errFindingDropOwnerRequired = i18n.ErrEnglish("assistant-reports.finding_drop_owner_required")
+var (
+	errFindingDropOwnerRequired  = i18n.ErrEnglish("assistant-reports.finding_drop_owner_required")
+	errFindingDropTextCannotDrop = i18n.ErrEnglish("assistant-reports.finding_drop_text_cannot_drop")
+)
 
-// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner.
-func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.Ask, choice, leadsTo string) (acceptResult, error) {
+func findingDropTextMatchesDropOption(a *acceptance.Ask, text string) bool {
+	answer := taskapp.OptionAnswerText(text)
+	if answer == "" {
+		return false
+	}
+	return slices.ContainsFunc(a.Options, func(o DecisionOption) bool {
+		return len(o.DropsFindings) > 0 && strings.EqualFold(answer, taskapp.OptionAnswerText(o.Label))
+	})
+}
+
+// settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner. When freeText is true on a structured finding-drop card, the owner's custom reply is recorded for the supervisor and never authorizes dropping findings. Only an option that drops findings needs them unchanged in the current report: any other answer settles the card however old its report is.
+func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptance.Ask, choice, leadsTo string, freeText bool) (acceptResult, error) {
 	if !ownerFindingDropRequested(ctx) || a.ByDefault {
 		return acceptResult{}, errFindingDropOwnerRequired
 	}
 	var drops []string
 	structured := hasFindingDropOption(a.Options)
-	if structured {
-		if err := validateFindingDropOptions(t, a.Options, a.AskedAt); err != nil {
-			return acceptResult{}, err
-		}
+	if structured && !freeText {
 		index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
 		if index < 0 {
 			return acceptResult{}, errDecisionOption
 		}
-		drops = a.Options[index].DropsFindings
+		if drops = a.Options[index].DropsFindings; len(drops) > 0 {
+			if err := validateFindingDropOptions(t, a.Options[index:index+1], a.AskedAt); err != nil {
+				return acceptResult{}, err
+			}
+		}
 	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
 	if err != nil {
@@ -471,6 +486,9 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		return acceptResult{}, err
 	}
 	label = strings.TrimSpace(label)
+	if decisionformat.ConfirmInAppOnly(ctx) && decisionformat.ChoiceNeedsInAppConfirm(label, a.Recommend, a.Options) {
+		return acceptResult{}, decisionformat.ErrConfirmInApp
+	}
 	i := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == label })
 	asked = a.AskedAt.Format(timeKeyLayout)
 	t, _ := s.todoNow(id)
@@ -490,7 +508,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
 		}
-		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i))
+		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i), false)
 	}
 	settlement, relay := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 	switch {
@@ -657,19 +675,22 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if manualTerminalAnswer(a, text, t.Agents) {
 		return assistantwire.FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
-	if hasFindingDropOption(a.Options) {
-		return assistantwire.FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
-	}
 	if a.IsFindingDrop() {
+		if !ownerFindingDropRequested(ctx) || a.ByDefault {
+			return assistantwire.FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
+		}
 		if len(storedImgs) > 0 {
 			return assistantwire.FeedItem{}, acceptResult{}, errDecisionOption
+		}
+		if hasFindingDropOption(a.Options) && findingDropTextMatchesDropOption(a, text) {
+			return assistantwire.FeedItem{}, acceptResult{}, errFindingDropTextCannotDrop
 		}
 		choice := decisionText(text)
 		leadsTo := ""
 		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == choice }); option >= 0 {
 			leadsTo = fullOptionLeadsTo(a, option)
 		}
-		result, err := s.settleFindingDrop(ctx, t, a, choice, leadsTo)
+		result, err := s.settleFindingDrop(ctx, t, a, choice, leadsTo, true)
 		return assistantwire.FeedItem{}, result, err
 	}
 	completeDismissal, err := s.dismissals.Answering(ctx, t.ID, currentDecisionReview(t))
@@ -805,12 +826,16 @@ func (s *Service) signalDecision(ctx context.Context, a *acceptance.Ask) *prompt
 	return d
 }
 
-// followUpsHeld: the owner said the open task this session works for is not what they asked (not_what_i_asked), and its supervisor has not looked at it since: the hub sends its agent nothing on its own (workGuard).
-func (s *Service) followUpsHeld(machine, session string) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	t := s.todos.todos[s.todos.activeBySession[[2]string{machine, session}]]
-	return t != nil && ownerHeld(t.Supervision)
+// followUpsHeld reports whether the open task bound to this session is held after an owner rejection.
+func (b *todoBook) followUpsHeld(machine, session string) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	t := b.todos[b.activeBySession[[2]string{machine, session}]]
+	var v *Supervision
+	if t != nil {
+		v = t.Supervision
+	}
+	return todobook.OwnerHeld(v)
 }
 
 // releaseHold ends the hold "This isn't what I asked for" put on task id's agent, when its supervisor sent the agent on without reviewing the task again.
@@ -827,22 +852,9 @@ func (s *Service) releaseHold(ctx context.Context, id string) {
 	}
 }
 
-// ownerHeld: ledger v's latest review was answered not_what_i_asked and nothing released it since.
-func ownerHeld(v *Supervision) bool {
-	if v == nil || len(v.Reviews) == 0 {
-		return false
-	}
-	r := v.Reviews[len(v.Reviews)-1]
-	return r.OwnerResponse == respondNotAsked && !r.HoldReleased
-}
-
 // ownerDecisionReturned says the latest needs_user review is back with its supervisor, so neither its ask nor the bare review may still look like a live owner decision. Fixed responses deliberately keep their existing visibility rules.
 func ownerDecisionReturned(v *Supervision) bool {
-	if v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {
-		return false
-	}
-	r := v.Reviews[len(v.Reviews)-1]
-	return r.Verdict == todobook.ReviewNeedsUser && (!r.RecheckAt.IsZero() || !r.RestateAt.IsZero() && r.OwnerResponse == "")
+	return v.OwnerDecisionReturned()
 }
 
 // agedTaskDecision is shared by the read-only digest and the recheck sweep. Only the sweep requires a recommendation and excludes park extensions.

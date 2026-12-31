@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/assist"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -786,13 +788,13 @@ func TestGoldenInboxHandoff(t *testing.T) {
 }
 
 // handoffCards are the write-back cards in conversation sid's feed, oldest first.
-func handoffCards(t *testing.T, h *inboxHub, sid string) []handoffCard {
+func handoffCards(t *testing.T, h *inboxHub, sid string) []assist.HandoffCard {
 	t.Helper()
 	items, err := h.Service.feedItems(context.Background(), sid, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []handoffCard
+	var out []assist.HandoffCard
 	for _, it := range items {
 		if it.Kind != feedInboxSuggestion {
 			continue
@@ -800,7 +802,7 @@ func handoffCards(t *testing.T, h *inboxHub, sid string) []handoffCard {
 		if it.Ref != "lark:f1:100" {
 			t.Fatalf("a card about %q", it.Ref)
 		}
-		var c handoffCard
+		var c assist.HandoffCard
 		if err := json.Unmarshal(it.Body, &c); err != nil {
 			t.Fatal(err)
 		}
@@ -870,5 +872,64 @@ func TestInboxHandoffCardNotForTheProcessingConversation(t *testing.T) {
 		if got := handoffCards(t, h, sid); len(got) != 0 {
 			t.Fatalf("%s: %+v", sid, got)
 		}
+	}
+}
+
+func TestInboxQueuedHandoffReplacementDuringVisibility(t *testing.T) {
+	h := agentHub(t)
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Visibility = &assistantwire.InboxVisibilityConfig{} })
+
+	id := "lark:synthetic-private:queue-replacement"
+	original := actionItem(id, time.Now())
+	original.Source, original.Lark = "lark", &InboxLark{FeedID: "synthetic-private"}
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[id] = original
+	h.Service.inbox.Release()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h.in.configHook = func() {
+		close(entered)
+		<-release
+	}
+
+	in := queuedInboxHandoff{
+		Item:    id,
+		Main:    false,
+		Session: &SessionRef{MachineID: "other-machine", SessionID: "other-session"},
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- h.Service.validateQueuedHandoff(context.Background(), in) }()
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		close(release)
+		t.Fatal("the fresh configuration read did not start")
+	}
+
+	// Replace the same-id object while visibility reads are blocked.
+	replaced := *original
+	replaced.Title = "replaced while configuration was read"
+	h.Service.inbox.Hold()
+	h.Service.inbox.look().Items()[id] = &replaced
+	h.Service.inbox.Release()
+	close(release)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, record.ErrSuggestionStale) {
+			t.Fatalf("want ErrSuggestionStale for the replaced object, got %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("validateQueuedHandoff did not return after the configuration read")
+	}
+
+	h.Service.inbox.Hold()
+	current := h.Service.inbox.look().Items()[id]
+	h.Service.inbox.Release()
+	if current == original {
+		t.Fatal("the original object was acted on instead of the replacement")
 	}
 }

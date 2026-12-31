@@ -27,7 +27,7 @@ struct AssistantTopBarTests {
         #expect(classic.recent.count == AssistantSidebarGroups.defaultRecentLimit)
     }
 
-    @Test func conversationHomeKeepsOneShortcutAndOmitsRepeatedAgents() {
+    @Test func singleAgentShortcutOnlyMatchesOneLeafAgent() {
         let agent = DirectionTree.AgentNode(machineID: "machine", sessionID: "agent")
         let child = DirectionTree.AgentNode(machineID: "machine", sessionID: "child")
         let parent = DirectionTree.AgentNode(machineID: "machine", sessionID: "parent", children: [child])
@@ -37,42 +37,6 @@ struct AssistantTopBarTests {
         #expect(SidebarConversationTaskPresentation.singleAgent(nested) == nil)
         #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "c", agents: [agent, child])) == nil)
         #expect(SidebarConversationTaskPresentation.singleAgent(.init(id: "d", agents: [.init(machineID: "", sessionID: "agent")])) == nil)
-        let loose = DirectionTree.FiledSession(machineID: "machine", sessionID: "loose", state: "needs_you")
-        let home = DirectionTree.Direction(id: "chat", tasks: [lone, nested], sessions: [
-            .init(machineID: "machine", sessionID: "agent", state: "needs_you"),
-            .init(machineID: "machine", sessionID: "child"), loose, loose
-        ])
-        #expect(SidebarConversationTaskPresentation.looseAgents(home).map(\.sessionID) == ["loose"])
-        #expect(SidebarConversationTaskPresentation.countsWithLooseRequests(home).needsYou == 1)
-        #expect(SidebarConversationTaskPresentation.hasChildren(home))
-        #expect(!SidebarConversationTaskPresentation.hasChildren(.init(id: "empty")))
-    }
-
-    @Test func mainAttentionUnionsRequestsWithTaskHomesAndSeparatesReviewSubset() {
-        let mainAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "main-agent")
-        let otherAgent = DirectionTree.AgentNode(machineID: "machine", sessionID: "other-agent")
-        let main = DirectionTree.Direction(id: "main", secretary: true,
-            counts: .init(needsYou: 1, stuck: 2, review: 3, userCheck: 2),
-            tasks: [.init(id: "1", state: .needsYou, agents: [mainAgent])])
-        let other = DirectionTree.Direction(id: "other", tasks: [.init(id: "2", state: .needsYou, agents: [otherAgent])])
-        func ask(_ id: String, session: String, manager: String = "one", mirror: String? = nil) -> Interaction {
-            var request = Interaction(id: id, machineID: "machine", sessionID: session, kind: .question)
-            request.manager = manager
-            request.mirrorOf = mirror
-            return request
-        }
-        let counts = SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [
-            ask("main-request", session: mainAgent.sessionID), ask("copy-covered", session: "main", mirror: "main-request"),
-            ask("other-request", session: otherAgent.sessionID), ask("main-own", session: "main"),
-            ask("copy-own", session: "main", mirror: "main-own"), ask("main-own", session: "main", manager: "two")
-        ], pending: 99)
-        #expect(counts.needsYou == 3)
-        #expect(counts.stuck == 2)
-        #expect(counts.userCheck == 2)
-        #expect(SidebarConversationTaskPresentation.reviewing(counts) == 1)
-        #expect(SidebarConversationTaskPresentation.attentionTotal(counts) == 8)
-        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 1).needsYou == 1)
-        #expect(SidebarConversationTaskPresentation.mainCounts(main, conversations: [other], requests: [], pending: 4).needsYou == 4)
     }
 
     @MainActor @Test func workingSubtitleRequiresAnOnlineWorkingConversation() {
@@ -609,6 +573,49 @@ struct AssistantTopBarTests {
         code.contentOffset.x = 800
         #expect(!DrawerPan.Coordinator.sidewaysScroller(at: here, in: root, towardsRight: true))
         #expect(!DrawerPan.Coordinator.sidewaysScroller(at: CGPoint(x: 200, y: 500), in: root, towardsRight: true))
+    }
+
+    /// The open sidebar's own strip (the Agents filters) scrolls while it has room the way the finger pulls it (#50349).
+    /// At an end, where it fits, and on the page card beside the sidebar the drag stays the drawer's.
+    @Test @MainActor func theOpenDrawerLetsItsFiltersScrollFirst() {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+        let sidebar = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 800))
+        let filters = UIScrollView(frame: CGRect(x: 20, y: 100, width: 240, height: 44))
+        filters.contentSize = CGSize(width: 400, height: 44)
+        filters.addSubview(UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 44)))
+        let row = UICollectionViewCell(frame: CGRect(x: 0, y: 200, width: 320, height: 60))
+        row.contentView.addSubview(SwipeRowMark.Marker())
+        let wide = UIScrollView(frame: CGRect(x: 320, y: 0, width: 400, height: 800)) // the page's, with no layer over it
+        wide.contentSize = CGSize(width: 1200, height: 800)
+        for v in [filters, row] { sidebar.addSubview(v) }
+        for v in [sidebar, wide] { root.addSubview(v) }
+        let drawer = AssistantDrawer()
+        drawer.sidebarView = sidebar
+        drawer.progress = 1
+        let pan = DrawerPan.Coordinator(drawer: drawer)
+        func refusal(_ x: CGFloat, _ y: CGFloat, dx: CGFloat, dy: CGFloat = 4) -> String? {
+            pan.openRefusal(from: CGPoint(x: x, y: y), dx: dx, dy: dy, in: root)
+        }
+
+        // At its start: on to the left, nothing to the right.
+        #expect(refusal(100, 120, dx: -20) == "sideways scroller")
+        #expect(refusal(100, 120, dx: 20) == nil)
+        filters.contentOffset.x = 80
+        #expect(refusal(100, 120, dx: -20) == "sideways scroller")
+        #expect(refusal(100, 120, dx: 20) == "sideways scroller")
+        filters.contentOffset.x = 160 // its end: a drag to the left closes the sidebar
+        #expect(refusal(100, 120, dx: -20) == nil)
+        #expect(refusal(100, 120, dx: 20) == "sideways scroller")
+        filters.contentOffset.x = 0
+        filters.contentSize.width = 240 // every filter fits
+        #expect(refusal(100, 120, dx: -20) == nil)
+
+        #expect(DrawerPan.Coordinator.sidewaysScroller(at: CGPoint(x: 360, y: 120), in: root, towardsRight: true))
+        #expect(refusal(360, 120, dx: -20) == nil, "the page's own scroller kept the drag that closes the sidebar")
+        #expect(refusal(100, 230, dx: -20) == "a row's swipe")
+        #expect(refusal(100, 230, dx: 20) == nil)
+        #expect(refusal(100, 500, dx: -20) == nil)
+        #expect(refusal(100, 120, dx: -20, dy: 30) == "direction")
     }
 
     /// On an iPad the chat's scroll views run on under the sidebar, inset by it on their left: a table wider than what

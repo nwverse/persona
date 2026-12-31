@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -424,7 +424,8 @@ func (h *Hub) revokeComputer(ctx context.Context, id string) (int, error) {
 		return 0, err
 	}
 	for _, cred := range revoked {
-		h.revoked(cred) // its open link goes too
+		// its open link goes too
+		h.devtok.devices.RevokeCredential(cred, h.revocationDeps())
 	}
 	return len(revoked), nil
 }
@@ -462,20 +463,19 @@ func (h *Hub) notifyComputerCode(by principal, machine string) {
 	if mc := h.knownEntry(machine); mc != nil && mc.Name != "" {
 		name = mc.Name
 	}
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("device %q (%s) made a pairing code for computer %q (push unavailable)", by.Name, by.ID, machine)
 		return
 	}
 	// This receipt goes through sendBuiltWithTracked on purpose (no preference or push grading), so the daily counts
 	// record it explicitly: the hub's own pairing alerts are P0 and manager "".
-	pushID := h.push.recordSent(pushPolicy{level: assistantwire.LevelP0}, assistantwire.LevelP0, h.push.now())
-	h.push.sendBuiltWithTracked(pushTrackMeta{pushID: pushID}, func(l i18n.Lang) map[string]any {
+	h.push.SendSecurityAlert(func(l i18n.Lang) map[string]any {
 		device := by.Name
 		if device == "" { // never the credential id: ids only go in `pair`
 			device = i18n.T(l, "hub-pairing.some_device")
 		}
 		return pushburst.ComputerCodePayload(l, device, name, by.ID, machine)
-	}, "", "alert", "10", func(d Device) bool { return d.Credential != by.ID && d.CredentialID != by.ID }, nil)
+	}, func(d push.Device) bool { return d.Credential != by.ID && d.CredentialID != by.ID })
 }
 
 // notifyComputerJoining tells the devices a pending computer's Persona Link just traded its code: it is the one to
@@ -485,11 +485,11 @@ func (h *Hub) notifyComputerJoining(machine string) {
 	if mc := h.knownEntry(machine); mc != nil && mc.Name != "" {
 		name = mc.Name
 	}
-	if !h.push.ready() {
+	if !h.push.Ready() {
 		h.logf("[%s] new computer %q wants to join (push unavailable)", machine, name)
 		return
 	}
-	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
+	h.push.SendLocalized(func(l i18n.Lang) map[string]any {
 		return pushburst.ComputerJoiningPayload(l, name, machine)
 	}, "", nil)
 }

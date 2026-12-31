@@ -1,8 +1,7 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry } from "../../spec/desktop-bridge";
+import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopPortTunnel, DesktopPortTunnelRequest, DesktopPortTunnelResult, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry, DesktopOpenExternalResult, DesktopHubGroup, DesktopHubSessionReport, DesktopPairHubOptions, DesktopSwitchHubResult } from "../../spec/desktop-bridge";
 import type { DesktopTerminalLocal } from "../../spec/desktop-bridge";
 
-// Fixed, self-contained CommonJS capabilities; no arbitrary IPC, tokens, socket messages or Node access.
 // The annotation makes every version-1 capability, including its signature, a compile-time requirement.
 // A route for this page waits in the main process until the page's app listens (page-routes.ts, #10282): a new
 // document does not listen yet, and onOpenNotification says when it does, after its listener is in place.
@@ -147,9 +146,23 @@ function applyHubsHandoff(raw: unknown): void {
   }
 }
 
+let closeRequestHandler: (() => boolean) | undefined;
+
 if (process.isMainFrame && typeof ipcRenderer.on === "function") {
   ipcRenderer.on("desktop:hubs-handoff", (_event: Electron.IpcRendererEvent, entries: unknown) => {
     applyHubsHandoff(entries);
+  });
+  ipcRenderer.on("desktop:close-request", (_event: Electron.IpcRendererEvent, requestId: unknown) => {
+    if (typeof requestId !== "number" || !Number.isSafeInteger(requestId) || requestId <= 0) return;
+    let handled = false;
+    if (closeRequestHandler) {
+      try {
+        handled = closeRequestHandler() === true;
+      } catch {
+        handled = false;
+      }
+    }
+    ipcRenderer.send("desktop:close-request-reply", requestId, handled);
   });
 }
 
@@ -194,6 +207,18 @@ function readVerifiedHtmlSandbox(): DesktopHtmlSandbox | undefined {
 }
 
 const htmlSandbox = readVerifiedHtmlSandbox();
+const portTunnel = Object.freeze({
+  open(request: DesktopPortTunnelRequest): Promise<DesktopPortTunnelResult> {
+    return ipcRenderer.invoke("desktop:port-tunnel-open", request)
+      .catch(() => ({ ok: false, reason: "unavailable" as const })) as Promise<DesktopPortTunnelResult>;
+  },
+  close(request: DesktopPortTunnelRequest): Promise<void> {
+    return ipcRenderer.invoke("desktop:port-tunnel-close", request).catch(() => undefined) as Promise<void>;
+  },
+  closeIfUnused(request: DesktopPortTunnelRequest): Promise<void> {
+    return ipcRenderer.invoke("desktop:port-tunnel-close-if-unused", request).catch(() => undefined) as Promise<void>;
+  },
+}) satisfies DesktopPortTunnel;
 const terminalLocal = Object.freeze({
   prepare(target) {
     return ipcRenderer.invoke("desktop:terminal-local-prepare", target)
@@ -234,6 +259,23 @@ const api = Object.freeze({
     return () => ipcRenderer.removeListener("desktop:select-manager", listener);
   },
   syncKnownHubs(entries: readonly DesktopKnownHubEntry[]) { ipcRenderer.send("desktop:known-hubs", entries); },
+  reportHubSession(report: DesktopHubSessionReport) { ipcRenderer.send("desktop:hub-session", report); },
+  async takeHubSignIn(): Promise<string | undefined> {
+    const token: unknown = await ipcRenderer.invoke("desktop:hub-sign-in-take").catch(() => undefined);
+    return typeof token === "string" && token ? token : undefined;
+  },
+  async forgetHubSignIn(rejectedToken?: string): Promise<void> {
+    await ipcRenderer.invoke("desktop:hub-sign-in-forget", rejectedToken).catch(() => undefined);
+  },
+  pairHub(link: string, options?: DesktopPairHubOptions): Promise<DesktopSwitchHubResult> {
+    return ipcRenderer.invoke("desktop:pair-hub", link, options);
+  },
+  hubGroups(): readonly DesktopHubGroup[] { return ipcRenderer.sendSync("desktop:hub-groups") ?? []; },
+  onHubGroupsChange(callback: (groups: readonly DesktopHubGroup[]) => void): () => void {
+    const listener = (_event: Electron.IpcRendererEvent, groups: readonly DesktopHubGroup[]) => callback(groups);
+    ipcRenderer.on("desktop:hub-groups-changed", listener);
+    return () => ipcRenderer.removeListener("desktop:hub-groups-changed", listener);
+  },
   dictationSupported() { return ipcRenderer.sendSync("desktop:dictation-supported") === true; },
   startDictation(options?: { readonly lang?: string }) { return ipcRenderer.invoke("desktop:dictation-start", options); },
   stopDictation() { ipcRenderer.send("desktop:dictation-stop"); },
@@ -274,6 +316,13 @@ const api = Object.freeze({
     ipcRenderer.on("desktop:locate-in-sidebar", listener);
     return () => { ipcRenderer.removeListener("desktop:locate-in-sidebar", listener); };
   },
+  onCloseRequest(callback: () => boolean): () => void {
+    if (!process.isMainFrame) return () => {};
+    closeRequestHandler = callback;
+    return () => {
+      if (closeRequestHandler === callback) closeRequestHandler = undefined;
+    };
+  },
   onPresenceChange(callback: (presence: DesktopPresence) => void): () => void {
     const listener = (_event: Electron.IpcRendererEvent, presence: DesktopPresence) => callback(presence);
     ipcRenderer.on("desktop:presence-changed", listener);
@@ -282,6 +331,9 @@ const api = Object.freeze({
   setLaunchAtLogin(enabled: boolean) { return ipcRenderer.invoke("desktop:login-set", enabled); },
   getLaunchAtLogin() { return ipcRenderer.invoke("desktop:login-get"); },
   openLocalSettings() { ipcRenderer.send("desktop:open-local-settings"); },
+  openExternalURL(url: string) {
+    return ipcRenderer.invoke("desktop:open-external-url", url) as Promise<DesktopOpenExternalResult>;
+  },
   getIsland() { return ipcRenderer.invoke("desktop:island-get"); },
   setIslandEnabled(enabled: boolean) { return ipcRenderer.invoke("desktop:island-set", enabled); },
   setIslandState(state: DesktopIslandState) { ipcRenderer.send("desktop:island-state", state); },
@@ -312,6 +364,7 @@ const api = Object.freeze({
     return () => { ipcRenderer.removeListener("desktop:ring-action", listener); };
   },
   ...(htmlSandbox ? { htmlSandbox } : {}),
+  ...(process.isMainFrame ? { portTunnel } : {}),
   ...(process.platform === "darwin" && process.isMainFrame ? { terminalLocal } : {}),
 } satisfies DesktopBridge);
 

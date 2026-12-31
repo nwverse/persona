@@ -229,6 +229,7 @@ nonisolated enum LarkAgentFeed {
 
     /// The second line of a personal Agent's row: its latest message on one line, "Me: …" for the user's own; nil without one.
     static func preview(_ s: PersonalAgentSession) -> String? {
+        if s.bot?.blocked == true { return BotBlocked.words }
         let text = (s.previewText ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !text.isEmpty else { return nil }
         return s.previewIsMine == true ? String(localized: "Me: \(text)", comment: "A personal Agent's latest message, sent by the user, in the Messages list") : text

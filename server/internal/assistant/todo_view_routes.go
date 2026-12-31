@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -130,8 +129,10 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	}
 	hydrateTodoFreshness(ctx, cond(lifecycle, s.store(), nil), list, ids, s.viewBook.Now())
 	var links briefLinks
+	var history map[string]Todo
 	if briefs {
-		links = s.briefLinksWith(historicalRows(list)) // every lineage below is read from these, not from all the links each time
+		history = historicalRows(list)
+		links = s.briefLinksWith(history) // every lineage below is read from these, not from all the links each time
 		var err error
 		links.batch, err = s.tbriefs.Batch(ctx, s, links.Of(), ids)
 		if err != nil {
@@ -141,14 +142,20 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 	// The request-gated pieces' plans are read in one batch before the row pass, so a list never makes one plan query
 	// per piece. Storeless, each id still reads the in-memory plan; a missing plan maps to nil, as loadPlan's
 	// errPlanNotFound did, and another read error keeps failing the whole list.
-	history := historicalRows(list)
-	plans, err := s.planMapForPieces(ctx, list, history)
-	if err != nil {
-		return nil, err
+	var plans map[string]*TaskPlan
+	var saved taskapp.SavedPrerequisites
+	if slices.ContainsFunc(list, func(r listedTodo) bool { return r.needsPiecePrerequisites() }) {
+		if history == nil {
+			history = historicalRows(list)
+		}
+		var err error
+		if plans, err = s.planMapForPieces(ctx, list, history); err != nil {
+			return nil, err
+		}
+		saved = taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
+			return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
+		})
 	}
-	saved := taskapp.ReadPrerequisites(ctx, s.todoBlockerDB(), len(list), func(i int) (string, bool) {
-		return list[i].ID, list[i].needsPiecePrerequisites() && (history[list[i].PartOf].RequireAcceptedAfter || s.hasRequestGate(list[i].PartOf))
-	})
 	_, cacheBuild := todolist.InputsFromContext(ctx)
 	var reportIDs []string
 	var reports []*assistantwire.TaskResultReport
@@ -202,9 +209,7 @@ func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, br
 		})
 	}
 	// Newest first; equal times by id, so unchanged state is the same bytes whatever order the map gave (the ETag).
-	slices.SortFunc(list, func(a, b listedTodo) int {
-		return cmp.Or(b.CreatedAt.Compare(a.CreatedAt), strings.Compare(a.ID, b.ID))
-	})
+	todolist.SortByCreatedDesc(list, func(t *listedTodo) (time.Time, string) { return t.CreatedAt, t.ID })
 	return list, nil
 }
 
@@ -274,6 +279,7 @@ type todoListSnapshot struct {
 	rows       []listedTodo
 	projection todoProjection
 	settings   Settings
+	directions map[string]string
 }
 
 func (s *Service) todoListSettings(ctx context.Context) Settings {
@@ -288,30 +294,30 @@ func (s *Service) todoListSettings(ctx context.Context) Settings {
 // readTodoList collects and projects every to-do with one settings snapshot. Keep those settings with the rows for
 // the board and revision. What each row is filed under is held against what the apps were told (todoViewsSeen).
 func (s *Service) readTodoList(ctx context.Context, briefs bool) (todoListSnapshot, error) {
-	gen, writes := s.viewBook.Gen(), s.revision.Writes()
-	sctx, read := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseSettings)
-	cfg := s.todoListSettings(sctx)
-	read(-1)
-	cctx, collected := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseCollect)
-	list, err := s.collectTodoRows(cctx, briefs, nil, cfg.Zone.Location())
-	collected(len(list))
+	gen, writes, moves := s.viewBook.Gen(), s.revision.Writes(), s.viewBook.Moves()
+	cfg := todolist.RunPhase(ctx, telemetry.ListTodos, telemetry.PhaseSettings, s.todoListSettings)
+	list, err := todolist.RunPhaseRows(ctx, telemetry.ListTodos, telemetry.PhaseCollect, func(ctx context.Context) ([]listedTodo, error) {
+		return s.collectTodoRows(ctx, briefs, nil, cfg.Zone.Location())
+	})
 	if err != nil {
 		return todoListSnapshot{}, err
 	}
 	pctx, projected := telemetry.ListPhase(ctx, telemetry.ListTodos, telemetry.PhaseProject)
-	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(pctx, cfg)) // keep todoViewsSeen fingerprints equal to the Core list
+	directions := s.todoDirectionLabels(pctx, cfg)
+	observeTodoListInput(ctx, directions, func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, cfg) })
+	s.populateTodoEffectiveDirections(list, directions) // keep todoViewsSeen fingerprints equal to the Core list
 	p := s.viewedWithSettings(pctx, list, s.viewBook.Now(), cfg)
 	projected(len(list))
 	if p.err != nil {
 		return todoListSnapshot{}, p.err
 	}
-	if s.todoViewsSeen(gen, writes, p, nil) {
+	if s.todoViewsSeen(gen, writes, p, nil, moves) {
 		s.viewBook.Differ(s)
 	}
 	if p.taskListErr == nil && writes == s.revision.Writes() && gen == s.viewBook.Gen() {
 		s.todosCountedWith(gen, writes, p.counts(), p, list, s.viewBook.Now())
 	}
-	return todoListSnapshot{rows: list, projection: p, settings: cfg}, nil
+	return todoListSnapshot{rows: list, projection: p, settings: cfg, directions: directions}, nil
 }
 
 // todoItem is GET /api/v1/todos/{id}'s answer: the to-do's row, and beside it the paper's rounds, results and recap
@@ -387,32 +393,21 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 // todoDetailNeighborhood looks up the target's subtree and parent. Sibling metadata participates only in
 // legacy umbrella direction inheritance. The siblings' execution facts and sessions are never projected.
 func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string]bool, []listedTodo) {
-	b := &s.todos
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	t := b.todos[id]
-	if t == nil {
+	ids, rows := s.todos.detailNeighborhood(id, directions)
+	if ids == nil {
 		return nil, nil
 	}
-	ids := projection.StepSubtree(map[string]bool{id: true}, b.childrenByTodo)
-	if t.PartOf != "" && b.todos[t.PartOf] != nil {
-		ids[t.PartOf] = true
-	}
-	if !directions {
-		return ids, nil
-	}
-	hierarchy := make([]listedTodo, 0, len(ids))
-	for member := range ids {
-		hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[member])})
-	}
-	if !t.DirectionStored && t.DirectionID == "" {
-		for sibling := range b.childrenByTodo[t.PartOf] {
-			if !ids[sibling] {
-				hierarchy = append(hierarchy, listedTodo{Todo: copyTodoLocked(b.todos[sibling])})
-			}
-		}
+	hierarchy := make([]listedTodo, 0, len(rows))
+	for _, row := range rows {
+		hierarchy = append(hierarchy, listedTodo{Todo: row})
 	}
 	return ids, hierarchy
+}
+
+func (b *todoBook) detailNeighborhood(id string, directions bool) (map[string]bool, []Todo) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DetailNeighborhood(b.todos, b.childrenByTodo, id, directions)
 }
 
 func (s *Service) todoViewRoutes() {
@@ -428,9 +423,7 @@ func (s *Service) todoViewRoutes() {
 		if !s.todosReadable(r.Context(), w) {
 			return
 		}
-		s.todos.mu.RLock()
-		_, known := s.todos.todos[id]
-		s.todos.mu.RUnlock()
+		known := s.todos.knownRow(id)
 		if !known {
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 			return

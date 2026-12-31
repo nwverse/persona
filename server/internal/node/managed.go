@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodel"
@@ -30,7 +29,9 @@ import (
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/secgate/secrets"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -176,7 +177,7 @@ func managedEnv(l proto.ManagedLauncher) []string {
 		if l.APIKey != "" {
 			env = append(env, "OPENAI_API_KEY="+l.APIKey)
 		}
-		env = withLauncherEnv(env, l)
+		env = modelswitch.LauncherEnvWithOverrides(env, l)
 		env = codexstart.WithCodexHeaders(env, l.Headers)
 		if effectiveBase := envValue(env, "OPENAI_BASE_URL"); modelhttp.OpenCodeGo(effectiveBase) && envValue(env, codexstart.OpenCodeSessionEnv) == "" {
 			session := cmp.Or(modelhttp.OpenCodeSessionHeaderValue(l.Headers), modelhttp.OpenCodeSessionID("launcher:"+cmp.Or(l.Name, effectiveBase)))
@@ -191,21 +192,9 @@ func managedEnv(l proto.ManagedLauncher) []string {
 		if l.APIKey != "" {
 			env = append(env, "GEMINI_API_KEY="+l.APIKey)
 		}
-		return withLauncherEnv(env, l)
+		return modelswitch.LauncherEnvWithOverrides(env, l)
 	}
 	return envList(providerEnv(l, "", "", false))
-}
-
-// withLauncherEnv adds the proxy fields and then the launcher's explicit environment (#5953).
-func withLauncherEnv(env []string, l proto.ManagedLauncher) []string {
-	for _, kv := range launcherProxyVars(l) {
-		env = append(env, kv[0]+"="+kv[1])
-	}
-	for _, kv := range launcherEnvOverrides(l.Env) {
-		env = slices.DeleteFunc(env, func(e string) bool { return strings.HasPrefix(e, kv[0]+"=") })
-		env = append(env, kv[0]+"="+kv[1])
-	}
-	return env
 }
 
 // envNames are the names env (KEY=value entries) sets.
@@ -381,6 +370,8 @@ type launcherEnvResponse struct {
 	// for a provider whose bypass list joins the inherited ones (mergesNoProxy): the user's settings env's lists, which
 	// come before the shell's. An older node does not send it: the provider's list alone.
 	NoProxyMerge map[string]string `json:"no_proxy_merge"`
+
+	CodexProvider proto.CodexProviderOptions `json:"codex_provider,omitzero"`
 	// for a Codex provider whose gateway serves Codex's model catalog (codex_catalog.go): its URL, and the codex
 	// whose version the node checked. An older node sends neither: no catalog, as before.
 	CodexCatalogURL   string `json:"codex_catalog_url"`
@@ -448,7 +439,7 @@ func localProgram(program string) (string, error) {
 }
 
 // Launch is `personad launch [--ticket <ticket>] <name> [claude args…]`: the managed launcher's settings from the
-// local node, a hand-off's values with a ticket (secretenv.go), then claude.
+// local node, a hand-off's values with a ticket (secgate/secrets), then claude.
 func Launch(ctx context.Context, name string, args []string, ticket string) error {
 	line, err := nodeclient.Dial(ctx, launcherEnvRequest(name))
 	if err != nil {
@@ -493,16 +484,16 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		return err
 	}
 	if ticket != "" { // last: a launcher that fails above leaves the ticket for nothing else
-		secrets, err := fetchSecretEnv(ctx, ticket)
+		handed, err := secrets.FetchEnv(ctx, ticket, shownLaunchKey())
 		if err != nil {
 			return errors.New("personad launch " + name + ": " + err.Error())
 		}
-		for _, k := range envNames(secrets) { // the launcher's own settings are never replaced by a hand-off
+		for _, k := range envNames(handed) { // the launcher's own settings are never replaced by a hand-off
 			if slices.Contains(envNames(resp.Env), k) {
 				return errors.New("personad launch " + name + ": " + k + " is the provider's own setting, not a secret to hand over")
 			}
 		}
-		env = append(withoutEnv(env, envNames(secrets)), secrets...)
+		env = append(withoutEnv(env, envNames(handed)), handed...)
 	}
 	catalog := resp.CodexCatalogURL
 	// The node checked another codex than this one (another PATH): this one is asked, within the version probe timeout. That
@@ -519,7 +510,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if err != nil {
 		return err
 	}
-	env = withOpGuardEnv(env, nodeDir)
+	env = secgate.WithOpGuardEnv(env, nodeDir)
 	exe, argv, env, _, err = launchExecWithHook(ctx, name, agent, owner, exe, argv, env)
 	if err != nil {
 		return fmt.Errorf("personad launch %s: %w", name, err)
@@ -534,8 +525,8 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	return osproc.Exec(exe, argv, env)
 }
 
-// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (withSecretTicket): the
-// command with a hand-off's values in its environment (secretenv.go), the rest of the environment as the shell gave it.
+// LaunchWithSecrets is `personad launch --ticket <ticket> [--shell] -- <command> [args…]` (secrets.Start.Command): the
+// command with a hand-off's values in its environment (secgate/secrets), the rest of the environment as the shell gave it.
 // The command is plain claude, a launcher script by its absolute path, or with shell a function or alias of the login
 // shell, which personad starts the way the launchers are listed (loginShellProgram, shellFlag) to run it
 // (secretLaunchArgv). The values are fetched only once the command is known to be one of these.
@@ -553,12 +544,12 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	if err != nil {
 		return err
 	}
-	secrets, err := fetchSecretEnv(ctx, ticket)
+	handed, err := secrets.FetchEnv(ctx, ticket, shownLaunchKey())
 	if err != nil {
 		return errors.New("personad launch " + argv[0] + ": " + err.Error())
 	}
-	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
-	env = withOpGuardEnv(env, nodeclient.DataDir())
+	env := append(withoutEnv(os.Environ(), envNames(handed)), handed...)
+	env = secgate.WithOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
 		if err := readonlyreport.LaunchHookGuard(env); err != nil {
 			return err
@@ -634,21 +625,13 @@ func crossManagedProfileEnv(env []string, launcher, nodeDir string) bool {
 	return owner != launcher && sameScopePath(cleanDir, filepath.Join(profilesRoot, owner))
 }
 
-// launchArgv builds the argument vector for starting an agent.
-// For Claude Code, provider effort is passed as --effort only when the arguments carry no --effort (#2307), and
-// Launch leaves it out for a session model the gateway says takes none (launchEffort, #8798).
-// codexCatalog is the model catalog URL of a Codex provider's gateway, "" for none (codexstart.ManagedProviderArgs).
-func launchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, codexCatalog string) []string {
-	return codexstart.BuildManagedLaunchArgv(agent, args, respArgs, respEffort, respModel,
-		agentexec.WithoutModelArgs,
-		func(merged []string) []string { return codexstart.ManagedProviderArgs(merged, respEnv, codexCatalog) },
-		codexstart.ValueFlags,
-		func() string {
-			if provider := agyLauncherProvider(respEnv); provider != "" {
-				return agyProviderSettings(provider)
-			}
-			return ""
-		})
+func managedLaunchArgv(agent string, args, respArgs []string, options proto.CodexProviderOptions, respModel string, respEnv []string, codexCatalog string) []string {
+	return codexstart.BuildManagedLaunchArgv(agent, args, respArgs, options, respModel, respEnv, codexCatalog, func() string {
+		if provider := agyLauncherProvider(respEnv); provider != "" {
+			return agyProviderSettings(provider)
+		}
+		return ""
+	})
 }
 
 // managedProbeProgram rewrites a node-based CLI to its node interpreter for a
@@ -768,6 +751,9 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	if limits := outputLimits(l); limits != nil && l.AgentType() == "claude" { // the session model's limit (sessionOutput)
 		out["max_output_tokens"] = limits
 	}
+	if l.AgentType() == "codex" && l.CodexProvider != (proto.CodexProviderOptions{}) {
+		out["codex_provider"] = l.CodexProvider
+	}
 	if catalog, codex := n.codexCatalogFor(l); catalog != "" { // waited for briefly: it never holds a start long
 		out["codex_catalog_url"], out["codex_catalog_codex"] = catalog, codex
 	}
@@ -846,7 +832,7 @@ func (o *launchOwner) beforeTicket(_ string, resp *launcherEnvResponse, _ []stri
 }
 
 func (o *launchOwner) postTicketArgv(_, _ string, resp *launcherEnvResponse, args, _, env []string, catalog string) ([]string, []string, error) {
-	return launchArgv(o.agent, args, resp.Args, "", resp.Model, resp.Env, catalog), env, nil
+	return managedLaunchArgv(o.agent, args, resp.Args, resp.CodexProvider, resp.Model, resp.Env, catalog), env, nil
 }
 
 func (o *launchOwner) prepareNative(_ context.Context, _ *launcherEnvResponse, exe string, argv, env []string) (string, []string, []string, error) {
@@ -902,7 +888,7 @@ func (o *claudeLaunchOwner) beforeTicket(name string, resp *launcherEnvResponse,
 		}
 	}
 	if !resp.Local && !crossManagedProfileEnv(env, name, nodeDir) {
-		if err := approveClaudeAPIKey(env); err != nil { // apikeyapproval.go: else Claude asks whether to use the key, default No
+		if err := claude.ApproveAPIKey(env); err != nil { // agentexec/claude/apikeyapproval.go: else Claude asks whether to use the key, default No
 			fmt.Fprintf(os.Stderr, "personad launch %s: could not mark the API key as approved for Claude Code: %v\n", name, err)
 		}
 	}
@@ -971,7 +957,10 @@ func (o *codexLaunchOwner) probeProgram(exe string, argv []string) (string, []st
 }
 
 func (o *codexLaunchOwner) beforeHook(ctx context.Context, exe string, argv, env []string) ([]string, error) {
-	return codexstart.EnsureNoSharedDaemon(ctx, exe, argv, env, codexRunnerPorts())
+	if hookVar := (codexBoundary{}).HookVar(env); hookVar != "" {
+		return codexstart.EnsureNoSharedDaemon(ctx, exe, argv, env, hookVar)
+	}
+	return argv, nil
 }
 
 func (o *codexLaunchOwner) afterHook(_ context.Context, _ string, argv, _ []string) (bool, error) {

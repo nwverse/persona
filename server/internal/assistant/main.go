@@ -381,6 +381,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		Detached:               func(machine string) { svc.NodeDetached(machine) },
 		HiddenAgentDirsChanged: func(machine string) { svc.HiddenAgentDirsChanged(machine) },
+		ArchivedRow:            func(m, id string) (proto.Session, bool, bool) { return svc.agentArchives.snapshot.Row(m, id) },
 		Location:               func() *time.Location { return svc.location(context.Background()) },
 		UpdateHandoffGrace:     func() time.Duration { return nodeupdate.HandoffGrace(svc.hello(context.Background())) },
 		PromptLanguage:         func() string { return answerLanguage(svc.hello(context.Background()).Locale) },
@@ -704,15 +705,12 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 	for key, e := range s.directionEntries(records) {
 		owners.File(key, e.Direction, e.live())
 	}
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			owners.Link(a.MachineID, a.SessionID, t.ID, t.DirectionID, t.DirectionStored, a.LinkedAt, a.ReleasedAt, a.DismissedAt)
-		}
+	links, _ := s.todos.agentLinks()
+	for _, l := range links {
+		owners.Link(l.MachineID, l.SessionID, l.todo, l.direction, l.directionStored, l.LinkedAt, l.ReleasedAt, l.DismissedAt)
 	}
-	s.todos.mu.RUnlock()
 	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
 		items := s.treeTodos()
-		return s.directionOwners(items).resolveEffectiveDirections(items, directions)
+		return s.directionOwners(items, true).resolveEffectiveDirections(items, directions)
 	}), nil
 }

@@ -28,7 +28,7 @@ func correctionListSchema() map[string]any {
 }
 
 func correctionDecideSchema() map[string]any {
-	return schemaFromJSON(`{"type":"object","properties":{"undo_op_id":{"type":"string"},"decisions":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["harden","catalog","rewrite","merge","route","discard","who"]},"rule_id":{"type":"string"},"keep_id":{"type":"string"},"drop_ids":{"type":"array","items":{"type":"string"}},"correction_ids":{"type":"array","maxItems":50,"items":{"type":"string"}},"text":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"expected_revisions":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},"destination":{"type":"string","enum":["space","project","knowledge_base"]},"target":{"type":"string"},"landed":{"type":"string"},"reason":{"type":"string"},"executors":{"type":"array","items":{"type":"string","enum":["main","leader","worker","background"]}}}}}}}`)
+	return schemaFromJSON(`{"type":"object","properties":{"undo_op_id":{"type":"string"},"decisions":{"type":"array","maxItems":50,"items":{"type":"object","properties":{"action":{"type":"string","enum":["harden","catalog","rewrite","merge","route","discard","who"]},"rule_id":{"type":"string"},"keep_id":{"type":"string"},"drop_ids":{"type":"array","items":{"type":"string"}},"correction_ids":{"type":"array","maxItems":50,"items":{"type":"string"}},"text":{"type":"string"},"expected_revision":{"type":"integer","minimum":0},"expected_revisions":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},"destination":{"type":"string","enum":["space","project","knowledge_base"]},"target":{"type":"string"},"landed":{"type":"string"},"reason":{"type":"string"},"repeat":{"type":"boolean"},"executors":{"type":"array","items":{"type":"string","enum":["main","leader","worker","background"]}}}}}}}`)
 }
 
 type correctionListArgs struct {
@@ -51,7 +51,9 @@ type dispositionDecision struct {
 	Target            string            `json:"target"`
 	Landed            string            `json:"landed"`
 	Reason            string            `json:"reason"`
+	Repeat            bool              `json:"repeat"`
 	Executors         []string          `json:"executors"`
+	verified          map[string]entry.Evidence
 }
 
 type dispositionArgs struct {
@@ -62,42 +64,117 @@ type dispositionArgs struct {
 func correctionEntryID(id string) string { return stripMemoryIDPrefix(strings.TrimSpace(id)) }
 
 func (a *app) dispositionSnapshot() *store.State {
+	base := a.c.St.S
 	if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-		return snap.State
+		base = snap.State
 	}
-	return a.c.St.S
+	st, _, _ := a.c.EffectiveState(base)
+	return st
 }
 
 func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
 	if ls == nil || e == nil {
 		return nil
 	}
-	if r := ls.Resolve(e.LedgerRef); r != nil {
+	if r := ls.Resolve(e.LedgerRef); r != nil && r.Status != ledger.StatusRetired && r.MergedInto == "" {
 		return r
 	}
+	best := ""
 	for _, r := range ls.Rules {
+		matched := false
 		for _, evidenceID := range r.EvidenceIDs {
 			if evidenceID == e.ID || ledger.BaseEntryID(evidenceID) == e.ID {
-				return r
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
+		}
+		if cur := ls.Resolve(r.ID); cur != nil && cur.Status != ledger.StatusRetired && cur.MergedInto == "" {
+			if best == "" || cur.ID < best {
+				best = cur.ID
 			}
 		}
 	}
-	return nil
+	if best == "" {
+		return nil
+	}
+	return ls.Rules[best]
 }
 
-func originalCorrectionQuote(st *store.State, e *entry.Entry) (string, bool) {
+func originalCorrectionQuote(st *store.State, e *entry.Entry, day string) (entry.Evidence, string, bool) {
 	for _, ev := range st.EntryEvidence(e) {
+		if day != "" && !strings.HasPrefix(ev.Day, day) {
+			continue
+		}
 		q := strings.TrimSpace(st.QuoteOf(ev))
 		if q != "" && entry.IsVerifiedOwnerEvidenceResolved(ev, st.QuoteHint(ev.Ref), q, true) {
-			return q, true
+			return ev, q, true
 		}
 	}
-	return "", false
+	return entry.Evidence{}, "", false
 }
 
 func dispositionJSON(v any) (string, error) {
 	b, err := json.Marshal(v)
 	return string(b), err
+}
+
+func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any, string) {
+	if e == nil {
+		return nil, "daily mapping has not processed this correction yet"
+	}
+	sug := e.MapSuggestion
+	pendingDay := entry.FastHotDay(e)
+	fresh := sug != nil && sug.Day != "" && sug.Day >= pendingDay
+	if !fresh {
+		if d := e.LatestDisposition(); d != nil && (d.Action == "discard" || d.Action == "route") && d.PendingDay < pendingDay {
+			return nil, fmt.Sprintf("last disposition on %s was %s; the correction was mentioned again later, so its old rule is not suggested", d.PendingDay, d.Action)
+		}
+	}
+	var target *ledger.LedgerRule
+	if fresh && sug.Action == "attach" {
+		target = ls.Resolve(sug.RuleID)
+		if target == nil {
+			return nil, "daily mapping referenced a rule that is no longer available"
+		}
+	} else if !fresh || sug.Action == "new" {
+		target = ruleForCorrection(ls, e)
+	}
+	if target != nil {
+		if fresh && sug.Action == "new" && target.Status == ledger.StatusProposed && !target.UserEdited {
+			return map[string]any{"action": "new", "rule_id": target.ID}, ""
+		}
+		if err := dispositionMergeTarget(ls, target.ID); err != nil {
+			return nil, err.Error()
+		}
+		out := map[string]any{"action": "merge", "rule_id": target.ID}
+		if fresh && sug.Action == "attach" {
+			out["day"] = sug.Day
+		}
+		return out, ""
+	}
+	if !fresh {
+		return nil, "daily mapping has not processed this correction occurrence yet"
+	}
+	switch sug.Action {
+	case "skip":
+		// map.md uses skip for one-off shells, env runbooks and non-constraining
+		// observations alike; it is not proof that the line is not a requirement.
+		return nil, "daily mapping skipped this entry; skip is not a judgment that it is not a requirement"
+	case "new":
+		if err := checkNewCorrectionRule(ls, e); err != nil {
+			return nil, err.Error()
+		}
+		out := map[string]any{"action": "new", "day": sug.Day}
+		if scope := strings.TrimSpace(sug.Scope); scope != "" && scope != "global" {
+			out["scope"] = scope
+		}
+		return out, ""
+	default:
+		return nil, "daily mapping produced no usable destination suggestion"
+	}
 }
 
 func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
@@ -156,7 +233,7 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 			continue
 		}
 		d := e.ResolvedDisposition()
-		if in.State == "pending" && (entry.FastHotDay(e) == "" || d != nil || !e.Live()) {
+		if in.State == "pending" && !entry.IsPendingDisposition(e) {
 			continue
 		}
 		if in.State == "decided" && d == nil {
@@ -180,7 +257,7 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 		if r := ruleForCorrection(ls, e); r != nil {
 			item["rule_id"], item["revision"] = r.ID, r.Revision
 		}
-		if q, ok := originalCorrectionQuote(st, e); ok {
+		if _, q, ok := originalCorrectionQuote(st, e, ""); ok {
 			item["original_quote"] = q
 		} else {
 			item["quote_unavailable"] = true
@@ -192,6 +269,11 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 			item["day"] = d.PendingDay
 			item["decided_at"], item["op_id"], item["action"] = d.At, d.OpID, d.Action
 			item["destination"], item["target"], item["reason"], item["landed"] = d.Destination, d.Target, d.Reason, d.Landed
+		} else if suggestion, reason := correctionDailySuggestion(e, ls); suggestion != nil {
+			item["suggestion"] = suggestion
+		} else {
+			item["suggestion"] = nil
+			item["suggestion_reason"] = reason
 		}
 		out = append(out, item)
 	}
@@ -213,15 +295,74 @@ func dispositionNamedRule(ls *ledger.State, id string) (*ledger.LedgerRule, erro
 	return r, nil
 }
 
+func dispositionRuleWritable(r *ledger.LedgerRule, action string) error {
+	if r.UserEdited {
+		return fmt.Errorf("rule %s was personally edited by the user", r.ID)
+	}
+	if r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
+		return fmt.Errorf("rule %s is %s; it must be active or hard before %s; use catalog or harden first", r.ID, r.Status, action)
+	}
+	return nil
+}
+
+func dispositionMergeTarget(ls *ledger.State, id string) error {
+	r, err := dispositionNamedRule(ls, id)
+	if err != nil {
+		return err
+	}
+	return dispositionRuleWritable(r, "merge")
+}
+
+func checkNewCorrectionRule(ls *ledger.State, e *entry.Entry) error {
+	if e.LedgerRef != "" {
+		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
+	}
+	if r := ruleForCorrection(ls, e); r != nil {
+		return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, r.ID)
+	}
+	return nil
+}
+
+func (a *app) undrainedCorrectionEvent(st *store.State, ids []string) error {
+	snap := a.c.St.LiveDelta().Snapshot()
+	if st == nil || len(ids) == 0 || snap == nil {
+		return nil
+	}
+	for _, ev := range snap.Events {
+		if st.AppliedLiveDelta[ev.EventID] != "" {
+			continue
+		}
+		rawIDs := slices.Concat(ev.TargetIDs, ev.EvidenceIDs)
+		if ev.Entry != nil {
+			rawIDs = append(rawIDs, ev.Entry.ID)
+		}
+		for _, raw := range rawIDs {
+			for _, rawID := range ids {
+				if ledger.BaseEntryID(correctionEntryID(raw)) == correctionEntryID(rawID) {
+					return fmt.Errorf("correction %s is not persisted yet; retry shortly", correctionEntryID(rawID))
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispositionDecision) error {
+	if err := a.undrainedCorrectionEvent(st, allCorrectionIDs(ds)); err != nil {
+		return err
+	}
 	if len(ds) == 0 || len(ds) > 50 {
 		return errors.New("decisions: 1..50 required")
 	}
 	seenCorrections := map[string]bool{}
 	seenRules := map[string]bool{}
-	for _, d := range ds {
+	for i := range ds {
+		d := ds[i]
 		if len([]rune(strings.TrimSpace(d.Reason))) > 300 {
 			return errors.New("reason must be at most 300 characters")
+		}
+		if d.Repeat && len(d.CorrectionIDs) == 0 {
+			return errors.New("repeat requires correction_ids in the same decision")
 		}
 		for _, cid := range d.CorrectionIDs {
 			cid = correctionEntryID(cid)
@@ -231,6 +372,20 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			seenCorrections[cid] = true
 			if e := st.Entries[cid]; e == nil || !e.Live() {
 				return fmt.Errorf("correction %s not found or not live", cid)
+			} else if d.Repeat {
+				day := correctionPendingDay(e)
+				if day == "" {
+					return fmt.Errorf("repeat requires an occurrence day for correction %s", cid)
+				}
+				if ev, _, ok := originalCorrectionQuote(st, e, day); !ok {
+					return fmt.Errorf("repeat requires a verified owner quote on %s for correction %s", day, cid)
+				} else {
+					if d.verified == nil {
+						d.verified = map[string]entry.Evidence{}
+						ds[i].verified = d.verified
+					}
+					d.verified[cid] = ev
+				}
 			}
 		}
 		rid := d.RuleID
@@ -248,10 +403,11 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			if err != nil {
 				return err
 			}
-			if (d.Action == "rewrite" || d.Action == "who" || d.Action == "merge") && r.Status != ledger.StatusActive && r.Status != ledger.StatusHard {
-				return fmt.Errorf("rule %s must be active or hard before %s; use catalog or harden first", r.ID, d.Action)
-			}
-			if r.UserEdited {
+			if d.Action == "merge" || d.Action == "rewrite" || d.Action == "who" {
+				if err := dispositionRuleWritable(r, d.Action); err != nil {
+					return err
+				}
+			} else if r.UserEdited {
 				return fmt.Errorf("rule %s was personally edited by the user", r.ID)
 			}
 			if d.Action != "merge" {
@@ -268,11 +424,8 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 				}
 				for _, cid := range d.CorrectionIDs {
 					e := st.Entries[correctionEntryID(cid)]
-					if e.LedgerRef != "" {
-						return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, e.LedgerRef)
-					}
-					if r := ruleForCorrection(ls, e); r != nil {
-						return fmt.Errorf("correction %s already belongs to rule %s; retry with rule_id", e.ID, r.ID)
+					if err := checkNewCorrectionRule(ls, e); err != nil {
+						return err
 					}
 				}
 			}
@@ -289,7 +442,7 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			}
 			for _, id := range append(slices.Clone(d.DropIDs), d.KeepID) {
 				r, err := dispositionNamedRule(ls, id)
-				if err != nil || r.UserEdited {
+				if err != nil || (r.UserEdited && id == d.KeepID) {
 					return fmt.Errorf("merge target %s missing, retired, aliased, or user-edited", id)
 				}
 				if rev, ok := d.ExpectedRevisions[r.ID]; !ok || rev != r.Revision {
@@ -307,6 +460,9 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 				return errors.New("route landed is required and must be 1..300 characters")
 			}
 		case "discard":
+			if d.Repeat {
+				return errors.New("discard cannot be marked repeat; use merge, catalog, harden, or route")
+			}
 			if d.RuleID != "" {
 				return errors.New("discard registers only the correction and cannot target a rule_id")
 			}
@@ -381,7 +537,10 @@ func attachCorrectionsToTarget(ls *ledger.State, st *store.State, r *ledger.Ledg
 		if linked != nil && linked.ID != r.ID && !drops[linked.ID] {
 			return fmt.Errorf("correction %s belongs to other rule %s; name it in drop_ids or retry without correction_ids", e.ID, linked.ID)
 		}
-		if linked == nil {
+		if d.Repeat {
+			q := d.verified[correctionEntryID(cid)]
+			ledger.AccountEvidenceToRuleWithPolicy(ls, st, e, q, strings.TrimSpace(st.QuoteOf(q)), ledger.RelViolation, day, r.ID)
+		} else if linked == nil {
 			ledger.AccountEntryToRuleWithPolicy(ls, st, e, "reinforce", day, ledger.DefaultPolicy(), r.ID)
 		}
 	}
@@ -443,6 +602,19 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 	op := ledger.RetirementOperation{ID: ledger.NewLocalRetirementOpID(0), At: now}
 	results := []map[string]any{}
 	links := map[string]string{}
+	prepared := map[string]entry.Verdict{}
+	for _, d := range in.Decisions {
+		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
+			Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), Repeat: d.Repeat, At: now}
+		for _, cid := range d.CorrectionIDs {
+			id := correctionEntryID(cid)
+			e := st.Entries[id]
+			one := *rec
+			one.PendingDay = correctionPendingDay(e)
+			verdict := entry.Verdict{Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: now, Note: one.Reason, Disposition: &one}
+			prepared[id] = verdict
+		}
+	}
 	err := h.Update(func(ls *ledger.State) (bool, error) {
 		for _, d := range in.Decisions {
 			rid := d.RuleID
@@ -459,7 +631,13 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			r := ls.Resolve(rid)
 			if rid == "" {
 				cid := correctionEntryID(d.CorrectionIDs[0])
-				res := ledger.AccountFromEntryWithPolicy(ls, st, st.Entries[cid], "reinforce", day, ledger.DefaultPolicy())
+				var res ledger.AccountResult
+				if d.Repeat {
+					q := d.verified[cid]
+					res = ledger.AccountEvidenceToRuleWithPolicy(ls, st, st.Entries[cid], q, strings.TrimSpace(st.QuoteOf(q)), ledger.RelViolation, day, "")
+				} else {
+					res = ledger.AccountFromEntryWithPolicy(ls, st, st.Entries[cid], "reinforce", day, ledger.DefaultPolicy())
+				}
 				if res.RuleID == "" || !res.Created {
 					return false, fmt.Errorf("correction matched existing rule %s; retry with rule_id", res.RuleID)
 				}
@@ -474,12 +652,16 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 				}
 			}
 			if d.Action == "merge" {
-				if err := ls.MergeRules(r.ID, d.DropIDs, d.Text, "", "", nil, day, ledger.MergeOptions{Actor: ledger.ConfirmedBySupervisor, NamedHard: true}); err != nil {
+				var report string
+				if err := ls.MergeRules(r.ID, d.DropIDs, d.Text, "", "", nil, day, ledger.MergeOptions{Actor: ledger.ConfirmedBySupervisor, NamedHard: true, Report: &report}); err != nil {
 					return false, err
 				}
 				for _, did := range d.DropIDs {
 					dr := ls.Rules[did]
 					if dr == nil || dr.Status != ledger.StatusRetired || dr.MergedInto != r.ID {
+						if report != "" {
+							return false, fmt.Errorf("merge did not retire %s into %s: %s", did, r.ID, report)
+						}
 						return false, fmt.Errorf("merge did not retire %s into %s", did, r.ID)
 					}
 				}
@@ -505,7 +687,8 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 				r.Revision++
 			}
 			r = ls.Resolve(r.ID)
-			if previous := before.Resolve(r.ID); previous != nil && r.Revision <= previous.Revision {
+			previous := before.Resolve(r.ID)
+			if previous != nil && r.Revision <= previous.Revision {
 				r.Revision = previous.Revision + 1
 			}
 			if rid != "" {
@@ -514,7 +697,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			for _, cid := range d.CorrectionIDs {
 				links[correctionEntryID(cid)] = r.ID
 			}
-			results = append(results, map[string]any{"action": d.Action, "rule_id": r.ID, "revision": r.Revision, "confirmed_by": r.ConfirmedBy})
+			results = append(results, map[string]any{"action": d.Action, "rule_id": r.ID, "revision": r.Revision, "confirmed_by": r.ConfirmedBy,
+				"violations": ledger.EffectiveViolationCount(r), "recent_violations_14d": r.RecentViol14d, "status": r.Status,
+				"hard_before": previous != nil && previous.Status == ledger.StatusHard, "hard_after": r.Status == ledger.StatusHard})
 		}
 		op.TargetRuleID = resultsFirstRule(results)
 		ls.FinishDisposition(&op, before, allCorrectionIDs(in.Decisions))
@@ -530,22 +715,16 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 			return "", fmt.Errorf("ledger op %s committed but correction registration did not run: %w", op.ID, err)
 		}
 	}
-	for _, d := range in.Decisions {
-		rec := &entry.DispositionRecord{OpID: op.ID, Action: d.Action, Destination: d.Destination, Target: d.Target,
-			Reason: strings.TrimSpace(d.Reason), Landed: strings.TrimSpace(d.Landed), At: now}
-		for _, cid := range d.CorrectionIDs {
-			e := a.c.St.MutateEntry(correctionEntryID(cid))
-			if e == nil {
-				return "", fmt.Errorf("ledger op %s committed but correction %s is unavailable", op.ID, cid)
-			}
-			one := *rec
-			one.PendingDay = correctionPendingDay(e)
-			if target := links[e.ID]; target != "" {
-				e.LedgerRef = target
-			}
-			e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, entry.FlagFastHot) })
-			e.Verdicts = append(e.Verdicts, entry.Verdict{Mark: entry.DispositionVerdictMark, By: ledger.ConfirmedBySupervisor, At: now, Note: one.Reason, Disposition: &one})
+	for cid, verdict := range prepared {
+		e := a.c.St.MutateEntry(cid)
+		if e == nil {
+			return "", fmt.Errorf("ledger op %s committed but correction %s is unavailable", op.ID, cid)
 		}
+		if target := links[e.ID]; target != "" {
+			e.LedgerRef = target
+		}
+		e.Flags = slices.DeleteFunc(e.Flags, func(f string) bool { return strings.HasPrefix(f, entry.FlagFastHot) })
+		e.Verdicts = append(e.Verdicts, verdict)
 	}
 	if err := a.c.St.SaveReleasingLock(); err != nil {
 		return "", fmt.Errorf("ledger op %s committed; correction registration not saved: %w", op.ID, err)
@@ -569,7 +748,19 @@ func (a *app) undoDispositionLocked(h *ledger.Holder, id string) (string, error)
 	if !ok {
 		return "", errors.New("disposition operation not found")
 	}
+	if err := a.undrainedCorrectionEvent(a.c.St.S, op.Disposition.CorrectionIDs); err != nil {
+		return "", err
+	}
 	if op.UndoneAt == "" {
+		for _, cid := range op.Disposition.CorrectionIDs {
+			if a.c.St.S.Entries[cid] == nil {
+				where := "unavailable outside hot memory"
+				if _, cold, _ := a.c.St.LookupColdOnly(cid); cold {
+					where = "in cold storage"
+				}
+				return "", fmt.Errorf("correction %s is %s; undo stopped before ledger changes", cid, where)
+			}
+		}
 		st := a.c.St.S
 		if err := h.Update(func(ls *ledger.State) (bool, error) {
 			_, err := ls.UndoDisposition(id, a.localNow().Format(time.RFC3339Nano), st)

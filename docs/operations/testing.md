@@ -122,11 +122,17 @@ and scheduled post-merge CI are both required operational checks, not substitute
 `main-verify-fix-loop` (`docs/operations/main-verification.md`) also checks new main commits for Go build/vet and repository-rule
 failures and opens a bounded repair PR; the PR semantic-review/merge watcher does not repeat those full checks or own main repairs.
 
-`ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs every platform lane
-even on unchanged `main`; path filtering cannot silently turn a default run
-into a collection of skipped jobs. Set `full=false` to use `lanes`: `all`, `auto` (diff against `origin/main`), or comma-separated
-`server,web,android,apple,core,runtimes,scripts`. `base` overrides the comparison for `auto`. Unknown lane names fail.
-Inspect selection locally with `python3 scripts/ci/paths.py --all` or `python3 scripts/ci/paths.py --base origin/main`.
+`ci.yml` runs automatically on `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`) and `push` to `main`,
+and also accepts `workflow_dispatch`. Automatic runs select lanes from the diff (`lanes=auto`), exclude the `apple` (macOS) lane,
+pass `linux_only: true` to `desktop-test.yml` (skipping macOS, Windows and the multi-OS update matrix), and keep `server` on its
+compile/core-only checks (`server_tests: false`) so only self-hosted Linux lanes run automatically. On `pull_request`, `paths.py`
+compares against the synthetic merge's first parent (falling back to `pull_request.base.sha`); on `push` to `main`, it compares
+against `event.before` (falling back to `HEAD~1` for an all-zero SHA). Manual `workflow_dispatch` keeps `full` defaulting to **true**,
+so a plain dispatch runs every platform lane (including `apple` and full Desktop) even on unchanged `main`; path filtering cannot
+silently turn a default manual run into a collection of skipped jobs. Set `full=false` to use `lanes`: `all`, `auto` (diff against
+`origin/main`), or comma-separated `server,web,android,apple,core,runtimes,desktop,scripts`. `base` overrides the comparison for
+`auto`. Unknown lane names fail. Inspect selection locally with `python3 scripts/ci/paths.py --all` or
+`python3 scripts/ci/paths.py --base origin/main`.
 
 ```sh
 gh workflow run ci.yml --ref main -f full=true                       # full suite (the default)
@@ -145,9 +151,17 @@ All workflows except the image publisher accept only `workflow_dispatch` and, fo
 The image and Release publisher additionally retains `push` for **`v*` release tags**: Docker installations use its version and `latest` images, and the same tag gets a GitHub Release.
 No branch push or PR starts it. The issue-link Action also requires explicit dispatch from the default branch with a PR number.
 
-The `changes` and `guards` jobs and the scripts shards need history and the base, so they fetch every branch and tag, but with file
-contents only at the tip (`filter: blob:none`, #12753); a full fetch would also download every screenshot branch's files, which no
-check reads. Git fetches a blob a check reads at the base when it asks for it, without a token (checkout has dropped it by then; the
+The `changes`, `guards` and scripts jobs avoid `fetch-depth: 0` (which would download every remote branch and tag, including
+every screenshot branch). `changes` (**Manual path selection**) uses a shallow `fetch-depth: 2` treeless (`filter: tree:0`)
+non-cone sparse checkout of `/scripts/ci/` and `/scripts/mock/mock_domains.py` and fetches only the comparison base on demand
+via `scripts/ci/paths.py --fetch-base` (expanding sparse-checkout to `/web/` and `/schema/` only when auto-selection needs
+`web_inputs()`). `guards` (**Manual repository guards**) uses a shallow `fetch-depth: 20` checkout plus
+`paths.py --fetch-base --fetch-full-range`, while the scripts shards use `fetch-depth: 20` plus a
+targeted `paths.py --print-base --fetch-base --base origin/main` step so standalone branch dispatches still resolve
+`git merge-base HEAD origin/main` (#11489, #12753, #50730, #51342). Orchestration-only jobs (`CI required` and
+`android / Android exact-source result`) use single-file treeless shallow sparse checkouts (`fetch-depth: 1`, `filter: tree:0`)
+for `/scripts/ci/required.py` and `/scripts/ci/android_result.py`, and the Android result job downloads run-bound lane receipts
+concurrently with `actions/download-artifact@v4`. Git fetches a blob a check reads at the base when it asks for it, without a token (checkout has dropped it by then; the
 repository is public). One such fetch is quick; a new check there that reads many old files one at a time (`git blame`, `git log -p`
 over a long range) would wait on each, so it belongs in a job with a full checkout. A fetch can also fail, and then `git show` and
 `git cat-file -e` fail just as they do for a file the base does not have. So a check that reads a file at the base decides whether
@@ -179,12 +193,13 @@ the reading of each format, moves and new ratchets): no count may rise and no en
 With `lanes=auto`, the base defaults to `origin/main`; an explicit `base` is resolved to a commit once, in `changes`, and the guards use that commit.
 
 Dispatched code runs with `contents: read`, without persisted checkout credentials, private config or new secrets. The issue-link
-workflow uses metadata-only write permissions and runs only from the default branch. Image and GitHub Release publishing have `packages: write` and `contents: write` only in the publish job. CI concurrency keys use the repository/branch and full/lanes selection; dispatches in the same group cancel stale
-pending/running work, while different selections stay independent. Reusable workflows retain their file-specific lane groups: deriving
+workflow uses metadata-only write permissions and runs only from the default branch. Image and GitHub Release publishing have `packages: write` and `contents: write` only in the publish job. CI concurrency keys isolate `pull_request` (by PR number, cancelling stale pushes), `push` (by branch, non-cancelling so
+`main` push runs finish cleanly without colliding with manual dispatches), and `workflow_dispatch` (by branch plus `full`/`lanes`
+selection); dispatches in the same group cancel stale pending/running work, while different selections stay independent. Reusable workflows retain their file-specific lane groups: deriving
 a caller and callee's group only from `github.workflow` would let a called workflow cancel its caller.
 
-Manual server (its test shards and its checks, one matrix each) and Android matrices allow at most **two** simultaneous jobs each; the full scripts matrix allows **one**. All shards
-still execute with `fail-fast: false`; these caps trade wall-clock latency for available runner slots. Hosted queue time is outside
+Manual server matrices run all shards concurrently on self-hosted `persona-linux-heavy` runners (8 test shards and 6 check lanes); Android runs 4 lanes concurrently; the full scripts matrix keeps its own concurrency cap. All shards
+still execute with `fail-fast: false`. Hosted queue time is outside
 repository control and must be reported separately from test execution. Do not change repository settings/rulesets or procure paid or
 self-hosted capacity as part of these controls.
 
@@ -246,13 +261,13 @@ package, and only on packages the change did not reach
 (`docs/lessons/testing.md`, "Go's test cache can repeat a pass the change broke").
 A plain `go test` while editing is fine; a result reported as verification comes from `-count=1`.
 
-Android runs four independently isolated lanes at once: `lint-build` (checker tests, Refract/i18n/token/motion/Compose/domain guards, all-module lint, the debug APK, and `:app:moduleGuard`), `test-feature-0` (the first of two disjoint sorted feature-test shards, carrying the heaviest Robolectric feature modules), `test-core-module` (`:core:*` and `:module:*` tests, plus the empty-module-list check `-Ppersona.modules=` and the disposable real-hub client check), and `test-feature-1-app` (the second feature shard plus `:app`, `:platform:*`, `:spacepro`, and any fallback modules).
+Android runs twenty-three independently isolated lanes at once: five disjoint Android lint lanes (`lint-core-module` for `:core:*` and `:module:*`, `lint-feature-heavy` for `:feature:chat` and `:feature:settings`, `lint-feature-other` for the remaining `:feature:*` modules, `lint-app` for `:app`, and `lint-platform-spacepro` for `:platform:*`, `:spacepro`, and fallback Android modules), split build/guard lanes (`build-apk` for the debug APK and `:app:moduleGuard`, and `build-guards` for parallelized checker tests, i18n/token/motion/Compose/domain guards, and `build-logic :convention:test`), twelve disjoint unit-test lanes (`test-feature-chat-shots` and `test-feature-chat-core` splitting `:feature:chat` by complementary `**/*Shots*.class` include/exclude patterns, `test-feature-settings` for `:feature:settings`, `test-feature-assistant` for `:feature:assistant`, `test-feature-agents` for `:feature:agents`, `test-feature-other` for the remaining `:feature:*` modules, `test-core-hub` for `:core:hub`, `test-core-other` for the remaining `:core:*` modules, `test-modules` for `:module:*`, `test-app-debug` and `test-app-release` splitting `:app`'s Debug and Release unit tests in parallel, and `test-platform-spacepro` for `:platform:*`, `:spacepro`, and any fallback modules), split empty-module-list lanes (`core-alone-test` and `core-alone-lint` with `-Ppersona.modules=`), and two parallel disposable real-hub client lanes (`hub-edition-core-only` and `hub-edition-full`).
 The parts are balanced by measured task time, and each lane runs its parts in one Gradle invocation, so the upstream compilation they
-share runs once per lane rather than once per part (#3056, #50336). Module declarations are dynamically partitioned; unknown module prefixes
+share runs once per lane rather than once per part (#3056, #50336, #50612, #50718, #50768, #50900, #51244, #51345, #51464). Module declarations are dynamically partitioned; unknown module prefixes
 use a fallback part, while unsupported declarations fail rather than skip coverage. Every module's complete test selector retains all
-variants. Gradle workers remain bounded; build and public Robolectric dependency caches do not contain private config. Per-lane Gradle
+variants. Gradle workers, intra-module test forks/recycling/heap, explicit Android Lint worker heap, and Terminal VT native build jobs remain bounded (`ANDROID_CI_MAX_WORKERS`, optional `ANDROID_CI_TEST_FORKS` via `-Ppersona.testMaxParallelForks`, optional `ANDROID_CI_TEST_FORK_EVERY` via `-Ppersona.testForkEvery` while preserving per-class `forkEvery = 1` isolation, optional `ANDROID_CI_TEST_MAX_HEAP` via `-Ppersona.testMaxHeapSize`, optional `ANDROID_CI_LINT_HEAP_SIZE` via `-Pandroid.experimental.lint.heapSize`, `PERSONA_TERMINAL_VT_JOBS` 1..16 defaulting to 2, and optional `ANDROID_CI_GRADLE_JVMARGS` / `ANDROID_CI_KOTLIN_JVMARGS` overrides on high-memory runners while keeping 16 GB local defaults in `android/gradle.properties`); build, content-addressed Terminal VT static archive (`~/.cache/persona/terminal-vt/artifacts`), split Go hub-edition caches (reusing the shared `server-go-mod-v2` module cache plus per-edition `android-hub-go-build-v2` caches trimmed via `scripts/ci/trim-go-cache.sh --prepare` and post-run trim), and public Robolectric dependency caches do not contain private config. Only APK-producing lanes (`full`, `build-apk`) or explicit `PERSONA_BUILD_COMMIT` runs embed per-commit `GITHUB_SHA` into `persona_build_commit`, keeping `:app` remote HTTP Gradle Build Cache keys commit-invariant on lint/test lanes, and `hub-edition-*` lanes overlap stripped `persona-hub`/`persona-manager` compilation (`-ldflags=-w`), disposable Postgres startup, and Gradle `:app` test-input warm-up. Preinstalled runner toolchains/caches skip redundant download steps with full fallback while replacing heavy full-home `setup-gradle` packing with a lightweight `modules-2` (JARs plus Maven `metadata-*`) and `generated-gradle-jars` cache (including a Space Pro cache variant populated by `test-platform-spacepro` for PICO Spatial BOM artifacts) backed by the cluster remote HTTP Gradle Build Cache (with deterministic `ThreadConstraint` partial-result canonicalization in `build-logic` so downstream `lintAnalyzeDebug` tasks hit remote cache reliably). Per-lane Gradle
 profiles and test/lint reports are uploaded for diagnosis. An independent exact-source result job then verifies run-bound receipts from
-all four lanes and publishes one aggregate artifact even when a lane fails or disappears; missing receipts are recorded as unavailable rather
+all twenty-three lanes and publishes one aggregate artifact even when a lane fails or disappears; missing receipts are recorded as unavailable rather
 than as passes or ordinary test failures, and release signing consumes only a verified aggregate. Local entry points without lane
 options still run complete verification.
 The Robolectric-heavy feature modules (`:feature:chat`, `:feature:agents`, `:feature:inbox`, `:feature:settings`) run unit tests
@@ -262,19 +277,18 @@ Compose state are periodically reclaimed instead of stalling in Full GC. A two-w
 
 | Platform / reusable workflow | Local entry | Checks | Hosted runner | Planning duration (warm / cold) |
 | --- | --- | --- | --- | --- |
-| Server / `.github/workflows/server-test.yml` | `scripts/ci/server.sh` | gofmt, vet, complete Go tests against disposable Postgres 18, build, Windows cross-build/vet, the programs and tunnel tests with `server/build-tags.txt`, extension schema/examples/SDK bundle, Go SDK tests; hub route/architecture, prompts and hub i18n guards are Go tests; CI's routine dispatch runs the build shard and the core-only install from packages only, without the test shards (`ci.yml`'s `server_tests`, off by default; a direct dispatch of `server-test.yml` runs everything) | ubuntu-latest | 8–15 / 15–30 min |
-| Web / `.github/workflows/web-test.yml` | `scripts/ci/web.sh` | npm ci, scoped ESLint, TypeScript, complete Vitest in four disjoint native file shards, production build and privacy; the core-only build and suite use the same four shards | persona-linux-fast, four lanes | 4–6 min (warm) |
-| Android / `.github/workflows/android-test.yml` | `scripts/ci/android.sh` | i18n/token/motion/Compose-budget/nested-exception checker tests, translations/literals, token, motion and Compose budget ratchets, nested exception name rules, all-module lint and unit-test variants, debug APK, empty-module-list and real-hub checks | persona-linux-heavy, four lanes | ~20–25 min across four balanced lanes (#50336); each shard's job timeout is 90 minutes, while individual checks retain their own timeout and final verdict |
+| Server / `.github/workflows/server-test.yml` | `scripts/ci/server.sh` | parallel `gofmt`, 6-way test-weighted LPT-sharded host and Windows `go vet` (`scripts/ci/server-vet.py`), complete Go tests against disposable Postgres 18, stripped throwaway builds (`-ldflags=-w`), Windows cross-build, the programs and tunnel tests with `server/build-tags.txt`, phase-split module-omission builds (`build-modules-1..10`) and tmpfs-backed `go test` shards (`build-modules-test-1..10`) (`scripts/ci/server-module-builds.py`), overlapped core-only hub smoke / Postgres / extension schema / SDK / sample tests sharing a `build-core` `persona_core_only` Go cache; hub route/architecture, prompts and hub i18n guards are Go tests; CI's routine dispatch runs the parallel build sub-lanes (`build-compile`, `build-vet-1`..`6`, `build-windows`, `build-windows-vet-1`..`6`, `build-tags`, `build-modules-1`..`10`, `build-modules-test-1`..`10`, `build-archguard`, `build-smoke`, `build-core-sample`, `build-schedule-sample`, `build-n1`) and `core-other` (core-only install from packages) without the test shards (`ci.yml`'s `server_tests`, off by default; a direct dispatch of `server-test.yml` runs everything across 8 parallel test shards and 45 parallel check lanes) | persona-linux-heavy | 1.5–2.5 min (PR warm) / 8–15 min (full warm) |
+| Web / `.github/workflows/web-test.yml` | `scripts/ci/web.sh` | npm ci, dedicated lint/TypeScript/production/core-only build job, and complete Vitest in twenty disjoint LPT-balanced file shards (ordinary + staggered core-only) | persona-linux-heavy (build) + persona-linux-fast, twenty test shards | 1.5–2.5 min (warm) |
+| Android / `.github/workflows/android-test.yml` | `scripts/ci/android.sh` | i18n/token/motion/Compose-budget/nested-exception checker tests, translations/literals, token, motion and Compose budget ratchets, nested exception name rules, all-module lint and unit-test variants, debug APK, empty-module-list and parallel real-hub checks | persona-linux-heavy, twenty-three lanes | ~1.5–3.2 min across twenty-three balanced lanes with remote HTTP Gradle build cache, complementary `:feature:chat` Shots/Core unit-test shards, split `:feature:assistant` / `:feature:agents` test lanes, deterministic lint partial results, explicit lint worker heap sizing, commit-invariant non-APK cache keys, cached Terminal VT static archives, split/trimmed Go hub-edition caches with overlapped Gradle warm-up, lightweight `modules-2` (JARs + Maven metadata, with a Space Pro variant) & `generated-gradle-jars` cache, and tuned parallel test forks (#50768, #50900, #51244, #51345, #51464); each shard's job timeout is 90 minutes, while individual checks retain their own timeout and final verdict |
 | Apple / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios` and `scripts/ci/apple.sh macos` | PersonaKit/iOS/Watch/HTML and Mac build/unit tests, and in the iOS lane the isolation lint with its own tests (`scripts/test/isolation-lint.sh`; `docs/apple/performance.md`, "Isolation lint") and the no-CallKit check of the device and simulator apps (`scripts/release/check_no_callkit.py`; `docs/operations/release.md`, "No CallKit"); synthetic configuration, no distribution signing; real results remain visible | macos-26 runners, Xcode 26.0.1 (Swift 6.2) | queue and execution measured separately |
 | iOS 18.6 compatibility / `.github/workflows/apple-test.yml` | `scripts/ci/apple.sh ios18` | offline `PersonaTests` at the deployment floor, with iPhone 16 Pro and iPad layout coverage, separate HTML batches and a test-host restart check | macos-15 (arm64), Xcode 26.3 | one runner for up to 150 minutes per manual dispatch, about 8.86 GB to download a missing runtime |
-| Scripts/docs / `.github/workflows/scripts-tests.yml` | `scripts/ci/scripts.sh` | every Python script test, doc/code paths and index, layout/shell/Python compatibility, privacy-rule regression, catalog/translation/token checks, actionlint, issue-link logic, website worker | ubuntu-latest | 2–4 / 4–7 min |
-| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the HarmonyOS host and domain suites, including the generated ArkTS codec against the real runtime (`scripts/ci/harmony-host.sh`, Node.js from the workflow), release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | ubuntu-latest | measured on the first runs |
-| Runtimes / `.github/workflows/runtimes-test.yml` | `scripts/ci/runtimes.sh` | TypeScript SDK typecheck/test/portability, every runtime integration's npm tests | ubuntu-latest | 2–4 / 4–7 min |
+| Scripts/docs / `.github/workflows/scripts-tests.yml` | `scripts/ci/scripts.sh` | every Python script test in eight size-balanced disjoint shards, doc/code paths and index, layout/shell/Python compatibility, privacy-rule regression, catalog/translation/token checks, actionlint, issue-link logic, website worker | persona-linux-heavy, eight lanes | 2–3.5 min (warm) |
+| Rust core / `.github/workflows/core-test.yml` | `scripts/ci/core.sh` | rustfmt, clippy, the shared core's unit tests and the fixtures it implements (directly and through its runtime), generated codecs up to date, the HarmonyOS NAPI binding linted for `aarch64-unknown-linux-ohos` with its `ohos` feature (the Rust target only, no SDK and nothing linked) and its notices, the HarmonyOS host and domain suites, including the generated ArkTS codec against the real runtime (`scripts/ci/harmony-host.sh`, Node.js from the workflow), release library, an independently compiled C11 client and dynamic-export check on Linux (not Swift/Apple ABI); the Android lane also builds it for `:core:rustcore`'s binding tests | persona-linux-heavy | 2–3.5 min (warm) |
+| Runtimes / `.github/workflows/runtimes-test.yml` | `scripts/ci/runtimes.sh` | Six parallel matrix shards (`antigravity-1`, `antigravity-2`, `antigravity-3`, `opencode-1`, `opencode-2`, `sdk-and-integrations`): duration-weighted LPT-split Antigravity tests (with `queue-handoff.test.js` split across all three shards via `scripts/ci/node-test-shard-hook.mjs`), per-version pinned OpenCode native contracts (`1.19.6` and `2.5.1`), TypeScript SDK typecheck/test/portability, and the remaining runtime integrations with bounded concurrency (`CI_RUNTIMES_JOBS`, `CI_RUNTIMES_TEST_CONCURRENCY`); local unsharded `scripts/ci/runtimes.sh` runs everything | persona-linux-heavy + persona-linux-fast, six lanes | 1.5–2.5 min (warm) |
 | Container and Release / `.github/workflows/release.yml` | `scripts/ci/hub-image.sh` | amd64 build; isolated Compose Postgres, HTTP/TLS health, pairing, web, admin isolation, file ownership/0600; publication remains amd64+arm64, then a version-tag run creates the GitHub Release | ubuntu-latest | 8–15 / 15–30 min |
 
-Web's hosted workflow sets `PERSONA_WEB_TEST_SHARD` to `1/4`, `2/4`, `3/4`, and `4/4` on four independent runners (`max-parallel: 4`), with `fail-fast: false`.
-Vitest partitions both the ordinary and core-only test files natively, so their shard union is the complete suite and the
-partitions do not overlap. Shard 1 (`1/4`) runs the small Node regression wrapper, scoped ESLint, TypeScript typecheck, and the production/core-only builds alongside its Vitest slice; shards `2/4`–`4/4` skip duplicate lint, typecheck, and builds and run only their disjoint full and core-only Vitest partitions. Local `npm test`, `npm run test:core-only`, and `scripts/ci/web.sh` leave the variable unset and still run everything. An explicitly requested local shard uses the same contract (#14907, #50336).
+Web's hosted workflow runs a dedicated `Web typecheck and build` job (`PERSONA_WEB_MODE=build-only`, `PERSONA_TYPECHECK_JOBS=8`, `PERSONA_WEB_LINT_CONCURRENCY=6` on `persona-linux-heavy`, restoring/saving the `web-tsc-v1` `web/node_modules/.cache/tsc` incremental cache on `main` and overlapping scoped ESLint, `typecheck`, and `prebuild` followed by full + `build:core-only` Vite bundles) in parallel with twenty Vitest shards (`PERSONA_WEB_TEST_SHARD=1/20`..`20/20`, `max-parallel: 20`, `fail-fast: false`, `PERSONA_WEB_SKIP_BUILD_ON_SHARD=1`).
+Vitest partitions both the ordinary and core-only test files through the deterministic LPT `WeightedShardSequencer` (`web/test-scheduling.ts`), reversing bucket mapping in the core-only pass and biasing shard 1 for its Node regression scripts so their shard union is the complete suite, the partitions do not overlap, and no runner runs the heaviest suites twice. Shard 1 (`1/20`) runs the small Node regression wrapper plus its Vitest slices; all twenty shards execute their disjoint full and core-only Vitest partitions without contending against ESLint, `tsc`, or production builds. Local `npm test`, `npm run test:core-only`, and `scripts/ci/web.sh` leave the variables unset and still run everything. An explicitly requested local shard uses the same contract (#14907, #50336, #50611, #50716, #51593).
 
 `scripts/ci/server.sh compile` is the optional first-stage compile precheck: it runs only the same Go formatting, server vet,
 server build and Windows build/vet steps that `build` and `all` run, then exits before Postgres and the test shards. It is not
@@ -290,17 +304,13 @@ private Actions minutes; billing multipliers and plans may change. Measure actua
 With `full=false` and `lanes=auto`, Apple is selected by Apple/shared schema/spec/simulator/localization inputs,
 not by a plain docs/web/server edit. The default `full=true` always includes it. Go/npm/Gradle/SPM download/build caches are used;
 caches on dispatched branches are read-only except for the cache-writing paths explicitly restricted to `main`, and no credentials
-are stored. Server Go and Robolectric caches restore with `actions/cache/restore` and save only on a `workflow_dispatch` of `main`
-(`scripts/ci/test_shards.py`, `scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the
-repository's 10 GB cache.
+are stored. Server Go caches restore with `actions/cache/restore` and save on `main` pushes and `workflow_dispatch` runs (`scripts/ci/test_shards.py`), while Robolectric caches save on `workflow_dispatch` of `main` (`scripts/ci/test_android_shards.py`), so branch runs cannot push main's entries out of the repository cache.
 
-**Server Go cache.** Two of the checks jobs save one, on `main`: `build`, which every test shard, the other checks and the Go
-guard job of `pr-fast-guards.yml` restore, and `core-other`, whose release programs share little with the rest. They save
+**Server Go cache.** Module sources (`~/go/pkg/mod`, key prefix `server-go-mod-v2-`) are cached separately by Go version and `go.sum` hashes, restored by every Server CI shard and `pr-fast-guards.yml`, and saved once per `go.sum` change on `main` by `build-compile`. Build caches (`~/.cache/go-build`, key prefix `server-go-build-v2-`) have five writers on `main` (`push` and `workflow_dispatch`): `build-compile` (key `build`, build-only so it stays ~786 MB zstd instead of ~2.22 GB with vet's test-variant `.a` files), which `build-vet-1..6`, `build-modules-1..10`, `build-modules-test-1..10`, every test shard, the other Linux checks and the Go guard job of `pr-fast-guards.yml` restore; `build-smoke` (key `build-core`, Linux `persona_core_only` cache), which `build-smoke`, `build-core-sample` and `build-schedule-sample` restore (falling back to `build` before the first `main` save); `build-windows` (key `build-windows`, Windows build-only cache), which `build-windows-vet-1..6` restore; `build-tags` (key `build-tags`), which holds the release-tagged Linux and macOS cross-build cache; and `core-other` (key `core-other`), whose `CGO_ENABLED=0` release programs share little with the rest. They save
 whatever their checks said, a timeout included: Go names each entry after its inputs, so what a failed run compiled is
 as good as any. Until 2026-12-28 they saved after a pass only. From nothing, `build`'s vet outlasts its 600 s, so no cache was
-ever saved and every run started from nothing again. Before it saves, a job drops the entries it did not use
-(`scripts/ci/trim-go-cache.sh`), or its cache would grow by about 0.5 GB with every run; one that compiled nothing keeps them all.
-`build` checks formatting after it compiles, so that an unformatted file does not leave it with nothing to save.
+ever saved and every run started from nothing again. Right after restoring `~/.cache/go-build` and before `Server checks`, each writer rewinds restored entry mtimes past Go's 1-hour `mtimeInterval` (`scripts/ci/trim-go-cache.sh --prepare`); before saving, `scripts/ci/trim-go-cache.sh` drops every entry the run neither hit nor wrote, preventing high-frequency `main` pushes from snowballing the cache. A run that compiled nothing keeps every restored entry.
+`build-compile` checks formatting after it compiles, so that an unformatted file does not leave it with nothing to save.
 
  The initial SPM/runtime download makes a cold Apple run materially slower.
 Cache and parallelization work remains tracked in #1214; cache-based test substitution is not allowed.
@@ -369,30 +379,19 @@ runtime or the 900-second deadlines. The iPad observer starts with deterministic
 then replaces them atomically as bounded collection completes. Its separate process group gets a short bounded stop drain;
 if collection still cannot finish, the group is reaped without leaking its detached collectors. Probe and result-inspection
 deadline regressions require status and evidence to exist and every recorded watcher PID to be gone.
-The ordinary `AboutVersionRegularVisualTests` invocation has its own observation-only `live-regular-visual/` directory
-and `regular-visual-context.json`, recorded immediately before its unchanged `xcodebuild`. Its scoped stream therefore
-does not inherit the preceding readiness invocation's horizon. A 15-second sampler records only PID, parent PID, state
-and process name for the owned Persona host and a debugserver validated under it or its owned launchd_sim. A debugger
-first seen before the host remains associated with this invocation through its process start time while continuously
-present, including when its launcher exits. Once a successful snapshot observes it absent, or its identity is rejected,
-current owned ancestry is required before accepting it again. This applies even when its new parent is 1 or its
-one-second `lstart` timestamp is unchanged; an equal timestamp alone cannot transfer ownership. The timestamp is
-internal only and never exported. Matching `ps -M` output is bounded and runs only after an immediate PID, start-time
-and ancestry check.
-Each sample retains its own private identity snapshot while revalidation refreshes the shared current map. A process exit
-or a missing/changed identity at either check writes explicit unavailable evidence rather than aborting later sampling or
-final collection. A further check after temporary capture replaces a mismatching successful result with an explicit
-identity-mismatch status and unavailable evidence. Portable `ps` cannot atomically validate a PID and read its threads, so
-a replacement between those kernel operations remains an inherent race; the checks narrow it rather than claim atomic
-capture. Command arguments and private identity values are not exported.
-One read-only `launchctl print system` after 60 seconds projects only the synthetic bundle
-ID and its allowlisted `state`, `pid`, `runs` and `last exit code` fields; raw arguments, programs, paths, environment
-and arbitrary values are never exported. The visual command tees its actual stdout/stderr to `ios-about-regular.log`
-without losing its exit status. Once that invocation has started, failure diagnostics require the log, publish an
-unavailable status and fail closed if it cannot be included rather than treating the allowlist entry as evidence.
-launch verdict; an absent process or event, a shutdown and a terminal `-308` do not establish a root cause. The whole
-observer remains inside the visual test's existing 600-second step and does not boot, shut down or otherwise manage a
-simulator. The ordinary build remains 1800 seconds and each readiness probe remains 900 seconds.
+Each host sample (`host-first.json`, `host-detected.json`, `host-after-30s.json`, `host-final.json`) also records a
+`simulator` object from `launchctl print system` on the owned simulator. It keeps only the CI app's PID and last exit token.
+`service_state` is `absent` only after a completed query. A failed, timed-out or unrecognized query is `unknown` with
+its exit code and a fixed failure reason. While no host process is visible, `host-polls.json` keeps poll counts and the
+last 16 host and service observations; the service is queried every 30 seconds.
+`apple_simulator_logs.py` runs `log show` inside the owned simulator for Persona and bundle-associated SpringBoard events
+in the probe's readiness interval. Records are clipped on read for any offset style, and Apple's leading
+`Filtering the log data using` notice is skipped. `simulator-log-live.json` is written 30 seconds before polling ends.
+`simulator-log-postmortem.json` is written by the failure collector. Each keeps per-process counts, levels, categories
+and 12 bounded recent and notable messages. Otherwise it records the query status (`not-run`, `exit-error`, `timeout`
+and so on) and `complete: false`. `readiness-context/` in the failure artifact keeps each started probe's validated
+context, or a fixed unavailable reason, independently of every log query.
+The ordinary build remains 1800 seconds and each readiness probe remains 900 seconds.
 A maintainer-approved `gh run rerun --failed` runs the original commit; it cannot acquire diagnostic code added by a later commit.
 
 Deliberate boundaries: web `compatibility.live.test.ts` needs an isolated live hub/token and explicitly skips its one probe without them.
@@ -527,7 +526,7 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
 | Core extension names | how often non-test Go code under `server/internal` names an official extension id as an exact string literal, per id over all of Core; ids are the `extensions/<id>/` directories (minus the ordinary-word exclusions listed in the script), and only `server/internal` is in scope (`extensions/`, `server/cmd`, `sdk/go` are not), with `modules/all`, `testdata`, `_test.go` and generated files excluded; a Go lexer skips comments and runes | none: the merge base and the change are counted with the same ids and each id's total may only fall (#45033) | `scripts/ci/extension_name_ratchet.py` (PR gate `pr-fast-guards.yml` archguard-checks, guards, check-fast) | remove the mention; an ordinary-word exclusion must be added in a **separate PR that merges first**, because CI runs the merge-base copy of the checker and an edit in the blocked PR does not take effect for that PR |
-| Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
+| Web font sizes | hard-coded px font sizes per `web/src` file; also sizes under 11 px and `rem` font sizes, and no undefined `text-*` class (#51485) | `scripts/ci/web_font_baseline.json`, `scripts/ci/web_font_strict_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
 | Core UI placements | Legacy sidebar, Overview and manifest defaults | `scripts/ci/ui_placement_baseline.json` | `scripts/ci/ui_placement_ratchet.py` (guards, merge) | `--update` |
 | Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
 | Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
@@ -1626,10 +1625,16 @@ it isn't in `PersonaTests`; the Apple CI script runs its SwiftPM tests separatel
 - Package code must build with Foundation only: no SwiftUI / UIKit imports, App `Theme` or `AppModel`. Design-system source checks (`TokenRatchetTests`, etc.) don't scan it.
 - The package declares macOS 15, so its test bundle also loads on a macOS 15 host without a target override. To check that deployment target from a newer Apple-silicon Mac, use a separate build folder: `swift test --scratch-path /tmp/personakit-macos15 -Xswiftc -target -Xswiftc arm64-apple-macosx15.0` (use `x86_64-apple-macosx15.0` on Intel). `scripts/test/test_apple_ci.py` guards the macOS floors of all tracked local Swift packages.
 
-**PersonaSettings** (`apple/Packages/PersonaSettings`, #49264): the iOS and visionOS hosts pass the page's time zone and day
-into the Foundation-only field conversions. Run `swift test --package-path apple/Packages/PersonaSettings -Xswiftc
--warnings-as-errors` on macOS or Linux for date, time, range and choice tests. The lean build includes this package;
-Watch, widgets and share extensions do not use it. `ExtensionFormV18Tests` checks the host's model bindings on iOS.
+**PersonaSettings** (`apple/Packages/PersonaSettings`, #49264, #50042): the iOS and visionOS hosts pass the page's time zone
+and day into the Foundation-only field conversions. Chart geometry uses the `PersonaExtensionWire` product from `PersonaWire`.
+Run `swift test --package-path apple/Packages/PersonaSettings -Xswiftc -warnings-as-errors` on macOS or Linux for field values,
+chart scales, stacks, gaps and category coordinates. The lean build includes this package; Watch, widgets and share extensions
+do not use it. `ExtensionFormV18Tests` and `DataChartSelectionTests` exercise bindings and selection in the iOS host.
+
+**PersonaChat** (`apple/Packages/PersonaChat`, #49348): the iOS and visionOS composer hosts pass values to the banner
+coordinator. The package has no dependencies. Run `swift test --package-path apple/Packages/PersonaChat -Xswiftc
+-warnings-as-errors` on Linux or Mac for the priority and critical prompt tests. They no longer run in `PersonaTests`.
+The lean build still compiles the package; Watch, widgets and share extensions do not link it.
 
 **PersonaWire** (`apple/Packages/PersonaWire`, #7895): the Foundation-only wire layer every app target links, the watch,
 widgets and extensions included. Its tests run with `xcrun swift test --package-path apple/Packages/PersonaWire -Xswiftc

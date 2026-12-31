@@ -28,6 +28,7 @@ import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sess
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
 import { dueMarks, heldRows, liveMarks, markEnded, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
+import { botNews, toldCard } from "./bot-shut";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
 import { RestartReadRetry } from "./restart-read-retry";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isManagerOfflineError, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
@@ -617,6 +618,7 @@ const ROW_HINT_LIMIT = 100;
 runtimeSessions.subscribe(() => {
   const { rows, counts } = runtimeSessions.getSnapshot();
   const rowsChanged = rows !== state.sessionSummaries;
+  if (rowsChanged) botNews({ chats: rows });
   if (rowsChanged && !runtimeSessions.isSummary()) {
     const next = new Map(rows.map((row) => [runtimeIdentity(row), row]));
     applyCompleteSessions(rows.filter((row) => listedFull.get(runtimeIdentity(row)) !== row));
@@ -663,6 +665,7 @@ onRuntimeAgentChanges((upsert) => {
   keepTaskRows(upsert);
 });
 onRuntimeChanges((upsert, remove) => {
+  botNews({ chats: upsert, change: true });
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
   const summary = runtimeSessions.isSummary();
@@ -1013,12 +1016,10 @@ function listedRows(): Map<string, Session> {
 /** The row that says whether a card's session is hidden (#8584). On a paging hub a chat detail kept from an opened chat
  *  is not refreshed by summary deltas: the list's row decides, else the card's exact lookup, and only then any row. */
 export function cardSessionRow(mid: string, sid: string): Session | undefined {
-  if (state.features.includes(SESSIONS_LIST_FEATURE)) {
-    const id = cardIdentity(mid, sid);
-    const row = listedRows().get(id) ?? cardRows.get(id)?.row;
-    if (row) return row;
-  }
-  return getSession(mid, sid);
+  const id = cardIdentity(mid, sid), row = (state.features.includes(SESSIONS_LIST_FEATURE) && (listedRows().get(id) ?? cardRows.get(id)?.row)) || getSession(mid, sid);
+  // The rule that keeps a bot to Orca has its chat leave every list, and the last row of it, read as the rule is set, say
+  // hidden by a directory (#51164). That is no rule that hides, so it is not this card's row: the hub counts the card on.
+  return row?.hidden_by_directory && !row.session_hidden && state.interactions.some((ix) => ix.bot?.blocked && cardIdentity(ix.machine_id, ix.session_id) === id) ? undefined : row;
 }
 
 /** List changes say which off-page rows changed: a changed row is that session's newest word, a removed one (hidden,
@@ -1094,14 +1095,23 @@ function lookUpCardSessions(force = false) {
   cardRetryTimer = nextRetry === Infinity ? undefined : setTimeout(() => { cardRetryTimer = undefined; lookUpCardSessions(true); }, nextRetry - now);
 }
 
-async function lookUpCardSession(id: string, mid: string, sid: string) {
+/** The row of a waiting card's chat, read now: what this page has of it, or has asked for, is from before (lib/bot-blocked.ts).
+ *  Undefined when the hub has none, when the read failed, and when a list said something newer meanwhile. */
+export function readCardRow(mid: string, sid: string): Promise<Session | undefined> {
+  const id = cardIdentity(mid, sid);
+  cardRowVersions.set(id, (cardRowVersions.get(id) ?? 0) + 1);
+  return lookUpCardSession(id, mid, sid);
+}
+
+async function lookUpCardSession(id: string, mid: string, sid: string): Promise<Session | undefined> {
   const generation = cardGeneration;
   const version = cardRowVersions.get(id) ?? 0;
   const current = () => generation === cardGeneration && version === (cardRowVersions.get(id) ?? 0);
   cardInFlight.add(id);
   const params = new URLSearchParams({ summary: "1", limit: "1", machine_id: mid, session_id: sid });
   try {
-    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`);
+    // never the answer of an older lookup that is still out: that one is from before
+    const page = await api<{ sessions?: Session[] }>(`/sessions?${params}`, { dedupe: false });
     if (!current()) return;
     const found = page?.sessions?.[0];
     const row = found && runtimeIdentity(found) === id ? found : undefined;
@@ -1110,6 +1120,7 @@ async function lookUpCardSession(id: string, mid: string, sid: string) {
     if (row) {
       rememberSessionRow(row);
     }
+    return row;
   } catch {
     if (!current()) return;
     const tries = (cardRetries.get(id)?.tries ?? 0) + 1;
@@ -1374,7 +1385,7 @@ export interface ItemsEvent {
 
 type SessionListener = {
   items?: (e: ItemsEvent) => void;
-  delta?: (text: string) => void;
+  delta?: (text: string, itemId?: string) => void;
   /** The hub's `revs` event: the transcript grew to this rev; the list's row keeps the rev it had (lib/stale-page.ts). */
   rev?: (rev: number) => void;
   reconnected?: () => void;
@@ -1397,6 +1408,9 @@ export function listenSession(mid: string, sid: string, l: SessionListener) {
   };
 }
 
+/** The chats something on this page listens to, each as `<computer>/<session>`. */
+export const listenedChats = () => [...sessionListeners.keys()];
+
 /** Tests only: how many sessions have a listener set. */
 export function sessionListenerKeysForTests() {
   return sessionListeners.size;
@@ -1410,6 +1424,7 @@ const hubListeners = new Map<string, Set<HubListener>>();
 const privateStreamListeners = new Set<(raw: string) => void>();
 const uiPlacementListeners = new Set<HubListener>();
 const socketListeners = new Set<(connected: boolean, code: number | undefined, heardAt: number) => void>();
+const socketOpenListeners = new Set<() => void>();
 export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
@@ -1424,6 +1439,11 @@ export function onUIPlacementMessage(listener: HubListener) {
 export function onAppSocket(listener: (connected: boolean, code: number | undefined, heardAt: number) => void) {
   socketListeners.add(listener);
   return () => { socketListeners.delete(listener); };
+}
+/** Socket-open transition before authenticated hello; onAppSocket(true) still means hello. */
+export function onAppSocketOpen(listener: () => void) {
+  socketOpenListeners.add(listener);
+  return () => { socketOpenListeners.delete(listener); };
 }
 let receiptOwner: string | undefined;
 function socketChanged(connected: boolean, code?: number) {
@@ -1456,6 +1476,10 @@ let retry = 0;
 let retryTimer: number | undefined;
 let lastMessage = 0;
 let lastPing = 0;
+let connectStartedAt = 0;
+let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+const HANDSHAKE_LIMIT = 70_000;
+const WAKE_LIMIT = 40_000;
 let stopped = true;
 // A reconnect after a drop is invisible for a while (lib/reconnect.ts): the drop that began while online, the
 // attempts since, the ones in the quick phase after a restart, and the timer that shows the drop once the grace ends.
@@ -1514,6 +1538,7 @@ export function evaluateHubCompat(
 
 onClientCompatRefusal((refusal) => {
   stopped = true;
+  clearTimeout(handshakeTimer);
   clearTimeout(retryTimer);
   cancelLinkProbe();
   if (ws && authenticatedSocket === ws && ws.readyState === WebSocket.OPEN) ws.close();
@@ -1557,9 +1582,11 @@ const FEATURES_CHANGED = "features_changed";
 export function connect() {
   if (state.compatIssue) return;
   setCompatibilityFeatures([]);
+  clearTimeout(handshakeTimer);
   const cold = stopped && !state.loaded;
   stopped = false;
   clearTimeout(retryTimer);
+  stopSocketCheck();
   ws?.close();
   socketChanged(false);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1571,16 +1598,28 @@ export function connect() {
   const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, FEATURES_CHANGED, ...CLIENT_FEATURES.slice(4, 7)]);
   const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
+  connectStartedAt = Date.now();
+  // A handshake must time out even if the heartbeat only runs after open.
+  handshakeTimer = setTimeout(function checkHandshake() {
+    if (ws !== sock || stopped || !isSocketConnecting(sock)) return;
+    const delay = Math.max(connectStartedAt + HANDSHAKE_LIMIT + 1, refusedUntil) - Date.now();
+    if (delay > 0) handshakeTimer = setTimeout(checkHandshake, delay);
+    else connect();
+  }, HANDSHAKE_LIMIT + 1);
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
   // flipping at every backoff tick (the app's ConnectionTitle); shownConn decides it when the attempt fails
   let opened = false; // the handshake went through: a close before the hello is no refusal
   sock.onopen = () => {
+    if (ws !== sock) return;
+    clearTimeout(handshakeTimer);
     opened = true;
+    socketOpenListeners.forEach((listener) => listener());
     socketOpenedAt = Date.now(); // a direction tree read since then serves this hello (lib/direction-tree.ts)
     sendHello(sock);
     lastMessage = Date.now();
     lastPing = Date.now();
+    if (ws === sock) startSocketCheck();
   };
   sock.onmessage = (ev) => {
     if (ws !== sock) return;
@@ -1647,10 +1686,12 @@ export function connect() {
   };
   sock.onclose = (ev) => {
     flushDerived();
+    if (ws === sock) clearTimeout(handshakeTimer);
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
     if (ws !== sock) return;
     const wasLive = authenticatedSocket === sock;
     ws = null;
+    stopSocketCheck();
     setCompatibilityFeatures([]);
     socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
@@ -1808,11 +1849,14 @@ export function disconnect() {
   refusedUntil = 0;
   // a reconnect scheduled after a drop would otherwise fire connect(), which clears stopped (signed out: an empty token)
   clearTimeout(retryTimer);
+  stopSocketCheck();
   back();
   ws?.close();
   ws = null;
   if (state.link.lastError) set({ link: { ...state.link, lastError: undefined } });
   socketChanged(false);
+  lastMessage = 0;
+  clearTimeout(handshakeTimer);
 }
 
 // A socket that went quiet (sleep, network change) is reconnected. The hub's own pings are WebSocket control frames
@@ -1821,12 +1865,30 @@ export function disconnect() {
 // as before: the quiet limit alone, so a hub with nothing to say is reconnected now and then. Checked every 5 s, so a
 // ping goes out every 25 to 30 s while timers run normally; background tabs can delay it further.
 const APP_PING_EVERY = 25_000;
+const SOCKET_CHECK_EVERY = 5_000;
 let pingSeq = 0;
+let socketCheckTimer: ReturnType<typeof setInterval> | undefined;
+
+function startSocketCheck() {
+  if (socketCheckTimer !== undefined) return;
+  socketCheckTimer = setInterval(() => checkSocket(), SOCKET_CHECK_EVERY);
+}
+
+function stopSocketCheck() {
+  if (socketCheckTimer === undefined) return;
+  clearInterval(socketCheckTimer);
+  socketCheckTimer = undefined;
+}
 
 /** One look at the socket (every 5 s): reconnect a quiet one, or ask a hub with app_ping whether it is there. */
 export function checkSocket() {
   const now = Date.now();
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!ws || stopped || now < refusedUntil) return;
+  if (isSocketConnecting(ws)) {
+    if (now - connectStartedAt > HANDSHAKE_LIMIT) connect();
+    return;
+  }
+  if (ws.readyState !== WebSocket.OPEN) return;
   if (now - lastMessage > 70_000) {
     connect();
     return;
@@ -1836,7 +1898,6 @@ export function checkSocket() {
     send({ type: "ping", id: `web-${++pingSeq}` });
   }
 }
-setInterval(() => checkSocket(), 5_000);
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -1844,20 +1905,47 @@ if (typeof document !== "undefined") {
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.
     if (!stopped) void refreshTodos({ coalesce: true });
-    if (!pageInFront()) return;
-    if (pushedHidden) todosPushed();
-    if (!stopped && (!ws || Date.now() - lastMessage > 40_000)) connect();
+    handleVisibilityChange();
   });
 }
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    set({ link: { ...state.link, networkUp: true } });
-    if (!stopped) {
-      cancelLinkProbe();
-      connect();
-    }
-  });
-  window.addEventListener("offline", () => set({ link: { ...state.link, networkUp: false } }));
+  window.addEventListener("online", handleNetworkOnline);
+  window.addEventListener("offline", handleNetworkOffline);
+}
+
+function isSocketConnecting(sock: WebSocket): boolean {
+  return sock.readyState === 0;
+}
+
+function reconnectOnWake(networkRestored: boolean) {
+  const now = Date.now();
+  if (stopped || now < refusedUntil) return;
+  if (ws && isSocketConnecting(ws)) {
+    if (now - connectStartedAt <= WAKE_LIMIT) return;
+  } else if (ws?.readyState === WebSocket.OPEN) {
+    if (!networkRestored && now - lastMessage <= WAKE_LIMIT) return;
+  } else if (state.link.nextTry > now && (!networkRestored || refusals > 0)) {
+    // Only a real network recovery can shorten ordinary backoff.
+    return;
+  }
+  if (networkRestored) cancelLinkProbe();
+  connect();
+}
+
+export function handleVisibilityChange() {
+  if (!pageInFront()) return;
+  if (pushedHidden) todosPushed();
+  reconnectOnWake(false);
+}
+
+export function handleNetworkOnline() {
+  const wasOffline = !state.link.networkUp;
+  set({ link: { ...state.link, networkUp: true } });
+  reconnectOnWake(wasOffline);
+}
+
+export function handleNetworkOffline() {
+  set({ link: { ...state.link, networkUp: false } });
 }
 
 /** The tree read again: its leaders become the assistant's (a new one not listed yet: the assistant is read again). */
@@ -2120,6 +2208,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       }
       break;
     case "sessions": {
+      botNews({ chats: (msg.sessions as Session[]) ?? [] });
       void refreshAgentsDisplay(true);
       const mid = msg.machine_id as string;
       sessionsChanged(mid);
@@ -2132,12 +2221,14 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       const mid = msg.machine_id as string;
       sessionsChanged(mid);
       const upsert = (msg.upsert as Session[]) ?? [];
+      botNews({ chats: upsert });
       const list = applySessionDelta(state.sessions[mid] ?? [], upsert, (msg.remove as string[]) ?? []);
       set({ sessions: { ...state.sessions, [mid]: list }, ...syncAssistant(mid, upsert) });
       break;
     }
     case "session": {
       const s = msg.session as Session;
+      botNews({ chats: [s] });
       sessionsChanged(s.machine_id);
       markCompleteSessionRow(s); // the full `session` event carries all task arrays
       upsertSession(s, { undelivered: true }); // the hub's whole row
@@ -2148,6 +2239,7 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       const prev = interactionByID(ix.id);
       if (prev && laterTime(prev.created_at, ix.created_at)) break;
       if (!occurrenceCovered(endedHere, ix) && !occurrenceCovered(resolvedSeen, ix)) {
+        botNews({ cards: [ix] });
         changeInteraction(ix.id, ix);
         refreshCountsForCard(prev, ix);
       }
@@ -2182,6 +2274,9 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       sessionListeners.get(key(e.machine_id, e.session_id))?.forEach((l) => l.items?.(e));
       break;
     }
+    case "error": // a subscription that was refused; one that was open only goes quiet, which says nothing
+      if (msg.code === "bot_blocked" && msg.session_id) botNews({ refused: sessionPath(msg.machine_id as string, msg.session_id as string) });
+      break;
     case "revs": {
       // Transcripts that grew while their rows' other fields stayed: only an open chat uses it, to notice a lost push.
       const mid = msg.machine_id as string;
@@ -2205,10 +2300,12 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "todos":
       todosPushed();
       break;
-    case "delta":
+    case "delta": {
       if (conversationDeleted(msg.machine_id as string, msg.session_id as string)) break;
-      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string));
+      const itemId = typeof msg.item_id === "string" && msg.item_id ? msg.item_id : undefined;
+      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string, itemId));
       break;
+    }
   }
   if (typeof msg.type !== "string") return;
   // another manager's schedule than the assistant page shows (lib/manager-choice.ts) is not this page's; what names a
@@ -2655,7 +2752,7 @@ function syncQueuedFields(dst: Session, src: Session) {
 // asked for before a change must not undo it when it lands. refresh() waits for /sessions too (seconds on a busy hub),
 // so without this a card answered meanwhile came back, clickable, and answering it again said "no longer pending".
 let ixRev = 0;
-const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
+export const ixChanges = new Map<string, { rev: number; ix: Interaction | null }>();
 const IX_CHANGES_KEPT = 500;
 
 function refreshCountsForCard(prev: Interaction | undefined, next: Interaction | undefined) {
@@ -2672,11 +2769,12 @@ export function setPushGrading(pushGrading: boolean) {
   if (state.pushGrading !== pushGrading) set({ pushGrading });
 }
 
-function interactionByID(id: string) {
+export function interactionByID(id: string) {
   return state.interactions.find((ix) => ix.id === id);
 }
 
-function changeInteraction(id: string, ix: Interaction | null) {
+export function changeInteraction(id: string, ix: Interaction | null) {
+  if (ix) ix = toldCard(ix);
   rememberLatest(ixChanges, id, { rev: ++ixRev, ix }, IX_CHANGES_KEPT);
   // the hub sends every pending card again now and then: one that says what the page has already changes nothing
   const old = ix && interactionByID(id);
@@ -2700,7 +2798,7 @@ export function markCardAnswerQueued(ix: Interaction) {
 export function mergeInteractions(snapshot: Interaction[], before: number): Interaction[] {
   const out = new Map(snapshot.filter((i) => !occurrenceCovered(endedHere, i) && !occurrenceCovered(resolvedSeen, i)).map((i) => {
     const current = interactionByID(i.id);
-    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : i];
+    return [i.id, current && laterTime(current.created_at, i.created_at) ? current : toldCard(i)];
   }));
   for (const [id, c] of ixChanges) {
     if (c.rev <= before) continue;
@@ -3336,8 +3434,10 @@ function afterStartupRead(startup: Promise<unknown>, read: () => Promise<unknown
 export function refresh() {
   return refreshState();
 }
+/** The same without the list of chats, which would open a chat again that the hub refuses (lib/bot-blocked.ts). */
+export const refreshCards = () => refreshState(undefined, undefined, !state.loaded);
 
-async function refreshState(readAssistant: () => Promise<unknown> = refreshAssistant, readTodos: () => Promise<void> = refreshTodos) {
+async function refreshState(readAssistant: () => Promise<unknown> = refreshAssistant, readTodos: () => Promise<void> = refreshTodos, list = true) {
   void refreshAgentsDisplay();
   const gen = ++refreshes.asked;
   const machinesAt = machinesRev;
@@ -3352,7 +3452,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   // By to-do (the default, #2812) can use the to-dos as soon as they answer.
   const todosDone = readTodos();
   const [sessions, interactions, machines, mutes, pins] = await Promise.allSettled([
-    state.features.includes(SESSIONS_LIST_FEATURE)
+    !list ? null : state.features.includes(SESSIONS_LIST_FEATURE)
       ? runtimeSessions.load().then(() => null)
       : state.loaded ? Promise.resolve(null) : api<{ sessions: Session[] }>("/sessions", { dedupe: false }),
     api<{ interactions: Interaction[] }>("/interactions", { dedupe: false }),
@@ -3366,6 +3466,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
   const patch: Partial<State> = { loaded: true };
   if (sessions.status === "fulfilled" && sessions.value) {
     const by: Record<string, Session[]> = {};
+    botNews({ chats: sessions.value.sessions ?? [] });
     for (const s of sessions.value.sessions ?? []) (by[s.machine_id] ??= []).push(s);
     if (deltaOn()) {
       // What the socket pushed is newer than this answer (the request went out before): keep it, take only the Codex
@@ -3378,6 +3479,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
     patch.sessions = by;
   }
   if (interactions.status === "fulfilled" && Array.isArray(interactions.value?.interactions)) {
+    botNews({ cards: interactions.value.interactions, since: before });
     patch.interactions = mergeInteractions(interactions.value.interactions, before);
     reconcileMeta[0]++;
   }

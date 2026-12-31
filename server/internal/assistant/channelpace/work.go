@@ -19,6 +19,7 @@ type WorkReceipts map[string]workReceipt
 
 type workReceipt struct {
 	Channel string `json:"channel"`
+	Plugin  string `json:"plugin,omitempty"`
 	Session string `json:"session"`
 	Receipt string `json:"receipt"`
 }
@@ -27,6 +28,12 @@ func (w WorkReceipts) Without(id string) WorkReceipts {
 	next := maps.Clone(w)
 	maps.DeleteFunc(next, func(_ string, r workReceipt) bool { return r.Channel == id })
 	return next
+}
+
+// The manager reports the channel as disabled when either its program or its
+// connector is off. Older views without a plugin ID still carry that state.
+func canDeliver(v channel.View, id string) bool {
+	return v.ID == id && v.State != channel.StateDisabled && (v.Plugin == "" || v.Installed && v.Enabled)
 }
 
 type WorkPort interface {
@@ -41,13 +48,16 @@ type WorkPort interface {
 
 // SendPieces covers both the automatic turn answer and an explicitly anchored reply. Only
 // channels returning a receipt opt into settlement. Neither the task list nor the session ID leaves the manager.
-func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall, id string, reply channel.SendParams, session string, card proto.ToneCardRef, collect func(channel.View, string) (string, []channel.Blob), current func() bool, into func(map[string]any) bool) error {
+func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall, id string, reply channel.SendParams, session string, card proto.ToneCardRef, collect func(channel.View, string) (string, []channel.Blob, []channel.Blob), current func() bool, into func(map[string]any) bool) error {
 	v, ok, err := p.PluginView(ctx, id)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return fmt.Errorf("%w %s", pushrefuse.ErrNoChannel, id)
+	}
+	if !canDeliver(v, id) {
+		return errPluginAway
 	}
 	pending := session != "" && reply.ReplyTo != "" && reply.Kind == channel.OutAnswer && p.WorkPending(ctx, session)
 	var generation uint64
@@ -57,9 +67,16 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 		p.Unlock()
 	}
 	var receipt string
-	err = channelroute.SendPieces(v, reply, card, func(text string) (string, []channel.Blob) { return collect(v, text) }, func(params map[string]any) error {
+	var collectMedia func(string) (string, []channel.Blob, []channel.Blob)
+	if collect != nil {
+		collectMedia = func(text string) (string, []channel.Blob, []channel.Blob) { return collect(v, text) }
+	}
+	err = channelroute.SendPieces(v, reply, card, collectMedia, func(params map[string]any) error {
 		if current != nil && !current() {
 			return ErrAdmissionChanged
+		}
+		if pending {
+			params["work_pending"] = true
 		}
 		if into != nil && into(params) {
 			return nil
@@ -67,7 +84,6 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 		if !pending {
 			return call(ctx, assistantwire.ChannelsSend, params, nil)
 		}
-		params["work_pending"] = true
 		var out channel.SendResult
 		if err := call(ctx, assistantwire.ChannelsSend, params, &out); err != nil {
 			return err
@@ -85,7 +101,7 @@ func SendPieces(ctx context.Context, p WorkPort, call channelroute.ChannelsCall,
 			if *book == nil {
 				*book = make(WorkReceipts)
 			}
-			(*book)[channelroute.AnchorID(v.ID, reply.ReplyTo)] = workReceipt{Channel: v.ID, Session: session, Receipt: receipt}
+			(*book)[channelroute.AnchorID(v.ID, reply.ReplyTo)] = workReceipt{Channel: v.ID, Plugin: v.Plugin, Session: session, Receipt: receipt}
 			if saveErr := p.SaveStateLocked(ctx); err == nil {
 				err = saveErr
 			}
@@ -113,13 +129,18 @@ func SettleWork(ctx context.Context, p WorkPort, call channelroute.ChannelsCall)
 		if p.WorkPending(ctx, r.Session) {
 			continue
 		}
+		// A replacement program cannot interpret its predecessor's receipts.
+		v, ok, err := p.PluginView(ctx, r.Channel)
+		if err != nil || !ok || !canDeliver(v, r.Channel) || r.Plugin != "" && v.Plugin != r.Plugin {
+			continue
+		}
 		p.Lock()
 		valid := (*p.WorkBookLocked())[key] == r
 		p.Unlock()
 		if !valid {
 			continue
 		}
-		err := call(ctx, assistantwire.ChannelsEdit, map[string]string{"channel": r.Channel, "work_receipt": r.Receipt}, nil)
+		err = call(ctx, assistantwire.ChannelsEdit, map[string]string{"channel": r.Channel, "work_receipt": r.Receipt}, nil)
 		if err != nil {
 			continue
 		}

@@ -17,6 +17,7 @@ import androidx.core.content.ContextCompat
 import dagger.hilt.android.qualifiers.ApplicationContext
 import persona.core.designsystem.PendingStatus
 import persona.core.designsystem.Status
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
 import persona.core.contracts.NotifyEvent
 import persona.core.contracts.SessionKey
@@ -27,6 +28,8 @@ import persona.core.contracts.api.ExtensionNotificationClaim
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 import persona.core.contracts.api.SessionsRepository
+import persona.core.contracts.inOrcaOnly
+import persona.core.contracts.isInOrcaOnly
 import persona.core.navigation.AppTab
 import persona.core.navigation.NotificationRoute
 import persona.core.navigation.TerminalRoute
@@ -200,7 +203,7 @@ class Notifier @Inject constructor(
         postInteraction(ix, note = null, hushed = hushed, deliveryPreferences = null)
     }
 
-    /** Catch-up supplies its own hub group's preferences; null keeps live delivery's current-preference check. */
+    /** [deliveryPreferences] are those of the request's own hub group; null takes them as they are at hand ([settingsOf]). */
     fun postInteraction(ix: Interaction, hushed: Boolean, deliveryPreferences: DeviceNotificationPreferences?) {
         postInteraction(ix, note = null, hushed = hushed, deliveryPreferences = deliveryPreferences)
     }
@@ -211,21 +214,20 @@ class Notifier @Inject constructor(
         note: String?,
         hushed: Boolean = false,
         deliveryPreferences: DeviceNotificationPreferences? = null,
+        postedAt: Long? = null,
     ): Boolean {
-        val settings = deliveryPreferences ?: preferences.preferences.value
+        val settings = deliveryPreferences ?: settingsOf(ix)
         if (settings?.input != true) return false
         if (NotificationPolicy.expired(ix)) { retract(ix.id, ix.createdAt); return false }
-        val assistant = isAssistant(ix.sessionKey)
-        val title = if (assistant == true && ix.kind == "question") context.getString(R.string.notify_title_assistant_asks)
-            else ix.sessionTitle?.takeIf { it.isNotBlank() } ?: context.getString(R.string.notify_title_needs_you)
         val (line, detail) = requestCopy(context, ix).let { (line, detail) ->
             if (note == null) line to detail else note to "$note\n$detail"
         }
-        val builder = base(CH_INPUT, settings.lockDetails).forSession(ix.sessionKey).setContentTitle(title).setContentText(line)
+        val builder = base(CH_INPUT, settings.lockDetails).forSession(ix.sessionKey).setContentTitle(requestTitle(ix)).setContentText(line)
             .addExtras(android.os.Bundle().apply {
                 putBoolean(EXTRA_REQUEST, true)
                 putString(ActionReceiver.EXTRA_CREATED_AT, ix.createdAt)
-                if (note != null) putBoolean(EXTRA_OCCURRENCE_GUARD, true)
+                putBoolean(EXTRA_IN_ORCA, ix.isInOrcaOnly)
+                if (note != null) { putBoolean(EXTRA_OCCURRENCE_GUARD, true); putString(EXTRA_NOTE, note) }
             })
             .setStyle(NotificationCompat.BigTextStyle().bigText(detail.take(2000)))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -237,9 +239,56 @@ class Notifier @Inject constructor(
         ix.expiresAt?.let { deadline ->
             builder.setTimeoutAfter((Instant.parse(deadline).toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(1))
         }
+        postedAt?.let(builder::setWhen)
         NotificationPolicy.actions(ix).forEach { action -> builder.addAction(action(ix, action)) }
         post(interactionTag(ix.id), EVENT_ID, builder.build(), retryOnFailure = deliveryPreferences != null)
         return true
+    }
+
+    private fun requestTitle(ix: Interaction): String =
+        if (ix.kind == "question" && isAssistant(ix.sessionKey) == true) context.getString(R.string.notify_title_assistant_asks)
+        else (ix.sessionTitle ?: ix.bot?.name)?.takeIf { it.isNotBlank() } ?: context.getString(R.string.notify_title_needs_you)
+
+    /**
+     * The settings [ix] is drawn by are its own hub group's, never the selected one's in their place: with another group's alone
+     * at hand it is shown, and nothing of it on the lock screen. Null before any are known.
+     */
+    private fun settingsOf(ix: Interaction): DeviceNotificationPreferences? =
+        preferences.knownPreferences(GroupKeys.namespaceOf(ix.machineId)) ?: preferences.preferences.value?.let { DeviceNotificationPreferences() }
+
+    /**
+     * What the hub calls a bot's waiting request can change, or be taken back, while its notification is on the shade, and so
+     * can whether it is answered here at all: that one is drawn again as [requests] have it now, silently and as old as it was. One no longer there is not brought back.
+     * It is on the shade already, so of its hub group's settings only the lock screen's matters. Where they are not [known] the old title still
+     * goes at once, with nothing on the lock screen, and the details come back there when that group, asked now, allows them.
+     */
+    suspend fun retitle(requests: List<Interaction>, known: (String?) -> DeviceNotificationPreferences? = preferences::knownPreferences) {
+        val hidden = requests.filter { ix ->
+            val settings = known(GroupKeys.namespaceOf(ix.machineId))
+            redraw(ix, lockDetails = settings?.lockDetails == true, retitled = true) && settings == null
+        }
+        for ((group, renamed) in hidden.groupBy { GroupKeys.namespaceOf(it.machineId) }) {
+            val settings = try { withTimeoutOrNull(NOTIFICATION_TIMEOUT_MS) { preferences.refreshPreferencesForGroup(group) } }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { null }
+            if (settings?.lockDetails == true) renamed.forEach { redraw(it, lockDetails = true, retitled = false) }
+        }
+    }
+
+    /**
+     * Draws the notification [ix] has on the shade once more; false when it has none. [retitled]: only one with another title, or
+     * from before its bot was handled in Orca only or no longer is; else only one that says this still.
+     */
+    @Synchronized
+    private fun redraw(ix: Interaction, lockDetails: Boolean, retitled: Boolean): Boolean {
+        val notice = runCatching { context.getSystemService(NotificationManager::class.java).activeNotifications }.getOrNull().orEmpty()
+            .firstOrNull { it.id == EVENT_ID && it.tag == interactionTag(ix.id) && it.notification.extras.getBoolean(EXTRA_REQUEST) }?.notification
+        if (notice == null || ix.bot == null || notice.extras.getString(ActionReceiver.EXTRA_CREATED_AT) != ix.createdAt ||
+            (notice.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString() != requestTitle(ix) ||
+                notice.extras.getBoolean(EXTRA_IN_ORCA) != ix.isInOrcaOnly) != retitled) return false
+        return try {
+            postInteraction(ix, notice.extras.getString(EXTRA_NOTE).takeUnless { ix.isInOrcaOnly }, hushed = true, deliveryPreferences = DeviceNotificationPreferences(lockDetails = lockDetails), postedAt = notice.`when`)
+        } catch (_: RuntimeException) { false } // The system took no notification just now: this one waits for the next change.
     }
 
     private fun action(ix: Interaction, action: NotificationAction): NotificationCompat.Action {
@@ -449,6 +498,12 @@ class Notifier @Inject constructor(
             context.getString(R.string.notify_result_open_chat), assistant, createdAt = createdAt)
     }
 
+    /** A tap on a request whose bot is handled in Orca only: it comes back as it is now, without buttons and without a sound. */
+    internal fun inOrca(id: String, ix: Interaction?, session: SessionKey?, assistant: Boolean?, createdAt: String? = null) {
+        if (ix == null || !postInteraction(ix.inOrcaOnly(), note = null, hushed = true))
+            actionResult(id, session, NotificationActionResult.InOrca, assistant, createdAt)
+    }
+
     internal fun actionResult(id: String, session: SessionKey?, result: NotificationActionResult, assistant: Boolean?, createdAt: String? = null) {
         val (title, detail) = actionResultCopy(result) ?: return
         resultNotice(id, session, context.getString(title), context.getString(detail), assistant,
@@ -493,6 +548,46 @@ class Notifier @Inject constructor(
 
     fun dismissStopped() = manager.cancel("stopped", EVENT_ID)
 
+    /**
+     * Posts a notification decrypted from an out-of-band sealed push (FCM or UnifiedPush) using the same
+     * channels and tags as live WebSocket delivery so both paths collapse onto one shade entry.
+     */
+    fun postSealedPush(
+        tag: String,
+        channel: String,
+        title: String,
+        subtitle: String?,
+        body: String,
+        session: SessionKey?,
+        interactionId: String?,
+        createdAt: String?,
+        silent: Boolean,
+        link: String? = null,
+    ) {
+        val builder = base(channel).forSession(session)
+            .setContentTitle(title.ifBlank { context.getString(R.string.notify_public_title) })
+            .setContentText(body.ifBlank { subtitle.orEmpty() })
+            .setSubText(subtitle?.takeIf { it.isNotBlank() })
+            .setSilent(silent)
+            .setOnlyAlertOnce(true)
+            .setAutoCancel(true)
+        if (body.isNotBlank()) {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(body.take(2000)))
+        }
+        if (interactionId != null) {
+            builder.setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .addExtras(android.os.Bundle().apply {
+                    putBoolean(EXTRA_REQUEST, true)
+                    if (!createdAt.isNullOrBlank()) putString(ActionReceiver.EXTRA_CREATED_AT, createdAt)
+                })
+        }
+        val intent = link?.takeIf { it.isNotBlank() }?.let(::openAppLink)
+            ?: open(session, request = interactionId)
+        builder.setContentIntent(intent)
+        post(tag, EVENT_ID, builder.build())
+    }
+
     private fun base(channel: String, lockDetails: Boolean = showLockDetails) = NotificationCompat.Builder(context, channel)
         .setSmallIcon(persona.core.designsystem.R.drawable.ic_stat)
         .setVisibility(if (lockDetails) NotificationCompat.VISIBILITY_PUBLIC else NotificationCompat.VISIBILITY_PRIVATE)
@@ -536,5 +631,8 @@ class Notifier @Inject constructor(
         private fun interactionTag(id: String) = "$INTERACTION_PREFIX$id"
         private const val EXTRA_REQUEST = "persona.request"
         private const val EXTRA_OCCURRENCE_GUARD = "persona.occurrence_guard"
+        private const val EXTRA_NOTE = "persona.note"
+        /** On a request's notification: it was drawn as one that is handled in Orca only. */
+        private const val EXTRA_IN_ORCA = "persona.in_orca"
     }
 }

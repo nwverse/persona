@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testhome"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // hubEnd wires n.peer to a fake hub that records transcript and live-text events.
@@ -147,19 +146,21 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 	// Register directory removal before cleanup so it runs after the conversations stop.
 	_ = t.TempDir()
 	home := shortTempDir(t)
-	n := (&Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"), paths: map[string]string{}, files: map[string]*transcript.File{},
-		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), watches: map[string]*watch{}, state: &stateFile{Sessions: map[string]sessionState{}},
+	n := &Node{home: home, allowTempCodexHomes: true, dir: filepath.Join(home, ".persona"),
+		panes: panes.SeededForTest(nil, map[string]host.Agent{}, nil), state: newRecords(),
 		// The scripted shell is ready as soon as the fake creates it. Tests of shell readiness opt back into
 		// observation with watchShell (shellsettle_test.go).
 		shellSettled: true, readyPoll: 20 * time.Millisecond,
 		// Work a turn leaves behind can log after its test ended (checkTurnUsage, once home is gone).
-		logger: log.New(io.Discard, "", 0)}).bindUpdateService()
-	// A send looks at the box once after typing and confirms nothing: most fakes never write what was typed into the
-	// transcript, and would wait out the window (#6428). sendconfirm_test.go sets one.
+		logger: log.New(io.Discard, "", 0)}
+	n.SetUpdater(nil)
+	// Most fakes never write prompts to the transcript (#6428) or need real-terminal settle delays; sendconfirm_test.go sets Window.
 	n.claudeTiming = claude.DefaultPaneTiming()
 	n.claudeTiming.Window = 0
+	n.claudeTiming.Grace = 50 * time.Millisecond
+	n.claudeTiming.StaleSettle, n.claudeTiming.StalePoll = time.Second, 20*time.Millisecond
 	n.initFileEngines()
-	t.Cleanup(n.listPush.drain)
+	t.Cleanup(n.listPush.Drain)
 	t.Cleanup(n.resumeWait.Wait)
 	t.Cleanup(n.cursor.hooksWait.Wait)
 	t.Cleanup(n.starts.close)
@@ -169,14 +170,6 @@ func testNodeBeforePrepareHome(t testing.TB) (*Node, string) {
 		n.stopHostedAssistants()
 	})
 	return n, home
-}
-
-// Close admission under the scheduler lock before waiting, including for late runtime callbacks.
-func (b *listPush) drain() {
-	b.mu.Lock()
-	b.stopped = true
-	b.mu.Unlock()
-	b.wg.Wait()
 }
 
 // Stop active, spare and retired conversations through their runners. A fake PID may belong to the test itself.
@@ -227,12 +220,23 @@ func waitFor(t *testing.T, what string, ok func() bool) {
 // waitWithin is waitFor with its own limit, for waits on real programs (the live tests) that take longer.
 func waitWithin(t *testing.T, d time.Duration, what string, ok func() bool) {
 	t.Helper()
+	waitFrom(t, d, 20*time.Millisecond, what, ok)
+}
+
+// waitClosely starts at 1 ms for property tests polling the final condition itself.
+func waitClosely(t *testing.T, d time.Duration, what string, ok func() bool) {
+	t.Helper()
+	waitFrom(t, d, time.Millisecond, what, ok)
+}
+func waitFrom(t *testing.T, d, pause time.Duration, what string, ok func() bool) {
+	t.Helper()
 	deadline := time.Now().Add(d)
 	for !ok() {
 		if time.Now().After(deadline) {
 			t.Fatalf("timed out waiting for %s", what)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(pause)
+		pause = min(2*pause, 20*time.Millisecond)
 	}
 }
 
@@ -367,10 +371,40 @@ func TestParsedTranscriptsAreEvicted(t *testing.T) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if len(n.files) != maxFiles {
-		t.Fatalf("%d parsed transcripts kept, want %d", len(n.files), maxFiles)
+	if n.localTranscripts.Files().Count() != maxFiles {
+		t.Fatalf("%d parsed transcripts kept, want %d", n.localTranscripts.Files().Count(), maxFiles)
 	}
-	if n.files[id(0)] == nil || n.files[id(1)] == nil || n.files[id(total-1)] == nil || n.files[id(2)] != nil {
+	if n.localTranscripts.Files().Get(id(0)) == nil || n.localTranscripts.Files().Get(id(1)) == nil || n.localTranscripts.Files().Get(id(total-1)) == nil || n.localTranscripts.Files().Get(id(2)) != nil {
 		t.Fatal("want the watched one, the live one and the newest kept, the oldest offline one dropped")
+	}
+}
+
+// swap replaces a package var for the test and restores it on cleanup; many staying node tests share it.
+func swap[T any](t *testing.T, v *T, to T) {
+	t.Helper()
+	old := *v
+	*v = to
+	t.Cleanup(func() { *v = old })
+}
+
+// mustErr fails the test with err when it is non-nil, keeping setup blocks to one call.
+func mustErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	deadline := time.After(3 * time.Second)
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("never: %s", what)
+		}
 	}
 }

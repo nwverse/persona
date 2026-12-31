@@ -37,6 +37,15 @@ func TestReworkedSinceAccepted(t *testing.T) {
 	}
 }
 
+func TestSupervisionCloneCopiesAutoReviewOtherRepos(t *testing.T) {
+	orig := &Supervision{AutoReview: &AutoReview{ID: "rv_1", State: "clean", OtherRepos: []string{"service-a", "service-b"}}}
+	cloned := orig.Clone()
+	cloned.AutoReview.OtherRepos[0] = "mutated"
+	if orig.AutoReview.OtherRepos[0] != "service-a" {
+		t.Fatalf("Supervision.Clone shared OtherRepos backing array: %v", orig.AutoReview.OtherRepos)
+	}
+}
+
 func TestOwnerWaitCloneCopiesCardlessStampAndNotifiedAt(t *testing.T) {
 	notified, told := time.Now().UTC(), time.Now().Add(time.Minute).UTC()
 	wantNotified, wantTold := notified, told
@@ -113,4 +122,94 @@ func TestAutoReviewSourceSessionSurvivesTheLedgerRow(t *testing.T) {
 	v := &Supervision{Supervisor: "conv1", AutoReview: &AutoReview{ID: "run1", State: AutoRunning, WorkerSessionID: "s1"}}
 	back := SupervisionFromRow(v.Row("task"))
 	failIf(t, back.AutoReview == nil || back.AutoReview.WorkerSessionID != "s1", "auto review back from its row = %+v", back.AutoReview)
+}
+
+func TestWorkStateOfReturnedAndReopenedNeedsUser(t *testing.T) {
+	now := time.Date(2026, 12, 31, 12, 0, 0, 0, time.UTC)
+	earlier := now.Add(-10 * time.Minute)
+	later := now.Add(time.Minute)
+	for _, tc := range []struct {
+		name string
+		todo Todo
+		want string
+	}{
+		{
+			name: "live owner decision stays needs_user",
+			todo: Todo{Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser}}}},
+			want: ReviewNeedsUser,
+		},
+		{
+			name: "recheck returned decision hands back to supervisor as pending_review",
+			todo: Todo{Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser, RecheckAt: now}}}},
+			want: ReviewPending,
+		},
+		{
+			name: "restate returned decision without owner response hands back as pending_review",
+			todo: Todo{Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser, RestateAt: now}}}},
+			want: ReviewPending,
+		},
+		{
+			name: "restate with fixed owner response keeps needs_user",
+			todo: Todo{Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser, RestateAt: now, OwnerResponse: "explain_first"}}}},
+			want: ReviewNeedsUser,
+		},
+		{
+			name: "pre-reopen needs_user clears after reopen",
+			todo: Todo{ReopenedAt: &now, Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser}}}},
+			want: "",
+		},
+		{
+			name: "pre-reopen returned needs_user clears after reopen instead of pending_review",
+			todo: Todo{ReopenedAt: &now, Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: earlier, Verdict: ReviewNeedsUser, RecheckAt: earlier}}}},
+			want: "",
+		},
+		{
+			name: "post-reopen needs_user stays needs_user",
+			todo: Todo{ReopenedAt: &now, Supervision: &Supervision{State: ReviewNeedsUser, Reviews: []TaskReview{{At: later, Verdict: ReviewNeedsUser}}}},
+			want: ReviewNeedsUser,
+		},
+		{
+			name: "non-needs_user states follow StateOf",
+			todo: Todo{Supervision: &Supervision{State: ReviewUserCheck}},
+			want: ReviewUserCheck,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.todo.Supervision.WorkStateOf(tc.todo); got != tc.want {
+				t.Fatalf("WorkStateOf = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHasWorkWithoutPhaseExcludesOwnerWaits(t *testing.T) {
+	noStart := func(string) bool { return false }
+	sup := &Supervision{Supervisor: "parent"}
+	for _, tc := range []struct {
+		name string
+		todo Todo
+		want bool
+	}{
+		{
+			name: "external structured wait counts as work without phase",
+			todo: Todo{ID: "t1", Supervision: sup, WaitingKind: db.WaitingKindExternal, WaitingOn: "CI run"},
+			want: true,
+		},
+		{
+			name: "owner decision structured wait does not count as supervision work",
+			todo: Todo{ID: "t2", Supervision: sup, WaitingKind: db.WaitingKindOwnerDecision, WaitingOn: "Approve rollout"},
+			want: false,
+		},
+		{
+			name: "owner action structured wait does not count as supervision work",
+			todo: Todo{ID: "t3", Supervision: sup, WaitingKind: db.WaitingKindOwnerAction, WaitingOn: "Confirm key"},
+			want: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.todo.HasWorkWithoutPhase(noStart); got != tc.want {
+				t.Fatalf("HasWorkWithoutPhase = %t, want %t", got, tc.want)
+			}
+		})
+	}
 }

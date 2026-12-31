@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -47,7 +48,7 @@ func (n *Node) stoppedRefusal(id string) error {
 }
 
 // freshFork says session id is a branch nothing has started yet (fork.go): its first message starts it. The mark is
-// kept in the session's state too (sessionState.FreshFork), which outlives a node restart (#23004).
+// kept in the session's state too (record.View.FreshFork), which outlives a node restart (#23004).
 func (n *Node) freshFork(id string) bool {
 	n.mu.Lock()
 	fresh := n.freshForks[id]
@@ -55,8 +56,8 @@ func (n *Node) freshFork(id string) bool {
 	if fresh || n.state == nil {
 		return fresh
 	}
-	st, ok := n.state.get(id)
-	return ok && st.FreshFork
+	st, ok := n.state.Get(id)
+	return ok && st.FreshFork()
 }
 
 // forkStarted: session id's branch has run, and is an agent like any other from now on.
@@ -65,7 +66,7 @@ func (n *Node) forkStarted(id string) {
 	delete(n.freshForks, id)
 	n.mu.Unlock()
 	if n.state != nil {
-		n.state.startFreshFork(id)
+		n.state.StartFreshFork(id)
 	}
 }
 
@@ -173,7 +174,7 @@ func keptShellIn(launch host.Launcher, dir, cwd string) bool {
 		return false
 	}
 	if _, cds := launch.(*orcaHost); cds {
-		return isInsideOrEqual(orcaLaunchPath(cwd), orcaLaunchPath(dir))
+		return orcahost.IsInsideOrEqual(orcahost.LaunchPath(cwd), orcahost.LaunchPath(dir))
 	}
 	return filepath.Clean(dir) == filepath.Clean(cwd)
 }
@@ -239,8 +240,8 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 				release := n.execution().Recovery().Take(t.SessionID)
 				defer release()
 			}
-			st, _ := n.state.get(t.SessionID)
-			if h, ok := c.h.(*orcaHost); ok && st.OrcaTerminal != nil {
+			st, _ := n.state.Get(t.SessionID)
+			if h, ok := c.h.(*orcaHost); ok && st.OrcaTerminal() != nil {
 				var closedOrVerified bool
 				var err error
 				if preview {
@@ -295,7 +296,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					kept = append(kept, t)
 					return
 				}
-				defer n.state.stopped(t.SessionID, proto.StopUser)
+				defer n.state.Stopped(t.SessionID, proto.StopUser)
 				if err := org.Close(ctx, ref, c.p.WorkspaceID, c.p.TabID); err != nil {
 					t.Why = err.Error()
 					kept = append(kept, t)

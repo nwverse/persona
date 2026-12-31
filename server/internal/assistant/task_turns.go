@@ -174,9 +174,8 @@ func turnSignalKind(g superviseSignal) bool {
 	return !g.supervisorFollowUp() && !g.externalPRReview() && (g.Kind == supervisequeue.SigReview || g.Kind == sigIdle || g.Kind == supervisequeue.SigUnjudged || g.Kind == sigInterrupted)
 }
 
-// turnsOutdated is Ledger.RememberTold for what is dropped because it does not hold just now. Nobody got a turn's stop that goes
-// this way, so it is kept as taken back; one that a supervisor's directive or a handled sibling covers was dealt with
-// and is told (Ledger.SignalNotice), and so is every other kind, which a verdict or a rewind may stand behind.
+// turnsOutdated settles receipts for dropped signals without recording TurnHandled: undealt turn stops are taken back,
+// while signals already covered by a directive or handled sibling (Ledger.SignalNotice) and other kinds are marked told.
 func (s *Service) turnsOutdated(ctx context.Context, moot []superviseSignal) {
 	var told, back []superviseSignal
 	for _, g := range moot {
@@ -189,7 +188,7 @@ func (s *Service) turnsOutdated(ctx context.Context, moot []superviseSignal) {
 		}
 		told = append(told, g)
 	}
-	s.tasks.turns.RememberTold(ctx, turnReceipts(told), turnReceipts(back))
+	s.tasks.turns.SettleReceipts(ctx, turnReceipts(told), turnReceipts(back))
 }
 
 // turnAgain: task t's stretch of work since since ended with turn e, which was taken up before. It gets no second
@@ -972,25 +971,25 @@ func (s *Service) recoverTurn(ctx context.Context, t Todo, last proto.Session, a
 	if settling {
 		return false // its end is being handled right now (settleTurn): looked at again
 	}
-	// Turns that ended before the ledger, the link or the round (roundOpens: a reopening, a review such as a park, an
-	// owner wait), or that closed a judged round already, are recorded as seen and skipped.
+	// Ends before the ledger or the round (roundOpens: reopening, park review, owner wait), or a closed earlier round,
+	// are seen and skipped; a relink keeps the persisted start, so a new native end it did not know still counts.
 	var linkedAt time.Time
 	for _, a := range current.Agents {
 		if a.MachineID == last.MachineID && a.SessionID == last.SessionID && a.LinkedAt.After(linkedAt) {
 			linkedAt = a.LinkedAt
 		}
 	}
-	if roundbind.TurnPredatesRound(end.At, append(todobook.RoundOpens(current), &since, &linkedAt)...) {
+	if roundbind.TurnPredatesRound(end.At, append(todobook.RoundOpens(current), &since)...) {
 		return s.tasks.turns.SeeTurn(ctx, t.ID, last, end, nil)
 	}
 	closedEarlier, rs := closedTurnBasis(ctx, s, current, last, end)
-	if closedEarlier {
+	if closedEarlier || ((linkedAt.IsZero() || current.AgentAborted(last.MachineID, last.SessionID) ||
+		interrupted || !rs.Counts() || roundbind.RoundEnd(items) != end.Key) &&
+		roundbind.TurnPredatesRound(end.At, &linkedAt)) {
 		return s.tasks.turns.SeeTurn(ctx, t.ID, last, end, nil)
 	}
-	// An interrupted native end whose key is the one the round's start read (RoundStart.Earlier) belongs to the round
-	// already closed, even when the resumed/newer-open semantics of ClosedEarlier do not short-circuit it. Skip this
-	// stale candidate without writing Before or claiming the current round's receipt; the sweep keeps the round open
-	// and goes on with the other candidates.
+	// An interrupted end whose key is the round start read (RoundStart.Earlier) belongs to the already closed round even
+	// when ClosedEarlier does not short-circuit it: skip without Before or a receipt; the sweep keeps the round open.
 	if interrupted && turns.SkipRecoveredEnd(interrupted, rs) {
 		return true
 	}

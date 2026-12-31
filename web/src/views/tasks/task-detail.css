@@ -301,7 +301,7 @@
 .task-detail-repo-paste-input {
   min-width: 0;
   flex: 1 1 0%;
-  height: 30px;
+  min-height: 30px;
   padding: 0 9px;
   border-radius: var(--radius-control);
   border: 1px solid var(--line);
@@ -969,7 +969,7 @@
 }
 
 .task-detail-tabs > [data-tabs] [role="tablist"] { gap: 26px; }
-.task-detail-tabs > [data-tabs] [role="tab"] { height: 44px; font-size: var(--text-card-title); }
+.task-detail-tabs > [data-tabs] [role="tab"] { min-height: 44px; font-size: var(--text-card-title); }
 .task-detail-tabs > [data-tabs] [aria-selected="true"] { font-weight: 600; }
 .task-detail-tabs > [role="tabpanel"]:not([hidden]),
 .task-detail-columns,

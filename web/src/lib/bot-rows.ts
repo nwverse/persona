@@ -3,6 +3,7 @@
 // lib/agent-bot.ts has what that needs. lib/bot-chats.ts lists and starts the chats.
 import { t } from "../i18n";
 import type { AgentBot, AgentSession, BotWaiting } from "./agents";
+import { bots, useShut } from "./bot-shut";
 import { engineName } from "./engine-names";
 import type { Route } from "./router";
 import { phaseName, stateName } from "./state-labels";
@@ -19,18 +20,18 @@ export function botStateName(state: BotState): string {
 
 /** The line under a bot's name: the question it asks, else that it needs you, works, is paused or cannot be reached; at
  *  rest its newest words, and before it has said anything what it is for. A state this page does not know reads as at
- *  rest. */
-export function botLine(s: Pick<AgentSession, "bot" | "previewText">): { state: BotState; text: string } {
+ *  rest. `kept` (useBotKept): never its words. */
+export function botLine(s: Pick<AgentSession, "bot" | "previewText">, kept = Boolean(s.bot?.blocked)): { state: BotState; text: string } {
   const bot = s.bot;
   switch (bot?.status) {
     case "needs_you":
-      return { state: bot.status, text: bot.ask?.trim() || botStateName(bot.status) };
+      return { state: bot.status, text: (!kept && bot.ask?.trim()) || botStateName(bot.status) };
     case "working":
     case "paused":
     case "unavailable":
       return { state: bot.status, text: botStateName(bot.status) };
     default:
-      return { state: "idle", text: s.previewText?.trim() || bot?.purpose?.trim() || "" };
+      return { state: "idle", text: kept ? t("bot-chats.open_in_app", { app: botApp() }) : s.previewText?.trim() || bot?.purpose?.trim() || "" };
   }
 }
 
@@ -40,6 +41,13 @@ export const botChatRoute = (machineId: string, sessionId: string): Extract<Rout
 
 /** The app the bots live in, which keeps what this page cannot do for them. */
 export const botApp = () => engineName("orca");
+
+/** What every way into a blocked bot says (lib/bot-blocked.ts). */
+export const handledInApp = () => t("bot-chats.blocked_title", { app: botApp() });
+
+/** Whether a row's bot is known as kept to Orca. A list can still have a copy of the row from before that, or of another row of the
+ *  same bot: only the bot's id on its computer joins them, and what is told of one row or one chat alone does not count here. */
+export const useBotKept = (bot?: Pick<AgentBot, "machineId" | "botId" | "blocked">) => useShut(() => Boolean(bot && (bot.blocked || bots.has(`${bot.machineId}/${bot.botId}`))));
 
 /** Which of the bot's chats asked, and what to know before opening it, in words. */
 export function askedIn(bot: Pick<AgentBot, "sessionId">, w: BotWaiting): string {
@@ -74,6 +82,7 @@ export function botRowOf<R extends BotRowFacts>(rows: readonly R[], s: Pick<Sess
   const here = rows.filter((r) => r.bot?.machineId === s.machine_id);
   const own = here.find((r) => r.bot?.botId === bot.id) ?? here.find((r) => !r.bot?.botId && r.bot?.sessionId === s.session_id);
   if (own) return own;
-  const named = here.filter((r) => !r.bot?.botId && nameKey(r.title) === nameKey(bot.name ?? ""));
+  // a blocked bot with no id is known by nothing: a name joins nobody to it
+  const named = here.filter((r) => !r.bot?.botId && !r.bot?.blocked && nameKey(r.title) === nameKey(bot.name ?? ""));
   return named.length === 1 ? named[0] : undefined;
 }

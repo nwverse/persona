@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
-	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -542,7 +541,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.agentDecisionRepliesTold(ctx, holds)
 		s.handoffResultsTold(ctx, holds)
 		s.topicFollowupsTold(ctx, holds)
-		s.tasks.turns.RememberTold(ctx, turnReceipts(holds), turns.Batch{}) // said the same within the window: told
+		s.tasks.turns.RememberTold(ctx, turnReceipts(holds)) // said the same within the window: told
 		s.finishFailedStartBatches(ctx, to, nil, holds, now)
 		b.mu.Lock()
 		if b.last.Equal(now) {
@@ -603,7 +602,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.agentDecisionRepliesTold(ctx, kept)
 		s.handoffResultsTold(ctx, kept)
 		s.topicFollowupsTold(ctx, holds)
-		s.tasks.turns.RememberTold(ctx, turnReceipts(holds), turns.Batch{}) // and how a turn ended: kept went, the rest of them was said the same within the window
+		s.tasks.turns.RememberTold(ctx, turnReceipts(holds)) // and how a turn ended: kept went, the rest of them was said the same within the window
 		s.finishFailedStartBatches(ctx, to, kept, settled, now)
 		s.noteDigestRoutineTodos(to, delivered, now, digestPolicy)
 	}()
@@ -638,15 +637,15 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	}
 	if len(queued) > 0 && !managed && !result && msg.DecisionImageRefs == "" &&
 		!taskapp.RelayImageRefsPresent(queued, func(g superviseSignal) string { return g.DecisionImageAskKey }) &&
-		!slices.ContainsFunc(queued, func(g superviseSignal) bool {
-			return hasTodoDelivery(g) || g.TaskResultID != ""
-		}) && !slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
+		!slices.ContainsFunc(queued, func(g superviseSignal) bool { return hasTodoDelivery(g) || g.TaskResultID != "" }) &&
+		!slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		// The last message may still wait in the queue: this one takes its place with both.
-		all := mergeSignals(queued, kept)
+		recheckCtx := supervisequeue.WithQueuedNoticeBatch(ctx, turnSaidBatch(queued))
+		all := mergeSignals(supervisequeue.MarkQueued(queued, func(g *superviseSignal) { g.queuedCopy = true }), kept)
 		var allEntries []prompts.SuperviseEntry
 		replace := true
 		for i, g := range all {
-			if e, ok, retry := s.digestEntryRecheck(ctx, g, web, false); ok {
+			if e, ok, retry := s.digestEntryRecheck(recheckCtx, g, web, false); ok {
 				if g.Kind == sigAsk {
 					all[i].Cards = e.Asks
 				}
@@ -790,7 +789,7 @@ func digestRelayMsg(kept []superviseSignal, now time.Time) relayMsg {
 
 // Decide whether the destination requires queueing, including when its session is unavailable.
 func (s *Service) directRelayBlocked(ctx context.Context, machine string, c proto.Session, listed bool, to string, msg relayMsg) bool {
-	return !listed || c.Starting || s.conversationExecutionView(machine, to, c, false).SuppressDirectOrYield(msg.Interject || c.Status == proto.StatusWorking, func() bool { return s.convswitch().YieldsToPendingBatch(to) }) || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
+	return !listed || c.Starting || s.logicalHistory().ConversationExecutionView(machine, to, c, false).SuppressDirectOrYield(msg.Interject || c.Status == proto.StatusWorking, func() bool { return s.convswitch().YieldsToPendingBatch(to) }) || supervisequeue.HoldForSession(&c, msg.Tool == superviseTool, msg.Continuation) ||
 		s.relayReplacing(to) || s.relayHasUnresolvedSupervision(to) || !msg.fromPerson() && s.refusalClosesRow(machine, c) || s.logicalHistory().DirectionClearInProgress(ctx, machine, to) ||
 		!msg.Interject && (c.Status == proto.StatusWorking || s.relayWaits(to, msg))
 }
@@ -1198,7 +1197,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false, false
 	}
 	var replyAsk acceptance.Ask
-	var draft *stages.TodoPRStatus
 	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -1243,18 +1241,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if !s.stuckSignalHolds(ctx, g) {
 			return prompts.SuperviseEntry{}, false, false // moving again, taken up, or another stretch by now
 		}
-	case sigDraftPR:
-		if t.PRURL != g.PRURL && !slices.Contains(t.PRs, g.PRURL) {
-			return prompts.SuperviseEntry{}, false, false
-		}
-		draft = todobook.PrFacts(t, g.PRURL)
-		if draft == nil || draft.State != "open" || !draft.Draft || !draft.Own || draft.HeadOID == "" ||
-			g.Key != draft.URL+"@"+draft.HeadOID || draft.CheckedAt.IsZero() || !s.stagePRDelivers(ctx, t.ID, draft.URL) {
-			return prompts.SuperviseEntry{}, false, false
-		}
-		if age := time.Since(draft.CheckedAt); age < 0 || age > triagePRStatusFreshFor {
-			return prompts.SuperviseEntry{}, false, false
-		}
+	case sigDraftPR: // retired (#draft-pr-noise): old queued signals are moot and acknowledged
+		return prompts.SuperviseEntry{}, false, false
 	case sigDecisionReply:
 		a, ok := s.accept.Ask(t.ID)
 		if !ok || a.AgentReply == nil || !triedQueued && !g.queuedCopy && !a.AgentReply.ToldAt.IsZero() || a.ReplyKey() != g.Key || a.Stale(taskFacts(t)) {
@@ -1568,10 +1556,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			e.Detail = note
 		}
 	}
-	if draft != nil {
-		e.Detail = prompts.RenderDraftPR(prompts.DraftPR{Language: answerLanguage(string(s.botLang(ctx))),
-			URL: draft.URL, Head: draft.HeadOID})
-	}
 	if estimateBrief != nil {
 		e.Detail = prompts.RenderEstimateDue(prompts.EstimateDue{Language: answerLanguage(string(s.botLang(ctx))),
 			Expected: estimateBrief.ExpectNow, Elapsed: g.Minutes})
@@ -1752,11 +1736,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	e.Detail = agentdelivery.BoundDiagnosticExcerpt(e.Detail, "", "supervision detail", detailBudget)
 	if advice != "" {
 		e.Detail = agentdelivery.AppendCheckpointHandoffAdvice(e.Detail, &s.compactionCycles, last.MachineID, last.SessionID)
-	}
-	e.Said = agentdelivery.BoundDiagnosticExcerpt(e.Said, "", "agent report", agentdelivery.DefaultDiagnosticExcerptBytes)
-	e.DeliveryEvidence = agentdelivery.BoundDiagnosticExcerpt(e.DeliveryEvidence, "", "delivery evidence", 4000)
-	if e.Review != nil && e.Review.Findings != "" {
-		e.Review.Findings = agentdelivery.BoundDiagnosticExcerpt(e.Review.Findings, "", "review findings", 4000)
 	}
 	return e, true, false
 }

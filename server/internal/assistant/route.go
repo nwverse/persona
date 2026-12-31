@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -268,7 +270,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 		s.ensureTodosLoaded, s.isLeader,
 		func() []tododir.ClaimCandidate {
 			all := s.treeTodos()
-			owners := s.directionOwners(all)
+			owners := s.directionOwners(all, true)
 			out := make([]tododir.ClaimCandidate, 0, len(all))
 			for _, item := range all {
 				t := item.Todo
@@ -283,17 +285,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			}
 			return out
 		},
-		func(id string) []string {
-			var ids []string
-			s.todos.mu.RLock()
-			for _, t := range s.todos.todos {
-				if t != nil && !isAskTodo(t.ID) && !t.ClosedForGood() && supervisorOf(*t) == "" && t.DirectionID == id {
-					ids = append(ids, t.ID)
-				}
-			}
-			s.todos.mu.RUnlock()
-			return ids
-		},
+		s.todos.unsupervisedIn,
 		func(tid, dir string) bool {
 			cur, ok := s.todoNow(tid)
 			return ok && !cur.ClosedForGood() && supervisorOf(cur) == "" && cur.DirectionID == dir
@@ -531,10 +523,10 @@ func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID st
 	if s.settings(ctx).MainHandoffSkipsBackground {
 		params["skip_background"] = true // a node from before it ignores the flag and hands over every round
 	}
-	var raw mainHandoff
+	var raw json.RawMessage
 	err := s.call(read, machine, DeviceAssistantHandoff, params, &raw)
-	raw = boundLogicalHandoff(raw, true)
-	return raw.Summary, convpins.HandoffTurns(len(raw.Recent), func(i int) (string, string) { return raw.Recent[i].Role, raw.Recent[i].Text }), err
+	summary, turns, _ := logicalhistory.BoundHandoffContext(raw, true)
+	return summary, turns, err
 }
 
 func (h directionHandoffHost) ValidateTarget(ctx context.Context, oldID, targetID string) (string, string, string, error) {
@@ -615,15 +607,11 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 		s.ensureTodosLoaded,
 		func() []convpins.HandoffTransferTask {
 			var out []convpins.HandoffTransferTask
-			s.todos.mu.RLock()
-			for _, t := range s.todos.todos {
-				sup := supervisorOf(*t)
-				if !isAskTodo(t.ID) && !t.ClosedForGood() && !t.Cancelled() &&
-					(sup == oldID || (t.Origin == oldID && sup == "") || ((t.DirectionID == oldID || t.ConversationID == oldID) && (sup == "" || s.agentSupervised(*t)))) {
-					out = append(out, toTask(copyTodoLocked(t)))
+			for _, t := range s.todos.handoffTasks(oldID) {
+				if sup := supervisorOf(t); sup == oldID || sup == "" || s.agentSupervised(t) {
+					out = append(out, toTask(t))
 				}
 			}
-			s.todos.mu.RUnlock()
 			return out
 		},
 		s.supervise.routingMu.Lock, s.supervise.routingMu.Unlock,
@@ -668,11 +656,7 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 				return err
 			}
 			if setOrigin {
-				s.todos.mu.Lock()
-				if m := s.todos.todos[taskID]; m != nil {
-					m.Origin = newID
-				}
-				s.todos.unlockMutated(taskID)
+				s.todos.setOrigin(taskID, newID)
 				s.todosChanged(ctx)
 			}
 			return nil

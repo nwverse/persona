@@ -2065,6 +2065,30 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(getPanel()).toEqual({ kind: "agent", mid: "demo", sid: "by-hand-works" });
   });
 
+  it("calls a bot's chat that asks only what its card does (#50607)", async () => {
+    mainChat = conversation;
+    const bot = { id: "b", name: "Helper", home: false };
+    moreSessions = [{ machine_id: "demo", session_id: "by-hand-asks", title: "Quarterly plan", cwd: "/demo", state: "needs_you", status: "blocked", updated_at: at, bot } as Session];
+    const card = { id: "ix-bot", machine_id: "demo", session_id: "by-hand-asks", kind: "question", created_at: at, bot, questions: [{ question: "Keep the old file?", options: null }] } as Interaction;
+    const row = () => host.querySelector('[data-needs-row="agent:demo/by-hand-asks"]')?.textContent;
+    const show = async (ix: Interaction) => {
+      moreInteractions = [ix];
+      await act(async () => {
+        await refresh();
+        upsertSession(moreSessions[0]);
+      });
+    };
+    await show({ ...card, session_title: "Quarterly plan" });
+    act(() => entry("needs").click());
+    expect(row()).toContain("Quarterly plan");
+    await show(card);
+    expect(row()).toContain(`Helper · ${t("lib-format.new_chat")}`);
+    expect(row()).not.toContain("Quarterly plan");
+    await openRows();
+    expect(row()).toContain("Keep the old file?");
+    expect(row()).not.toContain("Quarterly plan");
+  });
+
   it.each(["task", "agent"] as const)("opens the asking Agent from an expanded %s title without sending an answer", async (kind) => {
     const sid = kind === "task" ? "worker" : "by-hand-asks";
     const title = kind === "task" ? todo.title : "Hand asks";
@@ -2245,6 +2269,29 @@ describe("Assistant Needs you / In progress trays", () => {
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0, steps: { total: 1, done: 0 } },
     };
     const step = held("wait-step", { part_of: parent.id });
+    moreTodos = [parent, step, held("wait-standalone")];
+    await act(async () => refreshTodos());
+    expect(entry("can_wait")).not.toBeNull();
+    expect(entry("can_wait").querySelector("[data-tray-entry-count]")?.textContent).toBe("1");
+  });
+
+  it("excludes parent-carried can_wait-section steps from the Can wait capsule count", async () => {
+    const held = (id: string, extra: Partial<Todo> = {}): Todo => ({
+      id, title: `Held ${id}`, origin: conversation, created_at: at, updated_at: at, agents: [],
+      supervision: { supervisor: conversation, state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+      ask: { outcome: "decide", verdict: "Pick later", asked_at: at, for_briefing: true },
+      view: { phase: "needs_you", section: "needs_you", reason: "can_wait", can_wait: true, rank: 0 },
+      ...extra,
+    });
+    const parent: Todo = {
+      id: "wait-parent", title: "Parent task", origin: conversation, created_at: at, updated_at: at, agents: [],
+      ask: { outcome: "decide", verdict: "Choose", asked_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0, steps: { total: 1, done: 0 } },
+    };
+    const step = held("wait-step", {
+      part_of: parent.id,
+      view: { phase: "needs_you", section: "can_wait", reason: "can_wait", rank: 0 },
+    });
     moreTodos = [parent, step, held("wait-standalone")];
     await act(async () => refreshTodos());
     expect(entry("can_wait")).not.toBeNull();

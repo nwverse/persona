@@ -57,7 +57,7 @@ func (c *cardLocks) waiting(id string) int {
 
 // triageOne is triage reporting only whether it changed the item.
 func (s *Service) triageOne(ctx context.Context, it *record.InboxItem) bool {
-	return s.triage(ctx, it) != nil
+	return s.triage(ctx, s.inboxRef(it)) != nil
 }
 
 // replyInbox is replyInboxFrom from the app with a derived send id.
@@ -72,7 +72,7 @@ func (s *Service) replyInboxAs(ctx context.Context, id, text, clientID string, c
 
 // linkTask is linkTaskFor on an item with no write pending.
 func (s *Service) linkTask(ctx context.Context, it *record.InboxItem, tasks []prompts.InboxTask) bool {
-	return s.linkTaskFor(ctx, it, tasks, nil)
+	return s.linkTaskFor(ctx, s.inboxRef(it), tasks, nil)
 }
 
 // accepted is acceptTry without the error.
@@ -108,7 +108,7 @@ func (b *inboxBook) inboxAgentPrompt(it *record.InboxItem, owner string, kbc *pr
 // larkDefault is lark.account: the Feishu account lark_messages reads unless the prompt names another.
 // loc: the user's time zone, which the chain's times are read in.
 func (b *inboxBook) inboxAgentPromptFor(it *record.InboxItem, owner string, kbc *prompts.KBContext, linked *prompts.InboxTask, larkDefault int, loc *time.Location) string {
-	a := b.inboxAgentFor(it, owner, linked, larkDefault, loc)
+	a := b.sorter.AgentFor(it, owner, linked, larkDefault, loc, answerLanguage(string(b.UserLang())))
 	a.KB = kbc
 	return prompts.RenderInboxAgent(a)
 }

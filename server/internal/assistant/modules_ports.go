@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -59,7 +60,7 @@ func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runn
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
 	out := make([]modapi.BriefBoardRow, len(rows))
 	for i, r := range rows {
-		out[i] = modapi.BriefBoardRow{Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
+		out[i] = modapi.BriefBoardRow{Depth: r.depth, Urgent: r.urgent, LinkedTodo: r.linkedTodo, Blocking: r.blocking, Waited: r.waited, ID: r.id, Summary: r.summary, From: r.from, Link: r.link, Nudged: r.nudged, Detail: r.detail, EvidenceLink: r.evidenceLink, Machine: r.machine, Session: r.session, Asked: r.asked}
 	}
 	return out
 }
@@ -104,7 +105,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 	return modapi.BriefAsk{
 		Links: append([]visualLink(nil), a.Links...), Changed: a.Changed, Conclusion: a.Conclusion,
 		Outcome: a.Outcome, Recommend: a.Recommend, Verdict: clip(oneLine(verdictText(l, &a, delivery)), decisionSummaryMaxRunes),
-		RecommendText: recommendText(l, &a), Decide: a.IsDecision(),
+		RecommendText: recommendText(l, &a), Decide: a.IsDecision(), RecommendInApp: grantsByPress(a.Options, a.Recommend),
 	}, true
 }
 
@@ -221,13 +222,17 @@ func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 	return schedule.NewMergeConfig(authority, store, p.s.mergeDirection)
 }
 
+func (p briefTodoPort) Attention(ctx context.Context) assistantwire.Attention {
+	return p.s.attentionNow(ctx)
+}
+
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
 	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
-			ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
+			Depth: t.Depth, ID: t.ID, Title: t.Title, Stage: t.DisplayStage(currentDelivery(t)), StageKind: t.StageKind,
 			CreatedAt: t.CreatedAt, Active: st == "working" || st == "waiting", // under way either way (#3274)
 		})
 	}
@@ -678,34 +683,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	type matchedTodo struct {
-		todo       Todo
-		activeLink bool
-	}
-	matched := map[string]matchedTodo{}
-	h.s.todos.mu.RLock()
-	for _, t := range h.s.todos.todos {
-		if t == nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.SessionID != session || (machine != "" && a.MachineID != "" && !h.s.sameMachine(a.MachineID, machine)) {
-				continue
-			}
-			if active := a.ReleasedAt == nil && a.DismissedAt == nil; !matched[t.ID].activeLink || matched[t.ID].todo.ID == "" {
-				matched[t.ID] = matchedTodo{todo: *t, activeLink: active}
-			}
-		}
-	}
-	h.s.todos.mu.RUnlock()
+	todos, active := h.s.todos.linkedTodos(machine, session, h.s.sameMachine)
 	if cwd != "" && machine != "" {
-		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && matched[td.ID].todo.ID == "" {
-			matched[td.ID] = matchedTodo{todo: td, activeLink: td.DoneAt == nil}
+		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && todos[td.ID].ID == "" {
+			todos[td.ID], active[td.ID] = td, td.DoneAt == nil
 		}
 	}
-	out := make([]webpublishadapt.TodoOriginInfo, 0, len(matched))
-	for _, m := range matched {
-		t, sup, planConv := m.todo, "", ""
+	out := make([]webpublishadapt.TodoOriginInfo, 0, len(todos))
+	for id, t := range todos {
+		sup, planConv := "", ""
 		if t.Supervision != nil {
 			sup = t.Supervision.Supervisor
 		}
@@ -718,9 +704,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 				planConv = plan.Conversation
 			}
 		}
-		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, m.activeLink, t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
+		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, active[id], t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
+}
+
+func (b *todoBook) linkedTodos(machine, session string, sameMachine func(string, string) bool) (map[string]Todo, map[string]bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.LinkedTodos(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {

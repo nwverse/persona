@@ -31,19 +31,6 @@ const (
 	directionSourceLeader = "leader"
 )
 
-// directionSession is one owner-filed or leader-opened session. State is its own state when its computer is connected
-// and lists it, else one of the standings above.
-type directionSession struct {
-	MachineID string     `json:"machine_id"`
-	SessionID string     `json:"session_id"`
-	Title     string     `json:"title"`
-	Agent     string     `json:"agent,omitempty"`
-	Assistant bool       `json:"assistant,omitempty"`
-	Source    string     `json:"source"`
-	At        *time.Time `json:"at"`
-	State     string     `json:"state"`
-}
-
 type directionCandidate struct {
 	direction string
 	machine   string
@@ -127,7 +114,7 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	if err != nil {
 		return nil, err
 	}
-	rows := look.sessionRows(ctx, placed)[id]
+	rows := s.taskVisibility().Directions(ctx, look.sessionRows(ctx, placed)[id])
 	if private == nil && !ext {
 		return rows, nil
 	}
@@ -184,6 +171,12 @@ func (tb *treeBuild) treeConversationNames(ctx context.Context, cfg Settings, or
 			add(cmp.Or(t.ConversationID, t.Origin))
 		}
 	}
+	for _, id := range tb.deferred {
+		t := tb.todos[id].Todo
+		if tb.directionOf(t) == "" {
+			add(cmp.Or(t.ConversationID, t.Origin))
+		}
+	}
 	for _, origin := range origins {
 		if origin.Is(conversationhistory.OriginSpawned) {
 			add(origin.Ref())
@@ -235,7 +228,7 @@ func (s *Service) directionRulesNow(ctx context.Context, cfg Settings) (directio
 	if err != nil {
 		return directionRules{}, err
 	}
-	return directionRules{cfg: cfg, special: special, known: known, followers: s.taskFollowers()}, nil
+	return directionRules{cfg: cfg, special: special, known: known, followers: s.todos.taskFollowers(s.canonical)}, nil
 }
 
 // directionPlacements places the filed and leader-opened sessions of the directions keep accepts, by the rules of
@@ -430,9 +423,9 @@ func (l *directionLook) sessionRows(ctx context.Context, placed []directionCandi
 		}
 		at := c.at.UTC()
 		row := directionSession{MachineID: c.machine, SessionID: c.session, Title: c.title, Source: c.source, At: &at, State: state}
+		row.BackgroundWaiting = found && sidebar.SessionBackgroundWaiting(state, &live)
 		if l.includeAgent {
-			row.Agent = live.Agent
-			row.Assistant = c.source == directionSourceLeader && live.Assistant
+			row.Agent, row.Assistant = live.Agent, c.source == directionSourceLeader && live.Assistant
 		}
 		if found && (row.Title == "" || c.source == directionSourceLeader) {
 			row.Title = live.Title

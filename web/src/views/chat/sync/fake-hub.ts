@@ -198,7 +198,7 @@ export class FakeSocket {
     FakeSocket.hub?.socketMade(this);
   }
   send(s: string) {
-    FakeSocket.hub?.fromPage(this, s);
+    FakeSocket.hub?.onClientFrame(this, s);
   }
   close() {
     if (this.readyState === 3) return;
@@ -328,9 +328,18 @@ export class SyncHub {
     return walk(v) as T;
   }
 
-  fromPage(s: FakeSocket, raw: string) {
+  /** Hubs that override subscription handling still advertise app_ping in the hello. */
+  onClientFrame(s: FakeSocket, raw: string) {
     if (s !== this.socket) return;
     const m = JSON.parse(raw) as Record<string, unknown>;
+    if (m.type === "ping") {
+      if (this.accepting) this.push({ type: "pong", ...(typeof m.id === "string" ? { id: m.id } : {}) });
+      return;
+    }
+    this.fromPage(s, raw, m);
+  }
+
+  fromPage(_socket: FakeSocket, _raw: string, m: Record<string, unknown>) {
     if (m.type === "subscribe" && m.session_id === this.c.chat.session_id) {
       this.seen.push({ ws: "subscribe", since_seq: typeof m.since_seq === "number" ? m.since_seq : undefined });
       // the first subscription's replay (the last turns) is how the chat loads; later ones come from the case

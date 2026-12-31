@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -262,8 +263,8 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 					Machine: run.MachineID, Workdir: repoRoot, Launcher: cand.Launcher,
 					Model: cand.Model, Effort: cand.Effort, Capability: "readonly", ReadonlyWork: true, Todo: todoID,
 				},
-				DraftFn: launchadapt.DraftFromAutoReview, Caller: assistantwire.LaunchCallerInput{Ceiling: "readonly", Outbound: "denied"},
-				SkipModelDefaults: cand.Launcher != "", KeepLegacyDefaults: true, OutAgent: &startAgent,
+				DraftFn: launchadapt.DraftFromAutoReview, EntryPoint: "auto_review", Caller: assistantwire.LaunchCallerInput{Ceiling: "readonly", Outbound: "denied"},
+				SkipModelDefaults: cand.Launcher != "", KeepLegacyDefaults: true, FailClosedReadonly: true, OutAgent: &startAgent,
 			})
 			return res, startAgent, rerr
 		})
@@ -913,10 +914,11 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	ctx, stop := s.accept.StartRework(ctx, t.ID, codereview.ResumeWait+compactSendWait+time.Minute) // the longest resume, then its receipt
 	defer stop()
 	if retry != "" {
+		ctx = reworkescalation.WithQualityReworkCount(ctx, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), v.ReworkReviews()))
 		var err error
 		note, checks, err = records.ReworkInstructions(ctx, s.store(), t.ID, r.At, r.Round, r.Note, r.Checks)
 		if err != nil {
-			return "", reworkescalation.DeliveryError(s.lang(ctx), r.Round, err, false, r.Delivery.Attempt)
+			return "", reworkescalation.DeliveryError(ctx, s.lang(ctx), r.Round, err, false, r.Delivery.Attempt)
 		}
 	}
 	token := randomHex(12)
@@ -952,16 +954,16 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 			if err := codereview.RoutedManual(ctx, token, edit); err != nil {
 				s.logf("task %s: routed rework: %v", t.ID, err)
 			}
-			return reply(v.Round, cap, todobook.MaxTotalReworkRounds, reworkescalation.SentNote(action), r.ReworkKind, v.StalledReworkRoundsOf(), modelLed), nil
+			return reply(v.Round, cap, todobook.MaxTotalReworkRounds, reworkescalation.SentNote(action), r.ReworkKind, v.StalledReworkRoundsOf(), modelLed, reworkescalation.QualityReworkCountFromContext(retryCtx)), nil
 		}
 		ctx = retryCtx
 	}
 	turn.End()
 	sent, key, err := codereview.DeliverManual(ctx, token, randomHex(12), edit, func(c context.Context) (string, error) { return s.sendToTask(c, t, text) }, sendUnknown, s.logf)
 	if err != nil {
-		return "", reworkescalation.DeliveryError(s.lang(ctx), v.Round, err, sendUnknown(err), key)
+		return "", reworkescalation.DeliveryError(ctx, s.lang(ctx), v.Round, err, sendUnknown(err), key)
 	}
-	return reply(v.Round, cap, todobook.MaxTotalReworkRounds, sent, r.ReworkKind, v.StalledReworkRoundsOf(), modelLed), nil
+	return reply(v.Round, cap, todobook.MaxTotalReworkRounds, sent, r.ReworkKind, v.StalledReworkRoundsOf(), modelLed, reworkescalation.QualityReworkCountFromContext(ctx)), nil
 }
 
 // ---- the tick ----
@@ -1104,13 +1106,13 @@ func (s *Service) cleanAutoReview(ctx context.Context, a AutoReview) {
 // reviewerSessions are the reviewers linked to the todos (machine, session): hidden from the session lists, quiet.
 func (s *Service) reviewerSessions() map[[2]string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
-	return s.todos.indexCache.Reviewers(s.todos.gen.Load(), rev, keys, s.withTodoIndexSnapshot)
+	return s.todos.reviewers(rev, keys)
 }
 
 // reviewerSessionsLocked is reviewerSessions with s.todos.mu held.
 func (s *Service) reviewerSessionsLocked() map[[2]string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
-	return s.todos.indexCache.ReviewersLocked(s.todos.gen.Load(), rev, keys, s.buildTodoIndexSnapshotLocked)
+	return s.todos.indexCache.ReviewersLocked(s.todos.gen.Load(), rev, keys, s.todos.buildIndexLocked)
 }
 
 // mustSessionReviews returns the persisted explicit-review records when the store can be read, otherwise none.

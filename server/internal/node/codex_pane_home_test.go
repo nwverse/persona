@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhooks"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testhome"
 )
 
 func TestHerdrWaitsForPaneHomeForDuplicateThreadOrTitle(t *testing.T) {
@@ -132,7 +131,7 @@ func TestHerdrRefreshIsolatesBlockedRolloutFromOtherAgents(t *testing.T) {
 	release := func() { once.Do(lock.unlock) }
 	defer func() {
 		release()
-		waitCodexIndexIdle(n)
+		n.indexCodexHome(slow, time.Now().Add(5*time.Second))
 	}()
 	n.indexCodexHome(slow, time.Time{})
 	done := make(chan []proto.Session, 1)
@@ -182,7 +181,7 @@ func TestVerifiedHerdrPaneDoesNotNeedAHistoryScanSlot(t *testing.T) {
 	n.codices.byPane = map[string]string{a.PaneID: home}
 	// The catalog's filesystem slots can all be waiting on unrelated homes. Live
 	// pane lookup has its own small bound and just verified the active rollout.
-	defer testhome.FillSlots(codexHomeScanSlots)()
+	defer fillHomeScanSlotsForTest()()
 	n.setAgentsAt([]host.Agent{a}, 0, nil)
 	id := codexSourceID(home, remoteRaw, n.codexInventory().LegacyHome)
 	for _, row := range n.sessionList(context.Background(), false) {
@@ -368,7 +367,8 @@ func TestCodexPaneStillBoundToAClaudeSessionIsNotItsThread(t *testing.T) {
 		n := remoteTestNode(t)
 		const claudeID = "aaaa0000-0000-4000-8000-0000000c1a0d"
 		n.mu.Lock()
-		n.panes, n.paths = boundPanes(map[string]string{pane: claudeID}), map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}
+		n.panes = boundPanes(map[string]string{pane: claudeID})
+		n.localTranscripts.Paths().Replace(map[string]string{claudeID: filepath.Join(n.home, ".claude", "projects", "-code", claudeID+".jsonl")}, nil)
 		n.mu.Unlock()
 		n.setAgentsAt([]host.Agent{{Agent: "codex", PaneID: pane, Cwd: n.home, AgentStatus: proto.StatusIdle}}, 0, nil)
 		if _, listed := n.agent(claudeID); listed || n.codexBlocked(claudeID) {

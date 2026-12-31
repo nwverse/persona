@@ -97,7 +97,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 	if !o.Reason.Valid() {
 		return nil, fmt.Errorf("bad params: invalid rewind reason %q", o.Reason)
 	}
-	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
+	if err := n.switching().Refusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return nil, err
 	}
 	if o.Stop && n.isAssistantSession(id) {
@@ -142,8 +142,8 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		}
 		launcher := ""
 		if n.state != nil {
-			if st, ok := n.state.get(id); ok {
-				launcher = st.Launcher
+			if st, ok := n.state.Get(id); ok {
+				launcher = st.Launcher()
 			}
 		}
 		params := o.runtimeParams(id, o.Restore)
@@ -165,7 +165,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		finishAgy(err, false)
 		return res, err
 	}
-	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(nil, n.readonlySessionIDs(nil, id)...) {
+	if n.enforcedReadonlyRuntimeOf(id) != "" || n.runtimes.isPendingReadonly(n.readonlySessionIDs(nil, id)...) {
 		return nil, readonlyStartUnsupported()
 	}
 	if _, known := n.codexSource(id); known {
@@ -307,13 +307,13 @@ func (n *Node) forgetRewoundAt(id string, o rewindOpts, targetUUID string) {
 // caller holds the session's push lock.
 func (n *Node) applyRewound(id string, f *transcript.File, span transcript.Span) {
 	n.mu.Lock()
-	_, watched := n.watches[id]
+	_, watched := n.watchBook.Active(id)
 	// The session list's quick read is told too, and reads the file again at once: its last words, and an API error
 	// in them, may be the rewound turn's.
 	path := f.Where()
-	m := n.metas[path]
+	m := n.transcriptMetaCache.Metas().Value(path)
 	m.rewound, m.mtime, m.readAt = f.RewoundLines(), time.Time{}, time.Time{}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	if watched {
 		n.pushItems(id, nil, span)
