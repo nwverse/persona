@@ -879,6 +879,9 @@ func (e *larkGrantEnv) waitForContinuationStart(wantMachine, wantPerm string) {
 // permissionChangedText starts assistant-reports.execution_permission_changed in the fixture's English.
 const permissionChangedText = "The execution permission or workspace has changed"
 
+// confirmInAppText is assistant-reports.execution_confirm_in_app in the fixture's English.
+const confirmInAppText = "Writable execution must be confirmed in the Persona app."
+
 func (e *larkGrantEnv) ownerHTTP(method, path string, body map[string]any) *httptest.ResponseRecorder {
 	e.t.Helper()
 	raw, err := json.Marshal(body)
@@ -938,16 +941,19 @@ func (e *larkGrantEnv) confirmInApp(askedAt string) *w.TodoExecutionPermission {
 }
 
 // assertNeedsExplicitMode checks a Feishu press of the writable option: the card cannot carry an execution mode, and
-// a new writable grant needs one for the offered target (#35900), so the press is refused without recording anything
-// and the decision stays open for the app.
+// a new writable grant needs one for the offered target (#35900), so the press is refused with plain in-app guidance
+// (not execution_permission_changed) without recording anything and the decision stays open for the app.
 func (e *larkGrantEnv) assertNeedsExplicitMode(what string, resp *botcard.CardResponse, err error) {
 	e.t.Helper()
 	var toast *botcard.Toast
 	if resp != nil {
 		toast = resp.Toast
 	}
-	if err != nil || toast == nil || toast.Type != "error" || !strings.Contains(toast.Content, permissionChangedText) {
-		e.t.Fatalf("%s = (%+v, %v), want the execution permission refusal", what, toast, err)
+	if err != nil || toast == nil || toast.Type != "error" || !strings.Contains(toast.Content, confirmInAppText) {
+		e.t.Fatalf("%s = (%+v, %v), want plain in-app confirmation refusal", what, toast, err)
+	}
+	if strings.Contains(toast.Content, permissionChangedText) || strings.Contains(strings.ToLower(toast.Content), "could not reach") {
+		e.t.Fatalf("%s returned misleading error toast: %q", what, toast.Content)
 	}
 	if rows := e.decisions(); len(rows) != 0 {
 		e.t.Fatalf("%s recorded decisions without an execution mode: %+v", what, rows)

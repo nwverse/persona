@@ -365,8 +365,8 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 		detailSections = append(detailSections,
 			i18n.T(l, "assistant-reports.verdict_link", i18n.Args{"link": "[" + botcard.EscapeMarkdown(clip(u, 80)) + "](" + u + ")"}))
 	}
+	todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
 	appendLinksTo := func(dst *botcard.Card) {
-		todoBtn, todoURL := s.todoPageButton(ctx, t.ID)
 		dst.AppendToLinks(todoBtn)
 		for _, link := range cardreport.NormalizeWithLegacy(a.Link, a.Links) {
 			if !outboundtext.SameWebURL(link.URL, todoURL) {
@@ -395,7 +395,11 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptan
 	if a.Recommend != "" {
 		hint = "assistant-reports.verdict_decide_hint"
 	}
-	c.Buttons(decisionformat.CardActions(l, t.ID, a.Recommend, a.Options, ownerResponses)...)
+	actions, inAppNote := decisionformat.CardActionsWithAppLink(l, t.ID, a.Recommend, a.Options, ownerResponses, todoURL)
+	c.Buttons(actions...)
+	if inAppNote != "" {
+		c.Note(inAppNote)
+	}
 	c.Note(a.Story.Text(l))
 	if followUpNotice != "" {
 		c.Note(followUpNotice)

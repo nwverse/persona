@@ -11,10 +11,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -344,6 +346,17 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	if ownerFindingDropRequested(ctx) && card != "" && a.Str("asked_at") == "" {
 		answerCtx = context.WithValue(answerCtx, ownerDecisionCardKey{}, true)
 	}
+	if answerCtx.Value(ownerDecisionCardKey{}) == true && currentCard && hasAsk && a.Str("resp") == "" && a.Str("asked_at") == "" {
+		selected := strings.TrimSpace(a.Str("opt"))
+		if selected == "" {
+			selected = strings.TrimSpace(ask.Recommend)
+		}
+		if selected != "" && slices.ContainsFunc(ask.Options, func(o DecisionOption) bool {
+			return strings.TrimSpace(o.Label) == selected && decisionformat.OptionNeedsInAppConfirm(o)
+		}) {
+			return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
+		}
+	}
 	if resp := a.Str("resp"); resp != "" { // "I can't answer this": to its supervisor, nothing taken (decision.go)
 		if currentCard {
 			result.taken, err = s.ownerCannotAnswer(ctx, id, cardRound, resp)
@@ -372,6 +385,9 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 	}
 	if errors.Is(err, errFindingDropOwnerRequired) || errors.Is(err, errAcceptDeliveryHost) || errors.Is(err, errAcceptDeliveryQuery) {
 		return "error", i18n.Localize(err, l)
+	}
+	if errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		return "error", i18n.T(l, "assistant-reports.execution_confirm_in_app")
 	}
 	if err != nil { // another delivery failure: not taken, nothing recorded, the button works again
 		return "error", i18n.T(l, "assistant-reports.accept_not_taken", i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)})
