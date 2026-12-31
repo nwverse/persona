@@ -213,7 +213,7 @@ export function PersonalTodosStarting({ targetManager, onToggleSidebar }: { targ
     <div className="flex h-full flex-col">
       <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
         {onToggleSidebar && <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />}
-        <h1 className="text-base font-semibold text-ink">{t("sidebar.nav_personal_todos")}</h1>
+        <h1 className="text-card-title font-semibold text-ink">{t("sidebar.nav_personal_todos")}</h1>
       </header>
       <div className="flex min-h-0 flex-1 flex-col pb-[10vh]" role="status" aria-live="polite" data-personal-todos-starting={phase.k}>
         {phase.k === "checking" || phase.k === "starting" ? (

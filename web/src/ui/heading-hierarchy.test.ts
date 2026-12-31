@@ -32,7 +32,8 @@ const TOP_BAR_TITLES = [
   "src/views/subscriptions/SubscriptionsPage.tsx", "src/views/assistant/History.tsx", "src/views/assistant/Routines.tsx",
   "src/pages/related-tasks/RelatedTasksPage.tsx", "src/views/WorkspaceBoard.tsx", "src/views/StarredMessages.tsx",
   "src/views/RequestPage.tsx", "src/views/CompareRuns.tsx", "src/views/DeletedConversation.tsx",
-  "src/views/artifacts/PublishedPages.tsx", "src/modules/task-workspace/TaskWorkspaceBoard.tsx",
+  "src/views/artifacts/PublishedPages.tsx", "src/modules/task-workspace/TaskWorkspaceBoard.tsx", "src/views/TodosLinkPages.tsx",
+  "src/views/PersonalTodosStarting.tsx",
 ];
 
 describe("page headings", () => {
@@ -105,6 +106,10 @@ describe("heading levels never grow downward", () => {
     ].filter(([level]) => level === 2).map(([, classes]) => size(classes));
     expect(sizes.length).toBeGreaterThan(0);
     for (const px of sizes) expect(px).toBe(14);
+  });
+
+  it("keeps the Resources page's section headings under its 15 px title", () => {
+    expect(read("src/views/machines/ResourcesSummary.css")).toMatch(/\.rs-section > h2 \{ font-size: var\(--text-body\);/);
   });
 
   it("puts a task section heading above its 13 px rows", () => {
