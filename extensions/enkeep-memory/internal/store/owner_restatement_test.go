@@ -19,6 +19,20 @@ func TestCheckRestatementWithoutEvidenceIDsOnLaterDay(t *testing.T) {
 	}
 }
 
+func TestTombstoneMarkDayUsesOwnerLocationAcrossMidnight(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("location unavailable: %v", err)
+	}
+	ts := entry.LineageTombstone{MarkedAt: "2026-12-30T18:00:00Z"}
+	if got, ok := tombstoneMarkDay(ts, loc); !ok || got != "2026-12-31" {
+		t.Fatalf("owner day=%q ok=%v, want 2026-12-31", got, ok)
+	}
+	if got, ok := tombstoneMarkDay(ts, time.UTC); !ok || got != "2026-12-30" {
+		t.Fatalf("UTC day=%q ok=%v, want 2026-12-30", got, ok)
+	}
+}
+
 func TestOwnerReleaseCoversOnlyEarlierContentMarks(t *testing.T) {
 	release := time.Date(2026, 12, 31, 2, 0, 0, 0, time.UTC)
 	e := &entry.Entry{ID: "i-r", LedgerRef: "lr-rule", Text: "synthetic release text"}
