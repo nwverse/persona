@@ -2053,6 +2053,13 @@ mod tests {
         assert!(code.gap_before);
         assert!(code.gap_after);
 
+        let nested = parse("**在`path`中**");
+        let bold = &nested[0].inlines[0];
+        assert_eq!(bold.kind, "bold");
+        let code = &bold.children[1];
+        assert_eq!(code.kind, "code");
+        assert!(code.gap_before && code.gap_after);
+
         let quote = parse("> **引**内");
         assert_eq!(quote[0].kind, "quote");
         assert_eq!(quote[0].children[0].source, "**引**内");
