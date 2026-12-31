@@ -118,7 +118,9 @@ struct RowMarksTests {
     @Test func sessionResolveAndVoiceOverStateWordDistinguishForegroundAndBackground() throws {
         let fg = try makeSession(state: "working")
         let bgWork = try makeSession(state: "working", backgroundWorking: true)
-        let bgWait = try makeSession(state: "working", backgroundWaiting: true)
+        // Waiting in the background on the wire carries `background_working: true` alongside `background_waiting: true`
+        // (hub `agentview` rule: waiting in the background is background work that only waits).
+        let bgWait = try makeSession(state: "working", backgroundWorking: true, backgroundWaiting: true)
         let idle = try makeSession(state: "idle")
         let needs = try makeSession(state: "needs_you")
         let unread = try makeSession(state: "unread")
