@@ -203,6 +203,16 @@ def benchmark_report(output, nonce, args, adb, props):
                         raise ValueError('incoherent drain attribution: ' + str(index))
 
 
+def verify_test_libraries(apk, attribution):
+    # The instrumentation variant has a second library input only for attribution. Do not trust merge order.
+    native = apk.parents[4] / 'native' / ('attributionJni' if attribution else 'releaseJni')
+    with zipfile.ZipFile(apk) as archive:
+        for abi in ('arm64-v8a', 'x86_64'):
+            name = f'lib/{abi}/libpersona_core.so'
+            if archive.namelist().count(name) != 1 or archive.read(name) != (native / abi / 'libpersona_core.so').read_bytes():
+                raise ValueError('unexpected native library in test APK: ' + abi)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True, help='an explicitly selected emulator or hardware device')
@@ -231,6 +241,7 @@ def main():
             result = run(['bash', str(android / 'gradlew'), '--no-daemon', '--no-watch-fs', '--console=plain', '--max-workers=2',
                           '-PpersonaApplicationId=com.example.persona', '-PpersonaGoogleOAuthScheme=persona.oauth.unset',
                           '-PpersonaRepoRoot=' + str(repository),
+                          '-Ppersona.coreAttributionTest=' + ('true' if args.suite == 'attribution' else 'false'),
                           ':core:rustcore-android:minifyReleaseAndroidTestWithR8',
                           ':core:rustcore-android:assembleReleaseAndroidTest'],
                          cwd=android, timeout=args.timeout, capture_output=True)
@@ -239,6 +250,7 @@ def main():
         (args.output / 'gradle.txt').write_text(build_output(result))
         if not mapping.is_file():
             raise ValueError('benchmark requires the matching releaseAndroidTest R8 mapping')
+        verify_test_libraries(args.apk, args.suite == 'attribution')
         tools = sdk / 'build-tools/37.0.0'
         badging = run([str(tools / 'aapt2'), 'dump', 'badging', str(args.apk)],
                       timeout=30, capture_output=True).stdout

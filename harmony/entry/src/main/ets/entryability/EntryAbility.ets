@@ -31,6 +31,7 @@ import {
   clearNativeCoreCaches,
   registerNativeCoreContinuity,
   registerNativeCoreSync,
+  registerNativeCoreStorage,
   registerNativeCoreProjections
 } from '../platform/NativeCore';
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
@@ -188,6 +189,7 @@ export default class EntryAbility extends UIAbility {
     registerNativeCoreProjections();
     registerNativeCoreContinuity();
     registerNativeCoreSync();
+    registerNativeCoreStorage();
     registerNativeScreenVideoDecoder();
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
     ClientModel.registerMemoryTrimHook((_level: number): void => {
