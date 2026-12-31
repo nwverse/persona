@@ -393,8 +393,11 @@ func (p *retiringSummaryWriter) SupersedeMemorySummary(_ context.Context, _ kbwi
 
 func TestRetainWithdrawsBlockedAndDeletedSummaries(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
-	var writes int
-	p := &retiringSummaryWriter{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, _ kbwire.RetainMaterial) error { writes++; return nil }}}
+	var writes []kbwire.RetainMaterial
+	p := &retiringSummaryWriter{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error {
+		writes = append(writes, m)
+		return nil
+	}}}
 	c.BindExtensions(p)
 	putRetainSummary(t, e, "removed", "Before deletion", nil)
 	putRetainSummary(t, e, "classified", "Before classification", nil)
@@ -403,8 +406,8 @@ func TestRetainWithdrawsBlockedAndDeletedSummaries(t *testing.T) {
 	}
 	e.WritePersonSummary("editor")
 	consume := func() (int, error) { return consumeRetainTest(t, c, e, store, p.consumer, time.Now()) }
-	if n, err := consume(); n != 3 || err != nil || writes != 3 {
-		t.Fatal(n, err, writes)
+	if n, err := consume(); n != 3 || err != nil || len(writes) != 3 {
+		t.Fatal(n, err, len(writes))
 	}
 	if _, err := e.DeleteProject("removed", time.Now()); err != nil {
 		t.Fatal(err)
@@ -412,15 +415,19 @@ func TestRetainWithdrawsBlockedAndDeletedSummaries(t *testing.T) {
 	if _, err := e.ApplyUser(kb.KindProject, "classified", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Store.PutSummary(kb.KindPerson, "editor", "[用户原话] Private view"); err != nil {
+	const updated = "[用户原话] Private view" // i18n-ignore: profile marker
+	if err := e.Store.PutSummary(kb.KindPerson, "editor", updated); err != nil {
 		t.Fatal(err)
-	} // i18n-ignore: profile marker
+	}
 	p.fail = true
 	if n, err := consume(); n != 0 || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal(n, err)
 	}
 	p.fail = false
-	if n, err := consume(); n != 3 || err != nil || writes != 3 || !slices.Equal(p.retired, []kbwire.SourceID{"project:removed", "project:classified", "person:editor"}) {
-		t.Fatal(n, err, writes, p.retired)
+	if n, err := consume(); n != 3 || err != nil || len(writes) != 4 || !slices.Equal(p.retired, []kbwire.SourceID{"project:removed", "project:classified"}) {
+		t.Fatal(n, err, len(writes), p.retired)
+	}
+	if got := writes[3]; got.Ref.SourceID != "person:editor" || got.Content != updated+"\n" {
+		t.Fatalf("unexpected summary write: %s %q", got.Ref.SourceID, got.Content)
 	}
 }
