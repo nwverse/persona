@@ -41,7 +41,6 @@ HEAVY_SUITE_SECONDS = {
     "scripts/test/test_persona_install.py": 108,
     "scripts/test/test_new_component.py": 105,
     "scripts/test/test_apple_readiness_results.py": 94,
-    "scripts/test/test_compatibility_identifiers.py": 91,
     "scripts/test/test_go_test_partitioned.py": 89,
     "scripts/test/test_check_fast_inputs.py": 85,
     "scripts/deploy/test_deploy_hardening.py": 85,
