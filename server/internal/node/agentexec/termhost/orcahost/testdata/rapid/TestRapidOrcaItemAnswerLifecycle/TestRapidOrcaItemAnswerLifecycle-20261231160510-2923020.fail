@@ -1,0 +1,1321 @@
+# 2026/12/31 16:05:10.225576 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca takes no comment: false
+# 2026/12/31 16:05:12.320248 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:05:12.321111 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: "gone"
+# 2026/12/31 16:05:12.349355 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:12.350180 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:14.923639 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:14.924024 [TestRapidOrcaItemAnswerLifecycle] no card yet
+# 2026/12/31 16:05:14.924279 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:14.998753 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:15.143252 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:15.144200 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 3
+# 2026/12/31 16:05:15.144503 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw updated: false
+# 2026/12/31 16:05:15.454231 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:19.737682 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:19.820005 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the node"
+# 2026/12/31 16:05:19.920889 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:19.921292 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 1
+# 2026/12/31 16:05:20.110903 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:05:22.565746 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:22.567801 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:22.568196 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:22.887863 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:22.889767 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:22.899580 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:22.933008 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:22.945418 [TestRapidOrcaItemAnswerLifecycle] no card yet
+# 2026/12/31 16:05:22.946640 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:22.946999 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the node"
+# 2026/12/31 16:05:22.953347 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:22.953739 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:05:22.953854 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 1
+# 2026/12/31 16:05:22.971913 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:23.062694 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:05:23.063542 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:05:23.064166 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:23.064443 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:05:23.068352 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:23.104631 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:05:23.105603 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:05:23.106276 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:23.106370 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 2
+# 2026/12/31 16:05:23.106601 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw updated: false
+# 2026/12/31 16:05:23.157868 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:24.064413 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:24.066829 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 5
+# 2026/12/31 16:05:24.076857 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:24.077832 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:26.896821 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:26.992170 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 2
+# 2026/12/31 16:05:26.993322 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:27.163229 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:30.649185 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:30.650014 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 5
+# 2026/12/31 16:05:30.672127 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:30.673110 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:31.825531 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:31.826684 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:31.858493 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:31.943313 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:31.965020 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:05:31.965703 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:32.059955 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:32.060644 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:32.107829 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:32.108403 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 0
+# 2026/12/31 16:05:32.108614 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw which: &orcahost.itemCard{id:"orcaitem_2098a054df440960", question:"e3", text:"**Find latency wins**\n\n**Conclusion:** room left.\n\nWhich first?", over:"handed back", words:"", answer:proto.Resolution{AttachReceipt:false, ModeActor:(*proto.ModeActor)(nil), Cancel:false, Action:"", Content:map[string]interface {}(nil), Answers:map[string]string(nil), Approve:(*bool)(nil), Mode:"", Feedback:"", Allow:(*bool)(nil), ReceiptMessage:"", Always:false, AlwaysAllow:(*proto.AutoAllowChoice)(nil), Message:"", EditedText:"", EditedFrom:"", SelectedSender:"", AckHardBlocks:false, ApprovedTextSHA256:"", EditReason:"", Keys:[]string(nil), Text:"", AnsweredBy:"", Late:false, Reason:"", Remembered:false, PreKeys:[]string(nil), Dismiss:true, Option:"", Options:[]string(nil), Pending:false, ApprovalID:"", Values:map[string]string(nil)}, waiting:(chan orcahost.itemReply)(nil), left:time.Time{wall:0x0, ext:0, loc:(*time.Location)(nil)}, given:true, sent:map[string]string{}, tries:map[string]int{}, silent:false, known:false}
+# 2026/12/31 16:05:32.113986 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 5
+# 2026/12/31 16:05:32.114286 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:32.114490 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 1
+# 2026/12/31 16:05:32.114641 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw updated: false
+# 2026/12/31 16:05:32.288355 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:33.099643 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:33.100597 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 0
+# 2026/12/31 16:05:33.101298 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "a pick and words"
+# 2026/12/31 16:05:33.260927 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 1
+# 2026/12/31 16:05:33.302051 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "Orca goes"
+# 2026/12/31 16:05:33.304287 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "taken, the reply lost"
+# 2026/12/31 16:05:33.397890 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:33.398647 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 3
+# 2026/12/31 16:05:33.398732 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw updated: false
+# 2026/12/31 16:05:33.497266 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:34.801135 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:05:34.801720 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: "gone"
+# 2026/12/31 16:05:34.802160 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:34.802469 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:34.802684 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: true
+# 2026/12/31 16:05:34.802812 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "a pick and words"
+# 2026/12/31 16:05:35.092398 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:35.092910 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:35.093107 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:05:36.335926 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:36.362809 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:36.476258 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:36.476890 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the node"
+# 2026/12/31 16:05:36.478800 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:36.478982 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 0
+# 2026/12/31 16:05:36.479098 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:05:36.838392 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:36.839483 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "closed ones not listed"
+# 2026/12/31 16:05:36.839682 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:36.840115 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 2
+# 2026/12/31 16:05:36.913917 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:37.128819 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:37.129325 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:37.131713 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:37.131863 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:05:37.132022 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:37.162585 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:37.163153 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a Home Chat again"
+# 2026/12/31 16:05:37.163613 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:37.164040 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:05:37.164743 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:37.258332 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:37.259065 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:05:43.016212 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:43.043215 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:43.043921 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:43.044077 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:43.105686 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:43.106138 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:43.106342 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:43.172527 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:43.173083 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:05:43.681608 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:43.713967 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:43.714612 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "closed ones not listed"
+# 2026/12/31 16:05:43.714876 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:43.715055 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:43.772949 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:43.773547 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:05:44.199176 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:44.199883 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:44.279341 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:44.301913 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:44.302285 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:05:44.686105 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:44.686730 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:44.783909 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:44.784291 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a Home Chat again"
+# 2026/12/31 16:05:44.784739 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:44.784891 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:44.846207 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:44.846684 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the node"
+# 2026/12/31 16:05:44.847934 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:44.848041 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 0
+# 2026/12/31 16:05:44.848141 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:05:44.874348 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:44.874721 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 1
+# 2026/12/31 16:05:45.548360 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:45.549001 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:45.624988 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:45.625811 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "no Home Chat"
+# 2026/12/31 16:05:45.626595 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:45.664023 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:45.665240 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:45.665699 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:45.742208 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:45.743045 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "no Home Chat"
+# 2026/12/31 16:05:45.743377 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:45.743666 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:48.015561 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:48.198800 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the hub"
+# 2026/12/31 16:05:48.199660 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:48.199892 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the hub is back: 1
+# 2026/12/31 16:05:48.200013 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:50.703493 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:50.704062 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:50.811107 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:50.811676 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 0
+# 2026/12/31 16:05:50.811890 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw which: &orcahost.itemCard{id:"orcaitem_b963875dc1c31250", question:"e4", text:"**Find latency wins**\n\n**Conclusion:** room left.\n\nWhich first?", over:"handed back", words:"", answer:proto.Resolution{AttachReceipt:false, ModeActor:(*proto.ModeActor)(nil), Cancel:false, Action:"", Content:map[string]interface {}(nil), Answers:map[string]string(nil), Approve:(*bool)(nil), Mode:"", Feedback:"", Allow:(*bool)(nil), ReceiptMessage:"", Always:false, AlwaysAllow:(*proto.AutoAllowChoice)(nil), Message:"", EditedText:"", EditedFrom:"", SelectedSender:"", AckHardBlocks:false, ApprovedTextSHA256:"", EditReason:"", Keys:[]string(nil), Text:"", AnsweredBy:"", Late:false, Reason:"", Remembered:false, PreKeys:[]string(nil), Dismiss:true, Option:"", Options:[]string(nil), Pending:false, ApprovalID:"", Values:map[string]string(nil)}, waiting:(chan orcahost.itemReply)(nil), left:time.Time{wall:0x0, ext:0, loc:(*time.Location)(nil)}, given:true, sent:map[string]string{}, tries:map[string]int{}, silent:false, known:false}
+# 2026/12/31 16:05:50.822514 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 5
+# 2026/12/31 16:05:50.823405 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:51.035602 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:51.036188 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 0
+# 2026/12/31 16:05:51.051715 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw which: &orcahost.itemCard{id:"orcaitem_e1e6033691011a72", question:"e5", text:"It’s not clear whether the bot got your last answer. Check its chat before you answer again.\n\n**Find latency wins**\n\n**Conclusion:** room left.\n\nWhich first?", over:"answered", words:"Not now, words 2", answer:proto.Resolution{AttachReceipt:false, ModeActor:(*proto.ModeActor)(nil), Cancel:false, Action:"", Content:map[string]interface {}(nil), Answers:map[string]string{"It’s not clear whether the bot got your last answer. Check its chat before you answer again.\n\n**Find latency wins**\n\n**Conclusion:** room left.\n\nWhich first?":"Not now, words 2"}, Approve:(*bool)(nil), Mode:"", Feedback:"", Allow:(*bool)(nil), ReceiptMessage:"", Always:false, AlwaysAllow:(*proto.AutoAllowChoice)(nil), Message:"", EditedText:"", EditedFrom:"", SelectedSender:"", AckHardBlocks:false, ApprovedTextSHA256:"", EditReason:"", Keys:[]string(nil), Text:"", AnsweredBy:"", Late:false, Reason:"", Remembered:false, PreKeys:[]string(nil), Dismiss:false, Option:"", Options:[]string(nil), Pending:false, ApprovalID:"", Values:map[string]string(nil)}, waiting:(chan orcahost.itemReply)(nil), left:time.Time{wall:0x0, ext:0, loc:(*time.Location)(nil)}, given:true, sent:map[string]string{}, tries:map[string]int{}, silent:false, known:false}
+# 2026/12/31 16:05:51.057962 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 1
+# 2026/12/31 16:05:51.058323 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "nothing"
+# 2026/12/31 16:05:51.068385 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:51.282237 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:05:51.282689 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 1
+# 2026/12/31 16:05:52.633117 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:52.633617 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:52.775284 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:52.775913 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "closed ones not listed"
+# 2026/12/31 16:05:52.776110 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:52.776507 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:53.225628 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:53.226033 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:53.226289 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:53.296632 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:53.297010 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:53.298518 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:53.298668 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:05:53.298784 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:53.311404 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:05:53.311748 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 2
+# 2026/12/31 16:05:56.291742 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:56.297090 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:56.476748 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:56.477406 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "no Home Chat"
+# 2026/12/31 16:05:56.481074 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:56.483608 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:56.682532 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:56.683174 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 1
+# 2026/12/31 16:05:57.949070 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:05:57.949892 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:58.126065 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:05:58.126641 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "Orca"
+# 2026/12/31 16:05:58.136408 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:58.161843 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:05:58.162323 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 2
+# 2026/12/31 16:05:59.497083 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:59.554567 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:05:59.555049 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "closed ones not listed"
+# 2026/12/31 16:05:59.555351 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:05:59.611984 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:05:59.612424 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:05:59.612932 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:05:59.613125 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:05:59.837213 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:05:59.837656 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:05:59.837902 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:05:59.838110 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: false
+# 2026/12/31 16:06:00.052620 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:06:00.053036 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:00.053250 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:00.053669 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: true
+# 2026/12/31 16:06:00.053888 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "own words"
+# 2026/12/31 16:06:00.240731 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:00.241302 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a reset"
+# 2026/12/31 16:06:00.241768 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:00.241980 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:00.242290 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: false
+# 2026/12/31 16:06:00.909354 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:00.910328 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a Home Chat again"
+# 2026/12/31 16:06:00.910882 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:06:00.911109 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:00.911353 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: true
+# 2026/12/31 16:06:00.914672 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "a pick"
+# 2026/12/31 16:06:01.151827 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:06:01.152767 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 1
+# 2026/12/31 16:06:01.152985 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "typed instead"
+# 2026/12/31 16:06:01.172583 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 1
+# 2026/12/31 16:06:01.178956 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "Orca goes"
+# 2026/12/31 16:06:01.179184 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "taken, the reply lost"
+# 2026/12/31 16:06:01.184597 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:01.184870 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 2
+# 2026/12/31 16:06:01.188936 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw updated: false
+# 2026/12/31 16:06:01.210863 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:01.618991 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:06:01.622761 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 2
+# 2026/12/31 16:06:01.623077 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "typed instead"
+# 2026/12/31 16:06:01.654362 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 0
+# 2026/12/31 16:06:01.655247 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "Orca restarts"
+# 2026/12/31 16:06:01.655551 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "taken, the reply lost"
+# 2026/12/31 16:06:01.713843 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:01.714341 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:01.908279 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:06:01.908697 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:01.991612 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:06:01.994263 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 5
+# 2026/12/31 16:06:01.998381 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:06:01.998574 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:06:02.156719 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:06:02.157286 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:06:02.157761 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:06:02.162826 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:02.379919 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:02.380335 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a reset"
+# 2026/12/31 16:06:02.380563 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:02.507531 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:02.508128 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "no Home Chat"
+# 2026/12/31 16:06:02.508424 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:02.614856 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:06:02.615356 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 4
+# 2026/12/31 16:06:02.615733 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "nothing"
+# 2026/12/31 16:06:02.619716 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:02.767307 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:02.768422 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a reset"
+# 2026/12/31 16:06:02.768812 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:02.769055 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:02.995354 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:06:02.995947 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 3
+# 2026/12/31 16:06:02.996317 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:02.996525 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:03.451092 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner acts"
+# 2026/12/31 16:06:03.451704 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 4
+# 2026/12/31 16:06:03.452207 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "a pick"
+# 2026/12/31 16:06:03.515576 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 1
+# 2026/12/31 16:06:03.517832 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "nothing"
+# 2026/12/31 16:06:03.518015 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "lost"
+# 2026/12/31 16:06:03.533533 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:06:03.533822 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:06:05.876276 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:06:05.955012 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 2
+# 2026/12/31 16:06:06.064369 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "typed instead"
+# 2026/12/31 16:06:06.657088 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 2
+# 2026/12/31 16:06:06.658091 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "the item moves on"
+# 2026/12/31 16:06:06.658287 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "unknown"
+# 2026/12/31 16:06:06.658385 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:06:07.806679 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:08.131942 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:08.133143 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "closed ones not listed"
+# 2026/12/31 16:06:08.133633 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:08.134020 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:08.134536 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: false
+# 2026/12/31 16:06:09.447291 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:06:09.448168 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the node"
+# 2026/12/31 16:06:09.467488 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:11.125817 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:06:11.126677 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:11.127152 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the node is back: 2
+# 2026/12/31 16:06:11.132370 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:11.390667 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "something goes away"
+# 2026/12/31 16:06:11.391382 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw what: "the hub"
+# 2026/12/31 16:06:11.392652 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:11.392866 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the hub is back: 0
+# 2026/12/31 16:06:11.392979 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:11.551952 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:11.552546 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "a reset"
+# 2026/12/31 16:06:11.553124 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:11.553310 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the hub is back: 0
+# 2026/12/31 16:06:11.553587 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:11.700921 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:06:11.701832 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:06:11.702212 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the hub is back: 0
+# 2026/12/31 16:06:11.702573 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:11.874694 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:06:11.875822 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 1
+# 2026/12/31 16:06:28.618088 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 1
+# 2026/12/31 16:06:28.655711 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 3600000000000
+# 2026/12/31 16:06:28.656724 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: false
+# 2026/12/31 16:06:29.120366 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the bot's chats"
+# 2026/12/31 16:06:29.121415 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw chats: "no Home Chat"
+# 2026/12/31 16:06:29.122081 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 2
+# 2026/12/31 16:06:29.122522 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 2026/12/31 16:06:29.123114 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: false
+# 2026/12/31 16:06:29.306169 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:06:29.307030 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:06:29.307616 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:29.379385 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the item moves on"
+# 2026/12/31 16:06:29.380595 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw instead: ""
+# 2026/12/31 16:06:29.382204 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:06:29.382505 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:29.639304 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "nothing"
+# 2026/12/31 16:06:29.639842 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 0
+# 2026/12/31 16:06:29.700117 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is quick"
+# 2026/12/31 16:06:29.702267 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw a card that is gone: 1
+# 2026/12/31 16:06:37.352664 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:06:37.353709 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 5000000000
+# 2026/12/31 16:06:37.354103 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw answered as it is taken down: true
+# 2026/12/31 16:06:37.354568 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "a pick"
+# 2026/12/31 16:06:37.666585 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw action: "the owner is there"
+# 2026/12/31 16:06:37.668292 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw hands back: 4
+# 2026/12/31 16:06:37.668780 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw says: "own words"
+# 2026/12/31 16:06:37.738345 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca says nothing: 1
+# 2026/12/31 16:06:37.739386 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw meanwhile: "Orca goes"
+# 2026/12/31 16:06:37.739840 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw fate: "lost"
+# 2026/12/31 16:06:37.755918 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw the bridge reads: 3
+# 2026/12/31 16:06:37.756397 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw Orca is back: 0
+# 2026/12/31 16:06:37.760964 [TestRapidOrcaItemAnswerLifecycle] [rapid] draw passes: 1000000000
+# 
+v0.4.8#1169771391886560672
+0x0
+0x102012072c53da
+0x694579f44a86e
+0x3
+0x1f6a1c4f0c1863
+0xffffffffffffffff
+0xccb20a11c1395
+0x88f3e41a1af89
+0x1
+0x1c7ac7e59878b9
+0x2
+0x32d221182e460
+0x15a6543c73daab
+0x4
+0x5bf4293b0bb38
+0x1
+0x182501cfc537b4
+0x3
+0x0
+0x19ea2cbc37cfc7
+0x1a6727ac03c85a
+0x2
+0x134f56984d17b3
+0x1f5752a9eb954b
+0xffffffffffffffff
+0x0
+0x1950d879271af5
+0x3
+0x3
+0x2
+0xaf0399f08466f
+0xc83a4a18ec087
+0x1
+0xc7aa9875a34
+0x1
+0xecd76430a9618
+0x58fb902a0d9c5
+0x2
+0x1d74a5e2e1023
+0x9904d3b59822b
+0x1
+0x15836f671a287a
+0x0
+0x638cc14b7069e
+0x197c7405c8c0bd
+0x0
+0x108fde2b3ab0f0
+0x1604bb1227649b
+0x1
+0x137c3897a35bc
+0x1
+0x1c9588bffaa30
+0x453380b5a024a
+0x1
+0x1164848027fdac
+0x0
+0x11edaaf4d65883
+0xf6cc112958c0
+0x0
+0x1e00e9f92c8fe2
+0x8dc1f28b3e4c6
+0x4
+0x84442604cb587
+0x1
+0x1113e8556c7a03
+0x3
+0x3
+0x1
+0x12a76858dbe813
+0x773f01a2eaf4c
+0x2
+0x84b6fc4eaf2ea
+0x17633595fcc288
+0x0
+0xea270ce53edf4
+0x144177552ea6a6
+0x1
+0xa26691892a969
+0x3
+0x2
+0xdfea0f5841917
+0x1ae24ae5ca2905
+0x3
+0x64f4e75d9994c
+0x0
+0xb0655a554f2e5
+0x1407418d3faab
+0x1
+0x8c1dc2a249d48
+0x2403ef47dc944
+0x0
+0x5ff7ee9e3a759
+0x3
+0x2
+0x1afa4276aea705
+0x5c51a92e402bf
+0x3
+0x8cb67ebe5900e
+0x7
+0x1
+0x15a67e7d2d01ac
+0x1aff6069a95edd
+0x3
+0x1e636227a701ac
+0xe1a951302175d
+0x2
+0x0
+0x1ff18a7ef5898c
+0xffffffffffffffff
+0x1db328cc721cd2
+0x96a578b1a173a
+0x6
+0x2cdec531cc4e
+0xd428996e67b40
+0x5
+0xee1fa8502b355
+0x4b194cf407f7e
+0x2
+0x19052d0e7a6d75
+0x2
+0x502c8c6db47b7
+0x19d47b8034e634
+0x6
+0x1aeaeb30bf7076
+0xeae21d335ec34
+0x2
+0x1188c7d4246d9
+0x2d6b96bd248d5
+0x1
+0x14b32e5649f92
+0x1
+0x10c50784530a9d
+0x72a76090da69c
+0x5
+0x1248683faca2ec
+0x10756bade542a2
+0x6
+0x5
+0x2416500f8cd37
+0x1cb800797c2d06
+0x2
+0xfad043049c4db
+0x2
+0x87cd34c97f4a9
+0x33fae10336224
+0x1
+0x5603baa4f85d4
+0x0
+0x1311182cc8c3d4
+0x10a1d9a13c83cb
+0x0
+0x16ea1176b9b720
+0xcca43a0135c8b
+0x4
+0x929d99382ddaa
+0x19d10275d2a510
+0x3
+0x80922768e5904
+0x19e39a87ef2a3f
+0x0
+0xbfb8df1653c31
+0x52347736a5446
+0x0
+0x843bcb5621df1
+0x113b06c879dc55
+0x0
+0x1c7c51d6ab2376
+0x16b85a8b1a3ef9
+0x4
+0x169158e4546fcf
+0xacf52850f37
+0x0
+0x5e00ad7b7b9be
+0x0
+0x1f3d6b8207cff4
+0x1298f848e04f81
+0x6
+0x6
+0x5
+0x1e4572ec96d35a
+0x1163bd902a3dc2
+0x2
+0x197c409c9e8a01
+0x1ecfcbf0c35fd2
+0x1
+0x0
+0x1faa6388f46628
+0xffffffffffffffff
+0xee3a97d59e1e5
+0xb3eda8aab3847
+0x6
+0x115276c2b8193d
+0x1346865d578674
+0x0
+0x1ba5839f2efff6
+0x6
+0x2
+0xab120664a9abb
+0x1e4fceb56023a0
+0x1
+0xd1ffd11a645ae
+0x7
+0x5
+0xfb964550996cf
+0x1
+0x9e88e871c4511
+0x208c6d912c113
+0x1
+0x1f03ef2f182e83
+0x10fa0973f36ec3
+0x3
+0x0
+0x1522dc7d77c13c
+0x1
+0x38103e2c859d6
+0x1445d4b362335a
+0x3
+0x1fd085ff6b5cca
+0xffffffffffffffff
+0x100de1a0881b63
+0xe3eab04660e1a
+0x3
+0x1df83f9bbd59c2
+0x2
+0x1
+0xea347105abea9
+0x2
+0x990f2c4dd7f78
+0xd690c938ad375
+0x0
+0x15420c48d77440
+0x1b4ab140806fc2
+0x2
+0x1b3b88f8f1a068
+0x0
+0xa6108faf99707
+0x14a10d8ae1b689
+0x0
+0x1f98417838be1e
+0x15a787e5910be
+0x0
+0x1ac0ea31b4d111
+0x2a8f50d77631
+0x1
+0x1cd6139c0d3735
+0x3
+0x1
+0x979935bfacaa3
+0x14cf26e7eaa8f1
+0x2
+0x7d178bd64567e
+0x925b7d9246672
+0x0
+0x677d94d72cd5c
+0x0
+0x991b55ecde3e2
+0x1357ab5ee703df
+0x2
+0x1f53d360e42802
+0xffffffffffffffff
+0x170708256c252e
+0x1cc66383fe57f3
+0x2
+0x39d2033703fb
+0x11608606b1d16d
+0x2
+0x16f089686d4d82
+0x3
+0x1
+0x81d9999cf4c00
+0xed0ece59cdc6
+0x1
+0x2aa0ccdba8c42
+0x0
+0xb9580ebdc6f11
+0xcdbc203add1f6
+0x1
+0x16dbc6080ea72f
+0x2edf818636ce1
+0x0
+0xa8f669e666f5d
+0x2
+0x98661f2e7357f
+0x1316f2cb89f96c
+0x7
+0x2
+0x17fb2f72d60461
+0x2
+0x17d0caa20f9533
+0x1b61c16f6f8c69
+0x3
+0x135e6abee131f3
+0xa658169e55d3
+0x0
+0x1d8cdcdd14eeec
+0x2
+0x1ffb2877b57b3f
+0xefa8c1e03e7f3
+0x5
+0x89fcc050bb336
+0x111194c94972aa
+0x3
+0xb8c6cac2d95de
+0x1e9f83af57b90
+0x0
+0x34e7c634a54f2
+0x52b892ba35de2
+0x0
+0x1a0b7f7ed3bb1
+0xf3f4b5458b3ad
+0x2
+0x78e77e2ddb1fc
+0x1
+0x8807a019e1877
+0x1c9459ea5baaf7
+0x0
+0xb27040761b34d
+0x1e168f8744742d
+0x2
+0x599b51e05998b
+0x2
+0x54b265a888b3c
+0x9c5d301a5fa72
+0x4
+0x81e362145c62e
+0x7141cc3a7bbd2
+0x3
+0x152618d7730df8
+0x1227004f0c7a9c
+0x0
+0x4b2354b42ab39
+0x78a428e734375
+0x2
+0x74090ba482a6b
+0x3
+0x87b90565a413a
+0x687ea205b74c1
+0x1
+0x133f4033746e92
+0x3
+0x1
+0x1c146fe5b5abbb
+0xb0460c13da1b6
+0x6
+0x1bd13f300c7b71
+0x14294962ac1a94
+0x3
+0x1cd2e6659479d7
+0xd81beab537b93
+0x2
+0xba367b75f73b7
+0x1
+0x158e1554bcbebb
+0x14fd4416d8ac6
+0x0
+0x459f1cfe2f48e
+0x5e2363937dc52
+0x3
+0x63f6a086b80c1
+0x0
+0x10fd188779c6ac
+0x5fa2d52b20997
+0x0
+0x118cb17a309612
+0xb7aa409a3d72
+0x0
+0x5986f43c60253
+0x836a1010f23b8
+0x7
+0x2
+0x1a2571ceabc7fb
+0x2
+0x1efc60f128c6b3
+0x1fdc162ae45c06
+0xffffffffffffffff
+0x99952ef2b6a13
+0x3
+0x2
+0x14c214dd503230
+0x2494d106d4871
+0x1
+0x1a6d67e9d39473
+0x1
+0xd4e4617ca246c
+0x66f00348f2674
+0x1
+0x10a9e5090f5466
+0x145a1cf400a635
+0x0
+0x11111eb82e0497
+0x3
+0x0
+0x1a6db9ea94647b
+0x809beae5aaee9
+0x5
+0x1ca5cf324a1499
+0x76048c190494
+0x1
+0x1fe1d6fdb14c2a
+0x60601284a7ae
+0x1
+0x1785ac37b77ac0
+0x3
+0x1
+0x1eb14de236eb0e
+0x5de95d691771a
+0x2
+0x116667d29a00c0
+0x1
+0x1e9cd241d81a29
+0x1a6189d637fa6f
+0x0
+0x10233f8c4459a7
+0x1b3bbe22fd2b48
+0x0
+0x1d85f4bdd61ee6
+0x10879d6d127d9f
+0x2
+0x1e162e66750cf3
+0x1
+0x1eecb1284c2eaa
+0x16f8371bdbc7c4
+0x2
+0x1cfe30e9fc81e6
+0x1
+0x14c4c4eb0b5576
+0x9c3c84d2a2339
+0x1
+0x19caf335a01257
+0x1
+0xe87495fb1cea9
+0x1e563e5d925dd
+0x1
+0x18af86ab0d7d69
+0x3
+0x2
+0x1cc67c8b37c5ba
+0x11a8d504d1ad89
+0x1
+0x840c11bad7a9a
+0x5cf5d9c34f62b
+0x1
+0xbece4d6d15a48
+0x1
+0x1eb0769ccb6f84
+0x5c9e262f87932
+0x0
+0x1dd7e722cf7ba8
+0x8a3200f27fa71
+0x0
+0x24d2a9f825231
+0xb1d167f2ca618
+0x5
+0x1526456dbc8e1f
+0xd014a84642c4c
+0x0
+0x1f1179fc073552
+0x1
+0x3c8f6d88b0150
+0xd38930d9313d4
+0x5
+0xad37271685eb4
+0x2ab6003041063
+0x0
+0x1879c656ecabcd
+0x71bc3f9db98bc
+0x5
+0x1bf2d422392b16
+0x35b6d123bc056
+0x0
+0x1cd08f4b70a942
+0x3
+0x1b1de5078373a1
+0x7ff84a6544519
+0x6
+0x1
+0x1fb70aceff6658
+0xffffffffffffffff
+0xc708c05eac8cf
+0x5618ae6e8f44d
+0x0
+0x1437d0375bbe64
+0x1d803875adf6e0
+0x7
+0x7
+0x4
+0x2b56437aa22f6
+0x1097a30c8168a1
+0x1
+0x19a8c5101f4bf3
+0x8778a83cf9d72
+0x3
+0x1fb06834f8d85b
+0xffffffffffffffff
+0x1991bb529d066e
+0x8309c531e0419
+0x2
+0x17db7801efbd73
+0x3
+0x597cf871aa71f
+0x1584b87d6248ee
+0x3
+0xb5e9fc5640924
+0x1
+0x48692f7f8bbe4
+0x55098832c80af
+0x0
+0x1101a2ffa4a7e4
+0x1314c4d79e3fcc
+0x1
+0x17418fc2028264
+0x2
+0x166db5b2de4923
+0x5efb137c09f74
+0x1
+0x12059ffa332f1c
+0x0
+0x1dc2c355e99ae4
+0x1dbf8123e773e6
+0x3
+0x14758fe10a0f04
+0x1b2a78c14040f2
+0x0
+0xf655689a06aeb
+0x3
+0x2
+0x1e580362fb0168
+0x96f53dff55032
+0x5
+0x1fc0885ff3fd0d
+0x3a233c155ea01
+0x2
+0x7eeb5336ece
+0xaed7810cc0657
+0x2
+0x2946db64f39eb
+0x1
+0x482e89ab6a496
+0x9422744a45a88
+0x2
+0x6bc7745ba8fbc
+0x1
+0x13025995b36ff3
+0x5a11d91a3bb5f
+0x1
+0x9cf9571886488
+0x1
+0x21fc63985a569
+0x108639d16305c8
+0x6
+0x8cb334bdc9e8f
+0x1616c6734db2f7
+0x1
+0x6656caad46fbb
+0x1b829af0646d86
+0x2
+0x1c8a189fc4a01e
+0x1
+0x120bcd16452841
+0x6fac0da600cb2
+0x1
+0x1d27c33126bb6c
+0x0
+0x1c0d180d581328
+0x193edf2c38ed2b
+0x0
+0x18de6d66acdb03
+0x7d38aee009e20
+0x6
+0x73eb1e02fade0
+0xac229cd8ae3f0
+0x2
+0x523d13e53acf2
+0x55cd0ef8a3cdd
+0x0
+0x2e7547aa4acf0
+0x5994abe3e7688
+0x2
+0x12541998bd1609
+0x3
+0x14bfc560a760b1
+0x13d2a9f364323c
+0x0
+0x1a8d79e8b78147
+0x1c74f2e7447b9a
+0x3
+0x3026e8fbf9353
+0x1
+0x12dbdc2a8c52ef
+0xfa25d9c37ca6a
+0x3
+0x149b86627b3f94
+0x2
+0x10f6e7d5cf55a9
+0x2665e21279f0f
+0x0
+0xeef3e4a332fab
+0xe889c4d6249c2
+0x1
+0x92cacc21a9718
+0x1
+0x0
+0x1c29d41a96104
+0x15887e739e127a
+0x0
+0x39e2677d3c54
+0x183a862c09f831
+0x1
+0xc249c9dbfabf6
+0x1
+0x1
+0x11cc01c960dcb7
+0x4
+0xff84e4c4d1927
+0xf50202dd32b34
+0x2
+0x17c4d9878dd1ab
+0x0
+0x8eeacafa68f73
+0x94396e730b5c8
+0x1
+0x5526fbcd7d9b4
+0x1
+0x0
+0x13d1b072371a49
+0x1b8419603642ae
+0x2
+0x16c031b68e16c8
+0x2
+0x1cd3a0c1ae474
+0x1eaee823082b4a
+0x2
+0x1356e640a119b9
+0x1
+0x1
+0x7a5bd7e8131b7
+0x1
+0x1822adfeb7cbe3
+0x1f37547d22f9f6
+0xffffffffffffffff
+0x9f9aad928058f
+0xee0b06e0202ce
+0x7
+0x1
+0x9d463a64f20bb
+0x3
+0x4e0e8c7b7813f
+0xe281ff1e10019
+0x1
+0x10151a9c87e49a
+0x5
+0x10bccb415cecd5
+0x1
+0x1d1f731210beb9
+0xe1b62ccbfa818
+0x1
+0x9e21fab3f5b1
+0x1524e6dbf2380b
+0x2
+0x0
+0xdd4ad03d46613
+0x1
+0xa2f42f2f3ea8a
+0x1cf31de6991b72
+0x6
+0x1df8b011567eb
+0x10e333b7e3c90f
+0x2
+0x409a3e99bc0e4
+0x3
+0x1d0ec9cc44d1a0
+0x1591f9c20a6f21
+0x0
+0x172667b60c7c12
+0x4
+0x5ea7131a97acb
+0x1
+0xdaa97f0fe0e71
+0x1bbf2266afcfcd
+0x1
+0x168e6fc26bd34b
+0x1
+0xd18d684d2a9ef
+0x1d9b34c29377e8
+0x0
+0x2e4b0fd929f13
+0x1d09d1cb22d150
+0x0
+0x14f86ba469ae67
+0x9e87cb1658b8f
+0x4
+0x1f5ab559d6c965
+0x8597a68d0d945
+0x5
+0x934733ae9f5d3
+0x1ebec5616eec2d
+0x2
+0x1bd1d98b24bedd
+0x2
+0xa0ce1eaf8199b
+0x1a06535fed94ed
+0x4
+0xbcad6f201b68
+0xf67f08a6cf5ac
+0x3
+0x1a70b9abfe2130
+0x1383564c14a2c1
+0x3
+0x1ebb9d8f905056
+0x1
+0xd0ec9f389e8ac
+0x45ee60d06b155
+0x2
+0x44d23d826b334
+0x0
+0x119cd1b2a42cfc
+0x145e818dcc3e6b
+0x0
+0xaa9431fb00a4e
+0x1d89b2f93b7257
+0x2
+0xfb4c0b579ad28
+0x1
+0x3bc645f7338eb
+0x15a6860218ff34
+0x0
+0xb3007e5151768
+0x1aaa4bfd609ab0
+0x4
+0x1c6105afc577c8
+0x1f1e4c3c523853
+0x4
+0x194afefd374e4c
+0x5
+0x1dd776e199d618
+0x7e1b86efffb3f
+0x0
+0x15badf7df96205
+0x1da203b4767be9
+0x2
+0x11a50e5613dac
+0x0
+0xc1827ff4b6253
+0x181df835e6c0ea
+0x1
+0x166163add2552e
+0x0
+0x69e35c79f074d
+0x167ec05e437e41
+0x7
+0x4
+0x4863b51f12f9f
+0xb31e3fcbc39a8
+0x3
+0x11e153d26a0d8e
+0x1a9c73e5802781
+0x1
+0x1260173bfb4c9
+0x0
+0x6620c30201e91
+0x1e759a0667b96d
+0x4
+0xe1fc5fd44aca6
+0xf58dc44e507af
+0x4
+0x7659a6a3aa0bc
+0x1
+0x4f5df614ca92b
+0x17894d8a4c47f2
+0x1
+0x60673c9fe3ec5
+0x0
+0x1cbf03c2abcd33
+0x6
+0x5
+0x1
+0x14d663c738be08
+0x51bcd19413c0c
+0x3
+0x691baeb6e7d29
+0x2
+0x1b482e05dec73e
+0x114aedefca94e6
+0x5
+0x375fd56badfc
+0xc4916c86706f4
+0x2
+0x13d396a3266d01
+0x3
+0x1ffd5157936615
+0x1da1bfd28da668
+0x2
+0x1e48ee90aeaa9c
+0x3
+0x85ee5b44c5446
+0x5
+0x5
+0x3
+0x12d0de3363b417
+0x2
+0x19ba6a45a7ec04
+0x1ec6bef741f420
+0x0
+0x180da42e8e159d
+0x45b76e82b5f4e
+0x2
+0x14e16de3477e66
+0x3
+0x9abfe653a9214
+0x1bb5148f3534fe
+0x1
+0x152454337a44bc
+0x3
+0x0
+0x0
+0x8cd41b623213a
+0x19c30bfb7d18b1
+0x1
+0x20563b7e742c2
+0x1
+0x19fe61344a30d6
+0x6eac46826175b
+0x0
+0xaf7ba1ff21736
+0x138b6f8a720a65
+0x0
+0x196590431f84e7
+0x16125a6ee649d2
+0x1
+0xcb1fa3ee7eead
+0x7467d90d3720e
+0x2
+0xd57fb3968f94c
+0x0
+0x1328645ef4230f
+0x61d49301afc8d
+0x1
+0x1feb4c8aa5d15a
+0xffffffffffffffff
+0x12e92bfea25408
+0xfee451d40f960
+0x1
+0x18201b69f9a576
+0x808b1cba9c64
+0x0
+0x82712053b5e5c
+0x0
+0x1e810d3731e632
+0x1ae41dcb2430e6
+0x2
+0x7772125531f20
+0x0
+0x12b5996784cb38
+0xfb8ada96bc4c4
+0x1
+0x37b37d0015a5f
+0x180a1c903b1aa4
+0x0
+0x18180825b1484
+0x0
+0x19eb5fb9600002
+0x1cacd054ad5222
+0x0
+0xdd50278e426ec
+0x9eaec1a052a4f
+0x2
+0x5cefaccb95c7e
+0xa9dfbab600e27
+0x0
+0x4ea99a6f9824
+0x1
+0x15de8e27e82762
+0x1ebfcfb1fbf87b
+0x6
+0x1d3bf7a61177cf
+0x1b07403cbc0dd1
+0x1
+0x4c974179dfd94
+0x11c445e9b5c1cf
+0x1
+0x128a9428fee9fd
+0x3
+0x2
+0x0
+0x15940833021e65
+0xdbd2e51919a9a
+0x2
+0x1a20633fca20d
+0x1
+0xe782bde5cf35f
+0x5143c9c73bf38
+0x2
+0x2cf7323ddbe72
+0x0
+0x0
+0xdefbee215db99
+0x12696bd2904527
+0x3
+0x69cef4752bb87
+0x2
+0x1ee0c358e39e3d
+0x1e913e8bdd239c
+0x0
+0x1c6fefeed6febc
+0x1190bcdbabb75b
+0x3
+0x1b7041d0d1973d
+0x3
+0xe789dda0c4d7
+0x1aa330c4257130
+0x3
+0x362ff1df59ebc
+0x1
+0x6bb0ad2d216d5
+0x1b70c89794f00e
+0x0
+0xf2a0ace6cc81e
+0x1016e8ce7ac111
+0x0
+0xd3ab314560342
+0x156fd9c6faa627
+0x5
+0x15a062c81b2fbe
+0x19f9517f35b0d
+0x1
+0x1a8a8c24e42887
+0x1a42c0c00ac2b3
+0x3
+0x652b8aac79e07
+0x1
+0x1
+0xced291221bf1a
+0x1
+0x151c209b4bf3fd
+0xaff0aac59aaf0
+0x7
+0x6
+0x3ea3a81e291c8
+0x193293e1191feb
+0x4
+0x16f8418965c7c9
+0x0
+0xa7ff341b80145
+0x1677473a145200
+0x1
+0xb8e5176de741f
+0x5
+0x16f5517752acb4
+0x0
+0x1d9240a011aa89
+0x17e3c3a0015ac7
+0x3
+0x12dad9c9f0645f
+0x81fe95f7dd7de
+0x0
+0xbd19a695ae7c6
+0x0
+0x6b9b97647c13
